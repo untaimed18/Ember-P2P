@@ -1076,7 +1076,6 @@
 <div class="page-header">
   <h2 class="friends-title">
     {m.nav_friends()}
-    <span class="beta-badge">{m.common_beta()}</span>
   </h2>
   <div class="header-actions">
     {#if anyUnread}

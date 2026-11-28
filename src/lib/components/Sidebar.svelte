@@ -439,9 +439,6 @@
             <NavIcon id={item.id} />
           </span>
           <span class="nav-label">{item.label()}</span>
-          {#if item.id === 'friends' || item.id === 'feeds'}
-            <span class="beta-badge">{m.common_beta()}</span>
-          {/if}
           <!-- Each count is drawn as a bare number and spoken as what it
                counts: a link read as "Transfers 2 1" says nothing. -->
           {#if item.id === 'feeds' && $totalFeedUnread > 0}
@@ -923,10 +920,6 @@
     color: var(--accent);
   }
 
-  .sidebar.collapsed .beta-badge {
-    display: none;
-  }
-
   /* Hidden from sight only: with `display: none` the link was named by its
      count badge alone. Same recipe as the global `.sr-only`, which scoped
      styles can't reach. */
@@ -947,19 +940,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  /* Parent row gap is 12px (icon to label). Pull the chip closer to the
-     word so it reads as a label suffix rather than a third column.
-     Outlined and grey here rather than the app's pink: a fixed tag beside a
-     page name should not outshout the counts, which are what changes. */
-  .nav-list .beta-badge {
-    margin-inline-start: -6px;
-    height: 16px;
-    padding: 0 5px;
-    color: var(--text-muted);
-    background: transparent;
-    border-color: var(--border-light);
   }
 
   .sidebar.collapsed .nav-badge {

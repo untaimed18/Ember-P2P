@@ -56,21 +56,17 @@ the Windows installer and MSI; the AppImage under
 
 ## 3. Friends
 
-Friends has been marked BETA since 1.7.2. It follows the path Channels took
-(`archived-plans/post-1.7.2.md`, "Channels: before the BETA badge comes off").
-1.8.2 did the code and the writing: a message id on every chat message
-(`EMBER_EXT_CHAT_META`), replies, edits and reactions, read receipts by id,
-a removal notice (`EMBER_EXT_FRIEND_REMOVED`), the Rendezvous server's
-warning when one identity runs on two devices, the forward secrecy decision,
-and the formats frozen in [friends-format.md](friends-format.md). Left:
+Friends was marked BETA from 1.7.2 and leaves it in 1.8.2, on the path
+Channels took (`archived-plans/post-1.7.2.md`, "Channels: before the BETA
+badge comes off"). 1.8.2 did the code and the writing: a message id on every
+chat message (`EMBER_EXT_CHAT_META`), replies, edits and reactions, read
+receipts by id, a removal notice (`EMBER_EXT_FRIEND_REMOVED`), the Rendezvous
+server's warning when one identity runs on two devices (deployed November 28,
+2026, Fly release v35; clients work against either), the forward secrecy
+decision, and the formats frozen in [friends-format.md](friends-format.md).
+Nothing is left before or after the badge.
 
-- **Ship 1.8.2 with the formats frozen and the badge still on.** Remove the
-  badge in the next release if that one needs no format change: in
-  `Sidebar.svelte`, the Friends page's header and the website's features
-  card. The Rendezvous server update for the two-device warning was deployed
-  on November 28, 2026 (Fly release v35); clients work against either.
-
-**Known limits, not blockers:**
+**Known limits:**
 
 - Behind a symmetric NAT, Ember asks no friend to meet
   (`ask_friends_to_meet`); the one-hop relay lease under
@@ -87,8 +83,8 @@ and the formats frozen in [friends-format.md](friends-format.md). Left:
 
 ## 4. Feeds
 
-Feeds has been marked BETA since it shipped in 1.7.5, on the same path as
-Friends. Its formats were already specified with Channels'
+Feeds was marked BETA from 1.7.5 and leaves it in 1.8.2, with Friends. Its
+formats were already specified with Channels'
 ([channels-format.md](channels-format.md), "Feed heads" to "Reaching a
 publisher"). 1.8.2 did what was left of the code and the writing: room for
 later fields in both heads, which readers skip, so a field can be added
@@ -98,15 +94,10 @@ feed going quiet; Discover keeping a listing's "cannot share" flag across
 restarts; Unfollow and delete files; and the formats frozen with 1.8.2 at
 the end of that file. Left:
 
-- **Ship 1.8.2 with the badge still on, and remove it in the next release**
-  if that one needs no format change: in `Sidebar.svelte` (with Friends'),
-  the Feeds page's header, "Feeds (beta)" in `README.md`, and the badge
-  beside "feeds" on the website's Friends and channels card, which names
-  Feeds from 1.8.2.
 - **No head field may be written** while followers on 1.8.1 or earlier
   matter: they refuse any byte past the description.
 
-**Known limits, not blockers:**
+**Known limits:**
 
 - Feed lookups say who follows what to the storers asked (see
   [Privacy](#2-privacy)).
@@ -374,7 +365,8 @@ Taken off the plan, with why, so they are not added back without a new reason.
   against the live network. Not to be made, decided on November 28, 2026:
   only automated tests count. What only real networks show is left to
   reports and to the diagnostics users send, and the Friends and Feeds
-  badges come off on the formats being frozen, not on a manual run.
+  badges came off in 1.8.2 on their formats being frozen, not on a manual
+  run.
 - **A test of private messages through two network loops, on its own.** It
   needs a `NetworkState` that tests can build, which is the split's work, so
   it is part of that item (section 7).

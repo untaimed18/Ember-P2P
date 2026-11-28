@@ -2073,7 +2073,6 @@
   <div class="header-title">
     <h2>
       {m.nav_feeds()}
-      <span class="beta-badge">{m.common_beta()}</span>
     </h2>
   </div>
   <div class="header-actions">
