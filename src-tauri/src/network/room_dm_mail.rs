@@ -156,7 +156,8 @@ async fn collect(
                 };
                 let member = &members[index];
                 match open_mailbox_payload(seed, &member.key, &item.mailbox, &item.blob) {
-                    Some(MailboxPayload::Message { msg_id, ttl_secs, text }) => {
+                    // Room mail carries no replies.
+                    Some(MailboxPayload::Message { msg_id, ttl_secs, text, .. }) => {
                         match receive(db, app_handle, member, our_pubkey, msg_id, ttl_secs, &text, now).await {
                             Received::Kept => {
                                 taken.entry(index).or_default().push((msg_id, item.mailbox, item.id));
@@ -406,6 +407,7 @@ async fn deposit(db: &Arc<Database>, app_handle: &crate::host::AppHandle, base_u
         let payload = MailboxPayload::Message {
             msg_id,
             ttl_secs: u32::try_from(message.ttl_secs).unwrap_or(0),
+            reply_to: None,
             text: message.text,
         };
         let Some(blob) = seal_mailbox_payload(seed, &member, &mailbox, &payload) else {

@@ -346,6 +346,55 @@ pub(in crate::network) async fn on_cleanup_tick(
         }
     }
 
+    // And for removal notices: a friend removed while they were offline
+    // would otherwise go on sending to someone who never takes it. Given
+    // up on after the same week.
+    {
+        let db_expire = db.clone();
+        match tokio::task::spawn_blocking(move || db_expire.expire_stale_friend_removal_notices()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(dropped)) => debug!("Gave up on {dropped} undelivered removal notice(s)"),
+            Ok(Err(e)) => debug!("Removal-notice expiry sweep failed: {e}"),
+            Err(e) => debug!("Removal-notice expiry sweep panicked: {e}"),
+        }
+        let db_pending = db.clone();
+        let pending = tokio::task::spawn_blocking(move || db_pending.pending_friend_removal_notices())
+            .await
+            .ok()
+            .and_then(|rows| rows.ok())
+            .unwrap_or_default();
+        let deliverable = pending.into_iter().filter_map(|(hash_hex, ip, port)| {
+            let target = hex::decode(&hash_hex)
+                .ok()
+                .and_then(|raw| <[u8; 16]>::try_from(raw.as_slice()).ok())?;
+            let stored = ip
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .filter(|_| port > 0)
+                .map(|ip| SocketAddr::new(ip, port));
+            Some((hash_hex, target, stored))
+        });
+        for (hash_hex, target, stored) in deliverable.take(MAX_RETRACTION_RETRIES_PER_SWEEP) {
+            tokio::spawn(deliver_friend_request_verdict(
+                FriendRequestVerdict::Remove,
+                db.clone(),
+                settings.rendezvous_url.clone(),
+                hash_hex,
+                target,
+                stored,
+                state.user_hash,
+                ember_hash,
+                settings.nickname.clone(),
+                crate::network::ed2k::messages::hello_client_id(),
+                advertised_tcp_port(state),
+                advertised_udp_port(state),
+                settings.friend_session_encryption,
+                ed25519_pubkey,
+                ed25519_secret_key,
+            ));
+        }
+    }
+
     // Disarm the punch serve role once the punch that justified it
     // can no longer arrive. A stale entry would make a later
     // *social* punch from the same friend wrongly take the serve

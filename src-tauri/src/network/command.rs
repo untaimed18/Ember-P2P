@@ -6179,6 +6179,7 @@ async fn handle_command_inner(
         NetworkCommand::SendChatMessage {
             ember_hash: friend_eh,
             message,
+            reply_to,
             tx,
         } => {
             if !settings.chat_allowed_with(&friend_eh) {
@@ -6225,13 +6226,7 @@ async fn handle_command_inner(
                             // silently sending plaintext.
                             let _ = tx.send(Err("ChatEncryptFailed".into()));
                         }
-                        Some(envelope) => {
-                            let mut packet = Vec::with_capacity(6 + envelope.len());
-                            packet.push(OP_EMULEPROT);
-                            let size = (1 + envelope.len()) as u32;
-                            packet.extend_from_slice(&size.to_le_bytes());
-                            packet.push(ed2k::messages::OP_EMBER_CHAT_MSG);
-                            packet.extend_from_slice(&envelope);
+                        Some(_) => {
                             if !friend_hashes.read().await.contains(&friend_eh) {
                                 let _ = tx.send(Err("Can only chat with friends".into()));
                                 return;
@@ -6243,6 +6238,7 @@ async fn handle_command_inner(
                                 hash_hex.clone(),
                                 message.clone(),
                                 ttl_secs,
+                                reply_to,
                             )
                             .await
                             {
@@ -6272,54 +6268,41 @@ async fn handle_command_inner(
                                 let _ = tx.send(Err(format!("ChatAlreadyQueued:{pending_id}")));
                                 return;
                             }
-                            let db_ids = db.clone();
-                            let hex_ids = hash_hex.clone();
-                            let mailbox_id = tokio::task::spawn_blocking(move || {
-                                db_ids.assign_chat_mailbox_ids(&hex_ids, &[pending_id])
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .and_then(|ids| ids.get(&pending_id).map(|(msg_id, _)| *msg_id));
-                            let mut frames = Vec::with_capacity(3);
                             // A round that started while the friend was away
                             // may be leaving this row in the mailbox: with its
                             // id ahead of it, the friend shows it once.
-                            if let Some(sealed) = mailbox_id.and_then(|msg_id| {
-                                crate::network::ember::crypto::encrypt_chat_id(
-                                    &ed25519_secret_key,
-                                    &peer_pubkey,
-                                    &msg_id,
-                                )
-                            }) {
-                                frames.push(ed2k::messages::build_ember_ext_frame(
-                                    ed2k::messages::EMBER_EXT_CHAT_ID,
-                                    &sealed,
-                                ));
-                            }
-                            frames.push(packet);
-                            if ttl_secs > 0 {
-                                let target = crate::network::ember::crypto::ChatExpireTarget::Message(
-                                    crate::network::ember::crypto::chat_body_hash(&message),
-                                );
-                                // Sent with its timer or not yet: bare, it would
-                                // expire here and stay with the friend. The
-                                // queued row goes out with the next flush.
-                                match chat_expire_frame(
-                                    &ed25519_secret_key,
-                                    &peer_pubkey,
-                                    target,
-                                    ttl_secs,
-                                ) {
-                                    Some(frame) => frames.push(frame),
-                                    None => {
-                                        debug!("Chat {pending_id} stays queued: its disappearing timer could not be sealed");
-                                        schedule_chat_flush(state, friend_eh, CHAT_RETRY_AFTER);
-                                        let _ = tx.send(Err(format!("ChatAlreadyQueued:{pending_id}")));
-                                        return;
-                                    }
-                                }
-                            }
+                            let db_ids = db.clone();
+                            let hex_ids = hash_hex.clone();
+                            let (mailbox_id, row_meta) = tokio::task::spawn_blocking(move || {
+                                let mailbox = db_ids
+                                    .assign_chat_mailbox_ids(&hex_ids, &[pending_id])
+                                    .ok()
+                                    .and_then(|ids| ids.get(&pending_id).map(|(msg_id, _)| *msg_id));
+                                let meta = db_ids
+                                    .chat_row_meta(&hex_ids, &[pending_id])
+                                    .ok()
+                                    .and_then(|metas| metas.get(&pending_id).copied());
+                                (mailbox, meta)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            // Sent with its timer or not yet: bare, it would
+                            // expire here and stay with the friend. The queued
+                            // row goes out with the next flush.
+                            let Some(frames) = chat_row_frames(
+                                &ed25519_secret_key,
+                                &peer_pubkey,
+                                sender.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2),
+                                &message,
+                                row_meta,
+                                mailbox_id,
+                                (ttl_secs > 0).then_some(ttl_secs),
+                            ) else {
+                                debug!("Chat {pending_id} stays queued: a frame for it could not be sealed");
+                                schedule_chat_flush(state, friend_eh, CHAT_RETRY_AFTER);
+                                let _ = tx.send(Err(format!("ChatAlreadyQueued:{pending_id}")));
+                                return;
+                            };
                             match try_send_frames_together(&sender.tx, frames) {
                                 Ok(()) => {
                                     match mark_outbound_chat_delivered(db.clone(), hash_hex.clone(), pending_id).await
@@ -6334,6 +6317,8 @@ async fn handle_command_inner(
                                                     "direction": "sent",
                                                     "timestamp": chrono::Utc::now().timestamp(),
                                                     "expires_at": expires_at,
+                                                    "msg_id": row_meta.map(|(msg_id, _)| hex::encode(msg_id)),
+                                                    "reply_to": reply_to.map(hex::encode),
                                                 }),
                                             );
                                             let _ = tx.send(Ok(()));
@@ -6371,6 +6356,7 @@ async fn handle_command_inner(
                         queued_hash,
                         message.clone(),
                         settings.chat_disappear_secs_for(&friend_eh),
+                        reply_to,
                     )
                     .await
                     {
@@ -6665,23 +6651,19 @@ async fn handle_command_inner(
             .await;
         }
 
-        NetworkCommand::SendChatReadReceipt {
-            ember_hash: friend_eh,
-            body_hash,
-        } => {
+        NetworkCommand::SendChatReadReceipt { ember_hash: friend_eh } => {
             if !settings.read_receipts_with(&friend_eh)
                 || !friend_hashes.read().await.contains(&friend_eh)
             {
                 return;
             }
-            let _ = send_encrypted_chat_ext(
-                &state.ember_sessions,
-                &ed25519_secret_key,
-                friend_eh,
-                ed2k::messages::EMBER_EXT_CHAT_READ,
-                &body_hash,
-            )
-            .await;
+            flush_pending_read_receipt(db, &state.ember_sessions, &ed25519_secret_key, friend_eh).await;
+        }
+
+        NetworkCommand::FlushChatSignals { ember_hash: friend_eh } => {
+            if settings.chat_allowed_with(&friend_eh) && friend_hashes.read().await.contains(&friend_eh) {
+                flush_chat_signals(db, &state.ember_sessions, &ed25519_secret_key, friend_eh).await;
+            }
         }
 
         NetworkCommand::CancelBrowseFriend {
@@ -7078,61 +7060,33 @@ async fn handle_command_inner(
         NetworkCommand::RetractFriendRequest {
             ember_hash: retract_hash,
         } => {
-            // The queued row is the authority on whether a withdrawal is owed
-            // and where the peer was last seen. `remove_friend` wrote it in the
-            // same transaction that deleted the friend, so by the time this
-            // runs the address here is the only copy left.
-            let db_lookup = db.clone();
-            let queued =
-                tokio::task::spawn_blocking(move || db_lookup.pending_friend_request_retractions())
-                    .await
-                    .ok()
-                    .and_then(|rows| rows.ok())
-                    .and_then(|rows| {
-                        rows.into_iter()
-                            .find(|(hash, ..)| hash == &hex::encode(retract_hash))
-                    });
-            let Some((hash_hex, last_ip, last_port)) = queued else {
-                debug!(
-                    "No friend-request withdrawal owed to {}",
-                    hex::encode(retract_hash)
-                );
-                return;
-            };
-
-            let stored = last_ip
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .filter(|_| last_port > 0)
-                .map(|ip| std::net::SocketAddr::new(ip, last_port));
-            // A dedicated dial even when a session to them is still listed.
-            // Handing the packet to that session's writer queue only proves the
-            // queue accepted it, and removal revokes those sockets in the same
-            // breath — so the one moment the shortcut applies is the moment the
-            // write is least likely to reach the wire, and clearing the row on
-            // the strength of it would lose the withdrawal for good. The courier
-            // writes and flushes before anything is cleared.
-            //
-            // Same delivery path the retry sweep uses, so cancelling gets the
-            // rendezvous fallback too rather than only the stored address. The
-            // row stays queued if this attempt fails.
-            tokio::spawn(crate::network::deliver_friend_request_verdict(
+            deliver_owed_verdict(
                 crate::network::FriendRequestVerdict::Withdraw,
-                db.clone(),
-                settings.rendezvous_url.clone(),
-                hash_hex,
                 retract_hash,
-                stored,
-                state.user_hash,
+                db,
+                state,
+                settings,
                 ember_hash,
-                settings.nickname.clone(),
-                crate::network::ed2k::messages::hello_client_id(),
-                advertised_tcp_port(state),
-                advertised_udp_port(state),
-                settings.friend_session_encryption,
                 ed25519_pubkey,
                 ed25519_secret_key,
-            ));
+            )
+            .await;
+        }
+
+        NetworkCommand::NotifyFriendRemoved {
+            ember_hash: removed_hash,
+        } => {
+            deliver_owed_verdict(
+                crate::network::FriendRequestVerdict::Remove,
+                removed_hash,
+                db,
+                state,
+                settings,
+                ember_hash,
+                ed25519_pubkey,
+                ed25519_secret_key,
+            )
+            .await;
         }
 
         NetworkCommand::FindFriendAndConnect {

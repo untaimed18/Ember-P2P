@@ -57,73 +57,22 @@ the Windows installer and MSI; the AppImage under
 
 ## 3. Friends
 
-Friends has been marked BETA since 1.7.2. Both requests from testing then,
-offers that wait for the friend and an Away status, shipped in 1.7.5. What is
-left before the badge comes off follows the path Channels took
-(`archived-plans/post-1.7.2.md`, "Channels: before the BETA badge comes off"):
-settle the formats, write them down and test on real machines; ship one
-release with the formats frozen and the badge still on; and remove it in the
-next if that one needs no format change. The badge is in `Sidebar.svelte`, the
-Friends page's header and the website's features card.
+Friends has been marked BETA since 1.7.2. It follows the path Channels took
+(`archived-plans/post-1.7.2.md`, "Channels: before the BETA badge comes off").
+1.8.2 did the code and the writing: a message id on every chat message
+(`EMBER_EXT_CHAT_META`), replies, edits and reactions, read receipts by id,
+a removal notice (`EMBER_EXT_FRIEND_REMOVED`), the Rendezvous server's
+warning when one identity runs on two devices, the forward secrecy decision,
+and the formats frozen in [friends-format.md](friends-format.md). Left:
 
-**Before the badge comes off:**
-
-- **A chat message with an id of its own.** `OP_EMBER_CHAT_MSG` carries the
-  text and nothing else, so what was added since rides in frames of its own:
-  the disappearing timer (`EMBER_EXT_CHAT_EXPIRE`) and read receipts
-  (`EMBER_EXT_CHAT_READ`) name a message by its body hash, and only a
-  message also left in the mailbox gets an id, sent ahead of it
-  (`EMBER_EXT_CHAT_ID`). Two identical messages cannot be told apart, and an
-  edit, a reply or a reaction has nothing stable to name.
-  Define a structured message as an `OP_EMBER_EXT` sub-type (an id, flags,
-  and optional fields a reader skips when it does not know them), send it
-  beside the old message during a transition so older builds still read the
-  conversation, and keep the first that arrives under an id. This is what
-  Channels' second chat message version was for. *Tests:* both forms under
-  one id store one message; an older reader still shows it; unknown fields
-  are skipped.
-- **Decide forward secrecy before the formats freeze.** Chat bodies are
-  sealed under a key from a static X25519 exchange between the two identity
-  keys (`network/ember/crypto.rs`), and mailbox messages wait up to a week on
-  the Rendezvous server under it. A ratchet need not hold up the badge, but
-  the decision belongs in the spec below, with the way to one later: a new
-  `CHAT_ENVELOPE_VERSION`, announced through `EMBER_EXT_FEATURES`.
-- **A short format spec,** `docs/friends-format.md`, as `channels-format.md`
-  is for Channels: the Ember opcodes `0xF0` to `0xFD`; every `OP_EMBER_EXT`
-  sub-type (`0x01` to `0x17`), its body and what an older build does with it;
-  the chat envelope version and key contexts; Friend Codes (`ember2:`,
-  `ember3:`); the presence capabilities and the chat mailbox;
-  `ATTACH_VERSION` and the browse formats (`EBR1`, `EBR2`); and what is
-  frozen. `OP_EMBER_EXT` took the last free opcode, so every addition from
-  here is a sub-type, and a retired one is never reused.
-- **Test across real machines.** A Friends section for the release
-  checklist, run on three or more machines, at least one not reachable from
-  outside: add by Friend Code and by request, then accept, decline, withdraw
-  and block; chat with the friend online, offline (the mailbox) and coming
-  back; disappearing messages on both ends; files that wait a day and outlast
-  a restart; browsing and *Search all files*; a friends-only file through the
-  secure slot grant; status and Away; and a backup restored on another
-  machine. The check of friend meets on real restricted NATs below goes with
-  it.
-
-**Gaps to close with it:**
-
-- **Tell a friend when you remove them.** Removing someone deletes the chat
-  here and warns "you may stay on their list"; their side goes on queueing
-  and mailboxing messages for someone who will never take them. A removal
-  sub-type on the session, or left in the mailbox while they are offline,
-  would let them mark the friendship one-sided and stop sending. Decide what
-  they are shown.
-- **Warn when one identity is online on two devices.** Nothing notices it,
-  and with emberd a desktop backup restored on a server, beside a desktop
-  still running, is an easy mistake: friends' sessions and messages then
-  split between the two. Registration is signed by the identity key, so the
-  Rendezvous server could notice one key registering from two addresses and
-  say so in its answer, for Ember to warn on both. Using one identity on
-  several devices on purpose, which issue #174 asks for in another form, is
-  not a beta item.
-- **Replies, reactions and edits** in friend chat, as channel messages have
-  them. Each needs the message id above.
+- **Run [friends-checklist.md](friends-checklist.md) on real machines,**
+  three or more, one of them unreachable. It takes in the check of friend
+  meets on real restricted NATs.
+- **Ship 1.8.2 with the formats frozen and the badge still on.** Remove the
+  badge in the next release if that one needs no format change: in
+  `Sidebar.svelte`, the Friends page's header and the website's features
+  card. The Rendezvous server update for the two-device warning has to be
+  deployed for it to show; clients work against either.
 
 **Known limits, not blockers:**
 
@@ -133,15 +82,12 @@ Friends page's header and the website's features card.
 - There is no fingerprint to compare. The Friend Code is already handed over
   outside Ember, which is the check that matters; a short code both sides can
   read aloud would only add to it.
-
-**Also open:**
-
-- **Check friend meets on real restricted NATs.** 1.7.6 resends the first
-  handshake message and carries the Noise key in the meet. Tests replay the
-  failure, but no meet has run between two real restricted NATs. Compare
-  `ember_dht_friend_meets` with `ember_dht_friend_meets_converted` in
-  Diagnostics; conversions should be close to meets for friends not behind a
-  symmetric NAT.
+- Mailbox messages have no forward secrecy (see
+  [friends-format.md](friends-format.md), "Forward secrecy, decided"), and
+  edits and reactions to a friend who is offline wait for their next session
+  rather than go through the mailbox.
+- Using one identity on several devices on purpose, which issue #174 asks
+  for in another form; 1.8.2 warns when it happens by accident.
 
 ## 4. The Ember network
 

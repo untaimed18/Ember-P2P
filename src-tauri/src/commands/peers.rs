@@ -306,6 +306,11 @@ pub struct FriendInfo {
     pub last_port: u16,
     pub last_seen: i64,
     pub mutual: bool,
+    /// They removed us and have not added us back. Our row is one-sided
+    /// until they do.
+    pub removed_you: bool,
+    /// Their Ember last said it reads replies, edits and reactions.
+    pub chat_v2: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -568,6 +573,13 @@ pub async fn remove_friend(
                 "Friend-request withdrawal deferred to the retry sweep (channel full): {e}"
             );
         }
+    } else if let Err(e) = state
+        .network_tx
+        .try_send(NetworkCommand::NotifyFriendRemoved { ember_hash: hash })
+    {
+        // A mutual friend is told instead; nothing is owed to anyone else,
+        // which the network task finds for itself.
+        tracing::debug!("Removal notice deferred to the retry sweep (channel full): {e}");
     }
 
     tear_down_friend(&state, hash).await?;
@@ -760,10 +772,12 @@ pub async fn update_friend_nickname(
 #[ember_macros::command]
 pub async fn get_friends(state: crate::host::State<'_, AppState>) -> Result<Vec<FriendInfo>, String> {
     let db = state.db.clone();
-    let rows = tokio::task::spawn_blocking(move || db.get_friends_full())
-        .await
-        .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("peers_failed_load_friends", "Failed to load friends", e))?;
+    let (rows, removed_you, chat_v2) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((db.get_friends_full()?, db.friends_removed_us()?, db.chat_v2_friends()?))
+    })
+    .await
+    .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+    .map_err(|e| coded_ctx("peers_failed_load_friends", "Failed to load friends", e))?;
 
     Ok(rows
         .into_iter()
@@ -780,6 +794,8 @@ pub async fn get_friends(state: crate::host::State<'_, AppState>) -> Result<Vec<
                 self_name,
             )| {
                 FriendInfo {
+                    removed_you: removed_you.contains(&user_hash),
+                    chat_v2: chat_v2.contains(&user_hash),
                     user_hash,
                     nickname,
                     alias,
@@ -860,6 +876,65 @@ pub struct ChatMessageInfo {
     /// When this disappearing message is deleted, in Unix seconds, once its
     /// timer has started; `None` otherwise.
     pub expires_at: Option<i64>,
+    /// The message id, hex: what a reply, an edit or a reaction names. Every
+    /// sent message has one; a received one has one when the friend's Ember
+    /// sent it.
+    pub msg_id: Option<String>,
+    /// The id of the message this one answers, hex.
+    pub reply_to: Option<String>,
+    /// When it was last edited, in Unix seconds.
+    pub edited_at: Option<i64>,
+    /// Our reaction and the friend's, as codes from 1 to 20.
+    pub my_reaction: Option<u8>,
+    pub their_reaction: Option<u8>,
+}
+
+impl From<crate::storage::database::FriendChatRow> for ChatMessageInfo {
+    fn from(row: crate::storage::database::FriendChatRow) -> Self {
+        Self {
+            id: row.id,
+            direction: row.direction,
+            message: row.message,
+            timestamp: row.timestamp,
+            read: row.read,
+            delivery: delivery_label(row.delivery),
+            seen: row.seen,
+            expires_at: row.expires_at,
+            msg_id: row.msg_id,
+            reply_to: row.reply_to,
+            edited_at: row.edited_at,
+            my_reaction: row.my_reaction,
+            their_reaction: row.their_reaction,
+        }
+    }
+}
+
+/// How long after sending a message we may edit it, as in channels.
+const CHAT_EDIT_WINDOW_SECS: i64 = crate::network::ember::channel::CHANNEL_EDIT_WINDOW_SECS;
+
+/// Refuse what goes to a friend who removed us: they take none of it. The
+/// conversation stays readable here.
+pub(crate) async fn refuse_if_removed_you(state: &AppState, friend_hex: &str) -> Result<(), String> {
+    let db = state.db.clone();
+    let removed = tokio::task::spawn_blocking(move || db.friends_removed_us())
+        .await
+        .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+        .map_err(|e| coded_ctx("peers_failed_load_friends", "Failed to load friends", e))?;
+    if removed.contains(friend_hex) {
+        return Err(coded(
+            "peers_friend_removed_you",
+            "They removed you as a friend, so nothing more can be sent to them",
+        ));
+    }
+    Ok(())
+}
+
+/// A message id as the UI names it, hex, back to bytes.
+fn parse_chat_msg_id(hex_id: &str) -> Result<[u8; 16], String> {
+    let mut out = [0u8; 16];
+    hex::decode_to_slice(hex_id.trim(), &mut out)
+        .map_err(|_| coded("peers_chat_message_unknown", "That message is not in this conversation"))?;
+    Ok(out)
 }
 
 /// A disappearing message whose timer just started.
@@ -935,6 +1010,8 @@ pub async fn send_chat_message(
     state: crate::host::State<'_, AppState>,
     user_hash_hex: String,
     message: String,
+    // The message this one answers, by its message id (hex).
+    reply_to: Option<String>,
 ) -> Result<ChatSendResult, String> {
     if message.is_empty() || message.len() > 4096 {
         return Err(coded(
@@ -962,6 +1039,29 @@ pub async fn send_chat_message(
     if !state.friend_hashes.read().await.contains(&hash) {
         return Err(coded("peers_not_friend", "Can only chat with friends"));
     }
+    refuse_if_removed_you(&state, &canonical).await?;
+    // A reply names a message of this conversation, either way.
+    let reply_to = match reply_to.filter(|id| !id.trim().is_empty()) {
+        None => None,
+        Some(hex_id) => {
+            let parent = parse_chat_msg_id(&hex_id)?;
+            let db = state.db.clone();
+            let friend = canonical.clone();
+            let known = tokio::task::spawn_blocking(move || {
+                Ok::<_, anyhow::Error>(
+                    db.chat_row_by_msg_id(&friend, &parent, "received")?.is_some()
+                        || db.chat_row_by_msg_id(&friend, &parent, "sent")?.is_some(),
+                )
+            })
+            .await
+            .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+            .map_err(|e| coded_ctx("peers_failed_load_messages", "Failed to load messages", e))?;
+            if !known {
+                return Err(coded("peers_chat_message_unknown", "That message is not in this conversation"));
+            }
+            Some(parent)
+        }
+    };
     // Refuse before anything goes over the wire. The database rejects the write
     // while chat is locked, but the network path runs first and independently:
     // the message would reach the friend, this command would report it
@@ -986,6 +1086,7 @@ pub async fn send_chat_message(
         NetworkCommand::SendChatMessage {
             ember_hash: hash,
             message: cleaned.clone(),
+            reply_to,
             tx,
         },
     )
@@ -994,6 +1095,7 @@ pub async fn send_chat_message(
         Ok(()) => Ok(ChatSendResult {
             delivery: "delivered".to_string(),
             id: None,
+            msg_id: None,
         }),
         // The network task persisted the message before attempting its live
         // writer handoff. Avoid inserting a second identical outbox row.
@@ -1011,6 +1113,7 @@ pub async fn send_chat_message(
             Ok(ChatSendResult {
                 delivery: "queued".to_string(),
                 id,
+                msg_id: queued_msg_id(&state, &canonical, id).await,
             })
         }
         Err(reason) if chat_failure_is_permanent(&reason) => Err(code_permanent_chat_failure(reason)),
@@ -1024,12 +1127,13 @@ pub async fn send_chat_message(
             let friend_hex = canonical.clone();
             let ttl_secs = state.config.read().await.settings.chat_disappear_secs_for(&hash);
             let queued_id = tokio::task::spawn_blocking(move || {
-                db.insert_chat_message_ttl(
+                db.insert_chat_message_meta(
                     &friend_hex,
                     "sent",
                     &cleaned,
                     crate::storage::database::CHAT_QUEUED,
                     ttl_secs,
+                    crate::storage::database::ChatRowMeta { msg_id: None, reply_to },
                 )
             })
             .await
@@ -1039,6 +1143,7 @@ pub async fn send_chat_message(
             Ok(ChatSendResult {
                 delivery: "queued".to_string(),
                 id: Some(queued_id),
+                msg_id: queued_msg_id(&state, &canonical, Some(queued_id)).await,
             })
         }
     }
@@ -1077,6 +1182,22 @@ pub struct ChatSendResult {
     /// Durable chat row id for queued sends. Lets the frontend reconcile a
     /// delivery event that races the optimistic queued bubble.
     pub id: Option<i64>,
+    /// The queued message's id, hex, so the bubble can be replied to, edited
+    /// or reacted to before a reload.
+    pub msg_id: Option<String>,
+}
+
+/// The message id of row `id`, for a queued send's result.
+async fn queued_msg_id(state: &AppState, friend_hex: &str, id: Option<i64>) -> Option<String> {
+    let id = id?;
+    let db = state.db.clone();
+    let friend = friend_hex.to_string();
+    tokio::task::spawn_blocking(move || db.chat_row_meta(&friend, &[id]))
+        .await
+        .ok()?
+        .ok()?
+        .get(&id)
+        .map(|(msg_id, _)| hex::encode(msg_id))
 }
 
 /// Whether a chat send failure is worth retrying later.
@@ -1154,19 +1275,148 @@ pub async fn get_chat_messages(
             .await
             .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
             .map_err(|e| coded_ctx("peers_failed_load_messages", "Failed to load messages", e))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ChatMessageInfo {
-            id: row.id,
-            direction: row.direction,
-            message: row.message,
-            timestamp: row.timestamp,
-            read: row.read,
-            delivery: delivery_label(row.delivery),
-            seen: row.seen,
-            expires_at: row.expires_at,
+    Ok(rows.into_iter().map(ChatMessageInfo::from).collect())
+}
+
+/// The message of this conversation with message id `msg_id`, either way,
+/// for the quote above a reply whose message is not loaded. `None` once it
+/// is gone.
+#[ember_macros::command]
+pub async fn get_chat_reply_target(
+    state: crate::host::State<'_, AppState>,
+    friend_hash: String,
+    msg_id: String,
+) -> Result<Option<ChatMessageInfo>, String> {
+    let friend_hash = friend_hash.to_lowercase();
+    let eh = parse_user_hash(&friend_hash)?;
+    if !state.friend_hashes.read().await.contains(&eh) {
+        return Err(coded("peers_not_friend", "Can only load chat for friends"));
+    }
+    let target = parse_chat_msg_id(&msg_id)?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let row = match db.chat_row_by_msg_id(&friend_hash, &target, "received")? {
+            Some(found) => Some(found),
+            None => db.chat_row_by_msg_id(&friend_hash, &target, "sent")?,
+        };
+        Ok::<_, anyhow::Error>(match row {
+            Some((id, _)) => db.chat_row(&friend_hash, id)?.map(ChatMessageInfo::from),
+            None => None,
         })
-        .collect())
+    })
+    .await
+    .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+    .map_err(|e| coded_ctx("peers_failed_load_messages", "Failed to load messages", e))
+}
+
+/// Change the text of a message we sent, within [`CHAT_EDIT_WINDOW_SECS`] of
+/// sending it, for a friend whose Ember shows edits. The friend hears of it
+/// now, or when they are next online.
+#[ember_macros::command]
+pub async fn edit_chat_message(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    user_hash_hex: String,
+    id: i64,
+    message: String,
+) -> Result<(), String> {
+    if message.is_empty() || message.len() > 4096 {
+        return Err(coded("peers_message_size_invalid", "Message must be between 1 and 4096 bytes"));
+    }
+    let cleaned = crate::security::sanitize_chat_text(&message);
+    if cleaned.trim().is_empty() {
+        return Err(coded("peers_message_empty_after_sanitisation", "Message is empty after sanitisation"));
+    }
+    let canonical = user_hash_hex.to_lowercase();
+    let hash = parse_user_hash(&canonical)?;
+    if !state.friend_hashes.read().await.contains(&hash) {
+        return Err(coded("peers_not_friend", "Can only chat with friends"));
+    }
+    refuse_if_removed_you(&state, &canonical).await?;
+    let db = state.db.clone();
+    let friend = canonical.clone();
+    let text = cleaned.clone();
+    let now = chrono::Utc::now().timestamp();
+    tokio::task::spawn_blocking(move || {
+        if db.chat_locked() {
+            return Ok(Err(coded("peers_chat_locked", "Chat history is locked")));
+        }
+        if !db.chat_v2_friends()?.contains(&friend) {
+            return Ok(Err(coded("peers_chat_v2_unsupported", "Their Ember cannot show edits")));
+        }
+        let Some(row) = db.chat_row(&friend, id)? else {
+            return Ok(Err(coded("peers_chat_message_unknown", "That message is not in this conversation")));
+        };
+        if row.direction != "sent" || row.msg_id.is_none() {
+            return Ok(Err(coded("peers_chat_edit_not_yours", "Only a message you sent can be edited")));
+        }
+        if now.saturating_sub(row.timestamp) > CHAT_EDIT_WINDOW_SECS {
+            return Ok(Err(coded(
+                "peers_chat_edit_window_closed",
+                "A message can be edited only for 15 minutes after it is sent",
+            )));
+        }
+        db.edit_chat_message(&friend, id, &text, now)?;
+        db.owe_chat_signal(&friend, crate::network::ed2k::messages::EMBER_EXT_CHAT_EDIT, id)?;
+        Ok::<_, anyhow::Error>(Ok(()))
+    })
+    .await
+    .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+    .map_err(|e| coded_ctx("peers_failed_edit_message", "Failed to edit the message", e))??;
+    let _ = state.network_tx.try_send(NetworkCommand::FlushChatSignals { ember_hash: hash });
+    let _ = app.emit(
+        "ember:chat-edited",
+        serde_json::json!({ "user_hash": canonical, "id": id, "message": cleaned, "edited_at": now }),
+    );
+    Ok(())
+}
+
+/// React to a message the friend sent, replacing our reaction before; 0
+/// withdraws it. For a friend whose Ember shows reactions; they hear of it
+/// now, or when they are next online.
+#[ember_macros::command]
+pub async fn set_chat_reaction(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    user_hash_hex: String,
+    id: i64,
+    reaction: u8,
+) -> Result<(), String> {
+    if reaction > crate::network::ember::channel::REACTION_CURATED_MAX {
+        return Err(coded("peers_chat_reaction_invalid", "That reaction is not one Ember offers"));
+    }
+    let canonical = user_hash_hex.to_lowercase();
+    let hash = parse_user_hash(&canonical)?;
+    if !state.friend_hashes.read().await.contains(&hash) {
+        return Err(coded("peers_not_friend", "Can only chat with friends"));
+    }
+    refuse_if_removed_you(&state, &canonical).await?;
+    let db = state.db.clone();
+    let friend = canonical.clone();
+    let now = chrono::Utc::now().timestamp();
+    let (mine, theirs) = tokio::task::spawn_blocking(move || {
+        if !db.chat_v2_friends()?.contains(&friend) {
+            return Ok(Err(coded("peers_chat_v2_unsupported", "Their Ember cannot show reactions")));
+        }
+        let Some(row) = db.chat_row(&friend, id)? else {
+            return Ok(Err(coded("peers_chat_message_unknown", "That message is not in this conversation")));
+        };
+        if row.direction != "received" || row.msg_id.is_none() {
+            return Ok(Err(coded("peers_chat_reaction_own", "You can react only to their messages")));
+        }
+        db.set_chat_reaction(id, true, reaction, now)?;
+        db.owe_chat_signal(&friend, crate::network::ed2k::messages::EMBER_EXT_CHAT_REACT, id)?;
+        Ok::<_, anyhow::Error>(Ok(db.chat_reactions(&[id])?.get(&id).copied().unwrap_or_default()))
+    })
+    .await
+    .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+    .map_err(|e| coded_ctx("peers_failed_react", "Failed to set the reaction", e))??;
+    let _ = state.network_tx.try_send(NetworkCommand::FlushChatSignals { ember_hash: hash });
+    let _ = app.emit(
+        "ember:chat-reactions",
+        serde_json::json!({ "user_hash": canonical, "id": id, "mine": mine, "theirs": theirs }),
+    );
+    Ok(())
 }
 
 /// Offer one of our shared files to a friend.
@@ -1228,25 +1478,7 @@ pub async fn mark_messages_read(
         cfg.settings.read_receipts_with(&eh)
     };
     if send_receipt {
-        let db_hash = state.db.clone();
-        let hash_for_receipt = friend_hash;
-        if let Ok(Ok(Some(body_hex))) =
-            tokio::task::spawn_blocking(move || db_hash.latest_read_received_hash(&hash_for_receipt))
-                .await
-        {
-            if let Ok(bytes) = hex::decode(&body_hex) {
-                if let Ok(body_hash) = <[u8; 16]>::try_from(bytes.as_slice()) {
-                    let _ = bounded_send(
-                        &state.network_tx,
-                        NetworkCommand::SendChatReadReceipt {
-                            ember_hash: eh,
-                            body_hash,
-                        },
-                    )
-                    .await;
-                }
-            }
-        }
+        let _ = bounded_send(&state.network_tx, NetworkCommand::SendChatReadReceipt { ember_hash: eh }).await;
     }
     Ok(started
         .into_iter()

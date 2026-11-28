@@ -1352,6 +1352,10 @@ pub(super) async fn handle_upload_event(
         | UploadEventKind::EmberFriendStatus { .. }
         | UploadEventKind::EmberChatRead { .. }
         | UploadEventKind::EmberChatExpire { .. }
+        | UploadEventKind::EmberChatEdit { .. }
+        | UploadEventKind::EmberChatReaction { .. }
+        | UploadEventKind::EmberFriendFeatures { .. }
+        | UploadEventKind::EmberFriendRemoved { .. }
         | UploadEventKind::EmberBrowseRequest { .. }
         | UploadEventKind::EmberBrowseResponse { .. }
         | UploadEventKind::EmberBrowseScope { .. }

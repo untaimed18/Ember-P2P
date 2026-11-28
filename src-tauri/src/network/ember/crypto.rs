@@ -577,18 +577,46 @@ pub fn encrypt_chat_read(
     encrypt_chat_for_peer(our_ed25519_seed, peer_ed25519_pubkey, body_hash)
 }
 
-/// Decrypt a read-receipt watermark. `None` if the envelope is not ours or
-/// the plaintext is not exactly [`CHAT_BODY_HASH_LEN`] bytes.
+/// Largest read-receipt envelope decrypted: a body hash, and for a friend
+/// whose Ember reads message ids the message's id after it.
+pub const MAX_CHAT_READ_WIRE_LEN: usize = CHAT_ENVELOPE_OVERHEAD + CHAT_BODY_HASH_LEN + CHAT_MESSAGE_ID_LEN;
+
+/// [`encrypt_chat_read`] for a friend whose Ember reads message ids: the
+/// line's id after its hash, which no other line shares. A build that
+/// predates ids refuses the longer receipt, so it goes only to one that
+/// announced `EMBER_FEATURE_CHAT_V2`.
+pub fn encrypt_chat_read_with_id(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    body_hash: &[u8; CHAT_BODY_HASH_LEN],
+    msg_id: &[u8; CHAT_MESSAGE_ID_LEN],
+) -> Option<Vec<u8>> {
+    let mut plain = Vec::with_capacity(CHAT_BODY_HASH_LEN + CHAT_MESSAGE_ID_LEN);
+    plain.extend_from_slice(body_hash);
+    plain.extend_from_slice(msg_id);
+    encrypt_chat_for_peer(our_ed25519_seed, peer_ed25519_pubkey, &plain)
+}
+
+/// Decrypt a read-receipt watermark: the body hash, and the message id when
+/// the friend's Ember sent one. `None` if the envelope is not ours or the
+/// plaintext is neither length.
 pub fn decrypt_chat_read(
     our_ed25519_seed: &[u8; 32],
     peer_ed25519_pubkey: &[u8; 32],
     envelope: &[u8],
-) -> Option<[u8; CHAT_BODY_HASH_LEN]> {
-    if envelope.len() > MAX_CHAT_SIGNAL_WIRE_LEN {
+) -> Option<([u8; CHAT_BODY_HASH_LEN], Option<[u8; CHAT_MESSAGE_ID_LEN]>)> {
+    if envelope.len() > MAX_CHAT_READ_WIRE_LEN {
         return None;
     }
     let plain = decrypt_chat_from_peer(our_ed25519_seed, peer_ed25519_pubkey, envelope)?;
-    plain.try_into().ok()
+    match plain.len() {
+        CHAT_BODY_HASH_LEN => Some((plain.try_into().ok()?, None)),
+        len if len == CHAT_BODY_HASH_LEN + CHAT_MESSAGE_ID_LEN => Some((
+            plain[..CHAT_BODY_HASH_LEN].try_into().ok()?,
+            Some(plain[CHAT_BODY_HASH_LEN..].try_into().ok()?),
+        )),
+        _ => None,
+    }
 }
 
 /// Marks the plaintext as a status, so the envelope cannot be taken for any
@@ -726,6 +754,10 @@ const CHAT_MAILBOX_MAGIC: &[u8; 4] = b"MBX1";
 const CHAT_MAILBOX_KIND_MESSAGE: u8 = 1;
 const CHAT_MAILBOX_KIND_RECEIPT: u8 = 2;
 const CHAT_MAILBOX_KIND_DECLINE: u8 = 3;
+/// A message that answers another: `msg_id || ttl || reply_to || text`.
+/// Left only for a friend whose Ember reads message ids; one that predates
+/// them finds the kind unknown.
+const CHAT_MAILBOX_KIND_REPLY: u8 = 4;
 /// `magic(4) || box(32) || kind(1) || body_len(2)`, before the body.
 const CHAT_MAILBOX_HEADER_LEN: usize = 4 + 32 + 1 + 2;
 const CHAT_ID_MAGIC: &[u8; 4] = b"CID1";
@@ -773,10 +805,12 @@ pub fn derive_room_dm_mailbox_box(
 /// What a sealed mailbox entry carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailboxPayload {
-    /// A chat message, with the sender's disappearing timer (0 for none).
+    /// A chat message, with the sender's disappearing timer (0 for none) and
+    /// the message it answers, if any.
     Message {
         msg_id: [u8; CHAT_MESSAGE_ID_LEN],
         ttl_secs: u32,
+        reply_to: Option<[u8; CHAT_MESSAGE_ID_LEN]>,
         text: String,
     },
     /// The messages the sender of this receipt has collected.
@@ -804,16 +838,25 @@ pub fn seal_mailbox_payload(
         MailboxPayload::Message {
             msg_id,
             ttl_secs,
+            reply_to,
             text,
         } => {
             if text.len() > MAX_MAILBOX_TEXT_LEN {
                 return None;
             }
-            let mut body = Vec::with_capacity(CHAT_MESSAGE_ID_LEN + 4 + text.len());
+            let mut body = Vec::with_capacity(2 * CHAT_MESSAGE_ID_LEN + 4 + text.len());
             body.extend_from_slice(msg_id);
             body.extend_from_slice(&ttl_secs.to_le_bytes());
+            if let Some(parent) = reply_to {
+                body.extend_from_slice(parent);
+            }
             body.extend_from_slice(text.as_bytes());
-            (CHAT_MAILBOX_KIND_MESSAGE, body)
+            let kind = if reply_to.is_some() {
+                CHAT_MAILBOX_KIND_REPLY
+            } else {
+                CHAT_MAILBOX_KIND_MESSAGE
+            };
+            (kind, body)
         }
         MailboxPayload::Receipt { msg_ids } => {
             if msg_ids.is_empty() || msg_ids.len() > MAX_MAILBOX_RECEIPT_IDS {
@@ -859,19 +902,28 @@ pub fn open_mailbox_payload(
     let body_len = usize::from(u16::from_le_bytes([plain[37], plain[38]]));
     let body = plain.get(CHAT_MAILBOX_HEADER_LEN..CHAT_MAILBOX_HEADER_LEN + body_len)?;
     match kind {
-        CHAT_MAILBOX_KIND_MESSAGE => {
-            if body.len() < CHAT_MESSAGE_ID_LEN + 4 {
+        CHAT_MAILBOX_KIND_MESSAGE | CHAT_MAILBOX_KIND_REPLY => {
+            let text_at = if kind == CHAT_MAILBOX_KIND_REPLY {
+                2 * CHAT_MESSAGE_ID_LEN + 4
+            } else {
+                CHAT_MESSAGE_ID_LEN + 4
+            };
+            if body.len() < text_at {
                 return None;
             }
             let msg_id: [u8; CHAT_MESSAGE_ID_LEN] = body[..CHAT_MESSAGE_ID_LEN].try_into().ok()?;
             let ttl_secs = u32::from_le_bytes(body[16..20].try_into().ok()?);
-            let text = std::str::from_utf8(&body[20..]).ok()?;
+            let reply_to = (kind == CHAT_MAILBOX_KIND_REPLY)
+                .then(|| body[20..36].try_into().ok())
+                .flatten();
+            let text = std::str::from_utf8(&body[text_at..]).ok()?;
             if text.len() > MAX_MAILBOX_TEXT_LEN {
                 return None;
             }
             Some(MailboxPayload::Message {
                 msg_id,
                 ttl_secs,
+                reply_to,
                 text: text.to_string(),
             })
         }
@@ -918,6 +970,176 @@ pub fn decrypt_chat_id(
         return None;
     }
     plain[4..].try_into().ok()
+}
+
+// --- Structured friend chat (`EMBER_FEATURE_CHAT_V2`) -------------------
+//
+// `OP_EMBER_CHAT_MSG` carries the text and nothing else, which every build
+// reads. What a message is beyond its text goes in an `EMBER_EXT_CHAT_META`
+// frame just ahead of it, which builds before this one ignore: its id, the
+// message it answers, and the sender's disappearing timer. Edits and
+// reactions name a message by that id. Each is sealed under the chat key with
+// a magic of its own, so no envelope can be taken for another.
+
+const CHAT_META_MAGIC: &[u8; 4] = b"CMT1";
+/// Field: the id of the message this one answers (16 bytes).
+const CHAT_META_TAG_REPLY: u8 = 1;
+/// Field: the sender's disappearing timer, in seconds (4 bytes, LE).
+const CHAT_META_TAG_TTL: u8 = 2;
+/// Largest meta envelope decrypted: room past today's fields for ones a
+/// later build adds, which this one skips.
+pub const MAX_CHAT_META_WIRE_LEN: usize = CHAT_ENVELOPE_OVERHEAD + 4 + CHAT_MESSAGE_ID_LEN + 192;
+
+/// What an `EMBER_EXT_CHAT_META` frame says of the message that follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatMeta {
+    pub msg_id: [u8; CHAT_MESSAGE_ID_LEN],
+    pub reply_to: Option<[u8; CHAT_MESSAGE_ID_LEN]>,
+    /// The sender's timer, when it has one.
+    pub ttl_secs: Option<u32>,
+}
+
+impl ChatMeta {
+    /// The meta an `EMBER_EXT_CHAT_ID` frame stands for: an id alone.
+    pub fn id_only(msg_id: [u8; CHAT_MESSAGE_ID_LEN]) -> Self {
+        Self {
+            msg_id,
+            reply_to: None,
+            ttl_secs: None,
+        }
+    }
+}
+
+/// `magic(4) || msg_id(16)`, then fields of `tag(1) || len(1) || value`. A
+/// reader skips a tag it does not know, so a later build can add fields.
+pub fn encode_chat_meta(meta: &ChatMeta) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + CHAT_MESSAGE_ID_LEN + 2 + CHAT_MESSAGE_ID_LEN + 2 + 4);
+    out.extend_from_slice(CHAT_META_MAGIC);
+    out.extend_from_slice(&meta.msg_id);
+    if let Some(parent) = meta.reply_to {
+        out.extend_from_slice(&[CHAT_META_TAG_REPLY, CHAT_MESSAGE_ID_LEN as u8]);
+        out.extend_from_slice(&parent);
+    }
+    if let Some(ttl) = meta.ttl_secs.filter(|ttl| *ttl > 0) {
+        out.extend_from_slice(&[CHAT_META_TAG_TTL, 4]);
+        out.extend_from_slice(&ttl.to_le_bytes());
+    }
+    out
+}
+
+/// The meta in a decrypted `EMBER_EXT_CHAT_META` plaintext. `None` for one
+/// unmarked or cut short, or whose known field has the wrong length.
+pub fn decode_chat_meta(plain: &[u8]) -> Option<ChatMeta> {
+    let rest = plain.strip_prefix(CHAT_META_MAGIC.as_slice())?;
+    let msg_id: [u8; CHAT_MESSAGE_ID_LEN] = rest.get(..CHAT_MESSAGE_ID_LEN)?.try_into().ok()?;
+    let mut fields = &rest[CHAT_MESSAGE_ID_LEN..];
+    let mut meta = ChatMeta::id_only(msg_id);
+    while !fields.is_empty() {
+        let (&tag, after_tag) = fields.split_first()?;
+        let (&len, after_len) = after_tag.split_first()?;
+        let value = after_len.get(..usize::from(len))?;
+        match tag {
+            CHAT_META_TAG_REPLY => meta.reply_to = Some(value.try_into().ok()?),
+            CHAT_META_TAG_TTL => {
+                meta.ttl_secs = Some(u32::from_le_bytes(value.try_into().ok()?)).filter(|ttl| *ttl > 0);
+            }
+            _ => {}
+        }
+        fields = &after_len[usize::from(len)..];
+    }
+    Some(meta)
+}
+
+pub fn encrypt_chat_meta(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    meta: &ChatMeta,
+) -> Option<Vec<u8>> {
+    encrypt_chat_for_peer(our_ed25519_seed, peer_ed25519_pubkey, &encode_chat_meta(meta))
+}
+
+pub fn decrypt_chat_meta(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    envelope: &[u8],
+) -> Option<ChatMeta> {
+    if envelope.len() > MAX_CHAT_META_WIRE_LEN {
+        return None;
+    }
+    decode_chat_meta(&decrypt_chat_from_peer(our_ed25519_seed, peer_ed25519_pubkey, envelope)?)
+}
+
+const CHAT_EDIT_MAGIC: &[u8; 4] = b"CED1";
+/// Largest edit envelope decrypted: `magic || target || text`, the text no
+/// longer than a message's.
+pub const MAX_CHAT_EDIT_WIRE_LEN: usize = CHAT_ENVELOPE_OVERHEAD + 4 + CHAT_MESSAGE_ID_LEN + MAX_MAILBOX_TEXT_LEN;
+
+/// Seal the new text of a message we sent. `None` for text that is empty or
+/// longer than a message may be.
+pub fn encrypt_chat_edit(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    target: &[u8; CHAT_MESSAGE_ID_LEN],
+    text: &str,
+) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() > MAX_MAILBOX_TEXT_LEN {
+        return None;
+    }
+    let mut plain = Vec::with_capacity(4 + CHAT_MESSAGE_ID_LEN + text.len());
+    plain.extend_from_slice(CHAT_EDIT_MAGIC);
+    plain.extend_from_slice(target);
+    plain.extend_from_slice(text.as_bytes());
+    encrypt_chat_for_peer(our_ed25519_seed, peer_ed25519_pubkey, &plain)
+}
+
+/// The message a friend edited and its new text.
+pub fn decrypt_chat_edit(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    envelope: &[u8],
+) -> Option<([u8; CHAT_MESSAGE_ID_LEN], String)> {
+    if envelope.len() > MAX_CHAT_EDIT_WIRE_LEN {
+        return None;
+    }
+    let plain = decrypt_chat_from_peer(our_ed25519_seed, peer_ed25519_pubkey, envelope)?;
+    let rest = plain.strip_prefix(CHAT_EDIT_MAGIC.as_slice())?;
+    let target: [u8; CHAT_MESSAGE_ID_LEN] = rest.get(..CHAT_MESSAGE_ID_LEN)?.try_into().ok()?;
+    let text = std::str::from_utf8(&rest[CHAT_MESSAGE_ID_LEN..]).ok()?;
+    (!text.is_empty() && text.len() <= MAX_MAILBOX_TEXT_LEN).then(|| (target, text.to_string()))
+}
+
+const CHAT_REACT_MAGIC: &[u8; 4] = b"CRX1";
+/// Largest reaction envelope decrypted: `magic || target || code`, with room
+/// for fields a later build appends, which this one reads past.
+pub const MAX_CHAT_REACT_WIRE_LEN: usize = CHAT_ENVELOPE_OVERHEAD + 4 + CHAT_MESSAGE_ID_LEN + 1 + 32;
+
+/// Seal our reaction to a friend's message: a code, or 0 to withdraw it.
+pub fn encrypt_chat_reaction(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    target: &[u8; CHAT_MESSAGE_ID_LEN],
+    reaction: u8,
+) -> Option<Vec<u8>> {
+    let mut plain = Vec::with_capacity(4 + CHAT_MESSAGE_ID_LEN + 1);
+    plain.extend_from_slice(CHAT_REACT_MAGIC);
+    plain.extend_from_slice(target);
+    plain.push(reaction);
+    encrypt_chat_for_peer(our_ed25519_seed, peer_ed25519_pubkey, &plain)
+}
+
+/// The message a friend reacted to, and the reaction (0 withdrawn).
+pub fn decrypt_chat_reaction(
+    our_ed25519_seed: &[u8; 32],
+    peer_ed25519_pubkey: &[u8; 32],
+    envelope: &[u8],
+) -> Option<([u8; CHAT_MESSAGE_ID_LEN], u8)> {
+    if envelope.len() > MAX_CHAT_REACT_WIRE_LEN {
+        return None;
+    }
+    let plain = decrypt_chat_from_peer(our_ed25519_seed, peer_ed25519_pubkey, envelope)?;
+    let rest = plain.strip_prefix(CHAT_REACT_MAGIC.as_slice())?;
+    let target: [u8; CHAT_MESSAGE_ID_LEN] = rest.get(..CHAT_MESSAGE_ID_LEN)?.try_into().ok()?;
+    Some((target, *rest.get(CHAT_MESSAGE_ID_LEN)?))
 }
 
 /// Decode an inbound `OP_EMBER_CHAT_MSG` payload for display.
@@ -1551,8 +1773,61 @@ mod tests {
         let bob_pub = signing_key_from_bytes(&bob_seed).verifying_key().to_bytes();
         let hash = chat_body_hash("hello there");
         let envelope = encrypt_chat_read(&alice_seed, &bob_pub, &hash).unwrap();
-        assert_eq!(decrypt_chat_read(&bob_seed, &alice_pub, &envelope), Some(hash));
+        assert_eq!(decrypt_chat_read(&bob_seed, &alice_pub, &envelope), Some((hash, None)));
         assert_ne!(chat_body_hash("hello there"), chat_body_hash("hello there!"));
+        let with_id = encrypt_chat_read_with_id(&alice_seed, &bob_pub, &hash, &[7; CHAT_MESSAGE_ID_LEN]).unwrap();
+        assert_eq!(
+            decrypt_chat_read(&bob_seed, &alice_pub, &with_id),
+            Some((hash, Some([7; CHAT_MESSAGE_ID_LEN]))),
+            "a receipt for a friend that reads ids names the line by its id too"
+        );
+        let odd = encrypt_chat_for_peer(&alice_seed, &bob_pub, &[1; 20]).unwrap();
+        assert_eq!(decrypt_chat_read(&bob_seed, &alice_pub, &odd), None, "neither length is no receipt");
+    }
+
+    #[test]
+    fn chat_meta_round_trips_and_skips_fields_it_does_not_know() {
+        let (alice_seed, alice_pub, bob_seed, bob_pub) = mailbox_pair();
+        let meta = ChatMeta {
+            msg_id: [1; CHAT_MESSAGE_ID_LEN],
+            reply_to: Some([2; CHAT_MESSAGE_ID_LEN]),
+            ttl_secs: Some(600),
+        };
+        let sealed = encrypt_chat_meta(&alice_seed, &bob_pub, &meta).unwrap();
+        assert_eq!(decrypt_chat_meta(&bob_seed, &alice_pub, &sealed), Some(meta));
+        let bare = ChatMeta::id_only([3; CHAT_MESSAGE_ID_LEN]);
+        assert_eq!(decode_chat_meta(&encode_chat_meta(&bare)), Some(bare));
+
+        let mut later = encode_chat_meta(&meta);
+        later.extend_from_slice(&[0x7F, 3, 9, 9, 9]);
+        assert_eq!(decode_chat_meta(&later), Some(meta), "a later build's field is read past");
+        let mut short = encode_chat_meta(&bare);
+        short.extend_from_slice(&[CHAT_META_TAG_REPLY, 16, 1, 2]);
+        assert_eq!(decode_chat_meta(&short), None, "a field cut short is no meta");
+        let mut wrong = encode_chat_meta(&bare);
+        wrong.extend_from_slice(&[CHAT_META_TAG_TTL, 2, 1, 2]);
+        assert_eq!(decode_chat_meta(&wrong), None, "a known field of the wrong length is no meta");
+        assert_eq!(decode_chat_meta(b"CID1"), None);
+        let id_frame = encrypt_chat_id(&alice_seed, &bob_pub, &[4; CHAT_MESSAGE_ID_LEN]).unwrap();
+        assert_eq!(decrypt_chat_meta(&bob_seed, &alice_pub, &id_frame), None, "an id frame is not a meta");
+    }
+
+    #[test]
+    fn chat_edits_and_reactions_round_trip_and_stay_apart() {
+        let (alice_seed, alice_pub, bob_seed, bob_pub) = mailbox_pair();
+        let target = [5; CHAT_MESSAGE_ID_LEN];
+        let edit = encrypt_chat_edit(&alice_seed, &bob_pub, &target, "fixed it").unwrap();
+        assert_eq!(decrypt_chat_edit(&bob_seed, &alice_pub, &edit), Some((target, "fixed it".to_string())));
+        assert!(encrypt_chat_edit(&alice_seed, &bob_pub, &target, "").is_none());
+        assert!(encrypt_chat_edit(&alice_seed, &bob_pub, &target, &"x".repeat(MAX_MAILBOX_TEXT_LEN + 1)).is_none());
+        let full = encrypt_chat_edit(&alice_seed, &bob_pub, &target, &"x".repeat(MAX_MAILBOX_TEXT_LEN)).unwrap();
+        assert!(full.len() <= MAX_CHAT_EDIT_WIRE_LEN, "the longest edit is one a reader takes");
+
+        let react = encrypt_chat_reaction(&alice_seed, &bob_pub, &target, 3).unwrap();
+        assert_eq!(decrypt_chat_reaction(&bob_seed, &alice_pub, &react), Some((target, 3)));
+        assert_eq!(decrypt_chat_edit(&bob_seed, &alice_pub, &react), None, "a reaction is not an edit");
+        assert_eq!(decrypt_chat_reaction(&bob_seed, &alice_pub, &edit), None, "an edit is not a reaction");
+        assert_eq!(decrypt_chat_meta(&bob_seed, &alice_pub, &react), None);
     }
 
     fn mailbox_pair() -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
@@ -1602,7 +1877,12 @@ mod tests {
             &alice_seed,
             &bob_pub,
             &room,
-            &MailboxPayload::Message { msg_id: [1; CHAT_MESSAGE_ID_LEN], ttl_secs: 0, text: "hi".into() },
+            &MailboxPayload::Message {
+                msg_id: [1; CHAT_MESSAGE_ID_LEN],
+                ttl_secs: 0,
+                reply_to: None,
+                text: "hi".into(),
+            },
         )
         .unwrap();
         assert!(open_mailbox_payload(&bob_seed, &alice_pub, &chat, &blob).is_none(), "bound to its box");
@@ -1616,6 +1896,7 @@ mod tests {
         let message = MailboxPayload::Message {
             msg_id: [3; CHAT_MESSAGE_ID_LEN],
             ttl_secs: 3600,
+            reply_to: None,
             text: "see you tomorrow".to_string(),
         };
         let sealed = seal_mailbox_payload(&alice_seed, &bob_pub, &mailbox, &message).unwrap();
@@ -1624,18 +1905,37 @@ mod tests {
             open_mailbox_payload(&bob_seed, &alice_pub, &mailbox, &sealed),
             Some(message)
         );
+        let reply = MailboxPayload::Message {
+            msg_id: [6; CHAT_MESSAGE_ID_LEN],
+            ttl_secs: 60,
+            reply_to: Some([3; CHAT_MESSAGE_ID_LEN]),
+            text: "yes, at noon".to_string(),
+        };
+        let sealed = seal_mailbox_payload(&alice_seed, &bob_pub, &mailbox, &reply).unwrap();
+        assert_eq!(open_mailbox_payload(&bob_seed, &alice_pub, &mailbox, &sealed), Some(reply));
 
         let long = MailboxPayload::Message {
             msg_id: [4; CHAT_MESSAGE_ID_LEN],
             ttl_secs: 0,
+            reply_to: None,
             text: "x".repeat(MAX_MAILBOX_TEXT_LEN),
         };
         let sealed = seal_mailbox_payload(&alice_seed, &bob_pub, &mailbox, &long).unwrap();
         assert_eq!(sealed.len(), 4608, "the longest message fits the largest bucket");
         assert_eq!(open_mailbox_payload(&bob_seed, &alice_pub, &mailbox, &sealed), Some(long));
+        let long_reply = MailboxPayload::Message {
+            msg_id: [4; CHAT_MESSAGE_ID_LEN],
+            ttl_secs: 0,
+            reply_to: Some([8; CHAT_MESSAGE_ID_LEN]),
+            text: "x".repeat(MAX_MAILBOX_TEXT_LEN),
+        };
+        let sealed = seal_mailbox_payload(&alice_seed, &bob_pub, &mailbox, &long_reply).unwrap();
+        assert_eq!(sealed.len(), 4608, "and so does the longest reply");
+        assert_eq!(open_mailbox_payload(&bob_seed, &alice_pub, &mailbox, &sealed), Some(long_reply));
         let too_long = MailboxPayload::Message {
             msg_id: [5; CHAT_MESSAGE_ID_LEN],
             ttl_secs: 0,
+            reply_to: None,
             text: "x".repeat(MAX_MAILBOX_TEXT_LEN + 1),
         };
         assert!(seal_mailbox_payload(&alice_seed, &bob_pub, &mailbox, &too_long).is_none());
@@ -1670,6 +1970,7 @@ mod tests {
             &MailboxPayload::Message {
                 msg_id: [1; CHAT_MESSAGE_ID_LEN],
                 ttl_secs: 0,
+                reply_to: None,
                 text: "hi".into(),
             },
         )

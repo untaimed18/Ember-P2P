@@ -449,6 +449,36 @@ pub const EMBER_EXT_KEY_LINK_CHALLENGE: u8 = 0x15;
 /// session answers at most two challenges.
 pub const EMBER_EXT_KEY_LINK_PROOF: u8 = 0x16;
 
+/// [`OP_EMBER_EXT`] sub-type: what the [`OP_EMBER_CHAT_MSG`] that immediately
+/// follows is beyond its text: its message id, the message it answers, and the
+/// sender's disappearing timer, sealed under the chat key
+/// ([`crate::network::ember::crypto::encrypt_chat_meta`]). Sent only to a
+/// friend whose session announced [`EMBER_FEATURE_CHAT_V2`], in place of
+/// [`EMBER_EXT_CHAT_ID`] and [`EMBER_EXT_CHAT_EXPIRE`], which name a message
+/// the older way. A peer that predates it would ignore it and show the text
+/// as before.
+pub const EMBER_EXT_CHAT_META: u8 = 0x18;
+
+/// [`OP_EMBER_EXT`] sub-type: the sender changed the text of a message they
+/// sent, named by its message id; body sealed under the chat key
+/// ([`crate::network::ember::crypto::encrypt_chat_edit`]). Taken only for a
+/// message the sender sent us. Sent only to a friend that announced
+/// [`EMBER_FEATURE_CHAT_V2`].
+pub const EMBER_EXT_CHAT_EDIT: u8 = 0x19;
+
+/// [`OP_EMBER_EXT`] sub-type: the sender's reaction to one of our messages,
+/// named by its message id, or 0 to withdraw it; body sealed under the chat
+/// key ([`crate::network::ember::crypto::encrypt_chat_reaction`]). Sent only
+/// to a friend that announced [`EMBER_FEATURE_CHAT_V2`].
+pub const EMBER_EXT_CHAT_REACT: u8 = 0x1A;
+
+/// [`OP_EMBER_EXT`] sub-type: the sender removed the recipient from their
+/// friends. Carries no body: the authenticated session says who sent it.
+/// Delivered like [`EMBER_EXT_FRIEND_RETRACT`], over a dial of its own and
+/// retried until the friend is reached. Acting on it only ever makes the
+/// friendship one-sided on the recipient's side; it never removes anyone.
+pub const EMBER_EXT_FRIEND_REMOVED: u8 = 0x1B;
+
 const DHT_MEET_FLAG_ANSWER: u8 = 0x01;
 
 /// [`EMBER_EXT_DHT_MEET`] body: `udp_port(2, LE) || flags(1) || noise_pub(32)`.
@@ -1370,11 +1400,18 @@ pub const EMBER_FEATURE_SECURE_PUSH_GRANT: u32 = 1 << 1;
 /// Ember digests), so one may be sent to it. Older parsers want the digests
 /// to end the answer and would drop them.
 pub const EMBER_FEATURE_BROWSE_DETAILS: u32 = 1 << 2;
+/// Feature bit: reads friend chat's structured form, so it may be sent
+/// [`EMBER_EXT_CHAT_META`], [`EMBER_EXT_CHAT_EDIT`],
+/// [`EMBER_EXT_CHAT_REACT`], a read receipt that names a message by its id,
+/// and a mailbox reply.
+pub const EMBER_FEATURE_CHAT_V2: u32 = 1 << 3;
 
 /// The feature bits this build advertises. A bit is set only alongside the
 /// code that answers it: a peer that reads one will send what it names.
-pub const EMBER_FEATURES: u32 =
-    EMBER_FEATURE_FILTERED_BROWSE | EMBER_FEATURE_SECURE_PUSH_GRANT | EMBER_FEATURE_BROWSE_DETAILS;
+pub const EMBER_FEATURES: u32 = EMBER_FEATURE_FILTERED_BROWSE
+    | EMBER_FEATURE_SECURE_PUSH_GRANT
+    | EMBER_FEATURE_BROWSE_DETAILS
+    | EMBER_FEATURE_CHAT_V2;
 
 /// Parsed contents of an `OP_EMBER_HELLO` / `OP_EMBER_HELLOANSWER` payload.
 #[derive(Debug, Clone, Default)]
@@ -3711,6 +3748,11 @@ mod tests {
             EMBER_EXT_FEED_HEAD,
             EMBER_EXT_KEY_LINK_CHALLENGE,
             EMBER_EXT_KEY_LINK_PROOF,
+            EMBER_EXT_FEATURES,
+            EMBER_EXT_CHAT_META,
+            EMBER_EXT_CHAT_EDIT,
+            EMBER_EXT_CHAT_REACT,
+            EMBER_EXT_FRIEND_REMOVED,
         ];
         let mut seen = std::collections::HashSet::new();
         for sub_type in sub_types {

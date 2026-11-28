@@ -612,6 +612,8 @@ pub(in crate::network) async fn on_upload_event(
             | UploadEventKind::EmberFriendStatus { ember_hash, .. }
             | UploadEventKind::EmberChatRead { ember_hash, .. }
             | UploadEventKind::EmberChatExpire { ember_hash, .. }
+            | UploadEventKind::EmberChatEdit { ember_hash, .. }
+            | UploadEventKind::EmberChatReaction { ember_hash, .. }
             | UploadEventKind::EmberBrowseRequest { ember_hash, .. }
             | UploadEventKind::EmberBrowseResponse { ember_hash, .. }
             // An unverified request is only a claimed hash. Counting it would
@@ -680,15 +682,16 @@ pub(in crate::network) async fn on_upload_event(
             // unless chat with them was turned off since, which
             // holds it until it is back on or ages out.
             if still_friend && settings.chat_allowed_with(ember_hash) {
-                let delivered = flush_pending_chat(
-                    db,
-                    app_handle,
-                    &state.ember_sessions,
-                    &ed25519_secret_key,
-                    *ember_hash,
-                )
-                .await;
+                let delivered = if chat_flush_awaits_features(db, &state.ember_sessions, *ember_hash).await {
+                    Vec::new()
+                } else {
+                    flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, *ember_hash)
+                        .await
+                };
                 note_session_flush(state, *ember_hash, delivered);
+                // Edits and reactions made while they were away, if the
+                // session already said it reads them; otherwise when it does.
+                flush_chat_signals(db, &state.ember_sessions, &ed25519_secret_key, *ember_hash).await;
                 // For whatever one flush left: past its cap, or a queue that
                 // filled.
                 schedule_chat_flush(state, *ember_hash, CHAT_RETRY_AFTER);
@@ -849,15 +852,14 @@ pub(in crate::network) async fn on_upload_event(
                 chat_attach::on_friend_session(state, *ember_hash).await;
                 send_friend_status(state, settings, &ed25519_secret_key, *ember_hash).await;
                 if settings.chat_allowed_with(ember_hash) {
-                    let delivered = flush_pending_chat(
-                        db,
-                        app_handle,
-                        &state.ember_sessions,
-                        &ed25519_secret_key,
-                        *ember_hash,
-                    )
-                    .await;
+                    let delivered = if chat_flush_awaits_features(db, &state.ember_sessions, *ember_hash).await {
+                        Vec::new()
+                    } else {
+                        flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, *ember_hash)
+                            .await
+                    };
                     note_session_flush(state, *ember_hash, delivered);
+                    flush_chat_signals(db, &state.ember_sessions, &ed25519_secret_key, *ember_hash).await;
                     // For whatever one flush left: past its cap, or a queue
                     // that filled.
                     schedule_chat_flush(state, *ember_hash, CHAT_RETRY_AFTER);
@@ -993,7 +995,17 @@ pub(in crate::network) async fn on_upload_event(
         }
     }
 
-    if let UploadEventKind::EmberChatMessage { ember_hash: chat_eh, ref message, msg_id } = event.kind {
+    if let UploadEventKind::EmberChatMessage { ember_hash: chat_eh, ref message, meta } = event.kind {
+        let msg_id = meta.map(|meta| meta.msg_id);
+        let reply_to = meta.and_then(|meta| meta.reply_to);
+        // The sender's timer, when the meta carried it, within the bounds a
+        // mailbox copy's is held to.
+        let peer_ttl = meta.and_then(|meta| meta.ttl_secs).map(|ttl| {
+            ttl.clamp(
+                crate::types::CHAT_DISAPPEAR_PEER_MIN_SECS,
+                crate::types::CHAT_DISAPPEAR_PEER_MAX_SECS,
+            )
+        });
         if !friend_hashes.read().await.contains(&chat_eh) {
             debug!("Dropping secure chat event after friend removal");
             return;
@@ -1050,11 +1062,16 @@ pub(in crate::network) async fn on_upload_event(
                     let hex_once = hash_hex.clone();
                     let message = cleaned.clone();
                     match tokio::task::spawn_blocking(move || {
-                        db_once.insert_received_chat_once(&hex_once, &message, own_ttl, &id, now, None)
+                        db_once.insert_received_chat_once(&hex_once, &message, own_ttl, &id, now, peer_ttl, reply_to)
                     })
                     .await
                     {
-                        Ok(Ok(Some((row, _)))) => Some(Ok(row)),
+                        Ok(Ok(Some((row, expiry)))) => {
+                            if let Some(item) = expiry {
+                                emit_chat_expiry(app_handle, &hash_hex, &[item]);
+                            }
+                            Some(Ok(row))
+                        }
                         Ok(Ok(None)) => None,
                         Ok(Err(e)) => Some(Err(format!("Failed to persist chat history: {e}"))),
                         Err(e) => Some(Err(format!("Chat history persistence task failed: {e}"))),
@@ -1089,6 +1106,8 @@ pub(in crate::network) async fn on_upload_event(
                             "message": cleaned,
                             "direction": "received",
                             "timestamp": now,
+                            "msg_id": msg_id.map(hex::encode),
+                            "reply_to": reply_to.map(hex::encode),
                         }));
                     }
                     Err(error) => {
@@ -1131,7 +1150,7 @@ pub(in crate::network) async fn on_upload_event(
         }
     }
 
-    if let UploadEventKind::EmberChatRead { ember_hash: read_eh, body_hash } = event.kind
+    if let UploadEventKind::EmberChatRead { ember_hash: read_eh, body_hash, msg_id: read_msg_id } = event.kind
     {
         // Same gate as outbound send/flush: off means we neither
         // tell friends we have read nor record that they have read
@@ -1147,8 +1166,11 @@ pub(in crate::network) async fn on_upload_event(
         let db_seen = db.clone();
         let hash_for_db = hash_hex.clone();
         let exclude = receipt_excludes(state, &read_eh);
-        match tokio::task::spawn_blocking(move || {
-            db_seen.mark_sent_seen_by_hash(&hash_for_db, &body_hex, &exclude)
+        // A receipt that names the line by id cannot mean another line with
+        // the same text; one by text alone resolves as it always has.
+        match tokio::task::spawn_blocking(move || match read_msg_id {
+            Some(msg_id) => db_seen.mark_sent_seen_by_msg_id(&hash_for_db, &msg_id),
+            None => db_seen.mark_sent_seen_by_hash(&hash_for_db, &body_hex, &exclude),
         })
         .await
         {
@@ -1175,6 +1197,77 @@ pub(in crate::network) async fn on_upload_event(
             && !db.chat_locked()
         {
             apply_peer_chat_expire(state, db, app_handle, expire_eh, target, ttl_secs).await;
+        }
+    }
+
+    if let UploadEventKind::EmberChatEdit { ember_hash: edit_eh, target, ref text } = event.kind {
+        if settings.chat_allowed_with(&edit_eh)
+            && friend_hashes.read().await.contains(&edit_eh)
+            && !db.chat_locked()
+        {
+            apply_friend_chat_edit(db, app_handle, edit_eh, target, text).await;
+        }
+    }
+
+    if let UploadEventKind::EmberChatReaction { ember_hash: react_eh, target, reaction } = event.kind {
+        if settings.chat_allowed_with(&react_eh) && friend_hashes.read().await.contains(&react_eh) {
+            apply_friend_chat_reaction(db, app_handle, react_eh, target, reaction).await;
+        }
+    }
+
+    if let UploadEventKind::EmberFriendFeatures { ember_hash: features_eh, features } = event.kind {
+        if friend_hashes.read().await.contains(&features_eh) {
+            note_friend_chat_features(
+                db,
+                app_handle,
+                &state.ember_sessions,
+                &ed25519_secret_key,
+                features_eh,
+                features,
+            )
+            .await;
+            // What waited at the session's start for this word.
+            if settings.chat_allowed_with(&features_eh) {
+                let delivered =
+                    flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, features_eh)
+                        .await;
+                note_later_session_flush(state, features_eh, delivered);
+            }
+        }
+    }
+
+    if let UploadEventKind::EmberFriendRemoved { ember_hash: removed_eh } = event.kind {
+        let hash_hex = hex::encode(removed_eh);
+        // Only ever our side made one-sided: they stay on our list, with
+        // the conversation, until the user removes them or they add us back.
+        let db_removed = db.clone();
+        let h_removed = hash_hex.clone();
+        match tokio::task::spawn_blocking(move || db_removed.mark_removed_by_friend(&h_removed)).await {
+            Ok(Ok(Some(failed))) => {
+                info!("Friend {hash_hex} removed us");
+                // What mutual friendship granted them goes, as when a
+                // request of ours is refused; they stay a listed friend.
+                mutual_friend_hashes.write().await.remove(&removed_eh);
+                crate::network::friends::forget_friend_network_state(
+                    state,
+                    settings,
+                    app_handle,
+                    upload_queue_handle,
+                    removed_eh,
+                    "Friend removed you",
+                )
+                .await;
+                let failed: Vec<(i64, String)> = failed.into_iter().map(|id| (id, hash_hex.clone())).collect();
+                emit_chat_delivery_failed(app_handle, &failed);
+                let _ = app_handle.emit(
+                    "ember:friend-removed-you",
+                    serde_json::json!({ "user_hash": hash_hex }),
+                );
+            }
+            // Not a mutual friend here: removed already, or a late copy.
+            Ok(Ok(None)) => debug!("Ignoring a removal notice from {hash_hex}, who is not a mutual friend"),
+            Ok(Err(e)) => warn!("Failed to note that {hash_hex} removed us: {e}"),
+            Err(e) => warn!("Removal-notice task failed for {hash_hex}: {e}"),
         }
     }
 

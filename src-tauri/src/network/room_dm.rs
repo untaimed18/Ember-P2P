@@ -1260,7 +1260,7 @@ mod tests {
             &ann.seed,
             &bob.pubkey,
             &to_bob,
-            &MailboxPayload::Message { msg_id: id2, ttl_secs: 0, text: due[0].text.clone() },
+            &MailboxPayload::Message { msg_id: id2, ttl_secs: 0, reply_to: None, text: due[0].text.clone() },
         )
         .unwrap();
         ann.db.dm_note_mailed(&bob_hex, &mid2, &hex::encode(to_bob), "00", later + 130, later + 7 * 86_400).unwrap();

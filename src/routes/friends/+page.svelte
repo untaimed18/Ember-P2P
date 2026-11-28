@@ -54,6 +54,7 @@
     acceptingOffer as acceptingOfferStore,
     offerKey,
     legacyStrandedFriends as legacyStrandedFriendsStore,
+    identityOnlineElsewhere,
   } from '$lib/stores/friends';
   import { minuteClock } from '$lib/stores/clock';
   import { appSettings, setAppSettings } from '$lib/stores/settings';
@@ -799,7 +800,8 @@
     // back to the established-friend wording mid-animation.
     removeDialog = {
       name: f.nickname || f.user_hash.slice(0, 8) + '\u2026',
-      mutual: f.mutual,
+      // Someone who removed us is removed, not a request withdrawn.
+      mutual: f.mutual || f.removed_you === true,
     };
     confirmRemoveOpen = true;
   }
@@ -824,7 +826,7 @@
       forgetFriendName(f.user_hash);
       const shown = f.nickname || f.user_hash.slice(0, 8) + '\u2026';
       flash(
-        f.mutual
+        f.mutual || f.removed_you
           ? m.friends_removed({ name: shown })
           : m.friends_request_withdrawn({ name: shown }),
       );
@@ -1183,6 +1185,11 @@
             <span class="my-id-status discoverable">{m.friends_status_discoverable()}</span>
           {:else if undiscoverable}
             <span class="my-id-status undiscoverable">{m.friends_status_undiscoverable()}</span>
+          {/if}
+          {#if $identityOnlineElsewhere}
+            <!-- Not a live region: it holds for as long as both run, and is
+                 read with the rest of the card. -->
+            <span class="my-id-status undiscoverable">{m.friends_identity_elsewhere()}</span>
           {/if}
           <div class="my-status-row">
             <span
@@ -1604,6 +1611,8 @@
           <span class="card-substatus">
             {#if searching}
               <span class="status-searching">{m.friends_status_searching()}</span>
+            {:else if f.removed_you}
+              <span class="status-pending">{m.friends_status_removed_you()}</span>
             {:else if !f.mutual}
               <span class="status-pending">{m.friends_status_waiting_accept()}</span>
             {:else if unread > 0}
@@ -1760,10 +1769,10 @@
                 role="menuitem"
                 class="menu-item-danger"
                 onclick={(e) => { closeCardMenu(e.currentTarget); confirmRemoveFriend(f); }}
-                aria-label={f.mutual
+                aria-label={f.mutual || f.removed_you
                   ? m.friends_remove_aria({ name: shortName })
                   : m.friends_withdraw_aria({ name: shortName })}
-              >{f.mutual ? m.friends_remove_title() : m.friends_withdraw_title()}</button>
+              >{f.mutual || f.removed_you ? m.friends_remove_title() : m.friends_withdraw_title()}</button>
               <button
                 type="button"
                 role="menuitem"

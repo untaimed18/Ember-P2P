@@ -4,9 +4,12 @@
   import {
     deleteChatMessage,
     discardFailedChatMessage,
+    editChatMessage,
     getChatMessages,
+    getChatReplyTarget,
     sendChatMessage,
     sendChatTyping,
+    setChatReaction,
     markMessagesRead,
     isChatLocked,
     listChatAttachments,
@@ -54,6 +57,7 @@
     resolveReplyQuote,
     setPendingReply,
     type PendingReply,
+    type ReplyQuote,
   } from '$lib/channelReply';
   import { activeChatHash, clearUnread, friendsList, onlineFriends } from '$lib/stores/friends';
   import { clearChannelUnread, noteChannelOnScreen } from '$lib/stores/channels';
@@ -178,11 +182,12 @@
 
   type ConvMessage = ChatMessage & {
     sender_pubkey?: string;
-    /** Channels only: when the author last revised this line, 0 if never. */
-    edited_at?: number;
-    /** Channels only: the wire id other members address this line by. */
-    msg_id?: string;
-    /** Channels only: wire id of the line this one replies to. */
+    /** When the author last revised this line; 0 or none if never. */
+    edited_at?: number | null;
+    /** The id the other side addresses this line by. Friend lines from an
+     *  Ember that predates ids have none. */
+    msg_id?: string | null;
+    /** Id of the line this one replies to. */
     reply_to?: string | null;
     /** Channels only: the parent was written by us. */
     reply_to_me?: boolean;
@@ -241,13 +246,24 @@
     !isChannel && friendHash ? $onlineFriends.has(friendHash.toLowerCase()) : false,
   );
   let shownFriendName = $derived(friendName || friendHash.slice(0, 8));
+  let friendEntry = $derived(
+    !isChannel && friendHash
+      ? $friendsList.find((f) => f.user_hash.toLowerCase() === friendHash.toLowerCase())
+      : undefined,
+  );
+  /** They removed us: nothing more goes to them. The conversation stays. */
+  let friendRemovedYou = $derived(friendEntry?.removed_you === true);
   /** One-sided until they accept. Unknown (not pending) while the list has
    *  not loaded, so nothing claims they have not accepted when they have. */
-  let friendPending = $derived(
-    !isChannel &&
-      !!friendHash &&
-      $friendsList.some((f) => f.user_hash.toLowerCase() === friendHash.toLowerCase() && !f.mutual),
-  );
+  let friendPending = $derived(!!friendEntry && !friendEntry.mutual && !friendRemovedYou);
+  /** Their Ember shows replies, edits and reactions, so they are offered. */
+  let friendChatV2 = $derived(friendEntry?.chat_v2 === true && !friendRemovedYou);
+  /** Who wrote a line, as `senderLabel` names it: the friend, or us. */
+  const SELF_AUTHOR = '__self__';
+  function authorKey(msg: { direction: string; sender_pubkey?: string }): string {
+    if (isChannel) return msg.sender_pubkey ?? '';
+    return msg.direction === 'received' ? friendHash.toLowerCase() : SELF_AUTHOR;
+  }
   /** Said above the composer while a message would wait rather than go. */
   let presenceNote = $derived(
     isChannel || !friendHash
@@ -382,7 +398,14 @@
   let unlistenDelivery: UnlistenFn | null = null;
   let unlistenTyping: UnlistenFn | null = null;
   let unlistenRead: UnlistenFn | null = null;
+  let unlistenChatEdits: UnlistenFn | null = null;
+  let unlistenChatReactions: UnlistenFn | null = null;
   let unlistenAttach: UnlistenFn | null = null;
+
+  function unlistenChatSignals() {
+    if (unlistenChatEdits) { unlistenChatEdits(); unlistenChatEdits = null; }
+    if (unlistenChatReactions) { unlistenChatReactions(); unlistenChatReactions = null; }
+  }
 
   /**
    * Files sent in this conversation, in either direction.
@@ -547,6 +570,33 @@
     return !!pubkey && ignoredSet.has(pubkey.toLowerCase());
   }
 
+  /** A friend line's reactions as a room's tally draws them: ours and theirs,
+   *  one each at most. */
+  let friendReactions = $derived.by(() => {
+    const out: Record<string, ChannelReactionInfo> = {};
+    if (isChannel) return out;
+    for (const msg of messages) {
+      if (!msg.msg_id || (!msg.my_reaction && !msg.their_reaction)) continue;
+      const held = new Map<number, ChannelReactionTally>();
+      const add = (code: number | null | undefined, who: string) => {
+        if (!code) return;
+        const tally = held.get(code) ?? { reaction: code, count: 0, members: [] };
+        tally.count += 1;
+        tally.members.push(who);
+        held.set(code, tally);
+      };
+      add(msg.my_reaction, SELF_AUTHOR);
+      add(msg.their_reaction, friendHash.toLowerCase());
+      out[msg.msg_id] = {
+        msg_id: msg.msg_id,
+        mine: msg.my_reaction ?? REACTION_NONE,
+        reactions: [...held.values()].sort((a, b) => a.reaction - b.reaction),
+      };
+    }
+    return out;
+  });
+  let shownReactions = $derived(isChannel ? reactions : friendReactions);
+
   /** Loaded lines by wire id, for quotes and the reply bar. Ignored senders'
    *  lines stay in: a quote of one is drawn as hidden rather than falling back
    *  to the backend's snapshot, which would name them. */
@@ -560,18 +610,59 @@
   /** Pages a quote click may walk back for its parent before giving up. */
   const REPLY_SEEK_PAGES = 10;
 
-  /** Whether a line can be answered: rooms only, and only a line with a wire id
-   *  every member shares — a handoff copy's synthetic id means nothing to them. */
+  /** Whether a line can be answered: one with a wire id the other side shares
+   *  — a handoff copy's synthetic id means nothing to them — in a room, or in
+   *  a friend chat whose Ember shows replies. */
   function canReply(msg: ConvMessage): boolean {
-    return (
-      isChannel &&
-      msg.id > 0 &&
-      msg.msg_id?.length === 32 &&
-      !youAreBanned &&
-      !youAreKeyBehind &&
-      !announceOnly &&
-      !chatLocked
-    );
+    if (msg.id <= 0 || msg.msg_id?.length !== 32 || chatLocked) return false;
+    if (!isChannel) return friendChatV2 && !chatDisabled;
+    return !youAreBanned && !youAreKeyBehind && !announceOnly;
+  }
+
+  /** Where a conversation's pending reply is kept: per room, or per friend. */
+  function pendingReplyKey(channel: string, friend: string): string {
+    return channel || `friend:${friend.toLowerCase()}`;
+  }
+
+  /** Friend lines a quote names that are not loaded, as the backend last read
+   *  them; `null` once it says the line is gone. */
+  let friendReplyParents = $state<ReadonlyMap<string, ConvMessage | null>>(new Map());
+  /** Ids already asked about, so a missing parent is asked for once. */
+  const friendReplyAsked = new Set<string>();
+
+  $effect(() => {
+    if (isChannel || !friendHash) return;
+    const friend = friendHash;
+    const wanted = messages
+      .map((msg) => msg.reply_to)
+      .filter((id): id is string => !!id && !messagesByMsgId.has(id) && !friendReplyAsked.has(id))
+      .slice(0, 20);
+    if (wanted.length === 0) return;
+    untrack(() => {
+      for (const id of wanted) {
+        friendReplyAsked.add(id);
+        getChatReplyTarget(friend, id)
+          .then((row) => {
+            if (friend !== friendHash) return;
+            const next = new Map(friendReplyParents);
+            next.set(id, row);
+            friendReplyParents = next;
+          })
+          .catch((e) => console.warn('ChatConversation: failed to load a reply parent', e));
+      }
+    });
+  });
+
+  /** A friend reply's quote: the parent loaded, or as last read, or gone. */
+  function friendReplyQuote(msg: ConvMessage): ReplyQuote | null {
+    const parentId = msg.reply_to;
+    if (!parentId) return null;
+    const here = messagesByMsgId.get(parentId) ?? friendReplyParents.get(parentId);
+    if (here && here.id > 0) {
+      return { kind: 'parent', id: here.id, senderPubkey: authorKey(here), text: here.message };
+    }
+    if (removedMsgIds.has(parentId) || friendReplyParents.get(parentId) === null) return { kind: 'deleted' };
+    return { kind: 'missing' };
   }
 
   /** The backend's read of each pinned line, which the bar resolves against
@@ -668,8 +759,8 @@
   }
 
   function startReply(msg: ConvMessage) {
-    const channel = channelId;
-    if (!channel || !msg.msg_id || !canReply(msg)) return;
+    const key = pendingReplyKey(channelId, friendHash);
+    if (!msg.msg_id || !canReply(msg)) return;
     if (editingId !== null) {
       // An edit with changes is not thrown away for a reply: the reader goes
       // back to it, and can reply once it is saved or cancelled.
@@ -683,17 +774,17 @@
     const target: PendingReply = {
       id: msg.id,
       msgId: msg.msg_id,
-      senderPubkey: msg.sender_pubkey ?? '',
+      senderPubkey: authorKey(msg),
       text: msg.message,
     };
     replyTarget = target;
-    setPendingReply(channel, target);
+    setPendingReply(key, target);
     void tick().then(() => focusComposer());
   }
 
   function cancelReply() {
     replyTarget = null;
-    if (channelId) setPendingReply(channelId, null);
+    setPendingReply(pendingReplyKey(channelId, friendHash), null);
   }
 
   /** One read in flight and at most one waiting: every member's reaction lands
@@ -723,9 +814,10 @@
    * all, so it cannot be edited either.
    */
   function canEdit(msg: ConvMessage): boolean {
-    if (!isChannel || msg.direction !== 'sent' || msg.id <= 0) return false;
+    if (msg.direction !== 'sent' || msg.id <= 0) return false;
     // What the backend refuses an edit for, as it refuses a send.
-    if (youAreBanned || youAreKeyBehind || chatLocked) return false;
+    if (chatLocked) return false;
+    if (isChannel ? youAreBanned || youAreKeyBehind : !friendChatV2 || chatDisabled) return false;
     if (!msg.msg_id || msg.msg_id.length !== 32) return false;
     return editClockNow / 1000 - msg.timestamp <= EDIT_WINDOW_SECS;
   }
@@ -743,8 +835,10 @@
 
   const utf8 = new TextEncoder();
 
-  /** A revised reply keeps its signed reference, which counts against the limit. */
+  /** A revised room reply keeps its signed reference, which counts against the
+   *  limit. A friend line's reply travels beside its text, so it costs none. */
   function editMaxBytes(msg: ConvMessage): number {
+    if (!isChannel) return MAX_MESSAGE_BYTES;
     return CHANNEL_EDIT_MAX_TEXT_BYTES - (msg.reply_to ? REPLY_REFERENCE_BYTES : 0);
   }
 
@@ -809,8 +903,9 @@
 
   async function commitEdit(msg: ConvMessage) {
     const channel = channelId;
+    const friend = friendHash;
     const text = editDraft.trim();
-    if (!channel || editBusy) return;
+    if ((!channel && !friend) || editBusy) return;
     if (!text || text === msg.message) {
       closeEditor(msg.id);
       return;
@@ -830,9 +925,15 @@
     }
     editBusy = true;
     editError = null;
+    const stillHere = () => (channel ? channel === channelId : friend === friendHash && !channelId);
     try {
-      const updated = await editChannelMessage(channel, msg.id, text);
-      if (channel === channelId) {
+      const updated = channel
+        ? await editChannelMessage(channel, msg.id, text)
+        : await editChatMessage(friend, msg.id, text).then(() => ({
+            message: text,
+            edited_at: Math.floor(Date.now() / 1000),
+          }));
+      if (stillHere()) {
         messages = messages.map((m) =>
           m.id === msg.id
             ? { ...m, message: updated.message, edited_at: updated.edited_at }
@@ -842,7 +943,7 @@
         flashEdited([msg.id]);
       }
     } catch (e: unknown) {
-      if (channel === channelId) editError = translateError(e, m.channels_edit_failed());
+      if (stillHere()) editError = translateError(e, m.channels_edit_failed());
     } finally {
       editBusy = false;
     }
@@ -877,9 +978,11 @@
   /** Toggle our reaction: pressing the one we already hold withdraws it. */
   async function toggleReaction(msg: ConvMessage, reaction: number) {
     const channel = channelId;
-    if (!channel || !msg.msg_id || reactionBusy !== null) return;
+    const friend = friendHash;
+    if (!msg.msg_id || reactionBusy !== null) return;
+    if (!channel && !friendChatV2) return;
     if (msg.direction === 'sent') return;
-    const current = reactions[msg.msg_id]?.mine ?? REACTION_NONE;
+    const current = shownReactions[msg.msg_id]?.mine ?? REACTION_NONE;
     const next = current === reaction ? REACTION_NONE : reaction;
     reactionBusy = msg.id;
     reactionPulse = {
@@ -893,12 +996,21 @@
       reactionPulseTimer = null;
     }, 560);
     try {
-      await setChannelMessageReaction(channel, msg.id, next);
-      if (channel === channelId) await refreshReactions();
+      if (channel) {
+        await setChannelMessageReaction(channel, msg.id, next);
+        if (channel === channelId) await refreshReactions();
+      } else {
+        await setChatReaction(friend, msg.id, next);
+        if (friend === friendHash) {
+          messages = messages.map((line) => (line.id === msg.id ? { ...line, my_reaction: next || null } : line));
+        }
+      }
     } catch (e: unknown) {
       // A toast, not the composer's banner: that one is about the line being
       // written and stays until the next send.
-      if (channel === channelId) toastError(translateError(e, m.error_operation_failed()));
+      if (channel ? channel === channelId : friend === friendHash) {
+        toastError(translateError(e, m.error_operation_failed()));
+      }
     } finally {
       reactionBusy = null;
     }
@@ -951,7 +1063,7 @@
       closePicker(true);
       return;
     }
-    const mine = reactions[msg.msg_id]?.mine ?? REACTION_NONE;
+    const mine = shownReactions[msg.msg_id]?.mine ?? REACTION_NONE;
     const at = CURATED_REACTIONS.findIndex((r) => r.code === mine);
     pickerIndex = at >= 0 ? at : 0;
     pickerPos = null;
@@ -1071,6 +1183,7 @@
 
   function senderLabel(pubkey?: string): string {
     if (!pubkey) return '';
+    if (!isChannel) return pubkey === SELF_AUTHOR ? m.channels_you() : shownFriendName;
     return memberNames[pubkey] || shortPubkey(pubkey);
   }
 
@@ -1309,7 +1422,7 @@
       if (unlisten) { unlisten(); unlisten = null; }
       if (unlistenDelivery) { unlistenDelivery(); unlistenDelivery = null; }
       if (unlistenTyping) { unlistenTyping(); unlistenTyping = null; }
-      if (unlistenRead) { unlistenRead(); unlistenRead = null; }
+      if (unlistenRead) { unlistenRead(); unlistenRead = null; } unlistenChatSignals();
       if (unlistenAttach) { unlistenAttach(); unlistenAttach = null; }
       messages = [];
       attachments = [];
@@ -1354,9 +1467,11 @@
       pickerPos = null;
       emojiOpen = false;
       cancelEdit();
-      // A pending reply is per room, like the draft restored above.
-      replyTarget = channel ? getPendingReply(channel) : null;
+      // A pending reply is per conversation, like the draft restored above.
+      replyTarget = getPendingReply(pendingReplyKey(channel, friend));
       removedMsgIds = new Set();
+      friendReplyParents = new Map();
+      friendReplyAsked.clear();
       if (channel) void refreshReactions();
       (async () => {
         try {
@@ -1382,7 +1497,7 @@
       if (unlisten) { unlisten(); unlisten = null; }
       if (unlistenDelivery) { unlistenDelivery(); unlistenDelivery = null; }
       if (unlistenTyping) { unlistenTyping(); unlistenTyping = null; }
-      if (unlistenRead) { unlistenRead(); unlistenRead = null; }
+      if (unlistenRead) { unlistenRead(); unlistenRead = null; } unlistenChatSignals();
       if (unlistenAttach) { unlistenAttach(); unlistenAttach = null; }
       if (key) setDraft(key, draftToKeep(key));
       flushRoomDraft();
@@ -1518,7 +1633,7 @@
     if (unlisten) { unlisten(); unlisten = null; }
     if (unlistenDelivery) { unlistenDelivery(); unlistenDelivery = null; }
     if (unlistenTyping) { unlistenTyping(); unlistenTyping = null; }
-    if (unlistenRead) { unlistenRead(); unlistenRead = null; }
+    if (unlistenRead) { unlistenRead(); unlistenRead = null; } unlistenChatSignals();
     if (channel) {
       let fn: UnlistenFn;
       try {
@@ -1633,7 +1748,16 @@
     }
     let fn: UnlistenFn;
     try {
-      fn = await listen<{ user_hash: string; id?: number; message: string; direction: string; timestamp: number; expires_at?: number | null }>('ember:chat-message', (event) => {
+      fn = await listen<{
+        user_hash: string;
+        id?: number;
+        message: string;
+        direction: string;
+        timestamp: number;
+        expires_at?: number | null;
+        msg_id?: string | null;
+        reply_to?: string | null;
+      }>('ember:chat-message', (event) => {
         if (gen !== loadGen) return;
         if ((event.payload.user_hash || '').toLowerCase() !== (hash || '').toLowerCase()) return;
         // Narrow the direction rather than asserting it (as `stores/friends.ts`
@@ -1669,9 +1793,14 @@
             const at = messages.findIndex((mm) => mm.id === durableId);
             if (at !== -1) {
               const expiresAt = event.payload.expires_at ?? messages[at].expires_at ?? null;
-              if (messages[at].delivery === 'queued' || expiresAt !== (messages[at].expires_at ?? null)) {
+              const msgId = messages[at].msg_id ?? event.payload.msg_id ?? null;
+              if (
+                messages[at].delivery === 'queued' ||
+                expiresAt !== (messages[at].expires_at ?? null) ||
+                msgId !== (messages[at].msg_id ?? null)
+              ) {
                 const next = [...messages];
-                next[at] = { ...next[at], delivery: 'delivered', expires_at: expiresAt };
+                next[at] = { ...next[at], delivery: 'delivered', expires_at: expiresAt, msg_id: msgId };
                 messages = next;
               }
               return;
@@ -1697,6 +1826,8 @@
             delivery: 'delivered' as const,
             seen: false,
             expires_at: event.payload.expires_at ?? null,
+            msg_id: event.payload.msg_id ?? null,
+            reply_to: event.payload.reply_to ?? null,
           }];
           commitLiveMessages(next, direction === 'sent' || wasPinned);
           noteMissedMessage(wasPinned, direction);
@@ -1786,6 +1917,40 @@
       unlistenRead = readFn;
     } catch (e) {
       console.warn('ChatConversation: failed to register read-receipt listener', e);
+    }
+
+    // Edits and reactions, from either side: ours echo back here too, so the
+    // dock and the Friends page agree.
+    try {
+      const editedFn = await listen<{ user_hash: string; id: number; message: string; edited_at: number }>(
+        'ember:chat-edited',
+        (event) => {
+          if (gen !== loadGen) return;
+          if ((event.payload.user_hash || '').toLowerCase() !== (hash || '').toLowerCase()) return;
+          const { id, message, edited_at } = event.payload;
+          if (!messages.some((line) => line.id === id)) return;
+          messages = messages.map((line) => (line.id === id ? { ...line, message, edited_at } : line));
+          if (editingId === id) cancelEdit();
+          flashEdited([id]);
+        },
+      );
+      if (gen !== loadGen) { editedFn(); return true; }
+      unlistenChatEdits = editedFn;
+      const reactionsFn = await listen<{ user_hash: string; id: number; mine: number | null; theirs: number | null }>(
+        'ember:chat-reactions',
+        (event) => {
+          if (gen !== loadGen) return;
+          if ((event.payload.user_hash || '').toLowerCase() !== (hash || '').toLowerCase()) return;
+          const { id, mine, theirs } = event.payload;
+          messages = messages.map((line) =>
+            line.id === id ? { ...line, my_reaction: mine ?? null, their_reaction: theirs ?? null } : line,
+          );
+        },
+      );
+      if (gen !== loadGen) { reactionsFn(); return true; }
+      unlistenChatReactions = reactionsFn;
+    } catch (e) {
+      console.warn('ChatConversation: failed to register edit and reaction listeners', e);
     }
     return true;
   }
@@ -1970,7 +2135,7 @@
     if (unlisten) { unlisten(); unlisten = null; }
     if (unlistenDelivery) { unlistenDelivery(); unlistenDelivery = null; }
     if (unlistenTyping) { unlistenTyping(); unlistenTyping = null; }
-    if (unlistenRead) { unlistenRead(); unlistenRead = null; }
+    if (unlistenRead) { unlistenRead(); unlistenRead = null; } unlistenChatSignals();
     if (unlistenAttach) { unlistenAttach(); unlistenAttach = null; }
     liveError = false;
     // A page of history still out belongs to the generation just retired, and
@@ -2757,8 +2922,8 @@
    * attempt does. Throws on transport failure; the caller owns the error copy,
    * because the composer and a failed bubble report it in different places.
    */
-  async function deliverToFriend(h: string, text: string) {
-    const result = await sendChatMessage(h, text);
+  async function deliverToFriend(h: string, text: string, replyTo: string | null = null) {
+    const result = await sendChatMessage(h, text, replyTo);
     // A queued send is not echoed back as an `ember:chat-message`, since
     // nothing reached the peer. Append it here so the user sees what they
     // typed, marked as waiting, instead of an apparently-vanished message.
@@ -2778,6 +2943,8 @@
           delivery: alreadyDelivered ? 'delivered' as const : 'queued' as const,
           seen: false,
           expires_at: earlyExpiresAt,
+          msg_id: result.msg_id ?? null,
+          reply_to: replyTo,
         }];
       } else if (alreadyDelivered && messages[existing].delivery === 'queued') {
         const next = [...messages];
@@ -2931,7 +3098,7 @@
     if (!text || sending || youAreBanned || youAreKeyBehind || chatDisabled || chatLocked) return;
     if (slowModeLeft > 0) return;
     const channel = channelId;
-    const reply = channel ? replyTarget : null;
+    const reply = replyTarget;
     const maxBytes = channel
       ? CHANNEL_LINE_MAX_TEXT_BYTES - (reply ? REPLY_REFERENCE_BYTES : 0)
       : MAX_MESSAGE_BYTES;
@@ -2982,7 +3149,11 @@
         discardRoomDraft(channel);
         return;
       }
-      await deliverToFriend(h, text);
+      await deliverToFriend(h, text, reply?.msgId ?? null);
+      // As for a room: only the reply this send carried.
+      const replyKey = pendingReplyKey('', h);
+      if (reply && getPendingReply(replyKey)?.msgId === reply.msgId) setPendingReply(replyKey, null);
+      if (reply && h === friendHash && !channelId && replyTarget?.msgId === reply.msgId) replyTarget = null;
       // Only while the composer still shows this friend and what was sent: a
       // switch put another conversation's draft there.
       if (key === conversationKey && inputText === raw) inputText = '';
@@ -3671,7 +3842,7 @@
     if (unlisten) { unlisten(); unlisten = null; }
     if (unlistenDelivery) { unlistenDelivery(); unlistenDelivery = null; }
     if (unlistenTyping) { unlistenTyping(); unlistenTyping = null; }
-    if (unlistenRead) { unlistenRead(); unlistenRead = null; }
+    if (unlistenRead) { unlistenRead(); unlistenRead = null; } unlistenChatSignals();
     if (unlistenAttach) { unlistenAttach(); unlistenAttach = null; }
     if (typingHoldTimer) { clearTimeout(typingHoldTimer); typingHoldTimer = null; }
     if (lastTypingSentOn && friendHash) {
@@ -3763,7 +3934,7 @@
       use:portal
     >
       {#each CURATED_REACTIONS as reaction, i (reaction.code)}
-        {@const held = (reactions[picker.msg.msg_id]?.mine ?? REACTION_NONE) === reaction.code}
+        {@const held = (shownReactions[picker.msg.msg_id]?.mine ?? REACTION_NONE) === reaction.code}
         <button
           type="button"
           class="reaction-picker-item"
@@ -3993,8 +4164,10 @@
             scheme-checked backend opener. A code block is a block of its own,
             so it takes `dir="auto"` itself rather than sitting in the `<bdi>`.
           -->
-          {#if isChannel && row.msg.reply_to}
-            {@const quote = resolveReplyQuote(row.msg, messagesByMsgId, removedMsgIds)}
+          {#if row.msg.reply_to}
+            {@const quote = isChannel
+              ? resolveReplyQuote(row.msg, messagesByMsgId, removedMsgIds)
+              : friendReplyQuote(row.msg)}
             {#if quote?.kind === 'parent' && isIgnoredSender(quote.senderPubkey)}
               <!-- Not a button: the parent is not drawn, so there is nowhere
                    to jump, and its author is not named. -->
@@ -4177,7 +4350,7 @@
                   </svg>
                 </button>
               {/if}
-              {#if isChannel && row.msg.id > 0 && canEdit(row.msg) && editingId !== row.msg.id}
+              {#if row.msg.id > 0 && canEdit(row.msg) && editingId !== row.msg.id}
                 <button
                   type="button"
                   class="bubble-edit-btn"
@@ -4210,10 +4383,10 @@
               {/if}
             </div>
           {/if}
-          {#if isChannel}
+          {#if isChannel || (row.msg.msg_id?.length === 32 && (friendChatV2 || shownReactions[row.msg.msg_id]))}
             <div class="bubble-meta">
               {#if row.msg.msg_id?.length === 32}
-                {@const tally = reactions[row.msg.msg_id]}
+                {@const tally = shownReactions[row.msg.msg_id]}
                 {@const mine = tally?.mine ?? REACTION_NONE}
                 {@const hasAny = (tally?.reactions.length ?? 0) > 0}
                 {@const ownMessage = row.msg.direction === 'sent'}
@@ -4283,7 +4456,8 @@
                 </div>
                 {/if}
               {/if}
-              {@render messageTimestamp(row.msg)}
+              <!-- A friend line's time is drawn above, with its delivery. -->
+              {#if isChannel}{@render messageTimestamp(row.msg)}{/if}
             </div>
           {/if}
         </div>
@@ -4428,8 +4602,10 @@
     <div class="conv-disabled" role="status">{m.channels_announce_only_notice()}</div>
   {:else if chatDisabled}
     <div class="conv-disabled" role="status">{chatOffForFriend ? m.chat_disabled_notice_friend() : m.chat_disabled_notice()}</div>
+  {:else if friendRemovedYou}
+    <div class="conv-disabled" role="status">{m.chat_friend_removed_you_notice({ name: shownFriendName })}</div>
   {:else}
-    {#if isChannel && replyTarget}
+    {#if replyTarget}
       {@const target = replyTarget}
       {@const current = messagesByMsgId.get(target.msgId)}
       {@const targetHidden = isIgnoredSender(current?.sender_pubkey ?? target.senderPubkey)}
@@ -4572,7 +4748,7 @@
               : m.channels_send_placeholder()
             : m.chat_input_placeholder_named({ name: friendName || friendHash.slice(0, 8) })}
           aria-label={m.chat_input_label()}
-          aria-describedby={isChannel && replyTarget ? replyBarId : presenceNote ? presenceNoteId : undefined}
+          aria-describedby={replyTarget ? replyBarId : presenceNote ? presenceNoteId : undefined}
           maxlength={COMPOSER_MAX_CHARS}
           rows="1"
           readonly={sending}

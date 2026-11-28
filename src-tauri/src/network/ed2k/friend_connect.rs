@@ -191,7 +191,42 @@ pub async fn send_friend_request_decline(
     .await
 }
 
-/// The shared dial behind a withdrawal and a decline.
+/// Tell `expected_ember_hash` we removed them from our friends, so their side
+/// stops sending to someone who no longer takes it. The same courier as the
+/// two above: they are no longer a friend here, so a friend session would
+/// refuse the dial.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_friend_removed_notice(
+    addr: SocketAddr,
+    expected_ember_hash: [u8; 16],
+    our_user_hash: [u8; 16],
+    our_ember_hash: [u8; 16],
+    our_nickname: String,
+    our_client_id: u32,
+    tcp_port: u16,
+    udp_port: u16,
+    obfuscate: bool,
+    ed25519_pubkey: Option<[u8; 32]>,
+    ed25519_secret_key: Option<[u8; 32]>,
+) -> anyhow::Result<()> {
+    send_friend_request_verdict(
+        addr,
+        EMBER_EXT_FRIEND_REMOVED,
+        expected_ember_hash,
+        our_user_hash,
+        our_ember_hash,
+        our_nickname,
+        our_client_id,
+        tcp_port,
+        udp_port,
+        obfuscate,
+        ed25519_pubkey,
+        ed25519_secret_key,
+    )
+    .await
+}
+
+/// The shared dial behind a withdrawal, a decline and a removal notice.
 ///
 /// `ext_type` is the only thing that differs between them: both are one
 /// body-less `OP_EMBER_EXT` frame delivered to somebody who is not a friend,
@@ -322,10 +357,10 @@ async fn send_friend_request_verdict(
     }
     info!(
         "Delivered friend-request {} at {} ({})",
-        if ext_type == EMBER_EXT_FRIEND_DECLINE {
-            "decline"
-        } else {
-            "withdrawal"
+        match ext_type {
+            EMBER_EXT_FRIEND_DECLINE => "decline",
+            EMBER_EXT_FRIEND_REMOVED => "removal",
+            _ => "withdrawal",
         },
         addr,
         crate::security::short_hash(&expected_ember_hash)
@@ -644,8 +679,9 @@ pub async fn run_friend_session_over_transport(
         // Set once the friend sends `EMBER_EXT_BROWSE_SCOPE_AWARE`; until then
         // our browse answers to it leave friends-only files out.
         let mut peer_scope_aware = false;
-        // From an `EMBER_EXT_CHAT_ID`, for the chat message that follows it.
-        let mut pending_chat_id: Option<[u8; 16]> = None;
+        // From an `EMBER_EXT_CHAT_META` or `EMBER_EXT_CHAT_ID`, for the chat
+        // message that follows it.
+        let mut pending_chat_meta: Option<crate::network::ember::crypto::ChatMeta> = None;
 
         // Dedicated reader task: reading an ed2k packet requires multiple
         // sequential awaits (protocol byte, length, opcode, payload). If the
@@ -717,7 +753,7 @@ pub async fn run_friend_session_over_transport(
                                 (OP_EMULEPROT, OP_EMBER_CHAT_MSG) => {
                                     // Spent on this message even if it is
                                     // dropped, so it cannot attach to the next.
-                                    let msg_id = pending_chat_id.take();
+                                    let meta = pending_chat_meta.take();
                                     if payload.len() > MAX_CHAT_WIRE_LEN {
                                         warn!(
                                             "Friend {} chat payload oversized ({} bytes); dropping without decrypt",
@@ -735,7 +771,7 @@ pub async fn run_friend_session_over_transport(
                                                 kind: UploadEventKind::EmberChatMessage {
                                                     ember_hash: peer_ember_hash,
                                                     message: msg,
-                                                    msg_id,
+                                                    meta,
                                                 },
                                             })
                                             .await;
@@ -940,6 +976,21 @@ pub async fn run_friend_session_over_transport(
                                                 },
                                             }).await;
                                         }
+                                        Some((super::messages::EMBER_EXT_FRIEND_REMOVED, _)) => {
+                                            // They removed us. Same proof of
+                                            // possession; the handler only
+                                            // ever makes our side one-sided.
+                                            debug!(
+                                                "Friend {} removed us as a friend",
+                                                crate::security::short_hash(&peer_ember_hash)
+                                            );
+                                            let _ = session_ul_event_tx.send(UploadEvent {
+                                                transfer_id: String::new(),
+                                                kind: UploadEventKind::EmberFriendRemoved {
+                                                    ember_hash: peer_ember_hash,
+                                                },
+                                            }).await;
+                                        }
                                         Some((super::messages::EMBER_EXT_CHAT_TYPING, body)) => {
                                             if let Some(typing) = decrypt_chat_typing(
                                                 &session_our_ed25519_secret,
@@ -989,7 +1040,7 @@ pub async fn run_friend_session_over_transport(
                                             }
                                         }
                                         Some((super::messages::EMBER_EXT_CHAT_READ, body)) => {
-                                            if let Some(body_hash) = decrypt_chat_read(
+                                            if let Some((body_hash, msg_id)) = decrypt_chat_read(
                                                 &session_our_ed25519_secret,
                                                 &session_peer_ember_pubkey,
                                                 body,
@@ -999,6 +1050,7 @@ pub async fn run_friend_session_over_transport(
                                                     kind: UploadEventKind::EmberChatRead {
                                                         ember_hash: peer_ember_hash,
                                                         body_hash,
+                                                        msg_id,
                                                     },
                                                 }).await;
                                             }
@@ -1128,17 +1180,49 @@ pub async fn run_friend_session_over_transport(
                                         }
                                         Some((super::messages::EMBER_EXT_FEATURES, body)) => {
                                             if let Some(word) = body.get(..4) {
-                                                session_ember_session_handle.mark_features(u32::from_le_bytes([
-                                                    word[0], word[1], word[2], word[3],
-                                                ]));
+                                                let features = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                                                session_ember_session_handle.mark_features(features);
+                                                let _ = session_ul_event_tx.send(UploadEvent {
+                                                    transfer_id: String::new(),
+                                                    kind: UploadEventKind::EmberFriendFeatures {
+                                                        ember_hash: peer_ember_hash,
+                                                        features,
+                                                    },
+                                                }).await;
                                             }
                                         }
                                         Some((super::messages::EMBER_EXT_CHAT_ID, body)) => {
-                                            pending_chat_id = crate::network::ember::crypto::decrypt_chat_id(
+                                            pending_chat_meta = crate::network::ember::crypto::decrypt_chat_id(
+                                                &session_our_ed25519_secret,
+                                                &session_peer_ember_pubkey,
+                                                body,
+                                            )
+                                            .map(crate::network::ember::crypto::ChatMeta::id_only);
+                                        }
+                                        Some((super::messages::EMBER_EXT_CHAT_META, body)) => {
+                                            pending_chat_meta = crate::network::ember::crypto::decrypt_chat_meta(
                                                 &session_our_ed25519_secret,
                                                 &session_peer_ember_pubkey,
                                                 body,
                                             );
+                                        }
+                                        Some((
+                                            sub_type @ (super::messages::EMBER_EXT_CHAT_EDIT
+                                            | super::messages::EMBER_EXT_CHAT_REACT),
+                                            body,
+                                        )) => {
+                                            if let Some(kind) = super::upload::chat_signal_event_from_ext(
+                                                peer_ember_hash,
+                                                sub_type,
+                                                body,
+                                                &session_our_ed25519_secret,
+                                                &session_peer_ember_pubkey,
+                                            ) {
+                                                let _ = session_ul_event_tx.send(UploadEvent {
+                                                    transfer_id: String::new(),
+                                                    kind,
+                                                }).await;
+                                            }
                                         }
                                         Some((super::messages::EMBER_EXT_MAILBOX_AWARE, body)) => {
                                             session_ember_session_handle.mark_honours_friends_only();

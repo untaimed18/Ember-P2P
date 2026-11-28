@@ -172,6 +172,13 @@ export function offerKey(userHash: string, fileHash: string): string {
  */
 export const legacyStrandedFriends = writable<Set<string>>(new Set());
 
+/**
+ * The Rendezvous server saw this identity registered by another running
+ * Ember as well: the same identity is online on two devices, and friends'
+ * messages split between them. From the latest registration.
+ */
+export const identityOnlineElsewhere = writable(false);
+
 // L19: per-friend timers that automatically clear stale "searching"
 // state. The backend emits `friend-searching` and is supposed to
 // follow up with either `friend-confirmed`, `friend-search-failed`,
@@ -909,6 +916,37 @@ export async function initFriendsStore() {
       }),
     );
     registered.push(
+      await listen<{ user_hash: string }>('ember:friend-removed-you', (event) => {
+        const hash = validFriendHash(event.payload?.user_hash);
+        if (!hash) return;
+        // They stay listed, with the conversation, marked as having removed
+        // us; nothing more can be sent to them, and the card says why.
+        const name = friendDisplayName(hash);
+        friendsList.update((list) =>
+          list.map((f) => (f.user_hash.toLowerCase() === hash ? { ...f, mutual: false, removed_you: true } : f)),
+        );
+        onlineFriends.update((s) => {
+          if (!s.has(hash)) return s;
+          const next = new Set(s);
+          next.delete(hash);
+          return next;
+        });
+        clearFileOffersForFriend(hash);
+        scheduleFriendsListRefresh();
+        if (!isChatWindow()) toast(m.friends_removed_you({ name }));
+      }),
+    );
+    registered.push(
+      await listen<{ user_hash: string; chat_v2: boolean }>('ember:friend-chat-v2', (event) => {
+        const hash = validFriendHash(event.payload?.user_hash);
+        if (!hash) return;
+        const chatV2 = event.payload.chat_v2 === true;
+        friendsList.update((list) =>
+          list.map((f) => (f.user_hash.toLowerCase() === hash && f.chat_v2 !== chatV2 ? { ...f, chat_v2: chatV2 } : f)),
+        );
+      }),
+    );
+    registered.push(
       await listen<{ sender_hash: string }>('ember:friend-request-withdrawn', (event) => {
         const hash = validFriendHash(event.payload?.sender_hash);
         if (!hash) return;
@@ -946,6 +984,7 @@ export async function initFriendsStore() {
         initial?: boolean;
         intro_ok?: boolean;
         legacy_stranded_friends?: unknown;
+        elsewhere?: boolean;
       }>('ember:friend-discoverable', (event) => {
         // A failed registration carries no presence detail; keep the last answer.
         if (typeof event.payload?.intro_ok === 'boolean') {
@@ -954,6 +993,7 @@ export async function initFriendsStore() {
             ? raw.map(validFriendHash).filter((h): h is string => h !== null)
             : [];
           legacyStrandedFriends.set(new Set(hashes));
+          identityOnlineElsewhere.set(event.payload.elsewhere === true);
         }
         if (typeof event.payload?.discoverable === 'boolean') {
           if (seedLive) seedLive.discoverable = true;

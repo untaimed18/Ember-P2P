@@ -779,6 +779,21 @@ pub(crate) struct RegistrationOutcome {
     /// legacy intro for, so they cannot find us until they get our current
     /// friend code. Empty while the legacy intro is up for any reason.
     pub legacy_stranded_friends: Vec<[u8; 16]>,
+    /// The server saw another running instance of our identity register since
+    /// this one last did: the same identity is online on another device.
+    /// Always false against a server that predates the check.
+    pub elsewhere: bool,
+}
+
+/// A random id for this run of Ember, sent with each registration so the
+/// server can tell two devices of one identity from one device moving.
+fn presence_instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let mut id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+        hex::encode(id)
+    })
 }
 
 impl RegistrationOutcome {
@@ -896,6 +911,7 @@ pub async fn register(
         "pubkey": hex::encode(pubkey),
         "ts": ts,
         "sig": hex::encode(sig.to_bytes()),
+        "instance": presence_instance(),
     });
     let resp = client(base_url)
         .await?
@@ -905,6 +921,13 @@ pub async fn register(
         .await
         .map_err(|e| format!("rendezvous register failed: {e}"))?;
     if resp.status().is_success() {
+        // A server that predates the check answers with no body.
+        let elsewhere = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|answer| answer.get("elsewhere").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
         // Don't leak the hashed friend ID or our public IP at `info!` level:
         // user-facing logs should not deanonymize the identity. Keep a terse
         // success message at info and the identifying bits at debug.
@@ -1151,6 +1174,7 @@ pub async fn register(
             backfilled_pubkeys,
             backfill_missed,
             legacy_stranded_friends: Vec::new(),
+            elsewhere,
         };
         if outcome.existing_friends_blocked() {
             debug!(
