@@ -274,12 +274,6 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   run 200 times longer each night from a new seed (`soak.yml`,
   `src-tauri/src/fuzz.rs`). Still missing: a build left running against the
   live network.
-- **Find out why most known peers show verification as Needed.** SecureIdent is
-  per session, which explains part of it. Run 30 to 60 minutes with
-  `RUST_LOG=info,ember_lib::network::ed2k::transfer=debug` and compare each
-  peer's `SecIdent:` state with its Known Clients row; if queued or
-  download-side peers never get a challenge, send one when their session
-  starts. Detail: `archived-plans/post-1.7.1.md` item 5.
 
 ## 8. Translations
 
@@ -396,6 +390,16 @@ Taken off the plan, with why, so they are not added back without a new reason.
   release. The cut-over has the most at stake: as the release notes say, a
   member on 1.7.4 or earlier cannot read a private room once its owner runs
   1.8.0.
+- **Challenging queued and download-side peers when their session starts**
+  (`archived-plans/post-1.7.1.md` item 5, "why most known peers show
+  verification as Needed"). A 12-minute run of 1.8.1 on November 28, 2026
+  with SecIdent debug logging showed both sides already challenge: 22 peers
+  challenged, from the upload and the download path, 19 verified. All 3
+  failures were peers sending the all-zero user hash, which shared one
+  credit record, so each was checked against another's key and their
+  credit pooled; 1.8.2 gives that hash no record (`names_no_one`). The other
+  Needed rows are peers not seen this session, as SecureIdent is per session
+  and a stored state loads as Needed.
 - **A test of private messages through two network loops, on its own.** It
   needs a `NetworkState` that tests can build, which is the split's work, so
   it is part of that item (section 7).
