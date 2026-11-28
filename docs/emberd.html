@@ -107,7 +107,7 @@
     <ul>
       <li><strong>Everything the desktop app does,</strong> except what needs a window: search and the spam filter, downloads and uploads, the Library and hashing, friends and chat, channels and private messages, feeds, the IP filter, statistics, the Connection Doctor and <em>Connect through</em>.</li>
       <li><strong>The desktop app&rsquo;s own pages, in your browser,</strong> behind a password. Controls that mean nothing on a server are hidden; the few that need another form have one (see <a href="#differences">What works differently</a>).</li>
-      <li><strong>Files come to the computer you are browsing from:</strong> <em>Save to this computer</em> downloads a finished file through the browser, and audio and video play in the page.</li>
+      <li><strong>Files come to the computer you are browsing from:</strong> <em>Save to this device</em> downloads a finished file through the browser, and audio and video play in the page.</li>
       <li><strong>A command line,</strong> <a href="#ctl"><code>emberd ctl</code></a>, for downloads and searches from a shell or a script.</li>
       <li><strong>One config file</strong> for what the desktop app asks for with its folder pickers: the download folder, the shared folders, and where the web interface listens.</li>
     </ul>
@@ -236,7 +236,7 @@ browse_under = ["/srv/media"]</code></pre>
       <tbody>
         <tr><td><code>data_dir</code><br><code>EMBER_DATA_DIR</code></td><td>Where Ember keeps its identity, settings, library and database</td></tr>
         <tr><td><code>key_file</code><br><code>EMBERD_KEY_FILE</code></td><td>The file Ember&rsquo;s identity and keys are sealed with; made on first start, in the data folder unless set</td></tr>
-        <tr><td><code>web.listen</code><br><code>EMBERD_LISTEN</code></td><td>Where the web interface listens; <code>127.0.0.1:4711</code>, this computer only, unless set</td></tr>
+        <tr><td><code>web.listen</code><br><code>EMBERD_LISTEN</code></td><td>Where the web interface listens; <code>127.0.0.1:4711</code>, reachable only from the device emberd runs on, unless set</td></tr>
         <tr><td><code>web.tls_cert</code><br><code>EMBERD_TLS_CERT</code></td><td>A certificate, as a PEM file, to serve HTTPS; set with <code>tls_key</code></td></tr>
         <tr><td><code>web.tls_key</code><br><code>EMBERD_TLS_KEY</code></td><td>The certificate&rsquo;s private key, as a PEM file</td></tr>
         <tr><td><code>folders.download</code><br><code>EMBERD_DOWNLOAD_DIR</code></td><td>Where downloads are saved</td></tr>
@@ -309,7 +309,7 @@ browse_under = ["/srv/media"]</code></pre>
 
     <h3 id="differences">What works differently</h3>
     <ul>
-      <li><strong>Opening files.</strong> Where the desktop app has <em>Open</em> and <em>Show in folder</em>, emberd has <em>Save to this computer</em>: for files in the Library, finished downloads, followed feeds&rsquo; files, friends&rsquo; attachments and files received in channels. Audio and video play in the page.</li>
+      <li><strong>Opening files.</strong> Where the desktop app has <em>Open</em> and <em>Show in folder</em>, emberd has <em>Save to this device</em>: for files in the Library, finished downloads, followed feeds&rsquo; files, friends&rsquo; attachments and files received in channels. Audio and video play in the page.</li>
       <li><strong>Picking files.</strong> A backup, an IP filter, a collection, a web services list, or a file to send to a friend or a channel comes from the computer you are browsing from. A collection made in the Library is saved by the browser.</li>
       <li><strong>Picking folders.</strong> Folders come from <a href="#folders">the config file</a>, or from inside <code>browse_under</code>. To import from eMule or aMule, emberd looks in their usual places on the server, or you type the folder, which has to be under <code>browse_under</code>.</li>
       <li><strong>Deleting files</strong> deletes them outright, and says so first, since nothing on a server ever empties a trash.</li>

@@ -364,12 +364,12 @@ fn execute(ctl: &Ctl, emberd: &impl Ask) -> Result<(), String> {
             !matches!(s, "completed" | "failed" | "stopped" | "completing")
         }),
         // As the page's Cancel: the batch command, which records the file in
-        // the download history as cancelled.
+        // the download history as canceled.
         Action::Cancel(ids) => act(
             emberd,
             ids,
             ("cancel_transfers_batch", |id| json!({ "transferIds": [id] })),
-            "Cancelled",
+            "Canceled",
             |s| !matches!(s, "completed" | "completing"),
         ),
         Action::Search { words, method, file_type, limit } => search(emberd, words, method, file_type.as_deref(), *limit, ctl.json),

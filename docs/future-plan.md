@@ -245,7 +245,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 - **`emberd`,** the headless build for servers, NAS boxes and Docker, ships
   with 1.8.0: tarballs and `.deb`s for x86-64 and ARM64 and a Docker image,
   with `emberd ctl`, uploads from the browser and browser notifications. 1.8.1
-  adds *Save to this computer* for feeds' files, attachments and files
+  adds *Save to this device* for feeds' files, attachments and files
   received in rooms, collections, eMule import from a typed folder, and
   release sharing. Left, as listed under *Still to do* in
   [headless.md](headless.md): a security review by a person who did not write
@@ -306,19 +306,6 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   emberd's eMule import notes and named Save button
   (`emule_import_*_outside_server`, `emule_import_read_folder`,
   `server_save_named`).
-
-## 9. Left from the 1.8.0 checks
-
-Found by the reviews of every area before 1.8.0 shipped, and left for after
-it: each is low in severity, needs unusual conditions, or needs more change
-than a release candidate should take. What was fixed then is in commit
-`929f0c57` and the wording pass in `2fccc83d`.
-
-**Wording the 1.8.0 audit left:**
-
-- Spellings still split across the English: "this computer" and "this
-  device", "your library" and "your Library", "checked" and "ticked",
-  British and American spellings, and "Failed to…" beside "Could not…".
 
 ## Considered and dropped
 

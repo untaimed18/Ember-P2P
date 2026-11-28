@@ -94,7 +94,7 @@ Shared files are published as keyword records (findable by name) and source reco
 - **A peer that needs to update cannot be told so** — incompatible peers refuse each other cleanly at the version byte and never fold each other into a routing table. Your side counts the refusals, split into peer-older and peer-newer, and the Ember page shows a banner while older peers are being turned away, but the outdated peer cannot decode anything sent to it, so it gets no upgrade prompt.
 - **Multi-keyword search is approximate** — sparse DHT intersection (missing secondary keys are skipped) plus a filename match at emit time, not a strict worldwide AND of every keyword.
 - **No reputation scoring on gossip** — admission is bounded by the diversity caps above, but gossip itself is not scored, so table poisoning under sustained Sybil pressure is only rate-limited.
-- **Not yet exercised end to end** — LowID publishing through buddy `PROXY_STORE` and Ember callback consume, a cold join from an empty contact file with no KAD, and republish behaviour across a full record TTL on a large library.
+- **Not yet exercised end to end** — LowID publishing through buddy `PROXY_STORE` and Ember callback consume, a cold join from an empty contact file with no KAD, and republish behavior across a full record TTL on a large library.
 
 ## EPX — Ember Peer Exchange
 
@@ -368,7 +368,7 @@ eMule users and eD2K servers see your nickname followed by `[https://emberp2p.or
 
 - **Advanced Search** — Multi-tab keyword search across All networks, KAD only, Server only and Ember only methods, with type, size, source, and extension filters.
 - **Spam Detection** — Built-in detection with Relaxed, Balanced (the default) and Aggressive profiles, each setting how high a score must be to count as spam, and automatic result hiding.
-- **Copy eD2K Links** — Copy the link for one result, every ticked result, or the whole result list, from the context menu, the selection toolbar, or Ctrl+C.
+- **Copy eD2K Links** — Copy the link for one result, every checked result, or the whole result list, from the context menu, the selection toolbar, or Ctrl+C.
 - **Library Management** — Virtual-scrolling tables that handle thousands of files, with sorting, filtering, bulk priority edits, comments, ratings, eMule collection support (Open eMule Collection / Create eMule Collection), a scan for missing files, and copy-all-links for the current view. **Chat Files**, **Channel Files** and **Feed Files** at the top open the unshared folders that files from friends, rooms and feeds are saved to.
 - **[Ember-P2P] Name Tag** — Rename selected files to start with `[Ember-P2P]`, with Undo. Settings > Library can also tag completed downloads and new media, archive, disc image and document files in shared folders, never programs, hidden files, files in hidden or git folders, or files with same-name companions (subtitles, cue sheets, split archives, disc folders).
 - **Library Settings** — Settings > Library holds Allow browsing my shares (off by default), Send video uploads without transfer compression, and the [Ember-P2P] name-tag switches; **Add to feed** on Library rows adds files to one of your feeds.

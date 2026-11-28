@@ -567,7 +567,7 @@ async fn media(State(web): State<Shared>, uri: Uri, headers: HeaderMap) -> Respo
     Response::from_parts(parts, Body::from(body))
 }
 
-/// A library file, saved to the browser's computer: "Save to this computer".
+/// A library file, saved to the browser's computer: "Save to this device".
 async fn download(State(web): State<Shared>, uri: Uri) -> Response {
     let encoded = uri.path().strip_prefix("/api/file/").unwrap_or_default();
     let Some((file, length, name)) = crate::commands::sharing::open_library_file_for_download(&web.app, encoded).await

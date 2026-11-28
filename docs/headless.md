@@ -135,7 +135,7 @@ eD2K hash. `--json` prints what `emberd` answered. Run it as the `emberd` user
 
 ### Reaching it from another computer
 
-By default the web interface listens on `127.0.0.1:4711`, this computer only.
+By default the web interface listens on `127.0.0.1:4711`, so only the device emberd runs on can reach it.
 To use it from elsewhere, set `listen = "0.0.0.0:4711"` and either:
 
 - give it a certificate and key (`tls_cert`, `tls_key`) to serve HTTPS, or
@@ -227,9 +227,9 @@ into shared code fails to build there.
   is closed with 4001 and shows the sign-in.
 - `GET /api/media/{path}` serves the library's audio and video for the
   player, with the desktop's `ember-media` checks.
-- `GET /api/file/{path}` is *Save to this computer*: only a file in the library
+- `GET /api/file/{path}` is *Save to this device*: only a file in the library
   index, opened through an approved folder, sent as an attachment.
-- `GET /api/saved/{id}` is *Save to this computer* for what the library index
+- `GET /api/saved/{id}` is *Save to this device* for what the library index
   does not hold: a followed feed's file (`save_feed_item`), a friend's
   attachment (`save_chat_attachment`), a file received in a room or fetched
   from its library (`save_channel_transfer`), and a collection made in the
@@ -354,7 +354,7 @@ the desktop app, from opening the same data.
   nothing on a server empties a trash.
 - Keeping the computer awake, and *When downloads finish*.
 - *Open file*, *Show in folder*, *Open log folder* and the external player:
-  *Save to this computer* (for the Library, finished downloads, followed
+  *Save to this device* (for the Library, finished downloads, followed
   feeds' files, friends' attachments and files received in rooms), the
   in-page player, and the log path shown in About.
 - Native pickers: the config file for folders, and a file sent from the
@@ -454,7 +454,7 @@ the desktop app, from opening the same data.
   page was used from a browser: the first visit and its setup code, signing in
   and out, a wrong and a changed password, the share browser inside and
   outside `browse_under`, its confirmation, sharing and unsharing, *Save to
-  this computer*, a backup downloaded and restored from an upload, Settings'
+  this device*, a backup downloaded and restored from an upload, Settings'
   restart, and the page reconnecting after `emberd` was stopped and started
   again. Every page was visited with `emberd` logging any command it does not
   have; none was asked for.

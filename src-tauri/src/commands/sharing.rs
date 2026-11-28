@@ -3375,7 +3375,7 @@ pub(crate) async fn serve_media_request(
     response.body(body).unwrap_or_default()
 }
 
-/// emberd's "Save to this computer": a Library file opened for the browser to
+/// emberd's "Save to this device": a Library file opened for the browser to
 /// download, with its length and Library name. The containment of
 /// [`serve_media_request`], without its media-type rule: the file is saved,
 /// never shown.

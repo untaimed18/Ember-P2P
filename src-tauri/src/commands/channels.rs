@@ -2702,7 +2702,7 @@ pub async fn send_channel_message(
     let row = tokio::task::spawn_blocking(move || db.get_channel(&id_check))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("channels_send_failed", "Failed to send", e))?
+        .map_err(|e| coded_ctx("channels_send_failed", "Could not send", e))?
         .ok_or_else(|| coded("channels_not_found", "Channel not found"))?;
     if !row.in_room_now() {
         return Err(coded(
@@ -2750,7 +2750,7 @@ pub async fn send_channel_message(
             tokio::task::spawn_blocking(move || db_last.last_sent_channel_message_at(&id_last))
                 .await
                 .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-                .map_err(|e| coded_ctx("channels_send_failed", "Failed to send", e))?;
+                .map_err(|e| coded_ctx("channels_send_failed", "Could not send", e))?;
         // A stamp ahead of the clock is not evidence of a recent send, it is a
         // clock that has moved backwards under us — an NTP correction, or a
         // device that booted with a bad RTC. Clamping it to now reads that as
@@ -2871,7 +2871,7 @@ pub async fn send_channel_message(
     })?
     .map_err(|e| {
         refund_local_send(&channel_id);
-        coded_ctx("channels_send_failed", "Failed to send", e)
+        coded_ctx("channels_send_failed", "Could not send", e)
     })?;
 
     if let Err(e) = state
@@ -2931,7 +2931,7 @@ pub async fn mark_channel_messages_read(
     tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&channel_id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("channels_read_failed", "Failed to mark read", e))?;
+        .map_err(|e| coded_ctx("channels_read_failed", "Could not mark read", e))?;
     Ok(())
 }
 

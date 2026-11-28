@@ -2255,7 +2255,7 @@ pub(super) fn remember_declined_xfer(
 }
 
 /// Receives completed this session, newest last, and where each landed.
-/// emberd's "Save to this computer" (`commands::channels::save_channel_transfer`)
+/// emberd's "Save to this device" (`commands::channels::save_channel_transfer`)
 /// reads it; nothing records the path anywhere else. A room's transfers list
 /// shows a completed receive only until the page reloads, which an emberd
 /// restart makes it do, so this needs to outlast one page's session alone.
