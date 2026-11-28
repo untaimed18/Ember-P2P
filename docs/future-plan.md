@@ -51,9 +51,8 @@ the Windows installer and MSI; the AppImage under
   port of the relay's own, the lookups still driven by the member, one
   throwaway identity per room or feed per lease of up to an hour, at most 4
   leases a relay and 8 identities a lease to stay inside older storers'
-  limits, and direct sending, counted, where no relay is there. Its numbers
-  want a relay's counters from a test run first. The same lease would reach
-  friends behind a symmetric NAT, which friend meets skip.
+  limits, and direct sending, counted, where no relay is there. The same
+  lease would reach friends behind a symmetric NAT, which friend meets skip.
 
 ## 3. Friends
 
@@ -65,9 +64,6 @@ a removal notice (`EMBER_EXT_FRIEND_REMOVED`), the Rendezvous server's
 warning when one identity runs on two devices, the forward secrecy decision,
 and the formats frozen in [friends-format.md](friends-format.md). Left:
 
-- **Run [friends-checklist.md](friends-checklist.md) on real machines,**
-  three or more, one of them unreachable. It takes in the check of friend
-  meets on real restricted NATs.
 - **Ship 1.8.2 with the formats frozen and the badge still on.** Remove the
   badge in the next release if that one needs no format change: in
   `Sidebar.svelte`, the Friends page's header and the website's features
@@ -102,11 +98,6 @@ feed going quiet; Discover keeping a listing's "cannot share" flag across
 restarts; Unfollow and delete files; and the formats frozen with 1.8.2 at
 the end of that file. Left:
 
-- **Run [feeds-checklist.md](feeds-checklist.md) on real machines,** three
-  or more, one of them unreachable. It takes in the two checks only the code
-  had made: reaching a firewalled publisher between two real NATs
-  (`archived-plans/feed-reachability-plan.md`) and sharing a feed's files
-  with the publisher offline.
 - **Ship 1.8.2 with the badge still on, and remove it in the next release**
   if that one needs no format change: in `Sidebar.svelte` (with Friends'),
   the Feeds page's header, "Feeds (beta)" in `README.md`, and the badge
@@ -133,25 +124,6 @@ the end of that file. Left:
 
 Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 5 and 7, "Future improvements", and the 2026-08-18 audit notes.
-
-**Do next:**
-
-- **Validate firewalled publishing live.** The buddy `PROXY_STORE` chain has
-  changed in three places none of which has been seen on a live network: an
-  endorsement before the buddy proxies, no compatibility trailer, and the
-  buddy's own replica attributed to the sender. Walk the chain by its counters,
-  from `BUDDY_ENDORSE_REQ` to `ember_dht_callback_connects`, and check that a
-  publisher with no endorsement publishes nothing for that file and lights
-  `ember_dht_waiting_buddy` until one lands. Also still unexercised: a cold
-  join from an empty contact file with no KAD, and republishing across a full
-  record TTL on a large library.
-- **Find out why rendezvous adverts do not become contacts.** On the 1.7.6
-  run, 11 of 20 listed peers matched no contact. They are probably stale
-  adverts or changed addresses, but if they are reachable nodes failing to
-  join, that is a real loss. From 1.8.0 each listed peer gets a debug line
-  saying why it is or is not dialable, then its ping and its answer
-  (`Ember rendezvous advert` under `RUST_LOG=debug`); one run with those read
-  settles it.
 
 **Waiting on a number:**
 
@@ -260,7 +232,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   produced the original starvation bug, and it is still the most pressing
   architectural risk in the codebase. Each stack would get its own task with
   an explicit message boundary. It is a redesign rather than code motion, so it
-  needs integration testing against live peers. `network/command.rs` is
+  needs integration tests of the loops it makes. `network/command.rs` is
   separable and `NetworkDeps` gives the entry point a real signature. Today only
   `start_network` builds a `NetworkState`, from live sockets and managers; a
   state tests can build comes with the split, and with it a test of private
@@ -268,12 +240,6 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   pacing are covered: `a_private_message_goes_end_to_end_between_two_members`,
   `dm_pacing_invariants_hold`). The receiver's events need an `AppHandle`,
   which Tauri's `test` feature provides.
-- **Overnight runs of Ember itself.** The fuzz loops and the
-  `*_invariants_hold` property tests (the Ember routing table and record
-  store, the KAD routing table, the batch publisher, private-message pacing)
-  run 200 times longer each night from a new seed (`soak.yml`,
-  `src-tauri/src/fuzz.rs`). Still missing: a build left running against the
-  live network.
 
 ## 8. Translations
 
@@ -400,6 +366,15 @@ Taken off the plan, with why, so they are not added back without a new reason.
   credit pooled; 1.8.2 gives that hash no record (`names_no_one`). The other
   Needed rows are peers not seen this session, as SecureIdent is per session
   and a stored state loads as Needed.
+- **Manual test runs.** The real-machine checklists for Friends and Feeds,
+  validating firewalled publishing (the buddy `PROXY_STORE` chain, a cold
+  join with no KAD, republishing across a full record TTL) and reaching a
+  firewalled feed publisher on live networks, the debug run on why
+  rendezvous adverts do not become contacts, and a build left running
+  against the live network. Not to be made, decided on November 28, 2026:
+  only automated tests count. What only real networks show is left to
+  reports and to the diagnostics users send, and the Friends and Feeds
+  badges come off on the formats being frozen, not on a manual run.
 - **A test of private messages through two network loops, on its own.** It
   needs a `NetworkState` that tests can build, which is the split's work, so
   it is part of that item (section 7).
