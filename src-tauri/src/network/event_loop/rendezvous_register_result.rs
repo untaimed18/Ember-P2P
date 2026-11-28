@@ -30,6 +30,7 @@ pub(in crate::network) async fn on_rendezvous_register_result(
             // the full 1+1+N mutation sequence every 10s.
             state.rendezvous_registered = true;
             state.last_presence_blocked = outcome.existing_friends_blocked();
+            state.identity_online_elsewhere = outcome.elsewhere;
             if forced_since_start {
                 // Leave the clock expired so the next tick re-registers with
                 // whatever the forced refresh was waiting for.

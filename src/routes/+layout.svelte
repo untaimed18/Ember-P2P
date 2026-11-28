@@ -19,7 +19,7 @@
   import { startIpFilterWatch } from '$lib/ipFilterWatch';
   import { startNetworkBindWatch } from '$lib/networkBindWatch';
   import { notify } from '$lib/notifications';
-  import { formatBytes } from '$lib/utils';
+  import { formatBytes, formatNumber } from '$lib/utils';
 
   import { initNetworkStore, cleanupNetworkStore, startStatsPoll } from '$lib/stores/network';
   import { initTransferStore, cleanupTransferStore, startTransferPoll } from '$lib/stores/transfers';
@@ -103,6 +103,8 @@
   let { children, data } = $props();
   /** emberd, and this browser is not signed in: the page is the login. */
   const serverLogin = $derived(isServer ? data?.serverLogin : undefined);
+  /** emberd, and it did not answer whether this browser is signed in. */
+  const serverUnreachable = $derived(isServer && data?.serverUnreachable === true);
   let initialized = $state(false);
   let initError = $state('');
   let splashVisible = $state(true);
@@ -337,7 +339,7 @@
     // The chat window's shell starts what it needs itself.
     if (chatWindow) return;
     initTheme();
-    if (serverLogin) return cleanupTheme;
+    if (serverLogin || serverUnreachable) return cleanupTheme;
     const stopStallDetector = startStallDetector();
     const stopToastAreaSync = syncToastAreasWithSettings();
     const splashStartedAt = performance.now();
@@ -456,9 +458,9 @@
       if (count <= 0) return;
       channelToasts.toastSuccess(
         plural(count, {
-          one: () => m.layout_channels_recovered_one({ count }),
+          one: () => m.layout_channels_recovered_one({ count: formatNumber(count) }),
           oneShowsCount: true,
-          other: () => m.layout_channels_recovered_other({ count }),
+          other: () => m.layout_channels_recovered_other({ count: formatNumber(count) }),
         }),
       );
       refreshChannels().catch(() => {});
@@ -562,9 +564,9 @@
       if (count <= 0) return;
       libraryToasts.toastSuccess(
         plural(count, {
-          one: () => m.library_folders_shared_one({ count }),
+          one: () => m.library_folders_shared_one({ count: formatNumber(count) }),
           oneShowsCount: true,
-          other: () => m.library_folders_shared_other({ count }),
+          other: () => m.library_folders_shared_other({ count: formatNumber(count) }),
         }),
       );
     })
@@ -579,9 +581,9 @@
       if (count <= 0) return;
       toastWarning(
         plural(count, {
-          one: () => m.library_folders_share_failed_one({ count }),
+          one: () => m.library_folders_share_failed_one({ count: formatNumber(count) }),
           oneShowsCount: true,
-          other: () => m.library_folders_share_failed_other({ count }),
+          other: () => m.library_folders_share_failed_other({ count: formatNumber(count) }),
         }),
       );
     })
@@ -766,10 +768,10 @@
                 if (migrated > 0) {
                   toastWarning(
                     plural(migrated, {
-                      one: () => m.layout_download_overflow_notice_one({ count: migrated }),
+                      one: () => m.layout_download_overflow_notice_one({ count: formatNumber(migrated) }),
                       oneShowsCount: true,
-                      few: () => m.layout_download_overflow_notice_few({ count: migrated }),
-                      other: () => m.layout_download_overflow_notice_other({ count: migrated }),
+                      few: () => m.layout_download_overflow_notice_few({ count: formatNumber(migrated) }),
+                      other: () => m.layout_download_overflow_notice_other({ count: formatNumber(migrated) }),
                     }),
                   );
                 }
@@ -941,6 +943,11 @@
 
 {#if serverLogin}
 <ServerLogin session={serverLogin} />
+{:else if serverUnreachable}
+<div class="init-error server-unreachable" role="alert">
+  <p>{m.web_runtime_unreachable()}</p>
+  <button onclick={() => location.reload()}>{m.layout_retry()}</button>
+</div>
 {:else if chatWindow}
 <ErrorBoundary variant="window" title={m.chat_dock_render_error()}>
   <ChatWindowShell />
@@ -1249,5 +1256,10 @@
     color: var(--danger);
     text-align: center;
     padding: 40px;
+  }
+
+  .server-unreachable {
+    min-height: 100vh;
+    box-sizing: border-box;
   }
 </style>

@@ -1031,7 +1031,7 @@ pub(super) async fn process_room_friend_request(
 /// pair, but everything between reading a row and clearing it is identical:
 /// try the stored address, fall back to rendezvous, re-read the row in case
 /// the user countermanded it, dial, clear on success.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FriendRequestVerdict {
     /// We sent them a request and are taking it back.
     Withdraw,
@@ -1297,9 +1297,11 @@ async fn ask_unmatched_friend_through_rooms(app_handle: &crate::host::AppHandle,
 }
 
 /// Spawn a rendezvous lookup for a single friend and attempt to connect if found.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_rendezvous_friend_lookup(
     settings: &AppSettings,
     state: &NetworkState,
+    db: &Arc<Database>,
     ember_hash: [u8; 16],
     target_hash: [u8; 16],
     app_handle: &crate::host::AppHandle,
@@ -1332,8 +1334,22 @@ pub(super) fn spawn_rendezvous_friend_lookup(
     // Every caller reserves the slot just before calling this; the release
     // below names that reservation so it cannot free a later one.
     let reserved_at = state.outbound_session_tasks.get(&target_hash).copied();
+    let db_removed = db.clone();
 
     tokio::spawn(async move {
+        // A friend who removed us is not dialed: the dial would carry a
+        // friend request, which their side takes as a new one.
+        let hash_hex = hex::encode(target_hash);
+        let removed_us = tokio::task::spawn_blocking(move || db_removed.friends_removed_us())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|removed| removed.contains(&hash_hex));
+        if removed_us {
+            debug!("Not looking up friend {}: they removed us", hex::encode(target_hash));
+            release_friend_lookup_slot(&ultx_fc, target_hash, reserved_at).await;
+            return;
+        }
         match rendezvous::lookup(
             &rv_url,
             &our_eh,
@@ -1566,22 +1582,32 @@ pub(super) fn spawn_rendezvous_friend_lookup(
         // misleading `ember:friend-offline` / `ember:browse-error`
         // events for a peer who was never online from the user's
         // point of view.
-        if let Err(e) = ultx_fc
-            .send(upload_server::UploadEvent {
-                transfer_id: String::new(),
-                kind: upload_server::UploadEventKind::EmberFriendSearchFailed {
-                    ember_hash: target_hash,
-                    reserved_at,
-                },
-            })
-            .await
-        {
-            warn!(
-                "Failed to release rendezvous friend lookup slot for {}: {e}",
-                hex::encode(target_hash)
-            );
-        }
+        release_friend_lookup_slot(&ultx_fc, target_hash, reserved_at).await;
     });
+}
+
+/// Release the `outbound_session_tasks` slot a friend lookup's caller
+/// reserved, naming that reservation so it cannot free a later one.
+async fn release_friend_lookup_slot(
+    ul_event_tx: &mpsc::Sender<upload_server::UploadEvent>,
+    target_hash: [u8; 16],
+    reserved_at: Option<std::time::Instant>,
+) {
+    if let Err(e) = ul_event_tx
+        .send(upload_server::UploadEvent {
+            transfer_id: String::new(),
+            kind: upload_server::UploadEventKind::EmberFriendSearchFailed {
+                ember_hash: target_hash,
+                reserved_at,
+            },
+        })
+        .await
+    {
+        warn!(
+            "Failed to release rendezvous friend lookup slot for {}: {e}",
+            hex::encode(target_hash)
+        );
+    }
 }
 
 #[cfg(test)]

@@ -233,11 +233,14 @@ struct ControlSocket;
 async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let api = path.starts_with("/api/");
-    let public = matches!(path.as_str(), "/api/health" | "/api/session" | "/api/setup" | "/api/login");
+    // Logging out is open to a session already gone, so its cookie is still
+    // cleared rather than left behind a refusal.
+    let public = matches!(path.as_str(), "/api/health" | "/api/session" | "/api/setup" | "/api/login" | "/api/logout");
     let control = request.extensions().get::<ControlSocket>().is_some();
     let headers = request.headers();
     let changes = request.method() != Method::GET && request.method() != Method::HEAD;
     let bearer = bearer_token(headers);
+    let mut refresh_cookie: Option<String> = None;
 
     if api {
         // A token is for scripts, which send no cookies a page could abuse.
@@ -245,7 +248,15 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
             _ if control => Some(Caller::Token),
             (Some(token), _) if web.auth.api_token_valid(token) => Some(Caller::Token),
             (Some(_), _) => None,
-            (None, Some(token)) if web.auth.session_valid(&token) => Some(Caller::Session(token)),
+            (None, Some(token)) => match web.auth.use_session(&token) {
+                Some(refresh) => {
+                    if refresh {
+                        refresh_cookie = Some(token.clone());
+                    }
+                    Some(Caller::Session(token))
+                }
+                None => None,
+            },
             _ => None,
         };
         let from_page = !matches!(caller, Some(Caller::Token));
@@ -259,18 +270,24 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
         if from_page && changes && headers.get(REQUEST_HEADER).is_none() {
             return refuse(StatusCode::FORBIDDEN, "server_cross_origin", "That request did not come from Ember's page");
         }
-        if !public {
-            match caller {
-                Some(caller) => {
-                    request.extensions_mut().insert(caller);
-                }
-                None => return refuse(StatusCode::UNAUTHORIZED, "server_login_required", "Log in to Ember first"),
+        match caller {
+            Some(caller) => {
+                request.extensions_mut().insert(caller);
             }
+            None if public => {}
+            None => return refuse(StatusCode::UNAUTHORIZED, "server_login_required", "Log in to Ember first"),
         }
     }
 
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    // The cookie's own lifetime runs from when it was set; renewed with the
+    // session's, or an active session would be logged out after the idle limit.
+    if let Some(token) = refresh_cookie {
+        if !headers.contains_key(header::SET_COOKIE) {
+            headers.insert(header::SET_COOKIE, session_cookie(&web, &token));
+        }
+    }
     headers.insert(header::CONTENT_SECURITY_POLICY, web.csp.clone());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -701,9 +718,11 @@ enum Upload {
 async fn save_upload(body: Body, path: &Path) -> Result<(), Upload> {
     use futures::StreamExt as _;
     use tokio::io::AsyncWriteExt as _;
-    let partial = path.with_extension("partial");
+    // Its own name for each upload: two at once, from two tabs, would
+    // otherwise write into one file, and the one renamed last would be both.
+    let partial = path.with_extension(format!("partial-{:016x}", rand::random::<u64>()));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(&partial).map_err(|_| Upload::Failed)?;

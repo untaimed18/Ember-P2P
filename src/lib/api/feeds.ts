@@ -311,8 +311,10 @@ export const saveFeedItem = async (publisher: string, salt: string, ed2k: string
   saveOffered(await invoke<string>('save_feed_item', { publisher, salt, ed2k }));
 
 /** Walk the public feed index. Shards arrive on {@link FEEDS_FOUND_EVENT}
- *  tagged `walk` as they land; the result is the whole set. */
-export const discoverFeeds = (walk: string): Promise<DiscoveredFeed[]> => invoke('discover_feeds', { walk });
+ *  tagged `walk` as they land; the result is the whole set, with how many
+ *  feeds only a newer Ember shows. */
+export const discoverFeeds = (walk: string): Promise<{ feeds: DiscoveredFeed[]; later: number }> =>
+  invoke('discover_feeds', { walk });
 /** What the last walk found, without the network. */
 export const cachedDiscoveredFeeds = (): Promise<DiscoveredFeed[]> => invoke('cached_discovered_feeds');
 /** Hide a feed from Discover, or with no `salt` all of its publisher's. */

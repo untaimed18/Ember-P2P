@@ -508,15 +508,45 @@ pub(crate) async fn start_promoted_downloads(state: &AppState, promoted: &[Trans
         .await
         {
             tracing::warn!("Failed to start promoted download {}: {e}", transfer.id);
-            let mut manager = state.transfer_manager.write().await;
-            let _ = manager.fail(
-                &transfer.id,
-                TransferFailureCode::NetworkChannelUnavailable,
-                Some("permanent".to_string()),
-                None,
-            );
+            fail_unstarted_download(None, state, &transfer.id).await;
         }
     }
+}
+
+/// A download whose start never reached the network task, failed as any
+/// failure is: saved, so the next launch does not bring back its old state,
+/// the page told when there is a window to tell, and offered Resume while
+/// its `.part` is there to continue from.
+async fn fail_unstarted_download(app: Option<&crate::host::AppHandle>, state: &AppState, transfer_id: &str) {
+    let failed = {
+        let mut manager = state.transfer_manager.write().await;
+        let _ = manager.fail(
+            transfer_id,
+            TransferFailureCode::NetworkChannelUnavailable,
+            Some("permanent".to_string()),
+            None,
+        );
+        manager.get_transfer(transfer_id).cloned()
+    };
+    let Some(failed) = failed else {
+        return;
+    };
+    if let Err(e) = persist_transfer(state, &failed).await {
+        tracing::error!(
+            "Failed to persist network-start failure for transfer {}: {e}",
+            transfer_id_short(transfer_id)
+        );
+    }
+    if let Some(app) = app {
+        let _ = app.emit("transfer-failed", &failed);
+    }
+    let roots = state.config.read().await.settings.download_roots();
+    let present = check_failed_partial(roots, transfer_id.to_string()).await;
+    state
+        .transfer_manager
+        .write()
+        .await
+        .note_failed_partial(transfer_id, present == Some(true));
 }
 
 /// The link a Failed download is revived by when it is added again, carrying
@@ -601,13 +631,7 @@ async fn revive_failed_download(
     .await
     {
         tracing::warn!("Failed to start revived download {}: {e}", row.id);
-        let mut manager = state.transfer_manager.write().await;
-        let _ = manager.fail(
-            &row.id,
-            TransferFailureCode::NetworkChannelUnavailable,
-            Some("permanent".to_string()),
-            None,
-        );
+        fail_unstarted_download(Some(app), state, &row.id).await;
     }
     Ok(Some(row))
 }
@@ -2232,20 +2256,28 @@ pub async fn pause_transfers_batch(
 ) -> Result<(), String> {
     check_batch_size(&transfer_ids)?;
     let transfer_ids = without_completing(&state, transfer_ids).await;
-    let (paused, promoted) = {
+    let (paused, promoted, transfer_ids) = {
         let mut manager = state.transfer_manager.write().await;
-        for transfer_id in &transfer_ids {
-            if let Some(control) = manager.get_control(transfer_id) {
-                control.pause();
-                // Cancel too, exactly as the single-transfer pause does: pause
-                // alone leaves detached per-source tasks running on this
-                // control, and leaves a verification pass reading the whole
-                // file to the end. Safe because a resume routes through
-                // `start_promoted_downloads`, which cancels whatever is
-                // registered and installs a fresh control.
-                control.cancel();
-            }
-        }
+        // One whose verified file has begun moving into place is left to
+        // complete: see `TransferControl::begin_finishing`.
+        let transfer_ids: Vec<String> = transfer_ids
+            .into_iter()
+            .filter(|transfer_id| {
+                manager.get_control(transfer_id).is_none_or(|control| {
+                    control.stop_unless_finishing(|control| {
+                        control.pause();
+                        // Cancel too, exactly as the single-transfer pause
+                        // does: pause alone leaves detached per-source tasks
+                        // running on this control, and leaves a verification
+                        // pass reading the whole file to the end. Safe because
+                        // a resume routes through `start_promoted_downloads`,
+                        // which cancels whatever is registered and installs a
+                        // fresh control.
+                        control.cancel();
+                    })
+                })
+            })
+            .collect();
         if hold.unwrap_or(false) {
             // Should neither the cancel nor the Undo ever come (the page
             // reloaded under its toast), the slots are not left empty for
@@ -2259,9 +2291,10 @@ pub async fn pause_transfers_batch(
                 let promoted = state.transfer_manager.write().await.promote_available();
                 start_promoted_downloads(&state, &promoted).await;
             });
-            (manager.pause_many(&transfer_ids), Vec::new())
+            (manager.pause_many(&transfer_ids), Vec::new(), transfer_ids)
         } else {
-            manager.pause_and_promote_many(&transfer_ids)
+            let (paused, promoted) = manager.pause_and_promote_many(&transfer_ids);
+            (paused, promoted, transfer_ids)
         }
     };
     let statuses: Vec<(String, TransferStatus)> = paused
@@ -2460,8 +2493,12 @@ pub async fn stop_transfers_batch(
     for transfer_id in transfer_ids {
         let (stopped, promoted) = {
             let mut manager = state.transfer_manager.write().await;
-            if let Some(control) = manager.get_control(&transfer_id) {
-                control.cancel();
+            // Left to complete once its verified file is moving into place.
+            if manager
+                .get_control(&transfer_id)
+                .is_some_and(|control| !control.stop_unless_finishing(|control| control.cancel()))
+            {
+                continue;
             }
             (manager.is_pending(&transfer_id), manager.stop(&transfer_id))
         };
@@ -2573,10 +2610,15 @@ pub async fn cancel_transfers_batch(
             let info = manager
                 .get_transfer(&transfer_id)
                 .map(|t| (t.file_hash.clone(), t.file_name.clone(), t.total_size));
-            if let Some(control) = manager.get_control(&transfer_id) {
-                // Discard, not cancel: this path deletes the `.part`, so the
-                // writer should drop its handle without fsyncing it first.
-                control.discard();
+            // Discard, not cancel: this path deletes the `.part`, so the
+            // writer should drop its handle without fsyncing it first. Not
+            // once the verified file is moving into place: the move would
+            // land a file with no row, from a `.part` deleted under it.
+            if manager
+                .get_control(&transfer_id)
+                .is_some_and(|control| !control.stop_unless_finishing(|control| control.discard()))
+            {
+                continue;
             }
             (manager.cancel(&transfer_id), info)
         };
@@ -2697,11 +2739,17 @@ pub async fn pause_transfer(
     }
     let (status, promoted) = {
         let mut manager = state.transfer_manager.write().await;
-        if let Some(control) = manager.get_control(&transfer_id) {
-            control.pause();
-            // Also cancel so detached per-source tasks exit (pause alone used
-            // to leave orphans until hard abort). Resume replaces the control.
-            control.cancel();
+        // Left to complete once its verified file is moving into place.
+        if manager.get_control(&transfer_id).is_some_and(|control| {
+            !control.stop_unless_finishing(|control| {
+                control.pause();
+                // Also cancel so detached per-source tasks exit (pause alone
+                // used to leave orphans until hard abort). Resume replaces the
+                // control.
+                control.cancel();
+            })
+        }) {
+            return Ok(());
         }
         let promoted = manager.pause_and_promote(&transfer_id);
         let status = manager.get_transfer(&transfer_id).map(|t| t.status.clone());
@@ -2748,8 +2796,12 @@ pub async fn stop_transfer(
     }
     let (stopped, promoted) = {
         let mut manager = state.transfer_manager.write().await;
-        if let Some(control) = manager.get_control(&transfer_id) {
-            control.cancel();
+        // Left to complete once its verified file is moving into place.
+        if manager
+            .get_control(&transfer_id)
+            .is_some_and(|control| !control.stop_unless_finishing(|control| control.cancel()))
+        {
+            return Ok(());
         }
         (manager.is_pending(&transfer_id), manager.stop(&transfer_id))
     };
@@ -3274,15 +3326,21 @@ pub(crate) async fn discard_transfer(state: &AppState, transfer_id: String, keep
     }
     let promoted = {
         let mut manager = state.transfer_manager.write().await;
-        if let Some(control) = manager.get_control(&transfer_id) {
-            // Remove-from-List deletes the Temp `.part`/`.part.met` too (a
-            // failed download's bytes were relocated above), unless they are
-            // on a drive that is not there and are to be left alone.
-            if leave_files {
-                control.cancel();
-            } else {
-                control.discard();
-            }
+        // Remove-from-List deletes the Temp `.part`/`.part.met` too (a
+        // failed download's bytes were relocated above), unless they are on
+        // a drive that is not there and are to be left alone. Not once the
+        // verified file is moving into place: it is left to complete.
+        let stopped = manager.get_control(&transfer_id).is_none_or(|control| {
+            control.stop_unless_finishing(|control| {
+                if leave_files {
+                    control.cancel();
+                } else {
+                    control.discard();
+                }
+            })
+        });
+        if !stopped {
+            return Ok(());
         }
         manager.remove(&transfer_id)
     };
@@ -4109,12 +4167,18 @@ pub async fn pause_all_transfers(
             })
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &active_ids {
-            if let Some(control) = manager.get_control(id) {
-                control.pause();
-                control.cancel();
-            }
-        }
+        // Those whose verified file is moving into place are left to complete.
+        let active_ids: Vec<String> = active_ids
+            .into_iter()
+            .filter(|id| {
+                manager.get_control(id).is_none_or(|control| {
+                    control.stop_unless_finishing(|control| {
+                        control.pause();
+                        control.cancel();
+                    })
+                })
+            })
+            .collect();
         let queued_ids = manager.queue.iter().filter(|t| {
             t.direction == TransferDirection::Download
                 && t.status != TransferStatus::Paused
@@ -4255,6 +4319,12 @@ pub async fn clear_completed(
         }
     });
     let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+    // What `TransferManager::remove` forgets with a row: its collection
+    // folder, kept past completion on purpose, and its feed folder.
+    for id in &ids {
+        crate::storage::category_folders::forget(id);
+        crate::sharing::feed_downloads::forget(id);
+    }
     drop(manager);
 
     let dl_roots = state.config.read().await.settings.download_roots();

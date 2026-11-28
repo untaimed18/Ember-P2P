@@ -1525,8 +1525,13 @@ impl EmberRecordReader {
             return None;
         }
         // The record's signed bytes keep the publisher's raw name; only the
-        // display/derived copy is sanitized, as on the KAD result path.
-        let name = crate::security::sanitize_remote_text(&rec.file_name, 8192);
+        // display/derived copy is sanitized, and cut to the length the server
+        // and KAD rows are, past which the row could not be marked as spam,
+        // explained or searched from: as on the KAD result path.
+        let name = crate::network::ed2k::server::cap_result_name(crate::security::sanitize_remote_text(
+            &rec.file_name,
+            8192,
+        ));
         if name.is_empty() {
             return None;
         }

@@ -107,6 +107,14 @@ pub struct TransferControl {
     /// and the `.part.met` sidecar both read this so a rename sticks even on
     /// the callback path, whose tracker is not in the shared registry.
     pending_rename: std::sync::Mutex<PendingRename>,
+    /// Held while the finish of a verified download begins and while the
+    /// user's pause, stop, cancel or removal of it is decided, so neither can
+    /// slip between the other's check and its act.
+    finish_gate: std::sync::Mutex<()>,
+    /// The worker has begun moving the verified file into place, on a task no
+    /// stop reaches: one now would leave the moved file with no row, or delete
+    /// the `.part` mid-copy. Set only with `finish_gate` held.
+    finishing: AtomicBool,
 }
 
 /// A rename waiting for completion, and whether completion has already read
@@ -141,11 +149,41 @@ impl TransferControl {
             download_priority: AtomicU8::new(2),
             friends_only: AtomicBool::new(false),
             pending_rename: std::sync::Mutex::new(PendingRename::default()),
+            finish_gate: std::sync::Mutex::new(()),
+            finishing: AtomicBool::new(false),
         })
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Begin the finish of a verified download: the move into place. `false`
+    /// when a stop came first, which the worker then honours instead.
+    pub fn begin_finishing(&self) -> bool {
+        let _gate = self.finish_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled() {
+            return false;
+        }
+        self.finishing.store(true, Ordering::Release);
+        true
+    }
+
+    /// Whether the finish has begun (see [`Self::begin_finishing`]).
+    pub fn is_finishing(&self) -> bool {
+        self.finishing.load(Ordering::Acquire)
+    }
+
+    /// Run `stop`, a user's pause, stop, cancel or removal of this transfer,
+    /// unless its finish has begun, in which case nothing is done and the
+    /// row is left to complete. Whether it ran.
+    pub fn stop_unless_finishing(&self, stop: impl FnOnce(&Self)) -> bool {
+        let _gate = self.finish_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_finishing() {
+            return false;
+        }
+        stop(self);
+        true
     }
 
     pub fn cancel(&self) {
@@ -2813,6 +2851,27 @@ impl TransferManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A user's stop and the finish of a verified download never both
+    /// happen: whichever is decided first stands, and the other does nothing.
+    #[test]
+    fn a_stop_and_the_finish_of_a_verified_download_never_both_happen() {
+        let stopped_first = TransferControl::new();
+        assert!(stopped_first.stop_unless_finishing(|control| control.discard()));
+        assert!(!stopped_first.begin_finishing(), "the worker honours a stop that came first");
+        assert!(!stopped_first.is_finishing());
+
+        let finishing = TransferControl::new();
+        assert!(finishing.begin_finishing());
+        assert!(
+            !finishing.stop_unless_finishing(|control| {
+                control.pause();
+                control.cancel();
+            }),
+            "a stop after the move began is refused"
+        );
+        assert!(!finishing.is_cancelled() && !finishing.is_paused(), "and changed nothing");
+    }
 
     /// A rename lands before completion reads the name or is refused — never
     /// accepted after it, where it would relabel a row whose file on disk

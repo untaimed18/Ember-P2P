@@ -149,11 +149,14 @@
       sessionId = view.session_id;
       applyView(view, { recordHistory: false });
       expanded = new Set([view.current.id]);
+      // Where the user may already have clicked before the reopen below lands:
+      // a folder they chose is not taken away again.
+      const loadAtStart = loadGen;
       // Back where the user last browsed, which is usually where the next
       // files to share are. A folder since removed falls through to the default.
       const lastPath = readLastPath();
-      const reopened = !!lastPath && (await openPathQuietly(lastPath, gen));
-      if (!reopened && gen === sessionGen) {
+      const reopened = !!lastPath && (await openPathQuietly(lastPath, gen, loadAtStart));
+      if (!reopened && gen === sessionGen && loadGen === loadAtStart) {
         // This PC repeats the same places in both panes, and it cannot be
         // shared. Land in Documents (then Downloads) so the list is files.
         const start = view.children.find((entry) => entry.kind === 'documents')
@@ -176,12 +179,15 @@
     try { localStorage.setItem(LAST_PATH_KEY, path); } catch { /* storage unavailable */ }
   }
 
-  /** Open `path` at session start, reporting nothing if it is gone. */
-  async function openPathQuietly(path: string, gen: number): Promise<boolean> {
+  /** Open `path` at session start, reporting nothing if it is gone; left
+   *  unopened, as if it had been, once the user has opened a folder since
+   *  `loadAtStart`. */
+  async function openPathQuietly(path: string, gen: number, loadAtStart: number): Promise<boolean> {
     if (sessionId == null) return false;
     try {
       const view = await navigateShareBrowser(sessionId, path);
       if (gen !== sessionGen) return false;
+      if (loadGen !== loadAtStart) return true;
       applyView(view);
       const next = new Set(expanded);
       next.add(view.current.id);

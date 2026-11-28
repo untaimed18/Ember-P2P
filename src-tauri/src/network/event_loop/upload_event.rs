@@ -682,7 +682,7 @@ pub(in crate::network) async fn on_upload_event(
             // unless chat with them was turned off since, which
             // holds it until it is back on or ages out.
             if still_friend && settings.chat_allowed_with(ember_hash) {
-                let delivered = if chat_flush_awaits_features(db, &state.ember_sessions, *ember_hash).await {
+                let delivered = if chat_flush_awaits_features(&state.ember_sessions, *ember_hash).await {
                     Vec::new()
                 } else {
                     flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, *ember_hash)
@@ -852,7 +852,7 @@ pub(in crate::network) async fn on_upload_event(
                 chat_attach::on_friend_session(state, *ember_hash).await;
                 send_friend_status(state, settings, &ed25519_secret_key, *ember_hash).await;
                 if settings.chat_allowed_with(ember_hash) {
-                    let delivered = if chat_flush_awaits_features(db, &state.ember_sessions, *ember_hash).await {
+                    let delivered = if chat_flush_awaits_features(&state.ember_sessions, *ember_hash).await {
                         Vec::new()
                     } else {
                         flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, *ember_hash)
@@ -1217,6 +1217,14 @@ pub(in crate::network) async fn on_upload_event(
 
     if let UploadEventKind::EmberFriendFeatures { ember_hash: features_eh, features } = event.kind {
         if friend_hashes.read().await.contains(&features_eh) {
+            // What waited at the session's start for this word, ahead of the
+            // edits and reactions below, which may name it.
+            if settings.chat_allowed_with(&features_eh) {
+                let delivered =
+                    flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, features_eh)
+                        .await;
+                note_later_session_flush(state, features_eh, delivered);
+            }
             note_friend_chat_features(
                 db,
                 app_handle,
@@ -1226,13 +1234,6 @@ pub(in crate::network) async fn on_upload_event(
                 features,
             )
             .await;
-            // What waited at the session's start for this word.
-            if settings.chat_allowed_with(&features_eh) {
-                let delivered =
-                    flush_pending_chat(db, app_handle, &state.ember_sessions, &ed25519_secret_key, features_eh)
-                        .await;
-                note_later_session_flush(state, features_eh, delivered);
-            }
         }
     }
 
@@ -1826,7 +1827,7 @@ pub(in crate::network) async fn on_upload_event(
                     "user_hash": hash_hex,
                 }));
                 spawn_rendezvous_friend_lookup(
-                    settings, state, ember_hash, dc_eh,
+                    settings, state, db, ember_hash, dc_eh,
                     app_handle, friend_hashes, ul_event_tx,
                     ed25519_pubkey, ed25519_secret_key,
                 );

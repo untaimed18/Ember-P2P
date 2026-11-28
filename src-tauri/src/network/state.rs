@@ -1257,6 +1257,10 @@ pub(super) struct NetworkState {
     /// the `ember:friend-discoverable` event; `IsFriendDiscoverable` is
     /// `rendezvous_registered && !last_presence_blocked`.
     pub(super) last_presence_blocked: bool,
+    /// The last successful `/register` said this identity is online on
+    /// another device too. What `ember:friend-discoverable` carries as
+    /// `elsewhere`, kept for a window that opens between two heartbeats.
+    pub(super) identity_online_elsewhere: bool,
     /// Invalidates late initial/heartbeat results after timeout/disconnect.
     pub(super) rendezvous_register_generation: u64,
     /// The beat the next `/register` selects its rooms with. See

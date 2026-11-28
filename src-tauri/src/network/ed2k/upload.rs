@@ -86,6 +86,11 @@ pub struct EmberSessionHandle {
     features: Arc<std::sync::atomic::AtomicU32>,
 }
 
+/// Kept beside a session's feature bits once the friend announced them, so a
+/// session that announced none is told from one not yet heard. Ours alone,
+/// never on the wire: the friend's word is only ever read through it.
+const FEATURES_ANNOUNCED: u32 = 1 << 31;
+
 static NEXT_EMBER_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One live secure session in [`SECURE_REVOCATION_INDEX`].
@@ -187,6 +192,7 @@ impl EmberSessionHandle {
     /// Take up the feature bits the friend announced, on this session and on
     /// every other live secure session of the same friend.
     pub fn mark_features(&self, features: u32) {
+        let features = features | FEATURES_ANNOUNCED;
         self.features.store(features, Ordering::Relaxed);
         let (Some(registration), Some(index)) =
             (self.secure_registration.as_ref(), SECURE_REVOCATION_INDEX.get())
@@ -202,6 +208,12 @@ impl EmberSessionHandle {
     /// Whether the friend announced `feature` (`EMBER_FEATURE_*`).
     pub fn has_feature(&self, feature: u32) -> bool {
         self.features.load(Ordering::Relaxed) & feature != 0
+    }
+
+    /// Whether the friend has said what it reads, on this session or another
+    /// live one: `EMBER_EXT_FEATURES` arrived, whatever its bits.
+    pub fn features_announced(&self) -> bool {
+        self.has_feature(FEATURES_ANNOUNCED)
     }
 
     /// Record that the friend's build honours friends-only markings, on this

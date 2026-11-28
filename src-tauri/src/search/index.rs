@@ -1041,6 +1041,28 @@ impl LocalIndex {
         changed
     }
 
+    /// Every path [`Self::set_file_shared_by_path`] acts on for `path`: it, or
+    /// once hashed every copy of its content, whatever each is shared as now.
+    /// Empty when the index does not hold `path`.
+    pub fn paths_shared_with(&self, path: &str) -> Vec<String> {
+        let key = normalize_path_key(path);
+        let Some(selected) = self.files.iter().find(|file| normalize_path_key(&file.path) == key) else {
+            return Vec::new();
+        };
+        let hash = &selected.hash;
+        self.files
+            .iter()
+            .filter(|file| {
+                if hash.is_empty() {
+                    normalize_path_key(&file.path) == key
+                } else {
+                    &file.hash == hash
+                }
+            })
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
     pub fn set_file_shared_by_path(&mut self, path: &str, shared: bool) -> ShareMutation {
         let key = normalize_path_key(path);
         let Some(selected) = self
@@ -1122,6 +1144,30 @@ impl LocalIndex {
     /// second round of path lookups. Files with no hash yet (still hashing)
     /// are skipped — there's no known.met record to persist the flag into
     /// yet, mirroring `set_shared_by_path_prefix`.
+    /// Every path [`Self::set_shared_by_paths`] acts on for `paths`, in one
+    /// pass: those of them the index holds, and every copy of the content of
+    /// those hashed, whatever each is shared as now.
+    pub fn paths_shared_with_any(&self, paths: &[String]) -> Vec<String> {
+        let keys: HashSet<String> = paths.iter().map(|p| normalize_path_key(p)).collect();
+        let hashes: HashSet<&str> = self
+            .files
+            .iter()
+            .filter(|file| !file.hash.is_empty() && keys.contains(&normalize_path_key(&file.path)))
+            .map(|file| file.hash.as_str())
+            .collect();
+        self.files
+            .iter()
+            .filter(|file| {
+                if file.hash.is_empty() {
+                    keys.contains(&normalize_path_key(&file.path))
+                } else {
+                    hashes.contains(file.hash.as_str())
+                }
+            })
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
     pub fn set_shared_by_paths(&mut self, paths: &[String], shared: bool) -> ShareMutation {
         let keys: HashSet<String> = paths.iter().map(|p| normalize_path_key(p)).collect();
         let hashes: HashSet<String> = self
@@ -1855,6 +1901,37 @@ mod local_index_tests {
         assert!(index.get_by_path("S/copy-of-a.bin").unwrap().shared, "every copy it flipped");
         assert!(!index.get_by_path("S/b.bin").unwrap().shared, "another command's change stays");
         assert!(!index.get_by_path("S/new.bin").unwrap().shared, "a row it never flipped");
+    }
+
+    /// What an unshare is about to act on is known before it runs, so its
+    /// folder lists can be cleared first: every copy, already unshared or not.
+    #[test]
+    fn the_paths_an_unshare_reaches_are_known_before_it_runs() {
+        let h = |byte: u8| format!("{byte:02x}").repeat(16);
+        let mut index = LocalIndex::new();
+        index.add_files(vec![
+            file("S/a.bin", &h(1), true, "normal"),
+            file("T/copy-of-a.bin", &h(1), false, "normal"),
+            file("S/b.bin", &h(2), true, "normal"),
+            file("S/pending.bin", "", true, "normal"),
+            file("S/other-pending.bin", "", true, "normal"),
+        ]);
+        let mut one = index.paths_shared_with("S/a.bin");
+        one.sort();
+        assert_eq!(one, vec!["S/a.bin", "T/copy-of-a.bin"]);
+        assert_eq!(index.paths_shared_with("S/pending.bin"), vec!["S/pending.bin"]);
+        assert!(index.paths_shared_with("S/unknown.bin").is_empty());
+
+        let asked = vec!["S/a.bin".to_string(), "S/pending.bin".to_string(), "S/gone.bin".to_string()];
+        let mut many = index.paths_shared_with_any(&asked);
+        many.sort();
+        assert_eq!(many, vec!["S/a.bin", "S/pending.bin", "T/copy-of-a.bin"]);
+        let mut acted: Vec<String> = {
+            let mutation = index.set_shared_by_paths(&asked, false);
+            mutation.hashed_paths.into_iter().chain(mutation.pending_paths).collect()
+        };
+        acted.sort();
+        assert!(acted.iter().all(|path| many.contains(path)), "nothing outside what was named");
     }
 
     /// One pass applies what a call per path did: a hashed path moves every

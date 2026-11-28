@@ -1546,7 +1546,7 @@ impl Database {
                     item_count = excluded.item_count, list_size = excluded.list_size,
                     sequence = excluded.sequence, listed_at = excluded.listed_at,
                     total_size = excluded.total_size, cannot_share = excluded.cannot_share
-                 WHERE excluded.listed_at > feeds_discovered.listed_at",
+                 WHERE excluded.listed_at >= feeds_discovered.listed_at",
             )?;
             let mut seen = tx.prepare("SELECT first_seen FROM feeds_discovered WHERE publisher = ?1 AND salt = ?2")?;
             for feed in found {
@@ -1964,6 +1964,10 @@ mod tests {
         assert_eq!(title("a").as_deref(), Some("A2"));
         assert_eq!(title("b").as_deref(), Some("B"), "an older listing does not replace a newer");
         assert!(!shares(&feeds, "b"), "nor what the newer said of its files");
+        // The same listing heard again, as a walk after an upgrade hears one
+        // cached before the column was: what it says is taken.
+        db.feeds_discovered_put(&[discovered("b", 100, "B")], &[], 2000).unwrap();
+        assert!(shares(&db.feeds_discovered(2000, 10_000).unwrap(), "b"), "the listing heard again is taken");
 
         db.feeds_discovered_put(&[], &[(PUB.into(), "a".into(), 150), (PUB.into(), "b".into(), 150)], 3000).unwrap();
         let feeds = db.feeds_discovered(3000, 10_000).unwrap();

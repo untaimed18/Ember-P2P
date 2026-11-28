@@ -23,6 +23,7 @@ vi.mock('$lib/api/friends', () => ({
   getOnlineFriends: async () => [],
   getUnreadMessageCounts: async () => new Map(),
   isFriendDiscoverable: async () => false,
+  isIdentityOnlineElsewhere: async () => false,
   markAllChatsRead: async () => {
     duringMarkAll?.();
     return leftUnread;

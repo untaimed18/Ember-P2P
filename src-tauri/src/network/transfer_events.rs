@@ -424,6 +424,8 @@ pub(super) async fn handle_download_event(
                             | TransferStatus::Insufficient
                             | TransferStatus::Completed
                             | TransferStatus::Failed
+                            // Past verifying: a late one must not roll it back.
+                            | TransferStatus::Completing
                     )
                 })
             };

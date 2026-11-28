@@ -2674,9 +2674,11 @@ async fn handle_command_inner(
                 .estimated_network_size()
                 .unwrap_or(0)
                 .min(u32::MAX as u64) as u32;
+            // Before the backlog, as the republish pass reads them: what is
+            // due depends on whether the storer is selective now.
+            state.ember_dht.refresh_selective_storer();
             diag.ember_dht_republish_backlog =
                 ember_republish_backlog(state).min(u32::MAX as usize) as u32;
-            state.ember_dht.refresh_selective_storer();
             diag.ember_dht_replication_paused = ember_storer_republish_paused(state);
             let (reach_open, reach_firewalled, reach_unknown) = state.ember_dht.reach_census();
             diag.ember_dht_contacts_reach_open = reach_open.min(u32::MAX as usize) as u32;
@@ -3979,6 +3981,10 @@ async fn handle_command_inner(
 
         NetworkCommand::IsFriendDiscoverable { tx } => {
             let _ = tx.send(state.rendezvous_registered && !state.last_presence_blocked);
+        }
+
+        NetworkCommand::IsIdentityOnlineElsewhere { tx } => {
+            let _ = tx.send(state.identity_online_elsewhere);
         }
 
         NetworkCommand::GetOnlineFriends { tx } => {
@@ -7126,6 +7132,7 @@ async fn handle_command_inner(
                 spawn_rendezvous_friend_lookup(
                     settings,
                     state,
+                    db,
                     ember_hash,
                     target_hash,
                     app_handle,
@@ -7198,6 +7205,7 @@ async fn handle_command_inner(
             spawn_rendezvous_friend_lookup(
                 settings,
                 state,
+                db,
                 ember_hash,
                 target_hash,
                 app_handle,

@@ -1059,7 +1059,7 @@ pub(in crate::network) async fn on_bootstrap_tick(
                 "user_hash": hex::encode(target_hash),
             }));
             spawn_rendezvous_friend_lookup(
-                settings, state, ember_hash, *target_hash,
+                settings, state, db, ember_hash, *target_hash,
                 app_handle, friend_hashes, ul_event_tx,
                 ed25519_pubkey, ed25519_secret_key,
             );

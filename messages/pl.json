@@ -5290,6 +5290,7 @@
   "updater_check_failed": "Ember nie mógł sprawdzić aktualizacji. Spróbuj ponownie później.",
   "shortcuts_key_alt": "Alt",
   "web_runtime_bad_status": "Serwer Ember nie odpowiedział prawidłowo (błąd {status}). Sprawdź, czy emberd działa, a potem odśwież stronę.",
+  "web_runtime_unreachable": "Nie udało się połączyć z serwerem Ember. Sprawdź, czy emberd działa i czy to urządzenie ma połączenie z siecią, a potem spróbuj ponownie.",
   "web_runtime_restart_lost": "Serwer Ember nie uruchomił się ponownie. Sprawdź, czy emberd działa, a potem odśwież tę stronę.",
   "web_runtime_not_web_address": "Ten link nie jest adresem internetowym."
 }

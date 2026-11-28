@@ -17,6 +17,7 @@ const api = vi.hoisted(() => ({
   getOnlineFriends: vi.fn(),
   getUnreadMessageCounts: vi.fn(),
   isFriendDiscoverable: vi.fn(),
+  isIdentityOnlineElsewhere: vi.fn(),
 }));
 vi.mock('$lib/api/friends', () => ({ ...api, parseChatAttachment: () => null }));
 
@@ -38,6 +39,7 @@ const {
   cleanupFriendsStore,
   fileOffers,
   friendRequests,
+  identityOnlineElsewhere,
   initFriendsStore,
   isDiscoverable,
   legacyStrandedFriends,
@@ -74,6 +76,7 @@ beforeEach(() => {
   api.getOnlineFriends.mockReset().mockResolvedValue([]);
   api.getUnreadMessageCounts.mockReset().mockResolvedValue([]);
   api.isFriendDiscoverable.mockReset().mockResolvedValue(false);
+  api.isIdentityOnlineElsewhere.mockReset().mockResolvedValue(false);
   startDownload.mockReset();
 });
 
@@ -134,6 +137,24 @@ describe('startup seed against live events', () => {
 
     expect(get(isDiscoverable)).toBe(true);
     expect([...get(legacyStrandedFriends)]).toEqual([C]);
+  });
+
+  it('shows the two-device warning from the snapshot, and an event over it', async () => {
+    api.isIdentityOnlineElsewhere.mockResolvedValue(true);
+    await initFriendsStore();
+    expect(get(identityOnlineElsewhere)).toBe(true);
+
+    cleanupFriendsStore();
+    expect(get(identityOnlineElsewhere)).toBe(false);
+
+    const snapshot = deferred<boolean>();
+    api.isIdentityOnlineElsewhere.mockReturnValue(snapshot.promise);
+    const init = initFriendsStore();
+    await vi.waitFor(() => expect(api.isIdentityOnlineElsewhere).toHaveBeenCalledTimes(2));
+    fire('ember:friend-discoverable', { discoverable: true, intro_ok: true, elsewhere: false });
+    snapshot.resolve(true);
+    await init;
+    expect(get(identityOnlineElsewhere)).toBe(false);
   });
 
   /** Seed with one counts fetch, firing `during` while it is in flight. */

@@ -8754,6 +8754,15 @@ impl Database {
             .find(|row| row.id == id))
     }
 
+    /// Row `id`'s text, if the row is there and its text could be opened:
+    /// never the placeholder shown for one that could not.
+    pub fn chat_row_text(&self, friend_hash: &str, id: i64) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .chat_row(friend_hash, id)?
+            .map(|row| row.message)
+            .filter(|text| text != CHAT_UNAVAILABLE_TEXT))
+    }
+
     /// Put an edit's text in place of row `id`'s, which keeps its place and
     /// its id. `false` when the row is gone.
     pub fn edit_chat_message(
@@ -8850,8 +8859,10 @@ impl Database {
     }
 
     /// The signals `friend_hash` is owed, oldest first, after dropping those
-    /// past the queue's age ceiling or about a row that is gone.
-    pub fn owed_chat_signals(&self, friend_hash: &str) -> anyhow::Result<Vec<(u8, i64)>> {
+    /// past the queue's age ceiling or about a row that is gone: each as its
+    /// kind, the message it is about, and the version owed, for
+    /// [`Self::settle_chat_signal`].
+    pub fn owed_chat_signals(&self, friend_hash: &str) -> anyhow::Result<Vec<(u8, i64, i64)>> {
         let conn = self.conn.lock();
         Self::ensure_chat_meta_locked(&conn)?;
         conn.execute(
@@ -8862,22 +8873,29 @@ impl Database {
                 chrono::Utc::now().timestamp() - CHAT_QUEUE_MAX_AGE_SECS
             ],
         )?;
+        // The rowid is the version: `owe_chat_signal` replaces the row, which
+        // gives it a new one, so a change owed again after this read is not
+        // settled by the send of the one before it.
         let mut stmt = conn.prepare(
-            "SELECT kind, message_id FROM chat_signal_outbox WHERE friend_hash = ?1 ORDER BY queued_at, message_id",
+            "SELECT kind, message_id, rowid FROM chat_signal_outbox WHERE friend_hash = ?1 \
+             ORDER BY queued_at, message_id",
         )?;
         let rows = stmt
-            .query_map(params![friend_hash], |row| Ok((row.get::<_, u8>(0)?, row.get::<_, i64>(1)?)))?
+            .query_map(params![friend_hash], |row| {
+                Ok((row.get::<_, u8>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
-    /// The friend has the signal: forget it.
-    pub fn settle_chat_signal(&self, friend_hash: &str, kind: u8, message_id: i64) -> anyhow::Result<()> {
+    /// The friend has the signal at `version` (from
+    /// [`Self::owed_chat_signals`]): forget it, unless owed again since.
+    pub fn settle_chat_signal(&self, friend_hash: &str, kind: u8, message_id: i64, version: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         Self::ensure_chat_meta_locked(&conn)?;
         conn.execute(
-            "DELETE FROM chat_signal_outbox WHERE friend_hash = ?1 AND kind = ?2 AND message_id = ?3",
-            params![friend_hash, kind, message_id],
+            "DELETE FROM chat_signal_outbox WHERE friend_hash = ?1 AND kind = ?2 AND message_id = ?3 AND rowid = ?4",
+            params![friend_hash, kind, message_id, version],
         )?;
         Ok(())
     }
@@ -29634,9 +29652,20 @@ mod tests {
         db.owe_chat_signal(&friend, 0x19, first).unwrap();
         db.owe_chat_signal(&friend, 0x1A, theirs).unwrap();
         db.owe_chat_signal(&friend, 0x19, first).unwrap();
-        assert_eq!(db.owed_chat_signals(&friend).unwrap().len(), 2, "one per kind and message");
-        db.settle_chat_signal(&friend, 0x19, first).unwrap();
-        assert_eq!(db.owed_chat_signals(&friend).unwrap(), vec![(0x1A, theirs)]);
+        let owed = db.owed_chat_signals(&friend).unwrap();
+        assert_eq!(owed.len(), 2, "one per kind and message");
+        let version = |kind: u8| owed.iter().find(|(k, _, _)| *k == kind).map(|(_, _, v)| *v).unwrap();
+        // Owed again while the send of the version read was on its way.
+        db.owe_chat_signal(&friend, 0x19, first).unwrap();
+        db.settle_chat_signal(&friend, 0x19, first, version(0x19)).unwrap();
+        assert_eq!(db.owed_chat_signals(&friend).unwrap().len(), 2, "the newer version stays owed");
+        let again = db.owed_chat_signals(&friend).unwrap();
+        let newer = again.iter().find(|(k, _, _)| *k == 0x19).map(|(_, _, v)| *v).unwrap();
+        db.settle_chat_signal(&friend, 0x19, first, newer).unwrap();
+        assert_eq!(
+            db.owed_chat_signals(&friend).unwrap().into_iter().map(|(k, id, _)| (k, id)).collect::<Vec<_>>(),
+            vec![(0x1A, theirs)]
+        );
         db.delete_chat_message(&friend, theirs).unwrap();
         assert!(db.owed_chat_signals(&friend).unwrap().is_empty(), "nothing is owed about a message that is gone");
 

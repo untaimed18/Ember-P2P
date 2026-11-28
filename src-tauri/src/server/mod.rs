@@ -227,6 +227,17 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
         let file = data_dir.join(name);
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(file.with_extension("partial"));
+        // An upload cut off midway, under the name it had to itself.
+        let partials = file.with_extension("partial-");
+        if let (Some(prefix), Ok(entries)) =
+            (partials.file_name().and_then(|n| n.to_str()), std::fs::read_dir(&data_dir))
+        {
+            for entry in entries.flatten() {
+                if entry.file_name().to_str().is_some_and(|n| n.starts_with(prefix)) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
     uploads::tidy(&data_dir);
     let tidy_dir = data_dir.clone();
@@ -448,6 +459,19 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
             warn!("Could not create the download folder {}: {e}", download.display());
         }
         let key = folder_key(download);
+        // A download folder changed in the config is a move like one made in
+        // Settings: downloads still in the old folder keep it listed, and
+        // approved, until they finish.
+        if !settings.download_folder.is_empty()
+            && crate::commands::settings::normalized_path_components(Path::new(&settings.download_folder))
+                != crate::commands::settings::normalized_path_components(Path::new(&key))
+        {
+            settings.previous_download_folders = crate::storage::part_folders::previous_after_change(
+                &settings.download_folder,
+                &settings.previous_download_folders,
+                &key,
+            );
+        }
         settings.download_folder = key.clone();
         approve.push(key);
     }

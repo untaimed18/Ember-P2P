@@ -1258,10 +1258,26 @@
     messages = messages.map((msg) => (at.has(msg.id) ? { ...msg, expires_at: at.get(msg.id) } : msg));
   }
 
+  /** `friendReplyParents` with each line passed through `change`, which may
+   *  return `null` for a line gone, or the map itself when none changed. */
+  function patchReplyParents(change: (line: ConvMessage) => ConvMessage | null) {
+    let next: Map<string, ConvMessage | null> | null = null;
+    for (const [key, line] of friendReplyParents) {
+      if (!line) continue;
+      const changed = change(line);
+      if (changed === line) continue;
+      next ??= new Map(friendReplyParents);
+      next.set(key, changed);
+    }
+    if (next) friendReplyParents = next;
+  }
+
   function removeFromView(ids: number[], xferIds: string[]) {
     if (ids.length > 0) {
       const gone = new Set(ids);
       messages = messages.filter((msg) => !gone.has(msg.id));
+      // A quote of one not loaded here says it is gone too.
+      patchReplyParents((line) => (gone.has(line.id) ? null : line));
     }
     if (xferIds.length > 0) {
       const gone = new Set(xferIds);
@@ -1928,6 +1944,7 @@
           if (gen !== loadGen) return;
           if ((event.payload.user_hash || '').toLowerCase() !== (hash || '').toLowerCase()) return;
           const { id, message, edited_at } = event.payload;
+          patchReplyParents((line) => (line.id === id ? { ...line, message, edited_at } : line));
           if (!messages.some((line) => line.id === id)) return;
           messages = messages.map((line) => (line.id === id ? { ...line, message, edited_at } : line));
           if (editingId === id) cancelEdit();
@@ -3016,7 +3033,7 @@
     sendError = null;
     messages = messages.filter((message) => message.id !== msg.id);
     try {
-      await deliverToFriend(h, restore.message);
+      await deliverToFriend(h, restore.message, restore.reply_to ?? null);
       // After the send, as on the room path: a delete that failed first
       // would lose the text outright if the resend failed too.
       if (msg.id > 0) {

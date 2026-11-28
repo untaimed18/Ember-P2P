@@ -49,7 +49,16 @@ struct Stored {
 struct StoredSession {
     hash: String,
     created: i64,
+    /// When it was last used, as of the last time that was written down: at
+    /// most a [`SESSION_USE_SAVED_EVERY`] behind. `0` from a file older than
+    /// this, read as `created`.
+    #[serde(default)]
+    last_used: i64,
 }
+
+/// How far behind the stored last use of a session may fall. Writing it on
+/// every request would write the file on every request.
+const SESSION_USE_SAVED_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredToken {
@@ -169,13 +178,33 @@ impl Auth {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
             Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
         };
+        let mut stored = stored;
         let setup_code = stored.password.is_none().then(random_setup_code);
         let started = Instant::now();
-        let last_used = stored.sessions.iter().map(|s| (s.hash.clone(), started)).collect();
+        let wall = now();
+        let idle_for = |s: &StoredSession| {
+            Duration::from_secs(u64::try_from(wall.saturating_sub(s.last_used.max(s.created))).unwrap_or(0))
+        };
+        // Idle across restarts counts too, or a session nobody used for a year
+        // stayed good for as long as emberd kept being restarted.
+        let before = stored.sessions.len();
+        stored.sessions.retain(|s| idle_for(s) <= SESSION_IDLE);
+        let expired = stored.sessions.len() != before;
+        let last_used = stored
+            .sessions
+            .iter()
+            .map(|s| (s.hash.clone(), started.checked_sub(idle_for(s)).unwrap_or(started)))
+            .collect();
         let auth = Auth {
             dir: dir.to_path_buf(),
             state: Mutex::new(State { stored, last_used, setup_code: setup_code.clone(), failures: HashMap::new() }),
         };
+        if expired {
+            let state = auth.state.lock();
+            if let Err(e) = auth.save(&state.stored) {
+                tracing::warn!("Sessions idle too long could not be removed from the file: {e}");
+            }
+        }
         match &setup_code {
             Some(code) => auth.write_private(SETUP_CODE_FILE, &format!("{code}\n"))?,
             None => {
@@ -261,7 +290,8 @@ impl Auth {
     fn new_session(state: &mut State) -> String {
         let token = random_token();
         let hash = token_hash(&token);
-        state.stored.sessions.push(StoredSession { hash: hash.clone(), created: now() });
+        let created = now();
+        state.stored.sessions.push(StoredSession { hash: hash.clone(), created, last_used: created });
         state.last_used.insert(hash, Instant::now());
         if state.stored.sessions.len() > MAX_SESSIONS {
             let oldest = state
@@ -405,19 +435,37 @@ impl Auth {
 
     /// Whether `token` is a live session, and if so mark it used.
     pub fn session_valid(&self, token: &str) -> bool {
+        self.use_session(token).is_some()
+    }
+
+    /// Mark `token` used if it is a live session. `Some(true)` when that use
+    /// is written down, at most once a [`SESSION_USE_SAVED_EVERY`]: the time
+    /// to hand the browser a fresh cookie too, whose own lifetime ran from
+    /// the login and would end an active session after the idle limit.
+    pub fn use_session(&self, token: &str) -> Option<bool> {
         let hash = token_hash(token);
         let mut state = self.state.lock();
-        let Some(last) = state.last_used.get(&hash).copied() else {
-            return false;
-        };
+        let last = state.last_used.get(&hash).copied()?;
         if last.elapsed() > SESSION_IDLE {
             state.last_used.remove(&hash);
             state.stored.sessions.retain(|s| s.hash != hash);
             let _ = self.save(&state.stored);
-            return false;
+            return None;
         }
-        state.last_used.insert(hash, Instant::now());
-        true
+        state.last_used.insert(hash.clone(), Instant::now());
+        let wall = now();
+        let saved_every = i64::try_from(SESSION_USE_SAVED_EVERY.as_secs()).unwrap_or(i64::MAX);
+        let session = state.stored.sessions.iter_mut().find(|s| s.hash == hash)?;
+        if wall.saturating_sub(session.last_used.max(session.created)) < saved_every {
+            return Some(false);
+        }
+        session.last_used = wall;
+        // The cookie is renewed whether or not the file took it: the session
+        // is live either way, and the next write is a day off.
+        if let Err(e) = self.save(&state.stored) {
+            tracing::warn!("A session's last use could not be written down: {e}");
+        }
+        Some(true)
     }
 
     /// Whether `token` is one of the tokens for scripts.
@@ -529,6 +577,40 @@ mod tests {
         assert!(again.session_valid(&session));
         assert!(again.log_in(IP, "long enough").is_ok());
         assert_eq!(again.log_in(IP, "not it"), Err(Refusal::Wrong));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session's idle time counts across restarts, and its use is written
+    /// down once a day, which is also when the browser gets a fresh cookie.
+    #[test]
+    fn a_session_idle_too_long_ends_even_across_restarts() {
+        let dir = temp_dir();
+        let (auth, _) = Auth::load(&dir).unwrap();
+        auth.set_password("long enough").unwrap();
+        let idle = auth.log_in(IP, "long enough").unwrap();
+        let active = auth.log_in(IP, "long enough").unwrap();
+        assert_eq!(auth.use_session(&active), Some(false), "just written at login");
+        {
+            let mut state = auth.state.lock();
+            let day = SESSION_USE_SAVED_EVERY.as_secs() as i64;
+            let idle_limit = SESSION_IDLE.as_secs() as i64;
+            for session in &mut state.stored.sessions {
+                if session.hash == token_hash(&idle) {
+                    session.created = now() - idle_limit - day;
+                    session.last_used = 0;
+                } else {
+                    session.created = now() - idle_limit - day;
+                    session.last_used = now() - day - 1;
+                }
+            }
+            auth.save(&state.stored).unwrap();
+        }
+        let (again, _) = Auth::load(&dir).unwrap();
+        assert!(!again.session_valid(&idle), "idle past the limit before the restart");
+        assert_eq!(again.use_session(&active), Some(true), "a day since its use was written");
+        assert_eq!(again.use_session(&active), Some(false), "and not again the same day");
+        let stored = std::fs::read_to_string(dir.join(AUTH_FILE)).unwrap();
+        assert!(!stored.contains(&token_hash(&idle)), "the idle one is gone from the file");
         let _ = std::fs::remove_dir_all(dir);
     }
 

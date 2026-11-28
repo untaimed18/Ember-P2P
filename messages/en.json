@@ -5290,6 +5290,7 @@
   "updater_check_failed": "Ember could not check for updates. Try again later.",
   "shortcuts_key_alt": "Alt",
   "web_runtime_bad_status": "Ember's server did not answer properly (error {status}). Check that emberd is running, then reload the page.",
+  "web_runtime_unreachable": "Ember's server could not be reached. Check that emberd is running and that this device is online, then try again.",
   "web_runtime_restart_lost": "Ember's server did not start again. Check that emberd is running, then reload this page.",
   "web_runtime_not_web_address": "This link is not a web address."
 }

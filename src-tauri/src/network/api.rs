@@ -541,6 +541,11 @@ pub enum NetworkCommand {
     IsFriendDiscoverable {
         tx: oneshot::Sender<bool>,
     },
+    /// Whether the last registration found this identity online on another
+    /// device too, for a window opened between two heartbeats.
+    IsIdentityOnlineElsewhere {
+        tx: oneshot::Sender<bool>,
+    },
     /// Snapshot of friends currently considered online (hex hashes). Lets the
     /// UI seed its online set at startup instead of waiting for the next
     /// `ember:friend-online` transition, which otherwise leaves every friend

@@ -410,6 +410,12 @@ export async function isFriendDiscoverable(): Promise<boolean> {
   return invoke('is_friend_discoverable');
 }
 
+/** Whether the last rendezvous registration found this identity online on
+ *  another device too. */
+export async function isIdentityOnlineElsewhere(): Promise<boolean> {
+  return invoke('is_identity_online_elsewhere');
+}
+
 /** Hex hashes of friends the backend currently considers online. Used to seed
  *  the online set at startup so friends don't all show offline until the next
  *  `ember:friend-online` transition. */

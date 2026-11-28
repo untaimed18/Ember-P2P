@@ -11,6 +11,7 @@ import {
   getUnreadMessageCounts,
   markAllChatsRead,
   isFriendDiscoverable,
+  isIdentityOnlineElsewhere,
   parseChatAttachment,
   type FriendInfo,
   type FriendRequestInfo,
@@ -466,6 +467,8 @@ interface SeedLive {
    *  that carried none. */
   unreadIds: Map<string, number[]>;
   discoverable: boolean;
+  /** A registration said whether we are online elsewhere. */
+  elsewhere: boolean;
 }
 let seedLive: SeedLive | null = null;
 
@@ -993,6 +996,7 @@ export async function initFriendsStore() {
             ? raw.map(validFriendHash).filter((h): h is string => h !== null)
             : [];
           legacyStrandedFriends.set(new Set(hashes));
+          if (seedLive) seedLive.elsewhere = true;
           identityOnlineElsewhere.set(event.payload.elsewhere === true);
         }
         if (typeof event.payload?.discoverable === 'boolean') {
@@ -1057,6 +1061,7 @@ export async function initFriendsStore() {
     unread: new Map(),
     unreadIds: new Map(),
     discoverable: false,
+    elsewhere: false,
   };
   seedLive = live;
 
@@ -1142,6 +1147,18 @@ export async function initFriendsStore() {
     }
   };
 
+  // The two-device warning likewise, which otherwise waited for the next
+  // heartbeat, up to two minutes, in a window opened between two.
+  const seedElsewhere = async () => {
+    try {
+      const elsewhere = await isIdentityOnlineElsewhere();
+      if (myEpoch !== storeEpoch || live.elsewhere) return;
+      identityOnlineElsewhere.set(elsewhere);
+    } catch (e) {
+      noteFriendsSeedFailure('isIdentityOnlineElsewhere', e);
+    }
+  };
+
   // Seed the online set from the backend's current view so friends don't all
   // show offline (chat/browse disabled) until the next `ember:friend-online`
   // transition. A friend an online/offline event moved meanwhile keeps what
@@ -1208,6 +1225,7 @@ export async function initFriendsStore() {
     seedRequests(),
     seedUnread(),
     seedDiscoverable(),
+    seedElsewhere(),
     seedOnline(),
     seedStatuses(),
     seedIdleAway(),
@@ -1370,6 +1388,7 @@ export function cleanupFriendsStore() {
   fileOffers.set([]);
   acceptingOffer.set(null);
   legacyStrandedFriends.set(new Set());
+  identityOnlineElsewhere.set(false);
   activeChatHash.set(null);
 }
 

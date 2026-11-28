@@ -5290,6 +5290,7 @@
   "updater_check_failed": "Ember 無法檢查更新。請稍後再試。",
   "shortcuts_key_alt": "Alt",
   "web_runtime_bad_status": "Ember 的伺服器未正確回應（錯誤 {status}）。請檢查 emberd 是否正在執行，然後重新整理頁面。",
+  "web_runtime_unreachable": "無法連線到 Ember 的伺服器。請檢查 emberd 是否正在執行，以及此裝置是否已連上網路，然後再試一次。",
   "web_runtime_restart_lost": "Ember 的伺服器未能重新啟動。請檢查 emberd 是否正在執行，然後重新整理此頁面。",
   "web_runtime_not_web_address": "此連結不是網址。"
 }

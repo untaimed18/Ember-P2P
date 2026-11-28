@@ -68,29 +68,21 @@ pub(super) fn note_later_session_flush(state: &mut NetworkState, friend: [u8; 16
 }
 
 /// Whether queued chat to `friend` should wait for their session to say what
-/// it reads: their Ember read message ids before, and this session has not
-/// said so yet. Sent ahead of that word, a reply would lose its quote and a
-/// timer would be matched by text. The word comes as each session starts,
-/// and the retry after [`CHAT_RETRY_AFTER`] sends without it if it does not.
+/// it reads, which it has not yet. Sent ahead of that word, a reply would lose
+/// its quote and a timer would be matched by text; and a session that never
+/// says it, as the one a friend's Ember opens only to deliver a removal, would
+/// take the queue into a sink and leave it marked delivered. The word comes as
+/// each session starts, and a later retry ([`flush_due_chat`]) sends without
+/// it to an Ember too old to send one.
 pub(super) async fn chat_flush_awaits_features(
-    db: &Arc<Database>,
     ember_sessions: &ed2k::upload::EmberSessionMap,
     friend: [u8; 16],
 ) -> bool {
-    let announced = ember_sessions
+    ember_sessions
         .read()
         .await
         .get(&friend)
-        .is_some_and(|h| h.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2));
-    if announced {
-        return false;
-    }
-    let (db, hash_hex) = (db.clone(), hex::encode(friend));
-    tokio::task::spawn_blocking(move || db.chat_v2_friends())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|friends| friends.contains(&hash_hex))
+        .is_some_and(|h| !h.features_announced())
 }
 
 /// Sent rows a read receipt from `friend` should not resolve to first.
@@ -141,6 +133,12 @@ pub(super) async fn flush_due_chat(
             .get(&friend)
             .is_some_and(|h| h.is_fresh() && h.is_secure_v2());
         if !live || !settings.chat_allowed_with(&friend) {
+            continue;
+        }
+        // A send made before the session said what it reads waits once more
+        // for the word, which a current Ember gives within a round trip.
+        if tries == 0 && chat_flush_awaits_features(&state.ember_sessions, friend).await {
+            state.chat_flush_due.insert(friend, (std::time::Instant::now() + CHAT_RETRY_AFTER, 1));
             continue;
         }
         flush_pending_chat(db, app_handle, &state.ember_sessions, ed25519_secret_key, friend).await;
@@ -797,27 +795,32 @@ pub(super) async fn flush_chat_signals(
     else {
         return;
     };
+    // With the history locked an edit's text cannot be read; what is owed
+    // waits for it.
+    if db.chat_locked() {
+        return;
+    }
     let hash_hex = hex::encode(friend);
     let db_read = db.clone();
     let hex_read = hash_hex.clone();
     // Each owed signal with the frame body it needs, read in one hop.
-    type Owed = Vec<(u8, i64, [u8; 16], Option<String>, u8)>;
+    type Owed = Vec<(u8, i64, i64, [u8; 16], Option<String>, u8)>;
     let Ok(Ok(owed)) = tokio::task::spawn_blocking(move || {
         let signals = db_read.owed_chat_signals(&hex_read)?;
-        let ids: Vec<i64> = signals.iter().map(|(_, id)| *id).collect();
+        let ids: Vec<i64> = signals.iter().map(|(_, id, _)| *id).collect();
         let metas = db_read.chat_row_meta(&hex_read, &ids)?;
         let reactions = db_read.chat_reactions(&ids)?;
         let mut owed: Owed = Vec::with_capacity(signals.len());
-        for (kind, id) in signals {
+        for (kind, id, version) in signals {
             let Some((msg_id, _)) = metas.get(&id) else {
                 continue;
             };
             let text = match kind {
-                ed2k::messages::EMBER_EXT_CHAT_EDIT => db_read.chat_row(&hex_read, id)?.map(|row| row.message),
+                ed2k::messages::EMBER_EXT_CHAT_EDIT => db_read.chat_row_text(&hex_read, id)?,
                 _ => None,
             };
             let mine = reactions.get(&id).and_then(|(mine, _)| *mine).unwrap_or(0);
-            owed.push((kind, id, *msg_id, text, mine));
+            owed.push((kind, id, version, *msg_id, text, mine));
         }
         Ok::<_, anyhow::Error>(owed)
     })
@@ -825,17 +828,20 @@ pub(super) async fn flush_chat_signals(
     else {
         return;
     };
-    for (kind, id, target, text, mine) in owed {
+    for (kind, id, version, target, text, mine) in owed {
         let envelope = match (kind, text) {
             (ed2k::messages::EMBER_EXT_CHAT_EDIT, Some(text)) => {
                 crypto::encrypt_chat_edit(ed25519_secret_key, &peer_pubkey, &target, &text)
             }
+            // Text that could not be opened stays owed, rather than the
+            // placeholder shown for it going out as the edit.
+            (ed2k::messages::EMBER_EXT_CHAT_EDIT, None) => continue,
             (ed2k::messages::EMBER_EXT_CHAT_REACT, _) => {
                 crypto::encrypt_chat_reaction(ed25519_secret_key, &peer_pubkey, &target, mine)
             }
             _ => None,
         };
-        // One that cannot be sealed, its line gone since, never will be.
+        // One that cannot be sealed never will be.
         if let Some(envelope) = envelope {
             if session_tx
                 .try_send(ed2k::messages::build_ember_ext_frame(kind, &envelope))
@@ -846,7 +852,8 @@ pub(super) async fn flush_chat_signals(
         }
         let db_settle = db.clone();
         let hex_settle = hash_hex.clone();
-        let _ = tokio::task::spawn_blocking(move || db_settle.settle_chat_signal(&hex_settle, kind, id)).await;
+        let _ = tokio::task::spawn_blocking(move || db_settle.settle_chat_signal(&hex_settle, kind, id, version))
+            .await;
     }
 }
 
@@ -1025,38 +1032,32 @@ mod tests {
         assert_eq!(unnamed[0][5], ed2k::messages::OP_EMBER_CHAT_MSG);
     }
 
-    /// Queued chat waits for a session's word only from a friend whose Ember
-    /// said before that it reads ids, and only until this session says so.
+    /// Queued chat waits until a session's friend has said what it reads,
+    /// whatever it says, and a friend's second session takes the first one's
+    /// word; with no session there is nothing to wait for.
     #[tokio::test]
-    async fn queued_chat_waits_for_the_word_only_from_a_friend_known_to_read_ids() {
-        let path = std::env::temp_dir().join(format!(
-            "ember-chat-awaits-features-{}-{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let db = Arc::new(Database::open_at(&path).expect("open db"));
+    async fn queued_chat_waits_until_the_session_says_what_it_reads() {
         let (friend, older) = ([0xC1; 16], [0xC2; 16]);
         let sessions: ed2k::upload::EmberSessionMap = Default::default();
-        let handle =
-            ed2k::upload::EmberSessionHandle::new_secure(tokio::sync::mpsc::channel(1).0, [7; 32], friend);
+        let channel = || tokio::sync::mpsc::channel(1).0;
+        let handle = ed2k::upload::EmberSessionHandle::new_secure(channel(), [7; 32], friend);
+        let old_build = ed2k::upload::EmberSessionHandle::new_secure(channel(), [8; 32], older);
         sessions.write().await.insert(friend, handle.clone());
-        assert!(
-            !chat_flush_awaits_features(&db, &sessions, friend).await,
-            "a friend never heard from goes the older way at once"
-        );
-
-        db.set_friend_chat_v2(&hex::encode(friend), true).unwrap();
-        db.set_friend_chat_v2(&hex::encode(older), false).unwrap();
-        assert!(chat_flush_awaits_features(&db, &sessions, friend).await);
-        assert!(!chat_flush_awaits_features(&db, &sessions, older).await);
+        sessions.write().await.insert(older, old_build.clone());
+        assert!(chat_flush_awaits_features(&sessions, friend).await, "nothing said yet");
+        assert!(!chat_flush_awaits_features(&sessions, [0xC3; 16]).await, "no session");
 
         handle.mark_features(ed2k::messages::EMBER_FEATURES);
-        assert!(!chat_flush_awaits_features(&db, &sessions, friend).await, "the session said it");
-        drop((sessions, handle, db));
-        let _ = std::fs::remove_file(&path);
+        assert!(!chat_flush_awaits_features(&sessions, friend).await, "the session said it");
+        old_build.mark_features(0);
+        assert!(!chat_flush_awaits_features(&sessions, older).await, "a word without chat v2 is a word");
+        assert!(
+            !old_build.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2),
+            "and says nothing it did not"
+        );
+
+        let second = ed2k::upload::EmberSessionHandle::new_secure(channel(), [7; 32], friend);
+        assert!(second.features_announced(), "a second session takes the first one's word");
+        drop((sessions, handle, old_build, second));
     }
 }

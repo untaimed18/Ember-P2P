@@ -102,9 +102,12 @@ code that answers it.
 
 The receiver keeps `CHAT_V2` per friend (`friend_chat_caps.chat_v2`), so what
 waits for a friend who is offline takes the form they last said they read.
-Chat queued for a friend who last said `CHAT_V2` waits, as a session comes up,
-for that session's `EMBER_EXT_FEATURES`, and goes in whichever form it then
-names; if none comes, the first retry two seconds later sends the older form.
+Chat queued for a friend waits, as a session comes up, for that session's
+`EMBER_EXT_FEATURES`, and goes in whichever form it then names; if none comes
+(a build before 1.8.0), a retry a few seconds later sends the older form. A
+session that only delivers a verdict, such as a removal notice, never
+announces features and ends before that retry, so nothing queued is sent into
+it.
 
 ## Chat messages
 

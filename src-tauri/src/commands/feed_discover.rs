@@ -275,6 +275,14 @@ fn cap_per_publisher(mut feeds: Vec<DiscoveredFeed>) -> Vec<DiscoveredFeed> {
     feeds
 }
 
+/// What a Discover walk found: the whole set, and how many feeds it heard
+/// listed only by a newer Ember.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiscoverWalkResult {
+    pub feeds: Vec<DiscoveredFeedInfo>,
+    pub later: usize,
+}
+
 /// Walk the public feed index and return the feeds listed in it. Each shard
 /// is emitted on [`FEEDS_FOUND_EVENT`] as it lands; the return value is the
 /// whole set, which is cached for the next open.
@@ -283,7 +291,7 @@ pub async fn discover_feeds(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     walk: String,
-) -> Result<Vec<DiscoveredFeedInfo>, String> {
+) -> Result<DiscoverWalkResult, String> {
     use futures::StreamExt;
 
     let walk: String = walk.chars().take(WALK_MAX).collect();
@@ -371,7 +379,7 @@ pub async fn discover_feeds(
         .filter_map(|feed| local.info(feed, now))
         .collect();
     sort_for_display(&mut out);
-    Ok(out)
+    Ok(DiscoverWalkResult { feeds: out, later: later_said })
 }
 
 /// The feeds the last Discover walk found, from the local cache, for the

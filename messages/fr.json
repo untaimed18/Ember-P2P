@@ -5290,6 +5290,7 @@
   "updater_check_failed": "Ember n'a pas pu rechercher des mises à jour. Réessayez plus tard.",
   "shortcuts_key_alt": "Alt",
   "web_runtime_bad_status": "Le serveur d'Ember n'a pas répondu correctement (erreur {status}). Vérifiez qu'emberd est en cours d'exécution, puis rechargez la page.",
+  "web_runtime_unreachable": "Impossible de joindre le serveur d'Ember. Vérifiez qu'emberd est en cours d'exécution et que cet appareil est en ligne, puis réessayez.",
   "web_runtime_restart_lost": "Le serveur d'Ember n'a pas redémarré. Vérifiez qu'emberd est en cours d'exécution, puis rechargez cette page.",
   "web_runtime_not_web_address": "Ce lien n'est pas une adresse web."
 }

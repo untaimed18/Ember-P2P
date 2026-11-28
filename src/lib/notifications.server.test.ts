@@ -78,6 +78,8 @@ describe('emberd in the browser', () => {
     expect(shown.title).toBe('T'.repeat(120));
     expect(shown.options.body).toBe('b'.repeat(300));
     expect(shown.options.icon).toBe('/icon.png');
+    // The same in every tab, so the browser shows it once however many are open.
+    expect(shown.options.tag).toBe(`download_complete|${'T'.repeat(200)}|${'b'.repeat(500)}`.slice(0, 512));
     shown.onclick?.();
     expect(focus).toHaveBeenCalled();
     expect(shown.closed).toBe(true);

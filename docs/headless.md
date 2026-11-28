@@ -270,7 +270,9 @@ do.
   first one is chosen with the setup code; changing it signs out every other
   browser and keeps the one that changed it.
 - **Sessions** are random tokens in an `HttpOnly`, `SameSite=Strict` cookie,
-  `Secure` under HTTPS, kept by their SHA-256 and dropped after 30 days unused.
+  `Secure` under HTTPS, kept by their SHA-256 and dropped after 30 days unused,
+  restarts included. A session in use gets a fresh cookie once a day, when its
+  last use is written down, so the cookie does not run out on an active one.
 - **Every request is checked.** Everything but the files, the health check and
   sign-in needs a session or the API token; the `Origin`, if any, must be this
   server; and a request that changes anything must carry `X-Ember-Request`,

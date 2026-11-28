@@ -166,6 +166,7 @@ ember_macros::command_table! {
     commands::peers::cancel_browse_friend,
     commands::peers::retry_friend_search,
     commands::peers::is_friend_discoverable,
+    commands::peers::is_identity_online_elsewhere,
     commands::peers::get_online_friends,
     commands::peers::get_friend_statuses,
     commands::peers::get_idle_away,

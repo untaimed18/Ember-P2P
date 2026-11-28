@@ -1775,6 +1775,18 @@ pub async fn is_friend_discoverable(state: crate::host::State<'_, AppState>) -> 
     await_reply(rx, "peers_no_response", "No response").await
 }
 
+/// Whether this identity is online on another device too, as the last
+/// rendezvous registration found.
+#[ember_macros::command]
+pub async fn is_identity_online_elsewhere(state: crate::host::State<'_, AppState>) -> Result<bool, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state
+        .network_tx
+        .try_send(NetworkCommand::IsIdentityOnlineElsewhere { tx })
+        .map_err(|e| coded_ctx("network_busy", "Network busy", e))?;
+    await_reply(rx, "peers_no_response", "No response").await
+}
+
 #[ember_macros::command]
 pub async fn get_online_friends(state: crate::host::State<'_, AppState>) -> Result<Vec<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
