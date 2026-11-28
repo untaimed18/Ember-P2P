@@ -93,6 +93,8 @@ export interface FeedActivity {
   unreachable: boolean;
   /** Its newest head names a list larger than Ember takes. */
   too_large: boolean;
+  /** Its publisher's newest head is of a version only a newer Ember reads. */
+  needs_newer: boolean;
   /** A fetch of its list running: seconds, bytes so far, sources. */
   fetching: { secs: number; bytes: number; sources: number } | null;
   /** When the next fetch may start after one gave up, in seconds; 0 if none did. */
@@ -104,8 +106,17 @@ export interface FeedActivity {
   reaching: boolean;
 }
 
-/** What a lookup of a followed feed came to; `deleted`, its tombstone found. */
-export type LookupOutcome = 'updated' | 'unchanged' | 'not_found' | 'unreachable' | 'too_large' | 'busy' | 'deleted';
+/** What a lookup of a followed feed came to; `deleted`, its tombstone found;
+ *  `needs_newer`, a head only a newer Ember reads. */
+export type LookupOutcome =
+  | 'updated'
+  | 'unchanged'
+  | 'not_found'
+  | 'unreachable'
+  | 'too_large'
+  | 'busy'
+  | 'deleted'
+  | 'needs_newer';
 
 /** What the download of a feed's file is doing. */
 export type FeedItemStatus =
@@ -207,6 +218,8 @@ export interface FeedsFoundEvent {
   walk: string;
   feeds: DiscoveredFeed[];
   gone: { publisher: string; salt: string; listed_at: number }[];
+  /** Feeds the walk has heard listed so far only by a newer Ember. */
+  later: number;
 }
 
 export const listMyFeeds = (): Promise<OwnFeed[]> => invoke('list_my_feeds');
@@ -269,8 +282,16 @@ export const downloadFeedItems = (publisher: string, salt: string, ed2ks: string
 /** Cancel the feed's download of a file: what has arrived is deleted. */
 export const cancelFeedDownload = (publisher: string, salt: string, ed2k: string): Promise<void> =>
   invoke('cancel_feed_download', { publisher, salt, ed2k });
-export const unfollowFeed = (publisher: string, salt: string): Promise<void> =>
-  invoke('unfollow_feed', { publisher, salt });
+/** What unfollowing did with the feed's files when asked to delete them:
+ *  `kept`, those found and not deleted. */
+export interface UnfollowResult {
+  deleted: number;
+  kept: number;
+}
+/** Stop following a feed; with `deleteFiles`, the files in its folder go too,
+ *  as the Library deletes files. */
+export const unfollowFeed = (publisher: string, salt: string, deleteFiles = false): Promise<UnfollowResult> =>
+  invoke('unfollow_feed', { publisher, salt, deleteFiles });
 /** Open the folder in Feeds a followed feed's files finish in. */
 export const openFeedFolder = (publisher: string, salt: string): Promise<void> =>
   invoke('open_feed_folder', { publisher, salt });

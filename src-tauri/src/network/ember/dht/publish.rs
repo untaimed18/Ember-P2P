@@ -1932,6 +1932,33 @@ impl SignedRecord {
         feed::decode_sealed_head(&self.publisher_key, salt, extra)
     }
 
+    /// The sequence of a head of the feed `salt` that a later build wrote, in
+    /// a version this one cannot open: what a follower is told it needs a
+    /// newer Ember for. `None` for a head this build reads, or another record.
+    pub fn feed_head_of_later_version(&self, salt: &crate::network::ember::feed::FeedSalt) -> Option<u64> {
+        use crate::network::ember::feed;
+        if self.record_type != RECORD_TYPE_FEED || self.file_hash != feed::feed_locator(salt) {
+            return None;
+        }
+        let (_, extra) = self.name_and_trailer_extra()?;
+        if *extra.first()? <= feed::FEED_HEAD_VERSION {
+            return None;
+        }
+        feed::head_sequence(extra)
+    }
+
+    /// Whether this is a feed listing a later build wrote, in a version of
+    /// the listed head this one cannot read, that lists its feed rather than
+    /// withdrawing it (its flags, read by every version, say which).
+    pub fn feed_listing_of_later_version(&self) -> bool {
+        use crate::network::ember::feed::{FEED_LISTED_HEAD_VERSION, FEED_LISTING_WITHDRAWN};
+        self.record_type == RECORD_TYPE_FEED_LISTING
+            && self.name_and_trailer_extra().is_some_and(|(_, extra)| {
+                extra.first().is_some_and(|flags| flags & FEED_LISTING_WITHDRAWN == 0)
+                    && extra.get(1).is_some_and(|version| *version > FEED_LISTED_HEAD_VERSION)
+            })
+    }
+
     /// The sequence a feed head's record body carries in the clear, of any
     /// version this build or a later one writes: what a storer ranks a
     /// feed's heads by. `None` for any other record.

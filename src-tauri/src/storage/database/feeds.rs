@@ -126,6 +126,10 @@ pub struct DiscoveredFeed {
     pub listed_at: i64,
     /// When this side first found it in the index.
     pub first_seen: i64,
+    /// Its listing said followers cannot fetch its files now. Shown only
+    /// while its publisher runs, as `DiscoveredFeedInfo::cannot_share`.
+    #[serde(skip)]
+    pub listing_cannot_share: bool,
 }
 
 /// One file in a feed, published or followed.
@@ -440,6 +444,9 @@ impl Database {
             // The follower shares the feed's files; off for every feed before.
             ("feeds_followed", "share_files", "INTEGER NOT NULL DEFAULT 0"),
             ("feeds_discovered", "total_size", "INTEGER NOT NULL DEFAULT 0"),
+            // The listing said its files cannot be fetched now; 0 before this
+            // column, until a walk hears the feed again.
+            ("feeds_discovered", "cannot_share", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let present: bool = conn.query_row(
                 "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
@@ -1489,7 +1496,7 @@ impl Database {
         conn.execute("DELETE FROM feeds_discovered WHERE listed_at < ?1", params![now - max_age])?;
         let mut stmt = conn.prepare(
             "SELECT publisher, salt, title, description, item_count, list_size, sequence, listed_at, first_seen,
-                    total_size
+                    total_size, cannot_share
              FROM feeds_discovered ORDER BY sequence DESC",
         )?;
         let rows = stmt
@@ -1505,6 +1512,7 @@ impl Database {
                     sequence: row.get(6)?,
                     listed_at: row.get(7)?,
                     first_seen: row.get(8)?,
+                    listing_cannot_share: row.get::<_, i64>(10)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1531,13 +1539,13 @@ impl Database {
             let mut upsert = tx.prepare(
                 "INSERT INTO feeds_discovered
                     (publisher, salt, title, description, item_count, list_size, sequence, listed_at, first_seen,
-                     total_size)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     total_size, cannot_share)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(publisher, salt) DO UPDATE SET
                     title = excluded.title, description = excluded.description,
                     item_count = excluded.item_count, list_size = excluded.list_size,
                     sequence = excluded.sequence, listed_at = excluded.listed_at,
-                    total_size = excluded.total_size
+                    total_size = excluded.total_size, cannot_share = excluded.cannot_share
                  WHERE excluded.listed_at > feeds_discovered.listed_at",
             )?;
             let mut seen = tx.prepare("SELECT first_seen FROM feeds_discovered WHERE publisher = ?1 AND salt = ?2")?;
@@ -1553,6 +1561,7 @@ impl Database {
                     feed.listed_at,
                     now,
                     feed.total_size,
+                    feed.listing_cannot_share,
                 ])?;
                 let at: i64 = seen.query_row(params![feed.publisher, feed.salt], |row| row.get(0))?;
                 first_seen.insert((feed.publisher.clone(), feed.salt.clone()), at);
@@ -1935,13 +1944,18 @@ mod tests {
             sequence: listed_at * 1000,
             listed_at,
             first_seen: 0,
+            listing_cannot_share: false,
         }
     }
 
     #[test]
     fn discovered_feeds_keep_when_first_found_and_the_newest_listing() {
         let (db, path) = db("discovered");
-        let seen = db.feeds_discovered_put(&[discovered("a", 100, "A"), discovered("b", 100, "B")], &[], 1000).unwrap();
+        let cannot = DiscoveredFeed { listing_cannot_share: true, ..discovered("b", 100, "B") };
+        let seen = db.feeds_discovered_put(&[discovered("a", 100, "A"), cannot], &[], 1000).unwrap();
+        let shares = |feeds: &[DiscoveredFeed], salt: &str| feeds.iter().any(|f| f.salt == salt && !f.listing_cannot_share);
+        let kept = db.feeds_discovered(1000, 10_000).unwrap();
+        assert!(shares(&kept, "a") && !shares(&kept, "b"), "what a listing said of its files is kept with it");
         assert_eq!(seen[&(PUB.to_string(), "a".to_string())], 1000);
         let seen = db.feeds_discovered_put(&[discovered("a", 200, "A2"), discovered("b", 50, "Older")], &[], 2000).unwrap();
         assert_eq!(seen[&(PUB.to_string(), "a".to_string())], 1000, "first found at 1000");
@@ -1949,6 +1963,7 @@ mod tests {
         let title = |salt: &str| feeds.iter().find(|f| f.salt == salt).map(|f| f.title.clone());
         assert_eq!(title("a").as_deref(), Some("A2"));
         assert_eq!(title("b").as_deref(), Some("B"), "an older listing does not replace a newer");
+        assert!(!shares(&feeds, "b"), "nor what the newer said of its files");
 
         db.feeds_discovered_put(&[], &[(PUB.into(), "a".into(), 150), (PUB.into(), "b".into(), 150)], 3000).unwrap();
         let feeds = db.feeds_discovered(3000, 10_000).unwrap();

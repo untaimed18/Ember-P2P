@@ -46,6 +46,7 @@
     type FeedsFoundEvent,
     type FollowedFeed,
     type FollowedItem,
+    type UnfollowResult,
     type LookupOutcome,
     type OwnFeed,
   } from '$lib/api/feeds';
@@ -370,6 +371,7 @@
   /** The line under a followed feed's name in the list. */
   function followedSub(f: FollowedFeed): string {
     if (f.deleted) return m.feeds_state_deleted_short();
+    if (f.activity.needs_newer) return m.feeds_state_needs_newer_short();
     if (f.activity.too_large) return m.feeds_state_too_large_short();
     if (f.state === 'broken') return m.feeds_state_broken_short();
     if (notSeen(f)) return m.feeds_state_not_seen_short({ when: ago(f.seen_at) });
@@ -954,7 +956,9 @@
       await refreshFollowedFeeds();
       const said = outcomeText(outcome, feed);
       if (said) {
-        (outcome === 'unreachable' || outcome === 'too_large' || outcome === 'deleted' ? toastWarning : toastSuccess)(
+        (outcome === 'unreachable' || outcome === 'too_large' || outcome === 'deleted' || outcome === 'needs_newer'
+          ? toastWarning
+          : toastSuccess)(
           aboutFeed(feed, said),
         );
       }
@@ -982,6 +986,8 @@
         return m.feeds_check_busy();
       case 'deleted':
         return m.feeds_check_deleted();
+      case 'needs_newer':
+        return m.feeds_state_needs_newer();
       default:
         return null;
     }
@@ -993,12 +999,13 @@
     unfollowOpen = true;
   }
 
-  async function doUnfollow() {
+  async function doUnfollow(deleteFiles = false) {
     const feed = selected;
     if (!feed) return;
     const key = keyOf(feed);
+    let result: UnfollowResult;
     try {
-      await unfollowFeed(feed.publisher, feed.salt);
+      result = await unfollowFeed(feed.publisher, feed.salt, deleteFiles);
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
       return;
@@ -1012,7 +1019,13 @@
     selectedKey = next ? keyOf(next) : null;
     openedKey = null;
     if (next) rememberFollowed(keyOf(next));
-    toastSuccess(m.feeds_unfollowed_toast({ feed: feedLabel(feed) }));
+    if (result.kept > 0) {
+      toastWarning(m.feeds_unfollowed_kept_toast({ feed: feedLabel(feed), count: formatNumber(result.kept) }));
+    } else if (result.deleted > 0) {
+      toastSuccess(m.feeds_unfollowed_deleted_toast({ feed: feedLabel(feed), count: formatNumber(result.deleted) }));
+    } else {
+      toastSuccess(m.feeds_unfollowed_toast({ feed: feedLabel(feed) }));
+    }
     // The Unfollow button went with the feed: focus goes to the one opened,
     // or to Follow a feed when none is left.
     if (next) {
@@ -1082,6 +1095,7 @@
 
   function feedState(f: FollowedFeed): StripState | null {
     const fetch = f.activity.fetching;
+    if (f.activity.needs_newer) return { text: m.feeds_state_needs_newer(), warn: true, busy: false, retry: false };
     if (f.activity.too_large) return { text: m.feeds_state_too_large(), warn: true, busy: false, retry: false };
     if (f.state === 'broken') return { text: m.feeds_state_broken(), warn: true, busy: false, retry: true };
     if (f.activity.reaching && !(fetch && fetch.sources > 0)) {
@@ -1156,6 +1170,8 @@
   /** The cache or a walk has answered. */
   let discoverLoaded = $state(false);
   let discovering = $state(false);
+  /** Feeds the last walk heard listed only by a newer Ember. */
+  let discoverLater = $state(0);
   let discoverQuery = $state('');
   let discoverFilter = $state<'all' | 'active'>('all');
   let discoverLimit = $state(DISCOVER_PAGE);
@@ -1328,6 +1344,7 @@
   async function walkDiscover() {
     if (discovering || destroyed) return;
     const { walk, result } = startDiscoverWalk();
+    if (discoverWalk !== walk) discoverLater = 0;
     discoverWalk = walk;
     discovering = true;
     try {
@@ -1874,7 +1891,10 @@
     });
     let unlistenFound: UnlistenFn | null = null;
     void listen<FeedsFoundEvent>(FEEDS_FOUND_EVENT, (event) => {
-      if (discovering && event.payload.walk === discoverWalk) takeFound(event.payload.feeds, event.payload.gone);
+      if (discovering && event.payload.walk === discoverWalk) {
+        takeFound(event.payload.feeds, event.payload.gone);
+        discoverLater = event.payload.later;
+      }
     }).then((fn) => {
       if (alive) unlistenFound = fn;
       else fn();
@@ -2276,7 +2296,8 @@
                       </span>
                       <span
                         class="feed-row-sub"
-                        class:warn={!feed.deleted && (feed.state === 'broken' || feed.activity.too_large || notSeen(feed))}
+                        class:warn={!feed.deleted &&
+                          (feed.state === 'broken' || feed.activity.too_large || feed.activity.needs_newer || notSeen(feed))}
                       >{followedSub(feed)}</span>
                     </span>
                     {#if feed.unread > 0}
@@ -2750,6 +2771,9 @@
               <span class="empty-glyph">{@render feedGlyph()}</span>
               <p class="empty-title">{discovering ? m.feeds_discover_searching() : m.feeds_discover_empty_title()}</p>
               <p class="empty-sub">{m.feeds_discover_empty_body()}</p>
+              {#if discoverLater > 0}
+                <p class="empty-sub">{m.feeds_discover_needs_newer({ count: formatNumber(discoverLater) })}</p>
+              {/if}
               {#if hiddenCount > 0 && !discovering}
                 <div class="empty-actions">
                   <button type="button" class="secondary empty-action" onclick={() => (showHiddenAsk = true)}>
@@ -2808,6 +2832,9 @@
               </label>
             </div>
             <p class="discover-hint">{m.feeds_discover_hint()}</p>
+            {#if discoverLater > 0}
+              <p class="discover-hint">{m.feeds_discover_needs_newer({ count: formatNumber(discoverLater) })}</p>
+            {/if}
 
             <div
               class="discover-scroll"
@@ -3300,6 +3327,8 @@
   title={m.feeds_unfollow_confirm_named({ title: unfollowTitle })}
   message={m.feeds_unfollow_confirm_body()}
   confirmLabel={m.feeds_unfollow()}
+  altLabel={m.feeds_unfollow_delete_files()}
+  onalt={() => void doUnfollow(true)}
   danger
   onconfirm={() => void doUnfollow()}
 />

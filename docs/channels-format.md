@@ -3,7 +3,8 @@
 The format spec for Channels, as frozen with 1.7.5
 ([post-1.7.4 item 4](archived-plans/post-1.7.4.md#4-a-short-format-spec); what is frozen is
 listed at the end). It covers what goes over the gossip mesh, what is kept on
-the Ember DHT, and the friend-session sub-types frozen with them. Every number here is read
+the Ember DHT, the friend-session sub-types frozen with them, and the Feeds
+formats, frozen with 1.8.2. Every number here is read
 from the code; identifiers are in backticks so they can be grepped. Where the
 code does not settle a question, this file says so rather than guessing.
 
@@ -1653,9 +1654,17 @@ flags(1) || title_len(1) || title || description_len(2) || description`
 `aad = "ember-feed-head" || version || publisher || locator || sequence`.
 `total_size` is the sum of the sizes of the files the list names, as the
 publisher counted them, for display. Flag `0x01` (`FEED_HEAD_DELETED`) marks
-a tombstone (below); other bits are ignored, for later builds. A body with
-a field out of bounds, text that is not UTF-8, or a byte short or past its
-description is refused. `sequence` is the publisher's clock in
+a tombstone (below); other bits are ignored, for later builds. From 1.8.2
+the description may be followed by later fields, each `tag(1) || len(1) ||
+value(len)`, which a reader skips whatever their tag (`later_fields_whole`);
+none is assigned yet, a tag keeps its layout once it is, and none may be
+written while followers on 1.8.1 or earlier, which refuse any byte past the
+description, still matter. A body with a field out of bounds, text that is
+not UTF-8, a byte short, or a later field cut short is refused. Followers
+from 1.8.2 that find a head of a later version than they open, with a
+sequence above every one they read, say the feed needs a newer Ember
+(`feed_head_of_later_version`) rather than that it is gone; the head they
+hold stays. `sequence` is the publisher's clock in
 milliseconds, never less than one past the last it published
 (`next_sequence`), so the latest publish wins on any of the publisher's
 devices; a device's republish first looks for a newer head and leaves it in
@@ -1773,8 +1782,11 @@ publisher's identity key:
 
 **Trailer.** Framed as the channel trailer: `flags(1) ||` the head in the
 clear (`version(1) = 1 || sequence(8) || list_ed2k_hash(16) || item_count(4) ||
-total_size(8) || description_len(2) || description`). Flag `0x01` withdraws the feed from the
-index. Flag `0x02` (`FEED_LISTING_CANNOT_SHARE`, from 1.7.6) says followers
+total_size(8) || description_len(2) || description`, then from 1.8.2 any
+later fields as a head's sealed body has them, skipped alike). Flag `0x01` withdraws the feed from the
+index. A walk from 1.8.2 counts the feeds it finds listed only in a later
+head version, and not withdrawn, for Discover to say a newer Ember would
+show them (`feed_listing_of_later_version`). Flag `0x02` (`FEED_LISTING_CANNOT_SHARE`, from 1.7.6) says followers
 cannot fetch the feed's files now: its publisher can place no source record
 (firewalled with no buddy, or no known address) and is not registered on the
 rendezvous server either (see "Reaching a publisher" below). Discover shows such
@@ -2246,6 +2258,20 @@ reads (see kind 2 above).
   receiver's note and a receiver waits past five minutes only on the
   sender's echo; and that any session's end releases both, to be named and
   held again no further than the first hold reached.
+
+**Feeds, frozen with 1.8.2** for the end of their beta: the feed head
+(record type `0x04`) at trailer version 2 and its sealed body, the listing
+(`0x05`) with its flags and listed head at version 1, the later-field
+framing both share from 1.8.2 and the rule that a tag keeps its layout once
+assigned, the key derivations, `feed_key` and the sixteen index shard keys,
+the sealed list (`EMBRFL01`) over an eMule collection whose unknown tag ids
+are skipped, the tombstone and withdrawal heads, the feed file stream (type
+`0x09`), and the rendezvous registration under the feed's sealed capability.
+New head fields go in later fields. A later head version cannot be sent
+beside the current one, as storers keep one head per feed, so it replaces it
+for every follower: one is written only once the followers that matter read
+it, and a follower that finds one it cannot read says the feed needs a newer
+Ember rather than going quiet.
 
 **Nothing is left open.** Every question the post-1.7.4 plan listed for the
 freeze was decided in 1.7.5; the decisions are above and in

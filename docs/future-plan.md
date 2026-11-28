@@ -71,8 +71,8 @@ and the formats frozen in [friends-format.md](friends-format.md). Left:
 - **Ship 1.8.2 with the formats frozen and the badge still on.** Remove the
   badge in the next release if that one needs no format change: in
   `Sidebar.svelte`, the Friends page's header and the website's features
-  card. The Rendezvous server update for the two-device warning has to be
-  deployed for it to show; clients work against either.
+  card. The Rendezvous server update for the two-device warning was deployed
+  on November 28, 2026 (Fly release v35); clients work against either.
 
 **Known limits, not blockers:**
 
@@ -89,7 +89,47 @@ and the formats frozen in [friends-format.md](friends-format.md). Left:
 - Using one identity on several devices on purpose, which issue #174 asks
   for in another form; 1.8.2 warns when it happens by accident.
 
-## 4. The Ember network
+## 4. Feeds
+
+Feeds has been marked BETA since it shipped in 1.7.5, on the same path as
+Friends. Its formats were already specified with Channels'
+([channels-format.md](channels-format.md), "Feed heads" to "Reaching a
+publisher"). 1.8.2 did what was left of the code and the writing: room for
+later fields in both heads, which readers skip, so a field can be added
+without the version change that would cut older followers off; followers
+told when a feed or a Discover listing needs a newer Ember, instead of the
+feed going quiet; Discover keeping a listing's "cannot share" flag across
+restarts; Unfollow and delete files; and the formats frozen with 1.8.2 at
+the end of that file. Left:
+
+- **Run [feeds-checklist.md](feeds-checklist.md) on real machines,** three
+  or more, one of them unreachable. It takes in the two checks only the code
+  had made: reaching a firewalled publisher between two real NATs
+  (`archived-plans/feed-reachability-plan.md`) and sharing a feed's files
+  with the publisher offline.
+- **Ship 1.8.2 with the badge still on, and remove it in the next release**
+  if that one needs no format change: in `Sidebar.svelte` (with Friends'),
+  the Feeds page's header, "Feeds (beta)" in `README.md`, and the badge
+  beside "feeds" on the website's Friends and channels card, which names
+  Feeds from 1.8.2.
+- **No head field may be written** while followers on 1.8.1 or earlier
+  matter: they refuse any byte past the description.
+
+**Known limits, not blockers:**
+
+- Feed lookups say who follows what to the storers asked (see
+  [Privacy](#2-privacy)).
+- The link is the key: taking a follower's access away means a new feed
+  with a new link.
+- Follower counts count the other nodes holding a source record for the
+  current list, so a follower offline or not sharing is not counted.
+- Followers see the newest list's new files first; a publisher reordering
+  older files does not move them on followers' pages.
+- One identity's feeds on two running devices do not overwrite each other
+  (a republish leaves a newer head in place) but are not kept in step either
+  (Considered and dropped).
+
+## 5. The Ember network
 
 Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 5 and 7, "Future improvements", and the 2026-08-18 audit notes.
@@ -162,7 +202,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   relays that dial a KAD-only source there. It can go once those sources have
   a relay target of their own.
 
-## 5. Updates and releases
+## 6. Updates and releases
 
 - **A second place to fetch updates from,** for users who cannot reach
   GitHub's download hosts and have no proxy (mainland China). The updater
@@ -214,7 +254,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   the network loop an event sink without Tauri's `test` feature (see *Split
   `NetworkState` per stack* below).
 
-## 6. Code health
+## 7. Code health
 
 - **Split `NetworkState` per stack.** One struct on one task is the model that
   produced the original starvation bug, and it is still the most pressing
@@ -241,7 +281,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   download-side peers never get a challenge, send one when their session
   starts. Detail: `archived-plans/post-1.7.1.md` item 5.
 
-## 7. Translations
+## 8. Translations
 
 - **A native speaker's read of the 1.8.0 Russian and Polish plurals.** The
   source-exchange tooltip and the cancel-and-remove confirmation now carry a
@@ -267,7 +307,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   (`emule_import_*_outside_server`, `emule_import_read_folder`,
   `server_save_named`).
 
-## 8. Left from the 1.8.0 checks
+## 9. Left from the 1.8.0 checks
 
 Found by the reviews of every area before 1.8.0 shipped, and left for after
 it: each is low in severity, needs unusual conditions, or needs more change
@@ -371,7 +411,7 @@ Taken off the plan, with why, so they are not added back without a new reason.
   1.8.0.
 - **A test of private messages through two network loops, on its own.** It
   needs a `NetworkState` that tests can build, which is the split's work, so
-  it is part of that item (section 6).
+  it is part of that item (section 7).
 - **Already done, found while gathering this plan:** digest corroboration
   across colluding storers (`post-1.7.0.md`; responders are counted per /24 and
   a contested digest is not pinned), and keeping withheld lists in a store of

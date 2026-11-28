@@ -90,8 +90,8 @@
         </div>
         <div class="feature">
           <span class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.4 8.4 0 01-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.4 8.4 0 013.8-.9h.5a8.5 8.5 0 018 8v.5z"/></svg></span>
-          <h3>Friends <span class="beta-badge">Beta</span> and channels</h3>
-          <p>Add friends with a code, chat with end-to-end encryption and send files directly. Group channels run over the Ember Network.</p>
+          <h3>Friends <span class="beta-badge">Beta</span>, channels and feeds <span class="beta-badge">Beta</span></h3>
+          <p>Add friends with a code, chat with end-to-end encryption and send files directly. Group channels run over the Ember Network, and anyone can publish a feed of files for others to follow.</p>
         </div>
         <div class="feature">
           <span class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
@@ -196,14 +196,14 @@
               </div>
               <p class="release-tag"><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.2" target="_blank" rel="noopener"><code>v1.8.2</code></a></p>
               <div class="release-notes">
-                <p>Friends gets ready to leave beta. Messages in friend chat can be replied to, edited and reacted to, removing a friend now tells them, and Ember warns when your identity is online on two devices at once. The formats friends use are written down and frozen.</p>
+                <p>Friends and Feeds get ready to leave beta. Messages in friend chat can be replied to, edited and reacted to, removing a friend now tells them, and Ember warns when your identity is online on two devices at once. Feeds can grow without leaving older followers behind, and say when a newer Ember is needed. The formats both use are written down and frozen.</p>
 
                 <h4>Before you upgrade</h4>
 
                 <ul>
                   <li><strong>The Ember DHT wire version is unchanged at version 4, and no channel format changes,</strong> so 1.8.2 works with everyone 1.8.1 works with</li>
                   <li><strong>Replies, edits and reactions need both friends on 1.8.2.</strong> With a friend on an older Ember, chat works as before and they are not offered</li>
-                  <li><strong>Friends stays marked Beta for this release.</strong> Its formats are frozen from here, and the badge comes off in the next release that needs no change to them</li>
+                  <li><strong>Friends and Feeds stay marked Beta for this release.</strong> Their formats are frozen from here, and the badges come off in the next release that needs no change to them</li>
                 </ul>
 
                 <h4>What&rsquo;s New</h4>
@@ -217,10 +217,18 @@
                   <li><strong>One identity on two devices is noticed:</strong> if your identity is online on two devices at once, for example a desktop backup restored on emberd while the desktop app still runs, the Friends page says so, since friends&rsquo; messages would reach either one</li>
                 </ul>
 
+                <h5>Feeds</h5>
+                <ul>
+                  <li><strong>Unfollow and delete files:</strong> unfollowing a feed can also delete what you downloaded from it, from the feed&rsquo;s own folder, the way the Library deletes files. Only what Ember downloaded for the feed goes; files you put there yourself stay</li>
+                  <li><strong>&ldquo;Needs a newer Ember&rdquo;:</strong> a feed its publisher updates with a later Ember, in a form this one cannot read, says so instead of going quiet, and Discover says how many feeds only a newer Ember can show</li>
+                  <li><strong>Room to grow:</strong> from 1.8.2 a feed&rsquo;s record can carry details a later release adds without followers on 1.8.2 or later losing the feed</li>
+                </ul>
+
                 <h4>What&rsquo;s Fixed</h4>
 
                 <ul>
                   <li><strong>Friends:</strong> with two messages of the same text (&ldquo;ok&rdquo;, &ldquo;ok&rdquo;), a read receipt or a disappearing timer can no longer land on the wrong one, between friends on 1.8.2</li>
+                  <li><strong>Feeds:</strong> Discover&rsquo;s note that a feed&rsquo;s files cannot be fetched right now is kept when Ember restarts, instead of disappearing until the next search</li>
                 </ul>
 
                 <p class="full-changelog">
