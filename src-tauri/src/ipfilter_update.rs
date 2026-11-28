@@ -112,10 +112,15 @@ pub fn note_installed(data_dir: &Path, from_default: bool) {
 }
 
 /// Whether an automatic update is due at `now`.
+///
+/// A time ahead of `now` was written by a clock that has since been put
+/// back, and counts as long past: kept as it is, it held the next update or
+/// retry off until the clock caught up with it, which could be years.
 fn update_due(record: &IpFilterRecord, now: i64) -> bool {
+    let since = |at: i64| if at > now { i64::MAX } else { now.saturating_sub(at) };
     record.from_default
-        && now.saturating_sub(record.updated_at) >= MAX_AGE_SECS
-        && now.saturating_sub(record.failed_at) >= RETRY_AFTER_FAILURE_SECS
+        && since(record.updated_at) >= MAX_AGE_SECS
+        && since(record.failed_at) >= RETRY_AFTER_FAILURE_SECS
 }
 
 /// Start the scheduler. Call once, after `AppState` is managed.
@@ -219,6 +224,16 @@ mod tests {
         let record = IpFilterRecord { from_default: true, updated_at: 0, failed_at: now - 60 };
         assert!(!update_due(&record, now));
         assert!(update_due(&record, now - 60 + RETRY_AFTER_FAILURE_SECS));
+    }
+
+    /// Times written while the clock ran ahead do not hold updates off once
+    /// it is put right.
+    #[test]
+    fn a_time_from_a_clock_that_ran_ahead_does_not_hold_the_update_off() {
+        let now = 10 * DAY;
+        let ahead = now + 365 * DAY;
+        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: ahead, failed_at: 0 }, now));
+        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: 0, failed_at: ahead }, now));
     }
 
     #[test]

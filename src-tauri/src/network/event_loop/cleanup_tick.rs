@@ -12,6 +12,49 @@ const CHAT_EXPIRY_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// probably still offline; the rest are picked up on the next tick.
 const MAX_RETRACTION_RETRIES_PER_SWEEP: usize = 4;
 
+/// Offline friends looked up per auto-retry sweep, and where the next sweep
+/// starts in the sorted list of them.
+const FRIEND_RETRIES_PER_SWEEP: usize = 10;
+static FRIEND_RETRY_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+type VerdictDials = HashMap<(FriendRequestVerdict, [u8; 16]), std::time::Instant>;
+
+/// When each queued verdict was last dialed this session.
+///
+/// The queues are read oldest first and a sweep dials only a few. Taking the
+/// first few every time left everything behind peers that never answer waiting
+/// for the week-long expiry, so a sweep starts with the rows dialed longest
+/// ago, those never dialed first.
+static VERDICT_LAST_DIALED: std::sync::Mutex<Option<VerdictDials>> = std::sync::Mutex::new(None);
+
+fn pick_verdict_retries<T>(
+    verdict: FriendRequestVerdict,
+    pending: impl IntoIterator<Item = T>,
+    target: impl Fn(&T) -> [u8; 16],
+) -> Vec<T> {
+    let mut guard = VERDICT_LAST_DIALED.lock().unwrap_or_else(|p| p.into_inner());
+    let dialed = guard.get_or_insert_with(HashMap::new);
+    select_verdict_retries(dialed, verdict, pending, target, std::time::Instant::now())
+}
+
+fn select_verdict_retries<T>(
+    dialed: &mut VerdictDials,
+    verdict: FriendRequestVerdict,
+    pending: impl IntoIterator<Item = T>,
+    target: impl Fn(&T) -> [u8; 16],
+    now: std::time::Instant,
+) -> Vec<T> {
+    let mut pending: Vec<T> = pending.into_iter().collect();
+    let queued: HashSet<[u8; 16]> = pending.iter().map(&target).collect();
+    dialed.retain(|(kind, hash), _| *kind != verdict || queued.contains(hash));
+    pending.sort_by_key(|item| dialed.get(&(verdict, target(item))).copied());
+    pending.truncate(MAX_RETRACTION_RETRIES_PER_SWEEP);
+    for item in &pending {
+        dialed.insert((verdict, target(item)), now);
+    }
+    pending
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn on_cleanup_tick(
     udp_socket: &Arc<UdpSocket>,
@@ -277,7 +320,7 @@ pub(in crate::network) async fn on_cleanup_tick(
             Some((hash_hex, target, stored))
         });
         for (hash_hex, target, stored) in
-            deliverable.take(MAX_RETRACTION_RETRIES_PER_SWEEP)
+            pick_verdict_retries(FriendRequestVerdict::Withdraw, deliverable, |row| row.1)
         {
             tokio::spawn(deliver_friend_request_verdict(
                 FriendRequestVerdict::Withdraw,
@@ -324,10 +367,61 @@ pub(in crate::network) async fn on_cleanup_tick(
             Some((hash_hex, target, stored))
         });
         for (hash_hex, target, stored) in
-            deliverable.take(MAX_RETRACTION_RETRIES_PER_SWEEP)
+            pick_verdict_retries(FriendRequestVerdict::Decline, deliverable, |row| row.1)
         {
             tokio::spawn(deliver_friend_request_verdict(
                 FriendRequestVerdict::Decline,
+                db.clone(),
+                settings.rendezvous_url.clone(),
+                hash_hex,
+                target,
+                stored,
+                state.user_hash,
+                ember_hash,
+                settings.nickname.clone(),
+                crate::network::ed2k::messages::hello_client_id(),
+                advertised_tcp_port(state),
+                advertised_udp_port(state),
+                settings.friend_session_encryption,
+                ed25519_pubkey,
+                ed25519_secret_key,
+            ));
+        }
+    }
+
+    // And for removal notices: a friend removed while they were offline
+    // would otherwise go on sending to someone who never takes it. Given
+    // up on after the same week.
+    {
+        let db_expire = db.clone();
+        match tokio::task::spawn_blocking(move || db_expire.expire_stale_friend_removal_notices()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(dropped)) => debug!("Gave up on {dropped} undelivered removal notice(s)"),
+            Ok(Err(e)) => debug!("Removal-notice expiry sweep failed: {e}"),
+            Err(e) => debug!("Removal-notice expiry sweep panicked: {e}"),
+        }
+        let db_pending = db.clone();
+        let pending = tokio::task::spawn_blocking(move || db_pending.pending_friend_removal_notices())
+            .await
+            .ok()
+            .and_then(|rows| rows.ok())
+            .unwrap_or_default();
+        let deliverable = pending.into_iter().filter_map(|(hash_hex, ip, port)| {
+            let target = hex::decode(&hash_hex)
+                .ok()
+                .and_then(|raw| <[u8; 16]>::try_from(raw.as_slice()).ok())?;
+            let stored = ip
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .filter(|_| port > 0)
+                .map(|ip| SocketAddr::new(ip, port));
+            Some((hash_hex, target, stored))
+        });
+        for (hash_hex, target, stored) in
+            pick_verdict_retries(FriendRequestVerdict::Remove, deliverable, |row| row.1)
+        {
+            tokio::spawn(deliver_friend_request_verdict(
+                FriendRequestVerdict::Remove,
                 db.clone(),
                 settings.rendezvous_url.clone(),
                 hash_hex,
@@ -498,16 +592,24 @@ pub(in crate::network) async fn on_cleanup_tick(
             drop(sessions);
 
             if !retry_targets.is_empty() {
+                // A few per sweep, starting each sweep where the last left off:
+                // the first ten in set order every time never reached the rest.
+                retry_targets.sort_unstable();
+                let start = FRIEND_RETRY_CURSOR
+                    .fetch_add(FRIEND_RETRIES_PER_SWEEP, std::sync::atomic::Ordering::Relaxed)
+                    % retry_targets.len();
+                retry_targets.rotate_left(start);
+                retry_targets.truncate(FRIEND_RETRIES_PER_SWEEP);
                 info!("Friend auto-retry ({:.0}s since connect): looking up {} offline friend(s) via rendezvous",
                     elapsed as f64, retry_targets.len());
             }
-            for target_hash in retry_targets.iter().take(10) {
+            for target_hash in &retry_targets {
                 state.outbound_session_tasks.insert(*target_hash, std::time::Instant::now());
                 let _ = app_handle.emit("ember:friend-searching", serde_json::json!({
                     "user_hash": hex::encode(target_hash),
                 }));
                 spawn_rendezvous_friend_lookup(
-                    settings, state, ember_hash, *target_hash,
+                    settings, state, db, ember_hash, *target_hash,
                     app_handle, friend_hashes, ul_event_tx,
                     ed25519_pubkey, ed25519_secret_key,
                 );
@@ -637,6 +739,38 @@ fn unconfirmed_publishes(stale: &[StalePublish], last_ack: &HashMap<(KadId, bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Peers that never answer do not hold the rest of a queue back: a sweep
+    /// dials what it has dialed least recently, and the same verdict kind only.
+    #[test]
+    fn a_verdict_sweep_reaches_past_peers_that_never_answer() {
+        let mut dialed = VerdictDials::new();
+        let start = std::time::Instant::now();
+        let queue: Vec<[u8; 16]> = (1..=6u8).map(|n| [n; 16]).collect();
+        let sweep = |dialed: &mut VerdictDials, verdict, queue: &[[u8; 16]], secs| {
+            select_verdict_retries(
+                dialed,
+                verdict,
+                queue.iter().copied(),
+                |hash| *hash,
+                start + std::time::Duration::from_secs(secs),
+            )
+            .iter()
+            .map(|hash| hash[0])
+            .collect::<Vec<u8>>()
+        };
+        assert_eq!(sweep(&mut dialed, FriendRequestVerdict::Withdraw, &queue, 0), vec![1, 2, 3, 4]);
+        assert_eq!(sweep(&mut dialed, FriendRequestVerdict::Withdraw, &queue, 300), vec![5, 6, 1, 2]);
+        assert_eq!(
+            sweep(&mut dialed, FriendRequestVerdict::Decline, &queue, 300),
+            vec![1, 2, 3, 4],
+            "each queue keeps its own turn"
+        );
+        // 5 and 6 delivered; a row queued since has never been dialed.
+        let queue: Vec<[u8; 16]> = vec![[1; 16], [2; 16], [3; 16], [4; 16], [7; 16]];
+        assert_eq!(sweep(&mut dialed, FriendRequestVerdict::Withdraw, &queue, 600), vec![7, 3, 4, 1]);
+        assert!(!dialed.contains_key(&(FriendRequestVerdict::Withdraw, [5; 16])), "delivered rows are forgotten");
+    }
 
     fn stale(target: u8, port: u16, sent_at: i64, is_source: bool) -> StalePublish {
         let target = KadId([target; 16]);

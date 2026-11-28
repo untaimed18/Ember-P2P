@@ -134,9 +134,10 @@ pub const FEED_HEAD_DELETED: u8 = 0x01;
 /// A head's trailer: `version(1) = 2 || sequence(8) || sealed`, little-endian,
 /// where `sealed` is [`seal`] of `list_ed2k_hash(16) || list_blake3(32) ||
 /// list_size(8) || item_count(4) || total_size(8) || flags(1) ||
-/// title_len(1) || title || description_len(2) || description` under the
-/// head key, bound to the publisher, the locator, the version and the
-/// sequence. `None` for a head with a field out of bounds.
+/// title_len(1) || title || description_len(2) || description`, then any
+/// later fields (none written yet), under the head key, bound to the
+/// publisher, the locator, the version and the sequence. `None` for a head
+/// with a field out of bounds.
 pub fn encode_sealed_head(publisher: &[u8; 32], salt: &FeedSalt, head: &FeedHead) -> Option<Vec<u8>> {
     if !head.valid() {
         return None;
@@ -184,7 +185,7 @@ pub fn decode_sealed_head(publisher: &[u8; 32], salt: &FeedSalt, extra: &[u8]) -
     let title = String::from_utf8(take(&body, at, title_len)?.to_vec()).ok()?;
     let description_len = usize::from(u16::from_le_bytes(take(&body, at, 2)?.try_into().ok()?));
     let description = String::from_utf8(take(&body, at, description_len)?.to_vec()).ok()?;
-    if *at != body.len() {
+    if !later_fields_whole(&body[*at..]) {
         return None;
     }
     let head = FeedHead {
@@ -206,6 +207,21 @@ fn take<'a>(body: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
     let bytes = body.get(*at..at.checked_add(n)?)?;
     *at += n;
     Some(bytes)
+}
+
+/// Whether `rest`, what follows a head's last field, is whole fields of a
+/// later build: each `tag(1) || len(1) || value(len)`, skipped by a build that
+/// does not know its tag. No build writes one yet, and none may before the
+/// builds that skip them are the ones followers run (`channels-format.md`).
+fn later_fields_whole(rest: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < rest.len() {
+        let Some(&len) = rest.get(at + 1) else {
+            return false;
+        };
+        at += 2 + usize::from(len);
+    }
+    at == rest.len()
 }
 
 /// The sequence a head's trailer carries in the clear, of this version or a
@@ -415,8 +431,8 @@ pub struct ListedHead {
 
 /// The head a listing carries in the clear, after its flags: `version(1) = 1
 /// || sequence(8) || list_ed2k_hash(16) || item_count(4) || total_size(8) ||
-/// description_len(2) || description`, little-endian, the record's own fields
-/// carrying the rest.
+/// description_len(2) || description`, then any later fields (none written
+/// yet), little-endian, the record's own fields carrying the rest.
 pub fn encode_feed_extra(head: &FeedHead) -> Option<Vec<u8>> {
     if !head.valid() {
         return None;
@@ -433,8 +449,8 @@ pub fn encode_feed_extra(head: &FeedHead) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The trailer's fields, or nothing if it is not exactly one this build
-/// writes.
+/// The trailer's fields, or nothing if it is not one of this version, with
+/// whole later fields after the description, if any.
 pub fn decode_feed_extra(extra: &[u8]) -> Option<ListedHead> {
     const FIXED: usize = 1 + 8 + 16 + 4 + 8 + 2;
     if extra.len() < FIXED || extra[0] != FEED_LISTED_HEAD_VERSION {
@@ -445,10 +461,13 @@ pub fn decode_feed_extra(extra: &[u8]) -> Option<ListedHead> {
     let item_count = u32::from_le_bytes(extra[25..29].try_into().ok()?);
     let total_size = u64::from_le_bytes(extra[29..37].try_into().ok()?);
     let description_len = u16::from_le_bytes([extra[37], extra[38]]) as usize;
-    if extra.len() != FIXED + description_len || description_len > FEED_DESCRIPTION_MAX {
+    if extra.len() < FIXED + description_len
+        || description_len > FEED_DESCRIPTION_MAX
+        || !later_fields_whole(&extra[FIXED + description_len..])
+    {
         return None;
     }
-    let description = String::from_utf8(extra[FIXED..].to_vec()).ok()?;
+    let description = String::from_utf8(extra[FIXED..FIXED + description_len].to_vec()).ok()?;
     Some(ListedHead { sequence, list_ed2k_hash, item_count, total_size, description })
 }
 
@@ -685,7 +704,10 @@ mod tests {
         assert!(decode_feed_extra(&extra[..extra.len() - 1]).is_none(), "short");
         let mut longer = extra.clone();
         longer.push(0);
-        assert!(decode_feed_extra(&longer).is_none(), "long");
+        assert!(decode_feed_extra(&longer).is_none(), "a later field cut short");
+        let later = [extra.as_slice(), &[9, 3, 1, 2, 3, 200, 0]].concat();
+        assert_eq!(decode_feed_extra(&later), decode_feed_extra(&extra), "later fields are read past");
+        assert!(decode_feed_extra(&[extra.as_slice(), &[9, 4, 1, 2, 3]].concat()).is_none(), "one cut short");
         let mut other = extra;
         other[0] = 2;
         assert!(decode_feed_extra(&other).is_none(), "another version");
@@ -801,6 +823,40 @@ mod tests {
         cut.pop();
         assert!(SignedRecord::parse_unverified(&cut, record.signature).is_none(), "a short trailer is not a record");
         assert!(SignedRecord::feed_head_record(&salt, &FeedHead { title: String::new(), ..head() }, &identity, 1).is_none());
+    }
+
+    /// A head or a listing a later build signed, in a version this one cannot
+    /// read, is told from one it reads, for a follower to say a newer Ember
+    /// is needed; storers keep both.
+    #[test]
+    fn a_head_or_listing_of_a_later_version_is_known_for_one() {
+        use crate::network::ember::dht::publish::SignedRecord;
+        let identity = crate::network::ember::crypto::signing_key_from_bytes(&[9u8; 32]);
+        let salt = [7u8; 16];
+        // The record with the byte `at` into its trailer one higher, signed again.
+        let raised = |record: &SignedRecord, at: usize| {
+            let mut data = record.data.clone();
+            let name_len = usize::from(u16::from_le_bytes([data[113], data[114]]));
+            data[115 + name_len + 3 + at] += 1;
+            SignedRecord::from_wire(&data, crate::network::ember::crypto::sign(&identity, &data)).unwrap()
+        };
+
+        let head_record = SignedRecord::feed_head_record(&salt, &head(), &identity, 1).unwrap();
+        assert_eq!(head_record.feed_head_of_later_version(&salt), None, "a head this build reads");
+        let later = raised(&head_record, 0);
+        assert!(later.feed_store_ok(), "a storer keeps it");
+        assert_eq!(later.feed_head(&salt), None, "this build cannot open it");
+        assert_eq!(later.feed_head_of_later_version(&salt), Some(head().sequence));
+        assert_eq!(later.feed_head_of_later_version(&[8u8; 16]), None, "another feed's");
+
+        let listing = SignedRecord::feed_listing_record(&salt, &head(), false, &identity, 1).unwrap();
+        assert!(!listing.feed_listing_of_later_version(), "a listing this build reads");
+        let later_listing = raised(&listing, 1);
+        assert!(later_listing.feed_listing_store_ok() && later_listing.feed_listing().is_none());
+        assert!(later_listing.feed_listing_of_later_version());
+        assert!(!later.feed_listing_of_later_version(), "a head is no listing");
+        let withdrawal = SignedRecord::feed_listing_record(&salt, &head(), true, &identity, 1).unwrap();
+        assert!(!raised(&withdrawal, 1).feed_listing_of_later_version(), "a later build's withdrawal lists nothing");
     }
 
     /// A listing reads back with its head and withdrawal flag, is filed under
@@ -958,7 +1014,11 @@ mod tests {
             assert_eq!(decode_sealed_head(&publisher, &salt, &trailer), None, "a body cut to {cut} bytes");
         }
         let longer = sealed_trailer(&publisher, &salt, sequence, &[body.as_slice(), &[0]].concat());
-        assert_eq!(decode_sealed_head(&publisher, &salt, &longer), None, "a byte past the description");
+        assert_eq!(decode_sealed_head(&publisher, &salt, &longer), None, "a later field cut short");
+        let later = sealed_trailer(&publisher, &salt, sequence, &[body.as_slice(), &[7, 2, 0xAB, 0xCD, 8, 0]].concat());
+        assert_eq!(decode_sealed_head(&publisher, &salt, &later), Some(head()), "later fields are read past");
+        let cut = sealed_trailer(&publisher, &salt, sequence, &[body.as_slice(), &[7, 3, 0xAB, 0xCD]].concat());
+        assert_eq!(decode_sealed_head(&publisher, &salt, &cut), None, "one cut short");
         // A description length past what follows, with the bytes for it short.
         let mut short = body.clone();
         let at = short.len() - head().description.len() - 2;

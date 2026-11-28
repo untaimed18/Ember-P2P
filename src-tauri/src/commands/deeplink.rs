@@ -84,9 +84,13 @@ pub(crate) fn preview_deep_link_payload(payload: &str) -> Result<DeepLinkPreview
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|port| *port > 0)
             .ok_or_else(|| coded("deeplink_terminal_invalid", "Invalid server deep link"))?;
-        let ip: std::net::IpAddr = ip
-            .parse()
-            .map_err(|_| coded("deeplink_terminal_invalid", "Invalid server deep link"))?;
+        // An IPv4 address or a host name, as adding a server takes: eD2K
+        // servers have no IPv6, and anything else would fail later anyway.
+        let ip = match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(v4) => v4.to_string(),
+            Err(_) => crate::network::ed2k::server_list::valid_dyn_host(ip)
+                .ok_or_else(|| coded("deeplink_terminal_invalid", "Invalid server deep link"))?,
+        };
         return Ok(DeepLinkPreview {
             kind: "server".into(),
             name: None,
@@ -750,6 +754,13 @@ mod tests {
         let encoded_server =
             preview_deep_link_payload("ed2k://%7Cserver%7C203.0.113.8%7C4661%7C/").unwrap();
         assert_eq!(encoded_server.endpoint.as_deref(), Some("203.0.113.8:4661"));
+
+        // A host name, as adding a server takes; no IPv6, which no eD2K
+        // server has, and no name that is not one.
+        let named = preview_deep_link_payload("ed2k://|server|Dyn.Example.org|4661|/").unwrap();
+        assert_eq!(named.endpoint.as_deref(), Some("dyn.example.org:4661"));
+        assert!(preview_deep_link_payload("ed2k://|server|2001:db8::1|4661|/").is_err());
+        assert!(preview_deep_link_payload("ed2k://|server|bad_host!|4661|/").is_err());
     }
 
     #[test]

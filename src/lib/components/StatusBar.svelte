@@ -194,10 +194,10 @@
       const peers = stats.ember_dht_verified_contacts ?? 0;
       const label = statusLabel(status);
       base = plural(peers, {
-        one: () => m.statusbar_ember_dht_title_peers_one({ status: label, count: peers }),
+        one: () => m.statusbar_ember_dht_title_peers_one({ status: label, count: formatNumber(peers) }),
         oneShowsCount: true,
-        few: () => m.statusbar_ember_dht_title_peers_few({ status: label, count: peers }),
-        other: () => m.statusbar_ember_dht_title_peers_other({ status: label, count: peers }),
+        few: () => m.statusbar_ember_dht_title_peers_few({ status: label, count: formatNumber(peers) }),
+        other: () => m.statusbar_ember_dht_title_peers_other({ status: label, count: formatNumber(peers) }),
       });
     } else if (status === 'no_peers') {
       base = m.statusbar_ember_dht_title_no_peers();

@@ -51,42 +51,70 @@ the Windows installer and MSI; the AppImage under
   port of the relay's own, the lookups still driven by the member, one
   throwaway identity per room or feed per lease of up to an hour, at most 4
   leases a relay and 8 identities a lease to stay inside older storers'
-  limits, and direct sending, counted, where no relay is there. Its numbers
-  want a relay's counters from a test run first. The same lease would reach
-  friends behind a symmetric NAT, which friend meets skip.
+  limits, and direct sending, counted, where no relay is there. The same
+  lease would reach friends behind a symmetric NAT, which friend meets skip.
 
 ## 3. Friends
 
-- **Check friend meets on real restricted NATs.** 1.7.6 resends the first
-  handshake message and carries the Noise key in the meet. Tests replay the
-  failure, but no meet has run between two real restricted NATs. Compare
-  `ember_dht_friend_meets` with `ember_dht_friend_meets_converted` in
-  Diagnostics; conversions should be close to meets for friends not behind a
-  symmetric NAT.
+Friends was marked BETA from 1.7.2 and leaves it in 1.8.2, on the path
+Channels took (`archived-plans/post-1.7.2.md`, "Channels: before the BETA
+badge comes off"). 1.8.2 did the code and the writing: a message id on every
+chat message (`EMBER_EXT_CHAT_META`), replies, edits and reactions, read
+receipts by id, a removal notice (`EMBER_EXT_FRIEND_REMOVED`), the Rendezvous
+server's warning when one identity runs on two devices (deployed November 28,
+2026, Fly release v35; clients work against either), the forward secrecy
+decision, and the formats frozen in [friends-format.md](friends-format.md).
+Nothing is left before or after the badge.
 
-## 4. The Ember network
+**Known limits:**
+
+- Behind a symmetric NAT, Ember asks no friend to meet
+  (`ask_friends_to_meet`); the one-hop relay lease under
+  [Privacy](#2-privacy) would reach friends from there.
+- There is no fingerprint to compare. The Friend Code is already handed over
+  outside Ember, which is the check that matters; a short code both sides can
+  read aloud would only add to it.
+- Mailbox messages have no forward secrecy (see
+  [friends-format.md](friends-format.md), "Forward secrecy, decided"), and
+  edits and reactions to a friend who is offline wait for their next session
+  rather than go through the mailbox.
+- Using one identity on several devices on purpose, which issue #174 asks
+  for in another form; 1.8.2 warns when it happens by accident.
+
+## 4. Feeds
+
+Feeds was marked BETA from 1.7.5 and leaves it in 1.8.2, with Friends. Its
+formats were already specified with Channels'
+([channels-format.md](channels-format.md), "Feed heads" to "Reaching a
+publisher"). 1.8.2 did what was left of the code and the writing: room for
+later fields in both heads, which readers skip, so a field can be added
+without the version change that would cut older followers off; followers
+told when a feed or a Discover listing needs a newer Ember, instead of the
+feed going quiet; Discover keeping a listing's "cannot share" flag across
+restarts; Unfollow and delete files; and the formats frozen with 1.8.2 at
+the end of that file. Left:
+
+- **No head field may be written** while followers on 1.8.1 or earlier
+  matter: they refuse any byte past the description.
+
+**Known limits:**
+
+- Feed lookups say who follows what to the storers asked (see
+  [Privacy](#2-privacy)).
+- The link is the key: taking a follower's access away means a new feed
+  with a new link.
+- Follower counts count the other nodes holding a source record for the
+  current list, so a follower offline or not sharing is not counted.
+- Followers see the newest list's new files first; a publisher reordering
+  older files does not move them on followers' pages.
+- One identity's feeds on two running devices do not overwrite each other
+  (a republish leaves a newer head in place) but are not kept in step either
+  (Considered and dropped).
+
+## 5. The Ember network
 
 Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 5 and 7, "Future improvements", and the 2026-08-18 audit notes.
-
-**Do next:**
-
-- **Validate firewalled publishing live.** The buddy `PROXY_STORE` chain has
-  changed in three places none of which has been seen on a live network: an
-  endorsement before the buddy proxies, no compatibility trailer, and the
-  buddy's own replica attributed to the sender. Walk the chain by its counters,
-  from `BUDDY_ENDORSE_REQ` to `ember_dht_callback_connects`, and check that a
-  publisher with no endorsement publishes nothing for that file and lights
-  `ember_dht_waiting_buddy` until one lands. Also still unexercised: a cold
-  join from an empty contact file with no KAD, and republishing across a full
-  record TTL on a large library.
-- **Find out why rendezvous adverts do not become contacts.** On the 1.7.6
-  run, 11 of 20 listed peers matched no contact. They are probably stale
-  adverts or changed addresses, but if they are reachable nodes failing to
-  join, that is a real loss. From 1.8.0 each listed peer gets a debug line
-  saying why it is or is not dialable, then its ping and its answer
-  (`Ember rendezvous advert` under `RUST_LOG=debug`); one run with those read
-  settles it.
 
 **Waiting on a number:**
 
@@ -137,7 +165,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   relays that dial a KAD-only source there. It can go once those sources have
   a relay target of their own.
 
-## 5. Updates and releases
+## 6. Updates and releases
 
 - **A second place to fetch updates from,** for users who cannot reach
   GitHub's download hosts and have no proxy (mainland China). The updater
@@ -180,7 +208,7 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 - **`emberd`,** the headless build for servers, NAS boxes and Docker, ships
   with 1.8.0: tarballs and `.deb`s for x86-64 and ARM64 and a Docker image,
   with `emberd ctl`, uploads from the browser and browser notifications. 1.8.1
-  adds *Save to this computer* for feeds' files, attachments and files
+  adds *Save to this device* for feeds' files, attachments and files
   received in rooms, collections, eMule import from a typed folder, and
   release sharing. Left, as listed under *Still to do* in
   [headless.md](headless.md): a security review by a person who did not write
@@ -189,13 +217,13 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   the network loop an event sink without Tauri's `test` feature (see *Split
   `NetworkState` per stack* below).
 
-## 6. Code health
+## 7. Code health
 
 - **Split `NetworkState` per stack.** One struct on one task is the model that
   produced the original starvation bug, and it is still the most pressing
   architectural risk in the codebase. Each stack would get its own task with
   an explicit message boundary. It is a redesign rather than code motion, so it
-  needs integration testing against live peers. `network/command.rs` is
+  needs integration tests of the loops it makes. `network/command.rs` is
   separable and `NetworkDeps` gives the entry point a real signature. Today only
   `start_network` builds a `NetworkState`, from live sockets and managers; a
   state tests can build comes with the split, and with it a test of private
@@ -203,20 +231,8 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   pacing are covered: `a_private_message_goes_end_to_end_between_two_members`,
   `dm_pacing_invariants_hold`). The receiver's events need an `AppHandle`,
   which Tauri's `test` feature provides.
-- **Overnight runs of Ember itself.** The fuzz loops and the
-  `*_invariants_hold` property tests (the Ember routing table and record
-  store, the KAD routing table, the batch publisher, private-message pacing)
-  run 200 times longer each night from a new seed (`soak.yml`,
-  `src-tauri/src/fuzz.rs`). Still missing: a build left running against the
-  live network.
-- **Find out why most known peers show verification as Needed.** SecureIdent is
-  per session, which explains part of it. Run 30 to 60 minutes with
-  `RUST_LOG=info,ember_lib::network::ed2k::transfer=debug` and compare each
-  peer's `SecIdent:` state with its Known Clients row; if queued or
-  download-side peers never get a challenge, send one when their session
-  starts. Detail: `archived-plans/post-1.7.1.md` item 5.
 
-## 7. Translations
+## 8. Translations
 
 - **A native speaker's read of the 1.8.0 Russian and Polish plurals.** The
   source-exchange tooltip and the cancel-and-remove confirmation now carry a
@@ -241,19 +257,6 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   emberd's eMule import notes and named Save button
   (`emule_import_*_outside_server`, `emule_import_read_folder`,
   `server_save_named`).
-
-## 8. Left from the 1.8.0 checks
-
-Found by the reviews of every area before 1.8.0 shipped, and left for after
-it: each is low in severity, needs unusual conditions, or needs more change
-than a release candidate should take. What was fixed then is in commit
-`929f0c57` and the wording pass in `2fccc83d`.
-
-**Wording the 1.8.0 audit left:**
-
-- Spellings still split across the English: "this computer" and "this
-  device", "your library" and "your Library", "checked" and "ticked",
-  British and American spellings, and "Failed to…" beside "Could not…".
 
 ## Considered and dropped
 
@@ -344,9 +347,29 @@ Taken off the plan, with why, so they are not added back without a new reason.
   release. The cut-over has the most at stake: as the release notes say, a
   member on 1.7.4 or earlier cannot read a private room once its owner runs
   1.8.0.
+- **Challenging queued and download-side peers when their session starts**
+  (`archived-plans/post-1.7.1.md` item 5, "why most known peers show
+  verification as Needed"). A 12-minute run of 1.8.1 on November 28, 2026
+  with SecIdent debug logging showed both sides already challenge: 22 peers
+  challenged, from the upload and the download path, 19 verified. All 3
+  failures were peers sending the all-zero user hash, which shared one
+  credit record, so each was checked against another's key and their
+  credit pooled; 1.8.2 gives that hash no record (`names_no_one`). The other
+  Needed rows are peers not seen this session, as SecureIdent is per session
+  and a stored state loads as Needed.
+- **Manual test runs.** The real-machine checklists for Friends and Feeds,
+  validating firewalled publishing (the buddy `PROXY_STORE` chain, a cold
+  join with no KAD, republishing across a full record TTL) and reaching a
+  firewalled feed publisher on live networks, the debug run on why
+  rendezvous adverts do not become contacts, and a build left running
+  against the live network. Not to be made, decided on November 28, 2026:
+  only automated tests count. What only real networks show is left to
+  reports and to the diagnostics users send, and the Friends and Feeds
+  badges came off in 1.8.2 on their formats being frozen, not on a manual
+  run.
 - **A test of private messages through two network loops, on its own.** It
   needs a `NetworkState` that tests can build, which is the split's work, so
-  it is part of that item (section 6).
+  it is part of that item (section 7).
 - **Already done, found while gathering this plan:** digest corroboration
   across colluding storers (`post-1.7.0.md`; responders are counted per /24 and
   a contested digest is not pinned), and keeping withheld lists in a store of

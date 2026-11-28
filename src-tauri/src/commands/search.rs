@@ -1800,7 +1800,7 @@ pub async fn explain_spam_result(
     // Both scoring paths pass this, so leaving it off here made the one
     // on-demand "why is this flagged?" path disagree with the row it explains:
     // a file you are seeding that a poisoning batch collides with shows
-    // "Already in your library" in the list and a nonzero score with collision
+    // "Already in your Library" in the list and a nonzero score with collision
     // reasons in the tooltip the user opened to check it.
     let owned_hashes: Vec<String> = {
         let li = state.local_index.read().await;

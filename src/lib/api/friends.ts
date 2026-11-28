@@ -18,6 +18,11 @@ export interface FriendInfo {
   last_port: number;
   last_seen: number;
   mutual: boolean;
+  /** They removed us and have not added us back: our side is one-sided, and
+   *  nothing more can be sent to them. */
+  removed_you?: boolean;
+  /** Their Ember last said it shows replies, edits and reactions. */
+  chat_v2?: boolean;
 }
 
 export interface BlockedInfo {
@@ -65,6 +70,16 @@ export interface ChatMessage {
   /** When this disappearing message is deleted, in Unix seconds, once its
    *  timer has started (at delivery for ours, when read for theirs). */
   expires_at?: number | null;
+  /** The message id (hex) a reply, an edit or a reaction names. Every sent
+   *  message has one; a received one has one when the friend's Ember sent it. */
+  msg_id?: string | null;
+  /** The id of the message this one answers. */
+  reply_to?: string | null;
+  /** When it was last edited, in Unix seconds. */
+  edited_at?: number | null;
+  /** Our reaction to it, and the friend's: codes from 1 to 20. */
+  my_reaction?: number | null;
+  their_reaction?: number | null;
 }
 
 /** A disappearing message whose timer just started. */
@@ -77,6 +92,8 @@ export interface ChatSendResult {
   delivery: ChatDelivery;
   /** Durable row id for queued sends; null when the message was delivered live. */
   id: number | null;
+  /** The queued message's id, which a reply, an edit or a reaction names. */
+  msg_id?: string | null;
 }
 
 export async function getFriends(): Promise<FriendInfo[]> {
@@ -145,8 +162,25 @@ export async function resetFriendCode(): Promise<string> {
 export async function sendChatMessage(
   userHashHex: string,
   message: string,
+  replyTo?: string | null,
 ): Promise<ChatSendResult> {
-  return invoke('send_chat_message', { userHashHex, message });
+  return invoke('send_chat_message', { userHashHex, message, replyTo: replyTo ?? null });
+}
+
+/** The message of a conversation with this message id, for the quote above a
+ *  reply whose message is not loaded. `null` once it is gone. */
+export async function getChatReplyTarget(friendHash: string, msgId: string): Promise<ChatMessage | null> {
+  return invoke('get_chat_reply_target', { friendHash, msgId });
+}
+
+/** Change the text of a message we sent, within 15 minutes of sending it. */
+export async function editChatMessage(userHashHex: string, id: number, message: string): Promise<void> {
+  return invoke('edit_chat_message', { userHashHex, id, message });
+}
+
+/** React to a message the friend sent; 0 withdraws our reaction. */
+export async function setChatReaction(userHashHex: string, id: number, reaction: number): Promise<void> {
+  return invoke('set_chat_reaction', { userHashHex, id, reaction });
 }
 
 /** Drop one of our sent messages the outbox gave up on, after resending it. */
@@ -374,6 +408,12 @@ export async function retryFriendSearch(userHashHex: string): Promise<void> {
 
 export async function isFriendDiscoverable(): Promise<boolean> {
   return invoke('is_friend_discoverable');
+}
+
+/** Whether the last rendezvous registration found this identity online on
+ *  another device too. */
+export async function isIdentityOnlineElsewhere(): Promise<boolean> {
+  return invoke('is_identity_online_elsewhere');
 }
 
 /** Hex hashes of friends the backend currently considers online. Used to seed

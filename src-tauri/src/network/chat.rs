@@ -58,6 +58,33 @@ pub(super) fn note_session_flush(state: &mut NetworkState, friend: [u8; 16], del
     }
 }
 
+/// Add what a later flush in the same session start delivered, which the
+/// friend's re-sent receipt may name just as well.
+pub(super) fn note_later_session_flush(state: &mut NetworkState, friend: [u8; 16], delivered: Vec<i64>) {
+    match state.chat_session_flushed.get_mut(&friend) {
+        Some((_, ids)) => ids.extend(delivered),
+        None => note_session_flush(state, friend, delivered),
+    }
+}
+
+/// Whether queued chat to `friend` should wait for their session to say what
+/// it reads, which it has not yet. Sent ahead of that word, a reply would lose
+/// its quote and a timer would be matched by text; and a session that never
+/// says it, as the one a friend's Ember opens only to deliver a removal, would
+/// take the queue into a sink and leave it marked delivered. The word comes as
+/// each session starts, and a later retry ([`flush_due_chat`]) sends without
+/// it to an Ember too old to send one.
+pub(super) async fn chat_flush_awaits_features(
+    ember_sessions: &ed2k::upload::EmberSessionMap,
+    friend: [u8; 16],
+) -> bool {
+    ember_sessions
+        .read()
+        .await
+        .get(&friend)
+        .is_some_and(|h| !h.features_announced())
+}
+
 /// Sent rows a read receipt from `friend` should not resolve to first.
 ///
 /// A receipt names a line by its text, and the friend re-sends their last one
@@ -106,6 +133,12 @@ pub(super) async fn flush_due_chat(
             .get(&friend)
             .is_some_and(|h| h.is_fresh() && h.is_secure_v2());
         if !live || !settings.chat_allowed_with(&friend) {
+            continue;
+        }
+        // A send made before the session said what it reads waits once more
+        // for the word, which a current Ember gives within a round trip.
+        if tries == 0 && chat_flush_awaits_features(&state.ember_sessions, friend).await {
+            state.chat_flush_due.insert(friend, (std::time::Instant::now() + CHAT_RETRY_AFTER, 1));
             continue;
         }
         flush_pending_chat(db, app_handle, &state.ember_sessions, ed25519_secret_key, friend).await;
@@ -184,16 +217,19 @@ pub(super) async fn flush_pending_chat(
         let mailbox_ids = db_read
             .assign_chat_mailbox_ids(&hash_for_read, &ids)
             .unwrap_or_default();
-        (expired, pending, ttls, mailbox_ids)
+        // Each row's id and the message it answers, for a friend who reads
+        // them. A failed lookup sends the rows the older way.
+        let metas = db_read.chat_row_meta(&hash_for_read, &ids).unwrap_or_default();
+        (expired, pending, ttls, mailbox_ids, metas)
     })
     .await
     .ok()
-    .map(|(expired, pending, ttls, mailbox_ids)| {
+    .map(|(expired, pending, ttls, mailbox_ids, metas)| {
         emit_chat_delivery_failed(app_handle, &expired);
-        pending.map(|rows| (rows, ttls, mailbox_ids))
+        pending.map(|rows| (rows, ttls, mailbox_ids, metas))
     })
     .and_then(|r| r.ok());
-    let Some((pending, ttls, mailbox_ids)) = pending else {
+    let Some((pending, ttls, mailbox_ids, metas)) = pending else {
         return Vec::new();
     };
 
@@ -209,54 +245,25 @@ pub(super) async fn flush_pending_chat(
     {
         let sessions = ember_sessions.read().await;
         for (id, message, _stored_at) in pending {
-            let Some((session_tx, envelope, peer_pubkey)) = sessions
-                .get(&friend)
-                .filter(|h| h.is_fresh() && h.is_secure_v2())
-                .and_then(|sender| {
-                    let peer_pubkey = sender.peer_ember_pubkey();
-                    crate::network::ember::crypto::encrypt_chat_for_peer(
-                        ed25519_secret_key,
-                        &peer_pubkey,
-                        message.as_bytes(),
-                    )
-                    .map(|envelope| (sender.tx.clone(), envelope, peer_pubkey))
-                })
-            else {
+            let Some(sender) = sessions.get(&friend).filter(|h| h.is_fresh() && h.is_secure_v2()) else {
                 // No usable session. Everything from here stays queued.
                 break;
             };
-            let mut framed = Vec::with_capacity(6 + envelope.len());
-            framed.push(OP_EMULEPROT);
-            framed.extend_from_slice(&((1 + envelope.len()) as u32).to_le_bytes());
-            framed.push(ed2k::messages::OP_EMBER_CHAT_MSG);
-            framed.extend_from_slice(&envelope);
-            let mut frames = Vec::with_capacity(3);
-            if let Some((msg_id, _)) = mailbox_ids.get(&id) {
-                let Some(sealed) =
-                    crate::network::ember::crypto::encrypt_chat_id(ed25519_secret_key, &peer_pubkey, msg_id)
-                else {
-                    break;
-                };
-                frames.push(ed2k::messages::build_ember_ext_frame(
-                    ed2k::messages::EMBER_EXT_CHAT_ID,
-                    &sealed,
-                ));
-            }
-            frames.push(framed);
-            if let Some(&ttl) = ttls.get(&id) {
-                let target = crate::network::ember::crypto::ChatExpireTarget::Message(
-                    crate::network::ember::crypto::chat_body_hash(&message),
-                );
-                // Without its timer the message stays queued: sent bare, it
-                // would expire here and stay with the friend.
-                let Some(frame) = chat_expire_frame(ed25519_secret_key, &peer_pubkey, target, ttl)
-                else {
-                    debug!("Queued chat {id} to {hash_hex} stays queued: its disappearing timer could not be sealed");
-                    break;
-                };
-                frames.push(frame);
-            }
-            if try_send_frames_together(&session_tx, frames).is_err() {
+            // Without its timer the message stays queued: sent bare, it would
+            // expire here and stay with the friend.
+            let Some(frames) = chat_row_frames(
+                ed25519_secret_key,
+                &sender.peer_ember_pubkey(),
+                sender.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2),
+                &message,
+                metas.get(&id).copied(),
+                mailbox_ids.get(&id).map(|(msg_id, _)| *msg_id),
+                ttls.get(&id).copied(),
+            ) else {
+                debug!("Queued chat {id} to {hash_hex} stays queued: a frame for it could not be sealed");
+                break;
+            };
+            if try_send_frames_together(&sender.tx, frames).is_err() {
                 break;
             }
             sent.push(id);
@@ -362,15 +369,30 @@ pub(super) async fn send_encrypted_chat_ext(
                             plaintext.first().copied().unwrap_or(0),
                         )
                     }
-                    ed2k::messages::EMBER_EXT_CHAT_READ => plaintext.try_into().ok().and_then(
-                        |body_hash: [u8; crate::network::ember::crypto::CHAT_BODY_HASH_LEN]| {
-                            crate::network::ember::crypto::encrypt_chat_read(
+                    // `body_hash`, or `body_hash || msg_id`; the id goes only
+                    // to a friend whose Ember reads it, as an older one
+                    // refuses the longer receipt.
+                    ed2k::messages::EMBER_EXT_CHAT_READ => {
+                        let body_hash: Option<[u8; crate::network::ember::crypto::CHAT_BODY_HASH_LEN]> =
+                            plaintext.get(..crate::network::ember::crypto::CHAT_BODY_HASH_LEN).and_then(|h| h.try_into().ok());
+                        let msg_id: Option<[u8; 16]> = plaintext
+                            .get(crate::network::ember::crypto::CHAT_BODY_HASH_LEN..)
+                            .and_then(|id| id.try_into().ok())
+                            .filter(|_| sender.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2));
+                        body_hash.and_then(|body_hash| match msg_id {
+                            Some(msg_id) => crate::network::ember::crypto::encrypt_chat_read_with_id(
                                 ed25519_secret_key,
                                 &peer_pubkey,
                                 &body_hash,
-                            )
-                        },
-                    ),
+                                &msg_id,
+                            ),
+                            None => crate::network::ember::crypto::encrypt_chat_read(
+                                ed25519_secret_key,
+                                &peer_pubkey,
+                                &body_hash,
+                            ),
+                        })
+                    }
                     _ => crate::network::ember::crypto::encrypt_chat_for_peer(
                         ed25519_secret_key,
                         &peer_pubkey,
@@ -405,6 +427,62 @@ pub(super) fn chat_expire_frame(
         ed2k::messages::EMBER_EXT_CHAT_EXPIRE,
         &envelope,
     ))
+}
+
+/// The frames that carry one of our chat rows to a friend's live session, in
+/// order. A friend whose Ember reads message ids gets an
+/// `EMBER_EXT_CHAT_META` ahead of the text, with the row's id, the message it
+/// answers and its timer. Anyone else, and a row queued before it had an id,
+/// gets the mailbox id ahead of it when the row has one and the timer after,
+/// as before. `None` when a frame cannot be sealed: the row stays queued
+/// rather than go out without its timer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chat_row_frames(
+    ed25519_secret_key: &[u8; 32],
+    peer_pubkey: &[u8; 32],
+    reads_v2: bool,
+    message: &str,
+    row_meta: Option<([u8; 16], Option<[u8; 16]>)>,
+    mailbox_id: Option<[u8; 16]>,
+    ttl_secs: Option<u32>,
+) -> Option<Vec<Vec<u8>>> {
+    use crate::network::ember::crypto;
+    let envelope = crypto::encrypt_chat_for_peer(ed25519_secret_key, peer_pubkey, message.as_bytes())?;
+    let mut text = Vec::with_capacity(6 + envelope.len());
+    text.push(OP_EMULEPROT);
+    text.extend_from_slice(&((1 + envelope.len()) as u32).to_le_bytes());
+    text.push(ed2k::messages::OP_EMBER_CHAT_MSG);
+    text.extend_from_slice(&envelope);
+    let ttl_secs = ttl_secs.filter(|ttl| *ttl > 0);
+    if let (true, Some((msg_id, reply_to))) = (reads_v2, row_meta) {
+        let meta = crypto::encrypt_chat_meta(
+            ed25519_secret_key,
+            peer_pubkey,
+            &crypto::ChatMeta {
+                msg_id,
+                reply_to,
+                ttl_secs,
+            },
+        )?;
+        return Some(vec![
+            ed2k::messages::build_ember_ext_frame(ed2k::messages::EMBER_EXT_CHAT_META, &meta),
+            text,
+        ]);
+    }
+    let mut frames = Vec::with_capacity(3);
+    if let Some(msg_id) = mailbox_id {
+        let sealed = crypto::encrypt_chat_id(ed25519_secret_key, peer_pubkey, &msg_id)?;
+        frames.push(ed2k::messages::build_ember_ext_frame(
+            ed2k::messages::EMBER_EXT_CHAT_ID,
+            &sealed,
+        ));
+    }
+    frames.push(text);
+    if let Some(ttl) = ttl_secs {
+        let target = crypto::ChatExpireTarget::Message(crypto::chat_body_hash(message));
+        frames.push(chat_expire_frame(ed25519_secret_key, peer_pubkey, target, ttl)?);
+    }
+    Some(frames)
 }
 
 /// Queue `frames` on a friend's session all together or not at all. A chat
@@ -562,12 +640,23 @@ pub(super) async fn flush_pending_read_receipt(
     let Ok(body_hash) = <[u8; 16]>::try_from(bytes.as_slice()) else {
         return;
     };
+    let db_id = db.clone();
+    let friend_hex = hex::encode(friend);
+    let msg_id = tokio::task::spawn_blocking(move || db_id.latest_read_received_msg_id(&friend_hex))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    let mut receipt = body_hash.to_vec();
+    if let Some(msg_id) = msg_id {
+        receipt.extend_from_slice(&msg_id);
+    }
     let _ = send_encrypted_chat_ext(
         ember_sessions,
         ed25519_secret_key,
         friend,
         ed2k::messages::EMBER_EXT_CHAT_READ,
-        &body_hash,
+        &receipt,
     )
     .await;
 }
@@ -629,14 +718,16 @@ pub(super) async fn queue_outbound_chat_message(
     user_hash: String,
     message: String,
     ttl_secs: u32,
+    reply_to: Option<[u8; 16]>,
 ) -> Result<i64, String> {
     tokio::task::spawn_blocking(move || {
-        db.insert_chat_message_ttl(
+        db.insert_chat_message_meta(
             &user_hash,
             "sent",
             &message,
             crate::storage::database::CHAT_QUEUED,
             ttl_secs,
+            crate::storage::database::ChatRowMeta { msg_id: None, reply_to },
         )
     })
         .await
@@ -678,3 +769,295 @@ pub(super) async fn mark_outbound_chat_delivered(
 /// cover the realistic skew between two TCP connections both delivering
 /// the same peer-side send.
 pub(super) const EMBER_CHAT_DEDUP_WINDOW_SECS: i64 = 5;
+
+/// How long after a message arrives its sender's edit is taken: the week an
+/// edit may wait in their outbox for us, and a day for clocks and the window
+/// they had to make it.
+pub(super) const CHAT_EDIT_ACCEPT_SECS: i64 = 8 * 24 * 60 * 60;
+
+/// Send `friend` the edits and reactions they are owed, oldest first, once
+/// their session is up and reads them. Each says what the row says now: the
+/// text as last edited, our reaction as it stands (0 when withdrawn). What
+/// goes is forgotten; what cannot waits for the next session.
+pub(super) async fn flush_chat_signals(
+    db: &Arc<Database>,
+    ember_sessions: &ed2k::upload::EmberSessionMap,
+    ed25519_secret_key: &[u8; 32],
+    friend: [u8; 16],
+) {
+    use crate::network::ember::crypto;
+    let Some((session_tx, peer_pubkey)) = ember_sessions
+        .read()
+        .await
+        .get(&friend)
+        .filter(|h| h.is_fresh() && h.is_secure_v2() && h.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2))
+        .map(|h| (h.tx.clone(), h.peer_ember_pubkey()))
+    else {
+        return;
+    };
+    // With the history locked an edit's text cannot be read; what is owed
+    // waits for it.
+    if db.chat_locked() {
+        return;
+    }
+    let hash_hex = hex::encode(friend);
+    let db_read = db.clone();
+    let hex_read = hash_hex.clone();
+    // Each owed signal with the frame body it needs, read in one hop.
+    type Owed = Vec<(u8, i64, i64, [u8; 16], Option<String>, u8)>;
+    let Ok(Ok(owed)) = tokio::task::spawn_blocking(move || {
+        let signals = db_read.owed_chat_signals(&hex_read)?;
+        let ids: Vec<i64> = signals.iter().map(|(_, id, _)| *id).collect();
+        let metas = db_read.chat_row_meta(&hex_read, &ids)?;
+        let reactions = db_read.chat_reactions(&ids)?;
+        let mut owed: Owed = Vec::with_capacity(signals.len());
+        for (kind, id, version) in signals {
+            let Some((msg_id, _)) = metas.get(&id) else {
+                continue;
+            };
+            let text = match kind {
+                ed2k::messages::EMBER_EXT_CHAT_EDIT => db_read.chat_row_text(&hex_read, id)?,
+                _ => None,
+            };
+            let mine = reactions.get(&id).and_then(|(mine, _)| *mine).unwrap_or(0);
+            owed.push((kind, id, version, *msg_id, text, mine));
+        }
+        Ok::<_, anyhow::Error>(owed)
+    })
+    .await
+    else {
+        return;
+    };
+    for (kind, id, version, target, text, mine) in owed {
+        let envelope = match (kind, text) {
+            (ed2k::messages::EMBER_EXT_CHAT_EDIT, Some(text)) => {
+                crypto::encrypt_chat_edit(ed25519_secret_key, &peer_pubkey, &target, &text)
+            }
+            // Text that could not be opened stays owed, rather than the
+            // placeholder shown for it going out as the edit.
+            (ed2k::messages::EMBER_EXT_CHAT_EDIT, None) => continue,
+            (ed2k::messages::EMBER_EXT_CHAT_REACT, _) => {
+                crypto::encrypt_chat_reaction(ed25519_secret_key, &peer_pubkey, &target, mine)
+            }
+            _ => None,
+        };
+        // One that cannot be sealed never will be.
+        if let Some(envelope) = envelope {
+            if session_tx
+                .try_send(ed2k::messages::build_ember_ext_frame(kind, &envelope))
+                .is_err()
+            {
+                return;
+            }
+        }
+        let db_settle = db.clone();
+        let hex_settle = hash_hex.clone();
+        let _ = tokio::task::spawn_blocking(move || db_settle.settle_chat_signal(&hex_settle, kind, id, version))
+            .await;
+    }
+}
+
+/// Take `friend`'s edit of a message they sent us, named by its id.
+pub(super) async fn apply_friend_chat_edit(
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    friend: [u8; 16],
+    target: [u8; 16],
+    text: &str,
+) {
+    let cleaned = crate::security::sanitize_chat_text(text);
+    if cleaned.trim().is_empty() {
+        return;
+    }
+    let hash_hex = hex::encode(friend);
+    let db_edit = db.clone();
+    let hex_edit = hash_hex.clone();
+    let message = cleaned.clone();
+    let now = chrono::Utc::now().timestamp();
+    let edited = tokio::task::spawn_blocking(move || {
+        let Some((id, stored_at)) = db_edit.chat_row_by_msg_id(&hex_edit, &target, "received")? else {
+            return Ok(None);
+        };
+        if now.saturating_sub(stored_at) > CHAT_EDIT_ACCEPT_SECS {
+            return Ok(None);
+        }
+        Ok::<_, anyhow::Error>(db_edit.edit_chat_message(&hex_edit, id, &message, now)?.then_some(id))
+    })
+    .await;
+    match edited {
+        Ok(Ok(Some(id))) => {
+            let _ = app_handle.emit(
+                "ember:chat-edited",
+                serde_json::json!({
+                    "user_hash": hash_hex,
+                    "id": id,
+                    "message": cleaned,
+                    "edited_at": now,
+                }),
+            );
+        }
+        Ok(Ok(None)) => debug!("Edit from {hash_hex} names no message of theirs we keep"),
+        Ok(Err(e)) => warn!("Failed to apply a chat edit from {hash_hex}: {e}"),
+        Err(e) => warn!("Chat edit task failed for {hash_hex}: {e}"),
+    }
+}
+
+/// Take `friend`'s reaction to one of our messages, named by its id.
+pub(super) async fn apply_friend_chat_reaction(
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    friend: [u8; 16],
+    target: [u8; 16],
+    reaction: u8,
+) {
+    if reaction > crate::network::ember::channel::REACTION_CURATED_MAX {
+        return;
+    }
+    let hash_hex = hex::encode(friend);
+    let db_react = db.clone();
+    let hex_react = hash_hex.clone();
+    let now = chrono::Utc::now().timestamp();
+    let applied = tokio::task::spawn_blocking(move || {
+        let Some((id, _)) = db_react.chat_row_by_msg_id(&hex_react, &target, "sent")? else {
+            return Ok(None);
+        };
+        db_react.set_chat_reaction(id, false, reaction, now)?;
+        let (mine, theirs) = db_react.chat_reactions(&[id])?.get(&id).copied().unwrap_or_default();
+        Ok::<_, anyhow::Error>(Some((id, mine, theirs)))
+    })
+    .await;
+    match applied {
+        Ok(Ok(Some((id, mine, theirs)))) => emit_chat_reactions(app_handle, &hash_hex, id, mine, theirs),
+        Ok(Ok(None)) => debug!("Reaction from {hash_hex} names no message of ours we keep"),
+        Ok(Err(e)) => warn!("Failed to apply a chat reaction from {hash_hex}: {e}"),
+        Err(e) => warn!("Chat reaction task failed for {hash_hex}: {e}"),
+    }
+}
+
+/// Tell open conversations the reactions a message now has.
+pub(super) fn emit_chat_reactions(
+    app_handle: &crate::host::AppHandle,
+    friend_hash: &str,
+    id: i64,
+    mine: Option<u8>,
+    theirs: Option<u8>,
+) {
+    let _ = app_handle.emit(
+        "ember:chat-reactions",
+        serde_json::json!({
+            "user_hash": friend_hash,
+            "id": id,
+            "mine": mine,
+            "theirs": theirs,
+        }),
+    );
+}
+
+/// Record whether `friend`'s Ember reads message ids, replies, edits and
+/// reactions, as its session just announced, and send what it is owed.
+pub(super) async fn note_friend_chat_features(
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    ember_sessions: &ed2k::upload::EmberSessionMap,
+    ed25519_secret_key: &[u8; 32],
+    friend: [u8; 16],
+    features: u32,
+) {
+    let reads = features & ed2k::messages::EMBER_FEATURE_CHAT_V2 != 0;
+    let hash_hex = hex::encode(friend);
+    let db_caps = db.clone();
+    let hex_caps = hash_hex.clone();
+    match tokio::task::spawn_blocking(move || db_caps.set_friend_chat_v2(&hex_caps, reads)).await {
+        Ok(Ok(())) => {
+            let _ = app_handle.emit(
+                "ember:friend-chat-v2",
+                serde_json::json!({ "user_hash": hash_hex, "chat_v2": reads }),
+            );
+        }
+        Ok(Err(e)) => warn!("Failed to record what {hash_hex}'s chat reads: {e}"),
+        Err(e) => warn!("Chat feature task failed for {hash_hex}: {e}"),
+    }
+    if reads {
+        flush_chat_signals(db, ember_sessions, ed25519_secret_key, friend).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::ember::crypto;
+
+    fn keys() -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+        let ours = [1u8; 32];
+        let theirs = [2u8; 32];
+        let our_pub = crypto::signing_key_from_bytes(&ours).verifying_key().to_bytes();
+        let their_pub = crypto::signing_key_from_bytes(&theirs).verifying_key().to_bytes();
+        (ours, our_pub, theirs, their_pub)
+    }
+
+    fn sub_type(frame: &[u8]) -> Option<u8> {
+        // `proto(1) || len(4) || opcode(1) || payload`; an ext frame's payload
+        // starts with its sub-type.
+        (frame.get(5) == Some(&ed2k::messages::OP_EMBER_EXT)).then(|| frame[6])
+    }
+
+    /// A friend who reads ids gets the meta and the text; anyone else, and a
+    /// row without an id, gets exactly what an older build sent.
+    #[test]
+    fn a_row_goes_out_in_the_form_its_friend_reads() {
+        let (ours, our_pub, theirs, their_pub) = keys();
+        let meta = Some(([5; 16], Some([6; 16])));
+        let v2 = chat_row_frames(&ours, &their_pub, true, "hi", meta, Some([5; 16]), Some(600)).unwrap();
+        assert_eq!(v2.len(), 2);
+        assert_eq!(sub_type(&v2[0]), Some(ed2k::messages::EMBER_EXT_CHAT_META));
+        assert_eq!(v2[1][5], ed2k::messages::OP_EMBER_CHAT_MSG);
+        let (_, body) = ed2k::messages::parse_ember_ext(&v2[0][6..]).unwrap();
+        assert_eq!(
+            crypto::decrypt_chat_meta(&theirs, &our_pub, body),
+            Some(crypto::ChatMeta {
+                msg_id: [5; 16],
+                reply_to: Some([6; 16]),
+                ttl_secs: Some(600),
+            })
+        );
+
+        let old = chat_row_frames(&ours, &their_pub, false, "hi", meta, Some([5; 16]), Some(600)).unwrap();
+        assert_eq!(
+            old.iter().map(|frame| sub_type(frame)).collect::<Vec<_>>(),
+            vec![Some(ed2k::messages::EMBER_EXT_CHAT_ID), None, Some(ed2k::messages::EMBER_EXT_CHAT_EXPIRE)],
+            "the mailbox id ahead, the text, then the timer"
+        );
+        let unnamed = chat_row_frames(&ours, &their_pub, true, "hi", None, None, None).unwrap();
+        assert_eq!(unnamed.len(), 1, "a row from before ids goes as its text alone");
+        assert_eq!(unnamed[0][5], ed2k::messages::OP_EMBER_CHAT_MSG);
+    }
+
+    /// Queued chat waits until a session's friend has said what it reads,
+    /// whatever it says, and a friend's second session takes the first one's
+    /// word; with no session there is nothing to wait for.
+    #[tokio::test]
+    async fn queued_chat_waits_until_the_session_says_what_it_reads() {
+        let (friend, older) = ([0xC1; 16], [0xC2; 16]);
+        let sessions: ed2k::upload::EmberSessionMap = Default::default();
+        let channel = || tokio::sync::mpsc::channel(1).0;
+        let handle = ed2k::upload::EmberSessionHandle::new_secure(channel(), [7; 32], friend);
+        let old_build = ed2k::upload::EmberSessionHandle::new_secure(channel(), [8; 32], older);
+        sessions.write().await.insert(friend, handle.clone());
+        sessions.write().await.insert(older, old_build.clone());
+        assert!(chat_flush_awaits_features(&sessions, friend).await, "nothing said yet");
+        assert!(!chat_flush_awaits_features(&sessions, [0xC3; 16]).await, "no session");
+
+        handle.mark_features(ed2k::messages::EMBER_FEATURES);
+        assert!(!chat_flush_awaits_features(&sessions, friend).await, "the session said it");
+        old_build.mark_features(0);
+        assert!(!chat_flush_awaits_features(&sessions, older).await, "a word without chat v2 is a word");
+        assert!(
+            !old_build.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2),
+            "and says nothing it did not"
+        );
+
+        let second = ed2k::upload::EmberSessionHandle::new_secure(channel(), [7; 32], friend);
+        assert!(second.features_announced(), "a second session takes the first one's word");
+        drop((sessions, handle, old_build, second));
+    }
+}

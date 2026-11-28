@@ -3206,15 +3206,27 @@ fn sanitize_restored_config(data_dir: &Path) -> Option<String> {
         // and offers it the user's credentials, which an archive is not to
         // bring about. The user picks it again in Settings if it was theirs.
         let on_share = crate::security::is_network_path(&folder);
+        // One the settings would refuse at the next launch, or a relative one,
+        // which would land wherever the process happens to start, is no more
+        // usable than one that cannot be created.
+        let refused = !folder.is_empty()
+            && (!Path::new(&folder).is_absolute()
+                || crate::commands::settings::validate_download_folder(&folder).is_err());
         if !folder.is_empty()
-            && (on_share || std::fs::create_dir_all(Path::new(&folder)).is_err())
+            && (on_share || refused || std::fs::create_dir_all(Path::new(&folder)).is_err())
         {
             let fallback = directories::UserDirs::new()
                 .and_then(|dirs| dirs.download_dir().map(|d| d.join("Ember")))
                 .unwrap_or_else(|| data_dir.join("Downloads"));
             tracing::warn!(
                 "Restored download folder {folder} {} on this machine; using {} instead",
-                if on_share { "is on a network share, which a restore does not open" } else { "cannot be created" },
+                if on_share {
+                    "is on a network share, which a restore does not open"
+                } else if refused {
+                    "cannot be a download folder"
+                } else {
+                    "cannot be created"
+                },
                 fallback.display()
             );
             let _ = std::fs::create_dir_all(&fallback);
@@ -4424,6 +4436,23 @@ mod tests {
             "",
             "a restored config must never name a program Ember will run"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relative download folder would be made wherever the process started,
+    /// and is replaced like one that cannot be created.
+    #[test]
+    fn a_restored_relative_download_folder_is_replaced() {
+        let dir = scratch("relative-download");
+        let config = serde_json::json!({ "download_folder": "Downloads", "nickname": "kept" });
+        std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+        assert_eq!(sanitize_restored_config(&dir), None);
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let folder = repaired["download_folder"].as_str().unwrap();
+        assert!(Path::new(folder).is_absolute(), "replaced with an absolute folder, got {folder}");
+        assert_eq!(repaired["nickname"].as_str().unwrap(), "kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

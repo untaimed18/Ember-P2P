@@ -502,7 +502,7 @@ pub async fn pick_preview_player(
     let not_local = || {
         coded(
             "settings_preview_player_not_local",
-            "Choose a media player installed on this computer, not on a network location",
+            "Choose a media player installed on this device, not on a network location",
         )
     };
     if !crate::network::ed2k::preview::player_path_is_local(&path) {

@@ -424,6 +424,8 @@ pub(super) async fn handle_download_event(
                             | TransferStatus::Insufficient
                             | TransferStatus::Completed
                             | TransferStatus::Failed
+                            // Past verifying: a late one must not roll it back.
+                            | TransferStatus::Completing
                     )
                 })
             };
@@ -1352,6 +1354,10 @@ pub(super) async fn handle_upload_event(
         | UploadEventKind::EmberFriendStatus { .. }
         | UploadEventKind::EmberChatRead { .. }
         | UploadEventKind::EmberChatExpire { .. }
+        | UploadEventKind::EmberChatEdit { .. }
+        | UploadEventKind::EmberChatReaction { .. }
+        | UploadEventKind::EmberFriendFeatures { .. }
+        | UploadEventKind::EmberFriendRemoved { .. }
         | UploadEventKind::EmberBrowseRequest { .. }
         | UploadEventKind::EmberBrowseResponse { .. }
         | UploadEventKind::EmberBrowseScope { .. }

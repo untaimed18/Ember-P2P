@@ -17,9 +17,10 @@ use crate::network::ember::feed::{
 };
 use crate::storage::database::DiscoveredFeed;
 
-/// Emitted as each shard of a Discover walk lands: `{ walk, feeds, gone }`,
-/// the feeds it found or changed and those found withdrawn, as
-/// `{ publisher, salt }`.
+/// Emitted as each shard of a Discover walk lands: `{ walk, feeds, gone,
+/// later }`, the feeds it found or changed, those found withdrawn, as
+/// `{ publisher, salt }`, and how many the walk has heard listed only by a
+/// newer Ember so far.
 pub const FEEDS_FOUND_EVENT: &str = "ember:feeds-found";
 
 /// Longest walk token echoed back.
@@ -65,6 +66,9 @@ struct FoundBatch<'a> {
     walk: &'a str,
     feeds: &'a [DiscoveredFeedInfo],
     gone: &'a [Gone],
+    /// Feeds the walk has heard listed so far only by a newer Ember, in a
+    /// version this one cannot show.
+    later: usize,
 }
 
 /// One listing as the index holds it.
@@ -72,35 +76,8 @@ struct FoundBatch<'a> {
 struct Listing {
     feed: DiscoveredFeed,
     withdrawn: bool,
-    cannot_share: bool,
     /// Settles two listings of a feed stamped the same second, as storers do.
     signature: [u8; 64],
-}
-
-/// The listings heard saying their files cannot be fetched now, by feed,
-/// with when each was signed. Not cached with the feeds: a feed shown from
-/// the cache says nothing either way until a walk hears its listing again.
-fn cannot_share_heard() -> &'static parking_lot::Mutex<HashMap<FeedId, i64>> {
-    static HEARD: std::sync::OnceLock<parking_lot::Mutex<HashMap<FeedId, i64>>> = std::sync::OnceLock::new();
-    HEARD.get_or_init(Default::default)
-}
-
-/// Note what the newest listing heard of a feed says about fetching its files.
-fn note_cannot_share(listing: &Listing) {
-    let id = FeedId { publisher: listing.feed.publisher.clone(), salt: listing.feed.salt.clone() };
-    let mut heard = cannot_share_heard().lock();
-    if listing.cannot_share {
-        heard.insert(id, listing.feed.listed_at);
-    } else {
-        heard.remove(&id);
-    }
-}
-
-/// Whether the listing of `feed` it was found by said its files cannot be
-/// fetched now.
-fn cannot_share(feed: &DiscoveredFeed) -> bool {
-    let id = FeedId { publisher: feed.publisher.clone(), salt: feed.salt.clone() };
-    cannot_share_heard().lock().get(&id) == Some(&feed.listed_at)
 }
 
 impl Listing {
@@ -112,8 +89,16 @@ impl Listing {
 /// The feed listings among one shard's blobs: signed, filed where their
 /// publisher and salt say, and stamped within a listing's life of `now`.
 /// Titles and descriptions are cleaned for display.
+#[cfg(test)]
 fn listings_from_blobs(blobs: Vec<Vec<u8>>, now: i64) -> Vec<Listing> {
+    read_shard(blobs, now).0
+}
+
+/// [`listings_from_blobs`], and the feeds listed alike by a later build in a
+/// version this one cannot read, which only a newer Ember shows.
+fn read_shard(blobs: Vec<Vec<u8>>, now: i64) -> (Vec<Listing>, Vec<FeedId>) {
     let mut out = Vec::new();
+    let mut later = Vec::new();
     for blob in blobs {
         let Some(record) = SignedRecord::from_value_blob(&blob) else {
             continue;
@@ -122,6 +107,10 @@ fn listings_from_blobs(blobs: Vec<Vec<u8>>, now: i64) -> Vec<Listing> {
             || record.timestamp > now + CLOCK_SKEW_SECS
             || record.timestamp < now - FEED_LISTING_TTL_SECS
         {
+            continue;
+        }
+        if record.feed_listing_of_later_version() {
+            later.push(FeedId { publisher: hex::encode(record.publisher_key), salt: hex::encode(record.file_hash) });
             continue;
         }
         let Some((salt, head, withdrawn)) = record.feed_listing() else {
@@ -147,13 +136,13 @@ fn listings_from_blobs(blobs: Vec<Vec<u8>>, now: i64) -> Vec<Listing> {
                 sequence: head.sequence.min(i64::MAX as u64).min(signed_ms.max(0) as u64) as i64,
                 listed_at: record.timestamp,
                 first_seen: 0,
+                listing_cannot_share: record.feed_listing_cannot_share(),
             },
             withdrawn,
-            cannot_share: record.feed_listing_cannot_share(),
             signature: record.signature,
         });
     }
-    out
+    (out, later)
 }
 
 /// The listings a walk has heard, newest of each feed, with at most
@@ -211,8 +200,11 @@ impl Local {
     }
 
     fn hides(&self, feed: &DiscoveredFeed) -> bool {
-        self.hidden.contains(&FeedId { publisher: feed.publisher.clone(), salt: feed.salt.clone() })
-            || self.hidden.contains(&FeedId { publisher: feed.publisher.clone(), salt: String::new() })
+        self.hides_id(&FeedId { publisher: feed.publisher.clone(), salt: feed.salt.clone() })
+    }
+
+    fn hides_id(&self, id: &FeedId) -> bool {
+        self.hidden.contains(id) || self.hidden.contains(&FeedId { publisher: id.publisher.clone(), salt: String::new() })
     }
 
     /// `feed` as Discover shows it; `None` when hidden or not a feed id.
@@ -227,7 +219,7 @@ impl Local {
         Some(DiscoveredFeedInfo {
             link: link.format(),
             active,
-            cannot_share: active && cannot_share(&feed),
+            cannot_share: active && feed.listing_cannot_share,
             following: self.followed.contains(&FeedId { publisher: feed.publisher.clone(), salt: feed.salt.clone() }),
             own: feed.publisher == self.own_key,
             feed,
@@ -283,6 +275,14 @@ fn cap_per_publisher(mut feeds: Vec<DiscoveredFeed>) -> Vec<DiscoveredFeed> {
     feeds
 }
 
+/// What a Discover walk found: the whole set, and how many feeds it heard
+/// listed only by a newer Ember.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiscoverWalkResult {
+    pub feeds: Vec<DiscoveredFeedInfo>,
+    pub later: usize,
+}
+
 /// Walk the public feed index and return the feeds listed in it. Each shard
 /// is emitted on [`FEEDS_FOUND_EVENT`] as it lands; the return value is the
 /// whole set, which is cached for the next open.
@@ -291,7 +291,7 @@ pub async fn discover_feeds(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     walk: String,
-) -> Result<Vec<DiscoveredFeedInfo>, String> {
+) -> Result<DiscoverWalkResult, String> {
     use futures::StreamExt;
 
     let walk: String = walk.chars().take(WALK_MAX).collect();
@@ -311,13 +311,17 @@ pub async fn discover_feeds(
         .collect();
     let mut heard = Heard::default();
     let mut unsettled = HashSet::new();
+    let mut later_heard: HashSet<FeedId> = HashSet::new();
+    let mut later_said = 0usize;
     while let Some(shard) = walks.next().await {
         if !shard.settled {
             unsettled.insert(shard.shard);
         }
         let mut changed = Vec::new();
         let mut gone = Vec::new();
-        for listing in listings_from_blobs(shard.blobs, now) {
+        let (listings, later) = read_shard(shard.blobs, now);
+        later_heard.extend(later.into_iter().filter(|id| !local.hides_id(id) && id.publisher != local.own_key));
+        for listing in listings {
             let id = FeedId { publisher: listing.feed.publisher.clone(), salt: listing.feed.salt.clone() };
             if !heard.take(listing) {
                 continue;
@@ -325,15 +329,17 @@ pub async fn discover_feeds(
             changed.retain(|info: &DiscoveredFeedInfo| info.feed.publisher != id.publisher || info.feed.salt != id.salt);
             gone.retain(|g: &Gone| g.publisher != id.publisher || g.salt != id.salt);
             let listing = &heard.newest[&id];
-            note_cannot_share(listing);
             if listing.withdrawn {
                 gone.push(Gone { publisher: id.publisher, salt: id.salt, listed_at: listing.feed.listed_at });
             } else if let Some(info) = local.info(listing.feed.clone(), now) {
                 changed.push(info);
             }
         }
-        if !changed.is_empty() || !gone.is_empty() {
-            let _ = app.emit(FEEDS_FOUND_EVENT, FoundBatch { walk: &walk, feeds: &changed, gone: &gone });
+        // A feed also listed in a version this build reads is shown already.
+        let later = later_heard.iter().filter(|id| !heard.newest.contains_key(*id)).count();
+        if !changed.is_empty() || !gone.is_empty() || later != later_said {
+            later_said = later;
+            let _ = app.emit(FEEDS_FOUND_EVENT, FoundBatch { walk: &walk, feeds: &changed, gone: &gone, later });
         }
     }
 
@@ -348,11 +354,19 @@ pub async fn discover_feeds(
         .collect();
     let db = state.db.clone();
     let task_found = found.clone();
-    let first_seen = tokio::task::spawn_blocking(move || db.feeds_discovered_put(&task_found, &forget, now))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    // Not fatal: the walk's feeds are still shown, as first seen now, and
+    // the next walk caches them.
+    let first_seen = match tokio::task::spawn_blocking(move || db.feeds_discovered_put(&task_found, &forget, now)).await {
+        Ok(Ok(first_seen)) => first_seen,
+        Ok(Err(e)) => {
+            tracing::warn!("Discover: could not cache the feeds this walk found: {e}");
+            HashMap::new()
+        }
+        Err(e) => {
+            tracing::warn!("Discover: the task caching this walk's feeds failed: {e}");
+            HashMap::new()
+        }
+    };
 
     let found = found.into_iter().map(|mut feed| {
         feed.first_seen = first_seen.get(&(feed.publisher.clone(), feed.salt.clone())).copied().unwrap_or(now);
@@ -365,7 +379,7 @@ pub async fn discover_feeds(
         .filter_map(|feed| local.info(feed, now))
         .collect();
     sort_for_display(&mut out);
-    Ok(out)
+    Ok(DiscoverWalkResult { feeds: out, later: later_said })
 }
 
 /// The feeds the last Discover walk found, from the local cache, for the
@@ -481,8 +495,8 @@ mod tests {
     }
 
     /// A listing saying its files cannot be fetched is stored and read like
-    /// any, and says so only while its publisher shows as running, and only
-    /// for the listing it came from.
+    /// any, keeps saying so with the feed as cached, and says so only while
+    /// its publisher shows as running.
     #[test]
     fn a_listing_says_when_its_files_cannot_be_fetched() {
         let identity = crate::network::ember::crypto::signing_key_from_bytes(&[3; 32]);
@@ -495,19 +509,39 @@ mod tests {
         )
         .unwrap();
         let listing = listings_from_blobs(vec![[record.data, record.signature.to_vec()].concat()], NOW).remove(0);
-        assert!(listing.cannot_share && !listing.withdrawn);
-        note_cannot_share(&listing);
+        assert!(listing.feed.listing_cannot_share && !listing.withdrawn);
         let local = Local { own_key: String::new(), followed: HashSet::new(), hidden: HashSet::new() };
         assert!(local.info(listing.feed.clone(), NOW).unwrap().cannot_share);
-        assert!(!local.info(listing.feed.clone(), NOW + FEED_LISTING_ACTIVE_SECS + 1).unwrap().cannot_share, "not running");
-        let mut later = listing.feed.clone();
-        later.listed_at += 1;
-        assert!(!local.info(later, NOW).unwrap().cannot_share, "another listing said nothing of it");
+        assert!(!local.info(listing.feed, NOW + FEED_LISTING_ACTIVE_SECS + 1).unwrap().cannot_share, "not running");
 
         let shared = listings_from_blobs(vec![blob(3, 9, &head("Software", 5), false, NOW + 1)], NOW).remove(0);
-        assert!(!shared.cannot_share);
-        note_cannot_share(&shared);
-        assert!(!local.info(listing.feed, NOW).unwrap().cannot_share, "a newer listing that can share clears it");
+        assert!(!shared.feed.listing_cannot_share);
+        assert!(!local.info(shared.feed, NOW).unwrap().cannot_share, "a listing that can share");
+    }
+
+    /// A feed listed only in a version of the listed head a later build
+    /// writes is not shown, but counted, once, for the page to say a newer
+    /// Ember would show it; a later build's withdrawal is not.
+    #[test]
+    fn a_listing_only_a_newer_ember_reads_is_counted_not_shown() {
+        let identity = crate::network::ember::crypto::signing_key_from_bytes(&[5; 32]);
+        let later = |salt: u8, withdrawn: bool| {
+            let record = SignedRecord::feed_listing_record(&[salt; 16], &head("Next", 5), withdrawn, &identity, NOW).unwrap();
+            let mut data = record.data.clone();
+            let name_len = usize::from(u16::from_le_bytes([data[113], data[114]]));
+            data[115 + name_len + 3 + 1] += 1;
+            let signature = crate::network::ember::crypto::sign(&identity, &data);
+            [data, signature.to_vec()].concat()
+        };
+        let (listings, newer) = read_shard(
+            vec![later(1, false), later(2, true), blob(5, 3, &head("Now", 5), false, NOW)],
+            NOW,
+        );
+        assert_eq!(listings.len(), 1, "only the listing this build reads is shown");
+        assert_eq!(
+            newer,
+            vec![FeedId { publisher: hex::encode(identity.verifying_key().to_bytes()), salt: hex::encode([1u8; 16]) }]
+        );
     }
 
     #[test]
@@ -571,7 +605,7 @@ mod tests {
         let mut heard = Heard::default();
         heard.newest.insert(
             FeedId { publisher: feeds[0].publisher.clone(), salt: feeds[0].salt.clone() },
-            Listing { feed: feeds[0].clone(), withdrawn: true, cannot_share: false, signature: [0; 64] },
+            Listing { feed: feeds[0].clone(), withdrawn: true, signature: [0; 64] },
         );
         let (carried, lapsed) = sort_cached(feeds.clone(), &unsettled, &heard);
         assert!(carried.iter().all(|feed| shard_of(feed) == shard_of(&feeds[0])));
@@ -621,6 +655,7 @@ mod tests {
             sequence,
             listed_at,
             first_seen: 0,
+            listing_cannot_share: false,
         }
     }
 
@@ -656,7 +691,7 @@ mod tests {
     #[test]
     fn a_walk_and_the_cache_merge_capped_and_in_display_order() {
         let listing =
-            |feed: DiscoveredFeed, withdrawn: bool| Listing { feed, withdrawn, cannot_share: false, signature: [0; 64] };
+            |feed: DiscoveredFeed, withdrawn: bool| Listing { feed, withdrawn, signature: [0; 64] };
         let mut heard = Heard::default();
         assert!(heard.take(listing(cached(1, 1, 50, NOW), false)));
         assert!(heard.take(listing(cached(1, 2, 10, NOW - 60), false)));

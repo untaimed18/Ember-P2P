@@ -127,6 +127,7 @@ async fn attachment_friend(state: &AppState, user_hash_hex: &str) -> Result<[u8;
     if !state.friend_hashes.read().await.contains(&friend) {
         return Err(coded("peers_not_friend", "Can only send files to friends"));
     }
+    super::peers::refuse_if_removed_you(state, &hex::encode(friend)).await?;
     {
         let config = state.config.read().await;
         if !config.settings.chat_allowed_with(&friend) {

@@ -10,12 +10,19 @@ import { loggedOut, REQUEST_HEADER } from './session';
 export type InvokeArgs = Record<string, unknown>;
 
 export async function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
-  const response = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'content-type': 'application/json', [REQUEST_HEADER]: '1' },
-    body: JSON.stringify(args ?? {}),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', [REQUEST_HEADER]: '1' },
+      body: JSON.stringify(args ?? {}),
+    });
+  } catch {
+    // The browser's own words for it ("Failed to fetch") are English and
+    // name nothing to do.
+    throw m.web_runtime_unreachable();
+  }
   if (response.status === 401) {
     loggedOut();
   }

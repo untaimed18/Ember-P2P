@@ -590,6 +590,8 @@ pub(super) fn friend_discoverable_event(
         "legacy_intro": outcome.legacy_intro_ok,
         "pairwise_attempted": outcome.pairwise_attempted,
         "pairwise_failed": outcome.pairwise_failed,
+        // The same identity is online on another device too.
+        "elsewhere": outcome.elsewhere,
     });
     if let Some(reason) = outcome.degraded_reason() {
         payload["reason"] = serde_json::Value::String(reason.to_string());
@@ -1029,12 +1031,14 @@ pub(super) async fn process_room_friend_request(
 /// pair, but everything between reading a row and clearing it is identical:
 /// try the stored address, fall back to rendezvous, re-read the row in case
 /// the user countermanded it, dial, clear on success.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FriendRequestVerdict {
     /// We sent them a request and are taking it back.
     Withdraw,
     /// They sent us a request and we are refusing it.
     Decline,
+    /// They were a mutual friend and we removed them.
+    Remove,
 }
 
 impl FriendRequestVerdict {
@@ -1042,15 +1046,22 @@ impl FriendRequestVerdict {
         match self {
             Self::Withdraw => "withdrawal",
             Self::Decline => "decline",
+            Self::Remove => "removal notice",
+        }
+    }
+
+    /// What is queued of this kind, as `(user_hash, last_ip, last_port)`.
+    pub(super) fn pending(self, db: &Database) -> anyhow::Result<Vec<(String, String, u16)>> {
+        match self {
+            Self::Withdraw => db.pending_friend_request_retractions(),
+            Self::Decline => db.pending_friend_request_declines(),
+            Self::Remove => db.pending_friend_removal_notices(),
         }
     }
 
     pub(super) fn still_owed(self, db: &Database, hash_hex: &str) -> bool {
-        let rows = match self {
-            Self::Withdraw => db.pending_friend_request_retractions(),
-            Self::Decline => db.pending_friend_request_declines(),
-        };
-        rows.map(|rows| rows.iter().any(|(hash, ..)| hash == hash_hex))
+        self.pending(db)
+            .map(|rows| rows.iter().any(|(hash, ..)| hash == hash_hex))
             .unwrap_or(false)
     }
 
@@ -1058,8 +1069,70 @@ impl FriendRequestVerdict {
         match self {
             Self::Withdraw => db.clear_friend_request_retraction(hash_hex),
             Self::Decline => db.clear_friend_request_decline(hash_hex),
+            Self::Remove => db.clear_friend_removal_notice(hash_hex),
         }
     }
+}
+
+/// Deliver the verdict of this kind queued for `target`, if one is.
+///
+/// The queued row is the authority on whether it is owed and where the peer
+/// was last seen: `remove_friend` (or the refusal) wrote it in the same
+/// transaction that deleted the friend, so by the time this runs the address
+/// there is the only copy left.
+///
+/// A dedicated dial even when a session to them is still listed. Handing the
+/// packet to that session's writer queue only proves the queue accepted it,
+/// and removal revokes those sockets in the same breath — so the one moment
+/// the shortcut applies is the moment the write is least likely to reach the
+/// wire, and clearing the row on the strength of it would lose the verdict
+/// for good. The courier writes and flushes before anything is cleared. It is
+/// the same delivery path the retry sweep uses, so this gets the rendezvous
+/// fallback too; the row stays queued if this attempt fails.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn deliver_owed_verdict(
+    verdict: FriendRequestVerdict,
+    target: [u8; 16],
+    db: &Arc<Database>,
+    state: &NetworkState,
+    settings: &AppSettings,
+    our_ember_hash: [u8; 16],
+    ed25519_pubkey: [u8; 32],
+    ed25519_secret_key: [u8; 32],
+) {
+    let db_lookup = db.clone();
+    let target_hex = hex::encode(target);
+    let queued = tokio::task::spawn_blocking(move || verdict.pending(&db_lookup))
+        .await
+        .ok()
+        .and_then(|rows| rows.ok())
+        .and_then(|rows| rows.into_iter().find(|(hash, ..)| *hash == target_hex));
+    let Some((hash_hex, last_ip, last_port)) = queued else {
+        debug!("No {} owed to {}", verdict.noun(), hex::encode(target));
+        return;
+    };
+    let stored = last_ip
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .filter(|_| last_port > 0)
+        .map(|ip| SocketAddr::new(ip, last_port));
+    tokio::spawn(deliver_friend_request_verdict(
+        verdict,
+        db.clone(),
+        settings.rendezvous_url.clone(),
+        hash_hex,
+        target,
+        stored,
+        state.user_hash,
+        our_ember_hash,
+        settings.nickname.clone(),
+        ed2k::messages::hello_client_id(),
+        advertised_tcp_port(state),
+        advertised_udp_port(state),
+        settings.friend_session_encryption,
+        ed25519_pubkey,
+        ed25519_secret_key,
+    ));
 }
 
 /// Deliver one queued friend-request verdict, clearing its row once it lands.
@@ -1169,6 +1242,22 @@ pub(crate) async fn deliver_friend_request_verdict(
                 )
                 .await
             }
+            FriendRequestVerdict::Remove => {
+                ed2k::friend_connect::send_friend_removed_notice(
+                    addr,
+                    target,
+                    our_user_hash,
+                    our_ember_hash,
+                    our_nickname.clone(),
+                    our_client_id,
+                    tcp_port,
+                    udp_port,
+                    obfuscate,
+                    Some(ed25519_pubkey),
+                    Some(ed25519_secret_key),
+                )
+                .await
+            }
         };
         match sent {
             Ok(()) => {
@@ -1208,9 +1297,11 @@ async fn ask_unmatched_friend_through_rooms(app_handle: &crate::host::AppHandle,
 }
 
 /// Spawn a rendezvous lookup for a single friend and attempt to connect if found.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_rendezvous_friend_lookup(
     settings: &AppSettings,
     state: &NetworkState,
+    db: &Arc<Database>,
     ember_hash: [u8; 16],
     target_hash: [u8; 16],
     app_handle: &crate::host::AppHandle,
@@ -1243,8 +1334,22 @@ pub(super) fn spawn_rendezvous_friend_lookup(
     // Every caller reserves the slot just before calling this; the release
     // below names that reservation so it cannot free a later one.
     let reserved_at = state.outbound_session_tasks.get(&target_hash).copied();
+    let db_removed = db.clone();
 
     tokio::spawn(async move {
+        // A friend who removed us is not dialed: the dial would carry a
+        // friend request, which their side takes as a new one.
+        let hash_hex = hex::encode(target_hash);
+        let removed_us = tokio::task::spawn_blocking(move || db_removed.friends_removed_us())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|removed| removed.contains(&hash_hex));
+        if removed_us {
+            debug!("Not looking up friend {}: they removed us", hex::encode(target_hash));
+            release_friend_lookup_slot(&ultx_fc, target_hash, reserved_at).await;
+            return;
+        }
         match rendezvous::lookup(
             &rv_url,
             &our_eh,
@@ -1477,22 +1582,32 @@ pub(super) fn spawn_rendezvous_friend_lookup(
         // misleading `ember:friend-offline` / `ember:browse-error`
         // events for a peer who was never online from the user's
         // point of view.
-        if let Err(e) = ultx_fc
-            .send(upload_server::UploadEvent {
-                transfer_id: String::new(),
-                kind: upload_server::UploadEventKind::EmberFriendSearchFailed {
-                    ember_hash: target_hash,
-                    reserved_at,
-                },
-            })
-            .await
-        {
-            warn!(
-                "Failed to release rendezvous friend lookup slot for {}: {e}",
-                hex::encode(target_hash)
-            );
-        }
+        release_friend_lookup_slot(&ultx_fc, target_hash, reserved_at).await;
     });
+}
+
+/// Release the `outbound_session_tasks` slot a friend lookup's caller
+/// reserved, naming that reservation so it cannot free a later one.
+async fn release_friend_lookup_slot(
+    ul_event_tx: &mpsc::Sender<upload_server::UploadEvent>,
+    target_hash: [u8; 16],
+    reserved_at: Option<std::time::Instant>,
+) {
+    if let Err(e) = ul_event_tx
+        .send(upload_server::UploadEvent {
+            transfer_id: String::new(),
+            kind: upload_server::UploadEventKind::EmberFriendSearchFailed {
+                ember_hash: target_hash,
+                reserved_at,
+            },
+        })
+        .await
+    {
+        warn!(
+            "Failed to release rendezvous friend lookup slot for {}: {e}",
+            hex::encode(target_hash)
+        );
+    }
 }
 
 #[cfg(test)]

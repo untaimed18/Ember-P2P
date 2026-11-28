@@ -5,7 +5,8 @@
   import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
   import ShareEmberDialog from '$lib/components/ShareEmberDialog.svelte';
   import NavIcon from '$lib/components/NavIcon.svelte';
-  import { transfers } from '$lib/stores/transfers';
+  import { transfers, IDLE_STATUSES } from '$lib/stores/transfers';
+  import { formatNumber } from '$lib/utils';
   import { friendRequests, fileOffers } from '$lib/stores/friends';
   import { totalUnread, toggleDock as toggleChatDock, chatDockOpen } from '$lib/stores/chatTabs';
   import { dmRequests, dmUnread } from '$lib/stores/roomDm';
@@ -157,7 +158,6 @@
     }
   }
 
-  const IDLE_STATUSES = new Set(['completed', 'failed', 'paused', 'stopped', 'insufficient']);
   let activeDownloadCount = $derived(
     $transfers.filter(t => t.direction === 'download' && !IDLE_STATUSES.has(t.status)).length
   );
@@ -168,18 +168,18 @@
 
   function downloadsTitle(n: number): string {
     return plural(n, {
-      one: () => m.sidebar_active_downloads_one({ count: n }),
+      one: () => m.sidebar_active_downloads_one({ count: formatNumber(n) }),
       oneShowsCount: true,
-      few: () => m.sidebar_active_downloads_few({ count: n }),
-      other: () => m.sidebar_active_downloads_other({ count: n }),
+      few: () => m.sidebar_active_downloads_few({ count: formatNumber(n) }),
+      other: () => m.sidebar_active_downloads_other({ count: formatNumber(n) }),
     });
   }
   function uploadsTitle(n: number): string {
     return plural(n, {
-      one: () => m.sidebar_active_uploads_one({ count: n }),
+      one: () => m.sidebar_active_uploads_one({ count: formatNumber(n) }),
       oneShowsCount: true,
-      few: () => m.sidebar_active_uploads_few({ count: n }),
-      other: () => m.sidebar_active_uploads_other({ count: n }),
+      few: () => m.sidebar_active_uploads_few({ count: formatNumber(n) }),
+      other: () => m.sidebar_active_uploads_other({ count: formatNumber(n) }),
     });
   }
   function transfersTitle(downloads: number, uploads: number): string {
@@ -205,20 +205,20 @@
     if (requests > 0) {
       parts.push(
         plural(requests, {
-          one: () => m.sidebar_friend_requests_title_one({ count: requests }),
+          one: () => m.sidebar_friend_requests_title_one({ count: formatNumber(requests) }),
           oneShowsCount: true,
-          few: () => m.sidebar_friend_requests_title_few({ count: requests }),
-          other: () => m.sidebar_friend_requests_title_other({ count: requests }),
+          few: () => m.sidebar_friend_requests_title_few({ count: formatNumber(requests) }),
+          other: () => m.sidebar_friend_requests_title_other({ count: formatNumber(requests) }),
         }),
       );
     }
     if (offers > 0) {
       parts.push(
         plural(offers, {
-          one: () => m.sidebar_friend_offers_title_one({ count: offers }),
+          one: () => m.sidebar_friend_offers_title_one({ count: formatNumber(offers) }),
           oneShowsCount: true,
-          few: () => m.sidebar_friend_offers_title_few({ count: offers }),
-          other: () => m.sidebar_friend_offers_title_other({ count: offers }),
+          few: () => m.sidebar_friend_offers_title_few({ count: formatNumber(offers) }),
+          other: () => m.sidebar_friend_offers_title_other({ count: formatNumber(offers) }),
         }),
       );
     }
@@ -244,24 +244,24 @@
 
   function channelInboxTitle(unread: number, offers: number, requests = 0): string {
     const parts: string[] = [];
-    if (requests > 0) parts.push(m.channels_dm_requests_title({ count: requests }));
+    if (requests > 0) parts.push(m.channels_dm_requests_title({ count: formatNumber(requests) }));
     if (unread > 0) {
       parts.push(
         plural(unread, {
-          one: () => m.channels_unread_title_one({ count: unread }),
+          one: () => m.channels_unread_title_one({ count: formatNumber(unread) }),
           oneShowsCount: true,
-          few: () => m.channels_unread_title_few({ count: unread }),
-          other: () => m.channels_unread_title_other({ count: unread }),
+          few: () => m.channels_unread_title_few({ count: formatNumber(unread) }),
+          other: () => m.channels_unread_title_other({ count: formatNumber(unread) }),
         }),
       );
     }
     if (offers > 0) {
       parts.push(
         plural(offers, {
-          one: () => m.channels_offers_title_one({ count: offers }),
+          one: () => m.channels_offers_title_one({ count: formatNumber(offers) }),
           oneShowsCount: true,
-          few: () => m.channels_offers_title_few({ count: offers }),
-          other: () => m.channels_offers_title_other({ count: offers }),
+          few: () => m.channels_offers_title_few({ count: formatNumber(offers) }),
+          other: () => m.channels_offers_title_other({ count: formatNumber(offers) }),
         }),
       );
     }
@@ -439,9 +439,6 @@
             <NavIcon id={item.id} />
           </span>
           <span class="nav-label">{item.label()}</span>
-          {#if item.id === 'friends' || item.id === 'feeds'}
-            <span class="beta-badge">{m.common_beta()}</span>
-          {/if}
           <!-- Each count is drawn as a bare number and spoken as what it
                counts: a link read as "Transfers 2 1" says nothing. -->
           {#if item.id === 'feeds' && $totalFeedUnread > 0}
@@ -517,10 +514,10 @@
       <span class="nav-label">{m.sidebar_chats_label()}</span>
       {#if totalUnreadChats > 0}
         {@const what = plural(totalUnreadChats, {
-          one: () => m.sidebar_chats_unread_title_one({ count: totalUnreadChats }),
+          one: () => m.sidebar_chats_unread_title_one({ count: formatNumber(totalUnreadChats) }),
           oneShowsCount: true,
-          few: () => m.sidebar_chats_unread_title_few({ count: totalUnreadChats }),
-          other: () => m.sidebar_chats_unread_title_other({ count: totalUnreadChats }),
+          few: () => m.sidebar_chats_unread_title_few({ count: formatNumber(totalUnreadChats) }),
+          other: () => m.sidebar_chats_unread_title_other({ count: formatNumber(totalUnreadChats) }),
         })}
         <!-- The accent pill Channels and Feeds use for unread, not the warning
              hue, which read as "something is wrong". -->
@@ -923,10 +920,6 @@
     color: var(--accent);
   }
 
-  .sidebar.collapsed .beta-badge {
-    display: none;
-  }
-
   /* Hidden from sight only: with `display: none` the link was named by its
      count badge alone. Same recipe as the global `.sr-only`, which scoped
      styles can't reach. */
@@ -947,19 +940,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  /* Parent row gap is 12px (icon to label). Pull the chip closer to the
-     word so it reads as a label suffix rather than a third column.
-     Outlined and grey here rather than the app's pink: a fixed tag beside a
-     page name should not outshout the counts, which are what changes. */
-  .nav-list .beta-badge {
-    margin-inline-start: -6px;
-    height: 16px;
-    padding: 0 5px;
-    color: var(--text-muted);
-    background: transparent;
-    border-color: var(--border-light);
   }
 
   .sidebar.collapsed .nav-badge {

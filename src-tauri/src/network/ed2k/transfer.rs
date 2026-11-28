@@ -1495,7 +1495,7 @@ macro_rules! transfer_failure_codes {
 }
 
 transfer_failure_codes! {
-    Cancelled => "cancelled", "Cancelled";
+    Cancelled => "cancelled", "Canceled";
     RemoteMissingFile => "remote_missing_file", "Remote missing file";
     EmberContentHashMismatch => "ember_content_hash_mismatch", "Ember content hash mismatch";
     AichHashMismatch => "aich_hash_mismatch", "AICH hash mismatch";

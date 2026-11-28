@@ -241,9 +241,11 @@ export async function initChatPopoutMain(): Promise<() => void> {
     setChatPopout(out ? hook : null);
   });
   const unlisteners: UnlistenFn[] = [];
+  // Each kept as it registers: one `push` of them all lost those already
+  // registered when a later one failed, and nothing could remove them.
   try {
+    unlisteners.push(await listen(PRESENCE_EVENT, (e) => chatWindowPresence.set(parsePresence(e.payload))));
     unlisteners.push(
-      await listen(PRESENCE_EVENT, (e) => chatWindowPresence.set(parsePresence(e.payload))),
       await listen(CLOSED_EVENT, () => {
         chatWindowPresence.set(null);
         // The window is gone, by its own Dock back, hung, or closed before it
@@ -252,15 +254,21 @@ export async function initChatPopoutMain(): Promise<() => void> {
         // beside a dock that took the chat back.
         if (get(chatPoppedOut)) redockHere({ activeHash: pendingActiveHash, drafts: pendingDrafts });
       }),
+    );
+    unlisteners.push(
       await listen(READY_EVENT, () => {
         const drafts = pendingDrafts;
         pendingDrafts = {};
         void emit(DRAFTS_EVENT, { drafts }).catch(() => {});
       }),
+    );
+    unlisteners.push(
       await listen<{ activeHash?: unknown; drafts?: unknown }>(STASH_EVENT, (e) => {
         pendingDrafts = parseDrafts(e.payload?.drafts);
         pendingActiveHash = validHash(e.payload?.activeHash) ?? pendingActiveHash;
       }),
+    );
+    unlisteners.push(
       await listen<{ path?: unknown; add?: unknown; name?: unknown; follow?: unknown }>(NAVIGATE_EVENT, (e) => {
         const path = e.payload?.path;
         if (typeof path !== 'string' || !NAVIGABLE.has(path)) return;
@@ -463,17 +471,18 @@ export async function initChatWindowSide(): Promise<() => void> {
   });
   cleanups.push(activeChatHash.subscribe(() => report()));
 
+  // One `push` each, as in `initChatPopoutMain`.
   try {
     unlisteners.push(
       await listen<{ drafts?: unknown }>(DRAFTS_EVENT, (e) => {
         restoreFriendDrafts(parseDrafts(e.payload?.drafts));
         resolveDrafts();
       }),
-      await listen(TAB_OP_EVENT, (e) => applyTabOp(e.payload)),
-      await listen(REDOCK_REQUEST_EVENT, () => void dockBack()),
-      await win.onMoved(saveBounds),
-      await win.onResized(saveBounds),
     );
+    unlisteners.push(await listen(TAB_OP_EVENT, (e) => applyTabOp(e.payload)));
+    unlisteners.push(await listen(REDOCK_REQUEST_EVENT, () => void dockBack()));
+    unlisteners.push(await win.onMoved(saveBounds));
+    unlisteners.push(await win.onResized(saveBounds));
     await emit(READY_EVENT);
   } catch (e) {
     console.warn('chat window: wiring to the main window failed', e);

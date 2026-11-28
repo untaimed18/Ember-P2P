@@ -1625,6 +1625,16 @@ pub(super) const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 20;
 /// tail for half-reachable hosts and bounds the obf→plain retry cost.
 const PEER_CONNECT_TIMEOUT_SECS: u64 = 15;
 
+/// Why `CreditManager::set_public_key` refused a source's key, for its log
+/// line: a peer that sent no user hash names no one to bind a key to.
+fn refused_key_reason(peer_user_hash: &[u8; 16]) -> &'static str {
+    if *peer_user_hash == [0u8; 16] {
+        "it sent no user hash"
+    } else {
+        "a different key is already bound to this user hash"
+    }
+}
+
 /// A TCP stream + identity that has already been established by another
 /// part of the system (typically the upload listener after recognising
 /// an inbound KAD/server callback). Used to avoid the wasted-redial bug
@@ -5847,7 +5857,9 @@ impl MultiSourceDownload {
                 // A Pause, Stop or Cancel that arrived after verification: the
                 // verified `.part` stays where it is and the next run completes
                 // it, rather than moving a file the user has just stopped.
-                if self.control.is_cancelled() {
+                // Decided under the control's gate, so one arriving from here
+                // on is refused rather than racing the move.
+                if !self.control.begin_finishing() {
                     if let Some(ref registry) = self.tracker_registry {
                         unregister_own_tracker(registry, &self.transfer_id, &tracker);
                     }
@@ -7645,9 +7657,7 @@ async fn download_parts_from_source(
                     if let Some(cm) = &credit_mgr {
                         let mut cm = cm.write().await;
                         if !cm.set_public_key(peer_user_hash, key.to_vec()) {
-                            debug!(
-                                "Ignoring OP_PUBLICKEY from {addr}: a different key is already bound to this user hash"
-                            );
+                            debug!("Ignoring OP_PUBLICKEY from {addr}: {}", refused_key_reason(&peer_user_hash));
                         }
                     }
                     // Replay a challenge we parked earlier because we
@@ -8376,9 +8386,7 @@ async fn download_parts_from_source(
             if let Some(cm) = &credit_mgr {
                 let mut cm = cm.write().await;
                 if !cm.set_public_key(peer_user_hash, key.to_vec()) {
-                    debug!(
-                        "Ignoring OP_PUBLICKEY from {addr}: a different key is already bound to this user hash"
-                    );
+                    debug!("Ignoring OP_PUBLICKEY from {addr}: {}", refused_key_reason(&peer_user_hash));
                 }
             }
             // Replay any parked challenge now that we have the peer's key

@@ -192,6 +192,8 @@ pub(in crate::network) async fn on_kad_callback_conn(
         friend_connect_back: cb_friend_ember_hash,
     });
     let mut closed_senders: Vec<String> = Vec::new();
+    // The download that took the stream, however it took it.
+    let mut adopted_by: Option<String> = None;
     for tid in &matching_tids {
         let stream = match pending_stream.take() {
             Some(s) => s,
@@ -208,62 +210,7 @@ pub(in crate::network) async fn on_kad_callback_conn(
                         "Adopted LowID callback stream from {cb_peer_ip}:{cb_peer_port} into active download {tid} for {hash_hex}",
                     );
                     stream_dispatched = true;
-                    // Clean up the placeholder row for this peer on this
-                    // transfer. The placeholder was keyed by the listed
-                    // listening port while the real stream lands on the
-                    // peer's ephemeral outgoing port; removing the
-                    // placeholder keeps a single row per peer in the UI.
-                    //
-                    // We emit `transfer-source-detail` with
-                    // `status=failed` to match the frontend's
-                    // existing remove-on-terminal-status
-                    // protocol (see `transfers/+page.svelte`'s
-                    // `transfer-source-detail` handler — rows
-                    // with `status='failed'` are filtered out
-                    // of the expanded list rather than kept as
-                    // failed entries, so this does NOT inflate
-                    // the "N failed sources hidden" counter).
-                    let peer_ip_str = cb_peer_ip.to_string();
-                    let uh_key = if cb_peer_user_hash != [0u8; 16] {
-                        Some(upload_server::kad_callback_display_key(
-                            Ipv4Addr::UNSPECIFIED,
-                            Some(cb_peer_user_hash),
-                        ))
-                    } else {
-                        None
-                    };
-                    let removed = {
-                        let mut mgr = transfer_manager.write().await;
-                        let mut removed =
-                            mgr.remove_callback_placeholders_for_ip(tid, &peer_ip_str);
-                        if let Some(key) = uh_key {
-                            removed.extend(
-                                mgr.remove_callback_placeholders_for_ip(tid, &key),
-                            );
-                        }
-                        removed
-                    };
-                    for (ip, port) in removed {
-                        state.callback_row_pending_since
-                            .remove(&(tid.clone(), ip.clone(), port));
-                        let _ = app_handle.emit(
-                            "transfer-source-detail",
-                            serde_json::json!({
-                                "transfer_id": tid,
-                                "ip": ip,
-                                "port": port,
-                                "status": "failed",
-                                "queue_rank": null,
-                                "speed": 0,
-                                "transferred": 0,
-                                "client_software": "",
-                                "peer_name": "",
-                                "available_parts": null,
-                                "total_parts": null,
-                                "country_code": null,
-                            }),
-                        );
-                    }
+                    adopted_by = Some(tid.clone());
                     break;
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(es)) => {
@@ -279,6 +226,7 @@ pub(in crate::network) async fn on_kad_callback_conn(
                                 "Adopted LowID callback stream from {cb_peer_ip}:{cb_peer_port} into active download {tid} after bounded wait for {hash_hex}",
                             );
                             stream_dispatched = true;
+                            adopted_by = Some(tid.clone());
                             break;
                         }
                         Ok(Err(_closed)) => {
@@ -328,6 +276,53 @@ pub(in crate::network) async fn on_kad_callback_conn(
     // If nothing took the stream it's dropped here
     // (`pending_stream` goes out of scope).
     drop(pending_stream);
+
+    // Clean up the placeholder row for this peer on the transfer that took
+    // the stream, however it took it. The placeholder was keyed by the
+    // listed listening port while the real stream lands on the peer's
+    // ephemeral outgoing port; removing the placeholder keeps a single row
+    // per peer in the UI.
+    //
+    // We emit `transfer-source-detail` with `status=failed` to match the
+    // frontend's existing remove-on-terminal-status protocol (see
+    // `transfers/+page.svelte`'s `transfer-source-detail` handler — rows
+    // with `status='failed'` are filtered out of the expanded list rather
+    // than kept as failed entries, so this does NOT inflate the "N failed
+    // sources hidden" counter).
+    if let Some(tid) = adopted_by {
+        let peer_ip_str = cb_peer_ip.to_string();
+        let uh_key = (cb_peer_user_hash != [0u8; 16]).then(|| {
+            upload_server::kad_callback_display_key(Ipv4Addr::UNSPECIFIED, Some(cb_peer_user_hash))
+        });
+        let removed = {
+            let mut mgr = transfer_manager.write().await;
+            let mut removed = mgr.remove_callback_placeholders_for_ip(&tid, &peer_ip_str);
+            if let Some(key) = uh_key {
+                removed.extend(mgr.remove_callback_placeholders_for_ip(&tid, &key));
+            }
+            removed
+        };
+        for (ip, port) in removed {
+            state.callback_row_pending_since.remove(&(tid.clone(), ip.clone(), port));
+            let _ = app_handle.emit(
+                "transfer-source-detail",
+                serde_json::json!({
+                    "transfer_id": tid,
+                    "ip": ip,
+                    "port": port,
+                    "status": "failed",
+                    "queue_rank": null,
+                    "speed": 0,
+                    "transferred": 0,
+                    "client_software": "",
+                    "peer_name": "",
+                    "available_parts": null,
+                    "total_parts": null,
+                    "country_code": null,
+                }),
+            );
+        }
+    }
 
     // Only a stream that came from the friend diversion
     // retires a friend request. A genuine server/KAD LowID

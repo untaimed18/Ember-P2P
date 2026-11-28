@@ -10,6 +10,7 @@
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import { inertBackground, trapTabKey } from '$lib/a11y';
+  import { isServer } from '$lib/runtime';
 
   const modifierKey = shortcutModSymbol();
   const altKey = shortcutAltSymbol();
@@ -177,8 +178,13 @@
       shortcuts: [
         { keys: [modifierKey, '/'], label: () => m.shortcuts_toggle_chat() },
         { keys: [modifierKey, 'K'], label: () => m.shortcuts_chat_switcher() },
-        { keys: [modifierKey, m.shortcuts_key_tab()], label: () => m.shortcuts_chat_cycle_tabs() },
-        { keys: [modifierKey, 'W'], label: () => m.shortcuts_chat_close_tab() },
+        // A browser keeps these for its own tabs and never hands them to the page.
+        ...(isServer
+          ? []
+          : [
+              { keys: [modifierKey, m.shortcuts_key_tab()], label: () => m.shortcuts_chat_cycle_tabs() },
+              { keys: [modifierKey, 'W'], label: () => m.shortcuts_chat_close_tab() },
+            ]),
         { keys: [m.shortcuts_key_esc()], label: () => m.shortcuts_chat_close_dock() },
       ],
     },
@@ -226,7 +232,11 @@
         <h3 id="kbd-shortcut-title">{m.shortcuts_dialog_title()}</h3>
         <button type="button" class="icon-close" title={m.common_close()} aria-label={m.common_close()} onclick={() => (open = false)}><IconX size={16} /></button>
       </div>
-      <div class="shortcut-body">
+      <!-- Focusable so the list can be scrolled from the keyboard: focus opens
+           on the close button, and a scroll container is the one non-widget
+           that needs a tab stop. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div class="shortcut-body" tabindex="0" role="group" aria-labelledby="kbd-shortcut-title">
         {#each groups as group, gi (gi)}
           <section class="shortcut-group">
             <h4>{group.title()}</h4>
@@ -297,6 +307,11 @@
     display: flex;
     flex-direction: column;
     gap: 20px;
+  }
+
+  .shortcut-body:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .shortcut-group h4 {

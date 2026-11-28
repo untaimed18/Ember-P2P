@@ -256,17 +256,28 @@ impl MailboxRound {
         };
         let db = self.db.clone();
         let hex = friend.hex.clone();
-        let Ok(Ok((expired, pending, assigned, ttls))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok((expired, pending, assigned, ttls, replies))) = tokio::task::spawn_blocking(move || {
             // Past the queue's age ceiling first, as a flush does: the hourly
             // sweep alone would let a message older than that be left.
             let expired = db.expire_stale_queued_chat().unwrap_or_default();
             let pending = db.pending_chat_messages(&hex, 200)?;
             let ids: Vec<i64> = pending.iter().map(|(id, _, _)| *id).collect();
+            // What each answers, for a friend whose Ember reads replies; one
+            // that does not would find the reply kind unknown.
+            let replies: HashMap<i64, [u8; 16]> = if db.chat_v2_friends()?.contains(&hex) {
+                db.chat_row_meta(&hex, &ids)?
+                    .into_iter()
+                    .filter_map(|(id, (_, reply_to))| reply_to.map(|parent| (id, parent)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             Ok::<_, anyhow::Error>((
                 expired,
                 pending,
                 db.chat_mailbox_ids(&hex, &ids)?,
                 db.chat_ttls(&hex, &ids)?,
+                replies,
             ))
         })
         .await
@@ -306,6 +317,7 @@ impl MailboxRound {
                 &MailboxPayload::Message {
                     msg_id,
                     ttl_secs: ttls.get(&id).copied().unwrap_or(0),
+                    reply_to: replies.get(&id).copied(),
                     text,
                 },
             ) else {
@@ -394,11 +406,12 @@ impl MailboxRound {
                         Some(MailboxPayload::Message {
                             msg_id,
                             ttl_secs,
+                            reply_to,
                             text,
                         }) => {
                             // Left on the server if it could not be stored,
                             // so the next round tries again.
-                            if self.receive(friend, msg_id, ttl_secs, &text, now).await {
+                            if self.receive(friend, msg_id, ttl_secs, reply_to, &text, now).await {
                                 taken.entry(index).or_default().push((msg_id, item.mailbox, item.id));
                             } else {
                                 left_behind = true;
@@ -478,6 +491,7 @@ impl MailboxRound {
         friend: &MailboxFriend,
         msg_id: [u8; 16],
         ttl_secs: u32,
+        reply_to: Option<[u8; 16]>,
         text: &str,
         now: i64,
     ) -> bool {
@@ -493,7 +507,7 @@ impl MailboxRound {
         let hex = friend.hex.clone();
         let message = cleaned.clone();
         let stored = tokio::task::spawn_blocking(move || {
-            db.insert_received_chat_once(&hex, &message, own_ttl, &msg_id, now, peer_ttl)
+            db.insert_received_chat_once(&hex, &message, own_ttl, &msg_id, now, peer_ttl, reply_to)
         })
         .await;
         match stored {
@@ -506,6 +520,8 @@ impl MailboxRound {
                         "message": cleaned,
                         "direction": "received",
                         "timestamp": now,
+                        "msg_id": hex::encode(msg_id),
+                        "reply_to": reply_to.map(hex::encode),
                     }),
                 );
                 if let Some(item) = expiry {

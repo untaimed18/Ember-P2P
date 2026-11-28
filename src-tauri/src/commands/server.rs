@@ -204,6 +204,20 @@ pub async fn add_server(
         ));
     }
     let resolved_ip = resolve_server_host(&ip, port).await?;
+    // A server already listed is said to be before any question: the prompt
+    // gates adding a destination, and declining it must not also hold back a
+    // connect to one the user added long ago. Asked anyway when the list
+    // cannot be read; the network task refuses the duplicate then.
+    if server_list_snapshot(&state)
+        .await
+        .is_ok_and(|known| known.iter().any(|server| server.ip == resolved_ip && server.port == port))
+    {
+        return Err(coded_ctx(
+            "server_already_listed",
+            "That server is already in your server list",
+            format!("{resolved_ip}:{port}"),
+        ));
+    }
     let label_name = if name.trim().is_empty() {
         ip.clone()
     } else {

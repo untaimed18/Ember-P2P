@@ -779,6 +779,21 @@ pub(crate) struct RegistrationOutcome {
     /// legacy intro for, so they cannot find us until they get our current
     /// friend code. Empty while the legacy intro is up for any reason.
     pub legacy_stranded_friends: Vec<[u8; 16]>,
+    /// The server saw another running instance of our identity register since
+    /// this one last did: the same identity is online on another device.
+    /// Always false against a server that predates the check.
+    pub elsewhere: bool,
+}
+
+/// A random id for this run of Ember, sent with each registration so the
+/// server can tell two devices of one identity from one device moving.
+fn presence_instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let mut id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+        hex::encode(id)
+    })
 }
 
 impl RegistrationOutcome {
@@ -896,6 +911,7 @@ pub async fn register(
         "pubkey": hex::encode(pubkey),
         "ts": ts,
         "sig": hex::encode(sig.to_bytes()),
+        "instance": presence_instance(),
     });
     let resp = client(base_url)
         .await?
@@ -905,6 +921,13 @@ pub async fn register(
         .await
         .map_err(|e| format!("rendezvous register failed: {e}"))?;
     if resp.status().is_success() {
+        // A server that predates the check answers with no body.
+        let elsewhere = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|answer| answer.get("elsewhere").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
         // Don't leak the hashed friend ID or our public IP at `info!` level:
         // user-facing logs should not deanonymize the identity. Keep a terse
         // success message at info and the identifying bits at debug.
@@ -1018,44 +1041,53 @@ pub async fn register(
         // available; hash-only relationships are covered by the legacy intro
         // until the backfill above supplies their key. Each capability is
         // its own entry on the server, so they go a few at a time.
-        let pairwise_targets: Vec<_> = friend_identities
+        let mut pairwise_targets: Vec<_> = friend_identities
             .iter()
-            .filter_map(|(_, friend_pubkey)| {
+            .filter_map(|(friend_hash, friend_pubkey)| {
                 crate::network::ember::crypto::derive_pairwise_presence_capability(
                     secret_key,
                     friend_pubkey,
                     pubkey,
                     epoch,
                 )
-                .map(|capability| (capability, *friend_pubkey))
+                .map(|capability| (*friend_hash, capability, *friend_pubkey))
             })
             .collect();
-        let pairwise: Vec<Result<(), PresenceRegisterError>> = futures::stream::iter(pairwise_targets)
-            .map(|(capability, friend_pubkey)| async move {
-                register_capability_presence(
-                    base_url,
-                    &capability,
-                    epoch,
-                    port,
-                    external_ip,
-                    pubkey,
-                    &friend_pubkey,
-                    secret_key,
-                    protocol,
-                    IntroProof::None,
-                )
-                .await
-            })
-            .buffer_unordered(PRESENCE_REGISTER_CONCURRENCY)
-            .collect()
-            .await;
+        order_pairwise_targets(&mut pairwise_targets, &pairwise_missed_last_beat());
+        let pairwise: Vec<([u8; 16], Result<(), PresenceRegisterError>)> =
+            futures::stream::iter(pairwise_targets)
+                .map(|(friend_hash, capability, friend_pubkey)| async move {
+                    let result = register_capability_presence(
+                        base_url,
+                        &capability,
+                        epoch,
+                        port,
+                        external_ip,
+                        pubkey,
+                        &friend_pubkey,
+                        secret_key,
+                        protocol,
+                        IntroProof::None,
+                    )
+                    .await;
+                    (friend_hash, result)
+                })
+                .buffer_unordered(PRESENCE_REGISTER_CONCURRENCY)
+                .collect()
+                .await;
         let pairwise_attempted = pairwise.len();
         let mut pairwise_failed = 0usize;
         let mut last_pairwise_error: Option<String> = None;
-        for error in pairwise.into_iter().filter_map(Result::err) {
+        let mut missed = std::collections::HashSet::new();
+        for (friend_hash, error) in pairwise
+            .into_iter()
+            .filter_map(|(friend_hash, result)| result.err().map(|error| (friend_hash, error)))
+        {
             pairwise_failed += 1;
             last_pairwise_error = Some(error.to_string());
+            missed.insert(friend_hash);
         }
+        note_pairwise_missed(missed);
         // Channel gossip neighbors resolve over Ember UDP, not the friend
         // TCP listener. Capability `port` is per-entry, so these sit
         // alongside friend slots without changing `/register`.
@@ -1151,6 +1183,7 @@ pub async fn register(
             backfilled_pubkeys,
             backfill_missed,
             legacy_stranded_friends: Vec::new(),
+            elsewhere,
         };
         if outcome.existing_friends_blocked() {
             debug!(
@@ -1372,6 +1405,36 @@ const CAPABILITY_TS_MAX_TRACKED: usize = 4_096;
 /// Capability registrations in flight at once in [`register`]: well inside
 /// the server's per-network connection limit.
 const PRESENCE_REGISTER_CONCURRENCY: usize = 4;
+
+/// Friends whose pairwise presence the last heartbeat failed to register.
+///
+/// The server rate-limits one address, and a heartbeat registers every friend
+/// and room neighbor in the same order. Past the limit the same friends at the
+/// end were refused on every beat, so they never found us at all. They go
+/// first on the next beat instead, which spreads a shortfall around rather
+/// than leaving it on the same few.
+static PAIRWISE_MISSED: std::sync::Mutex<Option<std::collections::HashSet<[u8; 16]>>> =
+    std::sync::Mutex::new(None);
+
+fn pairwise_missed_last_beat() -> std::collections::HashSet<[u8; 16]> {
+    PAIRWISE_MISSED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+fn note_pairwise_missed(missed: std::collections::HashSet<[u8; 16]>) {
+    *PAIRWISE_MISSED.lock().unwrap_or_else(|p| p.into_inner()) = Some(missed);
+}
+
+/// Friends the last beat missed first, keeping the order otherwise.
+fn order_pairwise_targets<T, U>(
+    targets: &mut [([u8; 16], T, U)],
+    missed: &std::collections::HashSet<[u8; 16]>,
+) {
+    targets.sort_by_key(|(friend_hash, _, _)| !missed.contains(friend_hash));
+}
 
 /// Last second each capability was signed at, for [`next_capability_ts`].
 static CAPABILITY_LAST_SIGNED_TS: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], i64>> =
@@ -4705,6 +4768,25 @@ mod directory_paging_tests {
         let long = "a".repeat(MAX_DIRECTORY_CURSOR_LEN + 1);
         let d = parse_directory_page(format!(r#"{{"channels":[],"next_cursor":"{long}"}}"#).as_bytes()).unwrap();
         assert!(d.next_cursor.is_none());
+    }
+}
+
+#[cfg(test)]
+mod pairwise_order_tests {
+    use super::order_pairwise_targets;
+    use std::collections::HashSet;
+
+    /// A friend the rate limit refused last beat is registered first on the
+    /// next, so a shortfall does not land on the same friends every time.
+    #[test]
+    fn friends_missed_last_beat_go_first() {
+        let mut targets: Vec<([u8; 16], (), ())> = (1..=5u8).map(|n| ([n; 16], (), ())).collect();
+        order_pairwise_targets(&mut targets, &HashSet::from([[4; 16], [5; 16]]));
+        let order: Vec<u8> = targets.iter().map(|(hash, _, _)| hash[0]).collect();
+        assert_eq!(order, vec![4, 5, 1, 2, 3]);
+        order_pairwise_targets(&mut targets, &HashSet::new());
+        let order: Vec<u8> = targets.iter().map(|(hash, _, _)| hash[0]).collect();
+        assert_eq!(order, vec![4, 5, 1, 2, 3], "nothing missed keeps the order");
     }
 }
 

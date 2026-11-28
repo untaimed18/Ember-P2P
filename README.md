@@ -72,7 +72,7 @@ There is no bootstrap server and no bundled address list. A cold node gets in th
 3. **eD2K client-to-client sessions** — Peers that advertise the Ember capability bit over a normal eD2K transfer are cached with their UDP port and bridged in, via Noise_XX when no static key is known. This is the path for a client running with no KAD at all.
 4. **DHT gossip and `nodes_ember.dat`** — `FOUND_NODE` / `PEER_LIST` / `ANNOUNCE_PEER`, plus up to 200 persisted contacts, once the node has been online before.
 
-The rendezvous server behind [Friends](#friends--ember-exclusive-social-features-beta) has **no role** in DHT bootstrap. A server-hosted bootstrap pool is explicitly not planned: it would hand whoever runs the server an identity-to-IP roster of every participant. Hardcoded seed lists and DNS SRV seeds are ruled out for the same reason — joining stays the rendezvous key, the bridges, gossip, and the persisted contact file.
+The rendezvous server behind [Friends](#friends--ember-exclusive-social-features) has **no role** in DHT bootstrap. A server-hosted bootstrap pool is explicitly not planned: it would hand whoever runs the server an identity-to-IP roster of every participant. Hardcoded seed lists and DNS SRV seeds are ruled out for the same reason — joining stays the rendezvous key, the bridges, gossip, and the persisted contact file.
 
 The consequence is that every path except `nodes_ember.dat` presupposes either a live KAD connection or an eD2K transfer with an Ember-capable peer, so **a first run with KAD off and no servers has no way in**. Ember rides eMule's bootstrap by design. A fresh node can also legitimately sit at zero contacts for a minute or two while its first maintenance cycle runs the bridge; the Ember Network page reports **Connecting** for that window rather than claiming a fault.
 
@@ -89,12 +89,12 @@ Shared files are published as keyword records (findable by name) and source reco
 
 ### Current limits
 
-- **Library content still moves over eD2K.** Ember discovers the source; the bytes travel the eMule wire. Three exceptions move over a QUIC stream of their own, or an encrypted stream on the sender's TCP upload port when their UDP port cannot be reached, each 256 KiB chunk checked against a BLAKE3 hash list ([`ember/transfer.rs`](src-tauri/src/network/ember/transfer.rs)) as it lands ([`ember/attach_stream.rs`](src-tauri/src/network/ember/attach_stream.rs)): a friend chat attachment and a room transfer between two 1.7.0+ members ([`network/channel_xfer.rs`](src-tauri/src/network/channel_xfer.rs)), both accept-first and up to 2 GB, and a [feed](#feeds-beta)'s file fetched from its publisher, up to 8 GiB. A room transfer that can open neither falls back to receiver-driven blocks over the room's Noise session ([`ember/xfer.rs`](src-tauri/src/network/ember/xfer.rs)). Putting ordinary downloads on the same footing is the largest remaining piece toward a network that does not need the eMule wire at all.
+- **Library content still moves over eD2K.** Ember discovers the source; the bytes travel the eMule wire. Three exceptions move over a QUIC stream of their own, or an encrypted stream on the sender's TCP upload port when their UDP port cannot be reached, each 256 KiB chunk checked against a BLAKE3 hash list ([`ember/transfer.rs`](src-tauri/src/network/ember/transfer.rs)) as it lands ([`ember/attach_stream.rs`](src-tauri/src/network/ember/attach_stream.rs)): a friend chat attachment and a room transfer between two 1.7.0+ members ([`network/channel_xfer.rs`](src-tauri/src/network/channel_xfer.rs)), both accept-first and up to 2 GB, and a [feed](#feeds)'s file fetched from its publisher, up to 8 GiB. A room transfer that can open neither falls back to receiver-driven blocks over the room's Noise session ([`ember/xfer.rs`](src-tauri/src/network/ember/xfer.rs)). Putting ordinary downloads on the same footing is the largest remaining piece toward a network that does not need the eMule wire at all.
 - **Bootstrap depends on eMule** — as described above; seed lists are deliberately not planned.
 - **A peer that needs to update cannot be told so** — incompatible peers refuse each other cleanly at the version byte and never fold each other into a routing table. Your side counts the refusals, split into peer-older and peer-newer, and the Ember page shows a banner while older peers are being turned away, but the outdated peer cannot decode anything sent to it, so it gets no upgrade prompt.
 - **Multi-keyword search is approximate** — sparse DHT intersection (missing secondary keys are skipped) plus a filename match at emit time, not a strict worldwide AND of every keyword.
 - **No reputation scoring on gossip** — admission is bounded by the diversity caps above, but gossip itself is not scored, so table poisoning under sustained Sybil pressure is only rate-limited.
-- **Not yet exercised end to end** — LowID publishing through buddy `PROXY_STORE` and Ember callback consume, a cold join from an empty contact file with no KAD, and republish behaviour across a full record TTL on a large library.
+- **Not yet exercised end to end** — LowID publishing through buddy `PROXY_STORE` and Ember callback consume, a cold join from an empty contact file with no KAD, and republish behavior across a full record TTL on a large library.
 
 ## EPX — Ember Peer Exchange
 
@@ -179,9 +179,9 @@ Attestations are verified before the connection broker records a relay candidate
 
 Non-Ember eMule clients silently ignore the `0xF0` opcode — it causes no errors, disconnects, or side effects. Ember detects peer support via the private `OP_EMBER_HELLO` / `OP_EMBER_HELLOANSWER` handshake (not `ET_MOD_VERSION` or `CT_EMULE_MISCOPTIONS2`). EPX is only exchanged with peers that complete Ember Hello and whose advertised key binds to their Ember hash on that TCP session.
 
-## Friends — Ember-Exclusive Social Features (beta)
+## Friends — Ember-Exclusive Social Features
 
-Friends are in beta and the app marks them so: they are stable enough to use, but features are still being added and some behavior may change.
+Friends left beta in 1.8.2, with its formats frozen: later releases add to them without breaking 1.8.2 ([`docs/friends-format.md`](docs/friends-format.md)).
 
 Ember includes a friend system that works only between Ember users. It runs on a separate cryptographic identity from the eD2K one: an Ed25519 identity keypair generated on first launch, whose truncated BLAKE3 digest (`BLAKE3(ed25519_pub)[..16]`) is the 16-byte **Ember Hash**. That hash is distinct from the standard eD2K `user_hash` used for protocol operations and credits.
 
@@ -292,7 +292,7 @@ A member can send one other member a file, up to **2 GB**, and only after they a
 - **A room holds up to 256 members**, and a message up to 3,728 bytes (3,592 for a reply), so every line still fits through a relay hop.
 - **History is what your device kept.** Rooms are not archived centrally. On joining, nearby members share recent messages; older conversation you were not present for is gone. In-room search covers only local history.
 
-## Feeds (beta)
+## Feeds
 
 A feed is a list of files someone keeps up to date under their Ember identity. Follow one and Ember shows what the publisher adds and removes, and can download it for you. Feeds run on the [Ember Network](#ember-network), with the rendezvous server used only to reach a firewalled publisher; the formats are in [docs/channels-format.md](docs/channels-format.md#feed-heads-record-type-0x04) and the code in [`ember/feed.rs`](src-tauri/src/network/ember/feed.rs) and [`commands/feeds.rs`](src-tauri/src/commands/feeds.rs).
 
@@ -368,7 +368,7 @@ eMule users and eD2K servers see your nickname followed by `[https://emberp2p.or
 
 - **Advanced Search** — Multi-tab keyword search across All networks, KAD only, Server only and Ember only methods, with type, size, source, and extension filters.
 - **Spam Detection** — Built-in detection with Relaxed, Balanced (the default) and Aggressive profiles, each setting how high a score must be to count as spam, and automatic result hiding.
-- **Copy eD2K Links** — Copy the link for one result, every ticked result, or the whole result list, from the context menu, the selection toolbar, or Ctrl+C.
+- **Copy eD2K Links** — Copy the link for one result, every checked result, or the whole result list, from the context menu, the selection toolbar, or Ctrl+C.
 - **Library Management** — Virtual-scrolling tables that handle thousands of files, with sorting, filtering, bulk priority edits, comments, ratings, eMule collection support (Open eMule Collection / Create eMule Collection), a scan for missing files, and copy-all-links for the current view. **Chat Files**, **Channel Files** and **Feed Files** at the top open the unshared folders that files from friends, rooms and feeds are saved to.
 - **[Ember-P2P] Name Tag** — Rename selected files to start with `[Ember-P2P]`, with Undo. Settings > Library can also tag completed downloads and new media, archive, disc image and document files in shared folders, never programs, hidden files, files in hidden or git folders, or files with same-name companions (subtitles, cue sheets, split archives, disc folders).
 - **Library Settings** — Settings > Library holds Allow browsing my shares (off by default), Send video uploads without transfer compression, and the [Ember-P2P] name-tag switches; **Add to feed** on Library rows adds files to one of your feeds.
@@ -376,9 +376,9 @@ eMule users and eD2K servers see your nickname followed by `[https://emberp2p.or
 
 ### Social
 
-- **Friends (beta)** — Ember-exclusive friend system with v3 Friend Codes, Noise-secured sessions, Online/Away/Busy status, end-to-end encrypted chat with file sending, remote browsing, friends-only shares, file offers, priority uploads, a block list, and transfers that can work without HighID (see [above](#friends--ember-exclusive-social-features-beta)).
+- **Friends** — Ember-exclusive friend system with v3 Friend Codes, Noise-secured sessions, Online/Away/Busy status, end-to-end encrypted chat with file sending, remote browsing, friends-only shares, file offers, priority uploads, a block list, and transfers that can work without HighID (see [above](#friends--ember-exclusive-social-features)).
 - **Channels** — Group rooms carried over the Ember Network itself: public rooms anyone can find, private rooms that need an invite, moderation with bans, moderators, owner-only invites and slow mode, private messages between members, and member-to-member file sending. Nobody publishes their IP address to the room (see [above](#channels--group-rooms)).
-- **Feeds (beta)** — Follow the files someone publishes under their Ember identity, by link or from Discover, with private downloads fetched from the publisher first and optional automatic downloads; or publish your own (see [above](#feeds-beta)).
+- **Feeds** — Follow the files someone publishes under their Ember identity, by link or from Discover, with private downloads fetched from the publisher first and optional automatic downloads; or publish your own (see [above](#feeds)).
 - **Credits & SecIdent** — RSA-based Secure Identification prevents credit theft; upload priority follows the standard credit ratio formula.
 
 ### Security
@@ -413,9 +413,9 @@ Ember ships for **Windows 10 and Windows 11**, and for **x86-64 Linux** as a `.d
 4. **KAD connects on its own** every launch, so there is nothing to press. eD2K servers are separate: connect from the eD2K Servers page, or turn on **Auto-connect to server** in Settings > Network so Ember rejoins your last one on launch. A community `server.met` list can be downloaded from emule-security.org on first run.
 5. The [Ember Network](#ember-network) needs no connect step either — it is on by default and joins on its own, finding its first peers *through* KAD.
 6. Add folders to your library, search with the All networks / KAD only / Server only / Ember only methods, open `ed2k://` links, and start downloading. Ember handles multi-source transfers, queueing and source discovery on its own.
-7. Optionally open the Friends page, share your Friend Code and add theirs. Once mutual and online you get end-to-end encrypted chat, remote browsing and priority upload slots — see [Friends](#friends--ember-exclusive-social-features-beta).
+7. Optionally open the Friends page, share your Friend Code and add theirs. Once mutual and online you get end-to-end encrypted chat, remote browsing and priority upload slots — see [Friends](#friends--ember-exclusive-social-features).
 8. Optionally open the Channels page, pick a Channel username, then create a room or paste an invite. Discover lists public rooms other people have published — see [Channels](#channels--group-rooms).
-9. Optionally open the Feeds page and paste an `ember-feed:` link, or follow a feed from Discover, to get the files someone publishes as they add them — see [Feeds](#feeds-beta).
+9. Optionally open the Feeds page and paste an `ember-feed:` link, or follow a feed from Discover, to get the files someone publishes as they add them — see [Feeds](#feeds).
 
 ### Port forwarding
 

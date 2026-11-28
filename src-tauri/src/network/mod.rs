@@ -1201,6 +1201,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         uploads_halted_for_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rendezvous_registered: false,
         last_presence_blocked: false,
+        identity_online_elsewhere: false,
         rendezvous_register_generation: 0,
         rendezvous_room_beat: 0,
         rendezvous_published_beat: 0,

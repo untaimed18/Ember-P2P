@@ -31,16 +31,14 @@ pub fn note_built(built: bool) {
 /// StatusNotifier host. Hiding the only window there left Ember running with no
 /// way back short of launching it again.
 pub fn reachable() -> bool {
-    if !BUILT.load(Ordering::Acquire) {
-        return false;
-    }
+    let built = BUILT.load(Ordering::Acquire);
     #[cfg(target_os = "linux")]
     {
-        host::present()
+        built && host::present()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        built
     }
 }
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import * as m from '$lib/paraglide/messages';
+  import { untrack } from 'svelte';
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import { inertBackground, trapTabKey } from '$lib/a11y';
@@ -33,6 +34,8 @@
     // rather than a yes/no.
     altLabel,
     onalt,
+    // The third action is the destructive one, drawn so.
+    altDanger = false,
     // Focus Cancel on open without the danger styling, for a prompt that can
     // appear unasked, where a stray Enter must not confirm.
     focusCancel = false,
@@ -55,6 +58,7 @@
     ondismiss?: () => void;
     altLabel?: string;
     onalt?: () => void;
+    altDanger?: boolean;
   } = $props();
 
   let confirmBtn: HTMLButtonElement | undefined = $state(undefined);
@@ -129,14 +133,18 @@
   $effect(() => {
     let openFocusFrame: number | undefined;
     if (open) {
-      actionTaken = false;
-      const preferCancel = (danger || focusCancel) && !alert;
-      const active = typeof document !== 'undefined' ? document.activeElement : null;
-      if (active instanceof HTMLElement && active !== document.body) returnFocusEl = active;
-      openFocusFrame = requestAnimationFrame(() => {
-        if (focusDialog) overlayEl?.focus();
-        else if (preferCancel) cancelBtn?.focus();
-        else confirmBtn?.focus();
+      // Only on opening: a prop changing while the dialog is up must not take
+      // the dialog's own button for the opener, or move focus a second time.
+      untrack(() => {
+        actionTaken = false;
+        const preferCancel = (danger || focusCancel) && !alert;
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        if (active instanceof HTMLElement && active !== document.body) returnFocusEl = active;
+        openFocusFrame = requestAnimationFrame(() => {
+          if (focusDialog) overlayEl?.focus();
+          else if (preferCancel) cancelBtn?.focus();
+          else confirmBtn?.focus();
+        });
       });
     }
     return () => {
@@ -196,7 +204,7 @@
           <button bind:this={cancelBtn} class="ghost" onclick={handleCancel} disabled={actionTaken}>{cancelLabel}</button>
         {/if}
         {#if altLabel && onalt}
-          <button type="button" class="ghost" onclick={handleAlt} disabled={actionTaken}>{altLabel}</button>
+          <button type="button" class={altDanger ? 'danger' : 'ghost'} onclick={handleAlt} disabled={actionTaken}>{altLabel}</button>
         {/if}
         <button bind:this={confirmBtn} class={danger ? 'danger' : ''} onclick={handleConfirm} disabled={actionTaken}>{confirmLabel}</button>
       </div>

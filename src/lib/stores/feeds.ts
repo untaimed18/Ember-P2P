@@ -83,6 +83,7 @@ export function cleanupFeedsStore(): void {
   followedFeedsFailed.set(false);
   lastWalkAt = 0;
   runningWalk = null;
+  lastWalkLater = 0;
   feedsPageMemory.tab = 'following';
   feedsPageMemory.own = null;
 }
@@ -113,10 +114,19 @@ export interface DiscoverWalk {
 // one during a walk takes that walk's shards rather than starting another.
 let lastWalkAt = 0;
 let runningWalk: DiscoverWalk | null = null;
+/** Feeds the last walk heard listed only by a newer Ember: its shards say
+ *  so only when the count moves, so a visit that joins or follows the walk
+ *  reads it here. */
+let lastWalkLater = 0;
 
 /** When the last walk began, in milliseconds; 0 before the first. */
 export const lastDiscoverWalkAt = (): number => lastWalkAt;
 export const discoverWalkRunning = (): boolean => runningWalk !== null;
+export const discoverWalkLater = (): number => lastWalkLater;
+/** What the walk's latest shard said of feeds only a newer Ember shows. */
+export const noteDiscoverWalkLater = (count: number): void => {
+  lastWalkLater = count;
+};
 
 function newWalk(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
@@ -127,10 +137,15 @@ function newWalk(): string {
 export function startDiscoverWalk(): DiscoverWalk {
   if (runningWalk) return runningWalk;
   const walk = newWalk();
+  lastWalkLater = 0;
   const before = lastWalkAt;
   const startedAt = Date.now();
   lastWalkAt = startedAt;
   const result = discoverFeeds(walk)
+    .then(({ feeds, later }) => {
+      if (runningWalk?.walk === walk) lastWalkLater = later;
+      return feeds;
+    })
     .catch((e: unknown) => {
       // A walk that failed does not put off the next one a visit starts.
       if (lastWalkAt === startedAt) lastWalkAt = before;

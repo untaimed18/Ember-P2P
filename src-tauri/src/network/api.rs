@@ -471,6 +471,8 @@ pub enum NetworkCommand {
     SendChatMessage {
         ember_hash: [u8; 16],
         message: String,
+        /// The message this one answers, by its message id.
+        reply_to: Option<[u8; 16]>,
         tx: oneshot::Sender<Result<(), String>>,
     },
     /// Live composing signal. Never queued: if the friend is not on a fresh
@@ -479,11 +481,22 @@ pub enum NetworkCommand {
         ember_hash: [u8; 16],
         typing: bool,
     },
-    /// Read-receipt watermark (BLAKE3-16 of the latest inbound line we have
-    /// opened). Offline sends are retried the next time a session comes up.
+    /// Read-receipt watermark: the latest inbound line we have opened, by its
+    /// BLAKE3-16 and, for a friend whose Ember reads it, its message id.
+    /// Offline sends are retried the next time a session comes up.
     SendChatReadReceipt {
         ember_hash: [u8; 16],
-        body_hash: [u8; 16],
+    },
+    /// Send `ember_hash` the edits and reactions they are owed, if their
+    /// session is up and reads them.
+    FlushChatSignals {
+        ember_hash: [u8; 16],
+    },
+    /// Tell a former mutual friend we removed them, from the notice
+    /// `remove_friend` queued. The queued row is what guarantees delivery;
+    /// the retry sweep picks it up if this attempt fails.
+    NotifyFriendRemoved {
+        ember_hash: [u8; 16],
     },
     BrowseFriend {
         ember_hash: [u8; 16],
@@ -526,6 +539,11 @@ pub enum NetworkCommand {
         tx: oneshot::Sender<Result<(), String>>,
     },
     IsFriendDiscoverable {
+        tx: oneshot::Sender<bool>,
+    },
+    /// Whether the last registration found this identity online on another
+    /// device too, for a window opened between two heartbeats.
+    IsIdentityOnlineElsewhere {
         tx: oneshot::Sender<bool>,
     },
     /// Snapshot of friends currently considered online (hex hashes). Lets the

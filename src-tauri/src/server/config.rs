@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// Where the web interface listens unless told otherwise: this computer only.
+/// Where the web interface listens unless told otherwise: reachable only from
+/// the device emberd runs on.
 /// 4711 is eMule's own web interface port.
 pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4711);
 

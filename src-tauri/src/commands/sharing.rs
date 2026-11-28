@@ -2209,7 +2209,11 @@ pub(crate) async fn tag_new_shared_imports(
                 continue;
             }
             decided.push(path_entry);
-            if !crate::sharing::name_tag::has_tag(&row.name)
+            // One the user took off the network, in a folder they unshared
+            // inside a shared one, is indexed all the same; it is decided
+            // about here, and left as it is.
+            if row.shared
+                && !crate::sharing::name_tag::has_tag(&row.name)
                 && crate::sharing::name_tag::may_auto_tag_new_shared_file(&row.name)
             {
                 candidates.push((row.path.clone(), row.hash.to_ascii_lowercase()));
@@ -3375,7 +3379,7 @@ pub(crate) async fn serve_media_request(
     response.body(body).unwrap_or_default()
 }
 
-/// emberd's "Save to this computer": a Library file opened for the browser to
+/// emberd's "Save to this device": a Library file opened for the browser to
 /// download, with its length and Library name. The containment of
 /// [`serve_media_request`], without its media-type rule: the file is saved,
 /// never shown.
@@ -8361,6 +8365,19 @@ pub async fn batch_unshare(
     file_paths: Vec<String>,
 ) -> Result<u32, String> {
     check_path_batch(&file_paths, MAX_BATCH_IDS)?;
+    // Same reason as `unshare_file`, and before the index write for the same
+    // reason: an allowlist that still names these files would re-offer them
+    // on the next scan. Includes the other copies the unshare reaches by
+    // hash, not just the requested paths.
+    let planned: Vec<String> = {
+        let index = state.local_index.read().await;
+        let mut planned: Vec<String> = file_paths.clone();
+        planned.extend(index.paths_shared_with_any(&file_paths));
+        planned.sort();
+        planned.dedup();
+        planned
+    };
+    drop_from_allowlists(&state, &planned).await?;
     let mutation = state.local_index.write().await.set_shared_by_paths(&file_paths, false);
     let count = mutation.changed_paths as u32;
     if count > 0 {
@@ -8372,13 +8389,16 @@ pub async fn batch_unshare(
         );
         info!("Batch unshared {count}/{} files", file_paths.len());
     }
-    // Same reason as `unshare_file`: an allowlist that still names these
-    // files would re-offer them on the next scan. Includes the other copies
-    // the mutation unshared by hash, not just the requested paths.
-    let mut cleared = file_paths;
-    cleared.extend(mutation.hashed_paths);
-    cleared.extend(mutation.pending_paths);
-    drop_from_allowlists(&state, &cleared).await?;
+    // A copy hashed between the two reads, which the unshare caught too.
+    let late: Vec<String> = mutation
+        .hashed_paths
+        .into_iter()
+        .chain(mutation.pending_paths)
+        .filter(|path| !planned.contains(path))
+        .collect();
+    if let Err(e) = drop_from_allowlists(&state, &late).await {
+        warn!("Batch unshare could not take a copy hashed meanwhile off its folder's list: {e}");
+    }
     Ok(count)
 }
 
@@ -9852,11 +9872,33 @@ pub async fn unshare_file(
     file_path: String,
     file_hash: Option<String>,
 ) -> Result<(), String> {
+    // A partial share's allowlist is what the next scan offers. Leaving this
+    // file on it would put it back on the network, and the picker would treat
+    // it as already shared. Every path the unshare acts on, not just the one
+    // that was asked for: unsharing by hash also unshares the other copies,
+    // which may sit in allowlists of their own. Before the index write, as
+    // `unshare_folder_as` does, so a failure here leaves the file shared
+    // everywhere rather than reporting an error for an unshare that happened.
+    let planned = {
+        let index = state.local_index.read().await;
+        let mut planned = index.paths_shared_with(&file_path);
+        if planned.is_empty() {
+            // Surface a desync instead of silently reporting success: the UI
+            // asked to unshare a path the backend index doesn't know about.
+            return Err(coded(
+                "sharing_file_not_in_index",
+                "File not found in shared index",
+            ));
+        }
+        if !planned.iter().any(|path| path == &file_path) {
+            planned.push(file_path.clone());
+        }
+        planned
+    };
+    drop_from_allowlists(&state, &planned).await?;
     let mutation = {
         let mut index = state.local_index.write().await;
         if index.get_by_path(&file_path).is_none() {
-            // Surface a desync instead of silently reporting success: the UI
-            // asked to unshare a path the backend index doesn't know about.
             return Err(coded(
                 "sharing_file_not_in_index",
                 "File not found in shared index",
@@ -9881,17 +9923,16 @@ pub async fn unshare_file(
                 .unwrap_or_default()
         );
     }
-    // A partial share's allowlist is what the next scan offers. Leaving this
-    // file on it would put it back on the network, and the picker would treat
-    // it as already shared. Every path the mutation touched, not just the one
-    // that was asked for: unsharing by hash also unshares the other copies,
-    // which may sit in allowlists of their own.
-    let mut cleared = mutation.hashed_paths;
-    cleared.extend(mutation.pending_paths);
-    if !cleared.iter().any(|path| path == &file_path) {
-        cleared.push(file_path);
+    // A copy hashed between the two reads, which the unshare caught too.
+    let late: Vec<String> = mutation
+        .hashed_paths
+        .into_iter()
+        .chain(mutation.pending_paths)
+        .filter(|path| !planned.contains(path))
+        .collect();
+    if let Err(e) = drop_from_allowlists(&state, &late).await {
+        warn!("Unshared {file_path}, but could not take a copy hashed meanwhile off its folder's list: {e}");
     }
-    drop_from_allowlists(&state, &cleared).await?;
     Ok(())
 }
 

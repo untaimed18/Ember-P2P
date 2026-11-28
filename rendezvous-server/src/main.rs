@@ -1220,6 +1220,9 @@ struct PresenceEntry {
     /// let any network actor compute a victim's id and POST a fake
     /// address for it.
     pubkey: [u8; 32],
+    /// The running instances that registered this id lately, and when; see
+    /// [`note_presence_instance`].
+    instances: Vec<(String, Instant)>,
 }
 
 #[derive(Clone)]
@@ -2860,6 +2863,44 @@ struct RegisterRequest {
     /// Hex-encoded Ed25519 signature over
     /// `RDV_DOMAIN || OP_REGISTER || sha256_id_raw || port_le || ipv4 || pubkey || ts_le`.
     sig: String,
+    /// A random id the client keeps for as long as it runs, so two devices
+    /// registering one identity can be told apart from one device moving.
+    /// Outside the signature, which older servers check as it is: forging
+    /// one can only make the warning below show.
+    #[serde(default)]
+    instance: Option<String>,
+}
+
+/// What `/register` answers, beside its status, for a client that reads it.
+#[derive(Serialize)]
+struct RegisterResponse {
+    /// Another running instance of this identity registered since this one
+    /// last did: the same identity is online on two devices.
+    elsewhere: bool,
+}
+
+/// Instances of one identity remembered at once.
+const MAX_PRESENCE_INSTANCES: usize = 4;
+
+/// Whether `instance`, registering now, is one of two running at once: some
+/// other instance registered after this one last did. A first registration
+/// never is, so a device restarting (a new instance, the old one silent)
+/// is not taken for a second device. Records the registration.
+fn note_presence_instance(
+    instances: &mut Vec<(String, Instant)>,
+    instance: &str,
+    now: Instant,
+) -> bool {
+    instances.retain(|(_, at)| now.duration_since(*at) < ENTRY_TTL);
+    let previous = instances.iter().find(|(id, _)| id == instance).map(|(_, at)| *at);
+    let elsewhere = previous.is_some_and(|mine| instances.iter().any(|(id, at)| id != instance && *at > mine));
+    instances.retain(|(id, _)| id != instance);
+    if instances.len() >= MAX_PRESENCE_INSTANCES {
+        instances.sort_by_key(|(_, at)| *at);
+        instances.remove(0);
+    }
+    instances.push((instance.to_string(), now));
+    elsewhere
 }
 
 #[derive(Serialize)]
@@ -3766,22 +3807,44 @@ async fn register(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<RegisterRequest>,
-) -> StatusCode {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match register_presence(state, addr, headers, body).await {
+        // Older clients read the status alone and never see the body.
+        Ok(elsewhere) => (StatusCode::OK, Json(RegisterResponse { elsewhere })).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// The body of [`register`]: whether another instance of the identity is
+/// running, or the status refusing the registration.
+async fn register_presence(
+    state: AppState,
+    addr: SocketAddr,
+    headers: HeaderMap,
+    body: RegisterRequest,
+) -> Result<bool, StatusCode> {
     if !validate_hex_id(&body.id) {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
     if body.port == 0 {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
     if !timestamp_fresh(body.ts) {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
+    // A short opaque token; anything else is not one this server keeps.
+    let instance = body
+        .instance
+        .as_deref()
+        .filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
 
     let Some(pubkey) = decode_hex_pubkey(&body.pubkey) else {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     };
     let Some(sig_bytes) = decode_hex_sig(&body.sig) else {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     };
     if !pubkey_matches_id(&pubkey, &body.id) {
         // Pubkey doesn't derive to the claimed id — most likely a
@@ -3789,12 +3852,12 @@ async fn register(
         // doesn't hold the keypair. Treat as forbidden, not bad
         // request, so callers can distinguish "bad input" from "you
         // don't own this id".
-        return StatusCode::FORBIDDEN;
+        return Err(StatusCode::FORBIDDEN);
     }
 
     let client_ip = extract_client_ip(&headers, addr);
     if !check_rate_limit(&state, client_ip).await {
-        return StatusCode::TOO_MANY_REQUESTS;
+        return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
     // The signature must commit to (id, port, ip4, pubkey, ts), not
@@ -3846,7 +3909,7 @@ async fn register(
             // (loopback / private / link-local / etc). Refuse rather
             // than silently substituting `client_ip` — see policy
             // comment above.
-            return StatusCode::BAD_REQUEST;
+            return Err(StatusCode::BAD_REQUEST);
         }
     };
     let presence_ip = body_ip_parsed;
@@ -3862,55 +3925,58 @@ async fn register(
     };
 
     let Some(id_raw) = decode_hex_id(&body.id) else {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     };
     let msg = build_register_msg(&id_raw, body.port, signed_ip4, &pubkey, body.ts);
     if !ed25519_verify(&pubkey, &msg, &sig_bytes) {
-        return StatusCode::FORBIDDEN;
+        return Err(StatusCode::FORBIDDEN);
     }
 
-    let entry = PresenceEntry {
-        expires_at: Instant::now() + ENTRY_TTL,
-        pubkey,
-    };
-
+    let now = Instant::now();
     let mut store = state.store.write().await;
     // A register is a keep-alive of the pinned key: replaying one only
     // re-extends presence its owner signed for moments ago, so it keeps no
     // replay state. What it must not do is undo an unregister, which raises
     // the key's floor. Checked under the store lock that unregister's removal
     // also takes, so the two cannot interleave into a resurrection.
-    if let Err(status) = check_replay_floor(&state, &pubkey, body.ts).await {
-        return status;
-    }
+    check_replay_floor(&state, &pubkey, body.ts).await?;
     let key = body.id.to_lowercase();
+    let mut instances = Vec::new();
     if let Some(existing) = store.get(&key) {
         // First-write-wins on pubkey: any later /register for this id
         // MUST come from the same keypair. This is the actual squat
         // defence — even if an attacker on the same NAT presents the
         // same client_ip, a different pubkey now means rejection.
         if existing.pubkey != pubkey {
-            return StatusCode::FORBIDDEN;
+            return Err(StatusCode::FORBIDDEN);
         }
+        instances = existing.instances.clone();
     } else {
         if store.len() >= MAX_STORE_ENTRIES {
             // Before failing closed on a brand-new id, purge already-expired
             // entries — a map that's merely full of stale junk (normal churn
             // between sweep cycles) shouldn't lock out legitimate new
             // registrants the same way a genuine sustained flood would.
-            let now = Instant::now();
             if state.store_purge.try_begin(now) {
                 store.retain(|_, e| e.expires_at > now);
             }
             if store.len() >= MAX_STORE_ENTRIES {
-                return StatusCode::SERVICE_UNAVAILABLE;
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
         }
         let under_pressure = store.len() * 2 >= MAX_STORE_ENTRIES;
         if !new_key_budget_ok(&state, client_ip, under_pressure).await {
-            return StatusCode::TOO_MANY_REQUESTS;
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
     }
+    let elsewhere = instance
+        .as_deref()
+        .is_some_and(|instance| note_presence_instance(&mut instances, instance, now));
+    let entry = PresenceEntry {
+        expires_at: now + ENTRY_TTL,
+        pubkey,
+        instances,
+    };
     store.insert(key, entry);
     // debug!, not info!: per-request lines include the client IP and a
     // partial id, which together can be correlated to deanonymize a
@@ -3923,7 +3989,7 @@ async fn register(
         presence_ip,
         client_ip
     );
-    StatusCode::OK
+    Ok(elsewhere)
 }
 
 async fn legacy_presence_lookup_gone() -> StatusCode {
@@ -7282,6 +7348,7 @@ mod relay_ticket_tests {
             PresenceEntry {
                 expires_at: Instant::now() + ENTRY_TTL,
                 pubkey,
+                instances: Vec::new(),
             },
         );
         (key, id, pubkey)
@@ -10572,6 +10639,7 @@ mod relay_ticket_tests {
                 PresenceEntry {
                     expires_at: Instant::now() + ENTRY_TTL,
                     pubkey: key,
+                    instances: Vec::new(),
                 },
             );
         }
@@ -11484,24 +11552,84 @@ mod relay_ticket_tests {
         port: u16,
         ts: i64,
     ) -> StatusCode {
+        match send_register_as(state, key, port, ts, None).await {
+            Ok(_) => StatusCode::OK,
+            Err(status) => status,
+        }
+    }
+
+    /// A registration from one running instance: whether the server says
+    /// another is running too.
+    async fn send_register_as(
+        state: &AppState,
+        key: &ed25519_dalek::SigningKey,
+        port: u16,
+        ts: i64,
+        instance: Option<&str>,
+    ) -> Result<bool, StatusCode> {
         let pubkey = key.verifying_key().to_bytes();
         let id = id_from_pubkey(&pubkey);
         let id_raw = decode_hex_id(&id).unwrap();
         let signed = build_register_msg(&id_raw, port, [8, 8, 8, 8], &pubkey, ts);
-        register(
-            State(state.clone()),
-            ConnectInfo("8.8.8.8:1000".parse().unwrap()),
+        register_presence(
+            state.clone(),
+            "8.8.8.8:1000".parse().unwrap(),
             HeaderMap::new(),
-            Json(RegisterRequest {
+            RegisterRequest {
                 id,
                 port,
                 ip: Some("8.8.8.8".to_string()),
                 pubkey: hex::encode(pubkey),
                 ts,
                 sig: hex::encode(key.sign(&signed).to_bytes()),
-            }),
+                instance: instance.map(str::to_string),
+            },
         )
         .await
+    }
+
+    /// Two instances taking turns are two devices; a new instance alone,
+    /// as after a restart, is not.
+    #[tokio::test]
+    async fn register_says_when_one_identity_runs_twice() {
+        let state = test_state();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x72; 32]);
+        let ts = now_unix_secs();
+        assert_eq!(send_register_as(&state, &key, 4662, ts, Some("aa")).await, Ok(false), "a first one");
+        assert_eq!(send_register_as(&state, &key, 4662, ts, Some("aa")).await, Ok(false), "and its heartbeat");
+        assert_eq!(
+            send_register_as(&state, &key, 4662, ts, Some("bb")).await,
+            Ok(false),
+            "a restart's new instance, not yet seen to alternate"
+        );
+        assert_eq!(
+            send_register_as(&state, &key, 4662, ts, Some("bb")).await,
+            Ok(false),
+            "the old instance has gone quiet"
+        );
+        assert_eq!(
+            send_register_as(&state, &key, 4662, ts, Some("aa")).await,
+            Ok(true),
+            "the old one is back after the new one registered: two at once"
+        );
+        assert_eq!(send_register_as(&state, &key, 4662, ts, Some("bb")).await, Ok(true), "both are told");
+        assert_eq!(send_register_as(&state, &key, 4662, ts, None).await, Ok(false), "an older client is never");
+        assert_eq!(
+            send_register_as(&state, &key, 4662, ts, Some("not hex!")).await,
+            Ok(false),
+            "a token that is not one is ignored"
+        );
+    }
+
+    #[test]
+    fn presence_instances_stay_bounded() {
+        let mut instances = Vec::new();
+        let now = Instant::now();
+        for (i, at) in (0..10u64).map(|i| (i, now + Duration::from_secs(i))) {
+            note_presence_instance(&mut instances, &format!("{i:02x}"), at);
+        }
+        assert_eq!(instances.len(), MAX_PRESENCE_INSTANCES);
+        assert!(instances.iter().any(|(id, _)| id == "09"), "the newest is kept");
     }
 
     async fn send_unregister(state: &AppState, key: &ed25519_dalek::SigningKey, ts: i64) -> StatusCode {

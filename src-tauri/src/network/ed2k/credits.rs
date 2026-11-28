@@ -527,6 +527,14 @@ impl CreditFlushKeys {
     }
 }
 
+/// Whether `user_hash` names no one: the all-zero hash some clients send in
+/// their Hello. Every such peer would share one record, so the first one's
+/// key would be checked against the next one's signature and their credit
+/// pooled; it gets no record, no SecureIdent and no credit.
+fn names_no_one(user_hash: &[u8; 16]) -> bool {
+    *user_hash == [0u8; 16]
+}
+
 impl CreditManager {
     pub fn new() -> Self {
         Self {
@@ -853,6 +861,7 @@ impl CreditManager {
     }
 
     pub fn get_or_create(&mut self, user_hash: [u8; 16]) -> &mut CreditRecord {
+        debug_assert!(!names_no_one(&user_hash), "the all-zero user hash gets no credit record");
         // Every mutating credit operation (set_public_key, set_ident_state,
         // check_identity_ip, add_uploaded, add_downloaded) routes through
         // here, so this is the single place to keep `last_seen` honest.
@@ -942,6 +951,12 @@ impl CreditManager {
     /// future, stamped while the clock was wrong, is pulled back to now, or
     /// the record would never age out or be evicted.
     pub fn insert_loaded_credit(&mut self, mut record: CreditRecord) {
+        // Written by builds before 1.8.2, pooling every peer that sends no
+        // user hash; dropped, and its saved row with it.
+        if names_no_one(&record.user_hash) {
+            self.mark_credit_unsaved(record.user_hash);
+            return;
+        }
         let mut rewritten = false;
         let now = chrono::Utc::now().timestamp();
         if record.last_seen > now {
@@ -1055,7 +1070,7 @@ impl CreditManager {
     /// `current_ip` is the peer's live IPv4 as a big-endian `u32` (`0` when
     /// unknown), judged like eMule's `AddUploaded(bytes, dwForIP)`.
     pub fn add_uploaded(&mut self, user_hash: [u8; 16], current_ip: u32, bytes: u64) -> bool {
-        if !self.credit_accepted(&user_hash, current_ip) {
+        if names_no_one(&user_hash) || !self.credit_accepted(&user_hash, current_ip) {
             return false;
         }
         let record = self.get_or_create(user_hash);
@@ -1066,7 +1081,7 @@ impl CreditManager {
 
     /// `current_ip` as for [`Self::add_uploaded`]; see [`Self::ident_ip_of`].
     pub fn add_downloaded(&mut self, user_hash: [u8; 16], current_ip: u32, bytes: u64) -> bool {
-        if !self.credit_accepted(&user_hash, current_ip) {
+        if names_no_one(&user_hash) || !self.credit_accepted(&user_hash, current_ip) {
             return false;
         }
         let record = self.get_or_create(user_hash);
@@ -1153,6 +1168,9 @@ impl CreditManager {
     /// A proof from no known address (`current_ip == 0`, e.g. a relayed
     /// session) keeps the pin it has rather than clearing it.
     pub fn check_identity_ip(&mut self, user_hash: [u8; 16], current_ip: u32) {
+        if names_no_one(&user_hash) {
+            return;
+        }
         let record = self.get_or_create(user_hash);
         if record.ident_state == IdentState::Verified && current_ip != 0 {
             record.ident_ip = current_ip;
@@ -1265,7 +1283,7 @@ impl CreditManager {
         if !self.crypto_available {
             return None;
         }
-        if peer_level == 0 {
+        if peer_level == 0 || names_no_one(user_hash) {
             return None;
         }
         match self.credits.get(user_hash) {
@@ -1308,6 +1326,9 @@ impl CreditManager {
         challenge_ip: u32,
         challenge_ip_kind: Option<u8>,
     ) -> Vec<u8> {
+        if names_no_one(peer_user_hash) {
+            return Vec::new();
+        }
         let record = match self.credits.get(peer_user_hash) {
             Some(r) if !r.public_key.is_empty() => r,
             _ => return Vec::new(),
@@ -1354,6 +1375,9 @@ impl CreditManager {
         local_ip_for_remoteclient: u32,
         signature: &[u8],
     ) -> bool {
+        if names_no_one(user_hash) {
+            return false;
+        }
         let record = match self.credits.get(user_hash) {
             Some(r) if !r.public_key.is_empty() => r,
             _ => return false,
@@ -1388,7 +1412,7 @@ impl CreditManager {
     #[must_use = "a refused key means this peer is not the identity it claims; \
                   callers that go on to trust it are the bug this return exists to catch"]
     pub fn set_public_key(&mut self, user_hash: [u8; 16], key: Vec<u8>) -> bool {
-        if key.is_empty() {
+        if key.is_empty() || names_no_one(&user_hash) {
             return false;
         }
         if key.len() > 4096 {
@@ -1792,6 +1816,9 @@ impl CreditManager {
     }
 
     pub fn set_ident_state(&mut self, user_hash: [u8; 16], state: IdentState) {
+        if names_no_one(&user_hash) {
+            return;
+        }
         let record = self.get_or_create(user_hash);
         // eMule Verified(): on first-time crypto verification, reset pre-existing
         // credits to prevent credit theft via identity spoofing before crypto
@@ -2632,6 +2659,38 @@ mod tests {
     /// hash and a junk key locked the victim out of credit for good. As in
     /// eMule, an unproven key is only a claim: the real one replaces it, a
     /// failed challenge discards it, and none of it reaches disk.
+    /// Peers that send the all-zero user hash name no one, so they share no
+    /// record: none is challenged or signed for, none binds a key or a
+    /// verdict, none accrues credit, and one an older build saved is dropped.
+    #[test]
+    fn the_all_zero_user_hash_gets_no_record() {
+        let mut cm = CreditManager::new();
+        cm.crypto_available = true;
+        let nobody = [0u8; 16];
+        assert_eq!(cm.secident_request_state(&nobody, 0x0A00_0001, 3), None, "not challenged");
+        assert!(!cm.set_public_key(nobody, vec![0xAAu8; 64]), "no key is bound to it");
+        cm.set_ident_state(nobody, IdentState::Verified);
+        cm.check_identity_ip(nobody, 0x0A00_0001);
+        assert!(!cm.add_uploaded(nobody, 0x0A00_0001, 1024));
+        assert!(!cm.add_downloaded(nobody, 0x0A00_0001, 1024));
+        assert!(cm.create_signature_for_peer(&nobody, 7, 0, None).is_empty(), "nothing is signed for it");
+        assert!(!cm.verify_signature(&nobody, 7, None, 0x0A00_0001, 0, &[1, 2, 3]));
+        assert!(cm.get_record(&nobody).is_none(), "and it never got a record");
+
+        // A full sync rewrites the table from memory; past one, a flush
+        // writes only the keys it is given, so the dropped row must be one.
+        let synced = cm.begin_flush();
+        cm.finish_flush(&synced);
+        let mut saved = CreditRecord::new(nobody);
+        saved.downloaded = 5 * 1_048_576;
+        saved.public_key = vec![0xCCu8; 64];
+        saved.crypto_verified_once = true;
+        cm.insert_loaded_credit(saved);
+        assert!(cm.get_record(&nobody).is_none(), "one an older build saved is dropped");
+        let flush = cm.begin_flush();
+        assert!(!flush.full_sync && flush.credit_keys.contains(&nobody), "and the next flush deletes its row");
+    }
+
     #[test]
     fn an_unproven_public_key_never_locks_the_real_peer_out() {
         let mut cm = CreditManager::new();
@@ -3562,7 +3621,8 @@ mod tests {
     #[test]
     fn credits_map_is_bounded() {
         let mut cm = CreditManager::new();
-        for i in 0..(MAX_CREDIT_RECORDS as u64 + 50) {
+        // From 1: the all-zero hash names no one and gets no record.
+        for i in 1..=(MAX_CREDIT_RECORDS as u64 + 50) {
             let mut h = [0u8; 16];
             h[..8].copy_from_slice(&i.to_le_bytes());
             cm.get_or_create(h);

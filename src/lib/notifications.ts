@@ -209,7 +209,7 @@ export async function notify(
   recordSignature(signature, now);
 
   if (isServer) {
-    showInBrowser(trimmedTitle, body);
+    showInBrowser(trimmedTitle, body, signature);
     return;
   }
   try {
@@ -256,10 +256,16 @@ export async function askForBrowserNotifications(): Promise<BrowserNotificationS
 }
 
 /** The browser's notification, cut to lengths a notification can show, as
- *  the desktop's backend cuts them. Clicking it brings the page forward. */
-function showInBrowser(title: string, body: string): void {
+ *  the desktop's backend cuts them. Clicking it brings the page forward.
+ *  Tagged with `signature`: every open tab gets the same event, and the
+ *  browser shows one notification per tag rather than one per tab. */
+function showInBrowser(title: string, body: string, signature: string): void {
   try {
-    const shown = new Notification(title.slice(0, 120), { body: body.slice(0, 300), icon: '/icon.png' });
+    const shown = new Notification(title.slice(0, 120), {
+      body: body.slice(0, 300),
+      icon: '/icon.png',
+      tag: signature.slice(0, 512),
+    });
     shown.onclick = () => {
       window.focus();
       shown.close();

@@ -32,12 +32,20 @@ async function readSessionPatiently(): Promise<ServerSession> {
  * layout's `onMount` consumes one-shot startup notices a reload would lose.
  * Nothing has mounted while this runs, so reloading costs nothing.
  */
-export async function load(): Promise<{ serverLogin?: ServerSession } | undefined> {
+export async function load(): Promise<{ serverLogin?: ServerSession; serverUnreachable?: true } | undefined> {
   if (!browser || isChatWindow()) return;
   if (isServer) {
     // Signed out, the page is the login and nothing else: every command
     // would be refused.
-    const session = await readSessionPatiently();
+    let session: ServerSession;
+    try {
+      session = await readSessionPatiently();
+    } catch (e) {
+      // Thrown from here, a root layout's load shows SvelteKit's own error
+      // page, in English and with nothing to press; the layout says it instead.
+      console.error('emberd did not answer the session check:', e);
+      return { serverUnreachable: true };
+    }
     if (!session.authenticated) return { serverLogin: session };
     markSignedIn();
   }

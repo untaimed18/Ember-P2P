@@ -1647,6 +1647,8 @@ pub struct FeedActivity {
     pub unreachable: bool,
     /// Its newest head names a list larger than Ember takes.
     pub too_large: bool,
+    /// Its publisher's newest head is of a version only a newer Ember reads.
+    pub needs_newer: bool,
     /// A fetch of its list is running.
     pub fetching: Option<FetchActivity>,
     /// When the next fetch of its list may start, after one gave up; 0 if
@@ -1681,6 +1683,7 @@ fn activity_of(feed: &FollowedFeed) -> FeedActivity {
         looking: looking().lock().contains(&key),
         unreachable: missed_lookups().lock().contains_key(&key),
         too_large: too_large().lock().contains(&key),
+        needs_newer: needs_newer().lock().contains(&key),
         fetching,
         retry_at: gave_up().lock().get(&key).map_or(0, |at| at + FETCH_RETRY_SECS),
         unsourced: unsourced().lock().contains(&key),
@@ -2897,15 +2900,164 @@ async fn feed_item_file(state: &AppState, publisher: &str, salt: &str, ed2k: &st
     .map_err(|e| coded_ctx("feeds_task_error", "Task error", e))?
 }
 
+/// What a feed downloaded into its own folder in any download folder: each
+/// file of `items`, those Ember downloaded for it, there by its name and
+/// size, verified as [`feed_item_file`]
+/// verifies one, as spelled and as resolved. The user's own downloads of the
+/// same files, and the Library's copies elsewhere, are never among them.
+/// Blocking. `recorded` are where the feed's finished downloads say they
+/// landed, which finds one saved under another name, as the second of two
+/// items of one name is, or one the publisher has since renamed; each is
+/// held to the same folder.
+fn feed_files_to_delete(
+    folders: &DownloadFolders,
+    folder: &str,
+    items: &[FeedItem],
+    recorded: &[PathBuf],
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if folder.is_empty() {
+        return found;
+    }
+    let roots = folders.roots();
+    // Resolved, the file must still sit directly in `Feeds/<folder>`: one
+    // reached through a link out of it is not this feed's.
+    let in_folder = |resolved: &Path| {
+        use crate::security::filesystem::is_landing_dir;
+        let parent = resolved.parent();
+        parent.is_some_and(|dir| is_landing_dir(dir, folder))
+            && parent.and_then(Path::parent).is_some_and(|dir| is_landing_dir(dir, crate::sharing::feed_downloads::FEEDS_DIR))
+    };
+    // Each candidate with the size it must have, if one is known.
+    let mut candidates: Vec<(PathBuf, Option<u64>)> = Vec::new();
+    for root in std::iter::once(&folders.current).chain(&folders.previous) {
+        let dir = crate::sharing::feed_downloads::folder_dir(root, folder);
+        for item in items {
+            let name = crate::security::sanitize_filename(&item.name);
+            let tagged = crate::sharing::name_tag::completed_download_name(&name);
+            let size = u64::try_from(item.size).unwrap_or(u64::MAX);
+            candidates.extend([&name, &tagged].into_iter().map(|name| (dir.join(name), Some(size))));
+        }
+    }
+    candidates.extend(recorded.iter().map(|path| (path.clone(), None)));
+    for (path, size) in candidates {
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && size.is_none_or(|size| meta.len() == size)) {
+            continue;
+        }
+        let Ok(resolved) = crate::security::filesystem::verify_recorded_file_nested(
+            &path,
+            &roots,
+            crate::sharing::feed_downloads::FEEDS_DIR,
+            1,
+        ) else {
+            continue;
+        };
+        if in_folder(&resolved) && !found.iter().any(|(_, at)| *at == resolved) {
+            found.push((path, resolved));
+        }
+    }
+    found
+}
+
+/// Delete what [`feed_files_to_delete`] finds the Library's way: to the Recycle
+/// Bin unless the user chose to delete for good, and out of the Library when
+/// it is there. Each feed folder left empty goes too. How many were deleted
+/// and how many were kept, as when the user declined deleting one for good,
+/// which stops the rest.
+async fn delete_feed_folder_files(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    folder: String,
+    items: Vec<FeedItem>,
+) -> (usize, usize) {
+    let (folders, permanently) = {
+        let config = state.config.read().await;
+        (config.settings.download_folders(), config.settings.delete_permanently)
+    };
+    let roots = folders.roots();
+    // Where this feed's finished downloads landed, by their own record.
+    let recorded: Vec<PathBuf> = {
+        let manager = state.transfer_manager.read().await;
+        manager
+            .completed
+            .iter()
+            .filter(|t| crate::sharing::feed_downloads::folder_of(&t.id).as_deref() == Some(folder.as_str()))
+            .filter_map(|t| t.completed_path.as_deref().filter(|path| !path.is_empty()).map(PathBuf::from))
+            .collect()
+    };
+    let (scan_folders, scan_folder) = (folders.clone(), folder.clone());
+    let files = match tokio::task::spawn_blocking(move || {
+        feed_files_to_delete(&scan_folders, &scan_folder, &items, &recorded)
+    })
+    .await
+    {
+        Ok(files) => files,
+        Err(e) => {
+            tracing::warn!("Unfollow: could not look for the feed's files to delete: {e}");
+            Vec::new()
+        }
+    };
+    let total = files.len();
+    let mut deleted = 0usize;
+    for (spelled, resolved) in files {
+        let mut indexed = None;
+        for path in [&spelled, &resolved] {
+            let path = path.to_string_lossy().into_owned();
+            if crate::commands::sharing::indexed_library_entry(state, &path).await.is_some() {
+                indexed = Some(path);
+                break;
+            }
+        }
+        let result = match indexed {
+            Some(path) => crate::commands::sharing::delete_indexed_library_file(app, state, &path).await.map(|_| ()),
+            None => {
+                let at = resolved.clone();
+                match tokio::task::spawn_blocking(move || crate::security::filesystem::object_identity(&at)).await {
+                    Ok(Ok(identity)) => {
+                        crate::commands::sharing::recycle_library_file(app, &resolved, &roots, &identity, permanently)
+                            .await
+                    }
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        match result {
+            Ok(()) => deleted += 1,
+            Err(e) if crate::commands::sharing::delete_was_declined(&e) => break,
+            Err(e) => tracing::warn!("Unfollow: could not delete {}: {e}", spelled.display()),
+        }
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for root in std::iter::once(&folders.current).chain(&folders.previous) {
+            // Only an empty folder is removed.
+            let _ = std::fs::remove_dir(crate::sharing::feed_downloads::folder_dir(root, &folder));
+        }
+    })
+    .await;
+    (deleted, total - deleted)
+}
+
+/// What unfollowing a feed did with its downloaded files, when asked to
+/// delete them.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UnfollowResult {
+    pub deleted: usize,
+    /// Found and not deleted: declined, or refused by the filesystem.
+    pub kept: usize,
+}
+
 /// Stop following a feed: its list stops being served and is deleted, and
-/// its items are forgotten. Downloaded files stay.
+/// its items are forgotten. Downloaded files stay unless `delete_files`,
+/// when those in the feed's own folder go too.
 #[ember_macros::command]
 pub async fn unfollow_feed(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     publisher: String,
     salt: String,
-) -> Result<(), String> {
+    delete_files: Option<bool>,
+) -> Result<UnfollowResult, String> {
     let (publisher, salt) = (hex::encode(hex_publisher(&publisher)?), hex::encode(hex_salt(&salt)?));
     let followed = followed_lock().lock().await;
     for id in fetches_for(&publisher, &salt) {
@@ -2917,11 +3069,16 @@ pub async fn unfollow_feed(
     gave_up().lock().remove(&key);
     unsourced().lock().remove(&key);
     too_large().lock().remove(&key);
+    needs_newer().lock().remove(&key);
     listing_fallbacks().lock().remove(&key);
+    // Its last reach of the publisher, which would hold a follow again off
+    // reaching it for the rest of the cooldown.
+    reaching().lock().1.remove(&key);
     let dir = feeds_dir(&app);
     let db = state.db.clone();
     let (key_pub, key_salt) = (publisher.clone(), salt.clone());
-    let (released, folder, shared, sharing) = blocking(
+    let delete_files = delete_files.unwrap_or(false);
+    let (released, folder, shared, sharing, items) = blocking(
         move || {
             let mut released = None;
             let mut folder = String::new();
@@ -2933,9 +3090,21 @@ pub async fn unfollow_feed(
                 folder = feed.folder;
                 shared = feed.share_files;
             }
+            // Read before they are forgotten: what the files Ember downloaded
+            // for the feed are named. One never started here is left alone,
+            // whatever file of its name and size is in the folder.
+            let items: Vec<FeedItem> = if delete_files {
+                db.feed_followed_items(&key_pub, &key_salt)?
+                    .into_iter()
+                    .filter(|row| row.downloaded)
+                    .map(|row| row.item)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             remove_followed_files(&dir, &key_pub, &key_salt, None);
             db.feed_unfollow(&key_pub, &key_salt)?;
-            Ok((released, folder, shared, db.feed_sharing_folders()?))
+            Ok((released, folder, shared, db.feed_sharing_folders()?, items))
         },
         "feeds_failed",
         "Could not unfollow the feed",
@@ -2965,8 +3134,14 @@ pub async fn unfollow_feed(
             }
         }
     }
+    let mut result = UnfollowResult::default();
+    if delete_files && !folder.is_empty() {
+        let (deleted, kept) = delete_feed_folder_files(&app, &state, folder, items).await;
+        tracing::info!("Unfollow: deleted {deleted} of the feed's files, kept {kept}");
+        result = UnfollowResult { deleted, kept };
+    }
     let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": publisher, "salt": salt }));
-    Ok(())
+    Ok(result)
 }
 
 // ── Heads and lists ────────────────────────────────────────────────────────
@@ -2990,6 +3165,8 @@ pub enum LookupOutcome {
     /// The head found, or the one held, is a tombstone: its publisher
     /// deleted it.
     Deleted,
+    /// Its publisher's newest head is of a version only a newer Ember reads.
+    NeedsNewer,
 }
 
 /// Look up a followed feed's head and take up a newer one, starting the
@@ -3005,13 +3182,21 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
     }
     let key = feed_key(&publisher_key, &salt_bytes);
     let looked = LookedAt(looking_at.clone());
-    let deleted = held_deleted(state, publisher, salt).await;
+    let (deleted, held_sequence) = held_head(state, publisher, salt).await;
     let found = crate::commands::channels::find_raw_keys_counted(state, vec![key], LOOKUP_TIMEOUT_MS)
         .await
         .ok()
         .flatten();
     let (blobs, mut responded) = found.unwrap_or_default();
     let mut best = newest_head(&blobs, &publisher_key, &salt_bytes);
+    let later = newest_later_version_head(&blobs, &publisher_key, &salt_bytes);
+    // The feed's listing in a version only a later build reads, found by the
+    // fallback below when nothing readable is.
+    let mut later_listed = false;
+    // Whether the listing was read this time. Only it says whether a feed
+    // gone from its own key is too large or needs a newer Ember, so a lookup
+    // between two reads of it leaves what the last one said.
+    let mut listing_read = false;
     let now = chrono::Utc::now().timestamp();
     // A listed feed's listing carries its head, signed alike, and lives
     // under another key: found there when its own key's storers are gone.
@@ -3024,14 +3209,25 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
             .ok()
             .flatten();
         if let Some((blobs, shard_responded)) = listed {
+            listing_read = shard_responded > 0;
             responded = responded.max(shard_responded);
             best = newest_listed_head(&blobs, &publisher_key, &salt_bytes);
+            later_listed = best.is_none() && listed_in_later_version(&blobs, &publisher_key, &salt_bytes);
             if best.is_some() {
                 tracing::info!("feed {salt}: its head was not at its key; taken from its Discover listing");
             }
         }
     }
     let too_large = best.as_ref().is_some_and(|head| head.list_size > MAX_LIST_BYTES);
+    // A later listing says no sequence this build can read, so it counts
+    // only where nothing readable was found.
+    let newer = later_listed
+        || later.is_some_and(|sequence| {
+            sequence > held_sequence && best.as_ref().is_none_or(|head| sequence > head.sequence)
+        });
+    if newer {
+        tracing::info!("feed {salt}: its newest head is of a version only a newer Ember reads");
+    }
     {
         // Unfollowed while the lookup was out: what it found is noted for
         // nobody, and would be kept until the app closes. Under the lock, so
@@ -3049,20 +3245,23 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
         } else {
             missed_lookups().lock().insert(looking_at.clone(), now);
         }
-        if best.is_some() || responded > 0 {
+        let settled = best.is_some() || later.is_some() || listing_read || deleted;
+        if responded > 0 && settled {
             set_too_large(&looking_at, too_large);
+            set_needs_newer(&looking_at, newer);
         }
     }
+    let newer = newer || needs_newer().lock().contains(&looking_at);
     if responded > 0 {
         let db = state.db.clone();
         let (key_pub, key_salt) = looking_at.clone();
         let _ = tokio::task::spawn_blocking(move || db.feed_checked(&key_pub, &key_salt, now)).await;
     }
     drop(looked);
-    if best.is_some() {
+    if best.is_some() || later.is_some() || later_listed {
         note_seen(state, publisher, salt, now).await;
     }
-    match best {
+    let outcome = match best {
         Some(_) if too_large => {
             tracing::info!("feed {salt}: its list is larger than {MAX_LIST_BYTES} bytes; not fetched");
             LookupOutcome::TooLarge
@@ -3081,17 +3280,22 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
         None if responded == 0 => LookupOutcome::Unreachable,
         None if deleted => LookupOutcome::Deleted,
         None => LookupOutcome::NotFound,
+    };
+    match outcome {
+        LookupOutcome::Unchanged | LookupOutcome::NotFound if newer => LookupOutcome::NeedsNewer,
+        outcome => outcome,
     }
 }
 
 /// Whether the head held for the feed is a tombstone. A read that fails
-/// counts as not: the lookup then goes on as for any feed.
-async fn held_deleted(state: &AppState, publisher: &str, salt: &str) -> bool {
+/// counts as not: the lookup then goes on as for any feed. With the held
+/// head's sequence, 0 when there is none or the read fails.
+async fn held_head(state: &AppState, publisher: &str, salt: &str) -> (bool, u64) {
     let (db, publisher, salt) = (state.db.clone(), publisher.to_string(), salt.to_string());
-    matches!(
-        tokio::task::spawn_blocking(move || db.feed_followed(&publisher, &salt)).await,
-        Ok(Ok(Some(feed))) if feed.deleted
-    )
+    match tokio::task::spawn_blocking(move || db.feed_followed(&publisher, &salt)).await {
+        Ok(Ok(Some(feed))) => (feed.deleted, u64::try_from(feed.sequence).unwrap_or(0)),
+        _ => (false, 0),
+    }
 }
 
 /// Whether the feed is still followed. A read that fails counts as
@@ -3118,6 +3322,23 @@ fn too_large() -> &'static parking_lot::Mutex<std::collections::HashSet<(String,
 
 fn set_too_large(key: &(String, String), is: bool) {
     let mut set = too_large().lock();
+    if is {
+        set.insert(key.clone());
+    } else {
+        set.remove(key);
+    }
+}
+
+/// Feeds whose publisher's newest head is of a version only a newer Ember
+/// reads.
+fn needs_newer() -> &'static parking_lot::Mutex<std::collections::HashSet<(String, String)>> {
+    static NEEDS_NEWER: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<(String, String)>>> =
+        std::sync::OnceLock::new();
+    NEEDS_NEWER.get_or_init(Default::default)
+}
+
+fn set_needs_newer(key: &(String, String), is: bool) {
+    let mut set = needs_newer().lock();
     if is {
         set.insert(key.clone());
     } else {
@@ -3217,7 +3438,11 @@ async fn on_pushed_head(app: &crate::host::AppHandle, state: &AppState, from: [u
     let key = (publisher, salt);
     let take = gate_pushed_head(&mut push_gates().lock(), key.clone(), head, Instant::now());
     if let Some(head) = take {
-        take_head(app, state, &key.0, &key.1, head).await;
+        // A head the friend's build wrote in a version this one reads, newer
+        // than any held: a newer Ember is not what it needs.
+        if take_head(app, state, &key.0, &key.1, head).await {
+            set_needs_newer(&key, false);
+        }
     }
 }
 
@@ -3370,6 +3595,31 @@ fn best_head(blobs: &[Vec<u8>], publisher: &[u8; 32], salt: &FeedSalt) -> Option
 /// any size: a lookup says when it is too large rather than taking an older.
 fn newest_head(blobs: &[Vec<u8>], publisher: &[u8; 32], salt: &FeedSalt) -> Option<FeedHead> {
     heads(blobs, publisher, salt).max_by_key(|head| head.sequence)
+}
+
+/// The sequence of the newest head among `blobs` its publisher signed in a
+/// version only a later build reads.
+fn newest_later_version_head(blobs: &[Vec<u8>], publisher: &[u8; 32], salt: &FeedSalt) -> Option<u64> {
+    blobs
+        .iter()
+        .filter_map(|blob| SignedRecord::from_value_blob(blob))
+        .filter(|record| record.publisher_key == *publisher && record.feed_store_ok())
+        .filter_map(|record| record.feed_head_of_later_version(salt))
+        .max()
+}
+
+/// Whether `blobs`, an index shard's, hold a listing of the feed `salt` its
+/// publisher signed in a version only a later build reads.
+fn listed_in_later_version(blobs: &[Vec<u8>], publisher: &[u8; 32], salt: &FeedSalt) -> bool {
+    blobs
+        .iter()
+        .filter_map(|blob| SignedRecord::from_value_blob(blob))
+        .any(|record| {
+            record.publisher_key == *publisher
+                && record.file_hash == *salt
+                && record.feed_listing_store_ok()
+                && record.feed_listing_of_later_version()
+        })
 }
 
 fn heads<'a>(blobs: &'a [Vec<u8>], publisher: &'a [u8; 32], salt: &'a FeedSalt) -> impl Iterator<Item = FeedHead> + 'a {
@@ -4995,7 +5245,9 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
     // Heads friends pushed while their feeds' gates were shut.
     let due = due_pushed_heads(&mut push_gates().lock(), Instant::now());
     for ((publisher, salt), head) in due {
-        take_head(app, state, &publisher, &salt, head).await;
+        if take_head(app, state, &publisher, &salt, head).await {
+            set_needs_newer(&(publisher.clone(), salt.clone()), false);
+        }
     }
     // Followed feeds: a list owed, or a lookup due, the longest unchecked
     // first.
@@ -5798,6 +6050,85 @@ mod tests {
         assert_eq!(gone.into_iter().collect::<Vec<_>>(), vec!["bb".to_string()]);
         assert!(feed_folder_files(&folders, "", &[]).0.is_empty(), "no folder yet");
         assert_eq!(file_name_key("A.flac") == file_name_key("a.flac"), cfg!(any(windows, target_os = "macos")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A head or listing of the feed in a version only a later build reads is
+    /// found for its lookup to say a newer Ember is needed: only the feed's
+    /// own, signed by its publisher.
+    #[test]
+    fn a_later_version_of_the_feed_is_found_for_its_lookup() {
+        use crate::network::ember::crypto::{sign, signing_key_from_bytes};
+        let me = signing_key_from_bytes(&[4u8; 32]);
+        let stranger = signing_key_from_bytes(&[5u8; 32]).verifying_key().to_bytes();
+        let (pk, salt, other_salt) = (me.verifying_key().to_bytes(), [6u8; 16], [7u8; 16]);
+        let blob = |record: &SignedRecord| [record.data.clone(), record.signature.to_vec()].concat();
+        // The record with the byte `at` into its trailer one higher, signed again.
+        let raised = |record: &SignedRecord, at: usize| {
+            let mut data = record.data.clone();
+            let name_len = usize::from(u16::from_le_bytes([data[113], data[114]]));
+            data[115 + name_len + 3 + at] += 1;
+            let signature = sign(&me, &data);
+            [data, signature.to_vec()].concat()
+        };
+
+        let head = SignedRecord::feed_head_record(&salt, &pushed(9), &me, 1).unwrap();
+        assert_eq!(newest_later_version_head(&[blob(&head)], &pk, &salt), None, "one this build reads");
+        let later = raised(&head, 0);
+        assert_eq!(newest_later_version_head(&[blob(&head), later.clone()], &pk, &salt), Some(pushed(9).sequence));
+        assert_eq!(newest_later_version_head(std::slice::from_ref(&later), &stranger, &salt), None, "not its publisher's");
+        assert_eq!(newest_later_version_head(&[later], &pk, &other_salt), None, "another feed's");
+
+        let listing = SignedRecord::feed_listing_record(&salt, &pushed(9), false, &me, 1).unwrap();
+        assert!(!listed_in_later_version(&[blob(&listing)], &pk, &salt), "one this build reads");
+        let later_listing = raised(&listing, 1);
+        assert!(listed_in_later_version(std::slice::from_ref(&later_listing), &pk, &salt));
+        assert!(!listed_in_later_version(std::slice::from_ref(&later_listing), &stranger, &salt), "not its publisher's");
+        assert!(!listed_in_later_version(&[later_listing], &pk, &other_salt), "another feed's");
+    }
+
+    /// What unfollowing deletes is only this feed's files in its own folder,
+    /// by name and size, under any download folder: not another feed's
+    /// folder, not a file of another size, not one the feed does not list.
+    #[test]
+    fn unfollowing_deletes_only_the_feeds_own_files_in_its_folder() {
+        let base = std::env::temp_dir().join(format!("ember-feed-delete-{}-{}", std::process::id(), rand::random::<u64>()));
+        let (current, previous) = (base.join("now"), base.join("before"));
+        let put = |root: &Path, folder: &str, name: &str, bytes: &[u8]| {
+            let dir = crate::sharing::feed_downloads::folder_dir(root, folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), bytes).unwrap();
+        };
+        put(&current, "Mixes", "One.flac", b"abc");
+        put(&previous, "Mixes", "Two.flac", b"abcdef");
+        put(&current, "Mixes", "Mine.txt", b"the user's own");
+        put(&current, "Mixes", "Three.flac", b"not the size listed");
+        put(&current, "Other", "One.flac", b"abc");
+        let folders = DownloadFolders { current: current.clone(), previous: vec![previous.clone()] };
+        let listed = |name: &str, size: i64| FeedItem { size, ..item(name, 0) };
+        let items = [listed("One.flac", 3), listed("Two.flac", 6), listed("Three.flac", 3), listed("Gone.flac", 1)];
+
+        // Saved under another name, as the second of two items of one name
+        // is; and a record naming another feed's folder.
+        put(&current, "Mixes", "One (1).flac", b"another");
+        let mixes = crate::sharing::feed_downloads::folder_dir(&current, "Mixes");
+        let other = crate::sharing::feed_downloads::folder_dir(&current, "Other");
+        let recorded = [mixes.join("One (1).flac"), other.join("One.flac"), mixes.join("Gone.flac")];
+        let mut found: Vec<String> = feed_files_to_delete(&folders, "Mixes", &items, &recorded)
+            .into_iter()
+            .map(|(spelled, _)| spelled.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                "before/Feeds/Mixes/Two.flac".to_string(),
+                "now/Feeds/Mixes/One (1).flac".to_string(),
+                "now/Feeds/Mixes/One.flac".to_string(),
+            ]
+        );
+        assert!(feed_files_to_delete(&folders, "", &items, &recorded).is_empty(), "no folder yet");
+        assert!(feed_files_to_delete(&folders, "Absent", &items, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -18,7 +18,8 @@ data_dir = "/var/lib/emberd/data"
 
 [web]
 # Where the web interface listens (EMBERD_LISTEN). The default,
-# 127.0.0.1:4711, is this computer only. To use it from other computers, listen
+# 127.0.0.1:4711, is reachable only from this machine. To use it from other
+# devices, listen
 # on the network ("0.0.0.0:4711") and either give it a certificate below or put
 # it behind a reverse proxy that serves HTTPS: over plain HTTP the password and
 # everything on the page travel unencrypted.

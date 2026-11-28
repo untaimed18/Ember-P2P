@@ -1804,6 +1804,12 @@ pub async fn delete_owned_channel(
 /// [`confirm_room_deleted_elsewhere`], where it already had.
 async fn retire_deleted_room(state: &AppState, owned: &OwnedChannel) -> Result<(), String> {
     let channel_id = owned.row.channel_id.clone();
+    // As leaving does: a library open to the room closes, said while we are
+    // still in the room to say it. Before the lock below, which this waits on
+    // the network loop without needing.
+    if owned.row.in_room_now() {
+        super::room_library::close_for_leave(state, &channel_id).await;
+    }
     // Every moderation command holds this from its load to its commit, so
     // taking it here lets one already past its check finish before the purge,
     // instead of signing a fresh record for the room straight after it. Taken
@@ -1812,13 +1818,17 @@ async fn retire_deleted_room(state: &AppState, owned: &OwnedChannel) -> Result<(
     // Best effort on the mesh, ahead of the purge that takes the key it is
     // sealed with. The DHT notice the tombstone leaves owed is the one that
     // is retried until it lands.
+    // Queued with room to wait for, not dropped on a full queue: it is the
+    // only word the members online now get.
     if owned.row.in_room_now() {
-        let _ = state
-            .network_tx
-            .try_send(NetworkCommand::AnnounceChannelPresence {
+        let _ = crate::commands::errors::bounded_send(
+            &state.network_tx,
+            NetworkCommand::AnnounceChannelPresence {
                 channel_id: owned.channel_id,
                 departed: true,
-            });
+            },
+        )
+        .await;
     }
     let db = state.db.clone();
     let id = channel_id.clone();
@@ -2702,7 +2712,7 @@ pub async fn send_channel_message(
     let row = tokio::task::spawn_blocking(move || db.get_channel(&id_check))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("channels_send_failed", "Failed to send", e))?
+        .map_err(|e| coded_ctx("channels_send_failed", "Could not send", e))?
         .ok_or_else(|| coded("channels_not_found", "Channel not found"))?;
     if !row.in_room_now() {
         return Err(coded(
@@ -2750,7 +2760,7 @@ pub async fn send_channel_message(
             tokio::task::spawn_blocking(move || db_last.last_sent_channel_message_at(&id_last))
                 .await
                 .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-                .map_err(|e| coded_ctx("channels_send_failed", "Failed to send", e))?;
+                .map_err(|e| coded_ctx("channels_send_failed", "Could not send", e))?;
         // A stamp ahead of the clock is not evidence of a recent send, it is a
         // clock that has moved backwards under us — an NTP correction, or a
         // device that booted with a bad RTC. Clamping it to now reads that as
@@ -2871,7 +2881,7 @@ pub async fn send_channel_message(
     })?
     .map_err(|e| {
         refund_local_send(&channel_id);
-        coded_ctx("channels_send_failed", "Failed to send", e)
+        coded_ctx("channels_send_failed", "Could not send", e)
     })?;
 
     if let Err(e) = state
@@ -2931,7 +2941,7 @@ pub async fn mark_channel_messages_read(
     tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&channel_id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("channels_read_failed", "Failed to mark read", e))?;
+        .map_err(|e| coded_ctx("channels_read_failed", "Could not mark read", e))?;
     Ok(())
 }
 

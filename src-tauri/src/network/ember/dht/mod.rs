@@ -89,13 +89,11 @@ impl EmberNodeId {
 
     /// Return the index of the highest set bit (0..127), or None if distance is zero.
     pub fn leading_bit_index(&self) -> Option<usize> {
-        for i in 0..16 {
-            if self.0[i] != 0 {
-                let leading = self.0[i].leading_zeros() as usize;
-                return Some(127 - (i * 8 + leading));
-            }
-        }
-        None
+        self.0
+            .iter()
+            .enumerate()
+            .find(|(_, byte)| **byte != 0)
+            .map(|(i, byte)| 127 - (i * 8 + byte.leading_zeros() as usize))
     }
 
     /// Return the bucket index for the distance between self and other (0..127).
@@ -187,6 +185,27 @@ pub fn subnet_key_of(ip: std::net::IpAddr) -> u64 {
         std::net::IpAddr::V6(ip) => {
             let s = ip.segments();
             ((s[0] as u64) << 32) | ((s[1] as u64) << 16) | (s[2] as u64)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EmberNodeId;
+
+    #[test]
+    fn the_leading_bit_is_the_highest_one_set() {
+        assert_eq!(EmberNodeId([0; 16]).leading_bit_index(), None);
+        for bit in 0..128 {
+            let from_top = 127 - bit;
+            let mut id = [0u8; 16];
+            id[from_top / 8] = 0x80 >> (from_top % 8);
+            assert_eq!(EmberNodeId(id).leading_bit_index(), Some(bit), "only bit {bit} set");
+            id[from_top / 8] |= (0x80u8 >> (from_top % 8)) - 1;
+            for lower in &mut id[from_top / 8 + 1..] {
+                *lower = 0xff;
+            }
+            assert_eq!(EmberNodeId(id).leading_bit_index(), Some(bit), "bit {bit} and every bit below it set");
         }
     }
 }

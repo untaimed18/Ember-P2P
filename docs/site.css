@@ -336,20 +336,6 @@ pre code { background: none; padding: 0; color: var(--text-2); }
 }
 .feature h3 { font-size: 17px; font-weight: 650; margin-bottom: 6px; }
 .feature p { font-size: 15px; color: var(--text-2); line-height: 1.6; }
-.feature .beta-badge { margin-left: 4px; }
-
-.beta-badge {
-  display: inline-block;
-  padding: 1px 7px;
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  color: var(--text-2);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  vertical-align: middle;
-}
 
 .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 36px; counter-reset: s; }
 .steps li { list-style: none; counter-increment: s; }

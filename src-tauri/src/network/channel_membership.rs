@@ -3496,6 +3496,25 @@ pub(super) async fn flood_channel_presence_beacon(
     now: i64,
 ) {
     let channel_id_hex = hex::encode(channel_id);
+    if departed {
+        // Nothing local to keep: the room is being left, so its schedules and
+        // caches go with it rather than sitting there holding a tombstone we
+        // would go on republishing to ourselves. Ahead of the lookups below,
+        // which find nothing for a room deleted with its key, and would
+        // otherwise leave all of this behind.
+        state.channel_beacons.remove(&channel_id);
+        state.channel_beacon_beat_at.remove(&channel_id);
+        state.channel_beacon_inserts.remove(&channel_id);
+        state.channel_presence_dirty.remove(&channel_id);
+        state
+            .channel_beacon_flood_at
+            .retain(|(room, _), _| *room != channel_id);
+        // Only when it is the room we were watching. Leaving one room while
+        // reading another must not drop the other back to the resting walk.
+        if state.channel_focused == Some(channel_id) {
+            state.channel_focused = None;
+        }
+    }
     let Ok(Some(ch)) = db.get_channel(&channel_id_hex) else {
         return;
     };
@@ -3518,23 +3537,7 @@ pub(super) async fn flood_channel_presence_beacon(
         ember::channel::CHANNEL_MSG_TTL_DEFAULT,
         now,
     );
-    if departed {
-        // Nothing local to keep: the room is being left, so its schedules and
-        // caches go with it rather than sitting there holding a tombstone we
-        // would go on republishing to ourselves.
-        state.channel_beacons.remove(&channel_id);
-        state.channel_beacon_beat_at.remove(&channel_id);
-        state.channel_beacon_inserts.remove(&channel_id);
-        state.channel_presence_dirty.remove(&channel_id);
-        state
-            .channel_beacon_flood_at
-            .retain(|(room, _), _| *room != channel_id);
-        // Only when it is the room we were watching. Leaving one room while
-        // reading another must not drop the other back to the resting walk.
-        if state.channel_focused == Some(channel_id) {
-            state.channel_focused = None;
-        }
-    } else {
+    if !departed {
         remember_channel_beacon(state, channel_id, ours);
         state.channel_beacon_beat_at.insert(channel_id, now);
     }

@@ -935,7 +935,7 @@ macro_rules! spam_reason_codes {
 
 spam_reason_codes! {
     NotSpamMarked => "not_spam_marked", "Manually marked as not spam";
-    OwnedFile => "owned_file", "Already in your library";
+    OwnedFile => "owned_file", "Already in your Library";
     KnownHash => "known_hash", "Known spam hash (+{weight})";
     ExactFilename => "exact_filename", "Exact spam filename match (+{weight})";
     VerySimilarName => "very_similar_name", "Very similar spam pattern ({percent}% match, +{weight})";
