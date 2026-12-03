@@ -13,8 +13,9 @@
   import { libraryHashesAmong } from '$lib/api/sharing';
   import { isUploadCounterPhase } from '$lib/sharedFileStats';
   import { getEmberDiagnostics } from '$lib/api/ember';
-  import { startDownload } from '$lib/api/transfers';
-  import { transfers } from '$lib/stores/transfers';
+  import { setTransfersCategory, startDownload } from '$lib/api/transfers';
+  import { setLocalCategory, transfers } from '$lib/stores/transfers';
+  import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel } from '$lib/downloadCategories';
   import { revealDownloadRequested } from '$lib/stores/transfersView';
   import { goto } from '$app/navigation';
   import type { Transfer } from '$lib/types';
@@ -722,13 +723,22 @@
   let spamDataOpen = $state(false);
   let contextMenu: { x: number; y: number; result: SearchResult } | null = $state(null);
   let ctxWebSub = $state(false);
+  let ctxCategorySub = $state(false);
   // Opens on hover and on click, as the Library's submenus do; see `hoverSubmenus`.
-  const ctxSubs = hoverSubmenus<'web'>(
-    () => (ctxWebSub ? 'web' : null),
+  const ctxSubs = hoverSubmenus<'web' | 'category'>(
+    () => (ctxWebSub ? 'web' : ctxCategorySub ? 'category' : null),
     (which) => {
       ctxWebSub = which === 'web';
+      ctxCategorySub = which === 'category';
     },
   );
+  /** What a download from the menu can go into: the categories the Transfers
+   *  Category menu offers, less None, which plain Download already is. */
+  let downloadCategories = $derived([...BUILTIN_DOWNLOAD_CATEGORIES, ...($appSettings?.download_categories ?? [])]);
+  let ctxCategoryToChecked = $derived.by(() => {
+    const menu = contextMenu;
+    return !!menu && categoryGoesToChecked(menu.result);
+  });
   // Empty until settings load, so the submenu shows its "configure in
   // Settings" hint rather than a stale list.
   let webServices = $derived($appSettings?.web_services ?? []);
@@ -3528,7 +3538,7 @@
   const justStarted = new Set<string>();
   const JUST_STARTED_MS = 1500;
 
-  async function download(result: SearchResult) {
+  async function download(result: SearchResult, category?: string) {
     const key = resultKey(result);
     if (downloadPending[key]) return;
     // The row's download button disables itself once `getDownloadTransfer`
@@ -3595,10 +3605,18 @@
         result.file.ember_file_hash,
         result.file.aich_hash,
       );
-      addToast('success', res.already_queued ? alreadyQueuedText(res) : m.search_download_queued());
       const hash = result.file.hash;
       justStarted.add(hash);
       safeTimeout(() => justStarted.delete(hash), JUST_STARTED_MS);
+      if (res.already_queued) {
+        // Not given the category: the user already has this download, a
+        // feed's perhaps, and it has a category of its own.
+        addToast('success', alreadyQueuedText(res));
+      } else if (category && (await setStartedCategory([res.transfer_id], category))) {
+        addToast('success', m.search_download_queued_in_category({ category: downloadCategoryLabel(category) }));
+      } else {
+        addToast('success', m.search_download_queued());
+      }
     } catch (e: unknown) {
       console.error('Download failed:', e);
       const msg = translateError(e, m.browse_download_failed());
@@ -3606,6 +3624,36 @@
     } finally {
       downloadPending[key] = false;
     }
+  }
+
+  /** Give downloads just started from here `category`, as the Transfers
+   *  Category menu would. False, having said why, when it could not be set. */
+  async function setStartedCategory(ids: string[], category: string): Promise<boolean> {
+    if (ids.length === 0) return true;
+    try {
+      const changes = await setTransfersCategory(ids, category);
+      // The backend sends no event for this; show what it accepted right away.
+      if (changes.changed.length > 0) setLocalCategory(new Set(changes.changed), category);
+      if (changes.error) throw changes.error;
+      return true;
+    } catch (e: unknown) {
+      addToast('error', translateError(e, m.transfers_operation_failed()));
+      return false;
+    }
+  }
+
+  /** Whether Download to Category in `result`'s menu goes to every checked
+   *  result rather than that row: when the row is among several checked, as
+   *  the Transfers menu's Category does. */
+  function categoryGoesToChecked(result: SearchResult): boolean {
+    return checkedCount > 1 && checkedKeys.has(resultKey(result));
+  }
+
+  function downloadToCategory(result: SearchResult, category: string) {
+    const toChecked = categoryGoesToChecked(result);
+    closeContextMenu();
+    if (toChecked) void downloadChecked(category);
+    else void download(result, category);
   }
 
   function clearFilters() {
@@ -4362,7 +4410,7 @@
     confirmOpen = true;
   }
 
-  async function downloadChecked() {
+  async function downloadChecked(category?: string) {
     if (bulkDownloadPending || checkedKeys.size === 0) return;
     bulkDownloadPending = true;
     bulkDownloadMessage = '';
@@ -4375,6 +4423,7 @@
     let skippedLocal = 0;
     let alreadyQueued = 0;
     const failures: string[] = [];
+    const started: string[] = [];
 
     // Fan out with bounded concurrency so the backend doesn't get hammered
     // with hundreds of simultaneous start_download calls on a big selection.
@@ -4427,6 +4476,7 @@
             alreadyQueued++;
           } else {
             queued++;
+            started.push(res.transfer_id);
           }
         } catch (e) {
           failed++;
@@ -4442,6 +4492,7 @@
         workers.push(worker());
       }
       await Promise.all(workers);
+      if (category) await setStartedCategory(started, category);
     } finally {
       bulkDownloadPending = false;
     }
@@ -5272,7 +5323,7 @@
     {#if checkedCount > 0}
       <div class="bulk-actions" role="toolbar" aria-label={m.search_bulk_actions_aria()}>
         <span class="bulk-count">{m.search_bulk_selected({ count: formatNumber(checkedCount) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
-        <button class="bulk-download-btn" onclick={downloadChecked} disabled={bulkDownloadPending}>
+        <button class="bulk-download-btn" onclick={() => downloadChecked()} disabled={bulkDownloadPending}>
           {bulkDownloadPending ? m.search_downloading_ellipsis() : plural(checkedCount, { one: () => m.search_bulk_download_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_download_other({ count: formatNumber(checkedCount) }) })}
         </button>
         <button class="ghost bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
@@ -5694,6 +5745,43 @@
         {/if}
         {#if checkedCount > 1}
           <button class="ctx-item" role="menuitem" onclick={() => { downloadChecked(); closeContextMenu(); }}>{m.search_ctx_download_selected({ count: formatNumber(checkedCount) })}</button>
+        {/if}
+        {#if !ctxCategoryToChecked && (isInLibraryOnly(contextMenu.result) || getBlockingDownloadTransfer(contextMenu.result))}
+          <button class="ctx-item" role="menuitem" disabled>{m.search_ctx_download_to_category()}</button>
+        {:else}
+          <div
+            class="ctx-item ctx-sub"
+            class:ctx-sub-open={ctxCategorySub}
+            role="menuitem"
+            tabindex="0"
+            aria-haspopup="menu"
+            aria-expanded={ctxCategorySub}
+            onmouseenter={() => ctxSubs.enter('category')}
+            onmouseleave={ctxSubs.leave}
+            onclick={(e) => ctxSubs.click(e, 'category')}
+            onkeydown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                ctxSubs.open('category');
+              }
+            }}
+          >
+            {ctxCategoryToChecked
+              ? m.search_ctx_download_selected_to_category({ count: formatNumber(checkedCount) })
+              : m.search_ctx_download_to_category()}
+            {#if ctxCategorySub}
+              <div class="ctx-submenu" role="menu" use:ctxSubmenuPlacement>
+                {#each downloadCategories as category (category)}
+                  <button
+                    class="ctx-item"
+                    role="menuitem"
+                    onclick={() => { if (contextMenu) downloadToCategory(contextMenu.result, category); }}
+                  ><bdi dir="auto">{downloadCategoryLabel(category)}</bdi></button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         {/if}
         <div class="ctx-sep" role="separator"></div>
         <button class="ctx-item" role="menuitem" disabled={!contextMenu.result.file.hash?.trim()} onclick={() => { if (contextMenu) void copyResultLink(contextMenu.result); closeContextMenu(); }}>{m.search_ctx_copy_link()}</button>
