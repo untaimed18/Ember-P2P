@@ -15,7 +15,10 @@ pub(in crate::network) const DB_PROGRESS_PERSIST_INTERVAL: std::time::Duration =
 /// is one WAL fsync, where a write per download was one each.
 #[derive(Default)]
 pub(in crate::network) struct DbProgressBatch {
-    pending: HashMap<String, (u64, f64, u64)>,
+    pending: HashMap<String, (u64, f64, u64, Option<i64>)>,
+    /// When each download was last seen complete, for the same flush: a
+    /// download can be seen complete while nothing is arriving.
+    seen_complete: HashMap<String, i64>,
     last_flush: Option<std::time::Instant>,
     /// The flush still being written. The next waits for it, so an older
     /// figure can never land after a newer one.
@@ -23,15 +26,27 @@ pub(in crate::network) struct DbProgressBatch {
 }
 
 impl DbProgressBatch {
-    /// Record `transfer_id`'s progress for the next flush, replacing what was
-    /// waiting.
-    pub(in crate::network) fn note(&mut self, transfer_id: &str, transferred: u64, progress: f64, speed: u64) {
+    /// Record `transfer_id`'s progress, and when it last received data, for
+    /// the next flush, replacing what was waiting.
+    pub(in crate::network) fn note(
+        &mut self,
+        transfer_id: &str,
+        transferred: u64,
+        progress: f64,
+        speed: u64,
+        received_at: Option<i64>,
+    ) {
+        let row = (transferred, progress, speed, received_at);
         match self.pending.get_mut(transfer_id) {
-            Some(entry) => *entry = (transferred, progress, speed),
+            Some(entry) => *entry = row,
             None => {
-                self.pending.insert(transfer_id.to_string(), (transferred, progress, speed));
+                self.pending.insert(transfer_id.to_string(), row);
             }
         }
+    }
+
+    pub(in crate::network) fn note_seen_complete(&mut self, transfer_id: &str, at: i64) {
+        self.seen_complete.insert(transfer_id.to_string(), at);
     }
 
     /// Drop what is waiting for `transfer_id`, which has reached a state its
@@ -43,7 +58,7 @@ impl DbProgressBatch {
     /// Write everything waiting, if the interval has passed since the last
     /// flush and that one has finished.
     pub(in crate::network) fn flush_due(&mut self, db: &Arc<Database>) {
-        if self.pending.is_empty()
+        if (self.pending.is_empty() && self.seen_complete.is_empty())
             || self.last_flush.is_some_and(|at| at.elapsed() < DB_PROGRESS_PERSIST_INTERVAL)
             || self.in_flight.as_ref().is_some_and(|h| !h.is_finished())
         {
@@ -52,7 +67,7 @@ impl DbProgressBatch {
         let rows: Vec<crate::storage::database::TransferProgressRow> = self
             .pending
             .drain()
-            .map(|(transfer_id, (transferred, progress, speed))| {
+            .map(|(transfer_id, (transferred, progress, speed, last_received))| {
                 let part_folder = crate::storage::part_folders::located_folder(&transfer_id)
                     .map(|folder| folder.to_string_lossy().into_owned());
                 crate::storage::database::TransferProgressRow {
@@ -60,10 +75,12 @@ impl DbProgressBatch {
                     transferred,
                     progress,
                     speed,
+                    last_received,
                     part_folder,
                 }
             })
             .collect();
+        let seen_complete: Vec<(String, i64)> = self.seen_complete.drain().collect();
         let db = Arc::clone(db);
         self.last_flush = Some(std::time::Instant::now());
         self.in_flight = Some(tokio::task::spawn_blocking(move || {
@@ -71,7 +88,7 @@ impl DbProgressBatch {
             // after the completion write it was queued before, which would
             // leave a `completed` row showing the last flushed percentage
             // instead of 100%.
-            if let Err(e) = db.update_transfer_progress_batch(&rows) {
+            if let Err(e) = db.update_transfer_progress_batch(&rows, &seen_complete) {
                 warn!("DB progress flush of {} download(s) failed: {e}", rows.len());
             }
         }));
@@ -328,7 +345,7 @@ pub(super) async fn handle_download_event(
             } else {
                 downloaded
             };
-            let (speed, became_active) = {
+            let (speed, became_active, received_at) = {
                 let mut mgr = transfer_manager.write().await;
                 let before = mgr.active.get(&transfer_id).map(|t| t.completed_size);
                 // eMule's split: `transferred` is the wire counter behind its
@@ -356,8 +373,8 @@ pub(super) async fn handle_download_event(
                 if became_active {
                     mgr.update_status(&transfer_id, crate::types::TransferStatus::Active);
                 }
-                let speed = mgr.active.get(&transfer_id).map_or(0, |t| t.speed);
-                (speed, became_active)
+                let row = mgr.active.get(&transfer_id);
+                (row.map_or(0, |t| t.speed), became_active, row.and_then(|t| t.last_received))
             };
             if became_active {
                 let _ = app_handle.emit(
@@ -378,7 +395,7 @@ pub(super) async fn handle_download_event(
             // running download's latest figure is flushed together at most
             // once per `DB_PROGRESS_PERSIST_INTERVAL` (here and from the stats
             // timer), plus on completion/fail/verifying via the dedicated paths.
-            db_progress_batch.note(&transfer_id, capped_downloaded, progress, speed);
+            db_progress_batch.note(&transfer_id, capped_downloaded, progress, speed, received_at);
             db_progress_batch.flush_due(db);
             let _ = app_handle.emit(
                 "transfer-progress",
@@ -520,6 +537,13 @@ pub(super) async fn handle_download_event(
             }
             let _ = app_handle.emit("transfer-sources", &payload);
         }
+        DownloadEvent::SeenComplete { transfer_id } => {
+            let at = chrono::Utc::now().timestamp();
+            if transfer_manager.write().await.note_seen_complete(&transfer_id, at) {
+                db_progress_batch.note_seen_complete(&transfer_id, at);
+                db_progress_batch.flush_due(db);
+            }
+        }
         DownloadEvent::SourceDetail {
             transfer_id,
             ip,
@@ -631,9 +655,10 @@ pub(super) async fn handle_download_event(
             } else {
                 (None, None)
             };
-            let (placeholder_removed, source_payload, detail_origin) = {
+            let (placeholder_removed, source_payload, detail_origin, seen_complete) = {
                 let mut mgr = transfer_manager.write().await;
                 let counts_before = mgr.source_counts(&transfer_id);
+                let seen_before = mgr.get_transfer(&transfer_id).and_then(|t| t.last_seen_complete);
                 // Harvest origin from the placeholder / listening-port row
                 // *before* supersede drops it. The live connection is often
                 // on the ephemeral port, and a worker lookup then misses —
@@ -669,6 +694,10 @@ pub(super) async fn handle_download_event(
                 // backend has labelled left that peer on a dash for good.
                 let detail_origin =
                     mgr.source_detail_origin(&transfer_id, &ip, port).or(detail_origin);
+                let seen_complete = mgr
+                    .get_transfer(&transfer_id)
+                    .and_then(|t| t.last_seen_complete)
+                    .filter(|at| Some(*at) != seen_before);
                 // This row just changed a peer's state, which is exactly what
                 // eMule's `xx`/`zz` count — and the worker atomics cannot see
                 // a queue slot whose socket is gone. Only emit when the column
@@ -686,8 +715,11 @@ pub(super) async fn handle_download_event(
                             queued_sources,
                         }
                     });
-                (removed, payload, detail_origin)
+                (removed, payload, detail_origin, seen_complete)
             };
+            if let Some(at) = seen_complete {
+                db_progress_batch.note_seen_complete(&transfer_id, at);
+            }
             for (rem_ip, rem_port) in placeholder_removed {
                 callback_row_pending_since.remove(&(transfer_id.clone(), rem_ip.clone(), rem_port));
                 let _ = app_handle.emit(

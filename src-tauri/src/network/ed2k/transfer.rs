@@ -853,6 +853,13 @@ pub enum DownloadEvent {
         active: u32,
         queued: u32,
     },
+    /// Every part of the file is held by at least one source the worker knows
+    /// of right now — eMule's "seen complete" (`UpdateAvailablePartsCount`).
+    /// Read off the rarity table, the one place a seeder that answered
+    /// `part_count == 0` counts as holding every part.
+    SeenComplete {
+        transfer_id: String,
+    },
     Verifying {
         transfer_id: String,
     },

@@ -13,6 +13,9 @@ pub(in crate::network) struct RestoredPart {
     completed_bytes: u64,
     preview_ready: bool,
     all_complete: bool,
+    /// When the `.part` was last written, which is when data for it last
+    /// arrived: eMule's Last Reception is this date.
+    modified: Option<i64>,
 }
 
 /// How long a restore may spend, over every download, looking for finished
@@ -229,6 +232,11 @@ fn restore_from_listings(
                             completed_bytes: tracker.completed_bytes(),
                             preview_ready: tracker.is_preview_ready(&job.file_name, job.total_size),
                             all_complete: tracker.all_complete(),
+                            modified: std::fs::metadata(&part_path)
+                                .and_then(|meta| meta.modified())
+                                .ok()
+                                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                                .and_then(|age| i64::try_from(age.as_secs()).ok()),
                         },
                     );
                 }
@@ -708,6 +716,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
             if let Some(&RestoredPart {
                 completed_bytes,
                 preview_ready,
+                modified,
                 ..
             }) = restored
             {
@@ -724,6 +733,12 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                 // Same gate as the live worker: `PreviewFile` refuses an
                 // AICH-pinned download until it is complete.
                 control.set_preview_ready(preview_ready && transfer.expected_aich.is_none());
+                // A row saved before Last Reception was kept, or brought over
+                // from eMule, has none on record. A `.part` holding nothing
+                // was only ever created, so it has not received anything.
+                if transfer.last_received.is_none() && completed_bytes > 0 {
+                    transfer.last_received = modified;
+                }
             }
 
             // A completion copy of the file's size may be the only complete
