@@ -3891,12 +3891,12 @@ fn a_committed_batch_is_charged_and_returns_only_gradually() {
     let now = std::time::Instant::now();
     let per_minute = EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize;
 
-    assert_eq!(pub_.record_allowance(node, now), per_minute);
+    assert_eq!(pub_.record_allowance(node, now, PACE as u32), per_minute);
     pub_.note_records_sent(node, now, per_minute);
 
     // The original bug: the very next flush saw the whole budget again.
     assert_eq!(
-        pub_.record_allowance(node, now + EMBER_FLUSH_INTERVAL),
+        pub_.record_allowance(node, now + EMBER_FLUSH_INTERVAL, PACE as u32),
         0,
         "a committed batch must be charged straight away"
     );
@@ -3906,7 +3906,7 @@ fn a_committed_batch_is_charged_and_returns_only_gradually() {
     let mut at = now + EMBER_FLUSH_INTERVAL;
     let mut saw_partial_return = false;
     while at.duration_since(now) < std::time::Duration::from_secs(60) {
-        let allowance = pub_.record_allowance(node, at);
+        let allowance = pub_.record_allowance(node, at, PACE as u32);
         assert!(
             allowance < per_minute,
             "a full budget was offered {:?} into the window",
@@ -3924,7 +3924,7 @@ fn a_committed_batch_is_charged_and_returns_only_gradually() {
 
     // A full window of silence restores it completely.
     assert_eq!(
-        pub_.record_allowance(node, now + std::time::Duration::from_secs(200)),
+        pub_.record_allowance(node, now + std::time::Duration::from_secs(200), PACE as u32),
         per_minute
     );
 }
@@ -3967,6 +3967,8 @@ fn carry_over_is_bounded_per_peer() {
 /// A table big enough that the deliverable bound is not what binds, so
 /// these cases exercise the TTL arithmetic rather than the flush budget.
 const ROOMY_TABLE: usize = K_EMBER_REPLICAS * 64;
+/// Every storer paced at the default, as when none advertises a budget.
+const PACE: usize = EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize;
 
 /// A room busy enough to spend the relay allowance must still be able to
 /// carry what this user typed.
@@ -4066,18 +4068,20 @@ fn keyword_publish_budget_covers_the_library_within_its_ttl() {
 
     // A small library still gets the floor rather than zero.
     assert_eq!(
-        ember_keyword_files_per_tick(0, ROOMY_TABLE),
+        ember_keyword_files_per_tick(0, 0, ROOMY_TABLE, PACE),
         EMBER_KEYWORD_PUBLISH_MIN_PER_TICK
     );
     assert_eq!(
-        ember_keyword_files_per_tick(1, ROOMY_TABLE),
+        ember_keyword_files_per_tick(1, 1, ROOMY_TABLE, PACE),
         EMBER_KEYWORD_PUBLISH_MIN_PER_TICK
     );
 
     // Libraries up to the point where the ceiling binds must complete a
-    // full pass inside one republish interval.
+    // full pass inside one republish interval, even spread out so only an
+    // interval's share is due on any one tick.
     for library in [1_000usize, 10_000, 50_000] {
-        let per_tick = ember_keyword_files_per_tick(library, ROOMY_TABLE);
+        let due = library.div_ceil(ticks_per_cycle);
+        let per_tick = ember_keyword_files_per_tick(library, due, ROOMY_TABLE, PACE);
         let covered = per_tick * ticks_per_cycle;
         if per_tick < EMBER_KEYWORD_PUBLISH_MAX_PER_TICK {
             assert!(
@@ -4090,8 +4094,27 @@ fn keyword_publish_budget_covers_the_library_within_its_ttl() {
 
     // And the ceiling still bounds a single tick's burst.
     assert_eq!(
-        ember_keyword_files_per_tick(usize::MAX / 2, ROOMY_TABLE),
+        ember_keyword_files_per_tick(usize::MAX / 2, usize::MAX / 2, ROOMY_TABLE, PACE),
         EMBER_KEYWORD_PUBLISH_MAX_PER_TICK
+    );
+}
+
+/// A cold start drains like the source pass does, in about
+/// `EMBER_KEYWORD_BACKLOG_DRAIN_TICKS` where the flush can carry it, rather
+/// than over the whole twelve-hour interval — and never past what the flush
+/// can deliver where it cannot.
+#[test]
+fn keyword_publish_budget_drains_a_backlog() {
+    let library = 500usize;
+    let steady = ember_keyword_files_per_tick(library, 0, ROOMY_TABLE, PACE);
+    let cold = ember_keyword_files_per_tick(library, library, ROOMY_TABLE, PACE);
+    assert!(steady < library / EMBER_KEYWORD_BACKLOG_DRAIN_TICKS);
+    assert_eq!(cold, library / EMBER_KEYWORD_BACKLOG_DRAIN_TICKS);
+
+    let small_table = ember_keyword_files_per_tick(library, library, K_EMBER_REPLICAS, PACE);
+    assert!(
+        small_table * EMBER_KEYWORDS_PER_FILE_ESTIMATE <= ember_deliverable_records_per_tick(K_EMBER_REPLICAS, PACE),
+        "a backlog does not let a small table queue more than it carries"
     );
 }
 
@@ -4251,16 +4274,16 @@ fn one_responder_minting_publishers_cannot_decide_a_files_digest() {
 #[test]
 fn the_backpressure_gate_counts_queue_entries_not_records() {
     for contacts in [1usize, 5, K_EMBER_REPLICAS, K_EMBER_REPLICAS * 4] {
-        let threshold = ember_publish_backpressure_threshold(contacts);
-        let deliverable = ember_deliverable_records_per_tick(contacts);
+        let threshold = ember_publish_backpressure_threshold(contacts, PACE);
+        let deliverable = ember_deliverable_records_per_tick(contacts, PACE);
 
         // The gate itself, either side of its threshold.
         assert!(
-            !ember_publish_queue_is_backed_up_at(threshold - 1, contacts),
+            !ember_publish_queue_is_backed_up_at(threshold - 1, contacts, PACE),
             "a tick's own fan-out is not a backlog at {contacts} contacts"
         );
         assert!(
-            ember_publish_queue_is_backed_up_at(threshold, contacts),
+            ember_publish_queue_is_backed_up_at(threshold, contacts, PACE),
             "and the threshold itself does read as one"
         );
 
@@ -4274,7 +4297,7 @@ fn the_backpressure_gate_counts_queue_entries_not_records() {
                  so comparing against {deliverable} alone trips far too early"
             );
             assert!(
-                !ember_publish_queue_is_backed_up_at(deliverable, contacts),
+                !ember_publish_queue_is_backed_up_at(deliverable, contacts, PACE),
                 "one tick of records must not read as a backlog"
             );
         }
@@ -4294,33 +4317,29 @@ fn the_backpressure_gate_counts_queue_entries_not_records() {
 fn publish_budgets_stay_within_what_the_flush_can_deliver() {
     // A one-contact table: every record goes to that one peer, so the
     // deliverable total is one peer's minute of allowance.
-    assert_eq!(
-        ember_deliverable_records_per_tick(1),
-        EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize
-    );
-    assert_eq!(
-        ember_deliverable_records_per_tick(K_EMBER_REPLICAS),
-        EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize
-    );
+    assert_eq!(ember_deliverable_records_per_tick(1, PACE), PACE);
+    assert_eq!(ember_deliverable_records_per_tick(K_EMBER_REPLICAS, PACE), PACE);
     // Past k the target sets diverge and the total scales with the table.
     assert!(
-        ember_deliverable_records_per_tick(K_EMBER_REPLICAS * 4)
-            > ember_deliverable_records_per_tick(K_EMBER_REPLICAS)
+        ember_deliverable_records_per_tick(K_EMBER_REPLICAS * 4, PACE)
+            > ember_deliverable_records_per_tick(K_EMBER_REPLICAS, PACE)
     );
+    // Storers that advertise a looser budget carry proportionally more.
+    assert_eq!(ember_deliverable_records_per_tick(K_EMBER_REPLICAS, 160), 160);
 
     // A huge library on a tiny table must be held to the deliverable count,
     // counting each file as several keyword records.
-    let tiny = ember_keyword_files_per_tick(50_000, 1);
+    let tiny = ember_keyword_files_per_tick(50_000, 50_000, 1, PACE);
     assert!(
-        tiny * EMBER_KEYWORDS_PER_FILE_ESTIMATE <= ember_deliverable_records_per_tick(1),
+        tiny * EMBER_KEYWORDS_PER_FILE_ESTIMATE <= ember_deliverable_records_per_tick(1, PACE),
         "{tiny} files of ~{EMBER_KEYWORDS_PER_FILE_ESTIMATE} records each exceeds \
          what one peer will accept"
     );
     assert!(tiny < EMBER_KEYWORD_PUBLISH_MAX_PER_TICK);
 
     // Sources are one record per file, so they get the whole allowance.
-    let tiny_src = ember_source_files_per_tick(50_000, 50_000, 1);
-    assert!(tiny_src <= ember_deliverable_records_per_tick(1));
+    let tiny_src = ember_source_files_per_tick(50_000, 50_000, 1, PACE);
+    assert!(tiny_src <= ember_deliverable_records_per_tick(1, PACE));
     assert!(
         tiny_src > tiny,
         "a source file is cheaper than a keyword file"
@@ -4329,14 +4348,154 @@ fn publish_budgets_stay_within_what_the_flush_can_deliver() {
     // And a roomy table is not what binds: the same library gets more per
     // tick than it would on a table of one, because the records spread.
     assert!(
-        ember_keyword_files_per_tick(50_000, ROOMY_TABLE) > tiny,
+        ember_keyword_files_per_tick(50_000, 50_000, ROOMY_TABLE, PACE) > tiny,
         "a roomy table should not be held to the one-contact deliverable bound"
     );
     assert_eq!(
-        ember_keyword_files_per_tick(usize::MAX / 2, ROOMY_TABLE),
+        ember_keyword_files_per_tick(usize::MAX / 2, usize::MAX / 2, ROOMY_TABLE, PACE),
         EMBER_KEYWORD_PUBLISH_MAX_PER_TICK,
         "the hard ceiling still bounds the extreme"
     );
+}
+
+/// A full replica set loses its farthest member only when our own copy makes
+/// it redundant: we hold the record and are closer to the key than it is.
+#[test]
+fn the_storer_our_own_copy_outranks_is_skipped() {
+    let key = [0u8; 16];
+    let contact = |n: u8| ember::dht::EmberContact {
+        node_id: ember::dht::EmberNodeId([n; 16]),
+        addr: std::net::SocketAddr::from(([10, n, 0, 1], 4672)),
+        noise_pub: [n; 32],
+        ed25519_pub: [n; 32],
+        last_seen: 1,
+        failed_queries: 0,
+    };
+    let full = || -> Vec<ember::dht::EmberContact> { (10..10 + K_EMBER_REPLICAS as u8).map(contact).collect() };
+    let farthest = ember::dht::EmberNodeId([9 + K_EMBER_REPLICAS as u8; 16]);
+    let near = ember::dht::EmberNodeId([5; 16]);
+    let far = ember::dht::EmberNodeId([0xF0; 16]);
+
+    let mut targets = full();
+    ember_skip_target_we_outrank(near, &mut targets, key, true);
+    assert_eq!(targets.len(), K_EMBER_REPLICAS - 1);
+    assert!(!targets.iter().any(|c| c.node_id == farthest), "the farthest goes");
+
+    let mut targets = full();
+    ember_skip_target_we_outrank(near, &mut targets, key, false);
+    assert_eq!(targets.len(), K_EMBER_REPLICAS, "not without a copy of our own");
+
+    let mut targets = full();
+    ember_skip_target_we_outrank(far, &mut targets, key, true);
+    assert_eq!(targets.len(), K_EMBER_REPLICAS, "not when every target is closer than us");
+
+    let mut targets: Vec<_> = full().into_iter().take(K_EMBER_REPLICAS - 1).collect();
+    ember_skip_target_we_outrank(near, &mut targets, key, true);
+    assert_eq!(targets.len(), K_EMBER_REPLICAS - 1, "a short set has nobody to spare");
+}
+
+/// Budgets are sized to the pace three in four storers take, so a quarter
+/// of old builds at the default cannot hold the rest back, and more can.
+#[test]
+fn publish_budgets_follow_the_pace_most_storers_advertise() {
+    assert_eq!(ember_budgeting_pace(std::iter::empty()), PACE, "nobody to ask");
+    assert_eq!(ember_budgeting_pace([160; 20]), 160);
+    let mostly_new = std::iter::repeat_n(160, 15).chain(std::iter::repeat_n(96, 5));
+    assert_eq!(ember_budgeting_pace(mostly_new), 160, "five old builds of twenty");
+    let half_old = std::iter::repeat_n(160, 10).chain(std::iter::repeat_n(96, 10));
+    assert_eq!(ember_budgeting_pace(half_old), 96, "half the storers would fall behind");
+    assert_eq!(ember_budgeting_pace([240]), 240);
+}
+
+/// What a library has to stay under to be kept on the network whole, from
+/// the rate each pass sustains and its records' lifetime.
+#[test]
+fn continuous_capacity_follows_the_sustained_rate_and_the_record_lifetime() {
+    // At the default pace on a small overlay: half the minute's records for
+    // sources, the other half for keywords at eight records a file.
+    assert_eq!(ember_source_sustained_per_tick(PACE, false), 48);
+    assert_eq!(ember_source_sustained_per_tick(PACE, true), 24, "the relay is the limit");
+    assert_eq!(ember_keyword_sustained_per_tick(PACE), 6);
+    assert_eq!(ember_continuous_capacity(48, EMBER_SOURCE_RECORD_TTL), 13_824);
+    assert_eq!(ember_continuous_capacity(24, EMBER_SOURCE_RECORD_TTL), 6_912);
+    assert_eq!(ember_continuous_capacity(6, EMBER_KEYWORD_RECORD_TTL), 6_912);
+
+    // Paced at what small-tier storers advertise.
+    let looser = ember_deliverable_records_per_tick(K_EMBER_REPLICAS, 160);
+    assert_eq!(ember_source_sustained_per_tick(looser, false), 80);
+    assert_eq!(ember_keyword_sustained_per_tick(looser), 10);
+
+    // Never past either pass's per-tick ceiling, however large the table.
+    let huge = ember_deliverable_records_per_tick(ROOMY_TABLE * 100, 240);
+    assert_eq!(ember_source_sustained_per_tick(huge, false), EMBER_SOURCE_PUBLISH_MAX_PER_TICK);
+    assert_eq!(ember_keyword_sustained_per_tick(huge), EMBER_KEYWORD_PUBLISH_MAX_PER_TICK);
+}
+
+/// Past capacity a fixed set is kept — the most requested, then the most
+/// sent — rather than the whole library rotating, and the cut falls in the
+/// same place every time it is taken.
+#[test]
+fn a_library_past_capacity_keeps_its_most_requested_files() {
+    let file = |n: u8| [n; 16];
+    let candidate = |priority: (u32, u64), n: u8| EmberKeepCandidate {
+        priority,
+        modified_at: 0,
+        hash: file(n),
+    };
+    let candidates = || {
+        vec![
+            candidate((0, 0), 1),
+            candidate((5, 0), 2),
+            candidate((0, 0), 3),
+            candidate((5, 900), 4),
+            candidate((1, 0), 5),
+        ]
+    };
+    assert_eq!(ember_kept_files(candidates(), 5), None, "everything fits");
+    assert_eq!(ember_kept_files(candidates(), 9), None);
+
+    let kept = ember_kept_files(candidates(), 3).expect("over capacity");
+    assert_eq!(kept, HashSet::from([file(4), file(2), file(5)]));
+
+    // Among equals the lower hash, so the subset is stable across ticks.
+    let kept = ember_kept_files(candidates(), 4).expect("over capacity");
+    assert!(kept.contains(&file(1)) && !kept.contains(&file(3)));
+    let mut reversed = candidates();
+    reversed.reverse();
+    assert_eq!(ember_kept_files(reversed, 4), Some(kept));
+}
+
+/// A tenth of the kept subset goes to the newest files, so a share nobody has
+/// asked for yet — nobody could, while it was off Ember — still gets a turn.
+#[test]
+fn a_library_past_capacity_holds_a_tenth_for_its_newest_files() {
+    let mut candidates: Vec<EmberKeepCandidate> = (0..200u8)
+        .map(|n| EmberKeepCandidate {
+            priority: (u32::from(n), 0),
+            modified_at: 1_000,
+            hash: [n; 16],
+        })
+        .collect();
+    // Never asked for, and written last.
+    for n in [0u8, 1, 2] {
+        candidates[n as usize].modified_at = 9_000 + i64::from(n);
+    }
+    let kept = ember_kept_files(candidates, 30).expect("over capacity");
+    assert_eq!(kept.len(), 30);
+    assert!([0u8, 1, 2].iter().all(|n| kept.contains(&[*n; 16])), "the newest are kept");
+    assert!((173..200u8).all(|n| kept.contains(&[n; 16])), "the most requested fill the rest");
+    assert!(!kept.contains(&[172; 16]));
+}
+
+/// The cut stays put while capacity wanders a little, and follows it once it
+/// has really moved.
+#[test]
+fn the_kept_capacity_does_not_follow_every_small_change() {
+    assert_eq!(ember_steady_capacity(None, 1_000), 1_000);
+    assert_eq!(ember_steady_capacity(Some(1_000), 1_050), 1_000);
+    assert_eq!(ember_steady_capacity(Some(1_000), 950), 1_000);
+    assert_eq!(ember_steady_capacity(Some(1_000), 1_200), 1_200);
+    assert_eq!(ember_steady_capacity(Some(1_000), 800), 800);
 }
 
 /// A ban earned by timing alone must not outlive eMule's `CLIENTBANTIME`,
@@ -4418,7 +4577,7 @@ fn source_publish_budget_covers_the_library_and_drains_a_backlog() {
 
     // Nothing to do still yields the floor, not zero.
     assert_eq!(
-        ember_source_files_per_tick(0, 0, ROOMY_TABLE),
+        ember_source_files_per_tick(0, 0, ROOMY_TABLE, PACE),
         EMBER_SOURCE_PUBLISH_MIN_PER_TICK
     );
 
@@ -4429,7 +4588,7 @@ fn source_publish_budget_covers_the_library_and_drains_a_backlog() {
         // Worst case for coverage is a spread-out schedule, where only an
         // interval's share is due on any one tick.
         let due = library.div_ceil(ticks_per_cycle);
-        let per_tick = ember_source_files_per_tick(library, due, ROOMY_TABLE);
+        let per_tick = ember_source_files_per_tick(library, due, ROOMY_TABLE, PACE);
         assert!(
             per_tick * ticks_per_cycle >= library,
             "a {library}-file library publishes {per_tick}/tick, covering only \
@@ -4441,7 +4600,7 @@ fn source_publish_budget_covers_the_library_and_drains_a_backlog() {
     // Cold start: a whole library due at once drains in about
     // `EMBER_SOURCE_BACKLOG_DRAIN_TICKS`, not a whole pass. The old fixed
     // five would have needed 32 ticks for this library.
-    let per_tick = ember_source_files_per_tick(159, 159, ROOMY_TABLE);
+    let per_tick = ember_source_files_per_tick(159, 159, ROOMY_TABLE, PACE);
     assert!(
         per_tick >= 159 / EMBER_SOURCE_BACKLOG_DRAIN_TICKS,
         "a 159-file backlog only publishes {per_tick}/tick"
@@ -4450,7 +4609,7 @@ fn source_publish_budget_covers_the_library_and_drains_a_backlog() {
 
     // And a tick's burst stays bounded however big the backlog gets.
     assert_eq!(
-        ember_source_files_per_tick(usize::MAX / 2, usize::MAX / 2, ROOMY_TABLE),
+        ember_source_files_per_tick(usize::MAX / 2, usize::MAX / 2, ROOMY_TABLE, PACE),
         EMBER_SOURCE_PUBLISH_MAX_PER_TICK
     );
 }

@@ -385,6 +385,19 @@ impl DhtProtection {
         self.allow_typed_at(ip, msg_type, sender_id, store_records, Instant::now())
     }
 
+    /// [`Self::allow_typed`] for a `STORE_BATCH`, at an instant the caller
+    /// chooses, so a simulation can run minutes of traffic in a moment.
+    #[cfg(test)]
+    pub(crate) fn allow_store_batch_at(
+        &mut self,
+        ip: IpAddr,
+        sender_id: Option<[u8; 16]>,
+        store_records: u32,
+        now: Instant,
+    ) -> bool {
+        self.allow_typed_at(ip, MSG_STORE_BATCH, sender_id, store_records, now)
+    }
+
     fn allow_typed_at(
         &mut self,
         ip: IpAddr,

@@ -673,6 +673,13 @@ pub struct EmberDht {
     /// What each peer last said about its own UDP port. Held, bounded and
     /// pruned exactly as [`Self::peer_versions`] is.
     peer_reach: HashMap<EmberNodeId, UdpReach>,
+    /// Records a minute we accept from one sender, as our `PING`s, `PONG`s
+    /// and `STORE_BATCH_ACK`s state it. `None` until the network loop has set
+    /// it from the STORE gate's tier.
+    advertised_store_budget: Option<u16>,
+    /// What each peer last said it accepts from us a minute. Held, bounded and
+    /// pruned as [`Self::peer_reach`] is.
+    peer_store_budget: HashMap<EmberNodeId, u16>,
 }
 
 /// A candidate buddy's signed statement of its own endpoint, issued to us.
@@ -781,6 +788,8 @@ impl EmberDht {
             selective_storer: SelectiveStorerGate::default(),
             advertised_reach: None,
             peer_reach: HashMap::new(),
+            advertised_store_budget: None,
+            peer_store_budget: HashMap::new(),
         }
     }
 
@@ -1276,6 +1285,51 @@ impl EmberDht {
         self.advertised_reach = reach;
     }
 
+    /// Record what a `PING`, `PONG` or `STORE_BATCH_ACK` said its sender
+    /// accepts from us a minute.
+    ///
+    /// An absent budget replaces a held one, as an absent reachability claim
+    /// does: every build that knows the field sends it on every frame it
+    /// applies to, so a frame without it is a build that does not.
+    fn note_peer_store_budget(&mut self, id: EmberNodeId, budget: Option<u16>) {
+        let Some(budget) = budget else {
+            self.peer_store_budget.remove(&id);
+            return;
+        };
+        if self.routing.get_contact(&id).is_none() {
+            return;
+        }
+        if self.peer_store_budget.len() >= MAX_TRACKED_PEER_VERSIONS && !self.peer_store_budget.contains_key(&id) {
+            return;
+        }
+        self.peer_store_budget.insert(id, budget);
+    }
+
+    /// Records a minute `id` last said it accepts from us, if it has said.
+    pub fn peer_store_budget(&self, id: &EmberNodeId) -> Option<u16> {
+        self.peer_store_budget.get(id).copied()
+    }
+
+    /// How many peers have told us their STORE budget.
+    pub fn store_budgets_known(&self) -> usize {
+        self.peer_store_budget.len()
+    }
+
+    /// Stop trusting what `id` said it accepts, until it says so again.
+    ///
+    /// For a peer that let a batch go unanswered: a STORE frame over its
+    /// budget is refused without an ack, and the budget it advertised may have
+    /// tightened since, so the publisher falls back to the default pace until
+    /// the peer's next ack or `PONG` restates it.
+    pub fn forget_peer_store_budget(&mut self, id: &EmberNodeId) {
+        self.peer_store_budget.remove(id);
+    }
+
+    /// Set the STORE budget our own frames advertise.
+    pub fn set_advertised_store_budget(&mut self, budget: Option<u16>) {
+        self.advertised_store_budget = budget;
+    }
+
     /// Verified contacts that have said nothing about their own UDP port.
     pub fn contacts_without_reach_claim(&self) -> Vec<EmberContact> {
         let mut silent = self.routing.all_contacts();
@@ -1314,6 +1368,7 @@ impl EmberDht {
             routing.get_contact(id).is_some() && now.saturating_duration_since(*at) < ANSWERED_TTL
         });
         self.peer_reach.retain(|id, _| routing.get_contact(id).is_some());
+        self.peer_store_budget.retain(|id, _| routing.get_contact(id).is_some());
         if self.peer_versions.is_empty() {
             return 0;
         }
@@ -2536,7 +2591,12 @@ impl EmberDht {
     /// never seen us can verify the signature and learn our identity.
     pub fn build_ping(&mut self) -> (u32, Vec<u8>) {
         let request_id = self.next_request_id();
-        let msg = messages::build_ping_advertising(self.local_id, request_id, self.advertised_reach);
+        let msg = messages::build_ping_advertising(
+            self.local_id,
+            request_id,
+            self.advertised_reach,
+            self.advertised_store_budget,
+        );
         let bytes = messages::encode_message(&msg, &self.signing_key, true, &self.local_noise_pub);
         (request_id, bytes)
     }
@@ -3214,12 +3274,22 @@ impl EmberDht {
             }
         }
         match msg.payload {
-            DhtPayload::Ping { versions, reach } => {
+            DhtPayload::Ping {
+                versions,
+                reach,
+                store_budget,
+            } => {
                 out.ping_received = true;
                 self.note_peer_versions(msg.sender_id, versions);
                 self.note_peer_reach(msg.sender_id, reach);
-                let pong =
-                    messages::build_pong_advertising(self.local_id, msg.request_id, from, self.advertised_reach);
+                self.note_peer_store_budget(msg.sender_id, store_budget);
+                let pong = messages::build_pong_advertising(
+                    self.local_id,
+                    msg.request_id,
+                    from,
+                    self.advertised_reach,
+                    self.advertised_store_budget,
+                );
                 out.responses
                     .push(messages::encode_message(&pong, &self.signing_key, true, &self.local_noise_pub));
             }
@@ -3227,10 +3297,12 @@ impl EmberDht {
                 observed,
                 versions,
                 reach,
+                store_budget,
             } => {
                 out.pong_received = true;
                 self.note_peer_versions(msg.sender_id, versions);
                 self.note_peer_reach(msg.sender_id, reach);
+                self.note_peer_store_budget(msg.sender_id, store_budget);
                 out.pong_request_id = Some(msg.request_id);
                 out.pong_observed = observed;
                 // The PONG proves liveness of this session's endpoint; refresh
@@ -3327,12 +3399,22 @@ impl EmberDht {
                 // Always answer, even with nothing accepted: the publisher
                 // needs to tell "stored nothing" apart from "never arrived"
                 // so it can retry rather than assume the records are placed.
-                let ack =
-                    messages::build_store_batch_ack_with_reasons(self.local_id, msg.request_id, accepted, reasons);
+                let ack = messages::build_store_batch_ack_with_reasons(
+                    self.local_id,
+                    msg.request_id,
+                    accepted,
+                    reasons,
+                    self.advertised_store_budget,
+                );
                 out.responses
                     .push(messages::encode_message(&ack, &self.signing_key, true, &self.local_noise_pub));
             }
-            DhtPayload::StoreBatchAck { accepted, reasons } => {
+            DhtPayload::StoreBatchAck {
+                accepted,
+                reasons,
+                store_budget,
+            } => {
+                self.note_peer_store_budget(msg.sender_id, store_budget);
                 out.store_batch_ack = Some((msg.request_id, accepted));
                 out.store_batch_ack_reasons = reasons;
             }
@@ -5041,6 +5123,51 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A publisher learns a storer's STORE budget from its `PONG`, keeps it
+    /// current from every batch ack, and drops it when an ack arrives without
+    /// one or it is told to forget it.
+    #[test]
+    fn a_storers_budget_is_learned_from_its_pong_and_its_acks() {
+        let mut a = dht(40);
+        let mut b = dht(41);
+        let (a_noise, b_noise) = (a.local_noise_pub, b.local_noise_pub);
+        let (a_addr, b_addr) = (addr(40, 4672), addr(41, 4672));
+        b.set_advertised_store_budget(Some(300));
+
+        let (_rid, ping) = a.build_ping();
+        let on_b = b.handle_message(&ping, a_addr, a_noise, 1000);
+        a.handle_message(&on_b.responses[0], b_addr, b_noise, 1001);
+        assert_eq!(a.peer_store_budget(&b.local_id()), Some(300));
+        assert_eq!(b.peer_store_budget(&a.local_id()), None, "a advertises nothing yet");
+
+        // Its tier tightened: the next ack says so.
+        b.set_advertised_store_budget(Some(200));
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[44u8; 32]);
+        let record = SignedRecord::keyword("delta", [4; 16], [0u8; 32], 100, "delta.iso", &sk);
+        let (_, frame, _) = a
+            .build_store_batch(&[messages::BatchedRecord {
+                key: record.keyword_hash,
+                record: record.data.clone(),
+                record_signature: record.signature,
+            }])
+            .expect("a batch");
+        let on_b = b.handle_message(&frame, a_addr, a_noise, 1002);
+        let on_a = a.handle_message(&on_b.responses[0], b_addr, b_noise, 1003);
+        assert!(on_a.store_batch_ack.is_some());
+        assert_eq!(a.peer_store_budget(&b.local_id()), Some(200));
+
+        a.forget_peer_store_budget(&b.local_id());
+        assert_eq!(a.peer_store_budget(&b.local_id()), None);
+
+        // A storer that stops advertising is paced at the default again.
+        a.note_peer_store_budget(b.local_id(), Some(200));
+        b.set_advertised_store_budget(None);
+        let (_, ping) = a.build_ping();
+        let on_b = b.handle_message(&ping, a_addr, a_noise, 1004);
+        a.handle_message(&on_b.responses[0], b_addr, b_noise, 1005);
+        assert_eq!(a.peer_store_budget(&b.local_id()), None);
     }
 
     /// An overlay of twenty-odd nodes is one replica set: every record already

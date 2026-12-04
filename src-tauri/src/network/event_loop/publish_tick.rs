@@ -63,6 +63,9 @@ pub(in crate::network) async fn on_publish_tick(
         // them used to log selected=82 / failed=102 against a
         // single seed that never completed a Noise handshake.
         let publishable = ember_publishable_peer_count(state);
+        let (lookups_waiting, oldest_wait) = ember_publish_lookup_waits(state);
+        let pace = ember_publish_pace(state);
+        let budgets_known = state.ember_dht.store_budgets_known();
         if contacts == 0 {
             info!(
                 "Ember publish cycle: idle, Ember overlay is empty so there is \
@@ -79,13 +82,20 @@ pub(in crate::network) async fn on_publish_tick(
         } else {
             info!(
                 "Ember publish cycle: contacts={contacts} ({verified} verified), \
+                 pace={pace}/min per storer ({budgets_known} advertise a budget), \
                  due={}, selected={}, awaiting lookup={}, awaiting placement={unplaced}, \
+                 lookups waiting={lookups_waiting} (oldest {oldest_wait}s), \
+                 left out over capacity={}, refused as full={} ({} storer/key refusals held), \
                  queued={queued}, in-flight={in_flight}, sent={} in {} frame(s), \
                  behind handshake={} in {} frame(s), held over={}, dropped={}, re-armed={}, \
+                 batches answered={} unanswered={}, \
                  acked={} of {} total, failed={} of {} total",
                 pass.due,
                 pass.selected,
                 pass.awaiting_lookup,
+                pass.left_out,
+                pass.refused_full,
+                state.ember_storer_refusals.len(),
                 pass.flush.records_sent,
                 pass.flush.frames_sent,
                 pass.flush.records_behind_handshake,
@@ -93,6 +103,8 @@ pub(in crate::network) async fn on_publish_tick(
                 pass.flush.records_carried,
                 pass.flush.records_dropped,
                 pass.flush.records_rearmed,
+                pass.batches_answered,
+                pass.batches_unanswered,
                 // Every other field on this line is per-cycle
                 // (`ember_publish_pass` is reset just below), but
                 // these two counters are session totals, so a cycle

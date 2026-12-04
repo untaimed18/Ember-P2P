@@ -50,6 +50,8 @@ mod udp;
 pub mod upnp;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ember_sim;
 
 /// The upload listener could not open the TCP port this session: another
 /// program holds it. Read by the connection doctor through the stats.
@@ -134,11 +136,11 @@ pub(crate) fn friend_marked_friends_only(friend: [u8; 16], file_hash: &[u8; 16])
 }
 use self::host_port_map::HostPortMap;
 use self::ember_publish::{
-    ember_batch_ack_deadline, EmberBatchInFlight, EmberBatchPublisher, EmberFlushStats,
-    EmberProxyBuddyPacer, EmberPublishAttempts, EmberPublishKind, EmberPublishPassStats, EmberRecordRef,
-    EmberStoreBeat, EMBER_BATCH_ACK_TIMEOUT, EMBER_BATCH_QUEUE_MAX, EMBER_FLUSH_INTERVAL,
-    EMBER_MAX_BATCH_FRAMES_PER_PEER, EMBER_PUBLISH_MAX_ATTEMPTS,
-    EMBER_STORE_RECORDS_PER_PEER_PER_MIN, K_EMBER_REPLICAS,
+    ember_advertised_store_budget, ember_batch_ack_deadline, ember_full_refusal, ember_store_pace, EmberBatchInFlight,
+    EmberBatchPublisher, EmberFlushStats, EmberProxyBuddyPacer, EmberPublishAttempts, EmberPublishKind,
+    EmberPublishPassStats, EmberRecordRef, EmberStoreBeat, EmberStorerRefusals, EMBER_BATCH_ACK_TIMEOUT,
+    EMBER_BATCH_QUEUE_MAX, EMBER_FLUSH_INTERVAL, EMBER_MAX_BATCH_FRAMES_PER_PEER,
+    EMBER_PUBLISH_MAX_ATTEMPTS, EMBER_STORE_RECORDS_PER_PEER_PER_MIN, K_EMBER_REPLICAS,
 };
 use self::health::{
     ActiveSourceInjectionStats, CompletedDigests, FriendRelayTicketPollResult, KnownMetSaveResult, NatProbeResult,
@@ -1114,6 +1116,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_publish_unplaced: HashMap::new(),
         ember_publish_placed: HashSet::new(),
         ember_publish_refusals: HashMap::new(),
+        ember_storer_refusals: EmberStorerRefusals::default(),
+        ember_kept_source_capacity: None,
+        ember_kept_keyword_capacity: None,
         ember_keyword_cap: HashMap::new(),
         ember_keyword_cap_at: None,
         ember_keyword_cap_files: 0,

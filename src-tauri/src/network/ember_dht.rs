@@ -1942,9 +1942,14 @@ pub(super) async fn run_ember_maintenance(
     // or 80 and this tick is where that changes. A minute of staleness on a
     // limit that only ever tightens by a third is not worth a table scan per
     // frame.
+    // Advertised from the same tier, so the budget a publisher paces to is one
+    // the gate enforces; publishers keep their own margin under it.
+    let scale = state.ember_dht.routing().scale();
+    state.ember_dht_protection.set_scale(scale);
+    let verified = state.ember_dht.routing().verified_len();
     state
-        .ember_dht_protection
-        .set_scale(state.ember_dht.routing().scale());
+        .ember_dht
+        .set_advertised_store_budget(ember_advertised_store_budget(verified));
 
     let demoted = state.ember_dht.enforce_scale_quotas();
     if demoted > 0 {
@@ -2387,7 +2392,7 @@ pub(super) async fn run_ember_maintenance(
     let republish_budget = if everyone_holds_everything || ember_publish_queue_is_backed_up(state) {
         0
     } else {
-        (ember_deliverable_records_per_tick(ember_publishable_peer_count(state)) / 2)
+        (ember_deliverable_records_per_tick(ember_publishable_peer_count(state), ember_publish_pace(state)) / 2)
             .min(EMBER_MAINT_MAX_REPUBLISH)
     };
     let republish_batch = if republish_budget == 0 {
@@ -3323,6 +3328,9 @@ pub(super) async fn handle_ember_dht_message(
     // of being locked out for the full republish interval.
     if let Some((rid, accepted)) = inbound.store_batch_ack {
         if let Some(from_id) = inbound.sender_id {
+            if state.ember_batch_publish.awaits_ack(rid, from_id) {
+                state.ember_publish_pass.batches_answered += 1;
+            }
             let outcome = state.ember_batch_publish.note_ack_with_reasons(
                 rid,
                 accepted,
@@ -3352,6 +3360,15 @@ pub(super) async fn handle_ember_dht_message(
                     // refused as stale or over that publisher's cap, is not.
                     if reference.kind != EmberPublishKind::Replication {
                         note_ember_refusal_reason(&mut state.ember_diagnostics, refusal);
+                    }
+                    if let Some((scope, hold)) = ember_full_refusal(
+                        from_id,
+                        reference,
+                        refusal,
+                        EMBER_SOURCE_RECORD_TTL,
+                        EMBER_KEYWORD_RECORD_TTL,
+                    ) {
+                        state.ember_storer_refusals.note(scope, now + hold);
                     }
                     note_ember_store_attempt_failed(state, reference, refusal, now);
                 }
