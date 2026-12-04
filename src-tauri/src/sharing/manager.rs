@@ -1211,6 +1211,22 @@ impl TransferManager {
 
             let history = self.speed_history.entry(id.to_string()).or_default();
 
+            // Whether bytes arrived since the event before: on the wire, or on
+            // disk. A worker's first event says where the file stands, not that
+            // anything came — a resumed download's carries the `.part.met` wire
+            // total and the on-disk figure the restore already showed — and
+            // stamping it put every download Ember started at "just now" in
+            // Last Reception.
+            let received = history.back().is_some_and(|&(before, _)| transferred > before)
+                || unique_completed.is_some_and(|unique| {
+                    let unique = if transfer.total_size > 0 {
+                        unique.min(transfer.total_size)
+                    } else {
+                        unique
+                    };
+                    unique > transfer.completed_size
+                });
+
             history.push_back((transferred, now));
 
             // Prune samples older than the rolling window
@@ -1298,7 +1314,9 @@ impl TransferManager {
                 }
             }
             transfer.speed = speed;
-            transfer.last_received = Some(chrono::Utc::now().timestamp());
+            if received {
+                transfer.last_received = Some(chrono::Utc::now().timestamp());
+            }
             Self::clear_failure_context(transfer);
             Self::clear_runtime_health(transfer);
         }
@@ -1844,9 +1862,21 @@ impl TransferManager {
             |s| matches!((s.available_parts, s.total_parts), (Some(a), Some(t)) if t > 0 && a >= t),
         );
         if seen_complete {
-            if let Some(transfer) = self.active.get_mut(transfer_id) {
-                transfer.last_seen_complete = Some(chrono::Utc::now().timestamp());
+            self.note_seen_complete(transfer_id, chrono::Utc::now().timestamp());
+        }
+    }
+
+    /// The file was seen complete on the network at `at` (eMule's
+    /// `lastseencomplete`): one source holds every part, or the sources a
+    /// worker knows hold every part between them. False when no running
+    /// download is `id`.
+    pub fn note_seen_complete(&mut self, id: &str, at: i64) -> bool {
+        match self.active.get_mut(id) {
+            Some(transfer) if transfer.direction == TransferDirection::Download => {
+                transfer.last_seen_complete = Some(at);
+                true
             }
+            _ => false,
         }
     }
 
@@ -4379,6 +4409,53 @@ mod tests {
              window only justifies {window_rate} B/s, and the difference is \
              what printed above the configured upload limit"
         );
+    }
+
+    /// Last Reception moves when bytes arrive, not when a worker starts: a
+    /// resumed download's first event restates where the `.part` stands.
+    #[test]
+    fn last_reception_moves_only_when_bytes_arrive() {
+        const BEFORE: i64 = 1_700_000_100;
+        let mut manager = TransferManager::new(2);
+        let mut resumed = download("resumed");
+        resumed.status = TransferStatus::Active;
+        resumed.completed_size = 1_000;
+        resumed.transferred = 1_000;
+        resumed.last_received = Some(BEFORE);
+        assert!(manager.enqueue(resumed));
+        assert!(manager.enqueue(download("fresh")));
+        let received = |manager: &TransferManager, id: &str| manager.active[id].last_received;
+
+        // The wire total from `.part.met` is above the on-disk floor the
+        // restore showed, and the on-disk figure is what it was.
+        manager.update_progress("resumed", 1_200, Some(1_000));
+        assert_eq!(received(&manager, "resumed"), Some(BEFORE), "a worker starting is not a reception");
+        manager.update_progress("resumed", 1_200, Some(1_000));
+        assert_eq!(received(&manager, "resumed"), Some(BEFORE));
+        manager.update_progress("resumed", 1_300, Some(1_000));
+        assert!(
+            received(&manager, "resumed") > Some(BEFORE),
+            "duplicate blocks are still bytes arriving"
+        );
+
+        manager.update_progress("fresh", 512, Some(512));
+        assert!(received(&manager, "fresh").is_some(), "a new download's first bytes count");
+    }
+
+    #[test]
+    fn only_a_running_download_is_seen_complete() {
+        let mut manager = TransferManager::new(1);
+        assert!(manager.enqueue(download("running")));
+        assert!(!manager.enqueue(download("waiting")), "one slot, so this one queues");
+        let mut upload = download("upload");
+        upload.direction = TransferDirection::Upload;
+        assert!(manager.enqueue(upload));
+
+        assert!(manager.note_seen_complete("running", 1_700_000_200));
+        assert_eq!(manager.active["running"].last_seen_complete, Some(1_700_000_200));
+        assert!(!manager.note_seen_complete("waiting", 1_700_000_200), "a queued row has no worker to see it");
+        assert!(!manager.note_seen_complete("upload", 1_700_000_200));
+        assert!(!manager.note_seen_complete("gone", 1_700_000_200));
     }
 
     /// Issue 115: even after the window floor, a slot can still print above

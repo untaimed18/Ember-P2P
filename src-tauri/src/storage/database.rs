@@ -68,6 +68,9 @@ pub struct TransferProgressRow {
     pub transferred: u64,
     pub progress: f64,
     pub speed: u64,
+    /// When data last arrived (the Last Reception column); `None` keeps the
+    /// one on record.
+    pub last_received: Option<i64>,
     /// The download folder holding the `.part`, when known; `None` keeps the
     /// one on record.
     pub part_folder: Option<String>,
@@ -3649,6 +3652,12 @@ impl Database {
             "preview_priority",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // When a download's file was last seen complete on the network and
+        // when its data last arrived, so a restart does not blank the Last
+        // Seen Complete and Last Reception columns; NULL for never. Outside
+        // the numbered chain for the same reason.
+        Self::add_column_if_missing(&conn, "transfers", "last_seen_complete", "INTEGER")?;
+        Self::add_column_if_missing(&conn, "transfers", "last_received", "INTEGER")?;
         // When a friend's note first held an offer we sent, and whether a
         // session ending has let it go since; see
         // `hold_chat_attachment_offer`. Outside the numbered chain for the
@@ -5164,7 +5173,7 @@ impl Database {
         // still owned by a known transfer id and survive orphan sweep. They are
         // restored into the manager as Failed (not auto-started).
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, file_hash, peer_id, peer_name, direction, status, progress, speed, total_size, transferred, started_at, priority, category, expected_aich, ember_file_hash, friends_only, failure_code, preview_priority
+            "SELECT id, file_name, file_hash, peer_id, peer_name, direction, status, progress, speed, total_size, transferred, started_at, priority, category, expected_aich, ember_file_hash, friends_only, failure_code, preview_priority, last_seen_complete, last_received
              FROM transfers
              WHERE status NOT IN ('completed', 'noneneeded')
                AND status NOT LIKE 'queue_overflow%'
@@ -5283,8 +5292,16 @@ impl Database {
                         active_sources: 0,
                         queued_sources: 0,
                         queue_rank: None,
-                        last_seen_complete: None,
-                        last_received: None,
+                        last_seen_complete: row
+                            .get::<_, Option<i64>>(19)
+                            .ok()
+                            .flatten()
+                            .filter(|at| *at > 0),
+                        last_received: row
+                            .get::<_, Option<i64>>(20)
+                            .ok()
+                            .flatten()
+                            .filter(|at| *at > 0),
                         health: TransferHealth::Healthy,
                         health_reason: None,
                         health_code: None,
@@ -5746,9 +5763,14 @@ impl Database {
     /// its own progress.
     ///
     /// All rows go in one transaction, so the flush costs one WAL fsync under
-    /// `synchronous=FULL` rather than one per running download.
-    pub fn update_transfer_progress_batch(&self, rows: &[TransferProgressRow]) -> anyhow::Result<()> {
-        if rows.is_empty() {
+    /// `synchronous=FULL` rather than one per running download. When each of
+    /// `seen_complete` was last seen complete goes in the same one.
+    pub fn update_transfer_progress_batch(
+        &self,
+        rows: &[TransferProgressRow],
+        seen_complete: &[(String, i64)],
+    ) -> anyhow::Result<()> {
+        if rows.is_empty() && seen_complete.is_empty() {
             return Ok(());
         }
         let mut conn = self.conn.lock();
@@ -5761,7 +5783,8 @@ impl Database {
         {
             let mut stmt = tx.prepare(
                 "UPDATE transfers
-                 SET transferred = ?1, progress = ?2, speed = ?3
+                 SET transferred = ?1, progress = ?2, speed = ?3,
+                     last_received = COALESCE(?5, last_received)
                  WHERE id = ?4 AND status NOT IN ('completed', 'cancelled')",
             )?;
             for row in rows {
@@ -5769,11 +5792,16 @@ impl Database {
                     i64::try_from(row.transferred).unwrap_or(i64::MAX),
                     row.progress,
                     i64::try_from(row.speed).unwrap_or(i64::MAX),
-                    row.transfer_id
+                    row.transfer_id,
+                    row.last_received,
                 ])?;
                 if let Some(folder) = row.part_folder.as_deref().filter(|_| updated > 0) {
                     Self::upsert_part_folder(&tx, &row.transfer_id, folder)?;
                 }
+            }
+            let mut seen = tx.prepare("UPDATE transfers SET last_seen_complete = ?1 WHERE id = ?2")?;
+            for (transfer_id, at) in seen_complete {
+                seen.execute(params![at, transfer_id])?;
             }
         }
         tx.commit()?;
@@ -20405,17 +20433,21 @@ mod tests {
             transferred,
             progress: 25.0 * transferred as f64,
             speed: 7,
+            last_received: None,
             part_folder: folder.map(str::to_string),
         };
-        db.update_transfer_progress_batch(&[
-            row("t-a", 1, Some("D:/a")),
-            row("t-b", 2, None),
-            row("t-done", 1, Some("D:/done")),
-            row("t-gone", 1, None),
-            row("t-missing", 1, Some("D:/missing")),
-        ])
+        db.update_transfer_progress_batch(
+            &[
+                row("t-a", 1, Some("D:/a")),
+                row("t-b", 2, None),
+                row("t-done", 1, Some("D:/done")),
+                row("t-gone", 1, None),
+                row("t-missing", 1, Some("D:/missing")),
+            ],
+            &[],
+        )
         .unwrap();
-        db.update_transfer_progress_batch(&[]).unwrap();
+        db.update_transfer_progress_batch(&[], &[]).unwrap();
 
         let stored = |id: &str| -> (i64, f64) {
             db.conn
@@ -20433,6 +20465,59 @@ mod tests {
         assert_eq!(folders.get("t-a").map(String::as_str), Some("D:/a"));
         assert!(!folders.contains_key("t-done"));
         assert!(!folders.contains_key("t-missing"), "no row, no folder");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// Last Seen Complete and Last Reception come back after a restart rather
+    /// than starting blank, and a flush that knows neither keeps them.
+    #[test]
+    fn seen_complete_and_last_reception_survive_a_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-progress-stamps-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Database::open_at(&path).unwrap();
+        for id in ["t-run", "t-new"] {
+            db.conn
+                .lock()
+                .execute(
+                    "INSERT INTO transfers (
+                        id, file_name, file_hash, peer_id, peer_name, direction, status,
+                        progress, speed, total_size, transferred, started_at, priority,
+                        category, expected_aich, ember_file_hash
+                     ) VALUES (?1, 'file.bin', ?2, '', '', 'download', 'active', 0, 0, 4, 0, 1, 'normal', '', NULL, NULL)",
+                    params![id, if id == "t-run" { "66".repeat(16) } else { "77".repeat(16) }],
+                )
+                .unwrap();
+        }
+        let row = |last_received: Option<i64>| TransferProgressRow {
+            transfer_id: "t-run".to_string(),
+            transferred: 2,
+            progress: 50.0,
+            speed: 0,
+            last_received,
+            part_folder: None,
+        };
+        db.update_transfer_progress_batch(
+            &[row(Some(1_700_000_050))],
+            &[("t-run".to_string(), 1_700_000_040)],
+        )
+        .unwrap();
+        db.update_transfer_progress_batch(&[row(None)], &[]).unwrap();
+        drop(db);
+
+        let db = Database::open_at(&path).unwrap();
+        let restored = db.get_incomplete_downloads().unwrap();
+        let run = restored.iter().find(|t| t.id == "t-run").unwrap();
+        assert_eq!(run.last_received, Some(1_700_000_050));
+        assert_eq!(run.last_seen_complete, Some(1_700_000_040));
+        let new = restored.iter().find(|t| t.id == "t-new").unwrap();
+        assert_eq!((new.last_received, new.last_seen_complete), (None, None));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -20475,11 +20560,12 @@ mod tests {
             transferred,
             progress,
             speed: 0,
+            last_received: None,
             part_folder: folder.map(str::to_string),
         };
-        db.update_transfer_progress_batch(&[progress_row("t-active", 2, 50.0, Some("D:/old"))]).unwrap();
-        db.update_transfer_progress_batch(&[progress_row("t-done", 2, 50.0, Some("D:/old"))]).unwrap();
-        db.update_transfer_progress_batch(&[progress_row("t-active", 3, 75.0, None)]).unwrap();
+        db.update_transfer_progress_batch(&[progress_row("t-active", 2, 50.0, Some("D:/old"))], &[]).unwrap();
+        db.update_transfer_progress_batch(&[progress_row("t-done", 2, 50.0, Some("D:/old"))], &[]).unwrap();
+        db.update_transfer_progress_batch(&[progress_row("t-active", 3, 75.0, None)], &[]).unwrap();
         let folders = db.download_part_folders().unwrap();
         assert_eq!(folders.get("t-active").map(String::as_str), Some("D:/old"));
         assert!(!folders.contains_key("t-done"), "a finished row records no folder");

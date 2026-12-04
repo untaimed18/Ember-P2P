@@ -3289,6 +3289,7 @@ impl MultiSourceDownload {
         let agg_control = self.control.clone();
         let agg_file_name = self.file_name.clone();
         let agg_requires_final_aich = self.expected_aich_master.is_some();
+        let agg_chunk_selector = chunk_selector.clone();
         let progress_gate = ProgressGate::new(tracker.read().await.transferred_counter());
         let agg_gate = progress_gate.clone();
 
@@ -3320,6 +3321,7 @@ impl MultiSourceDownload {
             // Skip the immediate first tick so we don't emit before any
             // data arrives.
             interval.tick().await;
+            let mut next_complete_check = tokio::time::Instant::now();
 
             loop {
                 tokio::select! {
@@ -3330,6 +3332,16 @@ impl MultiSourceDownload {
                         }
                     }
                     _ = interval.tick() => {
+                        if tokio::time::Instant::now() >= next_complete_check {
+                            next_complete_check = tokio::time::Instant::now() + SEEN_COMPLETE_RECHECK;
+                            if complete_source_count(&*agg_chunk_selector.read().await) > 0 {
+                                let _ = event_tx_clone
+                                    .send(DownloadEvent::SeenComplete {
+                                        transfer_id: transfer_id.clone(),
+                                    })
+                                    .await;
+                            }
+                        }
                         let cur_active = agg_active.load(Ordering::Relaxed);
                         let cur_queued = agg_queued.load(Ordering::Relaxed);
                         let cur_total = agg_total.load(Ordering::Relaxed);
@@ -6369,6 +6381,10 @@ fn send_reserved_download_events(
 }
 
 const PROGRESS_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often a running download asks its rarity table whether the swarm holds
+/// every part, so Last Seen Complete keeps moving while a complete source
+/// stays with us rather than standing at the moment it answered.
+const SEEN_COMPLETE_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// Below the interval so aggregators whose ticks drift apart still get the
 /// slot at about one emit per interval between them.
 const PROGRESS_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(150);
@@ -9116,7 +9132,7 @@ async fn download_parts_from_source(
         };
         match (rarity_avail, &chunk_sel) {
             (Some(pfs), Some(cs)) => {
-                {
+                let seen_complete = {
                     let mut cs = cs.write().await;
                     for (i, &has) in pfs.iter().enumerate() {
                         if i < cs.part_frequency.len() && has {
@@ -9124,6 +9140,18 @@ async fn download_parts_from_source(
                         }
                     }
                     cs.total_sources = cs.total_sources.saturating_add(1);
+                    complete_source_count(&cs) > 0
+                };
+                // Here as well as on the aggregator's minute: a seeder that
+                // answers and then refuses us is gone before that comes round.
+                if seen_complete {
+                    if let Some(ref etx) = event_tx {
+                        let _ = etx
+                            .send(DownloadEvent::SeenComplete {
+                                transfer_id: transfer_id.clone(),
+                            })
+                            .await;
+                    }
                 }
                 Some(WireAvailabilityGuard {
                     chunk_sel: Some(cs.clone()),
