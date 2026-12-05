@@ -1,0 +1,17 @@
+# cargo-audit configuration (https://github.com/rustsec/rustsec/tree/main/cargo-audit)
+#
+# Run from this directory:  cargo audit
+#
+# Documented, accepted exceptions follow. Everything NOT listed here must stay
+# clean — re-triage on every dependency bump.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3: scalar multiplication bug in the AVX-512 (IFMA)
+    # backend, fixed only in 5.1. That backend is `#[cfg(nightly)]` in 4.x —
+    # its build script sets the cfg only under a nightly rustc — and the server
+    # builds with stable (the Dockerfile's `rust:1.94-slim`, CI's stable
+    # toolchain), so the code is never compiled in. Moving to 5.x waits on
+    # ed25519-dalek doing so. Re-triage if a build ever moves to nightly.
+    "RUSTSEC-2026-0620",
+]
