@@ -46,6 +46,13 @@ struct SimConfig {
     /// Whether the publisher remembers the records storers refused as full
     /// and stops sending them there. Off to measure what that saves.
     remember_refusals: bool,
+    /// Whether every node runs storer replication, as the maintenance tick
+    /// does once its table outgrows one replica set. A run that replicates
+    /// goes its full length rather than stopping when the library drains.
+    replicate: bool,
+    /// Whether nodes answer `STORE_OFFER`, so replication offers records
+    /// before sending them. Off is every node on a build that predates it.
+    offers: bool,
 }
 
 impl Default for SimConfig {
@@ -57,6 +64,8 @@ impl Default for SimConfig {
             replicas: K_EMBER_REPLICAS,
             store_keys: None,
             remember_refusals: true,
+            replicate: false,
+            offers: true,
         }
     }
 }
@@ -71,6 +80,52 @@ struct SimNode {
     /// A verified-contact count the node's maintenance reads in place of its
     /// table's, for a node whose table is growing.
     forced_contacts: Option<usize>,
+    /// This node's storer replication: its own queue, paced as the publisher's
+    /// is, as the live node shares one queue between the two.
+    replication: EmberBatchPublisher,
+    /// Replicated records it is offering, or will offer, before sending.
+    offers: EmberOfferQueue,
+}
+
+impl SimNode {
+    /// Node `i`, keyed and addressed from its index.
+    fn new(i: usize, legacy: bool, offers: bool) -> Self {
+        let seed = i as u8 + 1;
+        let noise = [seed; 32];
+        let ip = Ipv4Addr::new(10, seed, 0, 1);
+        let mut dht = EmberDht::new([seed; 32], noise, false);
+        dht.set_advertised_buddy(noise, ip, 4672);
+        dht.set_answers_store_offers(offers);
+        SimNode {
+            dht,
+            gate: DhtProtection::new(),
+            addr: SocketAddr::from((ip, 4672)),
+            noise,
+            online: true,
+            legacy,
+            forced_contacts: None,
+            replication: EmberBatchPublisher::default(),
+            offers: EmberOfferQueue::default(),
+        }
+    }
+}
+
+/// What storer replication did, across every node.
+#[derive(Default, Debug, Clone, Copy)]
+struct ReplicationStats {
+    /// Records put on the wire, counting each storer's copy.
+    records_sent: usize,
+    /// Of those, records the storer already held, byte for byte: what an offer
+    /// would have saved.
+    already_held: usize,
+    /// Copies storers took.
+    copies: usize,
+    /// Copies storers turned away.
+    refused: usize,
+    /// Records offered rather than sent, and of those, the ones a storer
+    /// asked for.
+    offered: usize,
+    offer_wanted: usize,
 }
 
 /// What a run did, for the assertions and the report.
@@ -127,15 +182,39 @@ struct Sim {
     files: Vec<([u8; 16], [u8; 16], [u8; 16])>,
     pending: VecDeque<EmberRecordRef>,
     placed: HashSet<EmberRecordRef>,
-    /// Acks sent during the current flush, by the storer that sent them. A
-    /// flush puts every frame on the wire before the first ack is back, so
-    /// they are read only once it has.
-    acks: Vec<(usize, Vec<u8>)>,
+    /// Acks sent during the current flush: the storer that sent each and the
+    /// node it answers. A flush puts every frame on the wire before the first
+    /// ack is back, so they are read only once it has.
+    acks: Vec<(usize, usize, Vec<u8>)>,
     stats: SimStats,
+    replication: ReplicationStats,
     t0: Instant,
     unix0: i64,
     /// Simulated minutes run so far, across rounds, so time never goes back.
     clock_minutes: u64,
+}
+
+/// Records a node replicates per tick in the simulation, well under the live
+/// budget so a run takes seconds. It sets how fast replication repairs the
+/// overlay, not what share of what it sends the storer already holds.
+const SIM_REPLICATION_PER_TICK: usize = 24;
+
+/// How fully the overlay holds the library's keyword records: of each record's
+/// k closest online nodes, how many hold that exact copy.
+#[derive(Default, Debug, Clone, Copy)]
+struct ReplicaHealth {
+    /// Holder slots, k per record.
+    slots: usize,
+    /// Of those, the ones that hold the record.
+    held: usize,
+    /// Records none of their k closest online nodes hold.
+    missing: usize,
+}
+
+impl ReplicaHealth {
+    fn share(&self) -> f64 {
+        self.held as f64 / self.slots.max(1) as f64
+    }
 }
 
 /// Words file names are built from. Each is shared by a few dozen files at
@@ -149,24 +228,13 @@ impl Sim {
     fn new(cfg: SimConfig) -> Self {
         assert!(cfg.nodes >= 2 && cfg.nodes < 250, "one /24 per node, seeded by a byte");
         let legacy = (cfg.nodes as f64 * cfg.legacy_share).round() as usize;
+        // Legacy nodes are taken from the end, so the publisher, node 0, is one
+        // only when every node is.
+        // A legacy build predates offers as well as the advertised budget.
         let nodes: Vec<SimNode> = (0..cfg.nodes)
             .map(|i| {
-                let seed = i as u8 + 1;
-                let noise = [seed; 32];
-                let ip = Ipv4Addr::new(10, seed, 0, 1);
-                let mut dht = EmberDht::new([seed; 32], noise, false);
-                dht.set_advertised_buddy(noise, ip, 4672);
-                SimNode {
-                    dht,
-                    gate: DhtProtection::new(),
-                    addr: SocketAddr::from((ip, 4672)),
-                    noise,
-                    online: true,
-                    // Taken from the end, so the publisher, node 0, is one only
-                    // when every node is.
-                    legacy: i >= cfg.nodes - legacy,
-                    forced_contacts: None,
-                }
+                let legacy = i >= cfg.nodes - legacy;
+                SimNode::new(i, legacy, cfg.offers && !legacy)
             })
             .collect();
         let index = nodes.iter().enumerate().map(|(i, n)| (n.dht.local_id(), i)).collect();
@@ -185,6 +253,7 @@ impl Sim {
             placed: HashSet::new(),
             acks: Vec::new(),
             stats: SimStats::default(),
+            replication: ReplicationStats::default(),
             t0: Instant::now(),
             unix0: chrono::Utc::now().timestamp(),
             clock_minutes: 0,
@@ -199,8 +268,40 @@ impl Sim {
         // A second round, so each node's budget rides a PONG as it does once a
         // live node has run its first maintenance tick.
         sim.ping_everyone(sim.t0);
+        for node in &mut sim.nodes {
+            node.dht.refresh_selective_storer();
+        }
         sim.build_library();
         sim
+    }
+
+    /// Bring `count` new nodes online, with empty stores, each known to every
+    /// node and knowing every node: the overlay's churn from the arriving side.
+    fn join(&mut self, count: usize) {
+        let now = self.t0 + Duration::from_secs(self.clock_minutes * 60);
+        let first = self.nodes.len();
+        for i in first..first + count {
+            self.nodes.push(SimNode::new(i, false, self.cfg.offers));
+            self.index.insert(self.nodes[i].dht.local_id(), i);
+        }
+        for new in first..first + count {
+            for other in 0..self.nodes.len() {
+                if other == new || !self.nodes[other].online {
+                    continue;
+                }
+                for (from, to) in [(new, other), (other, new)] {
+                    let (_, ping) = self.nodes[from].dht.build_ping();
+                    let answered = self.deliver(from, to, &ping, now);
+                    for pong in answered.responses {
+                        self.deliver(to, from, &pong, now);
+                    }
+                }
+            }
+        }
+        self.maintain();
+        for node in &mut self.nodes {
+            node.dht.refresh_selective_storer();
+        }
     }
 
     fn unix(&self, now: Instant) -> i64 {
@@ -298,7 +399,11 @@ impl Sim {
 
     /// The pace the publisher budgets each tick to, as `ember_publish_pace` does.
     fn pace(&self) -> usize {
-        let dht = &self.nodes[self.publisher].dht;
+        self.pace_of(self.publisher)
+    }
+
+    fn pace_of(&self, node: usize) -> usize {
+        let dht = &self.nodes[node].dht;
         ember_budgeting_pace(
             dht.routing()
                 .all_contacts()
@@ -306,6 +411,72 @@ impl Sim {
                 .filter(|c| c.is_verified())
                 .map(|c| ember_store_pace(dht.peer_store_budget(&c.node_id))),
         )
+    }
+
+    /// One maintenance tick's storer replication on every node, shaped as
+    /// `run_ember_maintenance` does it: half the deliverable budget, nothing
+    /// while the node's queue is backed up or it is not a selective storer.
+    ///
+    /// Every record is due on every pass (a zero interval), so each tick hands
+    /// out a full budget, round-robin through the store. That is the live
+    /// node's steady state while its republish backlog shows a number.
+    fn replicate(&mut self) {
+        for i in 0..self.nodes.len() {
+            if !self.nodes[i].online || !self.nodes[i].dht.selective_storer() {
+                continue;
+            }
+            let contacts = self.nodes[i].dht.routing().verified_held();
+            let pace = self.pace_of(i);
+            if self.nodes[i].replication.queued_count >= ember_publish_backpressure_threshold(contacts, pace) {
+                continue;
+            }
+            let budget = (ember_deliverable_records_per_tick(contacts, pace) / 2)
+                .min(EMBER_MAINT_MAX_REPUBLISH)
+                .min(SIM_REPLICATION_PER_TICK);
+            let queued_at = self.t0;
+            let node = &mut self.nodes[i];
+            for (data, signature) in node.dht.take_republish_batch(Duration::ZERO, budget, false) {
+                let Some(record) = ember::dht::publish::SignedRecord::from_wire(&data, signature) else {
+                    continue;
+                };
+                let targets: Vec<_> = node
+                    .dht
+                    .routing()
+                    .find_closest_prefer_verified(&EmberNodeId(record.keyword_hash), K_EMBER_REPLICAS)
+                    .into_iter()
+                    .filter(|c| c.is_verified())
+                    .collect();
+                let reference = EmberRecordRef {
+                    file_hash: record.file_hash,
+                    kind: EmberPublishKind::Replication,
+                    key: record.keyword_hash,
+                };
+                let batched = BatchedRecord {
+                    key: record.keyword_hash,
+                    record: data,
+                    record_signature: signature,
+                };
+                // As `run_ember_maintenance` does: offered to storers that
+                // answer offers, sent whole to the rest.
+                let (offer_to, send_to): (Vec<_>, Vec<_>) = targets
+                    .into_iter()
+                    .partition(|c| node.dht.peer_answers_store_offers(&c.node_id));
+                let sent = send_to.is_empty() || node.replication.enqueue(&send_to, reference, batched.clone());
+                let offered = offer_to.iter().all(|contact| {
+                    node.offers.enqueue(
+                        contact,
+                        ember_publish::EmberQueuedRecord {
+                            reference,
+                            record: batched.clone(),
+                            queued_at,
+                        },
+                    )
+                });
+                if (send_to.is_empty() && offer_to.is_empty()) || !sent || !offered {
+                    node.dht.mark_republish_due(&record.keyword_hash, &signature);
+                }
+            }
+        }
     }
 
     /// One publish tick: queue as many records as the tick's budget allows.
@@ -350,7 +521,8 @@ impl Sim {
         }
     }
 
-    /// One flush, shaped as `flush_ember_batch_publish`.
+    /// One flush, shaped as `flush_ember_batch_publish`: the publisher's
+    /// library queue, then every node's replication queue, then the acks.
     fn flush(&mut self, now: Instant) {
         self.stats.unanswered_batches += self
             .batches
@@ -364,27 +536,110 @@ impl Sim {
         for node in self.batches.take_unanswered_peers() {
             self.nodes[self.publisher].dht.forget_peer_store_budget(&node);
         }
+        let mut batches = std::mem::take(&mut self.batches);
+        let (sent, dropped) = self.drain(self.publisher, &mut batches, false, now);
+        self.batches = batches;
+        self.stats.records_sent += sent;
+        for dropped in dropped {
+            self.retry(dropped.reference);
+        }
 
-        let mut destinations: Vec<EmberNodeId> = self.batches.queued.keys().copied().collect();
-        destinations.sort_by_key(|id| id.0);
-        for node_id in destinations {
-            let Some((contact, mut queued)) = self.batches.queued.remove(&node_id) else {
+        if self.cfg.replicate {
+            for i in 0..self.nodes.len() {
+                self.offer(i, now);
+            }
+            for i in 0..self.nodes.len() {
+                let mut batches = std::mem::take(&mut self.nodes[i].replication);
+                batches.expire(now);
+                for node in batches.take_unanswered_peers() {
+                    self.nodes[i].dht.forget_peer_store_budget(&node);
+                }
+                let (sent, dropped) = self.drain(i, &mut batches, true, now);
+                self.replication.records_sent += sent;
+                for dropped in dropped {
+                    self.nodes[i].dht.mark_republish_due(&dropped.record.key, &dropped.record.record_signature);
+                }
+                self.nodes[i].replication = batches;
+            }
+        }
+
+        for (storer, sender, ack) in std::mem::take(&mut self.acks) {
+            self.read_ack(storer, sender, &ack, now);
+        }
+    }
+
+    /// Node `from`'s offers for this flush, shaped as `flush_ember_store_offers`.
+    /// The storers' answers wait with the batch acks for the end of the flush.
+    fn offer(&mut self, from: usize, now: Instant) {
+        for lost in self.nodes[from].offers.expire(now) {
+            self.nodes[from]
+                .dht
+                .mark_republish_due(&lost.record.key, &lost.record.record_signature);
+        }
+        if !self.nodes[from].online {
+            return;
+        }
+        for node_id in self.nodes[from].offers.destinations() {
+            let Some((contact, mut records)) = self.nodes[from].offers.take(&node_id) else {
                 continue;
             };
-            self.batches.queued_count -= queued.len();
-            let budget = self.nodes[self.publisher].dht.peer_store_budget(&node_id);
-            let pace = self.batches.pace_for(node_id, budget, now);
-            let allowance = self.batches.record_allowance(node_id, now, pace);
+            let mut frames = 0usize;
+            while !records.is_empty() && frames < EMBER_MAX_OFFER_FRAMES_PER_PEER {
+                let rest = records.split_off(records.len().min(ember::dht::messages::MAX_STORE_OFFER_ENTRIES));
+                let offer = std::mem::replace(&mut records, rest);
+                let entries = offer.iter().map(|queued| ember_offer_entry(&queued.record)).collect();
+                let (request_id, frame) = self.nodes[from].dht.build_store_offer(entries);
+                self.replication.offered += offer.len();
+                self.nodes[from]
+                    .offers
+                    .note_sent(request_id, &contact, offer, now + EMBER_BATCH_ACK_TIMEOUT);
+                frames += 1;
+                let to = self.index[&node_id];
+                if self.nodes[to].online {
+                    let answered = self.deliver(from, to, &frame, now);
+                    self.acks.extend(answered.responses.into_iter().map(|ack| (to, from, ack)));
+                }
+            }
+            for dropped in self.nodes[from].offers.carry_over(&contact, records) {
+                self.nodes[from]
+                    .dht
+                    .mark_republish_due(&dropped.record.key, &dropped.record.record_signature);
+            }
+        }
+    }
+
+    /// Send what `batches`, node `from`'s queue, may send this flush. Returns
+    /// the records sent and those carry-over had to drop.
+    fn drain(
+        &mut self,
+        from: usize,
+        batches: &mut EmberBatchPublisher,
+        replicating: bool,
+        now: Instant,
+    ) -> (usize, Vec<ember_publish::EmberQueuedRecord>) {
+        let (mut total, mut dropped) = (0usize, Vec::new());
+        if !self.nodes[from].online {
+            return (total, dropped);
+        }
+        let mut destinations: Vec<EmberNodeId> = batches.queued.keys().copied().collect();
+        destinations.sort_by_key(|id| id.0);
+        for node_id in destinations {
+            let Some((contact, mut queued)) = batches.queued.remove(&node_id) else {
+                continue;
+            };
+            batches.queued_count -= queued.len();
+            let budget = self.nodes[from].dht.peer_store_budget(&node_id);
+            let pace = batches.pace_for(node_id, budget, now);
+            let allowance = batches.record_allowance(node_id, now, pace);
             let wire: Vec<BatchedRecord> = queued.iter().map(|q| q.record.clone()).collect();
             let (mut offset, mut frames, mut sent) = (0usize, 0usize, 0usize);
             while offset < wire.len() && frames < EMBER_MAX_BATCH_FRAMES_PER_PEER && sent < allowance {
                 let window = (offset + (allowance - sent)).min(wire.len());
-                let Some((request_id, frame, taken)) =
-                    self.nodes[self.publisher].dht.build_store_batch(&wire[offset..window])
+                let Some((request_id, frame, taken)) = self.nodes[from].dht.build_store_batch(&wire[offset..window])
                 else {
                     break;
                 };
-                self.batches.in_flight.insert(
+                batches.in_flight.insert(
                     request_id,
                     EmberBatchInFlight {
                         node_id,
@@ -393,49 +648,93 @@ impl Sim {
                         voided: 0,
                     },
                 );
+                self.send_batch(from, node_id, &frame, &wire[offset..offset + taken], replicating, now);
                 offset += taken;
                 frames += 1;
                 sent += taken;
-                self.stats.records_sent += taken;
-                self.send_batch(node_id, &frame, taken, now);
             }
-            self.batches.note_records_sent(node_id, now, sent);
+            batches.note_records_sent(node_id, now, sent);
+            total += sent;
             if offset < queued.len() {
                 let tail = queued.split_off(offset);
-                for dropped in self.batches.carry_over(node_id, &contact, tail) {
-                    self.retry(dropped.reference);
-                }
+                dropped.extend(batches.carry_over(node_id, &contact, tail));
             }
         }
-        for (from, ack) in std::mem::take(&mut self.acks) {
-            self.read_ack(from, &ack, now);
-        }
+        (total, dropped)
     }
 
-    /// Put one batch through its storer's gate and engine. Its ack waits for
-    /// the end of the flush.
-    fn send_batch(&mut self, to_id: EmberNodeId, frame: &[u8], records: usize, now: Instant) {
+    /// Put one batch from node `from` through its storer's gate and engine.
+    /// Its ack waits for the end of the flush.
+    fn send_batch(
+        &mut self,
+        from: usize,
+        to_id: EmberNodeId,
+        frame: &[u8],
+        records: &[BatchedRecord],
+        replicating: bool,
+        now: Instant,
+    ) {
         let to = self.index[&to_id];
         if !self.nodes[to].online {
             return;
         }
-        let (ip, from_id) = (self.nodes[self.publisher].addr.ip(), self.nodes[self.publisher].dht.local_id());
-        if !self.nodes[to].gate.allow_store_batch_at(ip, Some(from_id.0), records as u32, now) {
+        // Counted before delivery, so a copy this batch itself places is not
+        // read as one the storer already had.
+        if replicating {
+            let storer = &self.nodes[to].dht;
+            self.replication.already_held += records
+                .iter()
+                .filter(|r| {
+                    let mut prefix = [0u8; 8];
+                    prefix.copy_from_slice(&r.record_signature[..8]);
+                    storer.holds_copy(&r.key, &prefix)
+                })
+                .count();
+        }
+        let (ip, from_id) = (self.nodes[from].addr.ip(), self.nodes[from].dht.local_id());
+        if !self.nodes[to].gate.allow_store_batch_at(ip, Some(from_id.0), records.len() as u32, now) {
             self.stats.rate_refused_frames += 1;
             return;
         }
-        let stored = self.deliver(self.publisher, to, frame, now);
-        self.acks.extend(stored.responses.into_iter().map(|ack| (to, ack)));
+        let stored = self.deliver(from, to, frame, now);
+        self.acks.extend(stored.responses.into_iter().map(|ack| (to, from, ack)));
     }
 
-    /// Put a storer's ack through the publisher's engine and batch queue.
-    fn read_ack(&mut self, from: usize, ack: &[u8], now: Instant) {
+    /// Put a storer's ack through its sender's engine and batch queue.
+    fn read_ack(&mut self, storer: usize, sender: usize, ack: &[u8], now: Instant) {
         use ember::dht::messages::StoreRefusal;
-        let answered = self.deliver(from, self.publisher, ack, now);
+        let answered = self.deliver(storer, sender, ack, now);
+        if let Some((request_id, wanted)) = answered.store_offer_ack {
+            let from_id = self.nodes[storer].dht.local_id();
+            if let Some((contact, wanted, _)) = self.nodes[sender].offers.note_ack(request_id, wanted, from_id) {
+                self.replication.offer_wanted += wanted.len();
+                let node = &mut self.nodes[sender];
+                for queued in wanted {
+                    if !node
+                        .replication
+                        .enqueue(std::slice::from_ref(&contact), queued.reference, queued.record.clone())
+                    {
+                        node.dht.mark_republish_due(&queued.record.key, &queued.record.record_signature);
+                    }
+                }
+            }
+            return;
+        }
         let Some((request_id, accepted)) = answered.store_batch_ack else {
             return;
         };
-        let from_id = self.nodes[from].dht.local_id();
+        let from_id = self.nodes[storer].dht.local_id();
+        if sender != self.publisher || !self.batches.awaits_ack(request_id, from_id) {
+            let outcome = self.nodes[sender].replication.note_ack_with_reasons(
+                request_id,
+                accepted,
+                &answered.store_batch_ack_reasons,
+                from_id,
+            );
+            self.replication.copies += outcome.placed.len();
+            self.replication.refused += outcome.refused.len();
+            return;
+        }
         let outcome =
             self.batches
                 .note_ack_with_reasons(request_id, accepted, &answered.store_batch_ack_reasons, from_id);
@@ -490,17 +789,22 @@ impl Sim {
             self.maintain();
             let start = self.t0 + Duration::from_secs((self.clock_minutes + u64::from(minute)) * 60);
             self.tick(start);
+            if self.cfg.replicate {
+                self.replicate();
+            }
             for flush in 0..flushes {
                 before_flush(self, minute, flush);
                 self.flush(start + EMBER_FLUSH_INTERVAL * flush);
             }
-            if self.idle() {
+            if self.idle() && !self.stats.drained {
                 self.stats.minutes = minute + 1;
                 self.stats.drained = true;
-                break;
+                if !self.cfg.replicate {
+                    break;
+                }
             }
         }
-        if !self.stats.drained {
+        if !self.stats.drained || self.cfg.replicate {
             self.stats.minutes = minutes;
         }
         self.clock_minutes += u64::from(self.stats.minutes);
@@ -577,6 +881,31 @@ impl Sim {
 }
 
 impl Sim {
+    /// Keyword records only: storers never replicate source records, which
+    /// name their publisher's address, so those are the publisher's to keep up.
+    fn replica_health(&self) -> ReplicaHealth {
+        let mut health = ReplicaHealth::default();
+        for (reference, record) in &self.library {
+            if reference.kind != EmberPublishKind::Keyword {
+                continue;
+            }
+            let key = EmberNodeId(reference.key);
+            let mut closest: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].online).collect();
+            closest.sort_by_key(|&i| self.nodes[i].dht.local_id().distance(&key).0);
+            closest.truncate(K_EMBER_REPLICAS);
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&record.signature[..8]);
+            let held = closest
+                .iter()
+                .filter(|&&i| self.nodes[i].dht.holds_copy(&reference.key, &prefix))
+                .count();
+            health.slots += closest.len();
+            health.held += held;
+            health.missing += usize::from(held == 0);
+        }
+        health
+    }
+
     /// Take `share` of the nodes offline, the publisher aside, all from the
     /// part of the keyspace nearest `around`: storers leaving together from one
     /// neighbourhood, which is what takes every copy of a record at once.
@@ -826,6 +1155,94 @@ fn sim_full_storers_are_not_sent_again_what_they_refused() {
     assert!(
         found.found_share() + 0.01 >= blind_found.found_share(),
         "nor findability: {found:?} against {blind_found:?}"
+    );
+}
+
+/// An overlay where half the nodes predate `STORE_OFFER` repairs as fully:
+/// they are sent records whole, as before, and the rest are offered them.
+#[test]
+fn sim_offers_among_older_storers_repair_as_much() {
+    let (_, _, all_old, sent_whole) = churn_and_repair(false, 0.0);
+    let (_, _, mixed, half) = churn_and_repair(true, 0.5);
+    println!("all older builds: {all_old:?} {sent_whole:?}");
+    println!("half older:       {mixed:?} {half:?}");
+    assert_eq!(mixed.missing, 0, "{mixed:?}");
+    assert!(mixed.share() + 0.01 >= all_old.share(), "{mixed:?} against {all_old:?}");
+    assert!(half.offered > 0 && half.records_sent > 0, "both kinds of storer were reached: {half:?}");
+    assert!(half.records_sent < sent_whole.records_sent);
+}
+
+/// Publish a small library with replication on, lose a fifth of the storers,
+/// bring in six new ones, and let replication repair the overlay. Returns the
+/// replica health after publishing, after the churn and after the repair, and
+/// what replication did during the repair.
+fn churn_and_repair(
+    offers: bool,
+    legacy_share: f64,
+) -> (ReplicaHealth, ReplicaHealth, ReplicaHealth, ReplicationStats) {
+    let mut sim = Sim::new(SimConfig {
+        files: 60,
+        replicate: true,
+        offers,
+        legacy_share,
+        ..Default::default()
+    });
+    sim.run(3, |_, _, _| {});
+    let published = sim.replica_health();
+    sim.drop_out(0.2);
+    sim.join(6);
+    let gap = sim.replica_health();
+    sim.replication = ReplicationStats::default();
+    sim.run(12, |_, _, _| {});
+    (published, gap, sim.replica_health(), sim.replication)
+}
+
+/// Storer replication fills in for storers that leave: newcomers among a
+/// record's closest nodes are given it, so the overlay holds the library about
+/// as fully as before. And it says how much of what replication sends the
+/// storer already held — the waste `STORE_OFFER` is for.
+#[test]
+fn sim_replication_fills_in_for_storers_that_leave() {
+    let (published, gap, repaired, r) = churn_and_repair(false, 0.0);
+    println!("published {published:?}\nafter churn {gap:?}\nrepaired {repaired:?}\nreplication {r:?}");
+    println!(
+        "already held: {:.1}% of {} records replicated",
+        r.already_held as f64 / r.records_sent.max(1) as f64 * 100.0,
+        r.records_sent
+    );
+    assert!(published.share() > 0.95, "{published:?}");
+    assert!(gap.share() < published.share(), "the churn has to open a gap: {gap:?}");
+    assert!(repaired.share() > gap.share(), "replication has to close some of it: {repaired:?}");
+    assert_eq!(repaired.missing, 0, "{repaired:?}");
+    assert!(r.already_held * 2 > r.records_sent, "most of what it re-sends is already held: {r:?}");
+}
+
+/// With `STORE_OFFER`, replication repairs the overlay as fully as it does
+/// without, while sending only the records storers lack: the records it puts
+/// on the wire fall by nearly all their number, and what it sends in their
+/// place is a 24-byte entry each.
+#[test]
+fn sim_offering_before_sending_repairs_as_much_for_a_fraction_of_the_records() {
+    let (_, _, without, sent_whole) = churn_and_repair(false, 0.0);
+    let (_, gap, with, offered) = churn_and_repair(true, 0.0);
+    println!("without offers: {without:?} {sent_whole:?}");
+    println!("with offers:    {with:?} {offered:?} (gap {gap:?})");
+    assert!(offered.offered > 0, "replication has to offer: {offered:?}");
+    assert_eq!(with.missing, 0, "{with:?}");
+    assert!(
+        with.share() + 0.01 >= without.share(),
+        "offering must repair as much: {:.3} against {:.3}",
+        with.share(),
+        without.share()
+    );
+    // Several replicators offer a newcomer the same record at once, and each is
+    // told to send it, so some of what follows an offer lands second. That is
+    // bounded by what is missing, not by what is held, which is the point.
+    assert!(
+        offered.records_sent * 20 <= sent_whole.records_sent,
+        "records on the wire should fall by nearly all their number: {} against {}",
+        offered.records_sent,
+        sent_whole.records_sent
     );
 }
 

@@ -89,6 +89,7 @@ pub(in crate::network) async fn on_publish_tick(
                  queued={queued}, in-flight={in_flight}, sent={} in {} frame(s), \
                  behind handshake={} in {} frame(s), held over={}, dropped={}, re-armed={}, \
                  batches answered={} unanswered={}, \
+                 replication offered={} ({} wanted), \
                  acked={} of {} total, failed={} of {} total",
                 pass.due,
                 pass.selected,
@@ -105,6 +106,8 @@ pub(in crate::network) async fn on_publish_tick(
                 pass.flush.records_rearmed,
                 pass.batches_answered,
                 pass.batches_unanswered,
+                pass.offered,
+                pass.offer_wanted,
                 // Every other field on this line is per-cycle
                 // (`ember_publish_pass` is reset just below), but
                 // these two counters are session totals, so a cycle

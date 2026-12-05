@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::messages::{
     MSG_ANNOUNCE_PEER, MSG_BUDDY_ENDORSE_REQ, MSG_CALLBACK_REQ, MSG_FIND_NODE, MSG_FIND_VALUE,
-    MSG_PROXY_STORE, MSG_STORE_BATCH, MSG_STORE_RECORD,
+    MSG_PROXY_STORE, MSG_STORE_BATCH, MSG_STORE_OFFER, MSG_STORE_RECORD,
 };
 
 /// Sliding window for per-IP message counts.
@@ -497,7 +497,9 @@ impl DhtProtection {
         // signature, the same order of work as serving a lookup. `ANNOUNCE_PEER`
         // is a lookup in all but name — it is answered with the same signed
         // contact list as `FIND_NODE` — and costs more besides, since every
-        // contact it carries is offered to the routing table.
+        // contact it carries is offered to the routing table. `STORE_OFFER`
+        // costs a store lookup per entry and a signed reply, with no record
+        // verified, which is a lookup's work rather than a STORE's.
         if matches!(
             msg_type,
             MSG_FIND_NODE
@@ -505,6 +507,7 @@ impl DhtProtection {
                 | MSG_CALLBACK_REQ
                 | MSG_BUDDY_ENDORSE_REQ
                 | MSG_ANNOUNCE_PEER
+                | MSG_STORE_OFFER
         ) {
             let budget_key = match sender_id {
                 Some(id) => StoreBudgetKey::Node(id),

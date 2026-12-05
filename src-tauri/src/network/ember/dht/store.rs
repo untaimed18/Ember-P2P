@@ -904,6 +904,21 @@ impl DhtStore {
         }
     }
 
+    /// Whether a live record under `key` carries a signature starting with
+    /// `signature_prefix`: whether we already hold that exact copy.
+    ///
+    /// A signature is over the whole record, so eight bytes of it name one
+    /// copy among the records a key holds as surely as a digest of the bytes
+    /// would, without hashing anything we hold to answer.
+    pub fn holds_copy(&self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
+        let now_unix = chrono::Utc::now().timestamp();
+        self.entries.get(key).is_some_and(|records| {
+            records
+                .iter()
+                .any(|r| r.expires_at_unix > now_unix && r.signature[..8] == signature_prefix[..])
+        })
+    }
+
     /// Bytes the store's records are charged, and the most it may hold.
     pub fn byte_usage(&self) -> (usize, usize) {
         (self.bytes, self.byte_budget)

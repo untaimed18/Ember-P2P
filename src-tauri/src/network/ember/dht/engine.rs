@@ -361,6 +361,10 @@ pub struct DhtInbound {
     /// That ack's per-record refusal codes (see [`messages::store_refusal_at`]),
     /// empty when the storer sent none.
     pub store_batch_ack_reasons: Vec<u8>,
+    /// The frame was a `STORE_OFFER` we answered.
+    pub store_offer_received: bool,
+    /// The frame was a `STORE_OFFER_ACK`: `(request_id, wanted bitmap)`.
+    pub store_offer_ack: Option<(u32, u64)>,
     /// How many records an inbound `STORE_BATCH` contributed to our store.
     pub batch_records_stored: u16,
     /// For a `FOUND_VALUE`, the page it carried.
@@ -680,6 +684,11 @@ pub struct EmberDht {
     /// What each peer last said it accepts from us a minute. Held, bounded and
     /// pruned as [`Self::peer_reach`] is.
     peer_store_budget: HashMap<EmberNodeId, u16>,
+    /// Whether our `PING`s and `PONG`s say we answer `STORE_OFFER`.
+    answers_store_offers: bool,
+    /// Peers whose last `PING` or `PONG` said they answer `STORE_OFFER`.
+    /// Held, bounded and pruned as [`Self::peer_reach`] is.
+    peer_store_offers: HashSet<EmberNodeId>,
 }
 
 /// A candidate buddy's signed statement of its own endpoint, issued to us.
@@ -790,6 +799,8 @@ impl EmberDht {
             peer_reach: HashMap::new(),
             advertised_store_budget: None,
             peer_store_budget: HashMap::new(),
+            answers_store_offers: true,
+            peer_store_offers: HashSet::new(),
         }
     }
 
@@ -1315,6 +1326,47 @@ impl EmberDht {
         self.peer_store_budget.len()
     }
 
+    /// Record whether a `PING` or `PONG` said its sender answers
+    /// `STORE_OFFER`. An absent flag clears a held one, as for the other
+    /// claims.
+    fn note_peer_store_offers(&mut self, id: EmberNodeId, answers: bool) {
+        if !answers {
+            self.peer_store_offers.remove(&id);
+            return;
+        }
+        if self.routing.get_contact(&id).is_none() {
+            return;
+        }
+        if self.peer_store_offers.len() >= MAX_TRACKED_PEER_VERSIONS && !self.peer_store_offers.contains(&id) {
+            return;
+        }
+        self.peer_store_offers.insert(id);
+    }
+
+    /// Whether `id` said it answers `STORE_OFFER`, so records may be offered
+    /// to it before they are sent.
+    pub fn peer_answers_store_offers(&self, id: &EmberNodeId) -> bool {
+        self.peer_store_offers.contains(id)
+    }
+
+    /// Stop saying we answer `STORE_OFFER`, so peers send us records whole, as
+    /// to a build that predates it.
+    #[cfg(test)]
+    pub(crate) fn set_answers_store_offers(&mut self, answers: bool) {
+        self.answers_store_offers = answers;
+    }
+
+    /// Build a signed `STORE_OFFER` naming `entries`. Returns the request id
+    /// its ack will carry, and the frame.
+    pub fn build_store_offer(&mut self, entries: Vec<messages::OfferEntry>) -> (u32, Vec<u8>) {
+        let request_id = self.next_request_id();
+        let msg = messages::build_store_offer(self.local_id, request_id, entries);
+        (
+            request_id,
+            messages::encode_message(&msg, &self.signing_key, true, &self.local_noise_pub),
+        )
+    }
+
     /// Stop trusting what `id` said it accepts, until it says so again.
     ///
     /// For a peer that let a batch go unanswered: a STORE frame over its
@@ -1369,6 +1421,7 @@ impl EmberDht {
         });
         self.peer_reach.retain(|id, _| routing.get_contact(id).is_some());
         self.peer_store_budget.retain(|id, _| routing.get_contact(id).is_some());
+        self.peer_store_offers.retain(|id| routing.get_contact(id).is_some());
         if self.peer_versions.is_empty() {
             return 0;
         }
@@ -2596,6 +2649,7 @@ impl EmberDht {
             request_id,
             self.advertised_reach,
             self.advertised_store_budget,
+            self.answers_store_offers,
         );
         let bytes = messages::encode_message(&msg, &self.signing_key, true, &self.local_noise_pub);
         (request_id, bytes)
@@ -2961,6 +3015,13 @@ impl EmberDht {
         (self.store.key_count(), self.store.total_records())
     }
 
+    /// Whether we already hold the copy under `key` whose signature starts with
+    /// `signature_prefix`. See [`DhtStore::holds_copy`].
+    #[cfg(test)]
+    pub(crate) fn holds_copy(&self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
+        self.store.holds_copy(key, signature_prefix)
+    }
+
     /// Bytes the local store's records are charged, and the most it may hold:
     /// how close it is to evicting or refusing for space.
     pub fn store_byte_usage(&self) -> (usize, usize) {
@@ -3290,17 +3351,20 @@ impl EmberDht {
                 versions,
                 reach,
                 store_budget,
+                store_offers,
             } => {
                 out.ping_received = true;
                 self.note_peer_versions(msg.sender_id, versions);
                 self.note_peer_reach(msg.sender_id, reach);
                 self.note_peer_store_budget(msg.sender_id, store_budget);
+                self.note_peer_store_offers(msg.sender_id, store_offers);
                 let pong = messages::build_pong_advertising(
                     self.local_id,
                     msg.request_id,
                     from,
                     self.advertised_reach,
                     self.advertised_store_budget,
+                    self.answers_store_offers,
                 );
                 out.responses
                     .push(messages::encode_message(&pong, &self.signing_key, true, &self.local_noise_pub));
@@ -3310,11 +3374,13 @@ impl EmberDht {
                 versions,
                 reach,
                 store_budget,
+                store_offers,
             } => {
                 out.pong_received = true;
                 self.note_peer_versions(msg.sender_id, versions);
                 self.note_peer_reach(msg.sender_id, reach);
                 self.note_peer_store_budget(msg.sender_id, store_budget);
+                self.note_peer_store_offers(msg.sender_id, store_offers);
                 out.pong_request_id = Some(msg.request_id);
                 out.pong_observed = observed;
                 // The PONG proves liveness of this session's endpoint; refresh
@@ -3696,6 +3762,32 @@ impl EmberDht {
                         now,
                     );
                 }
+            }
+            DhtPayload::StoreOffer { entries } => {
+                // An entry is wanted unless we hold that exact copy already, or
+                // the key is not ours to hold — sent, it would be refused as
+                // not responsible. Nothing is verified to answer: signatures
+                // are checked when the wanted records arrive.
+                let wanted = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        !self.store.holds_copy(&e.key, &e.signature_prefix) && self.store_proximity_ok(&e.key)
+                    })
+                    .fold(0u64, |bits, (i, _)| bits | (1u64 << i));
+                out.store_offer_received = true;
+                let ack = messages::build_store_offer_ack(
+                    self.local_id,
+                    msg.request_id,
+                    wanted,
+                    self.advertised_store_budget,
+                );
+                out.responses
+                    .push(messages::encode_message(&ack, &self.signing_key, true, &self.local_noise_pub));
+            }
+            DhtPayload::StoreOfferAck { wanted, store_budget } => {
+                self.note_peer_store_budget(msg.sender_id, store_budget);
+                out.store_offer_ack = Some((msg.request_id, wanted));
             }
             other => {
                 // Unknown arrive here once peers speak them. We've already
@@ -5135,6 +5227,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A storer that says it answers `STORE_OFFER` asks only for the offered
+    /// records it does not already hold, and one that stops saying so is not
+    /// offered to again.
+    #[test]
+    fn a_storer_asks_only_for_the_offered_records_it_lacks() {
+        let mut a = dht(50);
+        let mut b = dht(51);
+        let (a_noise, b_noise) = (a.local_noise_pub, b.local_noise_pub);
+        let (a_addr, b_addr) = (addr(50, 4672), addr(51, 4672));
+        let ping_b = |a: &mut EmberDht, b: &mut EmberDht, at: i64| {
+            let (_, ping) = a.build_ping();
+            let on_b = b.handle_message(&ping, a_addr, a_noise, at);
+            a.handle_message(&on_b.responses[0], b_addr, b_noise, at + 1);
+        };
+        ping_b(&mut a, &mut b, 1000);
+        assert!(a.peer_answers_store_offers(&b.local_id()));
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[52u8; 32]);
+        let held = SignedRecord::keyword("held", [1; 16], [0u8; 32], 100, "held.iso", &sk);
+        let missing = SignedRecord::keyword("missing", [2; 16], [0u8; 32], 100, "missing.iso", &sk);
+        let batched = |r: &SignedRecord| messages::BatchedRecord {
+            key: r.keyword_hash,
+            record: r.data.clone(),
+            record_signature: r.signature,
+        };
+        let (_, frame, _) = a.build_store_batch(&[batched(&held)]).expect("a batch");
+        b.handle_message(&frame, a_addr, a_noise, 1002);
+
+        let entry = |r: &SignedRecord| {
+            let mut signature_prefix = [0u8; 8];
+            signature_prefix.copy_from_slice(&r.signature[..8]);
+            messages::OfferEntry {
+                key: r.keyword_hash,
+                signature_prefix,
+            }
+        };
+        let (rid, offer) = a.build_store_offer(vec![entry(&held), entry(&missing)]);
+        let on_b = b.handle_message(&offer, a_addr, a_noise, 1003);
+        assert!(on_b.store_offer_received);
+        let on_a = a.handle_message(&on_b.responses[0], b_addr, b_noise, 1004);
+        assert_eq!(on_a.store_offer_ack, Some((rid, 0b10)), "only the record it lacks");
+
+        b.set_answers_store_offers(false);
+        ping_b(&mut a, &mut b, 1005);
+        assert!(!a.peer_answers_store_offers(&b.local_id()));
     }
 
     /// A publisher learns a storer's STORE budget from its `PONG`, keeps it

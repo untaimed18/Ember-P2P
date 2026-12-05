@@ -1148,6 +1148,97 @@ pub(super) fn ember_source_search_interval(search_count: u32) -> std::time::Dura
     std::time::Duration::from_secs(secs)
 }
 
+/// Hand one signed DHT frame to the transport for `contact`. `Some(true)` when
+/// it is queued behind a Noise handshake, `Some(false)` when it went out, and
+/// `None` when it could not be sent.
+async fn send_ember_dht_frame(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    contact: &ember::dht::EmberContact,
+    frame: &[u8],
+) -> Option<bool> {
+    let (packet, behind_handshake) =
+        match state
+            .ember_transport
+            .prepare_outgoing(contact.addr, Some(&contact.noise_pub), frame)
+        {
+            ember::transport::OutgoingResult::Ready { packet } => (packet, false),
+            ember::transport::OutgoingResult::HandshakeStarted { packet } => (packet, true),
+            ember::transport::OutgoingResult::Queued => return Some(true),
+            ember::transport::OutgoingResult::Error(e) => {
+                debug!("Ember DHT: transport error for {}: {e}", contact.addr);
+                return None;
+            }
+        };
+    match send_ember_udp(socket, &packet, contact.addr, &state.ember_dht_overhead).await {
+        Ok(_) => Some(behind_handshake),
+        Err(e) => {
+            debug!("Ember DHT: send to {} failed: {e}", contact.addr);
+            None
+        }
+    }
+}
+
+/// Offer queued replication records to the storers that answer `STORE_OFFER`.
+///
+/// A record the storer asks for joins the batch queue for that storer alone
+/// when its ack arrives (`handle_ember_dht_message`), paced and acked like any
+/// other. An offer that goes unanswered, or a record that cannot be offered,
+/// makes the record due again, so a lost offer costs one replication cycle and
+/// never the record. A storer that has stopped saying it answers offers is
+/// sent its records whole.
+pub(super) async fn flush_ember_store_offers(socket: &UdpSocket, state: &mut NetworkState) {
+    let now = std::time::Instant::now();
+    for lost in state.ember_store_offers.expire(now) {
+        state
+            .ember_dht
+            .mark_republish_due(&lost.record.key, &lost.record.record_signature);
+    }
+    for node_id in state.ember_store_offers.destinations() {
+        let Some((contact, mut records)) = state.ember_store_offers.take(&node_id) else {
+            continue;
+        };
+        let refused = ember_addr_ip_verdict(state, contact.addr).refuses();
+        if refused || !state.ember_dht.peer_answers_store_offers(&node_id) {
+            for queued in records {
+                if refused
+                    || !state
+                        .ember_batch_publish
+                        .enqueue(std::slice::from_ref(&contact), queued.reference, queued.record.clone())
+                {
+                    state
+                        .ember_dht
+                        .mark_republish_due(&queued.record.key, &queued.record.record_signature);
+                }
+            }
+            continue;
+        }
+        let mut frames = 0usize;
+        while !records.is_empty() && frames < EMBER_MAX_OFFER_FRAMES_PER_PEER {
+            let rest = records.split_off(records.len().min(ember::dht::messages::MAX_STORE_OFFER_ENTRIES));
+            let offer = std::mem::replace(&mut records, rest);
+            let entries = offer.iter().map(|queued| ember_offer_entry(&queued.record)).collect();
+            let (request_id, frame) = state.ember_dht.build_store_offer(entries);
+            let Some(behind_handshake) = send_ember_dht_frame(socket, state, &contact, &frame).await else {
+                let mut back = offer;
+                back.append(&mut records);
+                records = back;
+                break;
+            };
+            state.ember_publish_pass.offered += offer.len();
+            state
+                .ember_store_offers
+                .note_sent(request_id, &contact, offer, ember_batch_ack_deadline(now, behind_handshake));
+            frames += 1;
+        }
+        for dropped in state.ember_store_offers.carry_over(&contact, records) {
+            state
+                .ember_dht
+                .mark_republish_due(&dropped.record.key, &dropped.record.record_signature);
+        }
+    }
+}
+
 /// Send everything the batch publisher has queued, one or more `STORE_BATCH`
 /// datagrams per destination.
 ///

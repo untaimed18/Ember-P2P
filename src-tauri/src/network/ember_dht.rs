@@ -2419,15 +2419,29 @@ pub(super) async fn run_ember_maintenance(
             kind: EmberPublishKind::Replication,
             key: record.keyword_hash,
         };
-        if state.ember_batch_publish.enqueue(
-            &targets,
-            reference,
-            ember::dht::messages::BatchedRecord {
-                key: record.keyword_hash,
-                record: record.data.clone(),
-                record_signature: record.signature,
-            },
-        ) {
+        let batched = ember::dht::messages::BatchedRecord {
+            key: record.keyword_hash,
+            record: record.data.clone(),
+            record_signature: record.signature,
+        };
+        // Storers that answer `STORE_OFFER` are asked first, and sent the
+        // record only if they lack it; the rest are sent it whole, as before.
+        let (offer_to, send_to): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|c| state.ember_dht.peer_answers_store_offers(&c.node_id));
+        let queued_at = std::time::Instant::now();
+        let sent = send_to.is_empty() || state.ember_batch_publish.enqueue(&send_to, reference, batched.clone());
+        let offered = offer_to.iter().all(|contact| {
+            state.ember_store_offers.enqueue(
+                contact,
+                super::ember_publish::EmberQueuedRecord {
+                    reference,
+                    record: batched.clone(),
+                    queued_at,
+                },
+            )
+        });
+        if (!send_to.is_empty() || !offer_to.is_empty()) && sent && offered {
             result.records_republished += 1;
             state.ember_diagnostics.ember_dht_records_republished = state
                 .ember_diagnostics
@@ -2443,6 +2457,7 @@ pub(super) async fn run_ember_maintenance(
             result.republish_rearmed += 1;
         }
     }
+    flush_ember_store_offers(socket, state).await;
     flush_ember_batch_publish(socket, state).await;
 
     // 4) Peer announce — exchange contact lists with a few live peers so
@@ -3371,6 +3386,27 @@ pub(super) async fn handle_ember_dht_message(
                         state.ember_storer_refusals.note(scope, now + hold);
                     }
                     note_ember_store_attempt_failed(state, reference, refusal, now);
+                }
+            }
+        }
+    }
+
+    // A storer answered our offer: what it lacks goes to it alone, through the
+    // batch queue like any record; what it already held is done with.
+    if let Some((rid, wanted)) = inbound.store_offer_ack {
+        let answered = inbound
+            .sender_id
+            .and_then(|from_id| state.ember_store_offers.note_ack(rid, wanted, from_id));
+        if let Some((contact, wanted, _offered)) = answered {
+            state.ember_publish_pass.offer_wanted += wanted.len();
+            for queued in wanted {
+                if !state
+                    .ember_batch_publish
+                    .enqueue(std::slice::from_ref(&contact), queued.reference, queued.record.clone())
+                {
+                    state
+                        .ember_dht
+                        .mark_republish_due(&queued.record.key, &queued.record.record_signature);
                 }
             }
         }

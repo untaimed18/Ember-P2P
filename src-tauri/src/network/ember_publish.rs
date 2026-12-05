@@ -90,6 +90,10 @@ pub(crate) struct EmberPublishPassStats {
     /// the storers we publish to are still answering.
     pub(crate) batches_answered: usize,
     pub(crate) batches_unanswered: usize,
+    /// Replicated records offered to storers instead of sent, and of those,
+    /// the ones a storer asked for.
+    pub(crate) offered: usize,
+    pub(crate) offer_wanted: usize,
     pub(crate) flush: EmberFlushStats,
 }
 
@@ -831,6 +835,156 @@ impl EmberBatchPublisher {
         };
         self.sent_window.retain(|_, window| live(window));
         self.forwarded_window.retain(|_, window| live(window));
+    }
+}
+
+/// Replicated records waiting to be offered to storers that answer
+/// `STORE_OFFER`, and offers waiting for their acks.
+///
+/// A storer replicating what it holds re-sends each record to the k closest
+/// nodes to its key, and on a stable overlay nearly all of them hold that very
+/// copy already: the simulation's storers held 85% of what replication sent
+/// them. Offering first sends 24 bytes for each record instead of the record
+/// and its signature, and the record itself only where it is missing.
+#[derive(Default)]
+pub(crate) struct EmberOfferQueue {
+    queued: HashMap<ember::dht::EmberNodeId, (ember::dht::EmberContact, Vec<EmberQueuedRecord>)>,
+    queued_count: usize,
+    in_flight: HashMap<u32, EmberOfferInFlight>,
+}
+
+struct EmberOfferInFlight {
+    node_id: ember::dht::EmberNodeId,
+    contact: ember::dht::EmberContact,
+    records: Vec<EmberQueuedRecord>,
+    deadline: std::time::Instant,
+}
+
+/// `STORE_OFFER` frames one storer is sent in a flush. A storer charges each
+/// to the budget it keeps for lookups, which it shares with our searches.
+pub(crate) const EMBER_MAX_OFFER_FRAMES_PER_PEER: usize = 2;
+
+/// The offer entry naming `record`.
+pub(crate) fn ember_offer_entry(record: &ember::dht::messages::BatchedRecord) -> ember::dht::messages::OfferEntry {
+    let mut signature_prefix = [0u8; 8];
+    signature_prefix.copy_from_slice(&record.record_signature[..8]);
+    ember::dht::messages::OfferEntry {
+        key: record.key,
+        signature_prefix,
+    }
+}
+
+impl EmberOfferQueue {
+    /// Queue `record` to be offered to `contact`. Refused past the same cap as
+    /// the batch queue, so the caller can re-arm it.
+    pub(crate) fn enqueue(&mut self, contact: &ember::dht::EmberContact, record: EmberQueuedRecord) -> bool {
+        if self.queued_count >= EMBER_BATCH_QUEUE_MAX {
+            return false;
+        }
+        self.queued
+            .entry(contact.node_id)
+            .or_insert_with(|| (contact.clone(), Vec::new()))
+            .1
+            .push(record);
+        self.queued_count += 1;
+        true
+    }
+
+    pub(crate) fn destinations(&self) -> Vec<ember::dht::EmberNodeId> {
+        self.queued.keys().copied().collect()
+    }
+
+    /// Take everything queued for `node_id`, to offer or hand back.
+    pub(crate) fn take(
+        &mut self,
+        node_id: &ember::dht::EmberNodeId,
+    ) -> Option<(ember::dht::EmberContact, Vec<EmberQueuedRecord>)> {
+        let taken = self.queued.remove(node_id)?;
+        self.queued_count -= taken.1.len();
+        Some(taken)
+    }
+
+    /// Put what a flush did not offer back ahead of anything queued since,
+    /// returning what [`EMBER_MAX_CARRY_OVER_PER_PEER`] leaves no room for.
+    pub(crate) fn carry_over(
+        &mut self,
+        contact: &ember::dht::EmberContact,
+        mut tail: Vec<EmberQueuedRecord>,
+    ) -> Vec<EmberQueuedRecord> {
+        let entry = self
+            .queued
+            .entry(contact.node_id)
+            .or_insert_with(|| (contact.clone(), Vec::new()));
+        let room = EMBER_MAX_CARRY_OVER_PER_PEER.saturating_sub(entry.1.len());
+        let dropped = tail.split_off(tail.len().min(room));
+        self.queued_count += tail.len();
+        let since = std::mem::replace(&mut entry.1, tail);
+        entry.1.extend(since);
+        if entry.1.is_empty() {
+            self.queued.remove(&contact.node_id);
+        }
+        dropped
+    }
+
+    /// An offer of `records` went out to `contact` as `request_id`.
+    pub(crate) fn note_sent(
+        &mut self,
+        request_id: u32,
+        contact: &ember::dht::EmberContact,
+        records: Vec<EmberQueuedRecord>,
+        deadline: std::time::Instant,
+    ) {
+        self.in_flight.insert(
+            request_id,
+            EmberOfferInFlight {
+                node_id: contact.node_id,
+                contact: contact.clone(),
+                records,
+                deadline,
+            },
+        );
+    }
+
+    /// Apply a `STORE_OFFER_ACK` from `from`: the records it wants, with the
+    /// contact to send them to. `None` for an ack that answers nothing of ours,
+    /// or comes from another node than the offer went to.
+    pub(crate) fn note_ack(
+        &mut self,
+        request_id: u32,
+        wanted: u64,
+        from: ember::dht::EmberNodeId,
+    ) -> Option<(ember::dht::EmberContact, Vec<EmberQueuedRecord>, usize)> {
+        if self.in_flight.get(&request_id)?.node_id != from {
+            return None;
+        }
+        let offer = self.in_flight.remove(&request_id)?;
+        let offered = offer.records.len();
+        let wanted: Vec<EmberQueuedRecord> = offer
+            .records
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i < 64 && wanted & (1u64 << i) != 0)
+            .map(|(_, record)| record)
+            .collect();
+        Some((offer.contact, wanted, offered))
+    }
+
+    /// Drop offers whose ack never came, returning their records so the caller
+    /// can make them due again: a lost offer costs one cycle, never the record.
+    pub(crate) fn expire(&mut self, now: std::time::Instant) -> Vec<EmberQueuedRecord> {
+        let mut expired = Vec::new();
+        self.in_flight.retain(|_, offer| {
+            let live = now < offer.deadline;
+            if !live {
+                expired.append(&mut offer.records);
+            }
+            live
+        });
+        expired
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queued_count == 0 && self.in_flight.is_empty()
     }
 }
 
@@ -1653,6 +1807,49 @@ mod tests {
         // Behind a handshake the same wait is not yet a missing ack.
         publisher.in_flight.get_mut(&1).unwrap().deadline = ember_batch_ack_deadline(now, true);
         assert_eq!(publisher.pace_for(node, Some(200), later), 160);
+    }
+
+    /// An offer's ack is honoured only from the node it went to, hands back
+    /// exactly the entries it asked for, and an offer never answered returns
+    /// its records rather than losing them.
+    #[test]
+    fn an_offer_hands_back_what_its_storer_wants() {
+        let now = std::time::Instant::now();
+        let queued = |key: u8| EmberQueuedRecord {
+            reference: reference(key, EmberPublishKind::Replication, key),
+            record: record(key),
+            queued_at: now,
+        };
+        let storer = contact(1);
+        let mut offers = EmberOfferQueue::default();
+        for key in 0..4 {
+            assert!(offers.enqueue(&storer, queued(key)));
+        }
+        assert_eq!(offers.destinations(), vec![storer.node_id]);
+        let (to, records) = offers.take(&storer.node_id).expect("queued");
+        assert_eq!(records.len(), 4);
+        assert!(offers.is_empty());
+        assert_eq!(ember_offer_entry(&records[2].record).key, [2; 16]);
+
+        offers.note_sent(9, &to, records, now + EMBER_BATCH_ACK_TIMEOUT);
+        assert!(offers.note_ack(9, 0b1010, contact(2).node_id).is_none(), "another node");
+        assert!(offers.note_ack(8, 0b1010, storer.node_id).is_none(), "another offer");
+        let (back_to, wanted, offered) = offers.note_ack(9, 0b1010, storer.node_id).expect("answered");
+        assert_eq!(back_to.node_id, storer.node_id);
+        assert_eq!(offered, 4);
+        assert_eq!(wanted.iter().map(|q| q.reference.key[0]).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(offers.note_ack(9, 0b1010, storer.node_id).is_none(), "answered once");
+
+        let (_, mut again) = {
+            offers.enqueue(&storer, queued(7));
+            offers.take(&storer.node_id).unwrap()
+        };
+        offers.note_sent(10, &storer, std::mem::take(&mut again), now);
+        assert_eq!(offers.expire(now).len(), 1, "a lost offer returns its records");
+        assert!(offers.is_empty());
+
+        let tail: Vec<_> = (0..EMBER_MAX_CARRY_OVER_PER_PEER + 3).map(|i| queued(i as u8)).collect();
+        assert_eq!(offers.carry_over(&storer, tail).len(), 3);
     }
 
     /// A batch that times out names its peer once, so the caller can stop

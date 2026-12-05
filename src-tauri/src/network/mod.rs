@@ -136,10 +136,11 @@ pub(crate) fn friend_marked_friends_only(friend: [u8; 16], file_hash: &[u8; 16])
 }
 use self::host_port_map::HostPortMap;
 use self::ember_publish::{
-    ember_advertised_store_budget, ember_batch_ack_deadline, ember_full_refusal, ember_store_pace, EmberBatchInFlight,
-    EmberBatchPublisher, EmberFlushStats, EmberProxyBuddyPacer, EmberPublishAttempts, EmberPublishKind,
-    EmberPublishPassStats, EmberRecordRef, EmberStoreBeat, EmberStorerRefusals, EMBER_BATCH_ACK_TIMEOUT,
-    EMBER_BATCH_QUEUE_MAX, EMBER_FLUSH_INTERVAL, EMBER_MAX_BATCH_FRAMES_PER_PEER,
+    ember_advertised_store_budget, ember_batch_ack_deadline, ember_full_refusal, ember_offer_entry,
+    ember_store_pace, EmberBatchInFlight, EmberBatchPublisher, EmberFlushStats, EmberOfferQueue,
+    EmberProxyBuddyPacer, EmberPublishAttempts, EmberPublishKind, EmberPublishPassStats, EmberRecordRef,
+    EmberStoreBeat, EmberStorerRefusals, EMBER_BATCH_ACK_TIMEOUT, EMBER_BATCH_QUEUE_MAX,
+    EMBER_FLUSH_INTERVAL, EMBER_MAX_BATCH_FRAMES_PER_PEER, EMBER_MAX_OFFER_FRAMES_PER_PEER,
     EMBER_PUBLISH_MAX_ATTEMPTS, EMBER_STORE_RECORDS_PER_PEER_PER_MIN, K_EMBER_REPLICAS,
 };
 use self::health::{
@@ -1129,6 +1130,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_publish_attempts: HashMap::new(),
         ember_publish_pass: EmberPublishPassStats::default(),
         ember_batch_publish: EmberBatchPublisher::default(),
+        ember_store_offers: EmberOfferQueue::default(),
         ember_started_at: chrono::Utc::now().timestamp(),
         ember_self_lookup_done: false,
         ember_last_self_lookup: 0,
@@ -4792,6 +4794,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 state
                     .ember_batch_publish
                     .prune_sent_window(std::time::Instant::now());
+                if !state.ember_store_offers.is_empty() {
+                    flush_ember_store_offers(&udp_socket, &mut state).await;
+                }
                 if state.ember_batch_publish.queued.is_empty() {
                     return;
                 }

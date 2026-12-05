@@ -169,11 +169,14 @@ be refused there, so storers now replicate only records with at least 30
 minutes left (how much of the 27,258 that was is for the next run to show),
 and `/ember` shows store space used against its limit.
 
-- **Offer records before sending them (`STORE_OFFER`).** Next. Its condition
-  — storers replicating rather than "Paused (small network)" — holds on the
-  live overlay (a republish backlog of 100 to 135), and replication is most of
-  what a node sends. Design in `ember-dht.md`, item 7b: storer replication
-  first, gated on a capability tag, measured in `ember_sim` before and after.
+- **Offer records before sending them (`STORE_OFFER`)** — built for storer
+  replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
+  records replication sends after churn from 169,920 to 2,444 and repaired the
+  overlay exactly as fully, and with half the nodes on older builds it still
+  halved them. What is left: offer our own library's republishes the same way
+  once replication shows the gain live ("replication offered" on the
+  heartbeat), and a way to tell a storer holding a newer copy from one
+  lacking it, so an old copy is not pushed and refused.
 - **Store our own library records on 10 nodes instead of 20,** for about
   twice the capacity on a small overlay. Replication and channel records keep
   20. In `sim_report`, 10 copies held as well as 20 when storers left at
@@ -212,9 +215,9 @@ and `/ember` shows store space used against its limit.
   and it changes search results and the per-publisher caps, so it is a wire
   change, rolled out like the item above.
 
-`ember_sim` models full storers (a shrunk key limit) and storers leaving from
-one part of the keyspace. It does not model lookups, network delay, or storer
-replication, which `STORE_OFFER` needs it to before building.
+`ember_sim` models full storers (a shrunk key limit), storers leaving from one
+part of the keyspace, storer replication with newcomers joining, and offers.
+It does not model lookups or network delay.
 
 **Larger work:**
 

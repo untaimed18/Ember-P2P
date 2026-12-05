@@ -957,6 +957,9 @@ pub(super) struct NetworkState {
     /// Batched publish queue: groups a tick's records by destination so a
     /// large library's republish fits the link and the peer rate limits.
     pub(super) ember_batch_publish: EmberBatchPublisher,
+    /// Replicated records offered, or waiting to be offered, to storers that
+    /// answer `STORE_OFFER`. See `flush_ember_store_offers`.
+    pub(super) ember_store_offers: EmberOfferQueue,
     /// Unix time the Ember DHT started, the reference for scheduling the
     /// first self-lookup and the fallback for disconnect detection before
     /// anything has been received.

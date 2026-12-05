@@ -644,6 +644,27 @@ wanted and entries skipped. Expected, from the December 5 numbers: if most
 replicated copies are already held, replication upload falls by most of its
 size, since an entry is about a twelfth of the record it stands for.
 
+*Built, for storer replication, after 1.8.2.* As designed above, with these
+specifics: the entry names a copy by the first 8 bytes of its signature, which
+the storer compares against what it holds without hashing anything
+(`DhtStore::holds_copy`); a storer also declines an entry for a key it is not
+among the closest to, since it would refuse that record; and the "newer copy"
+check was left out, because a signature prefix cannot say which copy is newer,
+so a replicator holding an older copy still sends it, and a storer holding the
+newer one refuses it as before.
+The live heartbeat line reads "replication offered=N (M wanted)".
+
+In `ember_sim` (30 nodes, a fifth leaving and six joining, twelve minutes of
+replication): without offers 84.7% of the 169,920 records replication sent were
+already held by their storer. With offers it sent 2,444 records and 169,920
+entries instead, and left the overlay exactly as repaired (3,556 of 3,600
+copies in place either way, nothing missing). With half the nodes on a build
+that predates offers, it sent 74,452 records, repaired the same, and those
+nodes were sent records whole as before. Several replicators offering a
+newcomer the same record are each told to send it, so some copies land
+twice; that is bounded by what is missing, not by what is held. Our own
+library's republishes are not offered yet.
+
 **7c. Ending source, room and directory lookups sooner — mostly built in 1.8.0.**
 
 *What.* A keyword walk ends a few seconds after the k closest live contacts
@@ -689,6 +710,13 @@ followed by a rebuild with `scripts/build-ember-dht-spec.sh`:
   `0x01`, a length, then one code per record: 0 taken, 1 invalid, 2 stale,
   3 not closest, 4 publisher cap, 5 key full, 6 store full, 7 other).
 - **The publisher-side rule** of 150 records per keyword.
+- **The STORE budget** (after 1.8.2): `STORE_BUDGET_TAG` `0x03` in the
+  `PING`/`PONG` block and tag `0x02` after the reasons in a `STORE_BATCH_ACK`,
+  each a little-endian `u16` of records accepted per sender per minute.
+- **`STORE_OFFER`** (after 1.8.2): `STORE_OFFER_TAG` `0x04`, no value, in the
+  `PING`/`PONG` block; `STORE_OFFER` (`0x15`, a count then 16-byte key and
+  8-byte signature prefix per entry, exact) and `STORE_OFFER_ACK` (`0x16`, a
+  `u64` bitmap, then tag `0x01` for the STORE budget).
 
 **7f. Node identities that cost something.**
 
