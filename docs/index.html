@@ -228,6 +228,7 @@
 
                 <ul>
                   <li><strong>Transfers:</strong> <em>Last Seen Complete</em> fills in when the sources a download knows of hold every part between them, as in eMule, and keeps moving while they do. <em>Last Reception</em> moves only when data arrives, rather than whenever a download starts, so downloads Ember resumed no longer all read &ldquo;just now&rdquo;; one without a date on record, such as one brought over from eMule, takes it from when its file was last written. Both are kept when Ember restarts</li>
+                  <li><strong>Security:</strong> the library behind Ember&rsquo;s encrypted connections between nodes moves to a version that fixes a published advisory (RUSTSEC-2026-0626), in which a failed handshake could be used to disrupt a connection and could expose an encrypted public key</li>
                 </ul>
 
                 <p class="full-changelog">

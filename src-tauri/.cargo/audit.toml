@@ -6,7 +6,15 @@
 # clean — re-triage on every dependency bump.
 
 [advisories]
-ignore = []
+ignore = [
+    # curve25519-dalek 4.1.3: scalar multiplication bug in the AVX-512 (IFMA)
+    # backend, fixed only in 5.1. That backend is `#[cfg(nightly)]` in 4.x —
+    # its build script sets the cfg only under a nightly rustc — and every
+    # workflow builds with stable, so the code is never compiled into Ember.
+    # Moving to 5.x waits on ed25519-dalek and x25519-dalek doing so. Re-triage
+    # if a build ever moves to nightly.
+    "RUSTSEC-2026-0620",
+]
 
 # Unmaintained-crate *warnings* (atk/gdk/gtk* GTK3 bindings, fxhash,
 # proc-macro-error, …) are left visible on purpose. They are transitive build
