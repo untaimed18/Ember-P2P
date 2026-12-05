@@ -2961,6 +2961,18 @@ impl EmberDht {
         (self.store.key_count(), self.store.total_records())
     }
 
+    /// Bytes the local store's records are charged, and the most it may hold:
+    /// how close it is to evicting or refusing for space.
+    pub fn store_byte_usage(&self) -> (usize, usize) {
+        self.store.byte_usage()
+    }
+
+    /// See [`DhtStore::shrink_key_budget_for_test`].
+    #[cfg(test)]
+    pub(crate) fn shrink_store_for_test(&mut self, keys: usize) {
+        self.store.shrink_key_budget_for_test(keys);
+    }
+
     /// Store refusals counted on the local store (signature, timestamp, caps).
     pub fn store_reject_stats(&self) -> StoreRejectStats {
         self.store.reject_stats()

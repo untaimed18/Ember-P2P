@@ -133,6 +133,8 @@ pub(in crate::network) async fn on_publish_tick(
         state.ember_store_beat = now;
         let (keys, records) = state.ember_dht.store_stats();
         let (foreign_keys, foreign_records) = state.ember_dht.foreign_store_stats();
+        let (store_bytes, store_byte_limit) = state.ember_dht.store_byte_usage();
+        let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
         let replication = if ember_storer_republish_paused(state) {
             "paused (small network)".to_string()
         } else {
@@ -140,10 +142,13 @@ pub(in crate::network) async fn on_publish_tick(
         };
         info!(
             "Ember store cycle: holding {foreign_records} record(s) for others under \
-             {foreign_keys} key(s) ({records} under {keys} in all), accepted={} of {} total, \
+             {foreign_keys} key(s) ({records} under {keys} in all), \
+             space={:.1} of {:.0} MiB, accepted={} of {} total, \
              refused={} (not closest {}, full {}, share {}, invalid {}) of {} total, \
              lookups answered={} ({} found) of {} total, republished={} of {} total, \
              replication {replication}",
+            mib(store_bytes),
+            mib(store_byte_limit),
             beat.accepted,
             now.accepted,
             beat.refused(),

@@ -460,6 +460,10 @@ export interface EmberDiagnostics {
    *  than us: what this node is genuinely storing on the network's behalf,
    *  rather than a record of its own that happens to be in its own store. */
   ember_dht_stored_for_others_records: number;
+  /** Bytes the local store's records are charged, and the most it may hold,
+   *  past which it evicts and refuses. */
+  ember_dht_store_bytes: number;
+  ember_dht_store_byte_limit: number;
   ember_dht_stores_received: number;
   ember_dht_find_values_received: number;
   /** Single-record publish operations plus `STORE_BATCH` frames awaiting an

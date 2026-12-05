@@ -2699,6 +2699,9 @@ async fn handle_command_inner(
             let (foreign_keys, foreign_records) = state.ember_dht.foreign_store_stats();
             diag.ember_dht_stored_for_others_keys = foreign_keys as u32;
             diag.ember_dht_stored_for_others_records = foreign_records as u32;
+            let (store_bytes, store_byte_limit) = state.ember_dht.store_byte_usage();
+            diag.ember_dht_store_bytes = store_bytes as u64;
+            diag.ember_dht_store_byte_limit = store_byte_limit as u64;
             // Both publish paths: single-record operations (proxy-store
             // forwarding, the manual command) plus batches awaiting an ack.
             // Reading only the former showed zero while the batch publisher

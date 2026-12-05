@@ -136,6 +136,8 @@
   "ember_stat_published_files": "已发布文件",
   "ember_stat_stored_keys": "已存储键",
   "ember_stat_stored_for_others": "为他人存储",
+  "ember_stat_store_space": "已用存储空间",
+  "ember_stat_store_space_value": "{used} / {limit}（{percent}）",
   "ember_stat_verified_contacts": "已应答联系人",
   "ember_stat_network_size": "网络规模（估计）",
   "ember_stat_last_inbound": "最后接收",

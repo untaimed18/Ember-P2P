@@ -4392,6 +4392,25 @@ fn the_storer_our_own_copy_outranks_is_skipped() {
     let mut targets: Vec<_> = full().into_iter().take(K_EMBER_REPLICAS - 1).collect();
     ember_skip_target_we_outrank(near, &mut targets, key, true);
     assert_eq!(targets.len(), K_EMBER_REPLICAS - 1, "a short set has nobody to spare");
+
+    // Refusals are taken out after the skip, which is decided on the whole
+    // set: a set thinned by refusals still loses the storer we outrank.
+    let now = std::time::Instant::now();
+    let file = [0xAA; 16];
+    let mut refusals = EmberStorerRefusals::default();
+    refusals.note((contact(10).node_id, key, None), now + std::time::Duration::from_secs(3600));
+    let sent = ember_own_record_targets(near, &refusals, full(), key, file, true, now);
+    assert_eq!(sent.len(), K_EMBER_REPLICAS - 2);
+    assert!(!sent.iter().any(|c| c.node_id == farthest || c.node_id == contact(10).node_id));
+
+    // Unless the storer we outrank is the only one with room: then it keeps
+    // the record rather than no storer getting it.
+    let mut everyone_else = EmberStorerRefusals::default();
+    for n in 10..9 + K_EMBER_REPLICAS as u8 {
+        everyone_else.note((contact(n).node_id, key, None), now + std::time::Duration::from_secs(3600));
+    }
+    let sent = ember_own_record_targets(near, &everyone_else, full(), key, file, true, now);
+    assert_eq!(sent.iter().map(|c| c.node_id).collect::<Vec<_>>(), vec![farthest]);
 }
 
 /// Budgets are sized to the pace three in four storers take, so a quarter

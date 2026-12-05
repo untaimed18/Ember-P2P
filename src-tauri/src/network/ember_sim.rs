@@ -40,6 +40,12 @@ struct SimConfig {
     legacy_share: f64,
     /// Nodes each record is stored on.
     replicas: usize,
+    /// Distinct keys each storer may hold, in place of the production 50,000,
+    /// so a library small enough to sign can fill them.
+    store_keys: Option<usize>,
+    /// Whether the publisher remembers the records storers refused as full
+    /// and stops sending them there. Off to measure what that saves.
+    remember_refusals: bool,
 }
 
 impl Default for SimConfig {
@@ -49,6 +55,8 @@ impl Default for SimConfig {
             files: 200,
             legacy_share: 0.0,
             replicas: K_EMBER_REPLICAS,
+            store_keys: None,
+            remember_refusals: true,
         }
     }
 }
@@ -75,6 +83,8 @@ struct SimStats {
     records: usize,
     /// Records at least one storer took.
     placed: usize,
+    /// Records put on the wire, counting each storer's copy, taken or not.
+    records_sent: usize,
     /// Storer copies taken, across every record.
     copies: usize,
     /// Records the publisher holds in its own store, being among the closest
@@ -88,6 +98,11 @@ struct SimStats {
     refused_not_closest: usize,
     refused_full: usize,
     refused_other: usize,
+    /// Of `refused_full`: the store's key limit or our share of it, one key's
+    /// limit, and our share of one key.
+    refused_store_full: usize,
+    refused_key_full: usize,
+    refused_publisher_full: usize,
     /// Batches that were never answered.
     unanswered_batches: usize,
     /// The publisher's budgeting pace when the run ended.
@@ -102,6 +117,12 @@ struct Sim {
     batches: EmberBatchPublisher,
     refusals: EmberStorerRefusals,
     library: HashMap<EmberRecordRef, ember::dht::publish::SignedRecord>,
+    /// The library's records in the order they were built, for each round.
+    order: Vec<EmberRecordRef>,
+    /// Times each record has been queued this round. Past
+    /// `EMBER_PUBLISH_MAX_ATTEMPTS` it is given up on, as the live schedule
+    /// parks a file whose rounds keep failing.
+    attempts: HashMap<EmberRecordRef, u32>,
     /// Every file, with its source key and the key of its first keyword.
     files: Vec<([u8; 16], [u8; 16], [u8; 16])>,
     pending: VecDeque<EmberRecordRef>,
@@ -113,6 +134,8 @@ struct Sim {
     stats: SimStats,
     t0: Instant,
     unix0: i64,
+    /// Simulated minutes run so far, across rounds, so time never goes back.
+    clock_minutes: u64,
 }
 
 /// Words file names are built from. Each is shared by a few dozen files at
@@ -155,6 +178,8 @@ impl Sim {
             batches: EmberBatchPublisher::default(),
             refusals: EmberStorerRefusals::default(),
             library: HashMap::new(),
+            order: Vec::new(),
+            attempts: HashMap::new(),
             files: Vec::new(),
             pending: VecDeque::new(),
             placed: HashSet::new(),
@@ -162,7 +187,13 @@ impl Sim {
             stats: SimStats::default(),
             t0: Instant::now(),
             unix0: chrono::Utc::now().timestamp(),
+            clock_minutes: 0,
         };
+        if let Some(keys) = cfg.store_keys {
+            for node in &mut sim.nodes {
+                node.dht.shrink_store_for_test(keys);
+            }
+        }
         sim.ping_everyone(sim.t0);
         sim.maintain();
         // A second round, so each node's budget rides a PONG as it does once a
@@ -246,10 +277,23 @@ impl Sim {
                     key: record.keyword_hash,
                 };
                 self.library.insert(reference, record);
-                self.pending.push_back(reference);
+                self.order.push(reference);
             }
         }
-        self.stats.records = self.library.len();
+        self.start_round();
+    }
+
+    /// Queue the whole library again, as the next republish does, and count
+    /// what this round does from zero. What storers hold and what the
+    /// publisher remembers of their refusals carry over.
+    fn start_round(&mut self) {
+        self.placed.clear();
+        self.attempts.clear();
+        self.pending = self.order.iter().copied().collect();
+        self.stats = SimStats {
+            records: self.order.len(),
+            ..SimStats::default()
+        };
     }
 
     /// The pace the publisher budgets each tick to, as `ember_publish_pace` does.
@@ -279,18 +323,20 @@ impl Sim {
                 .dht
                 .routing()
                 .find_closest_prefer_verified(&EmberNodeId(reference.key), self.cfg.replicas);
-            targets.retain(|c| {
-                c.is_verified() && !self.refusals.refuses(&c.node_id, &reference.key, &reference.file_hash, now)
-            });
-            if targets.is_empty() {
+            targets.retain(|c| c.is_verified());
+            let forgetful = EmberStorerRefusals::default();
+            let refusals = if self.cfg.remember_refusals { &self.refusals } else { &forgetful };
+            let (key, file) = (reference.key, reference.file_hash);
+            if targets.is_empty() || ember_every_target_refuses(refusals, &targets, key, file, now) {
                 continue;
             }
-            // As the live publisher does: keep our own copy, and skip the
-            // storer that copy makes redundant.
+            // As the live publisher does: keep our own copy, and send the
+            // rest of the replica set what it has room for.
             let signed = &self.library[&reference];
             let publisher = &mut self.nodes[self.publisher].dht;
             let held = publisher.store_own_record(signed);
-            ember_skip_target_we_outrank(publisher.local_id(), &mut targets, reference.key, held);
+            let targets =
+                ember_own_record_targets(publisher.local_id(), refusals, targets, key, file, held, now);
             let record = BatchedRecord {
                 key: signed.keyword_hash,
                 record: signed.data.clone(),
@@ -300,6 +346,7 @@ impl Sim {
                 self.pending.push_front(reference);
                 break;
             }
+            *self.attempts.entry(reference).or_default() += 1;
         }
     }
 
@@ -349,6 +396,7 @@ impl Sim {
                 offset += taken;
                 frames += 1;
                 sent += taken;
+                self.stats.records_sent += taken;
                 self.send_batch(node_id, &frame, taken, now);
             }
             self.batches.note_records_sent(node_id, now, sent);
@@ -396,25 +444,34 @@ impl Sim {
         for (reference, refusal) in outcome.refused.into_iter().zip(outcome.refusals) {
             match refusal {
                 Some(StoreRefusal::NotResponsible) => self.stats.refused_not_closest += 1,
-                Some(StoreRefusal::StoreFull | StoreRefusal::KeyFull | StoreRefusal::PublisherFull) => {
-                    self.stats.refused_full += 1
+                Some(full @ (StoreRefusal::StoreFull | StoreRefusal::KeyFull | StoreRefusal::PublisherFull)) => {
+                    self.stats.refused_full += 1;
+                    match full {
+                        StoreRefusal::StoreFull => self.stats.refused_store_full += 1,
+                        StoreRefusal::KeyFull => self.stats.refused_key_full += 1,
+                        _ => self.stats.refused_publisher_full += 1,
+                    }
                 }
                 _ => self.stats.refused_other += 1,
             }
             if let Some((scope, hold)) =
                 ember_full_refusal(from_id, reference, refusal, EMBER_SOURCE_RECORD_TTL, EMBER_KEYWORD_RECORD_TTL)
             {
-                self.refusals.note(scope, now + hold);
+                if self.cfg.remember_refusals {
+                    self.refusals.note(scope, now + hold);
+                }
             }
             self.retry(reference);
         }
     }
 
-    /// Queue `reference` again if no copy of it landed and none is still out.
+    /// Queue `reference` again if no copy of it landed, none is still out, and
+    /// it has attempts left this round.
     fn retry(&mut self, reference: EmberRecordRef) {
         if !self.placed.contains(&reference)
             && !self.batches.record_still_outstanding(reference)
             && !self.pending.contains(&reference)
+            && self.attempts.get(&reference).copied().unwrap_or(0) < EMBER_PUBLISH_MAX_ATTEMPTS
         {
             self.pending.push_back(reference);
         }
@@ -431,7 +488,7 @@ impl Sim {
         let flushes = (60 / EMBER_FLUSH_INTERVAL.as_secs()).max(1) as u32;
         for minute in 0..minutes {
             self.maintain();
-            let start = self.t0 + Duration::from_secs(u64::from(minute) * 60);
+            let start = self.t0 + Duration::from_secs((self.clock_minutes + u64::from(minute)) * 60);
             self.tick(start);
             for flush in 0..flushes {
                 before_flush(self, minute, flush);
@@ -446,6 +503,7 @@ impl Sim {
         if !self.stats.drained {
             self.stats.minutes = minutes;
         }
+        self.clock_minutes += u64::from(self.stats.minutes);
         self.stats.placed = self.placed.len();
         self.stats.final_pace = self.pace();
         let publisher = &self.nodes[self.publisher].dht;
@@ -514,6 +572,21 @@ impl Sim {
             self.nodes[i].online = false;
             taken += 1;
             i += step;
+        }
+    }
+}
+
+impl Sim {
+    /// Take `share` of the nodes offline, the publisher aside, all from the
+    /// part of the keyspace nearest `around`: storers leaving together from one
+    /// neighbourhood, which is what takes every copy of a record at once.
+    fn drop_out_near(&mut self, around: [u8; 16], share: f64) {
+        let around = EmberNodeId(around);
+        let mut others: Vec<usize> = (0..self.nodes.len()).filter(|&i| i != self.publisher).collect();
+        others.sort_by_key(|&i| self.nodes[i].dht.local_id().distance(&around).0);
+        let leaving = (others.len() as f64 * share).round() as usize;
+        for &i in others.iter().take(leaving) {
+            self.nodes[i].online = false;
         }
     }
 }
@@ -678,6 +751,84 @@ fn sim_published_files_are_found_and_survive_storers_leaving() {
     assert_eq!(after.by_keyword, after.files, "{after:?}");
 }
 
+/// Twenty copies outlive a third of the storers leaving together from one
+/// part of the keyspace — the departure that hurts most, since a key's copies
+/// all sit with its nearest nodes.
+#[test]
+fn sim_twenty_copies_survive_storers_leaving_from_one_neighbourhood() {
+    let mut sim = Sim::new(SimConfig::default());
+    assert!(sim.run(60, |_, _, _| {}).drained);
+    let around = sim.files[0].1;
+    sim.drop_out_near(around, 0.3);
+    let after = search_from_many(&sim);
+    println!("after a third left from one neighbourhood: {after:?}");
+    assert_eq!(after.by_source, after.files, "{after:?}");
+    assert_eq!(after.by_keyword, after.files, "{after:?}");
+}
+
+/// Storers that fill up refuse our records as full. Remembering that, later
+/// rounds stop sending them those records, and place and find just as much as
+/// a publisher that keeps sending them.
+///
+/// It takes a round to learn. A full store makes room by giving up its
+/// farthest key, so keys it took early in the first round can be gone by the
+/// second, and are refused then for the first time. By the third there is
+/// little left to learn.
+#[test]
+fn sim_full_storers_are_not_sent_again_what_they_refused() {
+    let rounds = |remember_refusals: bool| {
+        let mut sim = Sim::new(SimConfig {
+            store_keys: Some(160),
+            remember_refusals,
+            ..Default::default()
+        });
+        let mut each = Vec::new();
+        for round in 0..3 {
+            if round > 0 {
+                sim.start_round();
+            }
+            each.push(sim.run(60, |_, _, _| {}));
+        }
+        (each, search_from_many(&sim))
+    };
+    let (remembered, found) = rounds(true);
+    let (forgotten, blind_found) = rounds(false);
+    for (round, (r, f)) in remembered.iter().zip(&forgotten).enumerate() {
+        println!("round {}: remembering {r:?}\n         not remembering {f:?}", round + 1);
+    }
+    println!("found: {found:?} against {blind_found:?}");
+
+    assert!(remembered[0].refused_full > 0, "the storers have to fill for this to mean anything");
+    let (last, blind_last) = (remembered[2], forgotten[2]);
+    assert!(blind_last.refused_full > 0);
+    assert!(
+        last.refused_not_closest <= blind_last.refused_not_closest,
+        "skipping refusals must not cost the skip of the storer our own copy outranks: {} against {}",
+        last.refused_not_closest,
+        blind_last.refused_not_closest
+    );
+    assert!(
+        last.refused_full * 10 <= blind_last.refused_full,
+        "by the third round nearly every refusal is skipped: {} against {}",
+        last.refused_full,
+        blind_last.refused_full
+    );
+    for (r, f) in remembered.iter().zip(&forgotten) {
+        assert!(r.records_sent <= f.records_sent);
+        assert!(
+            r.copies * 100 >= f.copies * 98,
+            "skipping refusals must not cost placements: {} copies against {}",
+            r.copies,
+            f.copies
+        );
+        assert_eq!(r.placed, f.placed);
+    }
+    assert!(
+        found.found_share() + 0.01 >= blind_found.found_share(),
+        "nor findability: {found:?} against {blind_found:?}"
+    );
+}
+
 /// The numbers the plan's later phases are decided on: publishing time for
 /// each mix of builds, and search after storers leave for twenty copies and
 /// for ten.
@@ -703,24 +854,59 @@ fn sim_report() {
     }
 
     println!("\n== Search after storers leave: 40 nodes, 150 files ==");
-    println!("{:>8} {:>8} {:>10} {:>10}", "copies", "left", "found", "confirmed");
+    println!("{:>8} {:>14} {:>8} {:>10} {:>10}", "copies", "who left", "left", "found", "confirmed");
     for replicas in [K_EMBER_REPLICAS, 10] {
-        for share in [0.0, 0.3, 0.5, 0.7] {
-            let mut sim = Sim::new(SimConfig {
-                nodes: 40,
-                files: 150,
-                replicas,
-                ..Default::default()
-            });
-            sim.run(90, |_, _, _| {});
-            sim.drop_out(share);
-            let s = search_from_many(&sim);
+        for clustered in [false, true] {
+            for share in [0.0, 0.3, 0.5, 0.7] {
+                if clustered && share == 0.0 {
+                    continue;
+                }
+                let mut sim = Sim::new(SimConfig {
+                    nodes: 40,
+                    files: 150,
+                    replicas,
+                    ..Default::default()
+                });
+                sim.run(90, |_, _, _| {});
+                if clustered {
+                    let around = sim.files[0].1;
+                    sim.drop_out_near(around, share);
+                } else {
+                    sim.drop_out(share);
+                }
+                let s = search_from_many(&sim);
+                println!(
+                    "{:>8} {:>14} {:>7.0}% {:>9.1}% {:>9.1}%",
+                    replicas,
+                    if clustered { "one region" } else { "spread out" },
+                    share * 100.0,
+                    s.found_share() * 100.0,
+                    s.confirmed as f64 / s.files.max(1) as f64 * 100.0
+                );
+            }
+        }
+    }
+
+    println!("\n== Storers full (160 keys each): 30 nodes, 200 files, three rounds ==");
+    println!("{:>12} {:>8} {:>12} {:>12} {:>10}", "refusals", "round", "sent", "refused full", "placed");
+    for remember in [true, false] {
+        let mut sim = Sim::new(SimConfig {
+            store_keys: Some(160),
+            remember_refusals: remember,
+            ..Default::default()
+        });
+        for round in 1..=3 {
+            if round > 1 {
+                sim.start_round();
+            }
+            let s = sim.run(60, |_, _, _| {});
             println!(
-                "{:>8} {:>7.0}% {:>9.1}% {:>9.1}%",
-                replicas,
-                share * 100.0,
-                s.found_share() * 100.0,
-                s.confirmed as f64 / s.files.max(1) as f64 * 100.0
+                "{:>12} {:>8} {:>12} {:>12} {:>10}",
+                if remember { "remembered" } else { "forgotten" },
+                round,
+                s.records_sent,
+                s.refused_full,
+                format!("{}/{}", s.placed, s.records)
             );
         }
     }

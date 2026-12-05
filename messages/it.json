@@ -136,6 +136,8 @@
   "ember_stat_published_files": "File pubblicati",
   "ember_stat_stored_keys": "Chiavi memorizzate",
   "ember_stat_stored_for_others": "Memorizzato per altri",
+  "ember_stat_store_space": "Spazio di memorizzazione usato",
+  "ember_stat_store_space_value": "{used} di {limit} ({percent})",
   "ember_stat_verified_contacts": "Contatti che hanno risposto",
   "ember_stat_network_size": "Dimensione rete (stim.)",
   "ember_stat_last_inbound": "Ultima ricezione",

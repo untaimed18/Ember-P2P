@@ -1013,6 +1013,12 @@ pub struct EmberDiagnostics {
     /// other than us (see `ember_dht_stored_for_others_keys`).
     #[serde(default)]
     pub ember_dht_stored_for_others_records: u32,
+    /// Bytes the local store's records are charged (gauge), and the most it
+    /// may hold, past which it evicts and refuses.
+    #[serde(default)]
+    pub ember_dht_store_bytes: u64,
+    #[serde(default)]
+    pub ember_dht_store_byte_limit: u64,
     /// Records we accepted (verified + stored) this session. Counted per
     /// record rather than per frame, since a `STORE_BATCH` carries many.
     #[serde(default)]

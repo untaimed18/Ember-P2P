@@ -1052,13 +1052,42 @@ pub(super) fn ember_publishable_peer_count(state: &NetworkState) -> usize {
 /// Drop from `targets` every storer that has said it has no room for
 /// `file`'s record under `key` from us.
 pub(super) fn ember_drop_refusing_storers(
-    state: &NetworkState,
+    refusals: &EmberStorerRefusals,
     targets: &mut Vec<ember::dht::EmberContact>,
     key: [u8; 16],
     file: [u8; 16],
+    now: std::time::Instant,
 ) {
-    let now = std::time::Instant::now();
-    targets.retain(|c| !state.ember_storer_refusals.refuses(&c.node_id, &key, &file, now));
+    targets.retain(|c| !refusals.refuses(&c.node_id, &key, &file, now));
+}
+
+/// Where to send one of our own records under `key`, out of the replica set
+/// `targets`: without the storer our own copy makes redundant
+/// ([`ember_skip_target_we_outrank`]) and without those that said they have no
+/// room ([`ember_drop_refusing_storers`]).
+///
+/// In that order, because the first is a question about the whole replica set
+/// — are we closer than its farthest member — and asked after refusals had
+/// thinned it, a short set never looked full, and the farthest storer was sent
+/// a record it refused as not its to hold. Should the redundant storer be the
+/// only one left that has room, it keeps the record.
+pub(super) fn ember_own_record_targets(
+    local: ember::dht::EmberNodeId,
+    refusals: &EmberStorerRefusals,
+    mut targets: Vec<ember::dht::EmberContact>,
+    key: [u8; 16],
+    file: [u8; 16],
+    held: bool,
+    now: std::time::Instant,
+) -> Vec<ember::dht::EmberContact> {
+    let mut kept = targets.clone();
+    ember_skip_target_we_outrank(local, &mut kept, key, held);
+    ember_drop_refusing_storers(refusals, &mut kept, key, file, now);
+    if !kept.is_empty() {
+        return kept;
+    }
+    ember_drop_refusing_storers(refusals, &mut targets, key, file, now);
+    targets
 }
 
 /// Drop the farthest of a full set of `targets` when we hold the record
@@ -1095,12 +1124,20 @@ pub(super) fn ember_skip_target_we_outrank(
 /// Whether `file`'s publish under `key` has storers to go to and every one of
 /// them has said it has no room for it from us.
 pub(super) fn ember_every_storer_refuses(state: &mut NetworkState, key: [u8; 16], file: [u8; 16]) -> bool {
-    let mut targets = ember_overlay_publish_targets(state, key);
-    if targets.is_empty() {
-        return false;
-    }
-    ember_drop_refusing_storers(state, &mut targets, key, file);
-    targets.is_empty()
+    let targets = ember_overlay_publish_targets(state, key);
+    ember_every_target_refuses(&state.ember_storer_refusals, &targets, key, file, std::time::Instant::now())
+}
+
+/// Whether `targets` is not empty and every storer in it has said it has no
+/// room for `file`'s record under `key` from us.
+pub(super) fn ember_every_target_refuses(
+    refusals: &EmberStorerRefusals,
+    targets: &[ember::dht::EmberContact],
+    key: [u8; 16],
+    file: [u8; 16],
+    now: std::time::Instant,
+) -> bool {
+    !targets.is_empty() && targets.iter().all(|c| refusals.refuses(&c.node_id, &key, &file, now))
 }
 
 /// Records a minute per peer that publish budgets are sized to: see

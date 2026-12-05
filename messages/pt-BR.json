@@ -136,6 +136,8 @@
   "ember_stat_published_files": "Arquivos publicados",
   "ember_stat_stored_keys": "Chaves armazenadas",
   "ember_stat_stored_for_others": "Armazenado para terceiros",
+  "ember_stat_store_space": "Espaço de armazenamento usado",
+  "ember_stat_store_space_value": "{used} de {limit} ({percent})",
   "ember_stat_verified_contacts": "Contatos que responderam",
   "ember_stat_network_size": "Tamanho da rede (est.)",
   "ember_stat_last_inbound": "Última entrada",

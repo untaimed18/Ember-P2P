@@ -144,6 +144,22 @@ const MAX_BYTES_PER_PUBLISHER_UNFILTERED: usize = MAX_STORE_BYTES / 2;
 fn record_cost(data_len: usize) -> usize {
     data_len + std::mem::size_of::<DhtRecord>()
 }
+/// Least life a record must have left for a storer to replicate it onward.
+///
+/// A replicated record can wait in the sender's batch queue for up to ten
+/// minutes, and the receiver ages it by its own clock. One with less left than
+/// that dies on the way, and every storer it reaches refuses it as past its
+/// TTL, under `timestamp`. And a copy that would live only minutes on its new
+/// holder is not worth a replica set of frames: a publisher still sharing the
+/// file re-signs it long before this, so one this close to lapsing is most
+/// likely one whose publisher has left.
+const MIN_REPLICATED_LIFE_SECS: i64 = 30 * 60;
+
+/// Whether `record` has enough life left for a storer to replicate it.
+fn worth_replicating(record: &DhtRecord, now_unix: i64) -> bool {
+    record.expires_at_unix > now_unix.saturating_add(MIN_REPLICATED_LIFE_SECS)
+}
+
 /// Record TTL for everything that is not a source record.
 const KEYWORD_RECORD_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Record TTL for source records.
@@ -888,6 +904,11 @@ impl DhtStore {
         }
     }
 
+    /// Bytes the store's records are charged, and the most it may hold.
+    pub fn byte_usage(&self) -> (usize, usize) {
+        (self.bytes, self.byte_budget)
+    }
+
     /// Cumulative store refusals broken down by cause.
     pub fn reject_stats(&self) -> StoreRejectStats {
         StoreRejectStats {
@@ -961,6 +982,15 @@ impl DhtStore {
     #[cfg(test)]
     fn set_key_budget_for_test(&mut self, budget: usize) {
         self.key_budget = budget;
+    }
+
+    /// Shrink the key ceiling alone, so a simulation can fill storers with a
+    /// library small enough to sign. The per-publisher shares keep their
+    /// production sizes, so a full store makes room by distance, as one
+    /// holding many publishers' records does.
+    #[cfg(test)]
+    pub(crate) fn shrink_key_budget_for_test(&mut self, keys: usize) {
+        self.key_budget = keys;
     }
 
     /// Shrink the per-publisher shares so the fairness bound can be exercised
@@ -2014,8 +2044,9 @@ impl DhtStore {
                 // sweep collects them, and the maintenance tick that republishes
                 // runs on its own schedule, so one that dies between sweeps would
                 // otherwise be fanned out once for nothing. `persistable` skips
-                // them on the same reasoning.
-                if r.expires_at_unix <= now_unix {
+                // them on the same reasoning. See [`MIN_REPLICATED_LIFE_SECS`] for
+                // why one about to lapse is skipped too.
+                if !worth_replicating(r, now_unix) {
                     continue;
                 }
                 let due =
@@ -2230,7 +2261,7 @@ impl DhtStore {
             .filter(|r| storer_replicates(&r.data))
             // Counted on the same terms the batch selects on, or the gauge
             // reports work that will never be done.
-            .filter(|r| r.expires_at_unix > now_unix)
+            .filter(|r| worth_replicating(r, now_unix))
             .filter(|r| r.republish_due || now.duration_since(r.last_republished) >= interval)
             .count()
     }
@@ -4401,6 +4432,30 @@ mod tests {
         // was refused above is the mismatch and not anything about the body.
         assert!(store.store(key, data.clone(), sign(&author, &data)));
         assert_eq!(store.total_records(), 1);
+    }
+
+    /// A record about to lapse is neither replicated nor counted as owed, even
+    /// when forced; one with life left still is.
+    #[test]
+    fn a_record_about_to_lapse_is_not_replicated() {
+        let mut store = DhtStore::new();
+        let (sk, _) = keypair();
+        let (dying, dying_sig) = signed_body([1u8; 16], &[RECORD_TYPE_KEYWORD, 1], &sk);
+        let (lively, lively_sig) = signed_body([2u8; 16], &[RECORD_TYPE_KEYWORD, 2], &sk);
+        assert!(store.store([1u8; 16], dying, dying_sig));
+        assert!(store.store([2u8; 16], lively.clone(), lively_sig));
+        for r in store.entries.get_mut(&[1u8; 16]).unwrap() {
+            r.expires_at_unix = now_ts() + MIN_REPLICATED_LIFE_SECS / 3;
+        }
+        for r in store.entries.get_mut(&[2u8; 16]).unwrap() {
+            r.expires_at_unix = now_ts() + MIN_REPLICATED_LIFE_SECS * 2;
+        }
+
+        assert_eq!(store.republish_backlog(Duration::from_secs(0)), 1);
+        let batch = store.take_republish_batch(Duration::from_secs(0), 10, true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0, lively);
+        assert_eq!(store.total_records(), 2, "still held and served until it lapses");
     }
 
     #[test]

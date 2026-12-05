@@ -3072,9 +3072,16 @@ pub(super) fn enqueue_ember_source_overlay(
     reference: EmberRecordRef,
     held: bool,
 ) -> bool {
-    let mut targets = ember_overlay_publish_targets(state, record.keyword_hash);
-    ember_drop_refusing_storers(state, &mut targets, record.keyword_hash, reference.file_hash);
-    ember_skip_target_we_outrank(state.ember_dht.local_id(), &mut targets, record.keyword_hash, held);
+    let replica_set = ember_overlay_publish_targets(state, record.keyword_hash);
+    let targets = ember_own_record_targets(
+        state.ember_dht.local_id(),
+        &state.ember_storer_refusals,
+        replica_set,
+        record.keyword_hash,
+        reference.file_hash,
+        held,
+        std::time::Instant::now(),
+    );
     state.ember_batch_publish.enqueue(
         &targets,
         reference,
@@ -4477,15 +4484,12 @@ pub(super) async fn maybe_publish_ember_keywords(
                 awaiting_lookup = true;
                 continue;
             }
-            let mut targets = ember_overlay_publish_targets(state, key);
+            let targets = ember_overlay_publish_targets(state, key);
             // A word every storer has said it has no room for is left out of
             // this round, as one over the keyword cap is; the file's other
             // words still go.
-            if !targets.is_empty() {
-                ember_drop_refusing_storers(state, &mut targets, key, file_hash);
-                if targets.is_empty() {
-                    continue;
-                }
+            if ember_every_target_refuses(&state.ember_storer_refusals, &targets, key, file_hash, now) {
+                continue;
             }
             let reference = EmberRecordRef {
                 file_hash,
@@ -4528,7 +4532,7 @@ pub(super) async fn maybe_publish_ember_keywords(
         // answers FIND_VALUE and republishes what it holds, so each pass that
         // skipped it still put fresh copies of its records into circulation
         // that nothing had scheduled.
-        for (keyword, reference, mut targets) in planned {
+        for (keyword, reference, targets) in planned {
             let record = state.ember_dht.build_keyword_record_with_media(
                 &keyword,
                 file_hash,
@@ -4539,7 +4543,15 @@ pub(super) async fn maybe_publish_ember_keywords(
             );
             debug_assert_eq!(record.keyword_hash, reference.key);
             let held = state.ember_dht.store_own_record(&record);
-            ember_skip_target_we_outrank(state.ember_dht.local_id(), &mut targets, reference.key, held);
+            let targets = ember_own_record_targets(
+                state.ember_dht.local_id(),
+                &state.ember_storer_refusals,
+                targets,
+                reference.key,
+                file_hash,
+                held,
+                std::time::Instant::now(),
+            );
             if state.ember_batch_publish.enqueue(
                 &targets,
                 reference,

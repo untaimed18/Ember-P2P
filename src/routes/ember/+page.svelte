@@ -21,7 +21,7 @@
     EmberDhtSearchEntry,
     EmberDhtStoreEntry,
   } from '$lib/types';
-  import { copyToClipboard, formatDurationSecs, formatNumber } from '$lib/utils';
+  import { copyToClipboard, formatBytes, formatDurationSecs, formatNumber } from '$lib/utils';
   import { getLocale, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
   import { EMBER_DIAG_FAILURE_THRESHOLD } from '$lib/emberJoin';
@@ -528,6 +528,15 @@
     maximumFractionDigits: 0,
   });
 
+  function storeSpace(used: number | undefined, limit: number | undefined): string {
+    if (!limit) return '\u2014';
+    return m.ember_stat_store_space_value({
+      used: formatBytes(used ?? 0),
+      limit: formatBytes(limit),
+      percent: percentFormat.format((used ?? 0) / limit),
+    });
+  }
+
   function searchAvg(sum: number | undefined, outcomes: number): string {
     if (outcomes <= 0) return '\u2014';
     return formatNumber(Math.round((sum ?? 0) / outcomes));
@@ -582,6 +591,7 @@
     { id: 'published-files', k: m.ember_stat_published_files(), v: publishedTotal > 0 ? m.ember_overview_published_of({ published: formatNumber(publishedCount), total: formatNumber(publishedTotal) }) : formatNumber(publishedCount) },
     { id: 'stored-keys', k: m.ember_stat_stored_keys(), v: formatNumber(diag?.ember_dht_stored_keys ?? 0) },
     { id: 'stored-for-others', k: m.ember_stat_stored_for_others(), v: formatNumber(diag?.ember_dht_stored_for_others_records ?? 0) },
+    { id: 'store-space', k: m.ember_stat_store_space(), v: storeSpace(diag?.ember_dht_store_bytes, diag?.ember_dht_store_byte_limit) },
     { id: 'publishes', k: m.ember_stat_active_publishes(), v: formatNumber(diag?.ember_dht_active_publishes ?? 0) },
     { id: 'searches', k: m.ember_stat_active_searches(), v: formatNumber(diag?.ember_dht_active_searches ?? 0) },
     { id: 'search-hits', k: m.ember_stat_search_hits(), v: formatNumber(diag?.ember_dht_search_hits ?? 0) },
