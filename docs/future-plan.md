@@ -171,9 +171,9 @@ and `/ember` shows store space used against its limit.
 
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
-  records replication sends after churn from 169,920 to 2,444 and repaired the
-  overlay exactly as fully, and with half the nodes on older builds it still
-  halved them. What is left: offer our own library's republishes the same way
+  records replication sends after churn from 169,920 to about 2,300 and
+  repaired the overlay exactly as fully, and with half the nodes on older
+  builds it still halved them. What is left: offer our own library's republishes the same way
   once replication shows the gain live ("replication offered" on the
   heartbeat), and a way to tell a storer holding a newer copy from one
   lacking it, so an old copy is not pushed and refused.

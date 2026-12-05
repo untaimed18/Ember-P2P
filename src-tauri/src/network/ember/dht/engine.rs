@@ -1349,6 +1349,18 @@ impl EmberDht {
         self.peer_store_offers.contains(id)
     }
 
+    /// Stop offering `id` records until its next `PING` or `PONG` says it
+    /// answers offers again.
+    ///
+    /// For a peer that let an offer go unanswered. A peer we hear from all the
+    /// time is seldom pinged, so a claim it made before going back to a build
+    /// that predates offers could stand for hours, every offer to it expiring
+    /// and no record ever sent. Sent records whole instead, it is replicated to
+    /// as every peer was before offers.
+    pub fn forget_peer_store_offers(&mut self, id: &EmberNodeId) {
+        self.peer_store_offers.remove(id);
+    }
+
     /// Stop saying we answer `STORE_OFFER`, so peers send us records whole, as
     /// to a build that predates it.
     #[cfg(test)]

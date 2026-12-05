@@ -851,6 +851,10 @@ pub(crate) struct EmberOfferQueue {
     queued: HashMap<ember::dht::EmberNodeId, (ember::dht::EmberContact, Vec<EmberQueuedRecord>)>,
     queued_count: usize,
     in_flight: HashMap<u32, EmberOfferInFlight>,
+    /// Storers with an offer [`Self::expire`] gave up on since
+    /// [`Self::take_unanswered_peers`] last emptied it, each with the Unix
+    /// second its earliest such offer went out.
+    unanswered_peers: HashMap<ember::dht::EmberNodeId, i64>,
 }
 
 struct EmberOfferInFlight {
@@ -858,11 +862,36 @@ struct EmberOfferInFlight {
     contact: ember::dht::EmberContact,
     records: Vec<EmberQueuedRecord>,
     deadline: std::time::Instant,
+    /// Unix seconds, to compare with when we last heard from the storer.
+    sent_unix: i64,
 }
 
 /// `STORE_OFFER` frames one storer is sent in a flush. A storer charges each
 /// to the budget it keeps for lookups, which it shares with our searches.
 pub(crate) const EMBER_MAX_OFFER_FRAMES_PER_PEER: usize = 2;
+
+/// Stop offering records to each storer in `unanswered` that let an offer go
+/// unanswered yet has been heard from since it went out: one alive and
+/// ignoring offers, as a node gone back to a build that predates them does.
+/// It is sent records whole until its next `PING` or `PONG` says otherwise.
+///
+/// Only those. A storer heard from not at all since may simply be gone, and
+/// offering it costs 24 bytes a record where sending whole would cost the
+/// record; the routing table's liveness checks see to it as before.
+pub(crate) fn ember_forget_offers_ignored(
+    dht: &mut ember::dht::engine::EmberDht,
+    unanswered: HashMap<ember::dht::EmberNodeId, i64>,
+) {
+    for (node_id, sent_unix) in unanswered {
+        let heard_since = dht
+            .routing()
+            .get_contact(&node_id)
+            .is_some_and(|contact| contact.last_seen > sent_unix);
+        if heard_since {
+            dht.forget_peer_store_offers(&node_id);
+        }
+    }
+}
 
 /// The offer entry naming `record`.
 pub(crate) fn ember_offer_entry(record: &ember::dht::messages::BatchedRecord) -> ember::dht::messages::OfferEntry {
@@ -926,13 +955,15 @@ impl EmberOfferQueue {
         dropped
     }
 
-    /// An offer of `records` went out to `contact` as `request_id`.
+    /// An offer of `records` went out to `contact` as `request_id`, at Unix
+    /// second `sent_unix`.
     pub(crate) fn note_sent(
         &mut self,
         request_id: u32,
         contact: &ember::dht::EmberContact,
         records: Vec<EmberQueuedRecord>,
         deadline: std::time::Instant,
+        sent_unix: i64,
     ) {
         self.in_flight.insert(
             request_id,
@@ -941,6 +972,7 @@ impl EmberOfferQueue {
                 contact: contact.clone(),
                 records,
                 deadline,
+                sent_unix,
             },
         );
     }
@@ -973,14 +1005,23 @@ impl EmberOfferQueue {
     /// can make them due again: a lost offer costs one cycle, never the record.
     pub(crate) fn expire(&mut self, now: std::time::Instant) -> Vec<EmberQueuedRecord> {
         let mut expired = Vec::new();
+        let unanswered = &mut self.unanswered_peers;
         self.in_flight.retain(|_, offer| {
             let live = now < offer.deadline;
             if !live {
                 expired.append(&mut offer.records);
+                let sent = unanswered.entry(offer.node_id).or_insert(offer.sent_unix);
+                *sent = (*sent).min(offer.sent_unix);
             }
             live
         });
         expired
+    }
+
+    /// Storers that let an offer go unanswered since the last call, with when
+    /// the earliest such offer went out. See [`ember_forget_offers_ignored`].
+    pub(crate) fn take_unanswered_peers(&mut self) -> HashMap<ember::dht::EmberNodeId, i64> {
+        std::mem::take(&mut self.unanswered_peers)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1831,7 +1872,7 @@ mod tests {
         assert!(offers.is_empty());
         assert_eq!(ember_offer_entry(&records[2].record).key, [2; 16]);
 
-        offers.note_sent(9, &to, records, now + EMBER_BATCH_ACK_TIMEOUT);
+        offers.note_sent(9, &to, records, now + EMBER_BATCH_ACK_TIMEOUT, 100);
         assert!(offers.note_ack(9, 0b1010, contact(2).node_id).is_none(), "another node");
         assert!(offers.note_ack(8, 0b1010, storer.node_id).is_none(), "another offer");
         let (back_to, wanted, offered) = offers.note_ack(9, 0b1010, storer.node_id).expect("answered");
@@ -1844,9 +1885,15 @@ mod tests {
             offers.enqueue(&storer, queued(7));
             offers.take(&storer.node_id).unwrap()
         };
-        offers.note_sent(10, &storer, std::mem::take(&mut again), now);
+        offers.note_sent(10, &storer, std::mem::take(&mut again), now, 200);
         assert_eq!(offers.expire(now).len(), 1, "a lost offer returns its records");
         assert!(offers.is_empty());
+        assert_eq!(
+            offers.take_unanswered_peers(),
+            HashMap::from([(storer.node_id, 200)]),
+            "and names its storer, with when it went out"
+        );
+        assert!(offers.take_unanswered_peers().is_empty(), "once");
 
         let tail: Vec<_> = (0..EMBER_MAX_CARRY_OVER_PER_PEER + 3).map(|i| queued(i as u8)).collect();
         assert_eq!(offers.carry_over(&storer, tail).len(), 3);

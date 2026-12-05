@@ -136,7 +136,8 @@ pub(crate) fn friend_marked_friends_only(friend: [u8; 16], file_hash: &[u8; 16])
 }
 use self::host_port_map::HostPortMap;
 use self::ember_publish::{
-    ember_advertised_store_budget, ember_batch_ack_deadline, ember_full_refusal, ember_offer_entry,
+    ember_advertised_store_budget, ember_batch_ack_deadline, ember_forget_offers_ignored, ember_full_refusal,
+    ember_offer_entry,
     ember_store_pace, EmberBatchInFlight, EmberBatchPublisher, EmberFlushStats, EmberOfferQueue,
     EmberProxyBuddyPacer, EmberPublishAttempts, EmberPublishKind, EmberPublishPassStats, EmberRecordRef,
     EmberStoreBeat, EmberStorerRefusals, EMBER_BATCH_ACK_TIMEOUT, EMBER_BATCH_QUEUE_MAX,

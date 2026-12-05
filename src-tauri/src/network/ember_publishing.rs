@@ -1194,6 +1194,8 @@ pub(super) async fn flush_ember_store_offers(socket: &UdpSocket, state: &mut Net
             .ember_dht
             .mark_republish_due(&lost.record.key, &lost.record.record_signature);
     }
+    let unanswered = state.ember_store_offers.take_unanswered_peers();
+    ember_forget_offers_ignored(&mut state.ember_dht, unanswered);
     for node_id in state.ember_store_offers.destinations() {
         let Some((contact, mut records)) = state.ember_store_offers.take(&node_id) else {
             continue;
@@ -1226,9 +1228,13 @@ pub(super) async fn flush_ember_store_offers(socket: &UdpSocket, state: &mut Net
                 break;
             };
             state.ember_publish_pass.offered += offer.len();
-            state
-                .ember_store_offers
-                .note_sent(request_id, &contact, offer, ember_batch_ack_deadline(now, behind_handshake));
+            state.ember_store_offers.note_sent(
+                request_id,
+                &contact,
+                offer,
+                ember_batch_ack_deadline(now, behind_handshake),
+                chrono::Utc::now().timestamp(),
+            );
             frames += 1;
         }
         for dropped in state.ember_store_offers.carry_over(&contact, records) {

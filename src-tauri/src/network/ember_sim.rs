@@ -85,6 +85,9 @@ struct SimNode {
     replication: EmberBatchPublisher,
     /// Replicated records it is offering, or will offer, before sending.
     offers: EmberOfferQueue,
+    /// Whether offers sent to it go unanswered, as on a node gone back to a
+    /// build that predates them after saying it answers them.
+    ignores_offers: bool,
 }
 
 impl SimNode {
@@ -106,6 +109,7 @@ impl SimNode {
             forced_contacts: None,
             replication: EmberBatchPublisher::default(),
             offers: EmberOfferQueue::default(),
+            ignores_offers: false,
         }
     }
 }
@@ -576,6 +580,8 @@ impl Sim {
                 .dht
                 .mark_republish_due(&lost.record.key, &lost.record.record_signature);
         }
+        let unanswered = self.nodes[from].offers.take_unanswered_peers();
+        ember_forget_offers_ignored(&mut self.nodes[from].dht, unanswered);
         if !self.nodes[from].online {
             return;
         }
@@ -590,12 +596,13 @@ impl Sim {
                 let entries = offer.iter().map(|queued| ember_offer_entry(&queued.record)).collect();
                 let (request_id, frame) = self.nodes[from].dht.build_store_offer(entries);
                 self.replication.offered += offer.len();
+                let sent_unix = self.unix(now);
                 self.nodes[from]
                     .offers
-                    .note_sent(request_id, &contact, offer, now + EMBER_BATCH_ACK_TIMEOUT);
+                    .note_sent(request_id, &contact, offer, now + EMBER_BATCH_ACK_TIMEOUT, sent_unix);
                 frames += 1;
                 let to = self.index[&node_id];
-                if self.nodes[to].online {
+                if self.nodes[to].online && !self.nodes[to].ignores_offers {
                     let answered = self.deliver(from, to, &frame, now);
                     self.acks.extend(answered.responses.into_iter().map(|ack| (to, from, ack)));
                 }
@@ -906,6 +913,29 @@ impl Sim {
         health
     }
 
+    /// Of the keyword records `node` is among the k closest online nodes to,
+    /// the share it holds.
+    fn held_by(&self, node: usize) -> f64 {
+        let (mut owed, mut held) = (0usize, 0usize);
+        for (reference, record) in &self.library {
+            if reference.kind != EmberPublishKind::Keyword {
+                continue;
+            }
+            let key = EmberNodeId(reference.key);
+            let mut closest: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].online).collect();
+            closest.sort_by_key(|&i| self.nodes[i].dht.local_id().distance(&key).0);
+            closest.truncate(K_EMBER_REPLICAS);
+            if !closest.contains(&node) {
+                continue;
+            }
+            owed += 1;
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&record.signature[..8]);
+            held += usize::from(self.nodes[node].dht.holds_copy(&reference.key, &prefix));
+        }
+        held as f64 / owed.max(1) as f64
+    }
+
     /// Take `share` of the nodes offline, the publisher aside, all from the
     /// part of the keyspace nearest `around`: storers leaving together from one
     /// neighbourhood, which is what takes every copy of a record at once.
@@ -1156,6 +1186,50 @@ fn sim_full_storers_are_not_sent_again_what_they_refused() {
         found.found_share() + 0.01 >= blind_found.found_share(),
         "nor findability: {found:?} against {blind_found:?}"
     );
+}
+
+/// A newcomer every node has heard say it answers offers, and which then
+/// leaves them unanswered — gone back to an older build — is still given what
+/// it should hold: an unanswered offer has it sent records whole.
+#[test]
+fn sim_a_storer_that_stops_answering_offers_is_still_replicated_to() {
+    let mut sim = Sim::new(SimConfig {
+        files: 60,
+        replicate: true,
+        ..Default::default()
+    });
+    sim.run(3, |_, _, _| {});
+    sim.join(1);
+    let newcomer = sim.nodes.len() - 1;
+    assert!(
+        sim.nodes[0].dht.peer_answers_store_offers(&sim.nodes[newcomer].dht.local_id()),
+        "every node has heard it answers offers"
+    );
+    sim.nodes[newcomer].ignores_offers = true;
+    sim.nodes[newcomer].dht.set_answers_store_offers(false);
+    let before = sim.held_by(newcomer);
+    // Alive, and heard from: it looks nodes up as any node does, between the
+    // offers going out at the top of the minute and their expiring.
+    sim.run(12, |sim, minute, flush| {
+        if flush != 3 {
+            return;
+        }
+        let now = sim.t0
+            + Duration::from_secs((sim.clock_minutes + u64::from(minute)) * 60)
+            + EMBER_FLUSH_INTERVAL * flush;
+        for other in 0..sim.nodes.len() - 1 {
+            let target = sim.nodes[other].dht.local_id();
+            let (_, find) = sim.nodes[newcomer].dht.build_find_node(target);
+            let answered = sim.deliver(newcomer, other, &find, now);
+            for reply in answered.responses {
+                sim.deliver(other, newcomer, &reply, now);
+            }
+        }
+    });
+    let after = sim.held_by(newcomer);
+    println!("newcomer held {before:.2} before, {after:.2} after");
+    assert!(before < 0.5, "it starts empty: {before}");
+    assert!(after > 0.9, "and is filled anyway: {after}");
 }
 
 /// An overlay where half the nodes predate `STORE_OFFER` repairs as fully:

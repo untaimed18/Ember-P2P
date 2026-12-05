@@ -656,14 +656,23 @@ The live heartbeat line reads "replication offered=N (M wanted)".
 
 In `ember_sim` (30 nodes, a fifth leaving and six joining, twelve minutes of
 replication): without offers 84.7% of the 169,920 records replication sent were
-already held by their storer. With offers it sent 2,444 records and 169,920
-entries instead, and left the overlay exactly as repaired (3,556 of 3,600
-copies in place either way, nothing missing). With half the nodes on a build
-that predates offers, it sent 74,452 records, repaired the same, and those
-nodes were sent records whole as before. Several replicators offering a
-newcomer the same record are each told to send it, so some copies land
-twice; that is bounded by what is missing, not by what is held. Our own
-library's republishes are not offered yet.
+already held by their storer. With offers it sent between 2,225 and 2,444
+records across runs, and 169,920 entries, and left the overlay exactly as
+repaired (3,556 of 3,600 copies in place either way, nothing missing). With
+half the nodes on a build that predates offers, it sent about 74,400 records,
+repaired the same, and those nodes were sent records whole as before. Several
+replicators offering a newcomer the same record are each told to send it, so
+some copies land twice; that is bounded by what is missing, not by what is
+held. Our own library's republishes are not offered yet.
+
+A storer that lets an offer go unanswered while still being heard from — one
+gone back to a build that predates offers, whose claim a peer we hear from
+constantly may never restate — is sent records whole until its next `PING` or
+`PONG` (`ember_forget_offers_ignored`). One that has gone quiet altogether
+keeps being offered, at 24 bytes a record, until the routing table's liveness
+checks remove it; sending whole records to a departed storer cost far more.
+In `ember_sim`, a newcomer that stopped answering offers went from holding
+none of the records it should to all of them.
 
 **7c. Ending source, room and directory lookups sooner — mostly built in 1.8.0.**
 
