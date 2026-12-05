@@ -60,6 +60,19 @@ pub const MSG_BUDDY_ENDORSE_REQ: u8 = 0x13;
 /// Buddy → firewalled publisher: my endpoint, signed by my identity key and
 /// bound to you and an expiry.
 pub const MSG_BUDDY_ENDORSE: u8 = 0x14;
+/// Replicating storer → storer: the records I would send you, as
+/// [`OfferEntry`]s; say which you lack. A stable overlay's storers already hold
+/// nearly every record replication re-sends them, so asking first leaves the
+/// record bytes, and the storer's two signature checks per record, for the
+/// ones that are missing.
+///
+/// Sent only to a peer that advertised [`STORE_OFFER_TAG`]. An older build
+/// would decode it as [`DhtPayload::Unknown`] and never answer, so it is never
+/// asked. Not a version bump.
+pub const MSG_STORE_OFFER: u8 = 0x15;
+/// Storer → replicating storer: which entries of the matching
+/// `STORE_OFFER` to send, as a bitmap over their positions.
+pub const MSG_STORE_OFFER_ACK: u8 = 0x16;
 
 /// `CALLBACK_REQ` body: publisher node id, file hash, searcher TCP port,
 /// crypt options, searcher eD2K user hash, callback token. The searcher's
@@ -157,6 +170,8 @@ pub fn store_refusal_code(refusal: Option<StoreRefusal>) -> u8 {
 
 /// Tag introducing the per-record reasons after a `STORE_BATCH_ACK` bitmap.
 const STORE_ACK_REASONS_TAG: u8 = 0x01;
+/// Tag for the storer's STORE budget, after the reasons when there are any.
+const STORE_ACK_BUDGET_TAG: u8 = 0x02;
 
 /// Records one `STORE_BATCH` may carry.
 ///
@@ -709,6 +724,11 @@ pub enum DhtPayload {
         /// The sender's word on its own UDP port. `None` from a build
         /// predating the claim, or one whose check has not concluded.
         reach: Option<UdpReach>,
+        /// Records the sender accepts from one peer per minute. `None` from a
+        /// build predating the field.
+        store_budget: Option<u16>,
+        /// Whether the sender answers `STORE_OFFER`.
+        store_offers: bool,
     },
     /// Optional observed address of the ping sender (slice 19). Empty
     /// payload decodes as `None` for backward compatibility.
@@ -716,6 +736,8 @@ pub enum DhtPayload {
         observed: Option<SocketAddr>,
         versions: Option<VersionRange>,
         reach: Option<UdpReach>,
+        store_budget: Option<u16>,
+        store_offers: bool,
     },
     FindNode {
         target: EmberNodeId,
@@ -766,6 +788,10 @@ pub enum DhtPayload {
         /// One [`StoreRefusal`] code per record position, zero for a record
         /// that was taken. Empty from a storer predating the block.
         reasons: Vec<u8>,
+        /// The storer's current STORE budget, as on its `PONG`. Repeated here
+        /// because a peer we publish to hears from us constantly and so is
+        /// almost never pinged, while every batch it takes is acked.
+        store_budget: Option<u16>,
     },
     FindValue {
         keys: Vec<[u8; 16]>,
@@ -860,6 +886,15 @@ pub enum DhtPayload {
         noise_pub: [u8; 32],
         expires_at: i64,
         signature: [u8; 64],
+    },
+    /// See [`MSG_STORE_OFFER`].
+    StoreOffer {
+        entries: Vec<OfferEntry>,
+    },
+    /// See [`MSG_STORE_OFFER_ACK`]. Bit `i` of `wanted` asks for entry `i`.
+    StoreOfferAck {
+        wanted: u64,
+        store_budget: Option<u16>,
     },
     Unknown(Vec<u8>),
 }
@@ -1072,6 +1107,45 @@ const UDP_REACH_VALUE_LEN: u8 = 1;
 const UDP_REACH_OPEN: u8 = 1;
 const UDP_REACH_FIREWALLED: u8 = 2;
 
+/// TLV tag for the sender's STORE budget in the same block, after the
+/// reachability claim: records it accepts from one sender per minute, as a
+/// little-endian `u16`.
+///
+/// Last, for the same reason the claim follows the range: a range-only reader
+/// stops at the range and a claim-aware one at the claim, so neither ever
+/// reaches it, and one that finds no claim skips it as an unknown tag.
+const STORE_BUDGET_TAG: u8 = 0x03;
+const STORE_BUDGET_VALUE_LEN: u8 = 2;
+
+/// TLV tag, with no value, saying the sender answers [`MSG_STORE_OFFER`]. Last
+/// in the block, for the reason the STORE budget follows the claim.
+const STORE_OFFER_TAG: u8 = 0x04;
+
+/// Tag for the storer's STORE budget in a `STORE_OFFER_ACK`'s trailing block.
+const STORE_OFFER_ACK_BUDGET_TAG: u8 = 0x01;
+
+/// One record a `STORE_OFFER` names: its key and the first eight bytes of its
+/// signature, which name one copy among those a key holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferEntry {
+    pub key: [u8; 16],
+    pub signature_prefix: [u8; 8],
+}
+
+/// Bytes one [`OfferEntry`] takes on the wire.
+pub const OFFER_ENTRY_LEN: usize = 16 + 8;
+
+/// Entries one `STORE_OFFER` may carry: what fits a datagram after the count
+/// byte, and never more than the ack's `u64` bitmap covers.
+pub const MAX_STORE_OFFER_ENTRIES: usize = {
+    let fit = (MAX_UNFRAGMENTED_PAYLOAD - 1) / OFFER_ENTRY_LEN;
+    if fit < 64 {
+        fit
+    } else {
+        64
+    }
+};
+
 /// What a node says about its own UDP port: whether a datagram from a host it
 /// never contacted reaches it.
 ///
@@ -1109,8 +1183,15 @@ fn encode_version_block(range: &VersionRange, buf: &mut Vec<u8>) {
     buf.push(range.max);
 }
 
-/// Append the whole trailing block: the range, then the reachability claim.
-fn encode_advert_block(versions: Option<&VersionRange>, reach: Option<UdpReach>, buf: &mut Vec<u8>) {
+/// Append the whole trailing block: the range, the reachability claim, the
+/// STORE budget, then whether the sender answers `STORE_OFFER`.
+fn encode_advert_block(
+    versions: Option<&VersionRange>,
+    reach: Option<UdpReach>,
+    store_budget: Option<u16>,
+    store_offers: bool,
+    buf: &mut Vec<u8>,
+) {
     if let Some(range) = versions {
         encode_version_block(range, buf);
     }
@@ -1122,6 +1203,63 @@ fn encode_advert_block(versions: Option<&VersionRange>, reach: Option<UdpReach>,
             UdpReach::Firewalled => UDP_REACH_FIREWALLED,
         });
     }
+    encode_store_budget(STORE_BUDGET_TAG, store_budget, buf);
+    if store_offers {
+        buf.push(STORE_OFFER_TAG);
+        buf.push(0);
+    }
+}
+
+/// Whether a tag/len/value block carries the value-less flag `tag`.
+fn decode_flag(tag: u8, data: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at + 2 <= data.len() {
+        let len = data[at + 1] as usize;
+        let end = at + 2 + len;
+        if end > data.len() {
+            return false;
+        }
+        if data[at] == tag {
+            return len == 0;
+        }
+        at = end;
+    }
+    false
+}
+
+/// Append a STORE budget under `tag`, or nothing for `None` or zero.
+fn encode_store_budget(tag: u8, store_budget: Option<u16>, buf: &mut Vec<u8>) {
+    if let Some(budget) = store_budget.filter(|b| *b > 0) {
+        buf.push(tag);
+        buf.push(STORE_BUDGET_VALUE_LEN);
+        buf.extend_from_slice(&budget.to_le_bytes());
+    }
+}
+
+/// Read a STORE budget filed under `tag` out of a tag/len/value block.
+///
+/// `None` for absent, truncated, the wrong length or zero, on the same
+/// reasoning as [`decode_version_block`]: the budget is advisory, and a
+/// publisher that reads none paces as it always has.
+fn decode_store_budget(tag: u8, data: &[u8]) -> Option<u16> {
+    let mut at = 0usize;
+    while at + 2 <= data.len() {
+        let len = data[at + 1] as usize;
+        let value = at + 2;
+        let end = value.checked_add(len)?;
+        if end > data.len() {
+            return None;
+        }
+        if data[at] == tag {
+            if len != STORE_BUDGET_VALUE_LEN as usize {
+                return None;
+            }
+            let budget = u16::from_le_bytes([data[value], data[value + 1]]);
+            return (budget > 0).then_some(budget);
+        }
+        at = end;
+    }
+    None
 }
 
 /// Read a [`UdpReach`] out of the trailing block, if it carries one.
@@ -1336,11 +1474,18 @@ pub fn decode_message(
 /// Build a PING message.
 #[cfg(test)]
 pub fn build_ping(sender_id: EmberNodeId, request_id: u32) -> DhtMessage {
-    build_ping_advertising(sender_id, request_id, None)
+    build_ping_advertising(sender_id, request_id, None, None, false)
 }
 
-/// Build a PING message carrying our claim about our own UDP port.
-pub fn build_ping_advertising(sender_id: EmberNodeId, request_id: u32, reach: Option<UdpReach>) -> DhtMessage {
+/// Build a PING message carrying our claim about our own UDP port, our STORE
+/// budget, and whether we answer `STORE_OFFER`.
+pub fn build_ping_advertising(
+    sender_id: EmberNodeId,
+    request_id: u32,
+    reach: Option<UdpReach>,
+    store_budget: Option<u16>,
+    store_offers: bool,
+) -> DhtMessage {
     DhtMessage {
         version: EMBER_DHT_VERSION,
         msg_type: MSG_PING,
@@ -1350,6 +1495,8 @@ pub fn build_ping_advertising(sender_id: EmberNodeId, request_id: u32, reach: Op
         payload: DhtPayload::Ping {
             versions: Some(OUR_VERSION_RANGE),
             reach,
+            store_budget,
+            store_offers,
         },
         signature: [0u8; 64], // filled by encode_message
     }
@@ -1358,16 +1505,19 @@ pub fn build_ping_advertising(sender_id: EmberNodeId, request_id: u32, reach: Op
 /// Build a PONG response carrying the sender's observed address.
 #[cfg(test)]
 pub fn build_pong(sender_id: EmberNodeId, request_id: u32, observed: SocketAddr) -> DhtMessage {
-    build_pong_advertising(sender_id, request_id, observed, None)
+    build_pong_advertising(sender_id, request_id, observed, None, None, false)
 }
 
-/// Build a PONG response carrying the sender's observed address and our claim
-/// about our own UDP port.
+/// Build a PONG response carrying the sender's observed address, our claim
+/// about our own UDP port, our STORE budget, and whether we answer
+/// `STORE_OFFER`.
 pub fn build_pong_advertising(
     sender_id: EmberNodeId,
     request_id: u32,
     observed: SocketAddr,
     reach: Option<UdpReach>,
+    store_budget: Option<u16>,
+    store_offers: bool,
 ) -> DhtMessage {
     DhtMessage {
         version: EMBER_DHT_VERSION,
@@ -1379,7 +1529,40 @@ pub fn build_pong_advertising(
             observed: Some(observed),
             versions: Some(OUR_VERSION_RANGE),
             reach,
+            store_budget,
+            store_offers,
         },
+        signature: [0u8; 64],
+    }
+}
+
+/// Build a `STORE_OFFER` naming `entries`, at most [`MAX_STORE_OFFER_ENTRIES`].
+pub fn build_store_offer(sender_id: EmberNodeId, request_id: u32, entries: Vec<OfferEntry>) -> DhtMessage {
+    DhtMessage {
+        version: EMBER_DHT_VERSION,
+        msg_type: MSG_STORE_OFFER,
+        request_id,
+        sender_id,
+        sender_pub_key: None,
+        payload: DhtPayload::StoreOffer { entries },
+        signature: [0u8; 64],
+    }
+}
+
+/// Build the `STORE_OFFER_ACK` asking for the entries set in `wanted`.
+pub fn build_store_offer_ack(
+    sender_id: EmberNodeId,
+    request_id: u32,
+    wanted: u64,
+    store_budget: Option<u16>,
+) -> DhtMessage {
+    DhtMessage {
+        version: EMBER_DHT_VERSION,
+        msg_type: MSG_STORE_OFFER_ACK,
+        request_id,
+        sender_id,
+        sender_pub_key: None,
+        payload: DhtPayload::StoreOfferAck { wanted, store_budget },
         signature: [0u8; 64],
     }
 }
@@ -1544,15 +1727,17 @@ pub fn build_store_batch(
 /// Build the reply to a STORE_BATCH, reporting which records were accepted.
 #[cfg(test)]
 pub fn build_store_batch_ack(sender_id: EmberNodeId, request_id: u32, accepted: u64) -> DhtMessage {
-    build_store_batch_ack_with_reasons(sender_id, request_id, accepted, Vec::new())
+    build_store_batch_ack_with_reasons(sender_id, request_id, accepted, Vec::new(), None)
 }
 
-/// [`build_store_batch_ack`] with one [`StoreRefusal`] code per record.
+/// [`build_store_batch_ack`] with one [`StoreRefusal`] code per record and
+/// our STORE budget.
 pub fn build_store_batch_ack_with_reasons(
     sender_id: EmberNodeId,
     request_id: u32,
     accepted: u64,
     reasons: Vec<u8>,
+    store_budget: Option<u16>,
 ) -> DhtMessage {
     DhtMessage {
         version: EMBER_DHT_VERSION,
@@ -1560,7 +1745,11 @@ pub fn build_store_batch_ack_with_reasons(
         request_id,
         sender_id,
         sender_pub_key: None,
-        payload: DhtPayload::StoreBatchAck { accepted, reasons },
+        payload: DhtPayload::StoreBatchAck {
+            accepted,
+            reasons,
+            store_budget,
+        },
         signature: [0u8; 64],
     }
 }
@@ -1797,17 +1986,24 @@ pub fn build_found_value(
 
 fn encode_payload(payload: &DhtPayload) -> Vec<u8> {
     match payload {
-        DhtPayload::Ping { versions, reach } => {
+        DhtPayload::Ping {
+            versions,
+            reach,
+            store_budget,
+            store_offers,
+        } => {
             let mut buf = Vec::new();
-            encode_advert_block(versions.as_ref(), *reach, &mut buf);
+            encode_advert_block(versions.as_ref(), *reach, *store_budget, *store_offers, &mut buf);
             buf
         }
         DhtPayload::Pong {
             observed,
             versions,
             reach,
+            store_budget,
+            store_offers,
         } => {
-            let mut buf = Vec::with_capacity(22);
+            let mut buf = Vec::with_capacity(28);
             if let Some(addr) = observed {
                 encode_socket_addr(addr, &mut buf);
                 // Only behind an address: the block trails the fields a reader
@@ -1815,8 +2011,24 @@ fn encode_payload(payload: &DhtPayload) -> Vec<u8> {
                 // an older build would read the tag byte as an address type and
                 // reject the whole frame. A PONG without an observed address is
                 // the pre-slice-19 shape, so it stays byte-for-byte itself.
-                encode_advert_block(versions.as_ref(), *reach, &mut buf);
+                encode_advert_block(versions.as_ref(), *reach, *store_budget, *store_offers, &mut buf);
             }
+            buf
+        }
+        DhtPayload::StoreOffer { entries } => {
+            let count = entries.len().min(MAX_STORE_OFFER_ENTRIES);
+            debug_assert_eq!(count, entries.len(), "an offer longer than one datagram");
+            let mut buf = Vec::with_capacity(1 + count * OFFER_ENTRY_LEN);
+            buf.push(count as u8);
+            for entry in entries.iter().take(count) {
+                buf.extend_from_slice(&entry.key);
+                buf.extend_from_slice(&entry.signature_prefix);
+            }
+            buf
+        }
+        DhtPayload::StoreOfferAck { wanted, store_budget } => {
+            let mut buf = wanted.to_le_bytes().to_vec();
+            encode_store_budget(STORE_OFFER_ACK_BUDGET_TAG, *store_budget, &mut buf);
             buf
         }
         DhtPayload::FindNode { target } => target.0.to_vec(),
@@ -1870,7 +2082,11 @@ fn encode_payload(payload: &DhtPayload) -> Vec<u8> {
             }
             buf
         }
-        DhtPayload::StoreBatchAck { accepted, reasons } => {
+        DhtPayload::StoreBatchAck {
+            accepted,
+            reasons,
+            store_budget,
+        } => {
             let mut buf = accepted.to_le_bytes().to_vec();
             // Bounded like the batch it answers, so the length byte holds it.
             if !reasons.is_empty() && reasons.len() <= MAX_STORE_BATCH_RECORDS {
@@ -1878,6 +2094,10 @@ fn encode_payload(payload: &DhtPayload) -> Vec<u8> {
                 buf.push(reasons.len() as u8);
                 buf.extend_from_slice(reasons);
             }
+            // After the reasons, which an older publisher reads only from the
+            // fixed offset behind the bitmap; under a tag other than theirs, so
+            // with no reasons ahead of it that reader sees no reasons block.
+            encode_store_budget(STORE_ACK_BUDGET_TAG, *store_budget, &mut buf);
             buf
         }
         DhtPayload::FindValue {
@@ -2093,13 +2313,13 @@ fn decode_socket_addr(data: &[u8]) -> anyhow::Result<(SocketAddr, usize)> {
 /// - **Extensible — surplus bytes are ignored.** `PING` and `PONG` (the version
 ///   block), `FIND_NODE`, `FIND_VALUE` (the constraint block),
 ///   `FOUND_NODE` / `ANNOUNCE_PEER` / `PEER_LIST`, `FOUND_VALUE`,
-///   `STORE_RECORD` / `PROXY_STORE`, `BUDDY_ENDORSE_REQ`, and the three store
-///   acks. A later build may append fields to these without moving
+///   `STORE_RECORD` / `PROXY_STORE`, `BUDDY_ENDORSE_REQ`, the three store
+///   acks, and `STORE_OFFER_ACK`. A later build may append fields to these without moving
 ///   [`EMBER_DHT_VERSION`], because every build still in the field reads its
 ///   own fields at fixed offsets and stops there. That is how the version and
 ///   constraint blocks were added.
-/// - **Exact — surplus bytes refuse the frame.** `STORE_BATCH`, where a surplus
-///   means the declared count is wrong, and the fixed-length `CALLBACK_REQ`,
+/// - **Exact — surplus bytes refuse the frame.** `STORE_BATCH` and
+///   `STORE_OFFER`, where a surplus means the declared count is wrong, and the fixed-length `CALLBACK_REQ`,
 ///   `CALLBACK` and `BUDDY_ENDORSE`. Extending one of these needs a new message
 ///   type.
 ///
@@ -2114,6 +2334,8 @@ fn decode_payload(msg_type: u8, data: &[u8]) -> anyhow::Result<DhtPayload> {
         MSG_PING => Ok(DhtPayload::Ping {
             versions: decode_version_block(data),
             reach: decode_reach_block(data),
+            store_budget: decode_store_budget(STORE_BUDGET_TAG, data),
+            store_offers: decode_flag(STORE_OFFER_TAG, data),
         }),
         MSG_PONG => {
             if data.is_empty() {
@@ -2121,6 +2343,8 @@ fn decode_payload(msg_type: u8, data: &[u8]) -> anyhow::Result<DhtPayload> {
                     observed: None,
                     versions: None,
                     reach: None,
+                    store_budget: None,
+                    store_offers: false,
                 })
             } else {
                 let (addr, consumed) = decode_socket_addr(data)?;
@@ -2128,8 +2352,44 @@ fn decode_payload(msg_type: u8, data: &[u8]) -> anyhow::Result<DhtPayload> {
                     observed: Some(addr),
                     versions: decode_version_block(&data[consumed..]),
                     reach: decode_reach_block(&data[consumed..]),
+                    store_budget: decode_store_budget(STORE_BUDGET_TAG, &data[consumed..]),
+                    store_offers: decode_flag(STORE_OFFER_TAG, &data[consumed..]),
                 })
             }
+        }
+        MSG_STORE_OFFER => {
+            let Some(&count) = data.first() else {
+                anyhow::bail!("STORE_OFFER empty");
+            };
+            let count = count as usize;
+            if count == 0 || count > MAX_STORE_OFFER_ENTRIES {
+                anyhow::bail!("STORE_OFFER of {count} entries (1..={MAX_STORE_OFFER_ENTRIES})");
+            }
+            if data.len() != 1 + count * OFFER_ENTRY_LEN {
+                anyhow::bail!("STORE_OFFER length {} does not match its {count} entries", data.len());
+            }
+            let entries = data[1..]
+                .chunks_exact(OFFER_ENTRY_LEN)
+                .map(|chunk| {
+                    let mut key = [0u8; 16];
+                    let mut signature_prefix = [0u8; 8];
+                    key.copy_from_slice(&chunk[..16]);
+                    signature_prefix.copy_from_slice(&chunk[16..]);
+                    OfferEntry { key, signature_prefix }
+                })
+                .collect();
+            Ok(DhtPayload::StoreOffer { entries })
+        }
+        MSG_STORE_OFFER_ACK => {
+            if data.len() < 8 {
+                anyhow::bail!("STORE_OFFER_ACK too short");
+            }
+            let mut bits = [0u8; 8];
+            bits.copy_from_slice(&data[..8]);
+            Ok(DhtPayload::StoreOfferAck {
+                wanted: u64::from_le_bytes(bits),
+                store_budget: decode_store_budget(STORE_OFFER_ACK_BUDGET_TAG, &data[8..]),
+            })
         }
         MSG_FIND_NODE => {
             if data.len() < 16 {
@@ -2246,6 +2506,7 @@ fn decode_payload(msg_type: u8, data: &[u8]) -> anyhow::Result<DhtPayload> {
             Ok(DhtPayload::StoreBatchAck {
                 accepted: u64::from_le_bytes(bits),
                 reasons,
+                store_budget: decode_store_budget(STORE_ACK_BUDGET_TAG, &data[8..]),
             })
         }
         MSG_STORE_ACK | MSG_PROXY_STORE_ACK => {
@@ -2869,7 +3130,9 @@ mod tests {
             decode_payload(MSG_PING, &[]).unwrap(),
             DhtPayload::Ping {
                 versions: None,
-                reach: None
+                reach: None,
+                store_budget: None,
+                store_offers: false,
             }
         ));
         assert!(matches!(
@@ -2877,7 +3140,9 @@ mod tests {
             DhtPayload::Pong {
                 observed: Some(_),
                 versions: None,
-                reach: None
+                reach: None,
+                store_budget: None,
+                store_offers: false,
             }
         ));
     }
@@ -2888,20 +3153,27 @@ mod tests {
     fn ping_and_pong_carry_the_reachability_claim() {
         let (sk, id) = test_keypair();
         for reach in [UdpReach::Open, UdpReach::Firewalled] {
-            let ping = build_ping_advertising(id, 5, Some(reach));
+            let ping = build_ping_advertising(id, 5, Some(reach), Some(200), true);
             let decoded =
                 decode_message(&encode_message(&ping, &sk, true, &TEST_NOISE_PUB), true, &TEST_NOISE_PUB)
                     .unwrap();
             match decoded.payload {
-                DhtPayload::Ping { versions, reach: got } => {
+                DhtPayload::Ping {
+                    versions,
+                    reach: got,
+                    store_budget,
+                    store_offers,
+                } => {
                     assert_eq!(versions, Some(OUR_VERSION_RANGE));
                     assert_eq!(got, Some(reach));
+                    assert_eq!(store_budget, Some(200));
+                    assert!(store_offers);
                 }
                 other => panic!("expected Ping, got {other:?}"),
             }
 
             let observed: SocketAddr = "198.51.100.9:4672".parse().unwrap();
-            let pong = build_pong_advertising(id, 5, observed, Some(reach));
+            let pong = build_pong_advertising(id, 5, observed, Some(reach), Some(300), false);
             let decoded =
                 decode_message(&encode_message(&pong, &sk, true, &TEST_NOISE_PUB), true, &TEST_NOISE_PUB)
                     .unwrap();
@@ -2910,10 +3182,14 @@ mod tests {
                     observed: got_addr,
                     versions,
                     reach: got,
+                    store_budget,
+                    store_offers,
                 } => {
                     assert_eq!(got_addr, Some(observed));
                     assert_eq!(versions, Some(OUR_VERSION_RANGE));
                     assert_eq!(got, Some(reach));
+                    assert_eq!(store_budget, Some(300));
+                    assert!(!store_offers);
                 }
                 other => panic!("expected Pong, got {other:?}"),
             }
@@ -2925,10 +3201,113 @@ mod tests {
     #[test]
     fn the_reachability_claim_is_invisible_to_a_range_only_reader() {
         let mut buf = Vec::new();
-        encode_advert_block(Some(&OUR_VERSION_RANGE), Some(UdpReach::Firewalled), &mut buf);
+        encode_advert_block(Some(&OUR_VERSION_RANGE), Some(UdpReach::Firewalled), None, false, &mut buf);
         assert_eq!(decode_version_block(&buf), Some(OUR_VERSION_RANGE));
         assert_eq!(&buf[..4], &[VERSION_RANGE_TAG, 2, OUR_VERSION_RANGE.min, OUR_VERSION_RANGE.max]);
         assert_eq!(decode_reach_block(&buf), Some(UdpReach::Firewalled));
+    }
+
+    /// The STORE budget trails both older fields, so a reader that knows only
+    /// the range, or the range and the claim, decodes exactly what it did — with
+    /// the claim present or absent ahead of it.
+    #[test]
+    fn the_store_budget_is_invisible_to_older_readers() {
+        for reach in [Some(UdpReach::Open), None] {
+            let mut without = Vec::new();
+            encode_advert_block(Some(&OUR_VERSION_RANGE), reach, None, false, &mut without);
+            let mut with = Vec::new();
+            encode_advert_block(Some(&OUR_VERSION_RANGE), reach, Some(200), false, &mut with);
+            assert_eq!(&with[..without.len()], &without[..], "the budget appends");
+            assert_eq!(decode_version_block(&with), Some(OUR_VERSION_RANGE));
+            assert_eq!(decode_reach_block(&with), reach);
+            assert_eq!(decode_store_budget(STORE_BUDGET_TAG, &with), Some(200));
+            assert_eq!(decode_store_budget(STORE_BUDGET_TAG, &without), None);
+        }
+    }
+
+    /// The `STORE_OFFER` flag trails everything before it, and a reader that
+    /// knows only the older fields decodes them exactly as without it.
+    #[test]
+    fn the_store_offer_flag_is_invisible_to_older_readers() {
+        for (reach, budget) in [(Some(UdpReach::Open), Some(200)), (None, None)] {
+            let mut without = Vec::new();
+            encode_advert_block(Some(&OUR_VERSION_RANGE), reach, budget, false, &mut without);
+            let mut with = Vec::new();
+            encode_advert_block(Some(&OUR_VERSION_RANGE), reach, budget, true, &mut with);
+            assert_eq!(&with[..without.len()], &without[..], "the flag appends");
+            assert_eq!(decode_version_block(&with), Some(OUR_VERSION_RANGE));
+            assert_eq!(decode_reach_block(&with), reach);
+            assert_eq!(decode_store_budget(STORE_BUDGET_TAG, &with), budget);
+            assert!(decode_flag(STORE_OFFER_TAG, &with));
+            assert!(!decode_flag(STORE_OFFER_TAG, &without));
+        }
+        assert!(!decode_flag(STORE_OFFER_TAG, &[STORE_OFFER_TAG, 1, 0]), "a value it should not have");
+    }
+
+    /// An offer and its ack survive the round trip; an offer whose length does
+    /// not match its count, or with no entries or too many, is refused.
+    #[test]
+    fn a_store_offer_and_its_ack_round_trip() {
+        let (sk, id) = test_keypair();
+        let entries: Vec<OfferEntry> = (0..MAX_STORE_OFFER_ENTRIES as u8)
+            .map(|i| OfferEntry {
+                key: [i; 16],
+                signature_prefix: [i ^ 0xFF; 8],
+            })
+            .collect();
+        let offer = build_store_offer(id, 3, entries.clone());
+        let frame = encode_message(&offer, &sk, true, &TEST_NOISE_PUB);
+        assert!(frame.len() <= MAX_UNFRAGMENTED_DATAGRAM, "a full offer fits one datagram");
+        match decode_message(&frame, true, &TEST_NOISE_PUB).unwrap().payload {
+            DhtPayload::StoreOffer { entries: got } => assert_eq!(got, entries),
+            other => panic!("expected StoreOffer, got {other:?}"),
+        }
+
+        let ack = build_store_offer_ack(id, 3, 0b1010, Some(200));
+        match decode_message(&encode_message(&ack, &sk, true, &TEST_NOISE_PUB), true, &TEST_NOISE_PUB)
+            .unwrap()
+            .payload
+        {
+            DhtPayload::StoreOfferAck { wanted, store_budget } => {
+                assert_eq!(wanted, 0b1010);
+                assert_eq!(store_budget, Some(200));
+            }
+            other => panic!("expected StoreOfferAck, got {other:?}"),
+        }
+        assert!(matches!(
+            decode_payload(MSG_STORE_OFFER_ACK, &7u64.to_le_bytes()).unwrap(),
+            DhtPayload::StoreOfferAck { wanted: 7, store_budget: None }
+        ));
+
+        let one = encode_payload(&DhtPayload::StoreOffer {
+            entries: entries[..1].to_vec(),
+        });
+        assert!(decode_payload(MSG_STORE_OFFER, &one).is_ok());
+        let mut surplus = one.clone();
+        surplus.push(0);
+        assert!(decode_payload(MSG_STORE_OFFER, &surplus).is_err(), "exact framing");
+        assert!(decode_payload(MSG_STORE_OFFER, &one[..one.len() - 1]).is_err(), "truncated");
+        assert!(decode_payload(MSG_STORE_OFFER, &[0]).is_err(), "no entries");
+        assert!(decode_payload(MSG_STORE_OFFER, &[]).is_err());
+        let mut too_many = vec![(MAX_STORE_OFFER_ENTRIES + 1) as u8];
+        too_many.extend(std::iter::repeat_n(0u8, (MAX_STORE_OFFER_ENTRIES + 1) * OFFER_ENTRY_LEN));
+        assert!(decode_payload(MSG_STORE_OFFER, &too_many).is_err());
+    }
+
+    /// A malformed budget, or a zero one, reads as no claim rather than as a
+    /// budget a publisher would pace to.
+    #[test]
+    fn a_malformed_store_budget_reads_as_no_claim() {
+        assert_eq!(decode_store_budget(STORE_BUDGET_TAG, &[STORE_BUDGET_TAG, 2, 1]), None, "truncated");
+        assert_eq!(decode_store_budget(STORE_BUDGET_TAG, &[STORE_BUDGET_TAG, 1, 9]), None, "wrong length");
+        assert_eq!(decode_store_budget(STORE_BUDGET_TAG, &[STORE_BUDGET_TAG, 2, 0, 0]), None, "zero");
+        let mut buf = Vec::new();
+        encode_store_budget(STORE_BUDGET_TAG, Some(0), &mut buf);
+        assert!(buf.is_empty(), "a zero budget is not sent");
+        assert!(matches!(
+            decode_payload(MSG_PING, &[STORE_BUDGET_TAG, 2, 0x2C]).unwrap(),
+            DhtPayload::Ping { store_budget: None, .. }
+        ));
     }
 
     /// Refusal reasons survive the round trip, and the bitmap in front of them
@@ -2941,22 +3320,47 @@ mod tests {
             store_refusal_code(Some(StoreRefusal::PublisherFull)),
             store_refusal_code(Some(StoreRefusal::NotResponsible)),
         ];
-        let ack = build_store_batch_ack_with_reasons(id, 9, 0b001, reasons.clone());
+        let ack = build_store_batch_ack_with_reasons(id, 9, 0b001, reasons.clone(), Some(200));
         let payload = encode_payload(&ack.payload);
         assert_eq!(&payload[..8], &0b001u64.to_le_bytes(), "the bitmap leads, unchanged");
+        assert_eq!(
+            &payload[8..10],
+            &[STORE_ACK_REASONS_TAG, 3],
+            "the reasons sit where a 1.7.6 publisher reads them"
+        );
         let decoded =
             decode_message(&encode_message(&ack, &sk, true, &TEST_NOISE_PUB), true, &TEST_NOISE_PUB).unwrap();
         match decoded.payload {
-            DhtPayload::StoreBatchAck { accepted, reasons: got } => {
+            DhtPayload::StoreBatchAck {
+                accepted,
+                reasons: got,
+                store_budget,
+            } => {
                 assert_eq!(accepted, 0b001);
                 assert_eq!(got, reasons);
                 assert_eq!(store_refusal_at(&got, 0), None);
                 assert_eq!(store_refusal_at(&got, 1), Some(StoreRefusal::PublisherFull));
                 assert_eq!(store_refusal_at(&got, 2), Some(StoreRefusal::NotResponsible));
                 assert_eq!(store_refusal_at(&got, 3), None, "past the end is no claim");
+                assert_eq!(store_budget, Some(200));
             }
             other => panic!("expected StoreBatchAck, got {other:?}"),
         }
+    }
+
+    /// An ack that took the whole batch has no reasons, so the budget sits
+    /// straight behind the bitmap — under a tag a 1.7.6 publisher does not
+    /// read as reasons.
+    #[test]
+    fn a_whole_batch_ack_carries_its_budget_without_reasons() {
+        let (_, id) = test_keypair();
+        let ack = build_store_batch_ack_with_reasons(id, 9, 0b11, Vec::new(), Some(120));
+        let payload = encode_payload(&ack.payload);
+        assert_ne!(payload[8], STORE_ACK_REASONS_TAG);
+        assert!(matches!(
+            decode_payload(MSG_STORE_BATCH_ACK, &payload).unwrap(),
+            DhtPayload::StoreBatchAck { accepted: 0b11, ref reasons, store_budget: Some(120) } if reasons.is_empty()
+        ));
     }
 
     /// A bare bitmap still decodes, a malformed block is ignored rather than
@@ -2966,7 +3370,7 @@ mod tests {
         let bare = 0b11u64.to_le_bytes();
         assert!(matches!(
             decode_payload(MSG_STORE_BATCH_ACK, &bare).unwrap(),
-            DhtPayload::StoreBatchAck { accepted: 0b11, ref reasons } if reasons.is_empty()
+            DhtPayload::StoreBatchAck { accepted: 0b11, ref reasons, store_budget: None } if reasons.is_empty()
         ));
         let mut truncated = bare.to_vec();
         truncated.extend_from_slice(&[STORE_ACK_REASONS_TAG, 4, 1, 2]);
@@ -3011,6 +3415,8 @@ mod tests {
             observed: None,
             versions: Some(OUR_VERSION_RANGE),
             reach: Some(UdpReach::Open),
+            store_budget: Some(200),
+            store_offers: true,
         });
         assert!(
             payload.is_empty(),

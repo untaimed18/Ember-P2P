@@ -919,6 +919,13 @@ pub(super) struct NetworkState {
     /// such failure so far was a refusal another try would meet again. See
     /// `note_ember_store_attempt_failed`.
     pub(super) ember_publish_refusals: HashMap<EmberRecordRef, bool>,
+    /// Keys each storer has said it has no room for from us. Our library
+    /// publishes skip those storers for those keys until the refusal lapses.
+    pub(super) ember_storer_refusals: EmberStorerRefusals,
+    /// The capacity each pass last cut its kept subset at. See
+    /// `ember_steady_capacity`.
+    pub(super) ember_kept_source_capacity: Option<usize>,
+    pub(super) ember_kept_keyword_capacity: Option<usize>,
     /// Our files allowed under each over-subscribed keyword. See
     /// `ember_keyword_cap_from`.
     pub(super) ember_keyword_cap: HashMap<[u8; 16], HashSet<[u8; 16]>>,
@@ -950,6 +957,9 @@ pub(super) struct NetworkState {
     /// Batched publish queue: groups a tick's records by destination so a
     /// large library's republish fits the link and the peer rate limits.
     pub(super) ember_batch_publish: EmberBatchPublisher,
+    /// Replicated records offered, or waiting to be offered, to storers that
+    /// answer `STORE_OFFER`. See `flush_ember_store_offers`.
+    pub(super) ember_store_offers: EmberOfferQueue,
     /// Unix time the Ember DHT started, the reference for scheduling the
     /// first self-lookup and the fallback for disconnect detection before
     /// anything has been received.

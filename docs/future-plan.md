@@ -130,11 +130,6 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   contacts, once most run 1.7.7 or later. Gate it on a capability tag, take
   the requester's address from the UDP source, keep punched paths alive, and
   leave symmetric NATs out.
-- **Offer records before sending them (`STORE_OFFER`).** *When:* nodes
-  routinely run as selective storers (the republish backlog shows a number
-  rather than "Paused (small network)"), or "Stores acked" grows faster than
-  the overlay. Gate it on a capability, and never leave an older storer owing
-  a reply.
 - **Shard the rendezvous key space.** *When:* `ember_dht_rendezvous_key_load`
   reaches 90. The derivation is already versioned for it.
 - **Richer keyword indexing** (stemming, more than space-split tokens).
@@ -149,6 +144,80 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   `ember_dht_store_addr_ceiling` climbs together with `ember_dht_rate_limited`.
   Binding keyword keys to the signed name was built and backed out (it is in
   `git stash`), because it would make the stemming item above a wire break.
+
+**Publishing a large library.** The release after 1.8.2 paces each storer
+to the STORE budget it advertises, stops sending records storers have refused
+as full, keeps a library's most-requested files on when it outgrows the
+network, and adds `ember_sim.rs`, an in-process overlay of real engines and
+STORE gates that publishing changes are checked against. What it cannot
+raise is the index itself: about nodes × 48 MiB ÷ copies per record. The rest
+of that work, in order. Each item ships only if `ember_sim` shows it better
+without search getting worse, older builds see no change, it falls back on
+its own when live numbers turn bad, and the "Ember publish cycle" heartbeat
+line shows whether it is working.
+
+*Live, December 5, 2026* (one node, 266 files, about 36 nodes, 4.6 hours on
+this build): none of its 31 peers advertised a budget yet, so it paced at 96.
+Its oldest publish waiting on a lookup never passed 1 second. 4,688 of 86,884
+batches (5.4%) went unanswered, and peers churn: 530 contacts evicted as silent
+in the session. About 1,190 records a minute left it, nearly all storer
+replication of other publishers' records, while its own library needed about
+5 files a minute. Its store held 86,168 records under 23,196 keys, and it
+refused 27,258 records from others under "timestamp", as already lapsed or
+dated ahead. A record replicated with minutes to live can lapse on the way and
+be refused there, so storers now replicate only records with at least 30
+minutes left (how much of the 27,258 that was is for the next run to show),
+and `/ember` shows store space used against its limit.
+
+- **Offer records before sending them (`STORE_OFFER`)** — built for storer
+  replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
+  records replication sends after churn from 169,920 to about 2,300 and
+  repaired the overlay exactly as fully, and with half the nodes on older
+  builds it still halved them. What is left: offer our own library's republishes the same way
+  once replication shows the gain live ("replication offered" on the
+  heartbeat), and a way to tell a storer holding a newer copy from one
+  lacking it, so an old copy is not pushed and refused.
+- **Store our own library records on 10 nodes instead of 20,** for about
+  twice the capacity on a small overlay. Replication and channel records keep
+  20. In `sim_report`, 10 copies held as well as 20 when storers left at
+  random, which is how natural churn falls since node ids are random: every
+  file found up to 70% gone. When they left from one part of the keyspace —
+  the worst case, close to an attack — 10 copies lost 29% of files with 30%
+  gone, where 20 lost none. *When:* the live unanswered share stays well under
+  today's 5.4%, and with a guard that returns to 20 copies on its own when
+  storers drop out. Not on an overlay this small while churn is this high.
+- **Skip per-key target lookups when our table already holds the network.**
+  Not on `estimated_network_size`, which is diagnostic-only and can be
+  inflated by grinding keys near our id. Skip while recent lookups return only
+  nodes we already hold: someone gaming that can only make lookups find new
+  nodes, which turns them back on. *When:* "lookups waiting" on the heartbeat
+  regularly holds publishes for minutes. Measured December 5: never past 1
+  second, so parked until a large library shows otherwise.
+- **Several relays for a firewalled publisher.** Each relay takes 24 source
+  records a minute from one sender, which caps a firewalled library at about
+  6,900 files kept on. A record names one relay, but a relay keeps callback
+  state per publisher, so different files can name different relays. Reuse
+  `EmberProxyBuddyPacer`'s skip of relays that stop answering, so it falls
+  back to one. Check in `ember_sim` that callbacks reach the publisher through
+  each. *When:* any time; it only touches firewalled publishing.
+- **Source records without an address,** a separate release. Each file's
+  record names only the publisher's identity and lasts a day, beside one
+  short-lived address record per publisher: about a twelfth of today's source
+  refresh traffic, and an address change rewrites one record instead of the
+  whole library. It costs a lookup per download and is a record type older
+  nodes cannot read. Send it only to peers whose advertised version range
+  says they can read it, and keep publishing today's records beside it until
+  most of the overlay has updated. *When:* after the items above have
+  settled.
+- **Fewer keyword records per file,** for example one record per publisher
+  per word covering several files: two-thirds of a keyword record today is
+  signature, header and storage bookkeeping. It must still fit one datagram,
+  and it changes search results and the per-publisher caps, so it is a wire
+  change, rolled out like the item above.
+
+`ember_sim` models full storers (a shrunk key limit), storers leaving from one
+part of the keyspace, storer replication with newcomers joining, and offers.
+It does not model lookups or network delay.
 
 **Larger work:**
 

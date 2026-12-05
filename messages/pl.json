@@ -138,6 +138,8 @@
   "ember_stat_published_files": "Opublikowane pliki",
   "ember_stat_stored_keys": "Przechowywane klucze",
   "ember_stat_stored_for_others": "Przechowywane dla innych",
+  "ember_stat_store_space": "Zajęte miejsce w magazynie",
+  "ember_stat_store_space_value": "{used} z {limit} ({percent})",
   "ember_stat_verified_contacts": "Kontakty, które odpowiedziały",
   "ember_stat_network_size": "Rozmiar sieci (szac.)",
   "ember_stat_last_inbound": "Ostatni ruch przychodzący",

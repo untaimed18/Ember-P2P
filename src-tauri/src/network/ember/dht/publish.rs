@@ -773,7 +773,7 @@ pub(super) fn record_matches_constraints(
 /// the hash and cannot afford a parse to get it: the searcher's result budget,
 /// the store's replacement scan, and the peer-side keyword intersection, each of
 /// which reads it once per record on a key that may hold a thousand.
-pub(super) fn file_hash_from_record_data(data: &[u8]) -> Option<[u8; 16]> {
+pub(crate) fn file_hash_from_record_data(data: &[u8]) -> Option<[u8; 16]> {
     if data.len() < 33 {
         return None;
     }

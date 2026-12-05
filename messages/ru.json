@@ -136,6 +136,8 @@
   "ember_stat_published_files": "Опубликованные файлы",
   "ember_stat_stored_keys": "Сохранённые ключи",
   "ember_stat_stored_for_others": "Хранится для других",
+  "ember_stat_store_space": "Занято места в хранилище",
+  "ember_stat_store_space_value": "{used} из {limit} ({percent})",
   "ember_stat_verified_contacts": "Ответившие контакты",
   "ember_stat_network_size": "Размер сети (оценка)",
   "ember_stat_last_inbound": "Последний входящий",

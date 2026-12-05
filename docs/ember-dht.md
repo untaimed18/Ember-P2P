@@ -600,6 +600,80 @@ showing a number rather than "Paused (small network)"), or "Stores acked"
 grows faster than the overlay does. Gate it on an advertised capability as in
 7a. A storer that predates it must never be left owing a reply.
 
+*Now.* The condition holds. On December 5, 2026 one node on an overlay of
+about 36 showed a republish backlog of 100 to 135 and sent about 1,190 records
+a minute, nearly all storer replication (about 75 records a minute, each to
+about 20 storers), while its own 266-file library needed about 5 files a
+minute.
+
+*Design.*
+
+- **Capability.** A `STORE_OFFER_TAG` (`0x04`, no value) in the `PING`/`PONG`
+  trailing block after the STORE budget. A peer is offered to only once it
+  has stated the tag on a frame; absent replaces held, as for the other tags.
+  Everyone else gets `STORE_BATCH` as today.
+- **`STORE_OFFER` (`0x15`).** A count, then per record the key (16 bytes) and
+  the first 8 bytes of `BLAKE3(record || signature)`: 24 bytes against the
+  250 to 300 a record and its signature take, so about 45 to a datagram. Exact
+  framing, like `STORE_BATCH`: surplus bytes refuse the frame.
+- **`STORE_OFFER_ACK` (`0x16`).** A bitmap of the entries the storer wants,
+  then the extensible trailing block (the STORE budget tag rides it). The
+  storer wants an entry unless it holds that exact copy or a newer one from
+  the same publisher for the same file, so a replicator holding an old copy
+  stops pushing it.
+- **Cost to the storer.** An offer costs a hash lookup per entry and one frame
+  signature, not two Ed25519 checks per record, so it is charged to the lookup
+  budget, not the STORE budget. What it asks for is charged as any batch.
+- **Flow, replication first.** `take_republish_batch` output for an offer-able
+  destination becomes offer entries in a per-destination queue beside the
+  batch queue. A wanted entry joins the ordinary batch queue and is paced and
+  acked as now. An unanswered offer sends nothing and re-arms the record
+  (`mark_republish_due`), so a lost offer costs one cycle, never the record.
+  An offer answered and its batch lost is today's lost batch.
+- **Our own library second,** once replication shows the gain: republishes of
+  our records to storers that already hold them are the same waste on a
+  smaller scale, and a first publish is never offered (nobody holds it yet).
+- **No version bump.** Both types decode as unknown on an older build, but
+  only advertisers are ever sent them.
+
+*Measure before building.* `ember_sim` has no storer replication yet. Add it
+(each node runs `take_republish_batch` on the simulated clock), then compare
+records sent and placements with offers on and off, and with storers that do
+and do not advertise. Live, the publish heartbeat gains offers sent, entries
+wanted and entries skipped. Expected, from the December 5 numbers: if most
+replicated copies are already held, replication upload falls by most of its
+size, since an entry is about a twelfth of the record it stands for.
+
+*Built, for storer replication, after 1.8.2.* As designed above, with these
+specifics: the entry names a copy by the first 8 bytes of its signature, which
+the storer compares against what it holds without hashing anything
+(`DhtStore::holds_copy`); a storer also declines an entry for a key it is not
+among the closest to, since it would refuse that record; and the "newer copy"
+check was left out, because a signature prefix cannot say which copy is newer,
+so a replicator holding an older copy still sends it, and a storer holding the
+newer one refuses it as before.
+The live heartbeat line reads "replication offered=N (M wanted)".
+
+In `ember_sim` (30 nodes, a fifth leaving and six joining, twelve minutes of
+replication): without offers 84.7% of the 169,920 records replication sent were
+already held by their storer. With offers it sent between 2,225 and 2,444
+records across runs, and 169,920 entries, and left the overlay exactly as
+repaired (3,556 of 3,600 copies in place either way, nothing missing). With
+half the nodes on a build that predates offers, it sent about 74,400 records,
+repaired the same, and those nodes were sent records whole as before. Several
+replicators offering a newcomer the same record are each told to send it, so
+some copies land twice; that is bounded by what is missing, not by what is
+held. Our own library's republishes are not offered yet.
+
+A storer that lets an offer go unanswered while still being heard from — one
+gone back to a build that predates offers, whose claim a peer we hear from
+constantly may never restate — is sent records whole until its next `PING` or
+`PONG` (`ember_forget_offers_ignored`). One that has gone quiet altogether
+keeps being offered, at 24 bytes a record, until the routing table's liveness
+checks remove it; sending whole records to a departed storer cost far more.
+In `ember_sim`, a newcomer that stopped answering offers went from holding
+none of the records it should to all of them.
+
 **7c. Ending source, room and directory lookups sooner — mostly built in 1.8.0.**
 
 *What.* A keyword walk ends a few seconds after the k closest live contacts
@@ -645,6 +719,13 @@ followed by a rebuild with `scripts/build-ember-dht-spec.sh`:
   `0x01`, a length, then one code per record: 0 taken, 1 invalid, 2 stale,
   3 not closest, 4 publisher cap, 5 key full, 6 store full, 7 other).
 - **The publisher-side rule** of 150 records per keyword.
+- **The STORE budget** (after 1.8.2): `STORE_BUDGET_TAG` `0x03` in the
+  `PING`/`PONG` block and tag `0x02` after the reasons in a `STORE_BATCH_ACK`,
+  each a little-endian `u16` of records accepted per sender per minute.
+- **`STORE_OFFER`** (after 1.8.2): `STORE_OFFER_TAG` `0x04`, no value, in the
+  `PING`/`PONG` block; `STORE_OFFER` (`0x15`, a count then 16-byte key and
+  8-byte signature prefix per entry, exact) and `STORE_OFFER_ACK` (`0x16`, a
+  `u64` bitmap, then tag `0x01` for the STORE budget).
 
 **7f. Node identities that cost something.**
 

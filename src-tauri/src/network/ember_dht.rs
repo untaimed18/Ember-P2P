@@ -1942,9 +1942,14 @@ pub(super) async fn run_ember_maintenance(
     // or 80 and this tick is where that changes. A minute of staleness on a
     // limit that only ever tightens by a third is not worth a table scan per
     // frame.
+    // Advertised from the same tier, so the budget a publisher paces to is one
+    // the gate enforces; publishers keep their own margin under it.
+    let scale = state.ember_dht.routing().scale();
+    state.ember_dht_protection.set_scale(scale);
+    let verified = state.ember_dht.routing().verified_len();
     state
-        .ember_dht_protection
-        .set_scale(state.ember_dht.routing().scale());
+        .ember_dht
+        .set_advertised_store_budget(ember_advertised_store_budget(verified));
 
     let demoted = state.ember_dht.enforce_scale_quotas();
     if demoted > 0 {
@@ -2387,7 +2392,7 @@ pub(super) async fn run_ember_maintenance(
     let republish_budget = if everyone_holds_everything || ember_publish_queue_is_backed_up(state) {
         0
     } else {
-        (ember_deliverable_records_per_tick(ember_publishable_peer_count(state)) / 2)
+        (ember_deliverable_records_per_tick(ember_publishable_peer_count(state), ember_publish_pace(state)) / 2)
             .min(EMBER_MAINT_MAX_REPUBLISH)
     };
     let republish_batch = if republish_budget == 0 {
@@ -2414,15 +2419,29 @@ pub(super) async fn run_ember_maintenance(
             kind: EmberPublishKind::Replication,
             key: record.keyword_hash,
         };
-        if state.ember_batch_publish.enqueue(
-            &targets,
-            reference,
-            ember::dht::messages::BatchedRecord {
-                key: record.keyword_hash,
-                record: record.data.clone(),
-                record_signature: record.signature,
-            },
-        ) {
+        let batched = ember::dht::messages::BatchedRecord {
+            key: record.keyword_hash,
+            record: record.data.clone(),
+            record_signature: record.signature,
+        };
+        // Storers that answer `STORE_OFFER` are asked first, and sent the
+        // record only if they lack it; the rest are sent it whole, as before.
+        let (offer_to, send_to): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|c| state.ember_dht.peer_answers_store_offers(&c.node_id));
+        let queued_at = std::time::Instant::now();
+        let sent = send_to.is_empty() || state.ember_batch_publish.enqueue(&send_to, reference, batched.clone());
+        let offered = offer_to.iter().all(|contact| {
+            state.ember_store_offers.enqueue(
+                contact,
+                super::ember_publish::EmberQueuedRecord {
+                    reference,
+                    record: batched.clone(),
+                    queued_at,
+                },
+            )
+        });
+        if (!send_to.is_empty() || !offer_to.is_empty()) && sent && offered {
             result.records_republished += 1;
             state.ember_diagnostics.ember_dht_records_republished = state
                 .ember_diagnostics
@@ -2438,6 +2457,7 @@ pub(super) async fn run_ember_maintenance(
             result.republish_rearmed += 1;
         }
     }
+    flush_ember_store_offers(socket, state).await;
     flush_ember_batch_publish(socket, state).await;
 
     // 4) Peer announce — exchange contact lists with a few live peers so
@@ -3323,6 +3343,9 @@ pub(super) async fn handle_ember_dht_message(
     // of being locked out for the full republish interval.
     if let Some((rid, accepted)) = inbound.store_batch_ack {
         if let Some(from_id) = inbound.sender_id {
+            if state.ember_batch_publish.awaits_ack(rid, from_id) {
+                state.ember_publish_pass.batches_answered += 1;
+            }
             let outcome = state.ember_batch_publish.note_ack_with_reasons(
                 rid,
                 accepted,
@@ -3353,7 +3376,37 @@ pub(super) async fn handle_ember_dht_message(
                     if reference.kind != EmberPublishKind::Replication {
                         note_ember_refusal_reason(&mut state.ember_diagnostics, refusal);
                     }
+                    if let Some((scope, hold)) = ember_full_refusal(
+                        from_id,
+                        reference,
+                        refusal,
+                        EMBER_SOURCE_RECORD_TTL,
+                        EMBER_KEYWORD_RECORD_TTL,
+                    ) {
+                        state.ember_storer_refusals.note(scope, now + hold);
+                    }
                     note_ember_store_attempt_failed(state, reference, refusal, now);
+                }
+            }
+        }
+    }
+
+    // A storer answered our offer: what it lacks goes to it alone, through the
+    // batch queue like any record; what it already held is done with.
+    if let Some((rid, wanted)) = inbound.store_offer_ack {
+        let answered = inbound
+            .sender_id
+            .and_then(|from_id| state.ember_store_offers.note_ack(rid, wanted, from_id));
+        if let Some((contact, wanted, _offered)) = answered {
+            state.ember_publish_pass.offer_wanted += wanted.len();
+            for queued in wanted {
+                if !state
+                    .ember_batch_publish
+                    .enqueue(std::slice::from_ref(&contact), queued.reference, queued.record.clone())
+                {
+                    state
+                        .ember_dht
+                        .mark_republish_due(&queued.record.key, &queued.record.record_signature);
                 }
             }
         }

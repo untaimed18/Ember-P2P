@@ -765,6 +765,8 @@ pub(super) fn note_ember_source_address(state: &mut NetworkState, ip: Ipv4Addr) 
 pub(super) const EMBER_SOURCE_REPUBLISH: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
 /// Live window for a source record on the DHT (matches `dht/store.rs`).
 pub(super) const EMBER_SOURCE_RECORD_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// Live window for a keyword record on the DHT (matches `dht/store.rs`).
+pub(super) const EMBER_KEYWORD_RECORD_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// Floor on shared-file source records (re)published per `publish_timer`
 /// tick, so a nearly-idle library still makes progress every minute.
@@ -777,7 +779,9 @@ pub(super) const EMBER_SOURCE_PUBLISH_MIN_PER_TICK: usize = 5;
 /// only bounds the extreme.
 pub(super) const EMBER_SOURCE_PUBLISH_MAX_PER_TICK: usize = 256;
 
-/// Records a publish tick may queue and still expect the flush to deliver.
+/// Records a publish tick may queue and still expect the flush to deliver,
+/// with each peer paced at `per_peer` records a minute (see
+/// [`ember_publish_pace`]).
 ///
 /// A record goes to `min(contacts, K_EMBER_REPLICAS)` peers, so with a table at
 /// or below k every peer receives every record and the deliverable total is one
@@ -792,8 +796,7 @@ pub(super) const EMBER_SOURCE_PUBLISH_MAX_PER_TICK: usize = 256;
 /// cloning, and files that never publish. The keyword path had exactly that
 /// shape: up to 96 files a tick, several records each, all landing on the same
 /// few peers on a small table.
-pub(super) fn ember_deliverable_records_per_tick(contacts: usize) -> usize {
-    let per_peer = EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize;
+pub(super) fn ember_deliverable_records_per_tick(contacts: usize, per_peer: usize) -> usize {
     if contacts <= K_EMBER_REPLICAS {
         per_peer
     } else {
@@ -907,7 +910,12 @@ pub(super) fn ember_keyword_constraints(
 /// `contacts` is the routing-table size, which decides how much the flush can
 /// actually deliver — see [`ember_deliverable_records_per_tick`]. A source file
 /// is one record, so files and records are the same currency here.
-pub(super) fn ember_source_files_per_tick(publishable: usize, due: usize, contacts: usize) -> usize {
+pub(super) fn ember_source_files_per_tick(
+    publishable: usize,
+    due: usize,
+    contacts: usize,
+    per_peer: usize,
+) -> usize {
     let ticks_per_cycle =
         (EMBER_SOURCE_REPUBLISH.as_secs() / EMBER_MAINT_INTERVAL.as_secs()).max(1) as usize;
     // Round up, then add ~25% headroom for ticks lost to an empty routing
@@ -915,8 +923,8 @@ pub(super) fn ember_source_files_per_tick(publishable: usize, due: usize, contac
     let steady = publishable.div_ceil(ticks_per_cycle);
     let steady = steady + steady.div_ceil(4);
     let drain = due.div_ceil(EMBER_SOURCE_BACKLOG_DRAIN_TICKS);
-    let deliverable =
-        ember_deliverable_records_per_tick(contacts).max(EMBER_SOURCE_PUBLISH_MIN_PER_TICK);
+    let deliverable = ember_deliverable_records_per_tick(contacts, per_peer)
+        .max(EMBER_SOURCE_PUBLISH_MIN_PER_TICK);
     steady
         .max(drain)
         .clamp(
@@ -951,9 +959,13 @@ pub(super) const EMBER_KEYWORD_PUBLISH_MIN_PER_TICK: usize = 2;
 /// this is a few hundred datagrams, spread across the k closest peers.
 pub(super) const EMBER_KEYWORD_PUBLISH_MAX_PER_TICK: usize = 96;
 
+/// How many ticks a backlog of files due for keyword records should take to
+/// drain, as [`EMBER_SOURCE_BACKLOG_DRAIN_TICKS`] is for sources.
+pub(super) const EMBER_KEYWORD_BACKLOG_DRAIN_TICKS: usize = 10;
+
 /// Files whose keyword records should go out this tick for a library of
-/// `publishable` files to complete a full cycle within its republish
-/// interval.
+/// `publishable` files, `due` of them past their interval, to complete a full
+/// cycle within its republish interval.
 ///
 /// Publishing a fixed two files per minute caps the library at about 1,400
 /// files before the cycle stops fitting inside the 12-hour interval, and
@@ -961,22 +973,34 @@ pub(super) const EMBER_KEYWORD_PUBLISH_MAX_PER_TICK: usize = 96;
 /// therefore follows library size: one full pass per interval, plus a little
 /// headroom for ticks lost to an empty routing table or a failed flush.
 ///
+/// And it drains a backlog, as the source budget does. The steady term alone
+/// spread a cold start — a first run, a re-enable, a return from an outage —
+/// over the whole twelve-hour interval even where the flush could carry it in
+/// minutes, so most of a library stayed out of search for hours.
+///
 /// Then bounded by what the flush can deliver. Unlike a source file, a keyword
 /// file is *several* records — one per keyword, each to its own target set — so
 /// the file budget has to be divided by
 /// [`EMBER_KEYWORDS_PER_FILE_ESTIMATE`] before comparing against
 /// [`ember_deliverable_records_per_tick`]. Without that division a small table
 /// was asked for several hundred records a tick and could carry a few dozen.
-pub(super) fn ember_keyword_files_per_tick(publishable: usize, contacts: usize) -> usize {
+pub(super) fn ember_keyword_files_per_tick(
+    publishable: usize,
+    due: usize,
+    contacts: usize,
+    per_peer: usize,
+) -> usize {
     let ticks_per_cycle =
         (EMBER_KEYWORD_REPUBLISH.as_secs() / EMBER_MAINT_INTERVAL.as_secs()).max(1) as usize;
     // Round up, then add ~25% headroom.
     let per_tick = publishable.div_ceil(ticks_per_cycle);
     let with_headroom = per_tick + per_tick.div_ceil(4);
-    let deliverable_files = (ember_deliverable_records_per_tick(contacts)
+    let drain = due.div_ceil(EMBER_KEYWORD_BACKLOG_DRAIN_TICKS);
+    let deliverable_files = (ember_deliverable_records_per_tick(contacts, per_peer)
         / EMBER_KEYWORDS_PER_FILE_ESTIMATE.max(1))
     .max(EMBER_KEYWORD_PUBLISH_MIN_PER_TICK);
     with_headroom
+        .max(drain)
         .clamp(
             EMBER_KEYWORD_PUBLISH_MIN_PER_TICK,
             EMBER_KEYWORD_PUBLISH_MAX_PER_TICK,
@@ -1007,6 +1031,106 @@ pub(super) fn ember_keyword_files_left(deliverable: usize, source_records: usize
         .max(EMBER_KEYWORD_PUBLISH_MIN_PER_TICK)
 }
 
+/// Source files a tick can publish, tick after tick, out of `deliverable`
+/// records: the share sources keep while keywords wait — which for a library
+/// too large to keep whole is every tick — and through a buddy no more than it
+/// relays for one sender.
+pub(super) fn ember_source_sustained_per_tick(deliverable: usize, relayed: bool) -> usize {
+    let mut per_tick = ember_source_record_share(deliverable, 1).min(EMBER_SOURCE_PUBLISH_MAX_PER_TICK);
+    if relayed {
+        let relay_per_tick = ember::dht::engine::MAX_PROXY_FORWARDS_PER_SENDER
+            .saturating_mul(EMBER_MAINT_INTERVAL.as_secs() as usize)
+            / (ember::dht::engine::PROXY_FORWARD_WINDOW.as_secs() as usize).max(1);
+        per_tick = per_tick.min(relay_per_tick);
+    }
+    per_tick.max(EMBER_SOURCE_PUBLISH_MIN_PER_TICK)
+}
+
+/// Keyword files a tick can publish, tick after tick, out of `deliverable`
+/// records, with sources taking their share first.
+pub(super) fn ember_keyword_sustained_per_tick(deliverable: usize) -> usize {
+    ember_keyword_files_left(deliverable, ember_source_record_share(deliverable, 1))
+        .min(EMBER_KEYWORD_PUBLISH_MAX_PER_TICK)
+}
+
+/// Files a pass publishing `files_per_tick` a tick keeps on the network without
+/// a gap: each one refreshed before its `record_ttl` runs out.
+///
+/// A fifth short of the full lifetime, the same headroom the per-tick budgets
+/// leave for ticks lost to an empty table or a failed flush.
+pub(super) fn ember_continuous_capacity(files_per_tick: usize, record_ttl: std::time::Duration) -> usize {
+    let ticks = (record_ttl.as_secs() / EMBER_MAINT_INTERVAL.as_secs()).max(1) as usize;
+    files_per_tick.saturating_mul(ticks).saturating_mul(4) / 5
+}
+
+/// How much a file is worth keeping on the network when not all of a library
+/// can be: how often it has been asked for, then how much of it has been sent.
+pub(super) fn ember_publish_priority(file: &FileInfo) -> (u32, u64) {
+    (
+        file.alltime_requests.max(file.requests),
+        file.alltime_transferred.max(file.bytes_transferred),
+    )
+}
+
+/// One library file as [`ember_kept_files`] weighs it.
+pub(super) struct EmberKeepCandidate {
+    /// See [`ember_publish_priority`].
+    pub(super) priority: (u32, u64),
+    /// The file's modification time, Unix seconds: how recently it arrived,
+    /// since a finished download is written last and the index keeps no time
+    /// a share was added.
+    pub(super) modified_at: i64,
+    pub(super) hash: [u8; 16],
+}
+
+/// Of a kept subset, the share held for the newest files rather than the
+/// most requested: one in this many.
+pub(super) const EMBER_KEPT_NEWEST_SHARE: usize = 10;
+
+/// The files a pass keeps publishing when `candidates` holds more than it can
+/// keep up, or `None` when they all fit.
+///
+/// Most of `capacity` goes to the files of highest priority, ties to the lower
+/// hash so the cut falls in the same place every tick. A tenth goes to the
+/// newest of the rest: priority is earned by being asked for, and a file
+/// nobody can find on Ember could otherwise only earn it through KAD and the
+/// servers.
+///
+/// A library past what the network can hold used to rotate: every file went
+/// out in turn, stayed for a record's lifetime, and was gone until its turn
+/// came round again, so no file — however wanted — was findable all the time.
+/// Keeping a fixed set instead leaves the rest to KAD and the servers, which
+/// carry them anyway.
+pub(super) fn ember_kept_files(
+    mut candidates: Vec<EmberKeepCandidate>,
+    capacity: usize,
+) -> Option<HashSet<[u8; 16]>> {
+    if candidates.len() <= capacity {
+        return None;
+    }
+    let newest = capacity / EMBER_KEPT_NEWEST_SHARE;
+    candidates.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.hash.cmp(&b.hash)));
+    let mut rest = candidates.split_off(capacity - newest);
+    let mut kept: HashSet<[u8; 16]> = candidates.into_iter().map(|c| c.hash).collect();
+    rest.sort_unstable_by(|a, b| b.modified_at.cmp(&a.modified_at).then_with(|| a.hash.cmp(&b.hash)));
+    kept.extend(rest.into_iter().take(newest).map(|c| c.hash));
+    Some(kept)
+}
+
+/// The capacity a pass cuts its kept subset at: the one it last used while
+/// `computed` stays within a tenth of it, `computed` once it moves further.
+///
+/// Capacity follows the contact count and the pace storers advertise, which
+/// move a little from minute to minute. Cutting at each new figure sent the
+/// files at the edge in and out of the subset, and a file dropped for a few
+/// minutes is a file whose records lapse and must be placed again.
+pub(super) fn ember_steady_capacity(held: Option<usize>, computed: usize) -> usize {
+    match held {
+        Some(held) if held.abs_diff(computed) <= computed / 10 => held,
+        _ => computed,
+    }
+}
+
 /// How often a download re-queries the Ember DHT for sources, indexed by
 /// how many times it has already searched (slice 9): eager at first, then
 /// progressively calmer so a long-running download isn't a steady DHT load.
@@ -1022,6 +1146,103 @@ pub(super) fn ember_source_search_interval(search_count: u32) -> std::time::Dura
         _ => 1800,
     };
     std::time::Duration::from_secs(secs)
+}
+
+/// Hand one signed DHT frame to the transport for `contact`. `Some(true)` when
+/// it is queued behind a Noise handshake, `Some(false)` when it went out, and
+/// `None` when it could not be sent.
+async fn send_ember_dht_frame(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    contact: &ember::dht::EmberContact,
+    frame: &[u8],
+) -> Option<bool> {
+    let (packet, behind_handshake) =
+        match state
+            .ember_transport
+            .prepare_outgoing(contact.addr, Some(&contact.noise_pub), frame)
+        {
+            ember::transport::OutgoingResult::Ready { packet } => (packet, false),
+            ember::transport::OutgoingResult::HandshakeStarted { packet } => (packet, true),
+            ember::transport::OutgoingResult::Queued => return Some(true),
+            ember::transport::OutgoingResult::Error(e) => {
+                debug!("Ember DHT: transport error for {}: {e}", contact.addr);
+                return None;
+            }
+        };
+    match send_ember_udp(socket, &packet, contact.addr, &state.ember_dht_overhead).await {
+        Ok(_) => Some(behind_handshake),
+        Err(e) => {
+            debug!("Ember DHT: send to {} failed: {e}", contact.addr);
+            None
+        }
+    }
+}
+
+/// Offer queued replication records to the storers that answer `STORE_OFFER`.
+///
+/// A record the storer asks for joins the batch queue for that storer alone
+/// when its ack arrives (`handle_ember_dht_message`), paced and acked like any
+/// other. An offer that goes unanswered, or a record that cannot be offered,
+/// makes the record due again, so a lost offer costs one replication cycle and
+/// never the record. A storer that has stopped saying it answers offers is
+/// sent its records whole.
+pub(super) async fn flush_ember_store_offers(socket: &UdpSocket, state: &mut NetworkState) {
+    let now = std::time::Instant::now();
+    for lost in state.ember_store_offers.expire(now) {
+        state
+            .ember_dht
+            .mark_republish_due(&lost.record.key, &lost.record.record_signature);
+    }
+    let unanswered = state.ember_store_offers.take_unanswered_peers();
+    ember_forget_offers_ignored(&mut state.ember_dht, unanswered);
+    for node_id in state.ember_store_offers.destinations() {
+        let Some((contact, mut records)) = state.ember_store_offers.take(&node_id) else {
+            continue;
+        };
+        let refused = ember_addr_ip_verdict(state, contact.addr).refuses();
+        if refused || !state.ember_dht.peer_answers_store_offers(&node_id) {
+            for queued in records {
+                if refused
+                    || !state
+                        .ember_batch_publish
+                        .enqueue(std::slice::from_ref(&contact), queued.reference, queued.record.clone())
+                {
+                    state
+                        .ember_dht
+                        .mark_republish_due(&queued.record.key, &queued.record.record_signature);
+                }
+            }
+            continue;
+        }
+        let mut frames = 0usize;
+        while !records.is_empty() && frames < EMBER_MAX_OFFER_FRAMES_PER_PEER {
+            let rest = records.split_off(records.len().min(ember::dht::messages::MAX_STORE_OFFER_ENTRIES));
+            let offer = std::mem::replace(&mut records, rest);
+            let entries = offer.iter().map(|queued| ember_offer_entry(&queued.record)).collect();
+            let (request_id, frame) = state.ember_dht.build_store_offer(entries);
+            let Some(behind_handshake) = send_ember_dht_frame(socket, state, &contact, &frame).await else {
+                let mut back = offer;
+                back.append(&mut records);
+                records = back;
+                break;
+            };
+            state.ember_publish_pass.offered += offer.len();
+            state.ember_store_offers.note_sent(
+                request_id,
+                &contact,
+                offer,
+                ember_batch_ack_deadline(now, behind_handshake),
+                chrono::Utc::now().timestamp(),
+            );
+            frames += 1;
+        }
+        for dropped in state.ember_store_offers.carry_over(&contact, records) {
+            state
+                .ember_dht
+                .mark_republish_due(&dropped.record.key, &dropped.record.record_signature);
+        }
+    }
 }
 
 /// Send everything the batch publisher has queued, one or more `STORE_BATCH`
@@ -1055,9 +1276,14 @@ pub(super) async fn flush_ember_batch_publish(socket: &UdpSocket, state: &mut Ne
         // What this peer will still accept this minute. Sending past it wastes
         // the records outright: the storer's rate limiter refuses them and
         // never acks, so they would be republished from scratch forever.
+        let pace = state.ember_batch_publish.pace_for(
+            node_id,
+            state.ember_dht.peer_store_budget(&node_id),
+            flush_at,
+        );
         let allowance = state
             .ember_batch_publish
-            .record_allowance(node_id, flush_at);
+            .record_allowance(node_id, flush_at, pace);
         state.ember_batch_publish.queued_count = state
             .ember_batch_publish
             .queued_count
@@ -1459,11 +1685,12 @@ pub(super) fn ember_publish_queue_is_backed_up(state: &NetworkState) -> bool {
     ember_publish_queue_is_backed_up_at(
         state.ember_batch_publish.queued_count,
         ember_publishable_peer_count(state),
+        ember_publish_pace(state),
     )
 }
 
 /// The queue depth, in entries, at which selection should wait a tick.
-pub(super) fn ember_publish_backpressure_threshold(contacts: usize) -> usize {
+pub(super) fn ember_publish_backpressure_threshold(contacts: usize, per_peer: usize) -> usize {
     // What one tick's worth of records actually occupies in the queue.
     let fan_out = contacts.clamp(1, K_EMBER_REPLICAS);
     // Capped at half the queue, or the gate stops existing on a table above about
@@ -1471,7 +1698,7 @@ pub(super) fn ember_publish_backpressure_threshold(contacts: usize) -> usize {
     // not, so past that point only `enqueue`'s hard ceiling pushes back — and it
     // pushes back by refusing records mid-tick, after their signature and clone
     // have already been paid for. Half leaves room for the tick in flight.
-    ember_deliverable_records_per_tick(contacts)
+    ember_deliverable_records_per_tick(contacts, per_peer)
         .saturating_mul(fan_out)
         .min(EMBER_BATCH_QUEUE_MAX / 2)
 }
@@ -1479,8 +1706,8 @@ pub(super) fn ember_publish_backpressure_threshold(contacts: usize) -> usize {
 /// Split from the `NetworkState` reader so the rule can be tested directly. The
 /// previous test built the arithmetic a second time and never called the gate,
 /// which meant it asserted only that its own expression was self-consistent.
-pub(super) fn ember_publish_queue_is_backed_up_at(queued_count: usize, contacts: usize) -> bool {
-    queued_count >= ember_publish_backpressure_threshold(contacts)
+pub(super) fn ember_publish_queue_is_backed_up_at(queued_count: usize, contacts: usize, per_peer: usize) -> bool {
+    queued_count >= ember_publish_backpressure_threshold(contacts, per_peer)
 }
 
 /// Whether a library file may be advertised on the Ember DHT.
@@ -1952,6 +2179,18 @@ pub(super) fn note_ember_target_lookup_ended(state: &mut NetworkState, key: [u8;
     if let Some(wait) = state.ember_publish_target_waits.get_mut(&key) {
         wait.1 = true;
     }
+}
+
+/// Publishes waiting on a target lookup that has not ended, and how many
+/// seconds the oldest of them has waited — for the heartbeat, to show whether
+/// lookups are what holds publishing back.
+pub(super) fn ember_publish_lookup_waits(state: &NetworkState) -> (usize, i64) {
+    let now = chrono::Utc::now().timestamp();
+    state
+        .ember_publish_target_waits
+        .values()
+        .filter(|(since, ended)| !ended && now.saturating_sub(*since) < EMBER_PUBLISH_LOOKUP_WAIT_SECS)
+        .fold((0, 0), |(open, oldest), (since, _)| (open + 1, oldest.max(now.saturating_sub(*since))))
 }
 
 /// Whether any publish is waiting on a target lookup that has not ended.
@@ -2917,8 +3156,8 @@ pub(super) async fn flush_ember_proxy_overlay_ack(
     state
         .ember_proxy_buddies
         .note_acked(buddy, std::time::Instant::now());
-    state.ember_dht.store_own_record(&pending.record);
-    if !enqueue_ember_source_overlay(state, &pending.record, pending.reference) {
+    let held = state.ember_dht.store_own_record(&pending.record);
+    if !enqueue_ember_source_overlay(state, &pending.record, pending.reference, held) {
         drop_ember_record_pending(state, pending.reference);
     }
     flush_ember_batch_publish(socket, state).await;
@@ -2928,8 +3167,18 @@ pub(super) fn enqueue_ember_source_overlay(
     state: &mut NetworkState,
     record: &ember::dht::publish::SignedRecord,
     reference: EmberRecordRef,
+    held: bool,
 ) -> bool {
-    let targets = ember_overlay_publish_targets(state, record.keyword_hash);
+    let replica_set = ember_overlay_publish_targets(state, record.keyword_hash);
+    let targets = ember_own_record_targets(
+        state.ember_dht.local_id(),
+        &state.ember_storer_refusals,
+        replica_set,
+        record.keyword_hash,
+        reference.file_hash,
+        held,
+        std::time::Instant::now(),
+    );
     state.ember_batch_publish.enqueue(
         &targets,
         reference,
@@ -3235,6 +3484,7 @@ pub(super) async fn maybe_publish_ember_sources(
     // those files as published for the rest of the session.
     prune_expired_ember_published_sources(state);
     state.ember_proxy_buddies.prune(std::time::Instant::now());
+    state.ember_storer_refusals.prune(std::time::Instant::now());
 
     let known_ipv4 = ember_known_ipv4(state);
     // The HighID named in the trailer — and the only contact we PROXY_STORE.
@@ -3453,7 +3703,7 @@ pub(super) async fn maybe_publish_ember_sources(
         // The index can hold one file twice (shared from two folders); one
         // record covers both.
         let mut seen: HashSet<[u8; 16]> = HashSet::new();
-        let mut publishable = 0usize;
+        let mut candidates: Vec<EmberKeepCandidate> = Vec::new();
         for (i, f) in files.iter().enumerate() {
             if !is_ember_publishable(f)
                 || !kad_may_advertise_partial(known_files, &restricted, &f.hash)
@@ -3469,7 +3719,11 @@ pub(super) async fn maybe_publish_ember_sources(
             if !seen.insert(hash) {
                 continue;
             }
-            publishable += 1;
+            candidates.push(EmberKeepCandidate {
+                priority: ember_publish_priority(f),
+                modified_at: f.modified_at,
+                hash,
+            });
             let Some(staleness) = ember_publish_staleness(
                 &state.ember_publish_unplaced,
                 &state.ember_source_publish_at,
@@ -3482,14 +3736,28 @@ pub(super) async fn maybe_publish_ember_sources(
             };
             ranked.push((staleness, i, hash));
         }
+        let peers = ember_publishable_peer_count(state);
+        let pace = ember_publish_pace(state);
+        let deliverable = ember_deliverable_records_per_tick(peers, pace);
+        let capacity = ember_steady_capacity(
+            state.ember_kept_source_capacity,
+            ember_continuous_capacity(
+                ember_source_sustained_per_tick(deliverable, firewalled_like),
+                EMBER_SOURCE_RECORD_TTL,
+            ),
+        );
+        state.ember_kept_source_capacity = Some(capacity);
+        let mut publishable = candidates.len();
+        if let Some(kept) = ember_kept_files(candidates, capacity) {
+            let before = ranked.len();
+            ranked.retain(|(_, _, hash)| kept.contains(hash));
+            state.ember_publish_pass.left_out += before - ranked.len();
+            publishable = kept.len();
+        }
         ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         state.ember_publish_pass.due += ranked.len();
-        let peers = ember_publishable_peer_count(state);
-        let budget = ember_source_files_per_tick(publishable, ranked.len(), peers)
-            .min(ember_source_record_share(
-                ember_deliverable_records_per_tick(peers),
-                state.ember_keyword_due_last,
-            ))
+        let budget = ember_source_files_per_tick(publishable, ranked.len(), peers, pace)
+            .min(ember_source_record_share(deliverable, state.ember_keyword_due_last))
             .min(library_allowance);
         let pick = ember_publish_pick(
             ranked.iter().map(|&(_, _, hash)| {
@@ -3563,6 +3831,17 @@ pub(super) async fn maybe_publish_ember_sources(
             state.ember_publish_pass.awaiting_lookup += 1;
             continue;
         }
+        // Every storer it would go to has said it has no room for it. Sending
+        // anyway buys a refusal from each, and leaving it due would put it
+        // first again next tick, so it waits out an interval as a file every
+        // storer refused for good does.
+        if ember_every_storer_refuses(state, ember::dht::publish::source_key(&file_hash), file_hash) {
+            state
+                .publish_schedule()
+                .stamp(file_hash, EmberPublishKind::Source, now);
+            state.ember_publish_pass.refused_full += 1;
+            continue;
+        }
 
         let mut file_contact = contact;
         if file_contact.buddy.is_some() {
@@ -3611,8 +3890,8 @@ pub(super) async fn maybe_publish_ember_sources(
             continue;
         }
 
-        state.ember_dht.store_own_record(&record);
-        if enqueue_ember_source_overlay(state, &record, reference) {
+        let held = state.ember_dht.store_own_record(&record);
+        if enqueue_ember_source_overlay(state, &record, reference, held) {
             track_ember_record_pending(state.publish_schedule(), reference);
         }
     }
@@ -4063,6 +4342,7 @@ pub(super) async fn maybe_publish_ember_keywords(
         let mut ranked: Vec<(u64, usize, [u8; 16])> = Vec::new();
         let mut seen: HashSet<[u8; 16]> = HashSet::new();
         let mut publishable_files: Vec<(usize, [u8; 16])> = Vec::new();
+        let mut candidates: Vec<EmberKeepCandidate> = Vec::new();
         for (i, f) in files.iter().enumerate() {
             if !is_ember_publishable(f)
                 || !kad_may_advertise_partial(known_files, &restricted, &f.hash)
@@ -4079,6 +4359,11 @@ pub(super) async fn maybe_publish_ember_keywords(
                 continue;
             }
             publishable_files.push((i, hash));
+            candidates.push(EmberKeepCandidate {
+                priority: ember_publish_priority(f),
+                modified_at: f.modified_at,
+                hash,
+            });
             let Some(staleness) = ember_publish_staleness(
                 &state.ember_publish_unplaced,
                 &state.ember_keyword_publish_at,
@@ -4117,12 +4402,28 @@ pub(super) async fn maybe_publish_ember_keywords(
             state.ember_keyword_cap_at = Some(now);
             state.ember_keyword_cap_files = publishable;
         }
+        let peers = ember_publishable_peer_count(state);
+        let pace = ember_publish_pace(state);
+        let deliverable = ember_deliverable_records_per_tick(peers, pace);
+        let capacity = ember_steady_capacity(
+            state.ember_kept_keyword_capacity,
+            ember_continuous_capacity(ember_keyword_sustained_per_tick(deliverable), EMBER_KEYWORD_RECORD_TTL),
+        );
+        state.ember_kept_keyword_capacity = Some(capacity);
+        let mut kept_files = publishable;
+        if let Some(kept) = ember_kept_files(candidates, capacity) {
+            let before = ranked.len();
+            ranked.retain(|(_, _, hash)| kept.contains(hash));
+            state.ember_publish_pass.left_out += before - ranked.len();
+            kept_files = kept.len();
+        }
         ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         state.ember_publish_pass.due += ranked.len();
         state.ember_keyword_due_last = ranked.len();
-        let peers = ember_publishable_peer_count(state);
-        let budget = ember_keyword_files_per_tick(publishable, peers).min(ember_keyword_files_left(
-            ember_deliverable_records_per_tick(peers),
+        // `ranked` is already cut to the kept subset, so a backlog drains only
+        // the files the network is meant to keep.
+        let budget = ember_keyword_files_per_tick(kept_files, ranked.len(), peers, pace).min(ember_keyword_files_left(
+            deliverable,
             state.ember_publish_pass.source_records,
         ));
         // A file goes out only once every one of its keywords can; its keys are
@@ -4281,6 +4582,12 @@ pub(super) async fn maybe_publish_ember_keywords(
                 continue;
             }
             let targets = ember_overlay_publish_targets(state, key);
+            // A word every storer has said it has no room for is left out of
+            // this round, as one over the keyword cap is; the file's other
+            // words still go.
+            if ember_every_target_refuses(&state.ember_storer_refusals, &targets, key, file_hash, now) {
+                continue;
+            }
             let reference = EmberRecordRef {
                 file_hash,
                 kind: EmberPublishKind::Keyword,
@@ -4290,6 +4597,16 @@ pub(super) async fn maybe_publish_ember_keywords(
         }
         if awaiting_lookup {
             state.ember_publish_pass.awaiting_lookup += 1;
+            continue;
+        }
+        if planned.is_empty() {
+            // Every word was refused everywhere: wait out an interval rather
+            // than come first again next tick.
+            state.ember_keyword_retry_keys.remove(&file_hash);
+            state
+                .publish_schedule()
+                .stamp(file_hash, EmberPublishKind::Keyword, now);
+            state.ember_publish_pass.refused_full += 1;
             continue;
         }
         // All-or-nothing: tracking only the keywords that fit the queue let
@@ -4322,7 +4639,16 @@ pub(super) async fn maybe_publish_ember_keywords(
                 media.as_ref(),
             );
             debug_assert_eq!(record.keyword_hash, reference.key);
-            state.ember_dht.store_own_record(&record);
+            let held = state.ember_dht.store_own_record(&record);
+            let targets = ember_own_record_targets(
+                state.ember_dht.local_id(),
+                &state.ember_storer_refusals,
+                targets,
+                reference.key,
+                file_hash,
+                held,
+                std::time::Instant::now(),
+            );
             if state.ember_batch_publish.enqueue(
                 &targets,
                 reference,

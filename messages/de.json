@@ -136,6 +136,8 @@
   "ember_stat_published_files": "Veröffentlichte Dateien",
   "ember_stat_stored_keys": "Gespeicherte Schlüssel",
   "ember_stat_stored_for_others": "Für andere gespeichert",
+  "ember_stat_store_space": "Belegter Speicher",
+  "ember_stat_store_space_value": "{used} von {limit} ({percent})",
   "ember_stat_verified_contacts": "Beantwortete Kontakte",
   "ember_stat_network_size": "Netzwerkgröße (gesch.)",
   "ember_stat_last_inbound": "Letzter Eingang",

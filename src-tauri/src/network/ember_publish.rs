@@ -80,6 +80,20 @@ pub(crate) struct EmberPublishPassStats {
     /// Source records this tick queued, each one record to each replica, so
     /// the keyword pass that follows budgets from what is left.
     pub(crate) source_records: usize,
+    /// Due files passed over because the library is larger than the network
+    /// keeps and they fall outside the set kept published.
+    pub(crate) left_out: usize,
+    /// Files, and keywords of files, that every storer had said it has no room
+    /// for, so nothing was sent.
+    pub(crate) refused_full: usize,
+    /// Batches a storer acked, and batches whose ack never came: how many of
+    /// the storers we publish to are still answering.
+    pub(crate) batches_answered: usize,
+    pub(crate) batches_unanswered: usize,
+    /// Replicated records offered to storers instead of sent, and of those,
+    /// the ones a storer asked for.
+    pub(crate) offered: usize,
+    pub(crate) offer_wanted: usize,
     pub(crate) flush: EmberFlushStats,
 }
 
@@ -200,6 +214,9 @@ pub(crate) struct EmberBatchPublisher {
     /// The part of `sent_window` that carried other publishers' records we
     /// fanned out as their buddy. See [`EMBER_FORWARDED_RECORDS_PER_PEER_PER_MIN`].
     pub(crate) forwarded_window: HashMap<ember::dht::EmberNodeId, SentWindow>,
+    /// Peers with a batch [`Self::expire`] gave up on since
+    /// [`Self::take_unanswered_peers`] last emptied it.
+    pub(crate) unanswered_peers: HashSet<ember::dht::EmberNodeId>,
 }
 
 /// Sender-side mirror of the storer's rate window.
@@ -336,6 +353,45 @@ pub(crate) const EMBER_MAX_BATCH_FRAMES_PER_PEER: usize = 12;
 /// `MAX_STORE_BATCH_RECORDS` records are discarded silently. The headroom is
 /// cheap — it only slows a peer already at 96 records a minute.
 pub(crate) const EMBER_STORE_RECORDS_PER_PEER_PER_MIN: u32 = 96;
+
+/// Most records we send one peer a minute, whatever budget it advertises:
+/// four-fifths of the loosest tier any build enforces, so a peer claiming more
+/// than it could mean buys nothing past what an honest one gets.
+pub(crate) const EMBER_STORE_RECORDS_PER_PEER_PER_MIN_MAX: u32 = 240;
+
+/// The STORE budget a node holding `verified` contacts advertises: that of the
+/// tier it would be in with a third more, and never the bootstrap tier's.
+///
+/// Ahead of the tier it enforces, because a budget that tightens under a
+/// publisher is the one case advertising cannot see coming. The publisher is
+/// pacing to the looser figure, the storer has taken most of that minute's
+/// worth, and the frames past the tighter figure are refused without an ack —
+/// the simulation in `ember_sim` lost most of a flush per storer to it. A tier
+/// only tightens as the table grows, so advertising the next one early means
+/// publishers have slowed before it is enforced. The bootstrap tier is left
+/// a node within minutes of joining, so it is never advertised at all.
+///
+/// Never more than the gate enforces: the advertised tier is computed from at
+/// least as many contacts, and tiers only tighten as contacts grow.
+pub(crate) fn ember_advertised_store_budget(verified: usize) -> Option<u16> {
+    use ember::dht::scale::NetworkScale;
+    let ahead = NetworkScale::from_contacts(verified.saturating_add(verified / 3));
+    u16::try_from(ahead.max(NetworkScale::Small).max_stores_per_minute()).ok()
+}
+
+/// Records a minute to send a peer that advertised `budget`.
+///
+/// Four-fifths of it, the same margin [`EMBER_STORE_RECORDS_PER_PEER_PER_MIN`]
+/// keeps under the strictest tier and for the same reason: our window and the
+/// storer's are anchored at different instants. A peer that advertises nothing
+/// — a build predating the field, or one we stopped believing after a batch
+/// went unanswered — is paced as though it enforced the strictest tier.
+pub(crate) fn ember_store_pace(budget: Option<u16>) -> u32 {
+    match budget {
+        Some(budget) => (u32::from(budget) * 4 / 5).clamp(1, EMBER_STORE_RECORDS_PER_PEER_PER_MIN_MAX),
+        None => EMBER_STORE_RECORDS_PER_PEER_PER_MIN,
+    }
+}
 
 /// Of [`EMBER_STORE_RECORDS_PER_PEER_PER_MIN`], how many a minute one storer
 /// may be sent of records we fan out for the publishers we are buddy to.
@@ -513,14 +569,21 @@ impl EmberBatchPublisher {
     /// a file.
     pub(crate) fn expire(&mut self, now: std::time::Instant) -> Vec<EmberRecordRef> {
         let mut abandoned = Vec::new();
+        let unanswered = &mut self.unanswered_peers;
         self.in_flight.retain(|_, b| {
             let live = now < b.deadline;
             if !live {
                 abandoned.extend(b.live_records().map(|(_, reference)| reference));
+                unanswered.insert(b.node_id);
             }
             live
         });
         abandoned
+    }
+
+    /// Peers that let a batch go unanswered since the last call.
+    pub(crate) fn take_unanswered_peers(&mut self) -> HashSet<ember::dht::EmberNodeId> {
+        std::mem::take(&mut self.unanswered_peers)
     }
 
     /// Void every in-flight record of `kind`, so a late ack or timeout for a
@@ -672,19 +735,45 @@ impl EmberBatchPublisher {
         dropped
     }
 
-    /// Records this peer may still be sent this minute.
+    /// Records a minute to send `node_id`, which last advertised `budget`.
+    ///
+    /// The advertised budget is trusted only while the peer keeps answering:
+    /// a batch still unacked a flush after it went out paces the peer at the
+    /// default. A peer's budget can tighten under us — its tier moves as its
+    /// table grows — and a frame over the new one is refused without an ack,
+    /// so a missing ack is the first sign there is. Waiting for the batch to
+    /// expire instead kept sending at the looser pace for the whole ack timeout,
+    /// every frame of it refused.
+    pub(crate) fn pace_for(
+        &self,
+        node_id: ember::dht::EmberNodeId,
+        budget: Option<u16>,
+        now: std::time::Instant,
+    ) -> u32 {
+        let overdue = self.in_flight.values().any(|batch| {
+            // A batch queued behind a handshake has a later deadline, so it is
+            // read as sent later and is not overdue while the handshake runs.
+            let sent = batch.deadline.checked_sub(EMBER_BATCH_ACK_TIMEOUT).unwrap_or(batch.deadline);
+            batch.node_id == node_id && now.saturating_duration_since(sent) >= EMBER_FLUSH_INTERVAL
+        });
+        ember_store_pace(if overdue { None } else { budget })
+    }
+
+    /// Records this peer may still be sent this minute, paced at `per_minute`
+    /// (see [`Self::pace_for`]).
     pub(crate) fn record_allowance(
         &mut self,
         node_id: ember::dht::EmberNodeId,
         now: std::time::Instant,
+        per_minute: u32,
     ) -> usize {
         match self.sent_window.get_mut(&node_id) {
             Some(window) => {
                 window.age(now);
                 let used = window.effective(now).ceil();
-                (f64::from(EMBER_STORE_RECORDS_PER_PEER_PER_MIN) - used).max(0.0) as usize
+                (f64::from(per_minute) - used).max(0.0) as usize
             }
-            None => EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize,
+            None => per_minute as usize,
         }
     }
 
@@ -712,8 +801,9 @@ impl EmberBatchPublisher {
         &mut self,
         node_id: ember::dht::EmberNodeId,
         now: std::time::Instant,
+        per_minute: u32,
     ) -> usize {
-        let shared = self.record_allowance(node_id, now);
+        let shared = self.record_allowance(node_id, now, per_minute);
         let own = match self.forwarded_window.get_mut(&node_id) {
             Some(window) => {
                 window.age(now);
@@ -746,6 +836,295 @@ impl EmberBatchPublisher {
         self.sent_window.retain(|_, window| live(window));
         self.forwarded_window.retain(|_, window| live(window));
     }
+}
+
+/// Replicated records waiting to be offered to storers that answer
+/// `STORE_OFFER`, and offers waiting for their acks.
+///
+/// A storer replicating what it holds re-sends each record to the k closest
+/// nodes to its key, and on a stable overlay nearly all of them hold that very
+/// copy already: the simulation's storers held 85% of what replication sent
+/// them. Offering first sends 24 bytes for each record instead of the record
+/// and its signature, and the record itself only where it is missing.
+#[derive(Default)]
+pub(crate) struct EmberOfferQueue {
+    queued: HashMap<ember::dht::EmberNodeId, (ember::dht::EmberContact, Vec<EmberQueuedRecord>)>,
+    queued_count: usize,
+    in_flight: HashMap<u32, EmberOfferInFlight>,
+    /// Storers with an offer [`Self::expire`] gave up on since
+    /// [`Self::take_unanswered_peers`] last emptied it, each with the Unix
+    /// second its earliest such offer went out.
+    unanswered_peers: HashMap<ember::dht::EmberNodeId, i64>,
+}
+
+struct EmberOfferInFlight {
+    node_id: ember::dht::EmberNodeId,
+    contact: ember::dht::EmberContact,
+    records: Vec<EmberQueuedRecord>,
+    deadline: std::time::Instant,
+    /// Unix seconds, to compare with when we last heard from the storer.
+    sent_unix: i64,
+}
+
+/// `STORE_OFFER` frames one storer is sent in a flush. A storer charges each
+/// to the budget it keeps for lookups, which it shares with our searches.
+pub(crate) const EMBER_MAX_OFFER_FRAMES_PER_PEER: usize = 2;
+
+/// Stop offering records to each storer in `unanswered` that let an offer go
+/// unanswered yet has been heard from since it went out: one alive and
+/// ignoring offers, as a node gone back to a build that predates them does.
+/// It is sent records whole until its next `PING` or `PONG` says otherwise.
+///
+/// Only those. A storer heard from not at all since may simply be gone, and
+/// offering it costs 24 bytes a record where sending whole would cost the
+/// record; the routing table's liveness checks see to it as before.
+pub(crate) fn ember_forget_offers_ignored(
+    dht: &mut ember::dht::engine::EmberDht,
+    unanswered: HashMap<ember::dht::EmberNodeId, i64>,
+) {
+    for (node_id, sent_unix) in unanswered {
+        let heard_since = dht
+            .routing()
+            .get_contact(&node_id)
+            .is_some_and(|contact| contact.last_seen > sent_unix);
+        if heard_since {
+            dht.forget_peer_store_offers(&node_id);
+        }
+    }
+}
+
+/// The offer entry naming `record`.
+pub(crate) fn ember_offer_entry(record: &ember::dht::messages::BatchedRecord) -> ember::dht::messages::OfferEntry {
+    let mut signature_prefix = [0u8; 8];
+    signature_prefix.copy_from_slice(&record.record_signature[..8]);
+    ember::dht::messages::OfferEntry {
+        key: record.key,
+        signature_prefix,
+    }
+}
+
+impl EmberOfferQueue {
+    /// Queue `record` to be offered to `contact`. Refused past the same cap as
+    /// the batch queue, so the caller can re-arm it.
+    pub(crate) fn enqueue(&mut self, contact: &ember::dht::EmberContact, record: EmberQueuedRecord) -> bool {
+        if self.queued_count >= EMBER_BATCH_QUEUE_MAX {
+            return false;
+        }
+        self.queued
+            .entry(contact.node_id)
+            .or_insert_with(|| (contact.clone(), Vec::new()))
+            .1
+            .push(record);
+        self.queued_count += 1;
+        true
+    }
+
+    pub(crate) fn destinations(&self) -> Vec<ember::dht::EmberNodeId> {
+        self.queued.keys().copied().collect()
+    }
+
+    /// Take everything queued for `node_id`, to offer or hand back.
+    pub(crate) fn take(
+        &mut self,
+        node_id: &ember::dht::EmberNodeId,
+    ) -> Option<(ember::dht::EmberContact, Vec<EmberQueuedRecord>)> {
+        let taken = self.queued.remove(node_id)?;
+        self.queued_count -= taken.1.len();
+        Some(taken)
+    }
+
+    /// Put what a flush did not offer back ahead of anything queued since,
+    /// returning what [`EMBER_MAX_CARRY_OVER_PER_PEER`] leaves no room for.
+    pub(crate) fn carry_over(
+        &mut self,
+        contact: &ember::dht::EmberContact,
+        mut tail: Vec<EmberQueuedRecord>,
+    ) -> Vec<EmberQueuedRecord> {
+        let entry = self
+            .queued
+            .entry(contact.node_id)
+            .or_insert_with(|| (contact.clone(), Vec::new()));
+        let room = EMBER_MAX_CARRY_OVER_PER_PEER.saturating_sub(entry.1.len());
+        let dropped = tail.split_off(tail.len().min(room));
+        self.queued_count += tail.len();
+        let since = std::mem::replace(&mut entry.1, tail);
+        entry.1.extend(since);
+        if entry.1.is_empty() {
+            self.queued.remove(&contact.node_id);
+        }
+        dropped
+    }
+
+    /// An offer of `records` went out to `contact` as `request_id`, at Unix
+    /// second `sent_unix`.
+    pub(crate) fn note_sent(
+        &mut self,
+        request_id: u32,
+        contact: &ember::dht::EmberContact,
+        records: Vec<EmberQueuedRecord>,
+        deadline: std::time::Instant,
+        sent_unix: i64,
+    ) {
+        self.in_flight.insert(
+            request_id,
+            EmberOfferInFlight {
+                node_id: contact.node_id,
+                contact: contact.clone(),
+                records,
+                deadline,
+                sent_unix,
+            },
+        );
+    }
+
+    /// Apply a `STORE_OFFER_ACK` from `from`: the records it wants, with the
+    /// contact to send them to. `None` for an ack that answers nothing of ours,
+    /// or comes from another node than the offer went to.
+    pub(crate) fn note_ack(
+        &mut self,
+        request_id: u32,
+        wanted: u64,
+        from: ember::dht::EmberNodeId,
+    ) -> Option<(ember::dht::EmberContact, Vec<EmberQueuedRecord>, usize)> {
+        if self.in_flight.get(&request_id)?.node_id != from {
+            return None;
+        }
+        let offer = self.in_flight.remove(&request_id)?;
+        let offered = offer.records.len();
+        let wanted: Vec<EmberQueuedRecord> = offer
+            .records
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i < 64 && wanted & (1u64 << i) != 0)
+            .map(|(_, record)| record)
+            .collect();
+        Some((offer.contact, wanted, offered))
+    }
+
+    /// Drop offers whose ack never came, returning their records so the caller
+    /// can make them due again: a lost offer costs one cycle, never the record.
+    pub(crate) fn expire(&mut self, now: std::time::Instant) -> Vec<EmberQueuedRecord> {
+        let mut expired = Vec::new();
+        let unanswered = &mut self.unanswered_peers;
+        self.in_flight.retain(|_, offer| {
+            let live = now < offer.deadline;
+            if !live {
+                expired.append(&mut offer.records);
+                let sent = unanswered.entry(offer.node_id).or_insert(offer.sent_unix);
+                *sent = (*sent).min(offer.sent_unix);
+            }
+            live
+        });
+        expired
+    }
+
+    /// Storers that let an offer go unanswered since the last call, with when
+    /// the earliest such offer went out. See [`ember_forget_offers_ignored`].
+    pub(crate) fn take_unanswered_peers(&mut self) -> HashMap<ember::dht::EmberNodeId, i64> {
+        std::mem::take(&mut self.unanswered_peers)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queued_count == 0 && self.in_flight.is_empty()
+    }
+}
+
+/// What a storer has said it will take no more of from us, until when.
+///
+/// A storer that is full, or holds our share under a key, refuses every new
+/// record of ours there and keeps refusing until records lapse, so sending it
+/// those records again spends its per-minute allowance — and our upload — on
+/// refusals. Never per storer: a full store still takes a refresh of a key it
+/// already holds, so muting the whole storer would let our records on it lapse.
+///
+/// Keyed on (storer, key, file). The file is `None` for a refusal that covers
+/// the whole key — a full store refuses only keys it holds nothing under, so no
+/// record of ours there is held back with it. A full key, or our share of one,
+/// refuses only records it does not already hold, and the store replaces a held
+/// one before either cap is counted, so those are held for the one file: our
+/// other files' records under the same word still need refreshing there.
+#[derive(Default)]
+pub(crate) struct EmberStorerRefusals {
+    until: HashMap<EmberRefusalScope, std::time::Instant>,
+    /// Insertion order, for evicting the oldest at the cap. An entry noted again
+    /// appears twice; only the copy whose deadline still matches the map's
+    /// removes it.
+    order: VecDeque<(EmberRefusalScope, std::time::Instant)>,
+}
+
+/// What one refusal covers: see [`EmberStorerRefusals`].
+pub(crate) type EmberRefusalScope = (ember::dht::EmberNodeId, [u8; 16], Option<[u8; 16]>);
+
+/// Refusals [`EmberStorerRefusals`] holds at once.
+pub(crate) const EMBER_STORER_REFUSALS_MAX: usize = 65_536;
+
+impl EmberStorerRefusals {
+    /// A refusal covering `scope`, holding until `until`.
+    pub(crate) fn note(&mut self, scope: EmberRefusalScope, until: std::time::Instant) {
+        while self.until.len() >= EMBER_STORER_REFUSALS_MAX && !self.until.contains_key(&scope) {
+            let Some((old, old_until)) = self.order.pop_front() else {
+                break;
+            };
+            if self.until.get(&old) == Some(&old_until) {
+                self.until.remove(&old);
+            }
+        }
+        self.until.insert(scope, until);
+        self.order.push_back((scope, until));
+    }
+
+    /// Whether `node` is still known to refuse `file`'s record under `key`.
+    pub(crate) fn refuses(
+        &self,
+        node: &ember::dht::EmberNodeId,
+        key: &[u8; 16],
+        file: &[u8; 16],
+        now: std::time::Instant,
+    ) -> bool {
+        let live = |scope: EmberRefusalScope| self.until.get(&scope).is_some_and(|until| now < *until);
+        live((*node, *key, None)) || live((*node, *key, Some(*file)))
+    }
+
+    /// Forget refusals that have run out.
+    pub(crate) fn prune(&mut self, now: std::time::Instant) {
+        self.until.retain(|_, until| now < *until);
+        let until = &self.until;
+        self.order.retain(|(scope, at)| until.get(scope) == Some(at));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.until.len()
+    }
+}
+
+/// What a storer's refusal of `reference` covers and how long it holds, or
+/// `None` for a refusal worth sending that storer again on the next round.
+///
+/// Only the refusals that say the storer has no room for us there, and only
+/// for our own records. Held for the life of the record refused: the storer
+/// makes room as records lapse, and a key is republished well inside that, so
+/// a shorter hold would expire before the next round could use it.
+pub(crate) fn ember_full_refusal(
+    node: ember::dht::EmberNodeId,
+    reference: EmberRecordRef,
+    refusal: Option<ember::dht::messages::StoreRefusal>,
+    source_ttl: std::time::Duration,
+    keyword_ttl: std::time::Duration,
+) -> Option<(EmberRefusalScope, std::time::Duration)> {
+    use ember::dht::messages::StoreRefusal;
+    let hold = match reference.kind {
+        EmberPublishKind::Source => source_ttl,
+        EmberPublishKind::Keyword => keyword_ttl,
+        EmberPublishKind::Replication => return None,
+    };
+    // A source key is one file's, so the whole key and the file are the same.
+    let file = match refusal? {
+        StoreRefusal::StoreFull => None,
+        StoreRefusal::KeyFull | StoreRefusal::PublisherFull if reference.kind == EmberPublishKind::Source => None,
+        StoreRefusal::KeyFull | StoreRefusal::PublisherFull => Some(reference.file_hash),
+        _ => return None,
+    };
+    Some(((node, reference.key, file), hold))
 }
 
 /// Rounds of `PROXY_STORE` asks a buddy may let expire in a row, with nothing
@@ -1370,25 +1749,237 @@ mod tests {
         let now = std::time::Instant::now();
         let storer = contact(1).node_id;
         let share = EMBER_FORWARDED_RECORDS_PER_PEER_PER_MIN as usize;
-        assert_eq!(publisher.forwarded_allowance(storer, now), share);
+        let pace = EMBER_STORE_RECORDS_PER_PEER_PER_MIN;
+        assert_eq!(publisher.forwarded_allowance(storer, now, pace), share);
         for _ in 0..share {
             publisher.note_forwarded(storer, now);
             publisher.note_records_sent(storer, now, 1);
         }
-        assert_eq!(publisher.forwarded_allowance(storer, now), 0);
+        assert_eq!(publisher.forwarded_allowance(storer, now, pace), 0);
         assert_eq!(
-            publisher.record_allowance(storer, now),
-            EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize - share,
+            publisher.record_allowance(storer, now, pace),
+            pace as usize - share,
             "our own records keep the rest"
         );
-        assert_eq!(publisher.forwarded_allowance(contact(2).node_id, now), share);
+        assert_eq!(publisher.forwarded_allowance(contact(2).node_id, now, pace), share);
 
         let busy = contact(3).node_id;
-        publisher.note_records_sent(busy, now, EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize - 2);
-        assert_eq!(publisher.forwarded_allowance(busy, now), 2, "bounded by the shared window");
+        publisher.note_records_sent(busy, now, pace as usize - 2);
+        assert_eq!(publisher.forwarded_allowance(busy, now, pace), 2, "bounded by the shared window");
 
         publisher.prune_sent_window(now + std::time::Duration::from_secs(300));
         assert!(publisher.forwarded_window.is_empty());
+    }
+
+    /// A peer is paced at four-fifths of what it advertises, the strictest
+    /// tier's pace when it advertises nothing, and never past the ceiling.
+    #[test]
+    fn a_peer_is_paced_under_the_budget_it_advertises() {
+        use ember::dht::scale::NetworkScale;
+        assert_eq!(ember_store_pace(None), EMBER_STORE_RECORDS_PER_PEER_PER_MIN);
+        assert_eq!(
+            ember_store_pace(Some(NetworkScale::Established.max_stores_per_minute() as u16)),
+            EMBER_STORE_RECORDS_PER_PEER_PER_MIN,
+            "the default is exactly the strictest tier's pace"
+        );
+        assert_eq!(ember_store_pace(Some(NetworkScale::Small.max_stores_per_minute() as u16)), 160);
+        assert_eq!(
+            ember_store_pace(Some(NetworkScale::Bootstrap.max_stores_per_minute() as u16)),
+            EMBER_STORE_RECORDS_PER_PEER_PER_MIN_MAX
+        );
+        assert_eq!(ember_store_pace(Some(u16::MAX)), EMBER_STORE_RECORDS_PER_PEER_PER_MIN_MAX);
+        assert_eq!(ember_store_pace(Some(1)), 1, "a tighter budget is honoured");
+        for scale in [NetworkScale::Bootstrap, NetworkScale::Small, NetworkScale::Established] {
+            assert!(ember_store_pace(Some(scale.max_stores_per_minute() as u16)) < scale.max_stores_per_minute());
+        }
+
+        let mut publisher = EmberBatchPublisher::default();
+        let now = std::time::Instant::now();
+        let node = contact(1).node_id;
+        publisher.note_records_sent(node, now, 100);
+        assert_eq!(publisher.record_allowance(node, now, EMBER_STORE_RECORDS_PER_PEER_PER_MIN), 0);
+        assert_eq!(publisher.record_allowance(node, now, 160), 60);
+    }
+
+    /// A node never advertises more than its gate enforces, and advertises the
+    /// tighter tier a third of the way ahead of enforcing it.
+    #[test]
+    fn a_node_advertises_no_more_than_it_enforces_and_tightens_early() {
+        use ember::dht::scale::NetworkScale;
+        for verified in 0..400 {
+            let enforced = NetworkScale::from_contacts(verified).max_stores_per_minute();
+            let advertised = u32::from(ember_advertised_store_budget(verified).expect("fits a u16"));
+            assert!(advertised <= enforced, "{verified} contacts: {advertised} advertised, {enforced} enforced");
+        }
+        let small = NetworkScale::Small.max_stores_per_minute() as u16;
+        let established = NetworkScale::Established.max_stores_per_minute() as u16;
+        assert_eq!(ember_advertised_store_budget(0), Some(small), "never the bootstrap tier");
+        assert_eq!(ember_advertised_store_budget(30), Some(small));
+        assert_eq!(ember_advertised_store_budget(59), Some(small));
+        assert_eq!(ember_advertised_store_budget(60), Some(established), "ahead of the tier at 80");
+        assert_eq!(ember_advertised_store_budget(79), Some(established));
+    }
+
+    /// A peer's advertised budget is trusted while it answers: one batch left
+    /// unacked a flush after it went out drops the peer to the default pace at
+    /// once, without waiting for the batch to expire.
+    #[test]
+    fn a_peer_with_an_overdue_batch_is_paced_at_the_default() {
+        let now = std::time::Instant::now();
+        let node = contact(1).node_id;
+        let mut publisher = EmberBatchPublisher::default();
+        assert_eq!(publisher.pace_for(node, Some(200), now), 160);
+        assert_eq!(publisher.pace_for(node, None, now), EMBER_STORE_RECORDS_PER_PEER_PER_MIN);
+
+        publisher.in_flight.insert(
+            1,
+            EmberBatchInFlight {
+                node_id: node,
+                records: vec![reference(1, EmberPublishKind::Keyword, 1)],
+                deadline: ember_batch_ack_deadline(now, false),
+                voided: 0,
+            },
+        );
+        assert_eq!(publisher.pace_for(node, Some(200), now), 160, "just sent");
+        let later = now + EMBER_FLUSH_INTERVAL;
+        assert_eq!(publisher.pace_for(node, Some(200), later), EMBER_STORE_RECORDS_PER_PEER_PER_MIN);
+        assert_eq!(publisher.pace_for(contact(2).node_id, Some(200), later), 160, "only that peer");
+
+        // Behind a handshake the same wait is not yet a missing ack.
+        publisher.in_flight.get_mut(&1).unwrap().deadline = ember_batch_ack_deadline(now, true);
+        assert_eq!(publisher.pace_for(node, Some(200), later), 160);
+    }
+
+    /// An offer's ack is honoured only from the node it went to, hands back
+    /// exactly the entries it asked for, and an offer never answered returns
+    /// its records rather than losing them.
+    #[test]
+    fn an_offer_hands_back_what_its_storer_wants() {
+        let now = std::time::Instant::now();
+        let queued = |key: u8| EmberQueuedRecord {
+            reference: reference(key, EmberPublishKind::Replication, key),
+            record: record(key),
+            queued_at: now,
+        };
+        let storer = contact(1);
+        let mut offers = EmberOfferQueue::default();
+        for key in 0..4 {
+            assert!(offers.enqueue(&storer, queued(key)));
+        }
+        assert_eq!(offers.destinations(), vec![storer.node_id]);
+        let (to, records) = offers.take(&storer.node_id).expect("queued");
+        assert_eq!(records.len(), 4);
+        assert!(offers.is_empty());
+        assert_eq!(ember_offer_entry(&records[2].record).key, [2; 16]);
+
+        offers.note_sent(9, &to, records, now + EMBER_BATCH_ACK_TIMEOUT, 100);
+        assert!(offers.note_ack(9, 0b1010, contact(2).node_id).is_none(), "another node");
+        assert!(offers.note_ack(8, 0b1010, storer.node_id).is_none(), "another offer");
+        let (back_to, wanted, offered) = offers.note_ack(9, 0b1010, storer.node_id).expect("answered");
+        assert_eq!(back_to.node_id, storer.node_id);
+        assert_eq!(offered, 4);
+        assert_eq!(wanted.iter().map(|q| q.reference.key[0]).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(offers.note_ack(9, 0b1010, storer.node_id).is_none(), "answered once");
+
+        let (_, mut again) = {
+            offers.enqueue(&storer, queued(7));
+            offers.take(&storer.node_id).unwrap()
+        };
+        offers.note_sent(10, &storer, std::mem::take(&mut again), now, 200);
+        assert_eq!(offers.expire(now).len(), 1, "a lost offer returns its records");
+        assert!(offers.is_empty());
+        assert_eq!(
+            offers.take_unanswered_peers(),
+            HashMap::from([(storer.node_id, 200)]),
+            "and names its storer, with when it went out"
+        );
+        assert!(offers.take_unanswered_peers().is_empty(), "once");
+
+        let tail: Vec<_> = (0..EMBER_MAX_CARRY_OVER_PER_PEER + 3).map(|i| queued(i as u8)).collect();
+        assert_eq!(offers.carry_over(&storer, tail).len(), 3);
+    }
+
+    /// A batch that times out names its peer once, so the caller can stop
+    /// trusting the budget that peer advertised.
+    #[test]
+    fn an_expired_batch_names_the_peer_that_left_it_unanswered() {
+        let now = std::time::Instant::now();
+        let mut publisher = EmberBatchPublisher::default();
+        for (rid, id, deadline) in [(1, 1, now), (2, 1, now), (3, 2, now + EMBER_BATCH_ACK_TIMEOUT)] {
+            publisher.in_flight.insert(
+                rid,
+                EmberBatchInFlight {
+                    node_id: contact(id).node_id,
+                    records: vec![reference(id, EmberPublishKind::Keyword, id)],
+                    deadline,
+                    voided: 0,
+                },
+            );
+        }
+        assert_eq!(publisher.expire(now).len(), 2);
+        assert_eq!(publisher.take_unanswered_peers(), HashSet::from([contact(1).node_id]));
+        assert!(publisher.take_unanswered_peers().is_empty(), "taken once");
+    }
+
+    /// A full refusal is remembered per storer and key — per file too, where
+    /// the storer still takes refreshes of the records it holds under that
+    /// key — for as long as it was given for, and the memory is bounded however
+    /// many arrive.
+    #[test]
+    fn full_refusals_are_remembered_per_storer_and_key() {
+        use ember::dht::messages::StoreRefusal;
+        let hour = std::time::Duration::from_secs(3600);
+        let (source_ttl, keyword_ttl) = (hour * 6, hour * 24);
+        let (a, b) = (contact(1).node_id, contact(2).node_id);
+        let source = reference(0xAA, EmberPublishKind::Source, 0x11);
+        let keyword = reference(0xAA, EmberPublishKind::Keyword, 0x22);
+        let full = |reference, refusal| ember_full_refusal(a, reference, refusal, source_ttl, keyword_ttl);
+        assert_eq!(full(source, Some(StoreRefusal::StoreFull)), Some(((a, [0x11; 16], None), source_ttl)));
+        assert_eq!(full(source, Some(StoreRefusal::KeyFull)), Some(((a, [0x11; 16], None), source_ttl)));
+        assert_eq!(full(keyword, Some(StoreRefusal::StoreFull)), Some(((a, [0x22; 16], None), keyword_ttl)));
+        assert_eq!(
+            full(keyword, Some(StoreRefusal::PublisherFull)),
+            Some(((a, [0x22; 16], Some([0xAA; 16])), keyword_ttl)),
+            "our other files under that word are still refreshed there"
+        );
+        assert_eq!(full(keyword, Some(StoreRefusal::KeyFull)).map(|(scope, _)| scope.2), Some(Some([0xAA; 16])));
+        assert_eq!(full(keyword, Some(StoreRefusal::NotResponsible)), None);
+        assert_eq!(full(keyword, Some(StoreRefusal::Stale)), None);
+        assert_eq!(full(keyword, None), None, "a timeout says nothing about room");
+        let replicated = reference(0xAA, EmberPublishKind::Replication, 0x22);
+        assert_eq!(full(replicated, Some(StoreRefusal::StoreFull)), None);
+
+        let now = std::time::Instant::now();
+        let (file, other) = ([0xAA; 16], [0xBB; 16]);
+        let mut refusals = EmberStorerRefusals::default();
+        refusals.note((a, [7; 16], None), now + hour);
+        assert!(refusals.refuses(&a, &[7; 16], &file, now));
+        assert!(refusals.refuses(&a, &[7; 16], &other, now), "the whole key");
+        assert!(!refusals.refuses(&b, &[7; 16], &file, now), "another storer may have room");
+        assert!(!refusals.refuses(&a, &[8; 16], &file, now), "and this one may hold another key");
+        assert!(!refusals.refuses(&a, &[7; 16], &file, now + hour), "it lapses");
+
+        refusals.note((a, [9; 16], Some(file)), now + hour);
+        assert!(refusals.refuses(&a, &[9; 16], &file, now));
+        assert!(!refusals.refuses(&a, &[9; 16], &other, now), "only the file refused");
+
+        refusals.note((a, [7; 16], None), now + hour * 2);
+        refusals.prune(now + hour);
+        assert!(refusals.refuses(&a, &[7; 16], &file, now + hour), "noted again, held again");
+        assert_eq!(refusals.len(), 1);
+        refusals.prune(now + hour * 2);
+        assert_eq!(refusals.len(), 0);
+
+        for i in 0..EMBER_STORER_REFUSALS_MAX as u32 + 10 {
+            let mut key = [0u8; 16];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            refusals.note((a, key, None), now + hour);
+        }
+        assert_eq!(refusals.len(), EMBER_STORER_REFUSALS_MAX);
+        assert!(!refusals.refuses(&a, &[0; 16], &file, now), "the oldest made room");
+        let mut newest = [0u8; 16];
+        newest[..4].copy_from_slice(&(EMBER_STORER_REFUSALS_MAX as u32 + 9).to_le_bytes());
+        assert!(refusals.refuses(&a, &newest, &file, now));
     }
 
     #[test]

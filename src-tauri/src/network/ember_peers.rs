@@ -1049,6 +1049,127 @@ pub(super) fn ember_publishable_peer_count(state: &NetworkState) -> usize {
     state.ember_dht.routing().verified_held() + ember_session_overlay_extras(state, true)
 }
 
+/// Drop from `targets` every storer that has said it has no room for
+/// `file`'s record under `key` from us.
+pub(super) fn ember_drop_refusing_storers(
+    refusals: &EmberStorerRefusals,
+    targets: &mut Vec<ember::dht::EmberContact>,
+    key: [u8; 16],
+    file: [u8; 16],
+    now: std::time::Instant,
+) {
+    targets.retain(|c| !refusals.refuses(&c.node_id, &key, &file, now));
+}
+
+/// Where to send one of our own records under `key`, out of the replica set
+/// `targets`: without the storer our own copy makes redundant
+/// ([`ember_skip_target_we_outrank`]) and without those that said they have no
+/// room ([`ember_drop_refusing_storers`]).
+///
+/// In that order, because the first is a question about the whole replica set
+/// — are we closer than its farthest member — and asked after refusals had
+/// thinned it, a short set never looked full, and the farthest storer was sent
+/// a record it refused as not its to hold. Should the redundant storer be the
+/// only one left that has room, it keeps the record.
+pub(super) fn ember_own_record_targets(
+    local: ember::dht::EmberNodeId,
+    refusals: &EmberStorerRefusals,
+    mut targets: Vec<ember::dht::EmberContact>,
+    key: [u8; 16],
+    file: [u8; 16],
+    held: bool,
+    now: std::time::Instant,
+) -> Vec<ember::dht::EmberContact> {
+    let mut kept = targets.clone();
+    ember_skip_target_we_outrank(local, &mut kept, key, held);
+    ember_drop_refusing_storers(refusals, &mut kept, key, file, now);
+    if !kept.is_empty() {
+        return kept;
+    }
+    ember_drop_refusing_storers(refusals, &mut targets, key, file, now);
+    targets
+}
+
+/// Drop the farthest of a full set of `targets` when we hold the record
+/// ourselves (`held`) and sit closer to `key` than that node does.
+///
+/// Then we are one of the k closest to the key, so the farthest of k others
+/// knows k nodes closer than itself — the rest of the set and us — and refuses
+/// the record as not its to hold. About one send in thirty on a small overlay
+/// went to such a node. Only for a copy actually in our store, so the record
+/// still has k holders.
+pub(super) fn ember_skip_target_we_outrank(
+    local: ember::dht::EmberNodeId,
+    targets: &mut Vec<ember::dht::EmberContact>,
+    key: [u8; 16],
+    held: bool,
+) {
+    if !held || targets.len() < K_EMBER_REPLICAS {
+        return;
+    }
+    let key = ember::dht::EmberNodeId(key);
+    let Some((farthest, distance)) = targets
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, c.node_id.distance(&key).0))
+        .max_by_key(|(_, distance)| *distance)
+    else {
+        return;
+    };
+    if local.distance(&key).0 < distance {
+        targets.swap_remove(farthest);
+    }
+}
+
+/// Whether `file`'s publish under `key` has storers to go to and every one of
+/// them has said it has no room for it from us.
+pub(super) fn ember_every_storer_refuses(state: &mut NetworkState, key: [u8; 16], file: [u8; 16]) -> bool {
+    let targets = ember_overlay_publish_targets(state, key);
+    ember_every_target_refuses(&state.ember_storer_refusals, &targets, key, file, std::time::Instant::now())
+}
+
+/// Whether `targets` is not empty and every storer in it has said it has no
+/// room for `file`'s record under `key` from us.
+pub(super) fn ember_every_target_refuses(
+    refusals: &EmberStorerRefusals,
+    targets: &[ember::dht::EmberContact],
+    key: [u8; 16],
+    file: [u8; 16],
+    now: std::time::Instant,
+) -> bool {
+    !targets.is_empty() && targets.iter().all(|c| refusals.refuses(&c.node_id, &key, &file, now))
+}
+
+/// Records a minute per peer that publish budgets are sized to: see
+/// [`ember_budgeting_pace`].
+pub(super) fn ember_publish_pace(state: &NetworkState) -> usize {
+    let dht = &state.ember_dht;
+    ember_budgeting_pace(
+        dht.routing()
+            .all_contacts()
+            .iter()
+            .filter(|c| c.is_verified())
+            .map(|c| ember_store_pace(dht.peer_store_budget(&c.node_id))),
+    )
+}
+
+/// The pace at least three in four of `paces` reach.
+///
+/// On a table of k or fewer every record goes to every peer, so a budget sized
+/// to the fastest storer would leave the slower ones a backlog they shed at the
+/// carry-over limit. The lower quartile rather than the slowest, so one build
+/// that predates the advertised budget does not hold every other storer to the
+/// default: what it cannot take are its own copies, and the others place the
+/// record.
+pub(super) fn ember_budgeting_pace(paces: impl IntoIterator<Item = u32>) -> usize {
+    let mut paces: Vec<u32> = paces.into_iter().collect();
+    if paces.is_empty() {
+        return EMBER_STORE_RECORDS_PER_PEER_PER_MIN as usize;
+    }
+    paces.sort_unstable();
+    paces[paces.len() / 4] as usize
+}
+
 /// What the "overlay emptied" re-arm counts: every routing-table and cache
 /// entry, plus the session peers the table refused that have answered us.
 ///
@@ -1435,8 +1556,12 @@ pub(super) fn ember_forwarded_publish_targets(
 ) -> Vec<ember::dht::EmberContact> {
     let mut targets = ember_overlay_publish_targets_within(state, key, 0);
     let now = std::time::Instant::now();
+    let dht = &state.ember_dht;
     let pacing = &mut state.ember_batch_publish;
-    targets.retain(|c| pacing.forwarded_allowance(c.node_id, now) > 0);
+    targets.retain(|c| {
+        let pace = pacing.pace_for(c.node_id, dht.peer_store_budget(&c.node_id), now);
+        pacing.forwarded_allowance(c.node_id, now, pace) > 0
+    });
     targets
 }
 
