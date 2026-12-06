@@ -1147,6 +1147,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_awaited_lookup_minute: None,
         ember_publish_target_waits: HashMap::new(),
         ember_publish_target_lookups: HashMap::new(),
+        ember_table_coverage: EmberTableCoverage::default(),
         ember_key_record_holds: HashMap::new(),
         ember_key_record_queue: std::collections::VecDeque::new(),
         ember_key_records_ready: std::collections::VecDeque::new(),

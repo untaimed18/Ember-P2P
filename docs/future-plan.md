@@ -186,13 +186,23 @@ and `/ember` shows store space used against its limit.
   gone, where 20 lost none. *When:* the live unanswered share stays well under
   today's 5.4%, and with a guard that returns to 20 copies on its own when
   storers drop out. Not on an overlay this small while churn is this high.
-- **Skip per-key target lookups when our table already holds the network.**
-  Not on `estimated_network_size`, which is diagnostic-only and can be
-  inflated by grinding keys near our id. Skip while recent lookups return only
-  nodes we already hold: someone gaming that can only make lookups find new
-  nodes, which turns them back on. *When:* "lookups waiting" on the heartbeat
-  regularly holds publishes for minutes. Measured December 5: never past 1
-  second, so parked until a large library shows otherwise.
+- **Skip per-key target lookups when our table already holds the network** —
+  built after 1.8.3. *Live, December 6* (the same node restarted on 1.8.3,
+  about 32 nodes, 36 contacts): its 266 files took about 30 minutes to publish,
+  waiting on lookups. "Lookups waiting" filled the 512-key queue and its oldest
+  reached the 10-minute limit, 5 to 28 files went out a minute, and the store
+  pace was about a third used. Only 10 to 18 of its 31 verified peers advertised
+  a budget, so it paced at 96. Publishes now stop waiting once the last 16
+  target lookups, all inside half an hour, found no node our table's closest
+  verified lacked and closer to the key than the farthest of them
+  (`EmberTableCoverage`). Not on `estimated_network_size`, which is
+  diagnostic-only and can be inflated by grinding keys near our id. Lookups
+  keep running at the background rate, so one that finds such a node — a
+  newcomer, or someone gaming the rule — brings the waits back. Key-epoch
+  records follow the same rule. "table is the network" on the heartbeat shows
+  it; the next cold start should show "lookups waiting" at zero once it holds,
+  and "Our stores refused: proximity" no higher than the 2,433 of about 45,000
+  sends measured with the waits.
 - **Several relays for a firewalled publisher.** Each relay takes 24 source
   records a minute from one sender, which caps a firewalled library at about
   6,900 files kept on. A record names one relay, but a relay keeps callback

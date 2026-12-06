@@ -1043,6 +1043,9 @@ pub(super) struct NetworkState {
     pub(super) ember_awaited_lookup_minute: Option<(std::time::Instant, usize)>,
     /// In-flight target lookups, search id to the key each is resolving.
     pub(super) ember_publish_target_lookups: HashMap<u32, [u8; 16]>,
+    /// Whether those lookups keep finding nodes our table lacks. See
+    /// [`ember_table_is_network`].
+    pub(super) ember_table_coverage: EmberTableCoverage,
     /// Our key-epoch records waiting for a target lookup, by key. See
     /// [`hold_key_record_in`].
     pub(super) ember_key_record_holds: HashMap<[u8; 16], KeyRecordHold>,
