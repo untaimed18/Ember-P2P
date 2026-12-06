@@ -169,6 +169,19 @@ be refused there, so storers now replicate only records with at least 30
 minutes left (how much of the 27,258 that was is for the next run to show),
 and `/ember` shows store space used against its limit.
 
+*Live, December 6, 2026* (same node on 1.8.3, about 33 nodes): 77 minutes after
+a restart its store held 88,404 records under 23,522 keys, 45.9 of 48 MB
+(96%), and was still gaining about 700 a minute, so the overlay's index is at
+the store limit. Past it, a store drops the keys farthest from its own id
+first, so every key stays on its closest nodes with fewer copies ("Avg
+replication" read 15). Refusals for a publisher over its eighth of the store
+began as it passed 38 MB. Timestamp refusals ran at about 27 a minute against
+1.8.2's 99. The restart had kept only 20,000 of the 47,978 records the store
+held, the old save limit, so peers spent the next hour sending the rest back.
+The save limit is now whatever a full store can hold, and the restore's
+signature checks run on every core. Replication had not started inside the
+session (it waits two hours), so `STORE_OFFER` still has no live reading.
+
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
   records replication sends after churn from 169,920 to about 2,300 and

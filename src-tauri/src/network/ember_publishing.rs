@@ -1791,13 +1791,18 @@ mod ember_publish_scope_tests {
     }
 }
 
-/// Records carried across a restart in `store_ember.dat`.
+/// Records carried across a restart in `store_ember.dat`: as many as a full
+/// store can hold, so a restart keeps everything the node was storing.
 ///
-/// Each one costs an Ed25519 verification on the way back in, so this bounds
-/// startup work as well as file size: twenty thousand is a fraction of a second
-/// of verification and a few megabytes on disk, and more than a node holding a
-/// healthy share of a young network's keys will have.
-pub(super) const EMBER_PERSIST_MAX_RECORDS: usize = 20_000;
+/// Each one costs an Ed25519 verification on the way back in, so this also
+/// bounds what a forged file can make startup do. The checks are spread over
+/// every core (`VerifiedRecords::verify`).
+///
+/// It was twenty thousand, sized for a young network, and a store on an overlay
+/// of a few dozen nodes holds several times that, since each node holds every
+/// key it is among the twenty closest to. Every restart then kept under a
+/// quarter of the store, and the rest had to be sent to it again.
+pub(super) const EMBER_PERSIST_MAX_RECORDS: usize = ember::dht::store::MAX_RESIDENT_RECORDS;
 
 /// How long a looked-up target set is trusted before the key queues again.
 ///
