@@ -916,6 +916,7 @@ impl DhtStore {
     /// A signature is over the whole record, so eight bytes of it name one
     /// copy among the records a key holds as surely as a digest of the bytes
     /// would, without hashing anything we hold to answer.
+    #[cfg(test)]
     pub fn holds_copy(&self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
         let now_unix = chrono::Utc::now().timestamp();
         self.entries.get(key).is_some_and(|records| {
@@ -923,6 +924,28 @@ impl DhtStore {
                 .iter()
                 .any(|r| r.expires_at_unix > now_unix && r.signature[..8] == signature_prefix[..])
         })
+    }
+
+    /// A peer is replicating the copy under `key` whose signature starts with
+    /// `signature_prefix` and offered it to us. If we hold it, stamp it as just
+    /// replicated, as the same copy sent whole is when it replaces ours, and say
+    /// so.
+    ///
+    /// Without the stamp, every holder of a record replicated it every
+    /// interval: a copy sent whole reset the others' clocks, and an offer they
+    /// declined reset nothing.
+    pub fn note_copy_offered(&mut self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
+        let now_unix = chrono::Utc::now().timestamp();
+        let Some(record) = self.entries.get_mut(key).and_then(|records| {
+            records
+                .iter_mut()
+                .find(|r| r.expires_at_unix > now_unix && r.signature[..8] == signature_prefix[..])
+        }) else {
+            return false;
+        };
+        record.last_republished = Instant::now();
+        record.republish_due = false;
+        true
     }
 
     /// Bytes the store's records are charged, and the most it may hold.
@@ -4560,6 +4583,33 @@ mod tests {
         assert!(store
             .take_republish_batch(Duration::from_secs(3600), 10, false)
             .is_empty());
+    }
+
+    /// A copy another holder offers us is stamped as replicated, as the same
+    /// copy sent whole is; an offer of a copy we do not hold changes nothing.
+    #[test]
+    fn an_offered_copy_we_hold_is_not_replicated_again_this_interval() {
+        let mut store = DhtStore::new();
+        let (sk, _) = keypair();
+        let key = [4u8; 16];
+        let (d, sig) = signed_body(key, &[0x01, 9, 9], &sk);
+        assert!(store.store(key, d, sig));
+        let interval = Duration::from_secs(3600);
+        store.mark_republish_due(&key, &sig);
+        assert_eq!(store.republish_backlog(interval), 1);
+
+        let mut other = sig;
+        other[0] ^= 1;
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&other[..8]);
+        assert!(!store.note_copy_offered(&key, &prefix), "another copy is not ours");
+        assert!(!store.note_copy_offered(&[5u8; 16], &prefix));
+        assert_eq!(store.republish_backlog(interval), 1);
+
+        prefix.copy_from_slice(&sig[..8]);
+        assert!(store.note_copy_offered(&key, &prefix));
+        assert_eq!(store.republish_backlog(interval), 0);
+        assert!(store.take_republish_batch(interval, 10, false).is_empty());
     }
 
     #[test]

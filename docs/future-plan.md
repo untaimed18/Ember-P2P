@@ -200,6 +200,23 @@ Since an offer costs 24 bytes and most are not wanted, replication to peers
 that answer offers could run faster, once the split shows offers are not what
 goes unanswered.
 
+*Live, December 6, 2026, the development build* (lookup skip, whole-store
+restart save and the split counter): the lookup skip held from three minutes
+after startup to the end, and refusals of our records as not closest stayed
+under 1%. A restart saved 79,495 records and restored 79,448 in about three
+seconds of an unoptimised build. Of the batches that went unanswered, records
+a storer asked for after an offer were 1 of 447, offers 15 of 278 (5.4%), our
+own records 118 of 2,107 (5.6%) and records sent whole to older builds 157 of
+2,339 (6.7%): offers are not the problem. The backlog was, and not for the
+reason above. A copy re-sent whole to a storer already holding it replaces
+that copy and stamps it as replicated, so in 1.8.2 each round of replication
+by one holder reset the clocks of the other nineteen and few records ever came
+due. An offer the storer declined reset nothing, so on 1.8.3 every holder
+replicated every record every interval, at about 75 a minute against stores
+of 80,000. A declined offer of a copy we hold now stamps it the same way. That
+makes faster replication unnecessary for now: the backlog should fall back to
+1.8.2's hundreds as storers update, which the "Republish backlog" row shows.
+
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
   records replication sends after churn from 169,920 to about 2,300 and
