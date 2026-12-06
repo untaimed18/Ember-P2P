@@ -93,7 +93,8 @@ pub(in crate::network) async fn on_publish_tick(
                  left out over capacity={}, refused as full={} ({} storer/key refusals held), \
                  queued={queued}, in-flight={in_flight}, sent={} in {} frame(s), \
                  behind handshake={} in {} frame(s), held over={}, dropped={}, re-armed={}, \
-                 batches answered={} unanswered={}, \
+                 batches answered={} unanswered={} (unanswered of sent: own records {}, \
+                 replicated whole {}, replicated on request {}; offers {}), \
                  replication offered={} ({} wanted), \
                  acked={} of {} total, failed={} of {} total",
                 pass.due,
@@ -109,8 +110,12 @@ pub(in crate::network) async fn on_publish_tick(
                 pass.flush.records_carried,
                 pass.flush.records_dropped,
                 pass.flush.records_rearmed,
-                pass.batches_answered,
-                pass.batches_unanswered,
+                pass.batches().answered,
+                pass.batches().unanswered,
+                pass.own_batches,
+                pass.replicated_whole,
+                pass.replicated_asked,
+                pass.offers,
                 pass.offered,
                 pass.offer_wanted,
                 // Every other field on this line is per-cycle

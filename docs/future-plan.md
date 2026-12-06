@@ -182,6 +182,24 @@ The save limit is now whatever a full store can hold, and the restore's
 signature checks run on every core. Replication had not started inside the
 session (it waits two hours), so `STORE_OFFER` still has no live reading.
 
+*Live, December 6, 2026, a later run* (3 hours 16 minutes after a restart,
+about half the peers on 1.8.3): replication began two hours in. Peers that
+answer offers were offered 52,076 records and asked for 4,451 (8.5%); the rest
+of the peers were sent about 50,000 whole, so replication sent about half what
+it would have, as `ember_sim` predicted for a half-updated overlay. Two things
+to settle before building on it. The share of store batches going unanswered
+doubled once replication ran, from 5.3% to 11.1% (1.8.2 replicating: 5.4%;
+1.8.3 the evening before: 7.3%), and the counter could not say which batches.
+The publish heartbeat now splits it into our own records, replicated records
+sent whole, replicated records sent on request, and offer frames. And the
+replication backlog climbed from 11,400 to 20,700 in an hour: the store had
+refilled within 90 minutes of the restart, so its records came due together
+two hours later, against about 75 replicated a minute, the same rate as 1.8.2.
+The long 1.8.2 run, with due times spread out, held it between 100 and 600.
+Since an offer costs 24 bytes and most are not wanted, replication to peers
+that answer offers could run faster, once the split shows offers are not what
+goes unanswered.
+
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
   records replication sends after churn from 169,920 to about 2,300 and

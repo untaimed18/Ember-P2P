@@ -1189,6 +1189,7 @@ async fn send_ember_dht_frame(
 /// sent its records whole.
 pub(super) async fn flush_ember_store_offers(socket: &UdpSocket, state: &mut NetworkState) {
     let now = std::time::Instant::now();
+    state.ember_publish_pass.offers.unanswered += state.ember_store_offers.unanswered_count(now);
     for lost in state.ember_store_offers.expire(now) {
         state
             .ember_dht

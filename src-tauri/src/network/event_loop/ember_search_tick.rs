@@ -358,12 +358,21 @@ pub(in crate::network) async fn on_ember_search_tick(
     // reached the wire and failed, so it is where the backoff is
     // charged. Charging at selection instead penalised files whose
     // records the flush had discarded before sending.
-    state.ember_publish_pass.batches_unanswered += state
+    let lapsed: Vec<(bool, bool)> = state
         .ember_batch_publish
         .in_flight
         .values()
         .filter(|batch| now >= batch.deadline)
-        .count();
+        .map(|batch| {
+            (
+                batch.carries_replication(),
+                state.ember_dht.peer_answers_store_offers(&batch.node_id),
+            )
+        })
+        .collect();
+    for (replicated, takes_offers) in lapsed {
+        state.ember_publish_pass.note_batch(replicated, takes_offers, false);
+    }
     let abandoned = state.ember_batch_publish.expire(now);
     // A frame over a storer's budget is refused without an ack, so a batch that
     // went unanswered is paced at the default until the storer restates its
