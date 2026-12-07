@@ -1189,6 +1189,7 @@ async fn send_ember_dht_frame(
 /// sent its records whole.
 pub(super) async fn flush_ember_store_offers(socket: &UdpSocket, state: &mut NetworkState) {
     let now = std::time::Instant::now();
+    state.ember_publish_pass.offers.unanswered += state.ember_store_offers.unanswered_count(now);
     for lost in state.ember_store_offers.expire(now) {
         state
             .ember_dht
@@ -1791,13 +1792,18 @@ mod ember_publish_scope_tests {
     }
 }
 
-/// Records carried across a restart in `store_ember.dat`.
+/// Records carried across a restart in `store_ember.dat`: as many as a full
+/// store can hold, so a restart keeps everything the node was storing.
 ///
-/// Each one costs an Ed25519 verification on the way back in, so this bounds
-/// startup work as well as file size: twenty thousand is a fraction of a second
-/// of verification and a few megabytes on disk, and more than a node holding a
-/// healthy share of a young network's keys will have.
-pub(super) const EMBER_PERSIST_MAX_RECORDS: usize = 20_000;
+/// Each one costs an Ed25519 verification on the way back in, so this also
+/// bounds what a forged file can make startup do. The checks are spread over
+/// every core (`VerifiedRecords::verify`).
+///
+/// It was twenty thousand, sized for a young network, and a store on an overlay
+/// of a few dozen nodes holds several times that, since each node holds every
+/// key it is among the twenty closest to. Every restart then kept under a
+/// quarter of the store, and the rest had to be sent to it again.
+pub(super) const EMBER_PERSIST_MAX_RECORDS: usize = ember::dht::store::MAX_RESIDENT_RECORDS;
 
 /// How long a looked-up target set is trusted before the key queues again.
 ///
@@ -1999,15 +2005,137 @@ pub(super) fn ember_publish_targets_for(
     out
 }
 
+/// Landed target lookups in a row that must have found nobody our table lacked
+/// before publishes stop waiting on lookups. See [`EmberTableCoverage`].
+pub(super) const EMBER_TABLE_COVERAGE_SAMPLE: usize = 16;
+
+/// How long a landed lookup counts toward [`EMBER_TABLE_COVERAGE_SAMPLE`].
+/// Lookups keep running at the background rate while nothing waits on them, a
+/// few a minute while anything publishes, so a sample this old means they have
+/// stopped and the table's answer has gone unchecked.
+pub(super) const EMBER_TABLE_COVERAGE_MAX_AGE_SECS: i64 = 30 * 60;
+
+/// Whether our own table already holds the nodes target lookups find, as the
+/// lookups themselves show it.
+///
+/// On an overlay not much larger than a bucket the table can hold every node,
+/// and then a lookup walks nearly all of them to return the set the table would
+/// have given: a publish waiting on it waits for nothing, and a cold start's
+/// pace is set by how fast lookups finish rather than by what storers take.
+///
+/// Judged on the lookups rather than on `estimated_network_size`, which is
+/// diagnostic-only and can be inflated by grinding ids near ours. Gaming this
+/// can only make a lookup find a node the table lacks, and one that does brings
+/// the waits back.
+#[derive(Debug, Default)]
+pub(super) struct EmberTableCoverage {
+    /// Our table's closest verified nodes to each running lookup's key, as they
+    /// stood when it started: a walk adds what it meets to the table, so the
+    /// table at its end would hold whatever it found.
+    started: HashMap<u32, Vec<ember::dht::EmberNodeId>>,
+    /// The latest landed lookups, newest last: when, and whether each found a
+    /// node our table's answer lacked.
+    recent: VecDeque<(i64, bool)>,
+}
+
+impl EmberTableCoverage {
+    pub(super) fn note_started(&mut self, search_id: u32, table: Vec<ember::dht::EmberNodeId>) {
+        self.started.insert(search_id, table);
+    }
+
+    /// Lookup `search_id` for `key` landed, and `found` answered it.
+    pub(super) fn note_landed(
+        &mut self,
+        search_id: u32,
+        key: [u8; 16],
+        found: &[ember::dht::EmberContact],
+        now: i64,
+    ) {
+        let Some(table) = self.started.remove(&search_id) else {
+            return;
+        };
+        // A walk that reached nobody says nothing about the network.
+        if found.is_empty() {
+            return;
+        }
+        self.recent.push_back((now, ember_lookup_found_beyond_table(key, &table, found)));
+        while self.recent.len() > EMBER_TABLE_COVERAGE_SAMPLE {
+            self.recent.pop_front();
+        }
+    }
+
+    /// Lookup `search_id` ended without landing.
+    pub(super) fn note_abandoned(&mut self, search_id: u32) {
+        self.started.remove(&search_id);
+    }
+
+    /// Drop what is kept for lookups no longer running, however they ended.
+    pub(super) fn retain_running(&mut self, running: impl Fn(&u32) -> bool) {
+        self.started.retain(|id, _| running(id));
+    }
+
+    /// Whether the last [`EMBER_TABLE_COVERAGE_SAMPLE`] lookups, all inside
+    /// [`EMBER_TABLE_COVERAGE_MAX_AGE_SECS`], found nobody the table lacked.
+    pub(super) fn holds_network(&self, now: i64) -> bool {
+        self.recent.len() >= EMBER_TABLE_COVERAGE_SAMPLE
+            && self
+                .recent
+                .iter()
+                .all(|&(at, beyond)| !beyond && now.saturating_sub(at) < EMBER_TABLE_COVERAGE_MAX_AGE_SECS)
+    }
+
+    /// Of the recent lookups still inside the age limit, how many found a node
+    /// the table lacked, and how many there are.
+    pub(super) fn recent_counts(&self, now: i64) -> (usize, usize) {
+        self.recent
+            .iter()
+            .filter(|(at, _)| now.saturating_sub(*at) < EMBER_TABLE_COVERAGE_MAX_AGE_SECS)
+            .fold((0, 0), |(beyond, all), &(_, b)| (beyond + usize::from(b), all + 1))
+    }
+}
+
+/// Whether a lookup for `key` that `found` these nodes found one closer to the
+/// key than our `table`'s farthest and missing from it, so publishing to the
+/// table's answer would have missed a storer. One farther than all of the
+/// table's is only filling in for a table node that did not answer. Short of a
+/// full replica set, the table had room for anyone it lacked.
+pub(super) fn ember_lookup_found_beyond_table(
+    key: [u8; 16],
+    table: &[ember::dht::EmberNodeId],
+    found: &[ember::dht::EmberContact],
+) -> bool {
+    let target = ember::dht::EmberNodeId(key);
+    let farthest = table.iter().map(|id| id.distance(&target).0).max();
+    found.iter().any(|c| {
+        !table.contains(&c.node_id)
+            && (table.len() < K_EMBER_REPLICAS || farthest.is_none_or(|f| c.node_id.distance(&target).0 < f))
+    })
+}
+
+/// Whether our own table's closest are the network's answer for any key, so a
+/// publish need not wait on a lookup to find it: below k answered contacts we
+/// are among the k closest to every key and so is everyone we know, and past
+/// it, lookups keep finding nobody the table lacks.
+pub(super) fn ember_table_is_network_in(verified: usize, coverage: &EmberTableCoverage, now: i64) -> bool {
+    verified < ember::dht::K_BUCKET_SIZE || coverage.holds_network(now)
+}
+
+pub(super) fn ember_table_is_network(state: &NetworkState) -> bool {
+    ember_table_is_network_in(
+        state.ember_dht.routing().verified_len(),
+        &state.ember_table_coverage,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
 /// Whether our own publish under `key` should wait for a target lookup rather
 /// than go to our own table's closest now. Queues the lookup when it starts a
 /// wait. The caller skips the file this tick; it stays due, so the next tick
 /// publishes it against the set the lookup found.
 ///
-/// Below k answered contacts we are among the k closest to every key, and so is
-/// everyone we know: our table is the network's answer, and nothing waits.
-/// Past that, a storer refuses a key it is not among the closest to
-/// (`store_proximity_ok`), and for a distant key our table's closest are not —
+/// Where our table is the network's answer ([`ember_table_is_network`]),
+/// nothing waits. Elsewhere a storer refuses a key it is not among the closest
+/// to (`store_proximity_ok`), and for a distant key our table's closest are not —
 /// a bucket holds twenty nodes drawn from half the keyspace. Publishing first
 /// and looking up afterwards therefore sent every new key, and every keyword at
 /// each twelve-hour republish (its four-hour target set long gone), to nodes
@@ -2018,10 +2146,10 @@ pub(super) fn ember_publish_targets_for(
 /// [`EMBER_PUBLISH_LOOKUP_WAIT_SECS`]: a lookup that finds nobody, never runs or
 /// times out ends the wait, and the file then publishes from the table as before.
 pub(super) fn ember_publish_awaits_lookup(state: &mut NetworkState, key: [u8; 16]) -> bool {
-    let verified = state.ember_dht.routing().verified_len();
+    let table_is_network = ember_table_is_network(state);
     let in_flight = state.ember_publish_target_lookups.values().any(|k| *k == key);
     ember_publish_awaits_lookup_in(
-        verified,
+        table_is_network,
         &state.ember_publish_targets,
         &mut state.ember_publish_target_waits,
         &mut state.ember_publish_target_queue,
@@ -2045,7 +2173,7 @@ pub(super) enum EmberLookupGate {
 
 pub(super) fn ember_publish_lookup_gate(state: &NetworkState, key: [u8; 16]) -> EmberLookupGate {
     ember_publish_lookup_gate_in(
-        state.ember_dht.routing().verified_len(),
+        ember_table_is_network(state),
         &state.ember_publish_targets,
         &state.ember_publish_target_waits,
         &state.ember_publish_target_queue,
@@ -2057,7 +2185,7 @@ pub(super) fn ember_publish_lookup_gate(state: &NetworkState, key: [u8; 16]) -> 
 
 /// [`ember_publish_lookup_gate`] over its inputs alone.
 pub(super) fn ember_publish_lookup_gate_in(
-    verified: usize,
+    table_is_network: bool,
     cache: &HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)>,
     waits: &HashMap<[u8; 16], (i64, bool)>,
     queue: &std::collections::VecDeque<[u8; 16]>,
@@ -2065,7 +2193,7 @@ pub(super) fn ember_publish_lookup_gate_in(
     key: [u8; 16],
     now: i64,
 ) -> EmberLookupGate {
-    if verified < ember::dht::K_BUCKET_SIZE {
+    if table_is_network {
         return EmberLookupGate::Ready;
     }
     let fresh = cache.get(&key).is_some_and(|(found, at)| {
@@ -2092,7 +2220,7 @@ pub(super) fn ember_publish_lookup_gate_in(
 /// [`ember_publish_awaits_lookup`] over its inputs alone, so the rule can be
 /// tested without standing up a whole `NetworkState`.
 pub(super) fn ember_publish_awaits_lookup_in(
-    verified: usize,
+    table_is_network: bool,
     cache: &HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)>,
     waits: &mut HashMap<[u8; 16], (i64, bool)>,
     queue: &mut std::collections::VecDeque<[u8; 16]>,
@@ -2100,7 +2228,7 @@ pub(super) fn ember_publish_awaits_lookup_in(
     key: [u8; 16],
     now: i64,
 ) -> bool {
-    match ember_publish_lookup_gate_in(verified, cache, waits, queue, in_flight, key, now) {
+    match ember_publish_lookup_gate_in(table_is_network, cache, waits, queue, in_flight, key, now) {
         EmberLookupGate::Ready => false,
         EmberLookupGate::Waiting => true,
         EmberLookupGate::WouldWait => {
@@ -2183,8 +2311,12 @@ pub(super) fn note_ember_target_lookup_ended(state: &mut NetworkState, key: [u8;
 
 /// Publishes waiting on a target lookup that has not ended, and how many
 /// seconds the oldest of them has waited — for the heartbeat, to show whether
-/// lookups are what holds publishing back.
+/// lookups are what holds publishing back. None while the table is the
+/// network's answer, when a wait holds nothing back.
 pub(super) fn ember_publish_lookup_waits(state: &NetworkState) -> (usize, i64) {
+    if ember_table_is_network(state) {
+        return (0, 0);
+    }
     let now = chrono::Utc::now().timestamp();
     state
         .ember_publish_target_waits
@@ -2197,8 +2329,11 @@ pub(super) fn ember_publish_lookup_waits(state: &NetworkState) -> (usize, i64) {
 ///
 /// A wait past [`EMBER_PUBLISH_LOOKUP_WAIT_SECS`] holds nothing back any more
 /// and does not count, or the faster lookup rate stayed on for the four hours
-/// until it was pruned.
+/// until it was pruned. Nor does any while the table is the network's answer.
 pub(super) fn ember_publish_lookups_awaited(state: &NetworkState) -> bool {
+    if ember_table_is_network(state) {
+        return false;
+    }
     let now = chrono::Utc::now().timestamp();
     state
         .ember_publish_target_waits
@@ -2261,15 +2396,15 @@ pub(super) struct KeyRecordHold {
 
 /// Whether a key-epoch record under `key` should also be held for a target
 /// lookup: the table no longer is the network's answer (see
-/// [`ember_publish_awaits_lookup`]) and no lookup has answered for the key
+/// [`ember_table_is_network`]) and no lookup has answered for the key
 /// lately.
 pub(super) fn key_record_needs_lookup_in(
-    verified: usize,
+    table_is_network: bool,
     cache: &HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)>,
     key: [u8; 16],
     now: i64,
 ) -> bool {
-    verified >= ember::dht::K_BUCKET_SIZE
+    !table_is_network
         && !cache.get(&key).is_some_and(|(found, at)| {
             !found.is_empty() && now.saturating_sub(*at) < EMBER_PUBLISH_TARGETS_TTL_SECS
         })
@@ -2431,12 +2566,23 @@ pub(super) async fn start_ember_publish_target_lookups(
     count: usize,
 ) -> usize {
     let mut started = 0;
+    let running = &state.ember_publish_target_lookups;
+    state.ember_table_coverage.retain_running(|id| running.contains_key(id));
     for _ in 0..count {
         let Some(key) = state.ember_publish_target_queue.pop_front() else {
             break;
         };
+        let table: Vec<ember::dht::EmberNodeId> = state
+            .ember_dht
+            .routing()
+            .find_closest_prefer_verified(&ember::dht::EmberNodeId(key), K_EMBER_REPLICAS)
+            .into_iter()
+            .filter(|c| c.is_verified())
+            .map(|c| c.node_id)
+            .collect();
         match start_ember_background_find_node(state, ember::dht::EmberNodeId(key)) {
             Some(search_id) => {
+                state.ember_table_coverage.note_started(search_id, table);
                 state.ember_publish_target_lookups.insert(search_id, key);
                 drive_ember_search(socket, state, search_id).await;
                 started += 1;
@@ -2488,7 +2634,7 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
         &mut state.ember_key_records_ready,
         now,
     );
-    let verified = state.ember_dht.routing().verified_len();
+    let table_is_network = ember_table_is_network(state);
     let mut budget = key_record_lookups_this_cycle(state.ember_key_record_queue.len());
     // Each key is looked at once a cycle, so keys skipped below do not spin.
     let mut left = state.ember_key_record_queue.len();
@@ -2500,7 +2646,7 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
         if !state.ember_key_record_holds.contains_key(&key) {
             continue;
         }
-        if !key_record_needs_lookup_in(verified, &state.ember_publish_targets, key, now) {
+        if !key_record_needs_lookup_in(table_is_network, &state.ember_publish_targets, key, now) {
             if !state.ember_key_records_ready.contains(&key) {
                 state.ember_key_records_ready.push_back(key);
             }

@@ -64,6 +64,9 @@ pub(in crate::network) async fn on_publish_tick(
         // single seed that never completed a Noise handshake.
         let publishable = ember_publishable_peer_count(state);
         let (lookups_waiting, oldest_wait) = ember_publish_lookup_waits(state);
+        let table_is_network = if ember_table_is_network(state) { "yes" } else { "no" };
+        let (lookups_beyond, lookups_sampled) =
+            state.ember_table_coverage.recent_counts(chrono::Utc::now().timestamp());
         let pace = ember_publish_pace(state);
         let budgets_known = state.ember_dht.store_budgets_known();
         if contacts == 0 {
@@ -85,10 +88,13 @@ pub(in crate::network) async fn on_publish_tick(
                  pace={pace}/min per storer ({budgets_known} advertise a budget), \
                  due={}, selected={}, awaiting lookup={}, awaiting placement={unplaced}, \
                  lookups waiting={lookups_waiting} (oldest {oldest_wait}s), \
+                 table is the network={table_is_network} ({lookups_beyond} of \
+                 {lookups_sampled} recent lookups found nodes it lacked), \
                  left out over capacity={}, refused as full={} ({} storer/key refusals held), \
                  queued={queued}, in-flight={in_flight}, sent={} in {} frame(s), \
                  behind handshake={} in {} frame(s), held over={}, dropped={}, re-armed={}, \
-                 batches answered={} unanswered={}, \
+                 batches answered={} unanswered={} (unanswered of sent: own records {}, \
+                 replicated whole {}, replicated on request {}; offers {}), \
                  replication offered={} ({} wanted), \
                  acked={} of {} total, failed={} of {} total",
                 pass.due,
@@ -104,8 +110,12 @@ pub(in crate::network) async fn on_publish_tick(
                 pass.flush.records_carried,
                 pass.flush.records_dropped,
                 pass.flush.records_rearmed,
-                pass.batches_answered,
-                pass.batches_unanswered,
+                pass.batches().answered,
+                pass.batches().unanswered,
+                pass.own_batches,
+                pass.replicated_whole,
+                pass.replicated_asked,
+                pass.offers,
                 pass.offered,
                 pass.offer_wanted,
                 // Every other field on this line is per-cycle

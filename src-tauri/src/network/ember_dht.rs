@@ -3344,7 +3344,9 @@ pub(super) async fn handle_ember_dht_message(
     if let Some((rid, accepted)) = inbound.store_batch_ack {
         if let Some(from_id) = inbound.sender_id {
             if state.ember_batch_publish.awaits_ack(rid, from_id) {
-                state.ember_publish_pass.batches_answered += 1;
+                let replicated = state.ember_batch_publish.carries_replication(rid);
+                let takes_offers = state.ember_dht.peer_answers_store_offers(&from_id);
+                state.ember_publish_pass.note_batch(replicated, takes_offers, true);
             }
             let outcome = state.ember_batch_publish.note_ack_with_reasons(
                 rid,
@@ -3398,6 +3400,7 @@ pub(super) async fn handle_ember_dht_message(
             .sender_id
             .and_then(|from_id| state.ember_store_offers.note_ack(rid, wanted, from_id));
         if let Some((contact, wanted, _offered)) = answered {
+            state.ember_publish_pass.offers.answered += 1;
             state.ember_publish_pass.offer_wanted += wanted.len();
             for queued in wanted {
                 if !state

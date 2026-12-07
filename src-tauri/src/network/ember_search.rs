@@ -717,6 +717,12 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
             if let Some(key) = state.ember_publish_target_lookups.remove(&search_id) {
                 note_ember_target_lookup_ended(state, key);
                 note_key_record_lookup_ended(state, key, !contacts.is_empty());
+                state.ember_table_coverage.note_landed(
+                    search_id,
+                    key,
+                    &contacts,
+                    chrono::Utc::now().timestamp(),
+                );
                 if contacts.is_empty() {
                     debug!(
                         "Ember DHT: target lookup for {} found nobody; keeping the table's answer",

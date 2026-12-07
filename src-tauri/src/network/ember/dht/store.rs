@@ -141,9 +141,15 @@ const MAX_BYTES_PER_PUBLISHER_UNFILTERED: usize = MAX_STORE_BYTES / 2;
 /// 120 MB. Charging the fixed overhead as well makes the ceiling mean roughly
 /// what it says. The `Vec`/`HashMap` allocation headers are still uncounted,
 /// which is a rounding error next to this.
-fn record_cost(data_len: usize) -> usize {
+const fn record_cost(data_len: usize) -> usize {
     data_len + std::mem::size_of::<DhtRecord>()
 }
+
+/// Most records a store inside [`MAX_STORE_BYTES`] can hold, every one of them
+/// the smallest it accepts.
+pub const MAX_RESIDENT_RECORDS: usize =
+    MAX_STORE_BYTES / record_cost(super::messages::MIN_STORE_RECORD_BYTES);
+
 /// Least life a record must have left for a storer to replicate it onward.
 ///
 /// A replicated record can wait in the sender's batch queue for up to ten
@@ -910,6 +916,7 @@ impl DhtStore {
     /// A signature is over the whole record, so eight bytes of it name one
     /// copy among the records a key holds as surely as a digest of the bytes
     /// would, without hashing anything we hold to answer.
+    #[cfg(test)]
     pub fn holds_copy(&self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
         let now_unix = chrono::Utc::now().timestamp();
         self.entries.get(key).is_some_and(|records| {
@@ -917,6 +924,28 @@ impl DhtStore {
                 .iter()
                 .any(|r| r.expires_at_unix > now_unix && r.signature[..8] == signature_prefix[..])
         })
+    }
+
+    /// A peer is replicating the copy under `key` whose signature starts with
+    /// `signature_prefix` and offered it to us. If we hold it, stamp it as just
+    /// replicated, as the same copy sent whole is when it replaces ours, and say
+    /// so.
+    ///
+    /// Without the stamp, every holder of a record replicated it every
+    /// interval: a copy sent whole reset the others' clocks, and an offer they
+    /// declined reset nothing.
+    pub fn note_copy_offered(&mut self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
+        let now_unix = chrono::Utc::now().timestamp();
+        let Some(record) = self.entries.get_mut(key).and_then(|records| {
+            records
+                .iter_mut()
+                .find(|r| r.expires_at_unix > now_unix && r.signature[..8] == signature_prefix[..])
+        }) else {
+            return false;
+        };
+        record.last_republished = Instant::now();
+        record.republish_due = false;
+        true
     }
 
     /// Bytes the store's records are charged, and the most it may hold.
@@ -2569,33 +2598,52 @@ fn signed_identity_from_record_data(data: &[u8]) -> Option<([u8; 16], [u8; 32], 
 /// Persisted records whose signatures have been checked, under the author their
 /// own body names.
 ///
-/// Built only by [`Self::verify`], which is the point: a restore of up to
-/// twenty thousand records used to spend an Ed25519 check per record on the
-/// async runtime, and this lets the check run where the file is read while the
-/// store still cannot be handed an unchecked record by mistake.
+/// Built only by [`Self::verify`], which is the point: a restore of a full
+/// store used to spend an Ed25519 check per record on the async runtime, and
+/// this lets the check run where the file is read while the store still cannot
+/// be handed an unchecked record by mistake.
 pub struct VerifiedRecords(Vec<PersistedRecord>);
 
+/// Fewest records worth a thread of their own in [`VerifiedRecords::verify`].
+const VERIFY_RECORDS_PER_THREAD_MIN: usize = 2048;
+
 impl VerifiedRecords {
-    /// Keep the records with a valid signature. Blocking: one verification
-    /// each, so call it off the runtime.
+    /// Keep the records with a valid signature, in their order. Blocking: one
+    /// verification each, spread over the machine's cores, so call it off the
+    /// runtime. Startup waits on it, and a full store is around a hundred
+    /// thousand checks.
     pub fn verify(records: Vec<PersistedRecord>) -> Self {
         let now_unix = chrono::Utc::now().timestamp();
-        Self(
-            records
-                .into_iter()
-                // What `restore_verified` drops anyway is not worth a check.
-                .filter(|record| record.data.first() != Some(&RECORD_TYPE_SOURCE))
-                .filter(|record| {
-                    signed_identity_from_record_data(&record.data).is_some_and(
-                        |(_, author, created_at)| {
-                            let ttl_secs = record_ttl(&record.data).as_secs() as i64;
-                            now_unix.saturating_sub(created_at) < ttl_secs
-                                && verify_record_signature(&record.data, &record.signature, &author)
-                        },
-                    )
+        let keep = |record: &PersistedRecord| {
+            // What `restore_verified` drops anyway is not worth a check.
+            record.data.first() != Some(&RECORD_TYPE_SOURCE)
+                && signed_identity_from_record_data(&record.data).is_some_and(|(_, author, created_at)| {
+                    let ttl_secs = record_ttl(&record.data).as_secs() as i64;
+                    now_unix.saturating_sub(created_at) < ttl_secs
+                        && verify_record_signature(&record.data, &record.signature, &author)
                 })
-                .collect(),
-        )
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(records.len().div_ceil(VERIFY_RECORDS_PER_THREAD_MIN))
+            .max(1);
+        if threads == 1 {
+            return Self(records.into_iter().filter(|r| keep(r)).collect());
+        }
+        let chunk = records.len().div_ceil(threads);
+        let kept: Vec<Vec<bool>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = records
+                .chunks(chunk)
+                .map(|part| (part.len(), scope.spawn(move || part.iter().map(keep).collect::<Vec<bool>>())))
+                .collect();
+            // A worker that panicked drops its own chunk, and only that.
+            workers
+                .into_iter()
+                .map(|(len, worker)| worker.join().unwrap_or_else(|_| vec![false; len]))
+                .collect()
+        });
+        let mut kept = kept.into_iter().flatten();
+        Self(records.into_iter().filter(|_| kept.next().unwrap_or(false)).collect())
     }
 }
 
@@ -4537,6 +4585,33 @@ mod tests {
             .is_empty());
     }
 
+    /// A copy another holder offers us is stamped as replicated, as the same
+    /// copy sent whole is; an offer of a copy we do not hold changes nothing.
+    #[test]
+    fn an_offered_copy_we_hold_is_not_replicated_again_this_interval() {
+        let mut store = DhtStore::new();
+        let (sk, _) = keypair();
+        let key = [4u8; 16];
+        let (d, sig) = signed_body(key, &[0x01, 9, 9], &sk);
+        assert!(store.store(key, d, sig));
+        let interval = Duration::from_secs(3600);
+        store.mark_republish_due(&key, &sig);
+        assert_eq!(store.republish_backlog(interval), 1);
+
+        let mut other = sig;
+        other[0] ^= 1;
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&other[..8]);
+        assert!(!store.note_copy_offered(&key, &prefix), "another copy is not ours");
+        assert!(!store.note_copy_offered(&[5u8; 16], &prefix));
+        assert_eq!(store.republish_backlog(interval), 1);
+
+        prefix.copy_from_slice(&sig[..8]);
+        assert!(store.note_copy_offered(&key, &prefix));
+        assert_eq!(store.republish_backlog(interval), 0);
+        assert!(store.take_republish_batch(interval, 10, false).is_empty());
+    }
+
     #[test]
     fn drop_publisher_files_takes_our_records_for_the_named_files_and_nothing_else() {
         let mut store = DhtStore::new();
@@ -4848,6 +4923,53 @@ mod tests {
             before,
             "an aged-out file entry is not a peer with a bad clock"
         );
+    }
+
+    /// Spread over threads, the check keeps exactly the records a single pass
+    /// would, in the same order.
+    #[test]
+    fn verifying_a_restore_over_threads_keeps_the_valid_records_in_order() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let count = 2 * VERIFY_RECORDS_PER_THREAD_MIN + 100;
+        let mut expected = Vec::new();
+        let records: Vec<PersistedRecord> = (0..count)
+            .map(|i| {
+                let mut key = [0u8; 16];
+                key[..4].copy_from_slice(&(i as u32).to_le_bytes());
+                let kind = if i % 11 == 0 { RECORD_TYPE_SOURCE } else { RECORD_TYPE_KEYWORD };
+                let (data, mut signature) = signed_body(key, &[kind, (i % 251) as u8], &sk);
+                if i % 7 == 0 {
+                    signature[0] ^= 1;
+                } else if kind != RECORD_TYPE_SOURCE {
+                    expected.push(data.clone());
+                }
+                PersistedRecord {
+                    key,
+                    data,
+                    signature,
+                    publisher_key: sk.verifying_key().to_bytes(),
+                    created_at: now_ts(),
+                    attributed_ip: None,
+                }
+            })
+            .collect();
+        let kept: Vec<Vec<u8>> = VerifiedRecords::verify(records).0.into_iter().map(|r| r.data).collect();
+        assert_eq!(kept, expected);
+    }
+
+    /// A full store fits the records a restart carries over, and its save fits
+    /// the file ceiling: a record takes fewer bytes in the file than the store
+    /// charges for it.
+    #[test]
+    fn a_full_store_survives_a_restart_whole() {
+        // key, created_at, publisher key, signature, address flag and address,
+        // data length: what `save_store` writes beside each record's data.
+        const FILE_OVERHEAD: usize = 16 + 8 + 32 + 64 + 1 + 4 + 4;
+        const {
+            assert!(crate::network::EMBER_PERSIST_MAX_RECORDS >= MAX_RESIDENT_RECORDS);
+            assert!(FILE_OVERHEAD <= std::mem::size_of::<DhtRecord>());
+            assert!((MAX_STORE_BYTES + MAX_STORE_BYTES / 4) as u64 <= super::super::bootstrap::MAX_STORE_EMBER_BYTES);
+        }
     }
 
     #[test]

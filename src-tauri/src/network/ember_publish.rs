@@ -86,15 +86,66 @@ pub(crate) struct EmberPublishPassStats {
     /// Files, and keywords of files, that every storer had said it has no room
     /// for, so nothing was sent.
     pub(crate) refused_full: usize,
-    /// Batches a storer acked, and batches whose ack never came: how many of
-    /// the storers we publish to are still answering.
-    pub(crate) batches_answered: usize,
-    pub(crate) batches_unanswered: usize,
+    /// Batches a storer acked or let go unanswered, by what they carried: only
+    /// our own records, replicated records sent whole to a storer that does not
+    /// answer offers, or replicated records a storer asked for after an offer.
+    /// Apart, because replication raising the unanswered share could be any of
+    /// the three, and each calls for something different.
+    pub(crate) own_batches: EmberAnswerCount,
+    pub(crate) replicated_whole: EmberAnswerCount,
+    pub(crate) replicated_asked: EmberAnswerCount,
+    /// `STORE_OFFER` frames acked or let go unanswered.
+    pub(crate) offers: EmberAnswerCount,
     /// Replicated records offered to storers instead of sent, and of those,
     /// the ones a storer asked for.
     pub(crate) offered: usize,
     pub(crate) offer_wanted: usize,
     pub(crate) flush: EmberFlushStats,
+}
+
+impl EmberPublishPassStats {
+    /// Count a batch, carrying a record `replicated` for someone else or not,
+    /// that a storer which does or does not answer offers acked or let go.
+    pub(crate) fn note_batch(&mut self, replicated: bool, takes_offers: bool, answered: bool) {
+        match (replicated, takes_offers) {
+            (false, _) => self.own_batches.note(answered),
+            (true, false) => self.replicated_whole.note(answered),
+            (true, true) => self.replicated_asked.note(answered),
+        }
+    }
+
+    pub(crate) fn batches(&self) -> EmberAnswerCount {
+        [self.own_batches, self.replicated_whole, self.replicated_asked]
+            .into_iter()
+            .fold(EmberAnswerCount::default(), |sum, c| EmberAnswerCount {
+                answered: sum.answered + c.answered,
+                unanswered: sum.unanswered + c.unanswered,
+            })
+    }
+}
+
+/// Frames a storer answered, and frames whose answer never came.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EmberAnswerCount {
+    pub(crate) answered: usize,
+    pub(crate) unanswered: usize,
+}
+
+impl EmberAnswerCount {
+    pub(crate) fn note(&mut self, answered: bool) {
+        if answered {
+            self.answered += 1;
+        } else {
+            self.unanswered += 1;
+        }
+    }
+}
+
+impl std::fmt::Display for EmberAnswerCount {
+    /// Unanswered of all sent, as the heartbeat reads it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.unanswered, self.answered + self.unanswered)
+    }
 }
 
 /// The storer's session counters as of the previous store heartbeat, so that
@@ -181,6 +232,10 @@ pub(crate) struct EmberBatchInFlight {
 }
 
 impl EmberBatchInFlight {
+    pub(crate) fn carries_replication(&self) -> bool {
+        self.records.iter().any(|r| r.kind == EmberPublishKind::Replication)
+    }
+
     fn live_records(&self) -> impl Iterator<Item = (usize, EmberRecordRef)> + '_ {
         self.records
             .iter()
@@ -559,6 +614,14 @@ impl EmberBatchPublisher {
         self.in_flight
             .get(&request_id)
             .is_some_and(|batch| batch.node_id == from)
+    }
+
+    /// Whether in-flight batch `request_id` carries a record replicated for
+    /// someone else.
+    pub(crate) fn carries_replication(&self, request_id: u32) -> bool {
+        self.in_flight
+            .get(&request_id)
+            .is_some_and(EmberBatchInFlight::carries_replication)
     }
 
     /// Drop batches whose ack never came, returning the records they carried.
@@ -1001,6 +1064,11 @@ impl EmberOfferQueue {
         Some((offer.contact, wanted, offered))
     }
 
+    /// Offers [`Self::expire`] would give up on at `now`.
+    pub(crate) fn unanswered_count(&self, now: std::time::Instant) -> usize {
+        self.in_flight.values().filter(|offer| now >= offer.deadline).count()
+    }
+
     /// Drop offers whose ack never came, returning their records so the caller
     /// can make them due again: a lost offer costs one cycle, never the record.
     pub(crate) fn expire(&mut self, now: std::time::Instant) -> Vec<EmberQueuedRecord> {
@@ -1350,6 +1418,23 @@ impl EmberProxyBuddyPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch is counted by what it carried and to whom, and the classes add
+    /// up to the totals the heartbeat has always shown.
+    #[test]
+    fn batches_are_counted_by_what_they_carried_and_to_whom() {
+        let mut pass = EmberPublishPassStats::default();
+        pass.note_batch(false, false, true);
+        pass.note_batch(false, true, false);
+        pass.note_batch(true, false, false);
+        pass.note_batch(true, false, true);
+        pass.note_batch(true, true, true);
+        assert_eq!(pass.own_batches, EmberAnswerCount { answered: 1, unanswered: 1 });
+        assert_eq!(pass.replicated_whole, EmberAnswerCount { answered: 1, unanswered: 1 });
+        assert_eq!(pass.replicated_asked, EmberAnswerCount { answered: 1, unanswered: 0 });
+        assert_eq!(pass.batches(), EmberAnswerCount { answered: 3, unanswered: 2 });
+        assert_eq!(pass.replicated_whole.to_string(), "1/2", "unanswered of sent");
+    }
 
     #[test]
     fn store_beat_reports_the_minute_and_never_goes_negative() {

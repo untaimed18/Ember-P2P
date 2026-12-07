@@ -189,6 +189,44 @@
           <p>Every Ember release, newest first. These are the same notes published on <a href="https://github.com/untaimed18/Ember-P2P/releases" target="_blank" rel="noopener">GitHub Releases</a>. Ember can also update itself in-app once a signed release is published.</p>
         </div>
 
+        <article class="release" id="release-1-8-4">
+              <div class="release-header">
+                <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.4" target="_blank" rel="noopener">Ember v1.8.4</a></h3>
+                <time class="release-date" datetime="2026-12-06">December 6, 2026</time>
+              </div>
+              <p class="release-tag"><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.4" target="_blank" rel="noopener"><code>v1.8.4</code></a></p>
+              <div class="release-notes">
+                <p>The next step toward a more efficient Ember network, built on what nodes running 1.8.3 reported. Ember publishes your files without waiting on lookups that would only find nodes it already knows, keeps everything it holds for the network when it restarts, and fixes 1.8.3 nodes passing on every record they hold every two hours.</p>
+
+                <h4>Before you upgrade</h4>
+
+                <ul>
+                  <li><strong>The Ember DHT wire version is unchanged at version 4, and no channel format changes,</strong> so 1.8.4 works with everyone 1.8.3 works with</li>
+                  <li><strong>Ember keeps more on disk between sessions:</strong> the records it holds for the network are saved when it closes, now in full, so that file can grow to a few tens of megabytes, and Ember can take a moment longer to start while it checks them</li>
+                </ul>
+
+                <h4>What&rsquo;s New</h4>
+
+                <h5>A more efficient Ember network</h5>
+                <ul>
+                  <li><strong>Publishing without needless waits:</strong> before publishing a file, Ember looks up the nodes that should keep it. On a network small enough that your node already knows every node, those lookups only ever found nodes it knew, yet each file waited on them, so a restart could spend half an hour publishing a library of a few hundred files. Ember now notices when lookups keep finding nothing new and publishes straight away, and the moment one finds a node it did not know, it goes back to waiting for them</li>
+                  <li><strong>Kept across a restart:</strong> Ember now saves every record it holds for the network when it closes, rather than the first 20,000, so a restarted node is back holding what it held instead of other nodes sending it all again. On today&rsquo;s network that is about four times as much, and the records are checked on every processor core as they load</li>
+                </ul>
+
+                <h4>What&rsquo;s Fixed</h4>
+
+                <ul>
+                  <li><strong>Ember network:</strong> since 1.8.3, nodes passed on every record they held every two hours. A node told about a record it already had no longer counted that as the record being passed on, so instead of one node passing a record on while the others waited their turn, every node did. It counts again, so a node on 1.8.4 passes records on about as often as before 1.8.3, while keeping 1.8.3&rsquo;s savings in what it sends</li>
+                  <li><strong>Diagnostics:</strong> the publish line in Ember&rsquo;s log now says which of the batches that went unanswered carried your own records, records passed on whole, records a node asked for, or offers, and whether publishing is waiting on lookups</li>
+                </ul>
+
+                <p class="full-changelog">
+                  <strong>Full Changelog</strong>
+                  <a href="https://github.com/untaimed18/Ember-P2P/compare/v1.8.3...v1.8.4" target="_blank" rel="noopener">https://github.com/untaimed18/Ember-P2P/compare/v1.8.3...v1.8.4</a>
+                </p>
+              </div>
+            </article>
+
         <article class="release" id="release-1-8-3">
               <div class="release-header">
                 <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.3" target="_blank" rel="noopener">Ember v1.8.3</a></h3>

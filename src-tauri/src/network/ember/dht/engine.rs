@@ -3779,14 +3779,14 @@ impl EmberDht {
                 // An entry is wanted unless we hold that exact copy already, or
                 // the key is not ours to hold — sent, it would be refused as
                 // not responsible. Nothing is verified to answer: signatures
-                // are checked when the wanted records arrive.
-                let wanted = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        !self.store.holds_copy(&e.key, &e.signature_prefix) && self.store_proximity_ok(&e.key)
-                    })
-                    .fold(0u64, |bits, (i, _)| bits | (1u64 << i));
+                // are checked when the wanted records arrive. A copy we hold is
+                // stamped as replicated, as it would be had it come whole.
+                let mut wanted = 0u64;
+                for (i, e) in entries.iter().enumerate() {
+                    if !self.store.note_copy_offered(&e.key, &e.signature_prefix) && self.store_proximity_ok(&e.key) {
+                        wanted |= 1u64 << i;
+                    }
+                }
                 out.store_offer_received = true;
                 let ack = messages::build_store_offer_ack(
                     self.local_id,
@@ -5277,11 +5277,19 @@ mod tests {
                 signature_prefix,
             }
         };
+        let interval = Duration::from_secs(3600);
+        b.mark_republish_due(&held.keyword_hash, &held.signature);
+        assert_eq!(b.republish_backlog(interval), 1);
         let (rid, offer) = a.build_store_offer(vec![entry(&held), entry(&missing)]);
         let on_b = b.handle_message(&offer, a_addr, a_noise, 1003);
         assert!(on_b.store_offer_received);
         let on_a = a.handle_message(&on_b.responses[0], b_addr, b_noise, 1004);
         assert_eq!(on_a.store_offer_ack, Some((rid, 0b10)), "only the record it lacks");
+        assert_eq!(
+            b.republish_backlog(interval),
+            0,
+            "a copy offered while another holder replicates it is not replicated again, as one sent whole is not"
+        );
 
         b.set_answers_store_offers(false);
         ping_b(&mut a, &mut b, 1005);

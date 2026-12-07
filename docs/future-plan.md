@@ -169,6 +169,54 @@ be refused there, so storers now replicate only records with at least 30
 minutes left (how much of the 27,258 that was is for the next run to show),
 and `/ember` shows store space used against its limit.
 
+*Live, December 6, 2026* (same node on 1.8.3, about 33 nodes): 77 minutes after
+a restart its store held 88,404 records under 23,522 keys, 45.9 of 48 MB
+(96%), and was still gaining about 700 a minute, so the overlay's index is at
+the store limit. Past it, a store drops the keys farthest from its own id
+first, so every key stays on its closest nodes with fewer copies ("Avg
+replication" read 15). Refusals for a publisher over its eighth of the store
+began as it passed 38 MB. Timestamp refusals ran at about 27 a minute against
+1.8.2's 99. The restart had kept only 20,000 of the 47,978 records the store
+held, the old save limit, so peers spent the next hour sending the rest back.
+The save limit is now whatever a full store can hold, and the restore's
+signature checks run on every core. Replication had not started inside the
+session (it waits two hours), so `STORE_OFFER` still has no live reading.
+
+*Live, December 6, 2026, a later run* (3 hours 16 minutes after a restart,
+about half the peers on 1.8.3): replication began two hours in. Peers that
+answer offers were offered 52,076 records and asked for 4,451 (8.5%); the rest
+of the peers were sent about 50,000 whole, so replication sent about half what
+it would have, as `ember_sim` predicted for a half-updated overlay. Two things
+to settle before building on it. The share of store batches going unanswered
+doubled once replication ran, from 5.3% to 11.1% (1.8.2 replicating: 5.4%;
+1.8.3 the evening before: 7.3%), and the counter could not say which batches.
+The publish heartbeat now splits it into our own records, replicated records
+sent whole, replicated records sent on request, and offer frames. And the
+replication backlog climbed from 11,400 to 20,700 in an hour: the store had
+refilled within 90 minutes of the restart, so its records came due together
+two hours later, against about 75 replicated a minute, the same rate as 1.8.2.
+The long 1.8.2 run, with due times spread out, held it between 100 and 600.
+Since an offer costs 24 bytes and most are not wanted, replication to peers
+that answer offers could run faster, once the split shows offers are not what
+goes unanswered.
+
+*Live, December 6, 2026, the development build* (lookup skip, whole-store
+restart save and the split counter): the lookup skip held from three minutes
+after startup to the end, and refusals of our records as not closest stayed
+under 1%. A restart saved 79,495 records and restored 79,448 in about three
+seconds of an unoptimised build. Of the batches that went unanswered, records
+a storer asked for after an offer were 1 of 447, offers 15 of 278 (5.4%), our
+own records 118 of 2,107 (5.6%) and records sent whole to older builds 157 of
+2,339 (6.7%): offers are not the problem. The backlog was, and not for the
+reason above. A copy re-sent whole to a storer already holding it replaces
+that copy and stamps it as replicated, so in 1.8.2 each round of replication
+by one holder reset the clocks of the other nineteen and few records ever came
+due. An offer the storer declined reset nothing, so on 1.8.3 every holder
+replicated every record every interval, at about 75 a minute against stores
+of 80,000. A declined offer of a copy we hold now stamps it the same way. That
+makes faster replication unnecessary for now: the backlog should fall back to
+1.8.2's hundreds as storers update, which the "Republish backlog" row shows.
+
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
   records replication sends after churn from 169,920 to about 2,300 and
@@ -186,13 +234,23 @@ and `/ember` shows store space used against its limit.
   gone, where 20 lost none. *When:* the live unanswered share stays well under
   today's 5.4%, and with a guard that returns to 20 copies on its own when
   storers drop out. Not on an overlay this small while churn is this high.
-- **Skip per-key target lookups when our table already holds the network.**
-  Not on `estimated_network_size`, which is diagnostic-only and can be
-  inflated by grinding keys near our id. Skip while recent lookups return only
-  nodes we already hold: someone gaming that can only make lookups find new
-  nodes, which turns them back on. *When:* "lookups waiting" on the heartbeat
-  regularly holds publishes for minutes. Measured December 5: never past 1
-  second, so parked until a large library shows otherwise.
+- **Skip per-key target lookups when our table already holds the network** —
+  built after 1.8.3. *Live, December 6* (the same node restarted on 1.8.3,
+  about 32 nodes, 36 contacts): its 266 files took about 30 minutes to publish,
+  waiting on lookups. "Lookups waiting" filled the 512-key queue and its oldest
+  reached the 10-minute limit, 5 to 28 files went out a minute, and the store
+  pace was about a third used. Only 10 to 18 of its 31 verified peers advertised
+  a budget, so it paced at 96. Publishes now stop waiting once the last 16
+  target lookups, all inside half an hour, found no node our table's closest
+  verified lacked and closer to the key than the farthest of them
+  (`EmberTableCoverage`). Not on `estimated_network_size`, which is
+  diagnostic-only and can be inflated by grinding keys near our id. Lookups
+  keep running at the background rate, so one that finds such a node — a
+  newcomer, or someone gaming the rule — brings the waits back. Key-epoch
+  records follow the same rule. "table is the network" on the heartbeat shows
+  it; the next cold start should show "lookups waiting" at zero once it holds,
+  and "Our stores refused: proximity" no higher than the 2,433 of about 45,000
+  sends measured with the waits.
 - **Several relays for a firewalled publisher.** Each relay takes 24 source
   records a minute from one sender, which caps a firewalled library at about
   6,900 files kept on. A record names one relay, but a relay keeps callback

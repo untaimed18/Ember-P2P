@@ -1642,7 +1642,7 @@ fn start_own_channel_publish_queued(
     let targets = ember_overlay_publish_targets_within(state, key, queue_limit);
     let now = chrono::Utc::now().timestamp();
     if ember::dht::publish::channel_kind_from_data(&record.data) == Some(ember::dht::publish::CHANNEL_KIND_EPOCH)
-        && key_record_needs_lookup_in(state.ember_dht.routing().verified_len(), &state.ember_publish_targets, key, now)
+        && key_record_needs_lookup_in(ember_table_is_network(state), &state.ember_publish_targets, key, now)
     {
         hold_key_record_in(
             &mut state.ember_key_record_holds,

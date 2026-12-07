@@ -34,9 +34,10 @@ const MAX_PERSISTED_CONTACTS: usize = crate::network::EMBER_PERSIST_MAX_CONTACTS
 /// way.
 const MAX_NODES_EMBER_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Byte ceiling on `store_ember.dat`, for the same reason. 20,000 records at
-/// roughly 1.3 KB each is about 26 MB, so this leaves room to grow.
-const MAX_STORE_EMBER_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte ceiling on `store_ember.dat`, for the same reason. A record takes fewer
+/// bytes in the file than it is charged in the store, so a save of a full
+/// 48 MiB store fits with room to spare.
+pub(crate) const MAX_STORE_EMBER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Copy the current file aside before it is replaced.
 ///

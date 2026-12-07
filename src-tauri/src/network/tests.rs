@@ -2744,7 +2744,6 @@ fn target_lookups_scale_with_the_queue() {
 #[test]
 fn a_publish_waits_for_its_target_lookup_only_where_storers_filter_by_proximity() {
     use std::collections::VecDeque;
-    let k = ember::dht::K_BUCKET_SIZE;
     let key = [0x5A; 16];
     let now = 1_700_000_000i64;
     let mut cache: HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)> = HashMap::new();
@@ -2752,22 +2751,22 @@ fn a_publish_waits_for_its_target_lookup_only_where_storers_filter_by_proximity(
     let mut queue = VecDeque::new();
 
     assert!(
-        !ember_publish_awaits_lookup_in(k - 1, &cache, &mut waits, &mut queue, false, key, now),
-        "below k answered contacts every node is among the closest; nothing waits"
+        !ember_publish_awaits_lookup_in(true, &cache, &mut waits, &mut queue, false, key, now),
+        "where the table is the network every node it holds is among the closest; nothing waits"
     );
     assert!(waits.is_empty() && queue.is_empty());
 
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, key, now));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, key, now));
     assert_eq!(queue.len(), 1, "the wait queues its lookup");
     assert!(
-        ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, key, now + 60),
+        ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, key, now + 60),
         "and keeps waiting while the lookup runs"
     );
     assert_eq!(queue.len(), 1, "without queueing it twice");
 
     // A lookup already in flight is not queued again.
     let other = [0x5B; 16];
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, true, other, now));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, true, other, now));
     assert_eq!(queue.len(), 1);
 
     // Its lookup landing ends the wait.
@@ -2780,16 +2779,16 @@ fn a_publish_waits_for_its_target_lookup_only_where_storers_filter_by_proximity(
         failed_queries: 0,
     };
     cache.insert(key, (vec![found], now + 90));
-    assert!(!ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, key, now + 120));
+    assert!(!ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, key, now + 120));
 
     // A lookup that ended with nothing, or never ran in time, ends it too, so a
     // file is never held back for long on its account.
     waits.get_mut(&other).unwrap().1 = true;
-    assert!(!ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, other, now + 60));
+    assert!(!ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, other, now + 60));
     let slow = [0x5C; 16];
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, slow, now));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, slow, now));
     assert!(!ember_publish_awaits_lookup_in(
-        k,
+        false,
         &cache,
         &mut waits,
         &mut queue,
@@ -2805,7 +2804,6 @@ fn a_publish_waits_for_its_target_lookup_only_where_storers_filter_by_proximity(
 #[test]
 fn a_key_a_publish_waits_on_is_looked_up_before_the_keys_nothing_waits_on() {
     use std::collections::VecDeque;
-    let k = ember::dht::K_BUCKET_SIZE;
     let now = 1_700_000_000i64;
     let cache: HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)> = HashMap::new();
     let mut waits = HashMap::new();
@@ -2813,16 +2811,16 @@ fn a_key_a_publish_waits_on_is_looked_up_before_the_keys_nothing_waits_on() {
     let mut queue = VecDeque::from([refresh, forwarded]);
 
     let (first, second) = ([0x20; 16], [0x21; 16]);
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, first, now));
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, second, now + 1));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, first, now));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, second, now + 1));
     assert_eq!(queue, [first, second, refresh, forwarded], "first come, first asked, among the waiting");
 
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, forwarded, now + 2));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, forwarded, now + 2));
     assert_eq!(queue, [first, second, forwarded, refresh], "moved up, not queued twice");
 
     let late = [0x22; 16];
     let lapsed = now + 2 + EMBER_PUBLISH_LOOKUP_WAIT_SECS;
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, late, lapsed));
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, late, lapsed));
     assert_eq!(queue[0], late, "a wait past its limit holds no place ahead");
 }
 
@@ -2897,24 +2895,128 @@ fn a_partial_retry_sends_only_its_lost_words() {
 #[test]
 fn the_lookup_gate_reads_the_wait_rule_without_starting_it() {
     use std::collections::VecDeque;
-    let k = ember::dht::K_BUCKET_SIZE;
     let key = [0x6A; 16];
     let now = 1_700_000_000i64;
     let cache: HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)> = HashMap::new();
     let mut waits = HashMap::new();
     let mut queue = VecDeque::new();
 
-    assert_eq!(ember_publish_lookup_gate_in(k - 1, &cache, &waits, &queue, false, key, now), EmberLookupGate::Ready);
-    assert_eq!(ember_publish_lookup_gate_in(k, &cache, &waits, &queue, false, key, now), EmberLookupGate::WouldWait);
+    assert_eq!(ember_publish_lookup_gate_in(true, &cache, &waits, &queue, false, key, now), EmberLookupGate::Ready);
+    assert_eq!(ember_publish_lookup_gate_in(false, &cache, &waits, &queue, false, key, now), EmberLookupGate::WouldWait);
     assert!(waits.is_empty() && queue.is_empty(), "reading starts nothing");
 
-    assert!(ember_publish_awaits_lookup_in(k, &cache, &mut waits, &mut queue, false, key, now));
-    assert_eq!(ember_publish_lookup_gate_in(k, &cache, &waits, &queue, false, key, now + 60), EmberLookupGate::Waiting);
+    assert!(ember_publish_awaits_lookup_in(false, &cache, &mut waits, &mut queue, false, key, now));
+    assert_eq!(ember_publish_lookup_gate_in(false, &cache, &waits, &queue, false, key, now + 60), EmberLookupGate::Waiting);
     assert_eq!(
-        ember_publish_lookup_gate_in(k, &cache, &waits, &queue, false, key, now + EMBER_PUBLISH_LOOKUP_WAIT_SECS),
+        ember_publish_lookup_gate_in(false, &cache, &waits, &queue, false, key, now + EMBER_PUBLISH_LOOKUP_WAIT_SECS),
         EmberLookupGate::Ready,
         "a wait past its limit holds nothing back"
     );
+}
+
+fn coverage_contact(id: [u8; 16]) -> ember::dht::EmberContact {
+    ember::dht::EmberContact {
+        node_id: ember::dht::EmberNodeId(id),
+        addr: SocketAddr::from(([81, 2, 3, id[0]], 4672)),
+        noise_pub: [id[0]; 32],
+        ed25519_pub: [id[0]; 32],
+        last_seen: 1_700_000_000,
+        failed_queries: 0,
+    }
+}
+
+/// A lookup shows the table short of the network only by finding a node the
+/// table's answer lacked and closer than its farthest. One farther than all of
+/// them is filling in for a table node that did not answer.
+#[test]
+fn a_lookup_finds_beyond_the_table_only_with_a_closer_node_it_lacked() {
+    let key = [0u8; 16];
+    let table: Vec<ember::dht::EmberNodeId> =
+        (1..=K_EMBER_REPLICAS as u8).map(|i| ember::dht::EmberNodeId([i; 16])).collect();
+    let held: Vec<_> = (1..=10u8).map(|i| coverage_contact([i; 16])).collect();
+    assert!(!ember_lookup_found_beyond_table(key, &table, &held));
+
+    let mut past_the_farthest = held.clone();
+    past_the_farthest.push(coverage_contact([K_EMBER_REPLICAS as u8 + 1; 16]));
+    assert!(!ember_lookup_found_beyond_table(key, &table, &past_the_farthest));
+
+    let mut closer = held.clone();
+    let mut id = [0u8; 16];
+    id[0] = 5;
+    closer.push(coverage_contact(id));
+    assert!(ember_lookup_found_beyond_table(key, &table, &closer));
+
+    let short: Vec<_> = table[..10].to_vec();
+    assert!(
+        ember_lookup_found_beyond_table(key, &short, &past_the_farthest),
+        "a table short of a replica set had room for anyone it lacked"
+    );
+    assert!(ember_lookup_found_beyond_table(key, &[], &held));
+}
+
+/// Publishes stop waiting on lookups once enough recent ones found nobody the
+/// table lacked, and wait again as soon as one does, or once those lookups
+/// have aged out.
+#[test]
+fn the_table_is_the_network_once_recent_lookups_find_nothing_it_lacked() {
+    let k = ember::dht::K_BUCKET_SIZE;
+    let key = [0u8; 16];
+    let now = 1_700_000_000i64;
+    let table: Vec<ember::dht::EmberNodeId> =
+        (1..=K_EMBER_REPLICAS as u8).map(|i| ember::dht::EmberNodeId([i; 16])).collect();
+    let held: Vec<_> = (1..=10u8).map(|i| coverage_contact([i; 16])).collect();
+    let mut id = [0u8; 16];
+    id[0] = 5;
+    let mut lacked = held.clone();
+    lacked.push(coverage_contact(id));
+
+    let mut coverage = EmberTableCoverage::default();
+    assert!(ember_table_is_network_in(k - 1, &coverage, now), "below k the table is the answer");
+    assert!(!ember_table_is_network_in(k, &coverage, now), "past it nothing has shown it yet");
+
+    let mut search_id = 0u32;
+    let mut land = |coverage: &mut EmberTableCoverage, found: &[ember::dht::EmberContact], at: i64| {
+        search_id += 1;
+        coverage.note_started(search_id, table.clone());
+        coverage.note_landed(search_id, key, found, at);
+    };
+    for _ in 1..EMBER_TABLE_COVERAGE_SAMPLE {
+        land(&mut coverage, &held, now);
+    }
+    assert!(!ember_table_is_network_in(k, &coverage, now), "one lookup short");
+    land(&mut coverage, &held, now);
+    assert!(ember_table_is_network_in(k, &coverage, now));
+    assert_eq!(coverage.recent_counts(now), (0, EMBER_TABLE_COVERAGE_SAMPLE));
+    assert!(
+        !coverage.holds_network(now + EMBER_TABLE_COVERAGE_MAX_AGE_SECS),
+        "lookups that have stopped vouch for nothing"
+    );
+
+    land(&mut coverage, &lacked, now + 60);
+    assert!(!coverage.holds_network(now + 60), "one node the table lacked brings the waits back");
+    assert_eq!(coverage.recent_counts(now + 60), (1, EMBER_TABLE_COVERAGE_SAMPLE));
+    for _ in 1..EMBER_TABLE_COVERAGE_SAMPLE {
+        land(&mut coverage, &held, now + 120);
+    }
+    assert!(!coverage.holds_network(now + 120), "until it has left the sample");
+    land(&mut coverage, &held, now + 120);
+    assert!(coverage.holds_network(now + 120));
+
+    // Walks that reached nobody, ended without landing, or were never started
+    // here say nothing either way.
+    let mut fresh = EmberTableCoverage::default();
+    fresh.note_started(1, table.clone());
+    fresh.note_landed(1, key, &[], now);
+    fresh.note_started(2, table.clone());
+    fresh.note_abandoned(2);
+    fresh.note_landed(2, key, &lacked, now);
+    fresh.note_landed(3, key, &lacked, now);
+    assert_eq!(fresh.recent_counts(now), (0, 0));
+
+    fresh.note_started(4, table.clone());
+    fresh.retain_running(|id| *id != 4);
+    fresh.note_landed(4, key, &lacked, now);
+    assert_eq!(fresh.recent_counts(now), (0, 0), "a lookup no longer running is forgotten");
 }
 
 /// A lookup a publish is waiting on holds a file back, so they are kept
@@ -3441,10 +3543,9 @@ fn key_epoch_record(seed: u8, member: u8, epoch: i64) -> ember::dht::publish::Si
 fn a_key_epoch_record_is_held_only_where_the_table_is_not_the_answer() {
     let key = [0xA1u8; 16];
     let now = 1_700_000_000i64;
-    let k = ember::dht::K_BUCKET_SIZE;
     let mut cache = HashMap::new();
-    assert!(!key_record_needs_lookup_in(k - 1, &cache, key, now), "a small table is the answer");
-    assert!(key_record_needs_lookup_in(k, &cache, key, now));
+    assert!(!key_record_needs_lookup_in(true, &cache, key, now), "a table that is the network is the answer");
+    assert!(key_record_needs_lookup_in(false, &cache, key, now));
 
     let found = vec![ember::dht::EmberContact {
         node_id: ember::dht::EmberNodeId([0x42; 16]),
@@ -3455,11 +3556,11 @@ fn a_key_epoch_record_is_held_only_where_the_table_is_not_the_answer() {
         failed_queries: 0,
     }];
     cache.insert(key, (found.clone(), now - 60));
-    assert!(!key_record_needs_lookup_in(k, &cache, key, now), "a fresh lookup answers");
+    assert!(!key_record_needs_lookup_in(false, &cache, key, now), "a fresh lookup answers");
     cache.insert(key, (found, now - EMBER_PUBLISH_TARGETS_TTL_SECS));
-    assert!(key_record_needs_lookup_in(k, &cache, key, now), "an aged one does not");
+    assert!(key_record_needs_lookup_in(false, &cache, key, now), "an aged one does not");
     cache.insert(key, (Vec::new(), now));
-    assert!(key_record_needs_lookup_in(k, &cache, key, now), "nor one that found nobody");
+    assert!(key_record_needs_lookup_in(false, &cache, key, now), "nor one that found nobody");
 }
 
 /// A rotation's records are looked up before a renewal's; a later copy of a

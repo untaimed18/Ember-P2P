@@ -2258,6 +2258,7 @@ pub(super) fn release_ember_search_state(
     if let Some(key) = state.ember_publish_target_lookups.remove(&search_id) {
         note_ember_target_lookup_ended(state, key);
         note_key_record_lookup_ended(state, key, false);
+        state.ember_table_coverage.note_abandoned(search_id);
     }
     if let Some(key) = state.ember_key_record_lookups.remove(&search_id) {
         note_key_record_lookup_ended(state, key, false);

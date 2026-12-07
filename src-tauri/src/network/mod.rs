@@ -1147,6 +1147,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_awaited_lookup_minute: None,
         ember_publish_target_waits: HashMap::new(),
         ember_publish_target_lookups: HashMap::new(),
+        ember_table_coverage: EmberTableCoverage::default(),
         ember_key_record_holds: HashMap::new(),
         ember_key_record_queue: std::collections::VecDeque::new(),
         ember_key_records_ready: std::collections::VecDeque::new(),
@@ -1584,7 +1585,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     if store_ember_path.exists() {
         // Same reasoning as `nodes_ember.dat` above: synchronous file read and
         // record validation, so it belongs on the blocking pool — the
-        // signature checks included, one per record for up to twenty thousand.
+        // signature checks included, one per record for up to a full store.
         let loaded = tokio::task::spawn_blocking(move || {
             ember::dht::bootstrap::load_store(&store_ember_path).map(|records| {
                 let offered = records.len();
