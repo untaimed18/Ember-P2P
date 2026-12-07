@@ -2369,7 +2369,9 @@ fn decode_payload(msg_type: u8, data: &[u8]) -> anyhow::Result<DhtPayload> {
                 anyhow::bail!("STORE_OFFER length {} does not match its {count} entries", data.len());
             }
             let entries = data[1..]
-                .chunks_exact(OFFER_ENTRY_LEN)
+                .as_chunks::<OFFER_ENTRY_LEN>()
+                .0
+                .iter()
                 .map(|chunk| {
                     let mut key = [0u8; 16];
                     let mut signature_prefix = [0u8; 8];
