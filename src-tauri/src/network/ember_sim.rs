@@ -16,6 +16,11 @@
 //! - The per-file republish schedule. The publisher queues each record once
 //!   and retries it only when no copy of it has landed.
 //!
+//! Storer replication runs on the simulated clock too: each store, and the
+//! engine's window for collapsing a re-sent copy, read it in place of the real
+//! one, so a run can wait out the live two-hour interval and show what one
+//! holder's replication does to the others' clocks.
+//!
 //! Run the report with
 //! `cargo test --lib ember_sim::sim_report -- --ignored --nocapture`.
 
@@ -53,6 +58,25 @@ struct SimConfig {
     /// Whether nodes answer `STORE_OFFER`, so replication offers records
     /// before sending them. Off is every node on a build that predates it.
     offers: bool,
+    /// How long a node waits after a record was stored or replicated before
+    /// replicating it, on the simulated clock. Zero makes every record due on
+    /// every pass, the live node's state while its backlog shows a number;
+    /// [`EMBER_RECORD_REPUBLISH_SECS`] is the live interval, where what one
+    /// holder's replication does to the others' clocks decides the work.
+    interval: Duration,
+    /// Whether a declined offer of a copy the storer holds stamps it as
+    /// replicated, as one sent whole does. Off is 1.8.3.
+    stamp_offered: bool,
+    /// Records a node replicates per tick. Whether one holder's replication
+    /// can stand in for the others' turns on this being well under what comes
+    /// due: every holder received a record from its publisher in the same
+    /// minute, so with room to spare they all take it up in the same tick,
+    /// before anyone's copy or offer has reached the rest. A live store comes
+    /// due several times faster than its budget (about 85,000 records every
+    /// two hours against about 75 a minute), so holders work through it in
+    /// different orders and the first to reach a record stands in for the
+    /// others.
+    replication_per_tick: usize,
 }
 
 impl Default for SimConfig {
@@ -66,6 +90,9 @@ impl Default for SimConfig {
             remember_refusals: true,
             replicate: false,
             offers: true,
+            interval: Duration::ZERO,
+            stamp_offered: true,
+            replication_per_tick: SIM_REPLICATION_PER_TICK,
         }
     }
 }
@@ -92,13 +119,14 @@ struct SimNode {
 
 impl SimNode {
     /// Node `i`, keyed and addressed from its index.
-    fn new(i: usize, legacy: bool, offers: bool) -> Self {
+    fn new(i: usize, legacy: bool, cfg: &SimConfig) -> Self {
         let seed = i as u8 + 1;
         let noise = [seed; 32];
         let ip = Ipv4Addr::new(10, seed, 0, 1);
         let mut dht = EmberDht::new([seed; 32], noise, false);
         dht.set_advertised_buddy(noise, ip, 4672);
-        dht.set_answers_store_offers(offers);
+        dht.set_answers_store_offers(cfg.offers && !legacy);
+        dht.set_stamp_offered_copies_for_test(cfg.stamp_offered);
         SimNode {
             dht,
             gate: DhtProtection::new(),
@@ -130,6 +158,9 @@ struct ReplicationStats {
     /// asked for.
     offered: usize,
     offer_wanted: usize,
+    /// Records nodes took up to replicate, one per holder's pass over a
+    /// record: how many of a record's holders did the work.
+    passes: usize,
 }
 
 /// What a run did, for the assertions and the report.
@@ -238,7 +269,7 @@ impl Sim {
         let nodes: Vec<SimNode> = (0..cfg.nodes)
             .map(|i| {
                 let legacy = i >= cfg.nodes - legacy;
-                SimNode::new(i, legacy, cfg.offers && !legacy)
+                SimNode::new(i, legacy, &cfg)
             })
             .collect();
         let index = nodes.iter().enumerate().map(|(i, n)| (n.dht.local_id(), i)).collect();
@@ -285,7 +316,7 @@ impl Sim {
         let now = self.t0 + Duration::from_secs(self.clock_minutes * 60);
         let first = self.nodes.len();
         for i in first..first + count {
-            self.nodes.push(SimNode::new(i, false, self.cfg.offers));
+            self.nodes.push(SimNode::new(i, false, &self.cfg));
             self.index.insert(self.nodes[i].dht.local_id(), i);
         }
         for new in first..first + count {
@@ -316,7 +347,17 @@ impl Sim {
     fn deliver(&mut self, from: usize, to: usize, frame: &[u8], now: Instant) -> ember::dht::engine::DhtInbound {
         let (addr, noise) = (self.nodes[from].addr, self.nodes[from].noise);
         let unix = self.unix(now);
+        self.nodes[to].dht.set_clock_for_test(now);
         self.nodes[to].dht.handle_message(frame, addr, noise, unix)
+    }
+
+    /// Records every online node would replicate now.
+    fn backlog(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.online)
+            .map(|n| n.dht.republish_backlog(self.cfg.interval))
+            .sum()
     }
 
     fn ping_everyone(&mut self, now: Instant) {
@@ -420,11 +461,11 @@ impl Sim {
     /// One maintenance tick's storer replication on every node, shaped as
     /// `run_ember_maintenance` does it: half the deliverable budget, nothing
     /// while the node's queue is backed up or it is not a selective storer.
-    ///
-    /// Every record is due on every pass (a zero interval), so each tick hands
-    /// out a full budget, round-robin through the store. That is the live
-    /// node's steady state while its republish backlog shows a number.
-    fn replicate(&mut self) {
+    /// A record is due once [`SimConfig::interval`] has passed since it was
+    /// stored or replicated, by this node or, through what it was sent or
+    /// offered, by another holder.
+    fn replicate(&mut self, now: Instant) {
+        let interval = self.cfg.interval;
         for i in 0..self.nodes.len() {
             if !self.nodes[i].online || !self.nodes[i].dht.selective_storer() {
                 continue;
@@ -436,10 +477,12 @@ impl Sim {
             }
             let budget = (ember_deliverable_records_per_tick(contacts, pace) / 2)
                 .min(EMBER_MAINT_MAX_REPUBLISH)
-                .min(SIM_REPLICATION_PER_TICK);
-            let queued_at = self.t0;
+                .min(self.cfg.replication_per_tick);
             let node = &mut self.nodes[i];
-            for (data, signature) in node.dht.take_republish_batch(Duration::ZERO, budget, false) {
+            node.dht.set_clock_for_test(now);
+            let batch = node.dht.take_republish_batch(interval, budget, false);
+            self.replication.passes += batch.len();
+            for (data, signature) in batch {
                 let Some(record) = ember::dht::publish::SignedRecord::from_wire(&data, signature) else {
                     continue;
                 };
@@ -472,7 +515,7 @@ impl Sim {
                         ember_publish::EmberQueuedRecord {
                             reference,
                             record: batched.clone(),
-                            queued_at,
+                            queued_at: now,
                         },
                     )
                 });
@@ -795,9 +838,12 @@ impl Sim {
         for minute in 0..minutes {
             self.maintain();
             let start = self.t0 + Duration::from_secs((self.clock_minutes + u64::from(minute)) * 60);
+            for node in &mut self.nodes {
+                node.dht.set_clock_for_test(start);
+            }
             self.tick(start);
             if self.cfg.replicate {
-                self.replicate();
+                self.replicate(start);
             }
             for flush in 0..flushes {
                 before_flush(self, minute, flush);
@@ -1318,6 +1364,66 @@ fn sim_offering_before_sending_repairs_as_much_for_a_fraction_of_the_records() {
         offered.records_sent,
         sent_whole.records_sent
     );
+}
+
+/// Publish a small library with replication on the live interval, then run
+/// long enough for every record to come due twice. Returns the replica health
+/// at the end, what replication did after publishing, and the backlog left.
+fn replication_over_intervals(offers: bool, stamp_offered: bool, legacy_share: f64) -> (ReplicaHealth, ReplicationStats, usize) {
+    let mut sim = Sim::new(SimConfig {
+        files: 40,
+        replicate: true,
+        offers,
+        stamp_offered,
+        legacy_share,
+        interval: Duration::from_secs(EMBER_RECORD_REPUBLISH_SECS),
+        replication_per_tick: 1,
+        ..Default::default()
+    });
+    sim.run(10, |_, _, _| {});
+    sim.replication = ReplicationStats::default();
+    sim.run(250, |_, _, _| {});
+    (sim.replica_health(), sim.replication, sim.backlog())
+}
+
+/// A record held by twenty nodes is replicated by about one of them each
+/// interval, not by all twenty: a copy sent whole resets the others' clocks
+/// when it replaces theirs. Offering a copy has to do the same, or every
+/// holder replicates every record every interval, as 1.8.3 did.
+#[test]
+fn sim_one_holders_replication_stands_in_for_the_others() {
+    let (whole_health, whole, _) = replication_over_intervals(false, true, 0.0);
+    let (_, unstamped, _) = replication_over_intervals(true, false, 0.0);
+    let (stamped_health, stamped, _) = replication_over_intervals(true, true, 0.0);
+    let (mixed_health, mixed, _) = replication_over_intervals(true, true, 0.5);
+    println!("sent whole (1.8.2):         {whole_health:?} {whole:?}");
+    println!("offered, unstamped (1.8.3): {unstamped:?}");
+    println!("offered, stamped (1.8.4):   {stamped_health:?} {stamped:?}");
+    println!("half on older builds:       {mixed_health:?} {mixed:?}");
+    assert!(whole.passes > 0, "records have to come due: {whole:?}");
+    assert!(
+        unstamped.passes >= whole.passes * 3,
+        "without the stamp every holder takes every record up: {} against {}",
+        unstamped.passes,
+        whole.passes
+    );
+    assert!(
+        stamped.passes * 3 <= unstamped.passes && stamped.passes <= whole.passes + whole.passes / 2,
+        "with it, about one holder does, as when copies were sent whole: {} against {} and {}",
+        stamped.passes,
+        unstamped.passes,
+        whole.passes
+    );
+    assert!(
+        mixed.passes <= whole.passes * 2,
+        "and so on an overlay half on older builds: {} against {}",
+        mixed.passes,
+        whole.passes
+    );
+    for health in [stamped_health, mixed_health] {
+        assert_eq!(health.missing, 0, "{health:?}");
+        assert!(health.share() + 0.01 >= whole_health.share(), "{health:?} against {whole_health:?}");
+    }
 }
 
 /// The numbers the plan's later phases are decided on: publishing time for

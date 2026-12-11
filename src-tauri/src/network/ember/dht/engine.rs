@@ -1621,7 +1621,7 @@ impl EmberDht {
         hasher.update(&parsed.publisher_key);
         hasher.update(&record_signature);
         let sig_key = *hasher.finalize().as_bytes();
-        let now_inst = Instant::now();
+        let now_inst = self.store.instant_now();
         // Sweep at most once per TTL. `accept_record` runs once per record, so
         // an unconditional size check meant a single 64-record `STORE_BATCH`
         // could walk a 25,000-entry map 64 times — and nothing expires inside
@@ -3032,6 +3032,18 @@ impl EmberDht {
     #[cfg(test)]
     pub(crate) fn holds_copy(&self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
         self.store.holds_copy(key, signature_prefix)
+    }
+
+    /// See [`DhtStore::set_clock_for_test`].
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_test(&mut self, at: std::time::Instant) {
+        self.store.set_clock_for_test(at);
+    }
+
+    /// See [`DhtStore::set_stamp_offered_copies_for_test`].
+    #[cfg(test)]
+    pub(crate) fn set_stamp_offered_copies_for_test(&mut self, on: bool) {
+        self.store.set_stamp_offered_copies_for_test(on);
     }
 
     /// Bytes the local store's records are charged, and the most it may hold:

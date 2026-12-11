@@ -275,7 +275,15 @@ makes faster replication unnecessary for now: the backlog should fall back to
 
 `ember_sim` models full storers (a shrunk key limit), storers leaving from one
 part of the keyspace, storer replication with newcomers joining, and offers.
-It does not model lookups or network delay.
+It does not model lookups or network delay. Since 1.8.4 it can also run storer
+replication on the live two-hour interval, on its simulated clock, which is
+what 1.8.3's replication bug needed: until then every record was due on every
+pass, so one holder's replication could never be seen standing in for the
+others'. With a node's budget well under what comes due, as on a live store, a
+library on 30 nodes over two and a half hours had its records taken up 580
+times when copies were sent whole (1.8.2), 3,000 times when offers did not
+stamp (1.8.3, every holder), and 550 to 620 times when they do (1.8.4, also
+with half the nodes on older builds), the overlay held in full each time.
 
 **Larger work:**
 
