@@ -32,6 +32,7 @@
   import { CHANNELS_RECOVERED_EVENT } from '$lib/api/channels';
   import { loadAppSettings, clearAppSettings, setAppSettings, syncToastAreasWithSettings } from '$lib/stores/settings';
   import { initTheme, cleanupTheme } from '$lib/stores/theme';
+  import { initInterfaceScale, cleanupInterfaceScale } from '$lib/stores/interfaceScale';
   import { applyDocumentLang, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
   import * as m from '$lib/paraglide/messages';
@@ -339,7 +340,13 @@
     // The chat window's shell starts what it needs itself.
     if (chatWindow) return;
     initTheme();
-    if (serverLogin || serverUnreachable) return cleanupTheme;
+    initInterfaceScale();
+    if (serverLogin || serverUnreachable) {
+      return () => {
+        cleanupTheme();
+        cleanupInterfaceScale();
+      };
+    }
     const stopStallDetector = startStallDetector();
     const stopToastAreaSync = syncToastAreasWithSettings();
     const splashStartedAt = performance.now();
@@ -910,6 +917,7 @@
       if (stopTransferPoll) stopTransferPoll();
       stopStallDetector();
       cleanupTheme();
+      cleanupInterfaceScale();
       cleanupNetworkStore();
       cleanupTransferStore();
       cleanupSearchStore();

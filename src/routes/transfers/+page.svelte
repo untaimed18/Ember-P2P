@@ -6135,7 +6135,7 @@
                 ondrop={(e) => handleColumnDrop(e, 'downloads', column.key)}
                 ondragend={handleColumnDragEnd}
               >
-                <span class="header-content" title={column.title}>
+                <span class="header-content" title={column.title ?? column.label}>
                   {column.label}{column.sortField ? sortArrow(dlSortField, column.sortField, dlSortAsc) : ''}
                 </span>
                 <button
@@ -6777,7 +6777,7 @@
                   ondrop={(e) => handleColumnDrop(e, 'uploads', column.key)}
                   ondragend={handleColumnDragEnd}
                 >
-                  <span class="header-content" title={column.title}>
+                  <span class="header-content" title={column.title ?? column.label}>
                     {column.label}{column.sortField ? sortArrow(ulSortField, column.sortField, ulSortAsc) : ''}
                   </span>
                   <button
@@ -6972,7 +6972,7 @@
                   ondrop={(e) => handleColumnDrop(e, 'queue', column.key)}
                   ondragend={handleColumnDragEnd}
                 >
-                  <span class="header-content" title={column.title}>
+                  <span class="header-content" title={column.title ?? column.label}>
                     {column.label}{column.sortField ? sortArrow(quSortField, column.sortField, quSortAsc) : ''}
                   </span>
                   <button
@@ -7173,7 +7173,7 @@
                   ondrop={(e) => handleColumnDrop(e, 'known', column.key)}
                   ondragend={handleColumnDragEnd}
                 >
-                  <span class="header-content" title={column.title}>
+                  <span class="header-content" title={column.title ?? column.label}>
                     {column.label}{column.sortField ? sortArrow(knSortField, column.sortField, knSortAsc) : ''}
                   </span>
                   <button
@@ -7355,7 +7355,7 @@
                   ondrop={(e) => handleColumnDrop(e, 'clients', column.key)}
                   ondragend={handleColumnDragEnd}
                 >
-                  <span class="header-content" title={column.title}>
+                  <span class="header-content" title={column.title ?? column.label}>
                     {column.label}{column.sortField ? sortArrow(clSortField ?? '', column.sortField, clSortAsc) : ''}
                   </span>
                   <button

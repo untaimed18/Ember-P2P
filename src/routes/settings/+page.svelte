@@ -130,6 +130,13 @@
   import { beforeNavigate } from '$app/navigation';
   import { theme, applyTheme, followSystemTheme, themeFollowsSystem, type Theme } from '$lib/stores/theme';
   import {
+    INTERFACE_SIZES,
+    interfaceSize,
+    interfaceZoom,
+    parseInterfaceSize,
+    setInterfaceSize,
+  } from '$lib/stores/interfaceScale';
+  import {
     locales,
     getLocale,
     setLocale,
@@ -3277,6 +3284,28 @@
                 </button>
               </div>
             </div>
+            {#if !isServer}
+              <!-- Applies at once, like the theme, rather than with Save. In a
+                   browser the browser's own zoom does this. -->
+              <div class="field">
+                <label for="interface-size">{m.settings_interface_size_label()}</label>
+                <select
+                  id="interface-size"
+                  value={String($interfaceSize)}
+                  onchange={(e) => setInterfaceSize(parseInterfaceSize(e.currentTarget.value))}
+                >
+                  <option value="auto">
+                    {$interfaceSize === 'auto'
+                      ? m.settings_interface_size_auto_now({ percent: Math.round($interfaceZoom * 100) })
+                      : m.settings_interface_size_auto()}
+                  </option>
+                  {#each INTERFACE_SIZES as size (size)}
+                    <option value={String(size)}>{m.settings_interface_size_percent({ percent: Math.round(size * 100) })}</option>
+                  {/each}
+                </select>
+                <span class="hint">{m.settings_interface_size_hint()}</span>
+              </div>
+            {/if}
             <div class="field">
               <span class="field-label">{m.settings_language_label()}</span>
               <!--

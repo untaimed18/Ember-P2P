@@ -275,7 +275,7 @@ makes faster replication unnecessary for now: the backlog should fall back to
 
 `ember_sim` models full storers (a shrunk key limit), storers leaving from one
 part of the keyspace, storer replication with newcomers joining, and offers.
-It does not model lookups or network delay. Since 1.8.4 it can also run storer
+It does not model lookups or network delay. After 1.8.4 it can also run storer
 replication on the live two-hour interval, on its simulated clock, which is
 what 1.8.3's replication bug needed: until then every record was due on every
 pass, so one holder's replication could never be seen standing in for the
