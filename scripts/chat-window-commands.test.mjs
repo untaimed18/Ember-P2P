@@ -234,6 +234,11 @@ const MAIN_WINDOW_ONLY = [
     callers: [["setCloseBehavior", ["src/lib/api/settings.ts"]]],
   },
   {
+    command: "answer_silent_update_offer",
+    rust: "commands/settings.rs",
+    callers: [["answerSilentUpdateOffer", ["src/lib/api/settings.ts"]]],
+  },
+  {
     command: "set_quick_limits",
     rust: "commands/settings.rs",
     callers: [["setQuickLimits", ["src/lib/api/settings.ts"]]],

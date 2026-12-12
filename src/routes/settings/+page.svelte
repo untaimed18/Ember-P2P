@@ -1687,7 +1687,8 @@
 
   // `uss_enabled` too: an Unlimited upload set there turns USS off.
   // `friend_overrides` is saved only from a friend's settings dialog, and
-  // `close_to_tray_behavior` also by "Remember my choice" in the close dialog.
+  // `close_to_tray_behavior` also by "Remember my choice" in the close dialog,
+  // and `silent_update_enabled` by the once-only notice offering it.
   const QUICK_LIMIT_KEYS = [
     'alt_speed_enabled',
     'max_upload_speed',
@@ -1697,6 +1698,7 @@
     'uss_enabled',
     'friend_overrides',
     'close_to_tray_behavior',
+    'silent_update_enabled',
   ] as const;
 
   /** The tray, the status bar, a friend's settings dialog or the close dialog

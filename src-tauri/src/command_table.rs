@@ -305,6 +305,7 @@ ember_macros::command_table! {
     #[desktop] commands::settings::finish_requested_quit,
     commands::settings::set_pending_undo,
     #[desktop] commands::settings::set_close_behavior,
+    #[desktop] commands::settings::answer_silent_update_offer,
     commands::settings::set_quick_limits,
     commands::settings::take_pending_close_request,
     commands::settings::take_pending_ember_default_on_notice,

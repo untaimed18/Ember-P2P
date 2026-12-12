@@ -11,7 +11,7 @@
   import ErrorBoundary from '$lib/components/ErrorBoundary.svelte';
   import UpdateNotice from '$lib/components/UpdateNotice.svelte';
   import SilentUpdateCountdown from '$lib/components/SilentUpdateCountdown.svelte';
-  import { initSilentUpdate, reportUpdateOutcome } from '$lib/stores/silentUpdate';
+  import { initSilentUpdate, reportUpdateOutcome, silentUpdate } from '$lib/stores/silentUpdate';
   import FinishActionCountdown from '$lib/components/FinishActionCountdown.svelte';
   import { initFinishAction } from '$lib/stores/finishAction';
   import { startUserActivityReporting } from '$lib/userActivity';
@@ -30,13 +30,16 @@
   import { chatDockOpen, closeDock, retainChatTabs } from '$lib/stores/chatTabs';
   import { initChannelsStore, cleanupChannelsStore, refreshChannels } from '$lib/stores/channels';
   import { CHANNELS_RECOVERED_EVENT } from '$lib/api/channels';
-  import { loadAppSettings, clearAppSettings, setAppSettings, syncToastAreasWithSettings } from '$lib/stores/settings';
+  import {
+    appSettings, loadAppSettings, clearAppSettings, setAppSettings, syncToastAreasWithSettings,
+  } from '$lib/stores/settings';
   import { initTheme, cleanupTheme } from '$lib/stores/theme';
   import { initInterfaceScale, cleanupInterfaceScale } from '$lib/stores/interfaceScale';
   import { applyDocumentLang, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
   import * as m from '$lib/paraglide/messages';
   import {
+    answerSilentUpdateOffer,
     getSettings,
     hideToTray,
     quitApp,
@@ -220,6 +223,44 @@
       20_000,
     );
   }
+
+  /** After the startup notices, and before the backup reminder. */
+  const SILENT_UPDATE_OFFER_DELAY_MS = 45 * 1000;
+
+  /**
+   * Silent updates once, to a profile from before they were on by default:
+   * turning them on for it unasked would be an app that starts restarting
+   * itself. Only where they can run, and only on screen; nothing is recorded
+   * otherwise, so the offer waits for a launch where it can be seen.
+   */
+  function offerSilentUpdates(): number | undefined {
+    const settings = get(appSettings);
+    const status = get(silentUpdate);
+    if (!settings || settings.silent_update_offered || !status?.supported) return undefined;
+    if (settings.silent_update_enabled) {
+      // Turned on already: there is nothing to offer.
+      void answerSilentUpdateOffer(false).catch((e) => console.warn('Failed to record the silent-update offer:', e));
+      return undefined;
+    }
+    if (document.visibilityState !== 'visible') {
+      return window.setTimeout(() => { silentUpdateOfferTimer = offerSilentUpdates(); }, SILENT_UPDATE_OFFER_DELAY_MS);
+    }
+    addActionToast(
+      'info',
+      m.silent_update_offer_message(),
+      {
+        label: m.silent_update_offer_action(),
+        run: () =>
+          void answerSilentUpdateOffer(true)
+            .then(() => toastSuccess(m.silent_update_offer_on()))
+            .catch((e) => toastError(translateError(e, m.settings_save_failed()))),
+      },
+      () => answerSilentUpdateOffer(false).catch((e) => console.warn('Failed to record the silent-update offer:', e)),
+      0,
+    );
+    return undefined;
+  }
+  let silentUpdateOfferTimer: number | undefined;
 
   async function onWizardComplete(updated: AppSettings) {
     setAppSettings(updated);
@@ -835,6 +876,11 @@
               // A couple of minutes in, once startup notices have had their
               // turn: a reminder competing with them is one more thing to close.
               backupReminderTimer = window.setTimeout(showBackupReminderIfDue, BACKUP_REMINDER_DELAY_MS);
+              if (!isServer && !chatWindow) {
+                silentUpdateOfferTimer = window.setTimeout(() => {
+                  silentUpdateOfferTimer = offerSilentUpdates();
+                }, SILENT_UPDATE_OFFER_DELAY_MS);
+              }
             }
           } else {
             console.error('Persistent settings fetch failure; blocking main app entry', settingsError);
@@ -906,6 +952,7 @@
       if (hideTimer !== undefined) window.clearTimeout(hideTimer);
       if (handoffCheckTimer !== undefined) window.clearTimeout(handoffCheckTimer);
       if (backupReminderTimer !== undefined) window.clearTimeout(backupReminderTimer);
+      if (silentUpdateOfferTimer !== undefined) window.clearTimeout(silentUpdateOfferTimer);
       if (unlistenUpdateCheck) unlistenUpdateCheck();
       if (unlistenUpdateResume) unlistenUpdateResume();
       if (unlistenSettingsChanged) unlistenSettingsChanged();

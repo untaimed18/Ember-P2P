@@ -1159,6 +1159,9 @@ export interface AppSettings {
    *  is away, after a one-minute warning. Update checks themselves always run
    *  (at launch and hourly) and have no setting. */
   silent_update_enabled: boolean;
+  /** Backend-owned: the once-only offer of silent updates was answered (see
+   *  `answerSilentUpdateOffer`). */
+  silent_update_offered: boolean;
   /** Keep the installer each update was made with and share it over eD2K,
    *  from `<download folder>/Ember releases`. */
   share_ember_installer: boolean;

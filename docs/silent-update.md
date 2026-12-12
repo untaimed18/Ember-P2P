@@ -9,7 +9,11 @@ and a published release to confirm is in `docs/archived-plans/release-checklist-
 
 ## What the user gets
 
-One switch in **Settings → About**: **Silent updates**, off by default.
+One switch in **Settings → About**: **Silent updates**. It was off by default
+until 1.8.5; from then a new install has it on, with a switch for it in the
+setup wizard, and a profile from before is asked once, by a notice, rather than
+finding it on (`silent_update_offered`). A profile older than silent updates
+themselves (1.7.0 and earlier) is read as off and asked the same way.
 
 With it on, a new release is downloaded and verified in the background. Ember
 then waits until nothing is transferring and the user has not touched Ember for
