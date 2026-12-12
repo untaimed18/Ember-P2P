@@ -125,7 +125,7 @@ const _: () = assert!(MAX_CALLBACK_CLIENTS_PER_SUBNET >= MAX_CALLBACK_CLIENTS_PE
 /// forgotten and its searchers fall back to the park path. Bounded by memory:
 /// about 56 bytes a grant across [`MAX_CALLBACK_CLIENTS`] publishers is some
 /// 15 MiB at the worst a table can be filled to.
-const MAX_CALLBACK_FILES_PER_CLIENT: usize = 1024;
+pub(crate) const MAX_CALLBACK_FILES_PER_CLIENT: usize = 1024;
 /// `CALLBACK_REQ`s we will bounce per searcher per minute.
 const MAX_CALLBACK_FORWARDS_PER_SENDER: usize = 8;
 const MAX_CALLBACK_FORWARDS_IN_FLIGHT: usize = 32;
@@ -7664,6 +7664,74 @@ mod tests {
         assert_eq!(connect.dest_port, 4662);
         assert_eq!(connect.file_hash, file_hash);
         assert_eq!(connect.user_hash, Some([0x11u8; 16]));
+    }
+
+    /// A firewalled publisher spreads a large library over a few buddies, each
+    /// file's record naming the one that took its `PROXY_STORE`. Each buddy
+    /// bounces a searcher to us for its own files, and only those: one asked
+    /// about a file another relays never carried it.
+    #[test]
+    fn callbacks_reach_the_publisher_through_each_of_its_buddies() {
+        let mut publisher = dht(140);
+        let mut buddies = [dht(141), dht(142)];
+        let mut searcher = dht(143);
+        let pub_noise = publisher.local_noise_pub;
+        let pub_addr = addr(140, 4672);
+        let searcher_addr = SocketAddr::from(([8, 8, 8, 8], 4662));
+        let files = [[21u8; 16], [22u8; 16]];
+
+        for (at, buddy) in buddies.iter_mut().enumerate() {
+            let file_hash = files[at];
+            let contact = SourceContact {
+                callback_token: Some(publisher.callback_token(&file_hash)),
+                ..firewalled_for_buddy(140, &mut publisher, buddy, 3000)
+            };
+            let record = publisher.build_source_record(file_hash, [0u8; 32], 1, "fw.mkv", contact);
+            let (rid, proxy) =
+                publisher.build_proxy_store(record.keyword_hash, record.data.clone(), record.signature);
+            assert!(commit_inbound_proxy(buddy, &proxy, pub_addr, pub_noise, 3000));
+            publisher.note_proxy_store_sent(buddy.local_id(), rid, file_hash, Instant::now());
+            let ack = buddy.build_proxy_store_ack_frame(rid, record.keyword_hash);
+            let buddy_addr = addr(141 + at as u8, 4672);
+            assert!(publisher
+                .handle_message(&ack, buddy_addr, buddy.local_noise_pub, 3001)
+                .proxy_store_ack
+                .is_some());
+        }
+
+        for (at, buddy) in buddies.iter_mut().enumerate() {
+            let buddy_addr = addr(141 + at as u8, 4672);
+            let ask = |searcher: &mut EmberDht, publisher: &EmberDht, file_hash: [u8; 16]| {
+                searcher
+                    .build_callback_req(
+                        publisher.local_id(),
+                        file_hash,
+                        4662,
+                        0,
+                        [0x11u8; 16],
+                        publisher.callback_token(&file_hash),
+                    )
+                    .1
+            };
+            let own = ask(&mut searcher, &publisher, files[at]);
+            let on_buddy = buddy.handle_message(&own, searcher_addr, searcher.local_noise_pub, 3002);
+            let (dest, _noise, frame) = on_buddy
+                .callback_forward
+                .unwrap_or_else(|| panic!("buddy {at} bounces a searcher for its own file"));
+            assert_eq!(dest, pub_addr);
+            let connect = publisher
+                .handle_message(&frame, buddy_addr, buddy.local_noise_pub, 3003)
+                .callback_connect
+                .unwrap_or_else(|| panic!("the publisher answers buddy {at}'s bounce"));
+            assert_eq!(connect.file_hash, files[at]);
+
+            let other = ask(&mut searcher, &publisher, files[1 - at]);
+            let refused = buddy.handle_message(&other, searcher_addr, searcher.local_noise_pub, 3004);
+            assert!(
+                refused.callback_forward.is_none(),
+                "buddy {at} never carried the other buddy's file"
+            );
+        }
     }
 
     /// Being in `callback_clients` was once the whole test, so any peer holding

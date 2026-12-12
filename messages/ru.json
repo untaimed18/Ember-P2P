@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "Автор был в сети в последние несколько часов, но его файлы сейчас получить нельзя.",
   "ember_stat_buddy_endorse_asks": "Отправлено запросов buddy",
   "ember_stat_buddy_endorsements": "Согласившихся buddy",
+  "ember_stat_source_buddies": "Buddy, ретранслирующие сейчас",
   "feeds_item_other_feed": "Загружается для другой ленты, на которую вы подписаны, в её папку",
   "feeds_item_in_transfers_named": "{name}: {state}, показать в передачах",
   "feeds_item_retry_named": "Повторить {name}",

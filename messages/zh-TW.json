@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "其發布者在過去幾小時內在線上，但目前無法取得其檔案。",
   "ember_stat_buddy_endorse_asks": "已傳送的夥伴請求",
   "ember_stat_buddy_endorsements": "已同意的夥伴",
+  "ember_stat_source_buddies": "目前中繼的夥伴",
   "feeds_item_other_feed": "正在為你關注的另一個訂閱源下載，存放在其資料夾中",
   "feeds_item_in_transfers_named": "{name}：{state}，在傳輸中查看",
   "feeds_item_retry_named": "重試 {name}",

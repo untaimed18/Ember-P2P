@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "其发布者在过去几小时内在线，但目前无法获取其文件。",
   "ember_stat_buddy_endorse_asks": "已发送的伙伴请求",
   "ember_stat_buddy_endorsements": "已同意的伙伴",
+  "ember_stat_source_buddies": "当前中继的伙伴",
   "feeds_item_other_feed": "正在为你关注的另一个订阅源下载，保存在其文件夹中",
   "feeds_item_in_transfers_named": "{name}：{state}，在传输中查看",
   "feeds_item_retry_named": "重试 {name}",

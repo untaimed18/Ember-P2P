@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "Su publicador estuvo conectado en las últimas horas, pero ahora mismo no se pueden obtener sus archivos.",
   "ember_stat_buddy_endorse_asks": "Solicitudes de relé enviadas",
   "ember_stat_buddy_endorsements": "Relés que aceptaron",
+  "ember_stat_source_buddies": "Relés en uso ahora",
   "feeds_item_other_feed": "Se descarga para otro feed que sigues, en su carpeta",
   "feeds_item_in_transfers_named": "{name}: {state}, mostrar en Transferencias",
   "feeds_item_retry_named": "Reintentar {name}",

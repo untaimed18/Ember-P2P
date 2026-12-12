@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "Son éditeur était en ligne ces dernières heures, mais ses fichiers ne peuvent pas être récupérés pour le moment.",
   "ember_stat_buddy_endorse_asks": "Demandes de buddy envoyées",
   "ember_stat_buddy_endorsements": "Buddies ayant accepté",
+  "ember_stat_source_buddies": "Buddies relayant en ce moment",
   "feeds_item_other_feed": "Téléchargé pour un autre flux que vous suivez, dans son dossier",
   "feeds_item_in_transfers_named": "{name} : {state}, afficher dans Transferts",
   "feeds_item_retry_named": "Réessayer {name}",

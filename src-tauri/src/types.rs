@@ -1215,6 +1215,10 @@ pub struct EmberDiagnostics {
     /// our buddy.
     #[serde(default)]
     pub ember_dht_buddy_endorsements: u32,
+    /// Buddies our firewalled source records are named at now: one, or a few
+    /// for a library one cannot keep on.
+    #[serde(default)]
+    pub ember_dht_source_buddies: u32,
     /// Ember `CALLBACK_REQ` frames we sent (searcher → buddy).
     #[serde(default)]
     pub ember_dht_callback_sent: u32,

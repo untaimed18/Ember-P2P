@@ -1033,17 +1033,96 @@ pub(super) fn ember_keyword_files_left(deliverable: usize, source_records: usize
 
 /// Source files a tick can publish, tick after tick, out of `deliverable`
 /// records: the share sources keep while keywords wait — which for a library
-/// too large to keep whole is every tick — and through a buddy no more than it
-/// relays for one sender.
-pub(super) fn ember_source_sustained_per_tick(deliverable: usize, relayed: bool) -> usize {
+/// too large to keep whole is every tick — and through `buddies` buddies, when
+/// firewalled, no more than they relay for one sender between them.
+pub(super) fn ember_source_sustained_per_tick(deliverable: usize, buddies: usize) -> usize {
     let mut per_tick = ember_source_record_share(deliverable, 1).min(EMBER_SOURCE_PUBLISH_MAX_PER_TICK);
-    if relayed {
-        let relay_per_tick = ember::dht::engine::MAX_PROXY_FORWARDS_PER_SENDER
-            .saturating_mul(EMBER_MAINT_INTERVAL.as_secs() as usize)
-            / (ember::dht::engine::PROXY_FORWARD_WINDOW.as_secs() as usize).max(1);
-        per_tick = per_tick.min(relay_per_tick);
+    if buddies > 0 {
+        per_tick = per_tick.min(ember_buddy_relays_per_tick().saturating_mul(buddies));
     }
     per_tick.max(EMBER_SOURCE_PUBLISH_MIN_PER_TICK)
+}
+
+/// Records one buddy relays for us a publish tick: its per-sender allowance.
+fn ember_buddy_relays_per_tick() -> usize {
+    ember::dht::engine::MAX_PROXY_FORWARDS_PER_SENDER.saturating_mul(EMBER_MAINT_INTERVAL.as_secs() as usize)
+        / (ember::dht::engine::PROXY_FORWARD_WINDOW.as_secs() as usize).max(1)
+}
+
+/// Most buddies a firewalled publisher names at once. Two keep on what a
+/// reachable node at the default pace does; a third covers storers that
+/// advertise a faster one. Each is one more peer that relays for us and is
+/// pinged to keep our NAT open to it.
+pub(super) const EMBER_MAX_SOURCE_BUDDIES: usize = 3;
+
+/// Buddies a firewalled library of `publishable` files wants named: as many
+/// as keep it on whole and callable, one at the least. A buddy remembers
+/// callbacks for only the files we proxied through it most recently, far
+/// fewer than its allowance keeps on, so that is what decides.
+pub(super) fn ember_source_buddies_wanted(publishable: usize) -> usize {
+    let kept_on = ember_continuous_capacity(ember_buddy_relays_per_tick(), EMBER_SOURCE_RECORD_TTL);
+    let per_buddy = kept_on.clamp(1, ember::dht::engine::MAX_CALLBACK_FILES_PER_CLIENT);
+    publishable.div_ceil(per_buddy).clamp(1, EMBER_MAX_SOURCE_BUDDIES)
+}
+
+/// The buddy a firewalled source record names, as its trailer does: node,
+/// endpoint and key. A file is republished once its record's no longer
+/// matches one we name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EmberRecordBuddy {
+    node: ember::dht::EmberNodeId,
+    ip: Ipv4Addr,
+    udp_port: u16,
+    noise_pub: [u8; 32],
+}
+
+impl EmberRecordBuddy {
+    pub(super) fn named(contact: &ember::dht::EmberContact, buddy: &ember::dht::publish::SourceBuddy) -> Self {
+        EmberRecordBuddy { node: contact.node_id, ip: buddy.ip, udp_port: buddy.udp_port, noise_pub: buddy.noise_pub }
+    }
+}
+
+/// A named buddy a publish pass sends through, and how many more of its
+/// per-sender allowance the pass may spend.
+pub(super) struct EmberRelaySlot {
+    pub(super) contact: ember::dht::EmberContact,
+    pub(super) buddy: ember::dht::publish::SourceBuddy,
+    pub(super) left: usize,
+}
+
+/// The relay a file's record goes through: the one it names already, while
+/// that one has room and carries no more than its share of our files, else
+/// the one with room whose records name the fewest (`carried`, by relay). A
+/// buddy remembers callbacks for only so many of our files, so one that
+/// served alone for a while, as one does after every start, hands the excess
+/// to the others as it comes due rather than keeping what it will forget.
+pub(super) fn ember_pick_relay(
+    relays: &[EmberRelaySlot],
+    names: Option<&EmberRecordBuddy>,
+    carried: &[usize],
+) -> Option<usize> {
+    let has_room = |relay: &EmberRelaySlot| relay.left > 0;
+    let load = |at: usize| carried.get(at).copied().unwrap_or(0);
+    let share = carried.iter().sum::<usize>().div_ceil(relays.len().max(1));
+    let lightest = (0..relays.len()).filter(|&at| has_room(&relays[at])).min_by_key(|&at| load(at));
+    match ember_relay_named(relays, names).filter(|&at| has_room(&relays[at])) {
+        // Moved only to one lighter by more than the file itself, or two
+        // buddies carrying the same would trade files back and forth.
+        Some(own) if load(own) > share => match lightest {
+            Some(other) if load(other) + 1 < load(own) => Some(other),
+            _ => Some(own),
+        },
+        Some(own) => Some(own),
+        None => lightest,
+    }
+}
+
+/// Which of `relays` a record naming `names` names.
+pub(super) fn ember_relay_named(relays: &[EmberRelaySlot], names: Option<&EmberRecordBuddy>) -> Option<usize> {
+    let names = names?;
+    relays
+        .iter()
+        .position(|relay| EmberRecordBuddy::named(&relay.contact, &relay.buddy) == *names)
 }
 
 /// Keyword files a tick can publish, tick after tick, out of `deliverable`
@@ -2900,11 +2979,11 @@ const EMBER_BUDDY_KEEPALIVE: std::time::Duration = std::time::Duration::from_sec
 /// 30 s.
 const EMBER_BUDDY_KEEPALIVE_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Keep the path from our named buddy to us open; see [`EMBER_BUDDY_KEEPALIVE`].
+/// Keep the path from each named buddy to us open; see [`EMBER_BUDDY_KEEPALIVE`].
 pub(super) async fn keep_named_buddy_reachable(socket: &UdpSocket, state: &mut NetworkState) {
-    let Some(buddy) = state.ember_named_source_buddy else {
+    if state.ember_named_source_buddies.is_empty() {
         return;
-    };
+    }
     let now = std::time::Instant::now();
     if state
         .ember_buddy_keepalive_at
@@ -2914,14 +2993,16 @@ pub(super) async fn keep_named_buddy_reachable(socket: &UdpSocket, state: &mut N
     {
         return;
     }
-    let Some(contact) = state.ember_dht.contact_for(&buddy).cloned() else {
-        return;
-    };
-    if ember_addr_ip_verdict(state, contact.addr).refuses() {
-        return;
-    }
     state.ember_buddy_keepalive_at = Some(now);
-    super::channel_relay::ping_ember_udp_peer(socket, state, contact.addr, Some(&contact.noise_pub)).await;
+    for buddy in state.ember_named_source_buddies.clone() {
+        let Some(contact) = state.ember_dht.contact_for(&buddy).cloned() else {
+            continue;
+        };
+        if ember_addr_ip_verdict(state, contact.addr).refuses() {
+            continue;
+        }
+        super::channel_relay::ping_ember_udp_peer(socket, state, contact.addr, Some(&contact.noise_pub)).await;
+    }
 }
 
 /// A datagram from the rendezvous server can only reach us unsolicited — we
@@ -3213,6 +3294,7 @@ pub(super) fn retract_ember_publish(
         state.ember_publish_refusals.retain(|reference, _| reference.file_hash != *file_hash);
         state.ember_published_sources.remove(file_hash);
         state.ember_source_publish_at.remove(file_hash);
+        state.ember_record_buddies.remove(file_hash);
         state.ember_source_publish_unix.remove(file_hash);
         state.ember_keyword_publish_at.remove(file_hash);
         state.ember_keyword_publish_unix.remove(file_hash);
@@ -3261,6 +3343,22 @@ pub(super) fn settle_expired_proxy_ask(
     }
 }
 
+/// Let go of the `PROXY_STORE` asks still waiting on an ack whose record names
+/// a buddy `gone` picks, handing their files back to be published again.
+fn drop_ember_proxy_asks(state: &mut NetworkState, gone: impl Fn(&EmberRecordBuddy) -> bool) {
+    let asks: Vec<(ember::dht::EmberNodeId, u32)> = state
+        .ember_pending_proxy_overlay
+        .iter()
+        .filter(|(_, pending)| gone(&pending.names))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in asks {
+        if let Some(pending) = state.ember_pending_proxy_overlay.remove(&key) {
+            drop_ember_record_pending(state, pending.reference);
+        }
+    }
+}
+
 pub(super) fn prune_ember_pending_proxy_overlay(state: &mut NetworkState) {
     let now = std::time::Instant::now();
     let expired: Vec<(ember::dht::EmberNodeId, u32, EmberRecordRef, std::time::Instant)> = state
@@ -3302,6 +3400,8 @@ pub(super) async fn flush_ember_proxy_overlay_ack(
     state
         .ember_proxy_buddies
         .note_acked(buddy, std::time::Instant::now());
+    // Only now does the buddy hold what the record names it for.
+    state.ember_record_buddies.insert(pending.reference.file_hash, pending.names);
     let held = state.ember_dht.store_own_record(&pending.record);
     if !enqueue_ember_source_overlay(state, &pending.record, pending.reference, held) {
         drop_ember_record_pending(state, pending.reference);
@@ -3633,21 +3733,22 @@ pub(super) async fn maybe_publish_ember_sources(
     state.ember_storer_refusals.prune(std::time::Instant::now());
 
     let known_ipv4 = ember_known_ipv4(state);
-    // The HighID named in the trailer — and the only contact we PROXY_STORE.
+    // The HighIDs named in the trailers — and the only contacts we PROXY_STORE.
     let EmberBuddyChoice {
         candidates: buddy_candidates,
-        named: named_buddy,
+        named: named_buddies,
         reask: buddy_reask,
     } = if firewalled_like {
-        ember_source_buddy_choice(state)
+        let wanted = ember_source_buddies_wanted(state.ember_relayed_publishable);
+        ember_source_buddy_choice(state, wanted)
     } else {
         EmberBuddyChoice {
             candidates: Vec::new(),
-            named: None,
+            named: Vec::new(),
             reask: Vec::new(),
         }
     };
-    let waiting_buddy = firewalled_like && named_buddy.is_none();
+    let waiting_buddy = firewalled_like && named_buddies.is_empty();
     // Set before any of the returns below, which is what makes them truthful on
     // a cold start or an empty table: the /ember page reads all three false as
     // "Direct". With no routable IPv4 yet, firewalled seeders can't satisfy
@@ -3660,14 +3761,17 @@ pub(super) async fn maybe_publish_ember_sources(
         state.ember_diagnostics.ember_dht_udp_unreachable,
         state.ember_diagnostics.ember_dht_waiting_buddy,
         state.ember_diagnostics.ember_dht_firewalled_publishing,
-    ) = ember_reachability_flags(known_ipv4.is_some(), firewalled_like, named_buddy.is_some());
+    ) = ember_reachability_flags(known_ipv4.is_some(), firewalled_like, !named_buddies.is_empty());
     state.ember_diagnostics.ember_dht_reachability_known = true;
     // Nobody is our buddy while we wait for one, so nobody is kept reachable
-    // for. The records already out still name the last one, so the next buddy
-    // named makes them due again only if it is another, or moved.
+    // for. The records already out still name the last ones, so the next
+    // buddies named make them due again only where they are others, or moved.
     if waiting_buddy {
-        state.ember_named_source_buddy = None;
+        state.ember_named_source_buddies.clear();
+        // Nor is an ask still out to one let place a record naming it.
+        drop_ember_proxy_asks(state, |_| true);
     }
+    state.ember_diagnostics.ember_dht_source_buddies = named_buddies.len() as u32;
     // Whether source records can be placed, for the feeds' reach: not at all
     // with Ember off or no TCP port; left as it was while there is nobody to
     // place them with yet or uploads are halting, which pass.
@@ -3741,27 +3845,45 @@ pub(super) async fn maybe_publish_ember_sources(
 
     if firewalled_like {
         let now_ts = chrono::Utc::now().timestamp();
-        let named_id = named_buddy.as_ref().map(|(contact, _)| contact.node_id);
-        // A new buddy, including the one that replaces a buddy gone quiet:
-        // records naming the old one would send searchers to a peer that no
-        // longer relays for us until each came up for republish, up to two
-        // hours later. Making them all due lets the per-tick budget pace them.
+        // A buddy no longer named, including one replaced for going quiet:
+        // records naming it would send searchers to a peer that no longer
+        // relays for us until each came up for republish, up to two hours
+        // later. Making those due lets the per-tick budget pace them; files
+        // whose buddy is still named stay as they are.
         //
-        // The first buddy of a session too. It is not remembered across a
-        // restart, so the records restored with their stamps name last
-        // session's buddy, or, on a node that was reachable before, no buddy
-        // and a direct address nobody can dial.
-        if let Some((contact, buddy)) = named_buddy.as_ref() {
-            let named = (contact.node_id, buddy.ip, buddy.udp_port, buddy.noise_pub);
-            if state.ember_records_buddy != Some(named) {
+        // Every file at the session's first naming too. Buddies are not
+        // remembered across a restart, so the records restored with their
+        // stamps name last session's, or, on a node that was reachable
+        // before, no buddy and a direct address nobody can dial.
+        if !named_buddies.is_empty() {
+            let named: Vec<EmberRecordBuddy> = named_buddies
+                .iter()
+                .map(|(contact, buddy)| EmberRecordBuddy::named(contact, buddy))
+                .collect();
+            if !state.ember_relaying {
                 state.ember_source_publish_at.clear();
-                state.ember_records_buddy = Some(named);
+                state.ember_record_buddies.clear();
+                state.ember_relaying = true;
+            } else {
+                let gone: Vec<[u8; 16]> = state
+                    .ember_record_buddies
+                    .iter()
+                    .filter(|(_, buddy)| !named.contains(buddy))
+                    .map(|(file, _)| *file)
+                    .collect();
+                for file in gone {
+                    state.ember_record_buddies.remove(&file);
+                    state.ember_source_publish_at.remove(&file);
+                }
             }
+            // An ask still out to a buddy no longer named is let go, so a late
+            // ack cannot place a record naming it and stamp the file fresh.
+            drop_ember_proxy_asks(state, |names| !named.contains(names));
+            state.ember_named_source_buddies = named_buddies.iter().map(|(contact, _)| contact.node_id).collect();
         }
-        if named_id.is_some() {
-            state.ember_named_source_buddy = named_id;
-        }
-        if let Some((contact, _)) = named_buddy.as_ref() {
+        let now = std::time::Instant::now();
+        let mut ask_others = named_buddies.len() < ember_source_buddies_wanted(state.ember_relayed_publishable);
+        for (contact, _) in &named_buddies {
             let renew = state
                 .ember_dht
                 .buddy_endorsement(&contact.node_id, now_ts)
@@ -3774,23 +3896,29 @@ pub(super) async fn maybe_publish_ember_sources(
             // only while nobody was named, so one that kept endorsing but
             // never acked a PROXY_STORE (a full
             // publish table, a saturated uplink, a moved endpoint) stayed our
-            // buddy for good while nothing was placed. Ask the others for a
-            // replacement; the per-candidate pacing bounds this to one ask
-            // each every few minutes.
-            if state
-                .ember_proxy_buddies
-                .is_skipped(&contact.node_id, std::time::Instant::now())
-            {
-                ask_ember_buddy_endorsements(socket, state, &buddy_candidates).await;
-            }
+            // buddy for good while nothing was placed.
+            ask_others |= state.ember_proxy_buddies.is_skipped(&contact.node_id, now);
+        }
+        // For a replacement, or for the buddies a library too large for the
+        // ones named wants; the per-candidate pacing bounds this to one ask
+        // each every few minutes.
+        if ask_others && !waiting_buddy {
+            let others: Vec<ember::dht::EmberContact> = buddy_candidates
+                .iter()
+                .filter(|candidate| !named_buddies.iter().any(|(named, _)| named.node_id == candidate.node_id))
+                .cloned()
+                .collect();
+            ask_ember_buddy_endorsements(socket, state, &others).await;
         }
     } else {
-        state.ember_named_source_buddy = None;
-        if state.ember_records_buddy.take().is_some() {
+        state.ember_named_source_buddies.clear();
+        if std::mem::take(&mut state.ember_relaying) {
             // Reachable again: the records naming a buddy and flagged
             // firewalled would keep searchers on the relay until their
             // republish.
+            state.ember_record_buddies.clear();
             state.ember_source_publish_at.clear();
+            drop_ember_proxy_asks(state, |_| true);
         }
     }
 
@@ -3809,12 +3937,20 @@ pub(super) async fn maybe_publish_ember_sources(
     // of starving everything past the first `MAX_PER_TICK` entries. Only the
     // chosen few clone their name.
     let now = std::time::Instant::now();
-    // A firewalled file is one PROXY_STORE to the named buddy, which refuses
+    // A firewalled file is one PROXY_STORE to a named buddy, which refuses
     // whatever exceeds its per-sender allowance without an ack.
-    let proxy_allowance = match &named_buddy {
-        Some((buddy, _)) => state.ember_proxy_buddies.allowance(buddy.node_id, now),
-        None if firewalled_like => 0,
-        None => usize::MAX,
+    let mut relays: Vec<EmberRelaySlot> = named_buddies
+        .iter()
+        .map(|(contact, buddy)| EmberRelaySlot {
+            contact: contact.clone(),
+            buddy: *buddy,
+            left: state.ember_proxy_buddies.allowance(contact.node_id, now),
+        })
+        .collect();
+    let proxy_allowance = if firewalled_like {
+        relays.iter().map(|relay| relay.left).sum()
+    } else {
+        usize::MAX
     };
     // Feed lists: never in the index, so never keyword-published, but their
     // followers find them through source records alone. Chosen first, ahead
@@ -3823,8 +3959,10 @@ pub(super) async fn maybe_publish_ember_sources(
     // nobody could fetch the feed. A few a pass, so a hundred followed
     // feeds spread out; the stalest first, as the Library's are.
     const FEED_LISTS_PER_PASS: usize = 4;
+    let hidden = crate::sharing::feed_files::hidden_shares();
+    let list_hashes: HashSet<[u8; 16]> = hidden.iter().map(|(hash, _)| *hash).collect();
     let mut lists: Vec<(u64, [u8; 16], crate::sharing::feed_files::HiddenShare)> =
-        crate::sharing::feed_files::hidden_shares()
+        hidden
             .into_iter()
             .filter_map(|(hash, share)| {
                 ember_publish_staleness(
@@ -3885,10 +4023,19 @@ pub(super) async fn maybe_publish_ember_sources(
         let peers = ember_publishable_peer_count(state);
         let pace = ember_publish_pace(state);
         let deliverable = ember_deliverable_records_per_tick(peers, pace);
+        // What the library wants rather than how many are named this tick: a
+        // buddy missing for a minute must not cut the kept set, and with
+        // fewer named the allowance only slows the pass.
+        let buddies = if firewalled_like {
+            state.ember_relayed_publishable = candidates.len();
+            ember_source_buddies_wanted(candidates.len())
+        } else {
+            0
+        };
         let capacity = ember_steady_capacity(
             state.ember_kept_source_capacity,
             ember_continuous_capacity(
-                ember_source_sustained_per_tick(deliverable, firewalled_like),
+                ember_source_sustained_per_tick(deliverable, buddies),
                 EMBER_SOURCE_RECORD_TTL,
             ),
         );
@@ -3900,6 +4047,10 @@ pub(super) async fn maybe_publish_ember_sources(
             state.ember_publish_pass.left_out += before - ranked.len();
             publishable = kept.len();
         }
+        // A file no longer shared is none a buddy carries for us. One left out
+        // over capacity keeps its entry: its record is still out naming that
+        // buddy, and must fall due if the buddy goes while it is.
+        state.ember_record_buddies.retain(|file, _| seen.contains(file) || list_hashes.contains(file));
         ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         state.ember_publish_pass.due += ranked.len();
         let budget = ember_source_files_per_tick(publishable, ranked.len(), peers, pace)
@@ -3965,10 +4116,16 @@ pub(super) async fn maybe_publish_ember_sources(
         // records stay at their 41 bytes.
         quic_port: firewalled_like.then(|| advertised_quic_port(state)).flatten(),
     };
-    if let Some((_, buddy)) = &named_buddy {
-        contact.buddy = Some(*buddy);
+    if !relays.is_empty() {
         contact.user_hash = Some(state.user_hash);
     }
+    let mut carried: Vec<usize> = relays
+        .iter()
+        .map(|relay| {
+            let named = EmberRecordBuddy::named(&relay.contact, &relay.buddy);
+            state.ember_record_buddies.values().filter(|buddy| **buddy == named).count()
+        })
+        .collect();
 
     for (file_hash, file_size, file_name, ember_file_hash) in due {
         // Nothing is tracked or stamped for a file skipped here, so it stays
@@ -3989,8 +4146,29 @@ pub(super) async fn maybe_publish_ember_sources(
             continue;
         }
 
+        // The buddy its record names already, while that one has room: moving
+        // a file to another only to spend the same allowance there would make
+        // the old record's buddy the wrong one for nothing.
+        let relay = if relays.is_empty() {
+            None
+        } else {
+            let names = state.ember_record_buddies.get(&file_hash);
+            let Some(at) = ember_pick_relay(&relays, names, &carried) else {
+                break;
+            };
+            let had = ember_relay_named(&relays, names);
+            if had != Some(at) {
+                carried[at] += 1;
+                if let Some(had) = had {
+                    carried[had] -= 1;
+                }
+            }
+            relays[at].left -= 1;
+            Some(at)
+        };
         let mut file_contact = contact;
-        if file_contact.buddy.is_some() {
+        if let Some(at) = relay {
+            file_contact.buddy = Some(relays[at].buddy);
             file_contact.callback_token = Some(state.ember_dht.callback_token(&file_hash));
         }
         let record = state.ember_dht.build_source_record(
@@ -4009,7 +4187,8 @@ pub(super) async fn maybe_publish_ember_sources(
         // Overlay STORE names the buddy in the trailer. Hold it until that
         // buddy ACKs PROXY_STORE so FIND_VALUE cannot succeed while
         // callback_clients is still empty.
-        if let Some((buddy, _)) = &named_buddy {
+        if let Some(at) = relay {
+            let buddy = &relays[at].contact;
             if let Some(rid) = ask_ember_source_buddy(socket, state, &record, buddy).await {
                 if state.ember_pending_proxy_overlay.len() >= MAX_EMBER_PENDING_PROXY_OVERLAY {
                     if let Some(oldest) = state
@@ -4030,6 +4209,7 @@ pub(super) async fn maybe_publish_ember_sources(
                         record,
                         reference,
                         queued_at: std::time::Instant::now(),
+                        names: EmberRecordBuddy::named(buddy, &relays[at].buddy),
                     },
                 );
             }
@@ -4049,8 +4229,9 @@ pub(super) async fn maybe_publish_ember_sources(
 pub(super) struct EmberBuddyChoice {
     /// Contacts endorsement asks may go to, most recently seen first.
     pub(super) candidates: Vec<ember::dht::EmberContact>,
-    /// The buddy to name, with the trailer its endorsement makes.
-    pub(super) named: Option<(ember::dht::EmberContact, ember::dht::publish::SourceBuddy)>,
+    /// The buddies to name, each with the trailer its endorsement makes, the
+    /// longest-serving first.
+    pub(super) named: Vec<(ember::dht::EmberContact, ember::dht::publish::SourceBuddy)>,
     /// Candidates whose endorsement we stopped naming, to be asked for a new
     /// one at once.
     pub(super) reask: Vec<ember::dht::EmberContact>,
@@ -4084,7 +4265,7 @@ pub(super) fn ember_buddy_endorsement_is_stale(
 }
 
 /// Contacts a firewalled publisher may name as its buddy, most recently seen
-/// first, and the first of them holding a live endorsement for us.
+/// first, and up to `wanted` of them holding a live endorsement for us.
 ///
 /// A buddy that has let [`ember_publish::EMBER_BUDDY_SILENT_ROUNDS_BEFORE_SKIP`]
 /// rounds of asks in a row expire unanswered is left out of the candidates for
@@ -4097,7 +4278,7 @@ pub(super) fn ember_buddy_endorsement_is_stale(
 ///
 /// Banned peers and those the IP policy refuses are never candidates: every
 /// frame to them is dropped on the way out, and theirs on the way in.
-pub(super) fn ember_source_buddy_choice(state: &mut NetworkState) -> EmberBuddyChoice {
+pub(super) fn ember_source_buddy_choice(state: &mut NetworkState, wanted: usize) -> EmberBuddyChoice {
     let now_ts = chrono::Utc::now().timestamp();
     let now = std::time::Instant::now();
     state.ember_dht.prune_buddy_endorsements(now_ts);
@@ -4115,7 +4296,7 @@ pub(super) fn ember_source_buddy_choice(state: &mut NetworkState) -> EmberBuddyC
     }
     let local_id = state.ember_dht.local_id();
     c.retain(|x| {
-        ember_buddy_candidate(x, local_id, state.ember_named_source_buddy)
+        ember_buddy_candidate(x, local_id, &state.ember_named_source_buddies)
             && !ember_addr_ip_verdict(state, x.addr).refuses()
     });
     c.sort_by_key(|contact| std::cmp::Reverse(contact.last_seen));
@@ -4147,21 +4328,31 @@ pub(super) fn ember_source_buddy_choice(state: &mut NetworkState) -> EmberBuddyC
     let (live, skipped): (Vec<_>, Vec<_>) = c
         .into_iter()
         .partition(|x| !state.ember_proxy_buddies.is_skipped(&x.node_id, now));
-    let endorsed = |pool: &[ember::dht::EmberContact]| {
-        pool.iter().find_map(|contact| {
-            ember_named_source_buddy(state, contact, now_ts).map(|buddy| (contact.clone(), buddy))
-        })
+    let endorsed = |contact: &ember::dht::EmberContact| {
+        ember_named_source_buddy(state, contact, now_ts).map(|buddy| (contact.clone(), buddy))
     };
-    // The buddy already named stays named while it still qualifies. Picking
-    // the most recently heard endorsed contact afresh each tick changed the
-    // name whenever another one spoke, and every change makes the whole
-    // library's source records due again.
-    let current = state.ember_named_source_buddy.and_then(|id| {
-        live.iter()
-            .find(|contact| contact.node_id == id)
-            .and_then(|contact| endorsed(std::slice::from_ref(contact)))
-    });
-    let named = current.or_else(|| endorsed(&live)).or_else(|| endorsed(&skipped));
+    // The buddies already named stay named while they still qualify, in their
+    // order, more than `wanted` included: picking the most recently heard
+    // endorsed contacts afresh each tick changed the names whenever another
+    // one spoke, and every change makes the files naming the old one due
+    // again.
+    let mut named: Vec<_> = state
+        .ember_named_source_buddies
+        .iter()
+        .filter_map(|id| live.iter().find(|contact| contact.node_id == *id))
+        .filter_map(endorsed)
+        .collect();
+    for contact in &live {
+        if named.len() >= wanted {
+            break;
+        }
+        if !named.iter().any(|(held, _)| held.node_id == contact.node_id) {
+            named.extend(endorsed(contact));
+        }
+    }
+    if named.is_empty() {
+        named.extend(skipped.iter().find_map(endorsed));
+    }
     EmberBuddyChoice {
         candidates: live,
         named,
@@ -4171,16 +4362,16 @@ pub(super) fn ember_source_buddy_choice(state: &mut NetworkState) -> EmberBuddyC
 
 /// Whether `contact` may stand as our buddy.
 ///
-/// One unanswered query passes over a newcomer, but not the buddy already
+/// One unanswered query passes over a newcomer, but not a buddy already
 /// named: it keeps its place until it is about to be evicted. A single lost
 /// datagram used to name another endorsed contact, and a new name makes every
-/// firewalled source record due again.
+/// firewalled source record naming the old one due again.
 pub(super) fn ember_buddy_candidate(
     contact: &ember::dht::EmberContact,
     local_id: ember::dht::EmberNodeId,
-    named: Option<ember::dht::EmberNodeId>,
+    named: &[ember::dht::EmberNodeId],
 ) -> bool {
-    let tolerated = if named == Some(contact.node_id) {
+    let tolerated = if named.contains(&contact.node_id) {
         ember::dht::MAX_FAILED_QUERIES - 1
     } else {
         0

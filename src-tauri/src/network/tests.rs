@@ -2706,7 +2706,7 @@ fn the_named_buddy_survives_a_missed_query() {
         last_seen: 1_800_000_000,
         failed_queries,
     };
-    let named = Some(ember::dht::EmberNodeId([1; 16]));
+    let named: &[ember::dht::EmberNodeId] = &[ember::dht::EmberNodeId([1; 16])];
 
     assert!(ember_buddy_candidate(&contact(1, 0), local, named));
     assert!(ember_buddy_candidate(&contact(1, ember::dht::MAX_FAILED_QUERIES - 1), local, named));
@@ -2722,7 +2722,7 @@ fn the_named_buddy_survives_a_missed_query() {
     let mut unverified = contact(2, 0);
     unverified.last_seen = 0;
     assert!(!ember_buddy_candidate(&unverified, local, named));
-    assert!(!ember_buddy_candidate(&contact(0, 0), local, None), "never ourselves");
+    assert!(!ember_buddy_candidate(&contact(0, 0), local, &[]), "never ourselves");
 }
 
 /// Target lookups keep pace with the queue instead of a fixed two a minute.
@@ -4533,8 +4533,9 @@ fn publish_budgets_follow_the_pace_most_storers_advertise() {
 fn continuous_capacity_follows_the_sustained_rate_and_the_record_lifetime() {
     // At the default pace on a small overlay: half the minute's records for
     // sources, the other half for keywords at eight records a file.
-    assert_eq!(ember_source_sustained_per_tick(PACE, false), 48);
-    assert_eq!(ember_source_sustained_per_tick(PACE, true), 24, "the relay is the limit");
+    assert_eq!(ember_source_sustained_per_tick(PACE, 0), 48);
+    assert_eq!(ember_source_sustained_per_tick(PACE, 1), 24, "the relay is the limit");
+    assert_eq!(ember_source_sustained_per_tick(PACE, 2), 48, "two relays are not");
     assert_eq!(ember_keyword_sustained_per_tick(PACE), 6);
     assert_eq!(ember_continuous_capacity(48, EMBER_SOURCE_RECORD_TTL), 13_824);
     assert_eq!(ember_continuous_capacity(24, EMBER_SOURCE_RECORD_TTL), 6_912);
@@ -4542,13 +4543,78 @@ fn continuous_capacity_follows_the_sustained_rate_and_the_record_lifetime() {
 
     // Paced at what small-tier storers advertise.
     let looser = ember_deliverable_records_per_tick(K_EMBER_REPLICAS, 160);
-    assert_eq!(ember_source_sustained_per_tick(looser, false), 80);
+    assert_eq!(ember_source_sustained_per_tick(looser, 0), 80);
+    assert_eq!(ember_source_sustained_per_tick(looser, EMBER_MAX_SOURCE_BUDDIES), 72);
     assert_eq!(ember_keyword_sustained_per_tick(looser), 10);
 
     // Never past either pass's per-tick ceiling, however large the table.
     let huge = ember_deliverable_records_per_tick(ROOMY_TABLE * 100, 240);
-    assert_eq!(ember_source_sustained_per_tick(huge, false), EMBER_SOURCE_PUBLISH_MAX_PER_TICK);
+    assert_eq!(ember_source_sustained_per_tick(huge, 0), EMBER_SOURCE_PUBLISH_MAX_PER_TICK);
     assert_eq!(ember_keyword_sustained_per_tick(huge), EMBER_KEYWORD_PUBLISH_MAX_PER_TICK);
+}
+
+/// A firewalled library one buddy cannot keep callable is spread over a few:
+/// as many as keep it whole, never more than the ceiling. A buddy's callback
+/// memory, not its allowance, is what runs out first.
+#[test]
+fn a_firewalled_library_names_as_many_buddies_as_keep_it_callable() {
+    assert_eq!(ember_continuous_capacity(24, EMBER_SOURCE_RECORD_TTL), 6_912, "what one buddy's allowance keeps on");
+    let per_buddy = ember::dht::engine::MAX_CALLBACK_FILES_PER_CLIENT;
+    assert_eq!(ember_source_buddies_wanted(0), 1);
+    assert_eq!(ember_source_buddies_wanted(per_buddy), 1);
+    assert_eq!(ember_source_buddies_wanted(per_buddy + 1), 2);
+    assert_eq!(ember_source_buddies_wanted(per_buddy * 10), EMBER_MAX_SOURCE_BUDDIES);
+}
+
+/// A file goes through the buddy its record names already while that one
+/// has room, so republishing does not move it; a new one, or one whose
+/// buddy is full, through the buddy carrying the fewest of our files.
+#[test]
+fn a_file_keeps_its_buddy_while_that_one_has_room() {
+    let relay = |id: u8, left: usize| EmberRelaySlot {
+        contact: ember::dht::EmberContact {
+            node_id: ember::dht::EmberNodeId([id; 16]),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, id)), 4672),
+            noise_pub: [id; 32],
+            ed25519_pub: [id; 32],
+            last_seen: 1_800_000_000,
+            failed_queries: 0,
+        },
+        buddy: ember::dht::publish::SourceBuddy {
+            ip: Ipv4Addr::new(8, 8, 8, id),
+            udp_port: 4672,
+            noise_pub: [id; 32],
+            ed25519_pub: [id; 32],
+            endorsed_until: 1_800_100_000,
+            endorsement: [id; 64],
+        },
+        left,
+    };
+    let relays = [relay(1, 3), relay(2, 3)];
+    let names = |at: usize| EmberRecordBuddy::named(&relays[at].contact, &relays[at].buddy);
+    assert_eq!(ember_pick_relay(&relays, None, &[0, 0]), Some(0));
+    assert_eq!(ember_pick_relay(&relays, None, &[520, 480]), Some(1), "a new file goes where fewest are");
+    assert_eq!(ember_pick_relay(&relays, Some(&names(0)), &[500, 500]), Some(0), "an old one keeps its own");
+
+    let full = [relay(1, 3), relay(2, 0)];
+    assert_eq!(ember_pick_relay(&full, Some(&names(1)), &[480, 520]), Some(0), "and moves when it is full");
+    // One buddy alone for a while carries everything; once another is named,
+    // its files move as they come due until the two carry their shares.
+    assert_eq!(ember_pick_relay(&relays, Some(&names(0)), &[3_000, 0]), Some(1), "or carries more than its share");
+    assert_eq!(ember_pick_relay(&relays, Some(&names(0)), &[1_500, 1_500]), Some(0), "until it does not");
+    // Over its share but no lighter one with room: two buddies carrying the
+    // same do not trade files.
+    let three = [relay(1, 3), relay(2, 3), relay(3, 0)];
+    let on = |at: usize| EmberRecordBuddy::named(&three[at].contact, &three[at].buddy);
+    assert_eq!(ember_pick_relay(&three, Some(&on(1)), &[500, 500, 0]), Some(1));
+    assert_eq!(ember_pick_relay(&three, Some(&on(1)), &[500, 501, 0]), Some(1), "one fewer is not lighter");
+    assert_eq!(ember_pick_relay(&three, Some(&on(1)), &[499, 501, 0]), Some(0), "two fewer is");
+    let moved = EmberRecordBuddy::named(&relay(2, 3).contact, &ember::dht::publish::SourceBuddy {
+        ip: Ipv4Addr::new(8, 8, 4, 4),
+        ..relay(2, 3).buddy
+    });
+    assert_eq!(ember_pick_relay(&relays, Some(&moved), &[0, 1]), Some(0), "a buddy that moved is another");
+    assert_eq!(ember_pick_relay(&[relay(1, 0), relay(2, 0)], None, &[0, 0]), None);
 }
 
 /// Past capacity a fixed set is kept — the most requested, then the most

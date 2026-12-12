@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "O publicador esteve online nas últimas horas, mas os arquivos não podem ser obtidos agora.",
   "ember_stat_buddy_endorse_asks": "Pedidos de buddy enviados",
   "ember_stat_buddy_endorsements": "Buddies que aceitaram",
+  "ember_stat_source_buddies": "Buddies repassando agora",
   "feeds_item_other_feed": "Sendo baixado para outro feed que você segue, na pasta dele",
   "feeds_item_in_transfers_named": "{name}: {state}, mostrar em Transferências",
   "feeds_item_retry_named": "Tentar novamente {name}",

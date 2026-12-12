@@ -95,7 +95,7 @@ pub(in crate::network) async fn on_publish_tick(
                  behind handshake={} in {} frame(s), held over={}, dropped={}, re-armed={}, \
                  batches answered={} unanswered={} (unanswered of sent: own records {}, \
                  replicated whole {}, replicated on request {}; offers {}), \
-                 replication offered={} ({} wanted), \
+                 replication offered={} ({} wanted), buddies relaying={}, \
                  acked={} of {} total, failed={} of {} total",
                 pass.due,
                 pass.selected,
@@ -118,6 +118,7 @@ pub(in crate::network) async fn on_publish_tick(
                 pass.offers,
                 pass.offered,
                 pass.offer_wanted,
+                state.ember_named_source_buddies.len(),
                 // Every other field on this line is per-cycle
                 // (`ember_publish_pass` is reset just below), but
                 // these two counters are session totals, so a cycle

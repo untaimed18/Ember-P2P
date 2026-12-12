@@ -563,6 +563,7 @@ export interface EmberDiagnostics {
   ember_dht_buddy_endorse_asks?: number;
   /** Peers that agreed, each one we may name as our buddy. */
   ember_dht_buddy_endorsements?: number;
+  ember_dht_source_buddies?: number;
   /** Ember CALLBACK_REQ frames sent (searcher → buddy). */
   ember_dht_callback_sent?: number;
   /** CALLBACK_REQs bounced to a firewalled publisher. */

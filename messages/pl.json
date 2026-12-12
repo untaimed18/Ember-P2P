@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "Wydawca był online w ciągu ostatnich kilku godzin, ale jego plików nie da się teraz pobrać.",
   "ember_stat_buddy_endorse_asks": "Wysłane prośby o buddy",
   "ember_stat_buddy_endorsements": "Buddy, którzy się zgodzili",
+  "ember_stat_source_buddies": "Buddy przekazujący teraz",
   "feeds_item_other_feed": "Pobierany dla innego obserwowanego feedu, do jego folderu",
   "feeds_item_in_transfers_named": "{name}: {state}, pokaż w Transferach",
   "feeds_item_retry_named": "Ponów {name}",

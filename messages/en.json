@@ -4858,6 +4858,7 @@
   "feeds_discover_cannot_share_title": "Its publisher was online in the last few hours, but its files can't be fetched right now.",
   "ember_stat_buddy_endorse_asks": "Buddy requests sent",
   "ember_stat_buddy_endorsements": "Buddies that agreed",
+  "ember_stat_source_buddies": "Buddies relaying now",
   "feeds_item_other_feed": "Downloading for another feed you follow, into its folder",
   "feeds_item_in_transfers_named": "{name}: {state}, show in Transfers",
   "feeds_item_retry_named": "Retry {name}",
