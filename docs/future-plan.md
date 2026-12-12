@@ -234,30 +234,6 @@ makes faster replication unnecessary for now: the backlog should fall back to
   gone, where 20 lost none. *When:* the live unanswered share stays well under
   today's 5.4%, and with a guard that returns to 20 copies on its own when
   storers drop out. Not on an overlay this small while churn is this high.
-- **Skip per-key target lookups when our table already holds the network** —
-  built after 1.8.3. *Live, December 6* (the same node restarted on 1.8.3,
-  about 32 nodes, 36 contacts): its 266 files took about 30 minutes to publish,
-  waiting on lookups. "Lookups waiting" filled the 512-key queue and its oldest
-  reached the 10-minute limit, 5 to 28 files went out a minute, and the store
-  pace was about a third used. Only 10 to 18 of its 31 verified peers advertised
-  a budget, so it paced at 96. Publishes now stop waiting once the last 16
-  target lookups, all inside half an hour, found no node our table's closest
-  verified lacked and closer to the key than the farthest of them
-  (`EmberTableCoverage`). Not on `estimated_network_size`, which is
-  diagnostic-only and can be inflated by grinding keys near our id. Lookups
-  keep running at the background rate, so one that finds such a node — a
-  newcomer, or someone gaming the rule — brings the waits back. Key-epoch
-  records follow the same rule. "table is the network" on the heartbeat shows
-  it; the next cold start should show "lookups waiting" at zero once it holds,
-  and "Our stores refused: proximity" no higher than the 2,433 of about 45,000
-  sends measured with the waits.
-- **Several relays for a firewalled publisher.** Each relay takes 24 source
-  records a minute from one sender, which caps a firewalled library at about
-  6,900 files kept on. A record names one relay, but a relay keeps callback
-  state per publisher, so different files can name different relays. Reuse
-  `EmberProxyBuddyPacer`'s skip of relays that stop answering, so it falls
-  back to one. Check in `ember_sim` that callbacks reach the publisher through
-  each. *When:* any time; it only touches firewalled publishing.
 - **Source records without an address,** a separate release. Each file's
   record names only the publisher's identity and lasts a day, beside one
   short-lived address record per publisher: about a twelfth of today's source
@@ -324,9 +300,11 @@ with half the nodes on older builds), the overlay held in full each time.
   `add-linux-platforms.mjs` and the release policy following. Whether a 22.04
   build keeps the plain entry beside it, for `.deb` installs before 1.8.0 and
   systems older than 24.04, is the choice then; the two files would need
-  different names, since both are `Ember_<version>_amd64.deb` today. It has
-  to happen before GitHub retires its Ubuntu 22.04 runners, and until then
-  the release policy holds `build-linux-deb` to `ubuntu-22.04`.
+  different names, since both are `Ember_<version>_amd64.deb` today. GitHub
+  retires its Ubuntu 22.04 runners on April 17, 2027, so from 1.8.5 the `.deb`,
+  emberd and the Linux CI build in an `ubuntu:22.04` container on newer
+  runners, and the release policy holds `build-linux-deb` to that image: the
+  move can wait for the installs rather than for GitHub.
 - **Flatpak and Snap packages.** Both bring their own runtime (Flatpak a
   GNOME runtime with WebKitGTK, Snap `core24` with its `gnome` extension), so
   one build would run on any distribution with Flatpak or snapd whatever its
@@ -345,9 +323,11 @@ with half the nodes on older builds), the overlay held in full each time.
   with `emberd ctl`, uploads from the browser and browser notifications. 1.8.1
   adds *Save to this device* for feeds' files, attachments and files
   received in rooms, collections, eMule import from a typed folder, and
-  release sharing. Left, as listed under *Still to do* in
-  [headless.md](headless.md): a security review by a person who did not write
-  it. Then the desktop can offer the same web interface behind a switch, as
+  release sharing. 1.8.5 takes the fixes from a review of our own: restores
+  kept inside the folders the config allows, logins throttled across
+  addresses, Docker and reverse-proxy setups that say what is wrong. Left, as
+  listed under *Still to do* in [headless.md](headless.md): a security review
+  by a person who did not write it. Then the desktop can offer the same web interface behind a switch, as
   *Decisions* there describes. Its server-side host types also give tests of
   the network loop an event sink without Tauri's `test` feature (see *Split
   `NetworkState` per stack* below).
@@ -391,7 +371,12 @@ with half the nodes on older builds), the overlay held in full each time.
   server log (`server_log_*`, the reasons as `server_log_reason_*`), and
   emberd's eMule import notes and named Save button
   (`emule_import_*_outside_server`, `emule_import_read_folder`,
-  `server_save_named`).
+  `server_save_named`). For 1.8.5, Spanish was read in full against the
+  English, by machine, which fixed about 330 strings; also new by machine:
+  the interface size setting (`settings_interface_size_*`), the
+  silent-update offer and wizard switch
+  (`silent_update_offer_*`, `wizard_silent_update_*`), and the buddies
+  relaying row (`ember_stat_source_buddies`).
 
 ## Considered and dropped
 
