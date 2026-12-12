@@ -41,6 +41,7 @@
     type BrowseFilterRequest,
   } from '$lib/api/friends';
   import { startDownload } from '$lib/api/transfers';
+  import { openTransfersAfterDownload } from '$lib/openTransfers';
   import { formatEd2kLinks, getDownloadHistory } from '$lib/api/search';
   import { libraryHasHashes } from '$lib/api/sharing';
   import { transfers } from '$lib/stores/transfers';
@@ -844,6 +845,10 @@
       setSelection(new Set([...selectedHashes].filter((h) => !downloadedHashes.has(h))));
       if (failed > 0) {
         downloadError = m.browse_download_selected_failed({ failed, total: attempted });
+      } else if (!bulkStopRequested) {
+        // Not for one row's own button, nor after Stop: the listing is still
+        // being picked from, and leaving would lose it.
+        openTransfersAfterDownload(attempted);
       }
     } finally {
       if (gen === listenerGen) {

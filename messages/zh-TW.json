@@ -3277,6 +3277,8 @@
   "settings_max_file_size_hint": "Ember 不會新增大於此大小的下載。預設值 593 GiB 是 eD2K 協定所能描述的上限；eMule 本身只能處理最大 256 GiB 的檔案。",
   "settings_add_paused": "新增時暫停",
   "settings_add_paused_hint": "新下載新增後保持暫停，需手動繼續。",
+  "settings_open_transfers_on_download": "開始下載時開啟「傳輸」",
+  "settings_open_transfers_on_download_hint": "從搜尋、連結、下載紀錄、好友的檔案分享或好友檔案中的「下載所選」開始下載後，切換到「傳輸」頁面。Ember 自行開始的下載不會切換頁面。",
   "settings_completed_first": "已完成的下載顯示在最前",
   "settings_completed_first_hint": "將已完成和失敗的下載列在仍在進行的下載之上。「傳輸」頁面的「更多」選單中也有同一開關。",
   "settings_auto_remove": "自動移除已完成項",

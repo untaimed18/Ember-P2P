@@ -1734,6 +1734,12 @@ pub struct AppSettings {
     /// Add new downloads in paused state (eMule: addnewfilespaused)
     #[serde(default)]
     pub add_downloads_paused: bool,
+    /// Open the Transfers page when the user starts a download: from Search,
+    /// a link, the download history, a friend's offer, or "Download selected"
+    /// in a friend's files. Never for downloads Ember starts on its own.
+    /// Frontend-only, like the `popups_*` switches.
+    #[serde(default)]
+    pub open_transfers_on_download: bool,
     /// Automatically remove completed downloads from the list
     #[serde(default)]
     pub remove_finished_downloads: bool,
@@ -3271,6 +3277,7 @@ impl Default for AppSettings {
             max_connections: 500,
             max_connections_per_five_secs: 20,
             add_downloads_paused: false,
+            open_transfers_on_download: false,
             remove_finished_downloads: false,
             tag_completed_downloads: false,
             tag_shared_imports: false,

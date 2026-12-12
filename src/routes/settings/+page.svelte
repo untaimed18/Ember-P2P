@@ -4085,6 +4085,18 @@
                 ariaDescribedby="add-paused-hint"
               />
             </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="open-transfers-label" for="open-transfers-switch">{m.settings_open_transfers_on_download()}</label>
+                <span class="hint" id="open-transfers-hint">{m.settings_open_transfers_on_download_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="open-transfers-switch"
+                bind:checked={settings.open_transfers_on_download}
+                ariaLabelledby="open-transfers-label"
+                ariaDescribedby="open-transfers-hint"
+              />
+            </div>
             <!-- A view choice kept on this device rather than a saved setting;
                  the Transfers page's More menu sets the same one. -->
             <div class="field toggle-row">

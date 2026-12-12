@@ -3277,6 +3277,8 @@
   "settings_max_file_size_hint": "Ember no añade descargas más grandes que esto. El valor predeterminado, 593 GiB, es el máximo que puede describir el protocolo eD2K; eMule en sí solo maneja archivos de hasta 256 GiB.",
   "settings_add_paused": "Añadir descargas en pausa",
   "settings_add_paused_hint": "Las descargas nuevas comienzan pausadas hasta reanudarlas manualmente.",
+  "settings_open_transfers_on_download": "Abrir Transferencias al iniciar una descarga",
+  "settings_open_transfers_on_download_hint": "Cambia a la página Transferencias después de iniciar descargas desde la búsqueda, un enlace, el historial de descargas, una oferta de archivo de un amigo o «Descargar selección» en los archivos de un amigo. Las descargas que Ember inicia por su cuenta nunca cambian de página.",
   "settings_completed_first": "Mostrar primero las descargas completadas",
   "settings_completed_first_hint": "Muestra las descargas terminadas y fallidas encima de las que siguen en curso. El menú Más de la página Transferencias tiene el mismo interruptor.",
   "settings_auto_remove": "Eliminar automáticamente las completadas",

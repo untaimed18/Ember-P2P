@@ -3288,6 +3288,8 @@
   "settings_max_file_size_hint": "Ember won't add downloads bigger than this. The default, 593 GiB, is the most the eD2K protocol can describe; eMule itself handles files only up to 256 GiB.",
   "settings_add_paused": "Add downloads paused",
   "settings_add_paused_hint": "New downloads start paused until manually resumed.",
+  "settings_open_transfers_on_download": "Open Transfers when I start a download",
+  "settings_open_transfers_on_download_hint": "Switches to the Transfers page after you start downloads from Search, a link, the download history, a friend's file offer, or “Download selected” in a friend's files. Downloads Ember starts on its own never switch pages.",
   "settings_completed_first": "Show completed downloads first",
   "settings_completed_first_hint": "Lists finished and failed downloads above the ones still running. The More menu on the Transfers page has the same switch.",
   "settings_auto_remove": "Auto-remove completed",

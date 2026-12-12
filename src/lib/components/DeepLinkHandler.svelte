@@ -25,6 +25,7 @@
   import { get } from 'svelte/store';
   import { parseEd2kLink } from '$lib/api/search';
   import { startDownload } from '$lib/api/transfers';
+  import { openTransfersAfterDownload } from '$lib/openTransfers';
   import { addServer, connectToServer, downloadServerMet } from '$lib/api/server';
   import {
     ackPendingDeepLink,
@@ -214,6 +215,13 @@
   /** Files queued from the current batch dialog, announced in one toast once
    *  the batch is through rather than one toast each. */
   let batchQueued = 0;
+  /** Files queued by this pass over the waiting links, batched or not, for
+   *  one move to Transfers once it is through. */
+  let passQueued = 0;
+  /** This pass opened a page for another link (a friend to add, a room to
+   *  join, a collection): moving on to Transfers would close what it opened,
+   *  and that link is already acknowledged. */
+  let passNavigated = false;
 
   async function handlePayload(raw: string, pendingId: string, prepared?: Prepared): Promise<HandleResult> {
     const payload = raw.trim();
@@ -264,6 +272,7 @@
           // the confirmation dialog. `parseEd2kLink` does no sanitizing, and
           // toasts have no bidi isolation.
           const displayName = preview.name ?? info.name;
+          if (!res.already_queued) passQueued += 1;
           if (batched && !res.already_queued) batchQueued += 1;
           else {
             toastSuccess(
@@ -331,6 +340,7 @@
         const coll = await openPendingCollection(pendingId);
         if (destroyed) return 'defer';
         const presented = presentIncomingCollection(coll);
+        passNavigated = true;
         await deepLinkGoto('/library');
         // A cancelled navigation resolves `goto` rather than rejecting it, so a
         // page that blocks it (Settings' unsaved-changes guard) would leave us
@@ -352,16 +362,19 @@
           }));
         }
       } else if (preview.kind === 'channel') {
+        passNavigated = true;
         await deepLinkGoto(`/channels?join=${encodeURIComponent(payload)}`);
         if (get(page).url.pathname !== '/channels') {
           return 'defer';
         }
       } else if (preview.kind === 'friend') {
+        passNavigated = true;
         await deepLinkGoto(`/friends?add=${encodeURIComponent(payload)}`);
         if (get(page).url.pathname !== '/friends') {
           return 'defer';
         }
       } else if (preview.kind === 'feed') {
+        passNavigated = true;
         await deepLinkGoto(`/feeds?follow=${encodeURIComponent(preview.hash ?? payload)}`);
         if (get(page).url.pathname !== '/feeds') {
           return 'defer';
@@ -480,6 +493,8 @@
           if (p.decision !== undefined) batchDecisions.set(id, p);
         }
         batchQueued = 0;
+        passQueued = 0;
+        passNavigated = false;
         for (const link of links) {
           if (destroyed) break;
           const reviewingDeferred = link.id === reviewRequestedId;
@@ -520,6 +535,9 @@
           }));
         }
         batchQueued = 0;
+        if (!destroyed && !passNavigated) openTransfersAfterDownload(passQueued, deepLinkGoto);
+        passQueued = 0;
+        passNavigated = false;
       } while (rerun);
     } catch (e) {
       // A failed durable-list read must not leave the Review action latched

@@ -3277,6 +3277,8 @@
   "settings_max_file_size_hint": "Ember n’ajoute pas de téléchargements plus volumineux. La valeur par défaut, 593 GiB, est le maximum que le protocole eD2K peut décrire ; eMule lui-même ne gère que les fichiers jusqu’à 256 GiB.",
   "settings_add_paused": "Ajouter les téléchargements en pause",
   "settings_add_paused_hint": "Les nouveaux téléchargements démarrent en pause jusqu'à leur reprise manuelle.",
+  "settings_open_transfers_on_download": "Ouvrir Transferts quand je lance un téléchargement",
+  "settings_open_transfers_on_download_hint": "Affiche la page Transferts après le lancement de téléchargements depuis la recherche, un lien, l'historique des téléchargements, une proposition de fichier d'un ami ou « Télécharger la sélection » dans les fichiers d'un ami. Les téléchargements qu'Ember lance de lui-même ne changent jamais de page.",
   "settings_completed_first": "Afficher d’abord les téléchargements terminés",
   "settings_completed_first_hint": "Affiche les téléchargements terminés et échoués au-dessus de ceux encore en cours. Le menu Plus de la page Transferts a le même interrupteur.",
   "settings_auto_remove": "Retirer automatiquement les terminés",

@@ -1026,6 +1026,9 @@ export interface AppSettings {
    *  0 disables the gate. */
   max_connections_per_five_secs: number;
   add_downloads_paused: boolean;
+  /** Open the Transfers page when the user starts a download. See
+   *  `$lib/openTransfers`. */
+  open_transfers_on_download: boolean;
   remove_finished_downloads: boolean;
   /** Globally prioritize first/last part of every download for faster preview. */
   preview_priority_all: boolean;

@@ -20,6 +20,7 @@
   import { goto } from '$app/navigation';
   import type { Transfer } from '$lib/types';
   import { appSettings } from '$lib/stores/settings';
+  import { openTransfersAfterDownload } from '$lib/openTransfers';
   import {
     MAX_SEARCH_TABS,
     activeSearchTabId,
@@ -3617,6 +3618,7 @@
       } else {
         addToast('success', m.search_download_queued());
       }
+      openTransfersAfterDownload(res.already_queued ? 0 : 1);
     } catch (e: unknown) {
       console.error('Download failed:', e);
       const msg = translateError(e, m.browse_download_failed());
@@ -4424,6 +4426,8 @@
     let alreadyQueued = 0;
     const failures: string[] = [];
     const started: string[] = [];
+    // Rows that did not go, left ticked for another try.
+    const failedKeys = new Set<string>();
 
     // Fan out with bounded concurrency so the backend doesn't get hammered
     // with hundreds of simultaneous start_download calls on a big selection.
@@ -4443,6 +4447,7 @@
         }
         if (!result.file.hash?.trim()) {
           failed++;
+          failedKeys.add(resultKey(result));
           failures.push(`${displayName(result)}: ${m.error_transfers_invalid_file_hash()}`);
           continue;
         }
@@ -4480,6 +4485,7 @@
           }
         } catch (e) {
           failed++;
+          failedKeys.add(resultKey(result));
           const msg = translateError(e, m.search_bulk_download_failed());
           failures.push(`${displayName(result)}: ${msg}`);
         }
@@ -4495,6 +4501,11 @@
       if (category) await setStartedCategory(started, category);
     } finally {
       bulkDownloadPending = false;
+      // Queued, queued already or in the library: done with, so unticked.
+      // What failed stays ticked, ready for another go. A row ticked while
+      // the batch ran was not part of it and keeps its tick.
+      const handled = new Set(toDownload.map(resultKey).filter((k) => !failedKeys.has(k)));
+      if (handled.size > 0) checkedKeys = new Set([...checkedKeys].filter((k) => !handled.has(k)));
     }
 
     const parts: string[] = [];
@@ -4555,6 +4566,8 @@
     } else if (skippedLocal > 0) {
       addToast('info', m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
     }
+    // Not with failures: the rows still ticked here are the ones to retry.
+    if (failed === 0) openTransfersAfterDownload(queued);
   }
 
   let hasActiveFilters = $derived(

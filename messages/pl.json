@@ -3288,6 +3288,8 @@
   "settings_max_file_size_hint": "Ember nie doda pobierania większego niż ta wartość. Domyślna wartość, 593 GiB, to maksimum, jakie potrafi opisać protokół eD2K; sam eMule obsługuje pliki tylko do 256 GiB.",
   "settings_add_paused": "Dodawaj pobierania jako wstrzymane",
   "settings_add_paused_hint": "Nowe pobierania są wstrzymane, dopóki nie wznowisz ich ręcznie.",
+  "settings_open_transfers_on_download": "Otwieraj Transfery po rozpoczęciu pobierania",
+  "settings_open_transfers_on_download_hint": "Przełącza na stronę Transfery po rozpoczęciu pobierania z wyszukiwania, linku, historii pobierania, pliku zaproponowanego przez znajomego lub przyciskiem „Pobierz zaznaczone” w plikach znajomego. Pobierania, które Ember rozpoczyna sam, nigdy nie zmieniają strony.",
   "settings_completed_first": "Pokazuj najpierw ukończone pobierania",
   "settings_completed_first_hint": "Wyświetla ukończone i nieudane pobierania nad tymi, które wciąż trwają. Menu Więcej na stronie Transfery ma ten sam przełącznik.",
   "settings_auto_remove": "Automatycznie usuwaj ukończone",
