@@ -494,32 +494,30 @@ impl UpnpMappings {
     }
 
     /// Find the gateway and cache it. On failure the retry backoff advances.
-    /// Never while Ember is kept on one interface: igd-next opens its own
-    /// sockets, which `net_bind` cannot place.
     ///
     /// Searched for from every interface the router could be on at once, a
     /// router on the default route preferred, and from no address in
-    /// particular as before: a
-    /// search from no address leaves by whichever interface the system picks
-    /// for multicast, and on a computer with a virtual adapter that was often
-    /// one the router is not on, every time (issue #187).
+    /// particular as before: a search from no address leaves by whichever
+    /// interface the system picks for multicast, and on a computer with a
+    /// virtual adapter that was often one the router is not on, every time
+    /// (issue #187). While Ember is kept on one interface (an ordinary
+    /// adapter: on a VPN's UPnP does not run), from that interface only.
     #[allow(clippy::disallowed_methods)]
     async fn discover(&mut self) -> bool {
         use futures::StreamExt;
-        if crate::net_bind::is_configured() {
+        let Some(plan) = SearchPlan::now() else {
             return false;
-        }
-        let default_route = default_route_ipv4();
-        let from = crate::net_bind::router_search_addresses(default_route);
+        };
+        let from = plan.from.clone();
         // The router the default route leads to, or the one the system's own
         // pick finds, is the one peers reach us through. Another adapter's
         // router (a second network, a lab box behind a VM switch) is taken
         // only once neither found one: a mapping there forwards nothing, and
         // the stand-down it leads to keeps that gateway for the session.
-        let preferred = |ip: Ipv4Addr| ip.is_unspecified() || Some(ip) == default_route;
+        let preferred = |ip: Ipv4Addr| ip.is_unspecified() || Some(ip) == plan.preferred;
         let mut searches: futures::stream::FuturesUnordered<_> = from
             .iter()
-            .chain(std::iter::once(&Ipv4Addr::UNSPECIFIED))
+            .chain(plan.system_pick.then_some(&Ipv4Addr::UNSPECIFIED))
             .map(|&ip| async move {
                 let options = igd_next::SearchOptions {
                     bind_addr: SocketAddr::from((ip, 0)),
@@ -529,7 +527,8 @@ impl UpnpMappings {
                 (ip, igd_next::aio::tokio::search_gateway(options).await)
             })
             .collect();
-        let mut preferred_left = from.iter().filter(|&&ip| preferred(ip)).count() + 1;
+        let mut preferred_left =
+            from.iter().filter(|&&ip| preferred(ip)).count() + usize::from(plan.system_pick);
         let mut fallback = None;
         let mut gateway = None;
         while let Some((ip, found)) = searches.next().await {
@@ -582,7 +581,8 @@ impl UpnpMappings {
     /// Whether the interfaces a search would go out from are not the ones the
     /// last failed search tried.
     fn network_changed_since_last_search(&self) -> bool {
-        !self.searched_from.is_empty() && discovery_addresses() != self.searched_from
+        !self.searched_from.is_empty()
+            && SearchPlan::now().is_some_and(|plan| plan.from != self.searched_from)
     }
 
     /// Periodic maintenance, intended to be called every ~10 minutes:
@@ -856,16 +856,37 @@ fn local_ipv4(gateway_addr: SocketAddr) -> Option<Ipv4Addr> {
         .or_else(|| route_local_ipv4(SocketAddr::from(([8, 8, 8, 8], 80))))
 }
 
-/// The addresses gateway discovery searches from; see
-/// [`crate::net_bind::router_search_addresses`]. The route to a documentation
-/// address (TEST-NET-1) stands for the default route: connecting a UDP socket
-/// sends nothing.
-fn discovery_addresses() -> Vec<Ipv4Addr> {
-    crate::net_bind::router_search_addresses(default_route_ipv4())
+/// Where gateway discovery searches from.
+struct SearchPlan {
+    /// The addresses searched from; see
+    /// [`crate::net_bind::router_search_addresses`].
+    from: Vec<Ipv4Addr>,
+    /// The one whose router is taken over any other's.
+    preferred: Option<Ipv4Addr>,
+    /// Also search from no address in particular, as the system picks.
+    system_pick: bool,
 }
 
-fn default_route_ipv4() -> Option<Ipv4Addr> {
-    route_local_ipv4(SocketAddr::from(([192, 0, 2, 1], 9)))
+impl SearchPlan {
+    /// The plan for the binding now; none while the chosen interface is away.
+    /// The route to a documentation address (TEST-NET-1) stands for the
+    /// default route: connecting a UDP socket sends nothing.
+    fn now() -> Option<Self> {
+        match crate::net_bind::binding() {
+            crate::net_bind::Binding::Any => {
+                let default_route = route_local_ipv4(SocketAddr::from(([192, 0, 2, 1], 9)));
+                Some(SearchPlan {
+                    from: crate::net_bind::router_search_addresses(default_route),
+                    preferred: default_route,
+                    system_pick: true,
+                })
+            }
+            crate::net_bind::Binding::Bound(ip) => {
+                Some(SearchPlan { from: vec![ip], preferred: Some(ip), system_pick: false })
+            }
+            crate::net_bind::Binding::Unavailable => None,
+        }
+    }
 }
 
 /// `from` for the log, with the address the system would pick named as such.

@@ -521,7 +521,15 @@
     return choices;
   });
 
-  let interfaceChosen = $derived.by(() => Boolean(settings?.bind_interface));
+  /** The chosen interface is a VPN's, or not here to tell: UPnP does not run
+   *  then (`net_bind::chosen_is_vpn`). On an ordinary adapter it asks that
+   *  adapter's router. */
+  let vpnChosen = $derived.by(() => {
+    const chosen = settings?.bind_interface;
+    if (!chosen) return false;
+    const iface = networkInterfaces?.find((candidate) => candidate.id === chosen);
+    return !iface || iface.vpn;
+  });
 
   /** The chosen interface is not connected now, as last read. */
   let chosenInterfaceOffline = $derived.by(() => {
@@ -5049,17 +5057,17 @@
                 <span class="hint">{m.settings_udp_port_hint()}</span>
               </div>
             </div>
-            <div class="field toggle-row" class:is-disabled={interfaceChosen}>
+            <div class="field toggle-row" class:is-disabled={vpnChosen}>
               <div class="toggle-info">
                 <label class="toggle-title" id="upnp-label" for="upnp-switch">{m.settings_upnp_label()} {@render restartBadge('upnp_enabled', 'upnp-restart')}</label>
                 <span class="hint" id="upnp-hint">
-                  {interfaceChosen ? m.settings_upnp_off_for_interface() : m.settings_upnp_hint()}
+                  {vpnChosen ? m.settings_upnp_off_for_interface() : m.settings_upnp_hint()}
                 </span>
               </div>
               <ToggleSwitch
                 id="upnp-switch"
                 bind:checked={settings.upnp_enabled}
-                disabled={interfaceChosen}
+                disabled={vpnChosen}
                 ariaLabelledby="upnp-label"
                 ariaDescribedby="upnp-restart upnp-hint"
               />
@@ -5104,7 +5112,7 @@
                 <span id="bind-interface-note" class="hint hint-warning">
                   {m.settings_bind_interface_offline({ name: settings.bind_interface_name || settings.bind_interface })}
                 </span>
-              {:else if interfaceChosen}
+              {:else if vpnChosen}
                 <span id="bind-interface-note" class="hint">{m.settings_bind_interface_limits()}</span>
               {/if}
             </div>

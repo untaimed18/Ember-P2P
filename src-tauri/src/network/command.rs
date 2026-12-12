@@ -28,7 +28,7 @@ use crate::commands::errors::coded;
 /// the reconcile will write into a record. Draining the rest too is what keeps
 /// a handoff for a file whose record already matched from staying resident
 /// forever.
-fn drain_fresh_part_hashes(
+pub(super) fn drain_fresh_part_hashes(
     fresh: &mut HashMap<[u8; 16], Vec<[u8; 16]>>,
     index_hashes: &HashSet<[u8; 16]>,
     wanted: &HashSet<[u8; 16]>,
@@ -44,6 +44,160 @@ fn drain_fresh_part_hashes(
         false
     });
     kept
+}
+
+/// Whether index row `f` (hash `fh`) has to be written into known.met: its
+/// record is missing or describes the file as it was, or the row is
+/// restricted to friends where the record is not.
+pub(super) fn known_record_drifted(known_files: &KnownFileList, fh: &[u8; 16], f: &FileInfo) -> bool {
+    // Refresh-on-drift fix: if a record already exists for this hash but its
+    // `file_path` or `modified_at` no longer match what we just discovered on
+    // disk, rewrite the record with the current values. See
+    // `KnownFileList::record_needs_refresh` for the full rationale — short
+    // version, this breaks the "permanent rehash loop" that surfaces whenever
+    // an external process touches a shared file's metadata. A row restricted
+    // by a pending intent alone (a save known.met declined) is written through
+    // the same way.
+    known_files.record_needs_refresh(
+        fh,
+        &f.path,
+        f.size,
+        f.modified_at,
+        &f.name,
+        &f.aich_hash,
+        &f.ember_file_hash,
+    ) || (f.friends_only && known_files.find_by_hash(fh).is_some_and(|r| !r.friends_only))
+}
+
+/// Write index row `f` (hash `fh`) into known.met, keeping what the existing
+/// record knows that the row does not: the all-time counters, the share flag,
+/// the publish times, the media probe. Part hashes come from `fresh` (the
+/// hashing pass's byproduct) when the record has none. `denied` is an unshare
+/// decided by this reconcile.
+pub(super) fn write_known_record(
+    known_files: &mut KnownFileList,
+    fh: [u8; 16],
+    f: &FileInfo,
+    fresh: &mut HashMap<[u8; 16], Vec<[u8; 16]>>,
+    denied: bool,
+) {
+    use crate::storage::known_files::KnownFileRecord;
+    // Preserve cumulative counters from the existing record (uploaded bytes /
+    // request totals shouldn't reset just because mtime drifted).
+    let existing = known_files.find_by_hash(&fh).cloned();
+    let (att, atr, ata, prio, lps, is_shared, sources) = match &existing {
+        Some(r) => (
+            r.all_time_transferred.max(f.bytes_transferred),
+            r.all_time_requested.max(f.requests),
+            r.all_time_accepted.max(f.accepted),
+            r.upload_priority,
+            r.last_publish_src,
+            // Preserve the persisted share flag across a metadata-drift
+            // refresh — a user's unshare/share toggle goes through
+            // `SetFileShared`, not this path, so this rewrite must never
+            // silently flip it back.
+            r.is_shared,
+            // Preserve the last-known Peers count too — a metadata-drift
+            // refresh has nothing to do with source availability, so it must
+            // not reset the count back to 0. The periodic source-count sync is
+            // the only place that should ever change this value.
+            r.complete_sources,
+        ),
+        // Brand-new record: seed both from the file's current live state (its
+        // priority may already reflect a shared-folder default; a file can
+        // only be unshared here if it was toggled off before its very first
+        // known.met record existed).
+        None => (
+            f.bytes_transferred,
+            f.requests,
+            f.accepted,
+            crate::storage::known_files::priority_str_to_u8(&f.priority),
+            0,
+            f.shared,
+            f.complete_sources,
+        ),
+    };
+    let is_shared = !denied && crate::storage::share_intent::effective_shared(&fh, is_shared);
+    let mut part_hashes = existing
+        .as_ref()
+        .map(|r| r.part_hashes.clone())
+        .unwrap_or_default();
+    if part_hashes.len() != ed2k::hash::ed2k_known_met_part_hash_count(f.size) {
+        // Prefer the part hashes already produced as a byproduct of the
+        // initial ED2K+AICH combined hash pass (`hash_file_combined_cancellable`,
+        // stashed by the hashing task into `fresh_part_hashes`) over re-reading
+        // the whole file from disk a second time. Every never-before-known file
+        // used to take the fallback branch below on its first
+        // SharedFilesChanged, so on a fresh share of a large library this loop
+        // ran a full re-hash for many files in a row — sequentially, on the
+        // network event loop task — which is what starved KAD UDP/timers/IPC
+        // snapshots (contacts, search activity) for the whole hashing pass.
+        // spawn_blocking alone didn't fix that: it only keeps the disk I/O off
+        // the async worker threads, not off *this* task.
+        if let Some(cached) = fresh.remove(&fh) {
+            part_hashes = cached;
+        } else {
+            // Do not await a full-file re-hash on the network task — that
+            // starved KAD/IPC for large libraries. Empty part hashes here are
+            // filled on the next combined hash pass.
+            debug!(
+                "Deferring part-hash re-read for {}; using empty until next hash pass",
+                f.path
+            );
+            part_hashes = Vec::new();
+        }
+    }
+    known_files.add_or_update(KnownFileRecord {
+        file_hash: fh,
+        part_hashes,
+        file_name: f.name.clone(),
+        file_size: f.size,
+        file_path: f.path.clone(),
+        aich_hash: if !f.aich_hash.is_empty() {
+            f.aich_hash.clone()
+        } else {
+            existing
+                .as_ref()
+                .map(|r| r.aich_hash.clone())
+                .unwrap_or_default()
+        },
+        ember_file_hash: if !f.ember_file_hash.is_empty() {
+            f.ember_file_hash.clone()
+        } else {
+            existing
+                .as_ref()
+                .map(|r| r.ember_file_hash.clone())
+                .unwrap_or_default()
+        },
+        modified_at: f.modified_at,
+        all_time_transferred: att,
+        all_time_requested: atr,
+        all_time_accepted: ata,
+        upload_priority: prio,
+        last_publish_src: lps,
+        last_shared: chrono::Utc::now().timestamp() as u32,
+        is_shared,
+        // Fail closed. A rediscovered or rehashed file arrives with
+        // `friends_only = false` straight from `discover_file`, and letting
+        // that win would quietly republish content the user had restricted.
+        // Lifting a restriction goes through `SetFilesFriendsOnly`, which
+        // clears the record before any reconcile runs, so an intentional
+        // unrestrict is unaffected.
+        friends_only: f.friends_only || existing.as_ref().is_some_and(|r| r.friends_only),
+        complete_sources: sources,
+        last_ember_source_publish: existing
+            .as_ref()
+            .map(|r| r.last_ember_source_publish)
+            .unwrap_or(0),
+        last_ember_keyword_publish: existing
+            .as_ref()
+            .map(|r| r.last_ember_keyword_publish)
+            .unwrap_or(0),
+        // A rehash does not change the bytes' media, so carry the probe result
+        // rather than making the publisher read the file again.
+        media: existing.as_ref().and_then(|r| r.media.clone()),
+        media_scanned: existing.as_ref().is_some_and(|r| r.media_scanned),
+    });
 }
 
 /// Transfer ids whose `.part` existed at the last probe, for the reconcile's
@@ -5623,27 +5777,7 @@ async fn handle_command_inner(
                     if !f.shared && known_files.find_by_hash(&fh).is_none() {
                         independent_denies.push((fh, false));
                     }
-                    // Refresh-on-drift fix: if a record already exists for
-                    // this hash but its `file_path` or `modified_at` no longer
-                    // match what we just discovered on disk, rewrite the
-                    // record with the current values. See
-                    // `KnownFileList::record_needs_refresh` for the full
-                    // rationale — short version, this breaks the "permanent
-                    // rehash loop" that surfaces whenever an external process
-                    // touches a shared file's metadata.
-                    // A row restricted by a pending intent alone (a save
-                    // known.met declined) is written through the same way.
-                    if known_files.record_needs_refresh(
-                        &fh,
-                        &f.path,
-                        f.size,
-                        f.modified_at,
-                        &f.name,
-                        &f.aich_hash,
-                        &f.ember_file_hash,
-                    ) || (f.friends_only
-                        && known_files.find_by_hash(&fh).is_some_and(|r| !r.friends_only))
-                    {
+                    if known_record_drifted(known_files, &fh, f) {
                         drifted.push((fh, f.clone()));
                     }
                 }
@@ -5670,134 +5804,7 @@ async fn handle_command_inner(
             };
             for (fh, f) in &drifted {
                 let fh = *fh;
-                use crate::storage::known_files::KnownFileRecord;
-                // Preserve cumulative counters from the existing record
-                // (uploaded bytes / request totals shouldn't reset just
-                // because mtime drifted).
-                let existing = known_files.find_by_hash(&fh).cloned();
-                let (att, atr, ata, prio, lps, is_shared, sources) = match &existing {
-                    Some(r) => (
-                        r.all_time_transferred.max(f.bytes_transferred),
-                        r.all_time_requested.max(f.requests),
-                        r.all_time_accepted.max(f.accepted),
-                        r.upload_priority,
-                        r.last_publish_src,
-                        // Preserve the persisted share flag across a
-                        // metadata-drift refresh — a user's unshare/share
-                        // toggle goes through `SetFileShared`, not this path,
-                        // so this rewrite must never silently flip it back.
-                        r.is_shared,
-                        // Preserve the last-known Peers count too — a
-                        // metadata-drift refresh has nothing to do with source
-                        // availability, so it must not reset the count back to
-                        // 0. The periodic source-count sync is the only place
-                        // that should ever change this value.
-                        r.complete_sources,
-                    ),
-                    // Brand-new record: seed both from the file's current live
-                    // state (its priority may already reflect a shared-folder
-                    // default; a file can only be unshared here if it was
-                    // toggled off before its very first known.met record
-                    // existed).
-                    None => (
-                        f.bytes_transferred,
-                        f.requests,
-                        f.accepted,
-                        crate::storage::known_files::priority_str_to_u8(&f.priority),
-                        0,
-                        f.shared,
-                        f.complete_sources,
-                    ),
-                };
-                let is_shared = !denied_now.contains(&fh)
-                    && crate::storage::share_intent::effective_shared(&fh, is_shared);
-                let mut part_hashes = existing
-                    .as_ref()
-                    .map(|r| r.part_hashes.clone())
-                    .unwrap_or_default();
-                if part_hashes.len() != ed2k::hash::ed2k_known_met_part_hash_count(f.size) {
-                    // Prefer the part hashes already produced as a byproduct
-                    // of the initial ED2K+AICH combined hash pass
-                    // (`hash_file_combined_cancellable`, stashed by the
-                    // hashing task into `fresh_part_hashes`) over re-reading
-                    // the whole file from disk a second time. Every
-                    // never-before-known file used to take the fallback branch
-                    // below on its first SharedFilesChanged, so on a fresh
-                    // share of a large library this loop ran a full re-hash
-                    // for many files in a row — sequentially, on this same
-                    // network event loop task — which is what starved KAD
-                    // UDP/timers/IPC snapshots (contacts, search activity) for
-                    // the whole hashing pass. spawn_blocking alone didn't fix
-                    // that: it only keeps the disk I/O off the async worker
-                    // threads, not off *this* task.
-                    if let Some(cached) = fresh_for_drifted.remove(&fh) {
-                        part_hashes = cached;
-                    } else {
-                        // Do not await a full-file re-hash on the network task
-                        // — that starved KAD/IPC for large libraries. Empty
-                        // part hashes here are filled on the next combined
-                        // hash pass.
-                        debug!(
-                            "Deferring part-hash re-read for {}; using empty until next hash pass",
-                            f.path
-                        );
-                        part_hashes = Vec::new();
-                    }
-                }
-                known_files.add_or_update(KnownFileRecord {
-                    file_hash: fh,
-                    part_hashes,
-                    file_name: f.name.clone(),
-                    file_size: f.size,
-                    file_path: f.path.clone(),
-                    aich_hash: if !f.aich_hash.is_empty() {
-                        f.aich_hash.clone()
-                    } else {
-                        existing
-                            .as_ref()
-                            .map(|r| r.aich_hash.clone())
-                            .unwrap_or_default()
-                    },
-                    ember_file_hash: if !f.ember_file_hash.is_empty() {
-                        f.ember_file_hash.clone()
-                    } else {
-                        existing
-                            .as_ref()
-                            .map(|r| r.ember_file_hash.clone())
-                            .unwrap_or_default()
-                    },
-                    modified_at: f.modified_at,
-                    all_time_transferred: att,
-                    all_time_requested: atr,
-                    all_time_accepted: ata,
-                    upload_priority: prio,
-                    last_publish_src: lps,
-                    last_shared: chrono::Utc::now().timestamp() as u32,
-                    is_shared,
-                    // Fail closed. A rediscovered or rehashed file arrives
-                    // with `friends_only = false` straight from
-                    // `discover_file`, and letting that win would quietly
-                    // republish content the user had restricted. Lifting a
-                    // restriction goes through `SetFilesFriendsOnly`, which
-                    // clears the record before any reconcile runs, so an
-                    // intentional unrestrict is unaffected.
-                    friends_only: f.friends_only
-                        || existing.as_ref().is_some_and(|r| r.friends_only),
-                    complete_sources: sources,
-                    last_ember_source_publish: existing
-                        .as_ref()
-                        .map(|r| r.last_ember_source_publish)
-                        .unwrap_or(0),
-                    last_ember_keyword_publish: existing
-                        .as_ref()
-                        .map(|r| r.last_ember_keyword_publish)
-                        .unwrap_or(0),
-                    // A rehash does not change the bytes' media, so carry the
-                    // probe result rather than making the publisher read the
-                    // file again.
-                    media: existing.as_ref().and_then(|r| r.media.clone()),
-                    media_scanned: existing.as_ref().is_some_and(|r| r.media_scanned),
-                });
+                write_known_record(known_files, fh, f, &mut fresh_for_drifted, denied_now.contains(&fh));
                 // Real BLAKE3 just landed (or was refreshed) — drop publish
                 // timers so the next tick advertises the digest instead of
                 // waiting out a zeros publish.

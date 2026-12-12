@@ -126,8 +126,8 @@ pub struct Signals {
     pub upnp_enabled: bool,
     pub upnp_mapped: bool,
     pub upnp_stood_down: bool,
-    /// Every connection is kept on one chosen network interface, so UPnP
-    /// does not run and the router cannot be asked to forward.
+    /// Every connection is kept on a chosen VPN interface, so UPnP does not
+    /// run and the router cannot be asked to forward.
     pub bound_interface: bool,
     /// Internet traffic leaves through a VPN's adapter, which the router's
     /// UPnP cannot open ports on; the VPN's own port forwarding is what can.

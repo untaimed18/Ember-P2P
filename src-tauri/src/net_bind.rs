@@ -322,6 +322,16 @@ fn list_raw() -> Vec<RawInterface> {
     imp::list()
 }
 
+/// Whether the interface Ember is kept on is a VPN's, or cannot be found to
+/// tell. A router can forward ports for an ordinary adapter it serves, but not
+/// for traffic that leaves by a VPN, so UPnP runs only for the former.
+pub fn chosen_is_vpn() -> bool {
+    let Some(id) = STATE.read().chosen.as_ref().map(|chosen| chosen.id.clone()) else {
+        return false;
+    };
+    list_raw().iter().find(|iface| iface.id == id).is_none_or(looks_like_vpn)
+}
+
 /// The addresses a search for this network's router should go out from: one
 /// for each interface that is up with an address connections can leave from,
 /// the one `default_route` leaves by first and VPNs last.

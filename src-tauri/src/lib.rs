@@ -258,7 +258,7 @@ pub(crate) fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
     Menu::with_items(manager, &items)
 }
 
-async fn reconcile_shared_files(network_tx: &mpsc::Sender<network::NetworkCommand>) -> bool {
+async fn reconcile_shared_files(network_tx: &mpsc::Sender<network::NetworkCommand>) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     if tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -267,12 +267,13 @@ async fn reconcile_shared_files(network_tx: &mpsc::Sender<network::NetworkComman
     .await
     .is_err()
     {
-        return false;
+        return Err("the network task is not taking commands".to_string());
     }
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(15), rx).await,
-        Ok(Ok(Ok(())))
-    )
+    match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => Err("the network task dropped the request".to_string()),
+        Err(_) => Err("the network task did not answer".to_string()),
+    }
 }
 
 /// Ceiling on the whole graceful teardown. Must exceed the network task's
@@ -2627,12 +2628,16 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
 
         drop(scan_guard);
         startup_cancel_flags.write().await.remove("__startup__");
-        if !reconcile_shared_files(&net_tx).await {
-            // The network holds it until then (`start_network`).
-            if net_bind::binding() == net_bind::Binding::Unavailable {
+        let reconciled = reconcile_shared_files(&net_tx).await;
+        if let Err(error) = &reconciled {
+            // The network saves what was hashed and applies the rest once it
+            // is online (`start_network`).
+            if error == network::RECONCILED_BEFORE_START {
+                tracing::info!("Startup shared-file reconciliation: {error}");
+            } else if net_bind::binding() == net_bind::Binding::Unavailable {
                 tracing::info!("Startup shared-file reconciliation runs once the chosen network interface is connected");
             } else {
-                tracing::warn!("Startup shared-file reconciliation failed");
+                tracing::warn!("Startup shared-file reconciliation failed: {error}");
             }
         } else if !was_cancelled {
             // known.met now owns everything hashed this pass — sweep

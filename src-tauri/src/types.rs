@@ -750,8 +750,9 @@ pub struct NetworkStats {
     pub session_udp_port: u16,
     #[serde(default)]
     pub session_upnp_enabled: bool,
-    /// This session keeps every connection on one chosen network interface,
-    /// so UPnP does not run whatever `session_upnp_enabled` says.
+    /// This session keeps every connection on a chosen network interface that
+    /// is a VPN's, so UPnP does not run whatever `session_upnp_enabled` says.
+    /// Kept on an ordinary adapter, UPnP runs from it and this is false.
     #[serde(default)]
     pub interface_bound: bool,
     /// The ports peers are told to dial (`advertised_tcp_port` and
