@@ -25,6 +25,10 @@ vi.mock('$lib/stores/toast', () => {
   };
   return { ...scoped, removeToast: vi.fn(), toastsFor: () => scoped };
 });
+const muted = vi.hoisted(() => new Set<string>());
+vi.mock('$lib/mutedNotices', () => ({
+  showMutableNotice: (notice: string, show: () => number) => (muted.has(notice) ? -1 : show()),
+}));
 
 import * as m from '$lib/paraglide/messages';
 import { addToast, removeToast, toastSuccess } from '$lib/stores/toast';
@@ -151,5 +155,20 @@ describe('a mapping that stood down', () => {
     upnp(true);
     upnp(false);
     expect(addToast).toHaveBeenCalledWith('warning', m.upnp_alert_lost({ tcp: 4662, udp: 4672 }), 0);
+  });
+});
+
+describe('a UPnP warning the user hid', () => {
+  afterEach(() => muted.clear());
+
+  it('stays hidden, and nobody hears it was restored', () => {
+    muted.add('upnp_failed');
+    upnp(false);
+    vi.advanceTimersByTime(UPNP_WARNING_GRACE_MS);
+    upnp(true);
+    upnp(false);
+    expect(addToast).not.toHaveBeenCalled();
+    upnp(true);
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 });

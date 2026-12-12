@@ -5595,6 +5595,7 @@
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
         highlight={$highlightMatches ? debouncedQuery : ''}
+        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing}
       />
     {/if}
 

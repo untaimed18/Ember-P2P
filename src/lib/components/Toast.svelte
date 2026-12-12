@@ -146,8 +146,21 @@
       </span>
       <!-- Re-created on a repeat, so the live region announces it again and
            the count pulses: the same failure twice must not look like one. -->
+      <div class="toast-text">
+        {#key toast.repeats}
+          <span class="toast-msg" id="toast-msg-{toast.id}">{toast.message}</span>
+        {/key}
+        {#if toast.mute}
+          {@const mute = toast.mute}
+          <button
+            type="button"
+            class="toast-mute"
+            aria-describedby="toast-msg-{toast.id}"
+            onclick={() => afterRemoving(() => { mute(); removeToast(toast.id); })}
+          >{m.toast_dont_show_again()}</button>
+        {/if}
+      </div>
       {#key toast.repeats}
-        <span class="toast-msg" id="toast-msg-{toast.id}">{toast.message}</span>
         {#if toast.repeats}
           <span class="toast-repeat">×{toast.repeats + 1}</span>
         {/if}
@@ -261,7 +274,26 @@
   }
   /* Backend error strings carry hashes and full Windows paths; without
      min-width:0 a flex item won't shrink below its min-content width. */
-  .toast-msg { flex: 1; min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
+  .toast-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+  }
+  .toast-msg { line-height: 1.4; overflow-wrap: anywhere; }
+  .toast-mute {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--text-muted);
+    font-size: var(--font-size-sm);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .toast-mute:hover { color: var(--text-primary); }
   .toast-repeat {
     flex-shrink: 0;
     padding: 1px 7px;

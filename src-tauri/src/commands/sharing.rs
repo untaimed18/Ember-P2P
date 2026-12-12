@@ -2455,6 +2455,47 @@ async fn reconcile_shared_files_best_effort(
     }
 }
 
+/// Hands what a hashing pass has finished to known.met as it goes, as the
+/// startup pass does, for the network task's periodic save to write. A folder
+/// added or reloaded used to reach known.met only when its whole pass ended,
+/// so a pass cut short by a crash, a power cut or a frozen desktop being
+/// killed started over from nothing (issue #183).
+///
+/// Sent off the hashing loop, one at a time: while the network waits to go
+/// online it holds the ack until a timeout, and the pass must not wait with it.
+struct HashCheckpoint {
+    since: usize,
+    at: std::time::Instant,
+    sending: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HashCheckpoint {
+    const FILES: usize = 500;
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn new() -> Self {
+        HashCheckpoint { since: 0, at: std::time::Instant::now(), sending: None }
+    }
+
+    fn note_hashed(&mut self, network_tx: &tokio::sync::mpsc::Sender<NetworkCommand>) {
+        self.since += 1;
+        if self.since < Self::FILES && self.at.elapsed() < Self::EVERY {
+            return;
+        }
+        if self.sending.as_ref().is_some_and(|sending| !sending.is_finished()) {
+            return;
+        }
+        self.since = 0;
+        self.at = std::time::Instant::now();
+        let network_tx = network_tx.clone();
+        self.sending = Some(tokio::spawn(async move {
+            if let Err(error) = reconcile_shared_files(&network_tx).await {
+                tracing::debug!("Hashing checkpoint not taken yet: {error}");
+            }
+        }));
+    }
+}
+
 pub(crate) fn fresh_part_hash_key(hash: &str) -> Option<[u8; 16]> {
     let bytes = hex::decode(hash).ok()?;
     if bytes.len() != 16 {
@@ -5830,6 +5871,7 @@ pub(crate) async fn add_shared_folder_approved(
         let mut last_cache_refresh = std::time::Instant::now();
         let mut hash_progress = HashProgressEmitter::new(&files_to_hash);
         let mut was_cancelled = false;
+        let mut checkpoint = HashCheckpoint::new();
 
         // One read at a time per device, more only where that device reported
         // no seek penalty; see `sharing::disk`.
@@ -5938,6 +5980,7 @@ pub(crate) async fn add_shared_folder_approved(
 
                     if !cancel_flag.load(Ordering::Relaxed) && still_shared {
                         hashed_count += 1;
+                        checkpoint.note_hashed(&network_tx);
                     }
                     if !cancel_flag.load(Ordering::Relaxed)
                         && still_shared
@@ -7190,7 +7233,7 @@ pub async fn get_shared_files_if_changed(
 }
 
 /// Count and total byte size of files the user is *actively sharing*
-/// (the `shared` flag is set). Distinct from the total number of files
+/// (the `shared` flag is set, and hashed). Distinct from the total number of files
 /// indexed in the library (which includes unshared files). Returns a
 /// compact summary so the always-mounted status bar can show
 /// "Files Shared N (size)" without shipping the whole `Vec<FileInfo>`
@@ -7208,7 +7251,11 @@ pub async fn get_shared_file_count(
     let cached = state.cached_shared_files.read().await;
     let mut count = 0usize;
     let mut total_bytes = 0u64;
-    for f in cached.iter().filter(|f| f.shared) {
+    // A row still waiting to be hashed is not shared yet: nobody can ask for
+    // a file without its hash. Counting it made the status bar disagree with
+    // every network's count for as long as hashing ran, and for good when a
+    // file stalled.
+    for f in cached.iter().filter(|f| f.shared && !f.hash.is_empty()) {
         count += 1;
         total_bytes = total_bytes.saturating_add(f.size);
     }
@@ -9436,6 +9483,7 @@ async fn reload_shared_files_page(
         let mut last_cache_refresh = std::time::Instant::now();
         let mut hash_progress = HashProgressEmitter::new(&files_to_hash);
         let mut was_cancelled = false;
+        let mut checkpoint = HashCheckpoint::new();
 
         // One read at a time per device, more only where that device reported
         // no seek penalty; see `sharing::disk`.
@@ -9537,6 +9585,7 @@ async fn reload_shared_files_page(
 
                     if !cancel_flag.load(Ordering::Relaxed) && still_shared {
                         hashed_count += 1;
+                        checkpoint.note_hashed(&network_tx);
                     }
                     if !cancel_flag.load(Ordering::Relaxed)
                         && still_shared

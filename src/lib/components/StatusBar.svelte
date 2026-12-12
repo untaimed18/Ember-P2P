@@ -9,6 +9,7 @@
   import { formatBytes, formatNumber, formatLiveSpeed } from '$lib/utils';
   import { addActionToast, addToast } from '$lib/stores/toast';
   import { initialDoctorOffer, runDoctorOffer } from '$lib/connectionDoctorOffer';
+  import { showMutableNotice } from '$lib/mutedNotices';
   import { emberJoinTimedOut } from '$lib/stores/emberJoin';
   import { isUploadCounterPhase } from '$lib/sharedFileStats';
   import { plural } from '$lib/plural';
@@ -141,15 +142,17 @@
   // keeps its own timer for the ten minutes.
   const doctorOffer = { current: initialDoctorOffer };
   $effect(() =>
-    runDoctorOffer(doctorOffer, hardToReach, () =>
-      addActionToast(
-        'info',
-        m.doctor_offer(),
-        { label: m.doctor_statusbar_label(), run: () => openPage('/settings?section=network#connection-check') },
-        () => {},
-        15_000,
-      ),
-    ),
+    runDoctorOffer(doctorOffer, hardToReach, () => {
+      showMutableNotice('doctor_offer', () =>
+        addActionToast(
+          'info',
+          m.doctor_offer(),
+          { label: m.doctor_statusbar_label(), run: () => openPage('/settings?section=network#connection-check') },
+          () => {},
+          15_000,
+        ),
+      );
+    }),
   );
 
   function ed2kTitle(status: string, id: 'low' | 'high' | null): string {

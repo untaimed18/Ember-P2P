@@ -180,8 +180,9 @@ mod background {
 /// Four rather than "one per core": the pass is a mix of reading and hashing,
 /// so the useful ceiling is set by the drive's queue depth long before the
 /// CPU's core count, and every extra worker is another 1 MiB buffer and another
-/// file held open. Bounded by `available_parallelism` below, so a dual-core
-/// machine does not run four.
+/// file held open. Bounded by half of `available_parallelism` below, which
+/// counts hyperthreads: four hashes on a two-core laptop left its desktop
+/// nothing (issue #182).
 const SOLID_STATE_HASH_CONCURRENCY: usize = 4;
 
 /// Ceiling on reads in flight across every device at once.
@@ -229,6 +230,24 @@ pub fn describe_device(path: &Path) -> Option<DeviceInfo> {
         .unwrap_or_else(|e| e.into_inner())
         .insert(volume, answer.clone());
     answer
+}
+
+/// The turn to walk a folder on `path`'s device: lock it for the walk. Folders
+/// on one disk are walked one after another, folders on different disks at
+/// once. The startup scan walked every shared folder at the same moment, and
+/// several on one disk seeking against each other made the whole desktop wait
+/// on that disk (issue #182). An unknown device shares one turn with every
+/// other unknown, as it shares one read budget.
+pub fn walk_turn(path: &Path) -> std::sync::Arc<Mutex<()>> {
+    static TURNS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = describe_device(path).map_or_else(|| "unknown".to_string(), |device| device.key);
+    TURNS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone()
 }
 
 /// Reads in progress that the library scheduler did not start, per device.
@@ -344,7 +363,7 @@ fn concurrency_for(seeks: Option<bool>) -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    SOLID_STATE_HASH_CONCURRENCY.min(cores).max(1)
+    SOLID_STATE_HASH_CONCURRENCY.min(cores / 2).max(1)
 }
 
 /// The volume `path` sits on, as a key the platform query below understands.
@@ -613,7 +632,7 @@ mod tests {
             let n = concurrency_for(seeks);
             assert!(n >= 1, "a device must always be readable one at a time");
             assert!(n <= SOLID_STATE_HASH_CONCURRENCY);
-            assert!(n <= cores, "never more workers than cores");
+            assert!(n <= (cores / 2).max(1), "half the threads are left to everything else");
         }
         if let Some(info) = describe_device(&std::env::temp_dir()) {
             assert!(info.concurrency >= 1 && info.concurrency <= MAX_TOTAL_HASH_CONCURRENCY);

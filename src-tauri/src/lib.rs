@@ -374,6 +374,15 @@ pub(crate) async fn run_graceful_shutdown(
         );
     }
 
+    // What the scans hashed since their last checkpoint, into known.met before
+    // the final save writes it: that save keeps only records the network task
+    // already holds, and a file hashed in the last half-minute was not one yet
+    // (issue #183). Bounded, as the network task may not be taking commands.
+    const RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+    if tokio::time::timeout(RECONCILE_GRACE, reconcile_shared_files(&state.network_tx)).await.is_err() {
+        tracing::warn!("Shutdown: files hashed in the last moments may be hashed again next launch");
+    }
+
     // While the manager still holds the session's order: the network
     // shutdown below stops the running downloads. Once, as a second pass
     // runs after that and would save what it left.
@@ -1834,6 +1843,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                         match FileIndexer::refuse_unapproved_root(&f) {
                             Some(refused) => (true, false, refused),
                             None => {
+                                let turn = sharing::disk::walk_turn(std::path::Path::new(&f));
+                                let _walking = turn.lock().unwrap_or_else(|e| e.into_inner());
                                 let result = FileIndexer::discover_directory_page_in(
                                     &f,
                                     cursor.as_deref(),
@@ -2477,10 +2488,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                             || last_known_met_persist.elapsed()
                                 >= std::time::Duration::from_secs(30)
                         {
-                            if reconcile_shared_files(&net_tx).await {
-                                last_known_met_persist = std::time::Instant::now();
-                                hashed_since_persist = 0;
-                            }
+                            // Waited out again even when it failed: the network
+                            // holds the ack while it waits to go online, and
+                            // asking after every file made each one wait too.
+                            let _ = reconcile_shared_files(&net_tx).await;
+                            last_known_met_persist = std::time::Instant::now();
+                            hashed_since_persist = 0;
                         }
                     }
                     commands::sharing::release_in_flight_hash(&file.path, hash_claim);

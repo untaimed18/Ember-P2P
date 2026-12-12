@@ -83,6 +83,7 @@ ember_macros::command_table! {
     commands::chat_attachments::retry_chat_attachment,
     commands::settings::set_friend_overrides,
     commands::settings::set_friend_status,
+    commands::settings::set_notice_muted,
     commands::chat_attachments::list_chat_attachments,
     #[desktop] commands::chat_attachments::open_chat_attachment,
     #[desktop] commands::chat_attachments::open_chat_files_folder,

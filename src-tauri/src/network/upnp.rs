@@ -146,6 +146,10 @@ pub struct UpnpMappings {
     /// Consecutive passes that found the WAN address disagreeing with the
     /// address peers see; [`STAND_DOWN_AFTER_PASSES`] of them stand down.
     wan_disagreements: u32,
+    /// The addresses the last failed discovery searched from. Others since,
+    /// an adapter up or down or a new network, end the backoff: the search
+    /// that failed says nothing about them.
+    searched_from: Vec<Ipv4Addr>,
 }
 
 /// The gateway's WAN address while it forwards every Ember port, else zero.
@@ -178,6 +182,7 @@ impl UpnpMappings {
             external_ip: None,
             stood_down: false,
             wan_disagreements: 0,
+            searched_from: Vec::new(),
         }
     }
 
@@ -491,28 +496,78 @@ impl UpnpMappings {
     /// Find the gateway and cache it. On failure the retry backoff advances.
     /// Never while Ember is kept on one interface: igd-next opens its own
     /// sockets, which `net_bind` cannot place.
+    ///
+    /// Searched for from every interface the router could be on at once, a
+    /// router on the default route preferred, and from no address in
+    /// particular as before: a
+    /// search from no address leaves by whichever interface the system picks
+    /// for multicast, and on a computer with a virtual adapter that was often
+    /// one the router is not on, every time (issue #187).
     #[allow(clippy::disallowed_methods)]
     async fn discover(&mut self) -> bool {
+        use futures::StreamExt;
         if crate::net_bind::is_configured() {
             return false;
         }
-        let options = igd_next::SearchOptions {
-            timeout: Some(DISCOVERY_TIMEOUT),
-            ..Default::default()
-        };
-        let gateway = match igd_next::aio::tokio::search_gateway(options).await {
-            Ok(gw) => {
-                info!("UPnP gateway found: {}", gw.addr);
-                gw
+        let default_route = default_route_ipv4();
+        let from = crate::net_bind::router_search_addresses(default_route);
+        // The router the default route leads to, or the one the system's own
+        // pick finds, is the one peers reach us through. Another adapter's
+        // router (a second network, a lab box behind a VM switch) is taken
+        // only once neither found one: a mapping there forwards nothing, and
+        // the stand-down it leads to keeps that gateway for the session.
+        let preferred = |ip: Ipv4Addr| ip.is_unspecified() || Some(ip) == default_route;
+        let mut searches: futures::stream::FuturesUnordered<_> = from
+            .iter()
+            .chain(std::iter::once(&Ipv4Addr::UNSPECIFIED))
+            .map(|&ip| async move {
+                let options = igd_next::SearchOptions {
+                    bind_addr: SocketAddr::from((ip, 0)),
+                    timeout: Some(DISCOVERY_TIMEOUT),
+                    ..Default::default()
+                };
+                (ip, igd_next::aio::tokio::search_gateway(options).await)
+            })
+            .collect();
+        let mut preferred_left = from.iter().filter(|&&ip| preferred(ip)).count() + 1;
+        let mut fallback = None;
+        let mut gateway = None;
+        while let Some((ip, found)) = searches.next().await {
+            if preferred(ip) {
+                preferred_left -= 1;
             }
-            Err(e) => {
-                debug!("UPnP gateway discovery failed: {e}");
-                self.note_discovery_failure();
-                return false;
+            match found {
+                Ok(gw) if preferred(ip) => {
+                    gateway = Some((ip, gw));
+                    break;
+                }
+                Ok(gw) => {
+                    if fallback.is_none() {
+                        fallback = Some((ip, gw));
+                    }
+                }
+                Err(e) => debug!("UPnP gateway search from {ip} found nothing: {e}"),
             }
+            if preferred_left == 0 && fallback.is_some() {
+                break;
+            }
+        }
+        let gateway = gateway.or(fallback);
+        let Some((ip, gateway)) = gateway else {
+            self.note_discovery_failure();
+            self.searched_from = from;
+            info!(
+                "UPnP: no router answered a search from {} within {}s; trying again in {} min, or sooner if the network changes",
+                describe_search_addresses(&self.searched_from),
+                DISCOVERY_TIMEOUT.as_secs(),
+                discovery_backoff_mins(self.discovery_failures),
+            );
+            return false;
         };
+        info!("UPnP gateway found: {} (searched from {})", gateway.addr, describe_search_addresses(&[ip]));
         self.discovery_failures = 0;
         self.next_discovery_at = None;
+        self.searched_from.clear();
         self.gateway = Some(gateway);
         self.revision = self.revision.saturating_add(1);
         true
@@ -522,6 +577,12 @@ impl UpnpMappings {
         self.discovery_failures = self.discovery_failures.saturating_add(1);
         let mins = discovery_backoff_mins(self.discovery_failures);
         self.next_discovery_at = Some(Instant::now() + Duration::from_secs(mins * 60));
+    }
+
+    /// Whether the interfaces a search would go out from are not the ones the
+    /// last failed search tried.
+    fn network_changed_since_last_search(&self) -> bool {
+        !self.searched_from.is_empty() && discovery_addresses() != self.searched_from
     }
 
     /// Periodic maintenance, intended to be called every ~10 minutes:
@@ -537,7 +598,7 @@ impl UpnpMappings {
     /// Returns whether the TCP or KAD UDP mapping is currently in place.
     pub async fn maintain(&mut self, seen_ip: Option<Ipv4Addr>) -> bool {
         if self.gateway.is_none() {
-            if self.next_discovery_at.is_some_and(|t| Instant::now() < t) {
+            if self.next_discovery_at.is_some_and(|t| Instant::now() < t) && !self.network_changed_since_last_search() {
                 return false;
             }
             if !self.stood_down {
@@ -793,6 +854,29 @@ fn discovery_backoff_mins(failures: u32) -> u64 {
 fn local_ipv4(gateway_addr: SocketAddr) -> Option<Ipv4Addr> {
     route_local_ipv4(gateway_addr)
         .or_else(|| route_local_ipv4(SocketAddr::from(([8, 8, 8, 8], 80))))
+}
+
+/// The addresses gateway discovery searches from; see
+/// [`crate::net_bind::router_search_addresses`]. The route to a documentation
+/// address (TEST-NET-1) stands for the default route: connecting a UDP socket
+/// sends nothing.
+fn discovery_addresses() -> Vec<Ipv4Addr> {
+    crate::net_bind::router_search_addresses(default_route_ipv4())
+}
+
+fn default_route_ipv4() -> Option<Ipv4Addr> {
+    route_local_ipv4(SocketAddr::from(([192, 0, 2, 1], 9)))
+}
+
+/// `from` for the log, with the address the system would pick named as such.
+fn describe_search_addresses(from: &[Ipv4Addr]) -> String {
+    if from.is_empty() {
+        return "the system's default interface".to_string();
+    }
+    from.iter()
+        .map(|ip| if ip.is_unspecified() { "the system's default interface".to_string() } else { ip.to_string() })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn route_local_ipv4(target: SocketAddr) -> Option<Ipv4Addr> {

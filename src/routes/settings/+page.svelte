@@ -10,6 +10,7 @@
     importWebServicesFile,
     getExampleWebService,
     openReleaseNotes,
+    setNoticeMuted,
     SETTINGS_CHANGED_EVENT,
     type LaunchSettings,
     type UpdateSettingsResult,
@@ -174,6 +175,8 @@
   } from '$lib/stores/updater';
   import { silentUpdate, silentUpdateResume } from '$lib/stores/silentUpdate';
   import { toastError } from '$lib/stores/toast';
+  import { mutedNotices, noticeLabel } from '$lib/mutedNotices';
+  import { getEmberDiagnostics } from '$lib/api/ember';
   import { networkStats } from '$lib/stores/network';
   import { isShortcutLetter } from '$lib/shortcutKey';
   import { isServer } from '$lib/runtime';
@@ -1689,6 +1692,7 @@
   // `friend_overrides` is saved only from a friend's settings dialog, and
   // `close_to_tray_behavior` also by "Remember my choice" in the close dialog,
   // and `silent_update_enabled` by the once-only notice offering it.
+  // `muted_notices` by "Don't show again" on a warning.
   const QUICK_LIMIT_KEYS = [
     'alt_speed_enabled',
     'max_upload_speed',
@@ -1699,6 +1703,7 @@
     'friend_overrides',
     'close_to_tray_behavior',
     'silent_update_enabled',
+    'muted_notices',
   ] as const;
 
   /** The tray, the status bar, a friend's settings dialog or the close dialog
@@ -2768,6 +2773,49 @@
     { id: 'feeds', key: 'popups_feeds', label: m.nav_feeds, icon: 'feeds' },
     { id: 'network', key: 'popups_network', label: m.nav_group_networks, icon: 'kad' },
   ] as const;
+
+  /** What relaying for other peers is carrying, read while the Networks
+   *  section is open and relaying is on. */
+  let relayStats = $state<{ active: number; max: number; bytes: number } | null>(null);
+  $effect(() => {
+    if (activeSection !== 'network' || !settings?.relay_for_peers) return;
+    let stopped = false;
+    const read = () => {
+      if (document.visibilityState !== 'visible') return;
+      getEmberDiagnostics()
+        .then((d) => {
+          if (stopped) return;
+          relayStats = { active: d.relay_sessions_active, max: d.relay_sessions_max ?? 0, bytes: d.relay_bytes_relayed };
+        })
+        .catch(() => {});
+    };
+    read();
+    const timer = setInterval(read, 5000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  });
+
+  const hiddenNotices = $derived(mutedNotices(settings));
+  let restoringNotices = $state(false);
+
+  /** Bring back every warning hidden with "Don't show again". */
+  async function showNoticesAgain() {
+    if (restoringNotices) return;
+    restoringNotices = true;
+    try {
+      for (const notice of hiddenNotices) {
+        const saved = await setNoticeMuted(notice, false);
+        setAppSettings(saved);
+        foldQuickLimits(saved);
+      }
+    } catch (e) {
+      toastError(translateError(e, m.error_operation_failed()));
+    } finally {
+      restoringNotices = false;
+    }
+  }
 
   /** The desktop notification events, under the part of Ember each comes
    *  from, named and drawn as the sidebar names and draws it. `manageRooms`
@@ -3847,6 +3895,24 @@
                 </div>
               {/each}
             </div>
+            {#if hiddenNotices.length > 0}
+              <div class="muted-notices">
+                <p class="hint" id="muted-notices-hint">
+                  {m.settings_muted_notices({
+                    list: new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(
+                      hiddenNotices.map(noticeLabel),
+                    ),
+                  })}
+                </p>
+                <button
+                  type="button"
+                  class="secondary"
+                  aria-describedby="muted-notices-hint"
+                  disabled={restoringNotices}
+                  onclick={showNoticesAgain}
+                >{m.settings_muted_notices_restore()}</button>
+              </div>
+            {/if}
           </div>
         </div>
       </section>
@@ -5097,7 +5163,16 @@
             <div class="field toggle-row">
               <div class="toggle-info">
                 <label class="toggle-title" id="relay-for-peers-label" for="relay-for-peers-switch">{m.settings_relay_for_peers_label()}</label>
-                <span class="hint" id="relay-for-peers-hint">{m.settings_relay_for_peers_hint()}</span>
+                <span class="hint" id="relay-for-peers-hint">{m.settings_relay_for_peers_hint()} {m.settings_relay_limits()}</span>
+                {#if settings.relay_for_peers && relayStats && relayStats.max > 0}
+                  <span class="hint relay-stats">
+                    {m.settings_relay_stats({
+                      active: formatNumber(relayStats.active),
+                      max: formatNumber(relayStats.max),
+                      bytes: formatSize(relayStats.bytes),
+                    })}
+                  </span>
+                {/if}
               </div>
               <ToggleSwitch
                 id="relay-for-peers-switch"
@@ -7082,6 +7157,21 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
     gap: 10px;
+  }
+
+  .muted-notices {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-top: 12px;
+  }
+  .muted-notices .hint { margin: 0; flex: 1 1 260px; }
+
+  .relay-stats {
+    display: block;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
   }
 
   .toggle-tile {

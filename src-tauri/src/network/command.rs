@@ -2692,7 +2692,24 @@ async fn handle_command_inner(
             });
             diag.ember_dht_active_searches = state.ember_search.active_count() as u32;
             diag.ember_dht_published_files = state.ember_published_sources.len() as u32;
-            diag.ember_dht_publishable_files = state.publish_manager.complete_file_count() as u32;
+            diag.ember_dht_publishable_files = {
+                // By Ember's own rule rather than KAD's publish list, which
+                // also holds files still waiting for their BLAKE3 digest:
+                // those can never get an Ember record, so counting them left
+                // "X of Y" short for good.
+                let idx = local_index.read().await;
+                let restricted = collect_friends_only_hashes(&idx, known_files);
+                let mut seen: HashSet<String> = HashSet::new();
+                idx.all_files()
+                    .iter()
+                    .filter(|f| {
+                        is_ember_publishable(f)
+                            && kad_may_advertise_partial(known_files, &restricted, &f.hash)
+                            && seen.insert(f.hash.to_ascii_lowercase())
+                    })
+                    .count()
+                    .min(u32::MAX as usize) as u32
+            };
             let (store_keys, store_records) = state.ember_dht.store_stats();
             diag.ember_dht_stored_keys = store_keys as u32;
             diag.ember_dht_stored_records = store_records as u32;
@@ -2742,6 +2759,7 @@ async fn handle_command_inner(
             {
                 let rm = state.relay_manager.lock().await;
                 diag.relay_sessions_active = rm.active_count() as u32;
+                diag.relay_sessions_max = rm.session_limit() as u32;
                 diag.relay_bytes_relayed = rm.total_bytes_relayed();
             }
             let _ = tx.send(diag);

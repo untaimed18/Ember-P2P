@@ -322,6 +322,41 @@ fn list_raw() -> Vec<RawInterface> {
     imp::list()
 }
 
+/// The addresses a search for this network's router should go out from: one
+/// for each interface that is up with an address connections can leave from,
+/// the one `default_route` leaves by first and VPNs last.
+///
+/// A search from no address in particular leaves by whichever interface the
+/// system picks for multicast, which on a computer with a virtual adapter
+/// (Hyper-V, Docker, VirtualBox) is often not the one the router is on, so the
+/// router never heard it.
+pub(crate) fn router_search_addresses(default_route: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    order_router_search_addresses(&list_raw(), default_route)
+}
+
+fn order_router_search_addresses(interfaces: &[RawInterface], default_route: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut found: Vec<(bool, Ipv4Addr)> = interfaces
+        .iter()
+        .filter(|iface| iface.up && !iface.loopback)
+        .flat_map(|iface| {
+            let vpn = looks_like_vpn(iface);
+            iface.ipv4.iter().copied().filter(is_usable).map(move |ip| (vpn, ip))
+        })
+        .collect();
+    // Stable: the system's own order otherwise.
+    found.sort_by_key(|&(vpn, ip)| (Some(ip) != default_route, vpn));
+    let mut out = Vec::new();
+    if let Some(ip) = default_route.filter(is_usable) {
+        out.push(ip);
+    }
+    for (_, ip) in found {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 mod imp {
     use super::RawInterface;
@@ -556,6 +591,39 @@ mod tests {
         assert_eq!(usable_address(&[iface(true, vec![apipa])], "vpn"), None);
         assert_eq!(usable_address(&[iface(false, vec![VPN])], "vpn"), None);
         assert_eq!(usable_address(&[iface(true, vec![VPN])], "other"), None);
+    }
+
+    /// The router is searched for from every interface it could be on: the
+    /// default route's first, VPNs last, nothing that cannot carry a packet
+    /// (issue #187: a Hyper-V adapter took the search and the router never
+    /// heard it).
+    #[test]
+    fn the_router_is_searched_for_from_every_usable_interface() {
+        let ethernet = Ipv4Addr::new(192, 168, 0, 17);
+        let hyper_v = Ipv4Addr::new(172, 18, 0, 1);
+        let iface = |name: &str, description: &str, up: bool, ipv4: Vec<Ipv4Addr>| RawInterface {
+            id: name.into(),
+            name: name.into(),
+            description: description.into(),
+            up,
+            ipv4,
+            ..Default::default()
+        };
+        let interfaces = [
+            iface("wg0", "WireGuard Tunnel", true, vec![VPN]),
+            iface("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter", true, vec![hyper_v]),
+            iface("Ethernet", "Intel(R) Ethernet Connection I219-V", true, vec![ethernet]),
+            iface("Wi-Fi", "Wireless", false, vec![Ipv4Addr::new(10, 0, 0, 9)]),
+            iface("Wi-Fi Direct", "Wi-Fi Direct Virtual Adapter", true, vec![Ipv4Addr::new(169, 254, 7, 7)]),
+            RawInterface { loopback: true, up: true, ipv4: vec![Ipv4Addr::LOCALHOST], ..Default::default() },
+        ];
+        assert_eq!(
+            order_router_search_addresses(&interfaces, Some(ethernet)),
+            vec![ethernet, hyper_v, VPN],
+            "the default route's first, VPNs last; down, link-local and loopback never"
+        );
+        assert_eq!(order_router_search_addresses(&interfaces, None), vec![hyper_v, ethernet, VPN]);
+        assert_eq!(order_router_search_addresses(&[], Some(ethernet)), vec![ethernet]);
     }
 
     /// Reads this machine's interfaces, so it can only say the call works.

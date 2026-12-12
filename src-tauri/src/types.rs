@@ -820,6 +820,10 @@ pub struct EmberDiagnostics {
     pub friend_xfer_inbound_declined: u32,
     /// Relay sessions this node is currently bridging for other peers.
     pub relay_sessions_active: u32,
+    /// Most relay sessions carried at once (`max_relay_sessions`); 0 while
+    /// relaying for other peers is off.
+    #[serde(default)]
+    pub relay_sessions_max: u32,
     /// Total bytes this node has relayed for other peers this session
     /// (in-flight sessions plus completed ones).
     pub relay_bytes_relayed: u64,
@@ -1329,10 +1333,11 @@ pub struct EmberDiagnostics {
     /// set behind the Library's Ember badge, so the two cannot disagree.
     #[serde(default)]
     pub ember_dht_published_files: u32,
-    /// Complete, publicly listable shared files Ember will advertise. The
-    /// denominator for the Ember page's "published of total" readout; the
-    /// gap vs [`Self::ember_dht_published_files`] is files still waiting
-    /// for a confirmed source record.
+    /// Complete, publicly listable shared files Ember will advertise: hashed,
+    /// with their BLAKE3 digest. The denominator for the Ember page's
+    /// "published of total" readout; the gap vs
+    /// [`Self::ember_dht_published_files`] is files still waiting for a
+    /// confirmed source record.
     #[serde(default)]
     pub ember_dht_publishable_files: u32,
     /// Every source listed in an EPX payload we accepted, before any
@@ -2175,6 +2180,14 @@ pub struct AppSettings {
     pub popups_feeds: bool,
     #[serde(default = "default_true")]
     pub popups_network: bool,
+    /// Warnings the user asked not to be shown again, by the names in
+    /// [`MUTABLE_NOTICES`]. Each comes back at every start while the condition
+    /// it reports lasts, which is not news after the first time.
+    ///
+    /// Backend-owned: only `set_notice_muted` writes it. A name this build
+    /// does not know is kept as read: it may be a later build's.
+    #[serde(default)]
+    pub muted_notices: Vec<String>,
 
     /// Hold a system sleep inhibitor while a transfer is actually working, so
     /// an overnight download is not cut off by the OS idle timer. The display
@@ -2895,6 +2908,12 @@ pub fn normalize_auto_away_minutes(minutes: u32) -> u32 {
 /// config without bound.
 pub const MAX_FRIEND_OVERRIDES: usize = 1_000;
 
+/// The warnings that offer "Don't show again", by the names
+/// [`AppSettings::muted_notices`] keeps: the offer of the connection check,
+/// UPnP not forwarding the ports (failed at start or lost later), and the UDP
+/// port taken by something else.
+pub const MUTABLE_NOTICES: &[&str] = &["doctor_offer", "upnp_failed", "udp_port_fallback"];
+
 /// One friend's exceptions to the global friend settings. Every field left
 /// `None` follows the global one. The friend's name is not here: it is the
 /// nickname in the friends table, which the user already sets.
@@ -3327,6 +3346,7 @@ impl Default for AppSettings {
             popups_channels: true,
             popups_feeds: true,
             popups_network: true,
+            muted_notices: Vec::new(),
             prevent_sleep_while_active: true,
             bandwidth_schedule_enabled: false,
             bandwidth_schedule: Vec::new(),

@@ -587,6 +587,17 @@
     { id: 'liveness-pings', k: m.ember_stat_liveness_pings(), v: formatNumber(diag?.ember_dht_liveness_pings_sent ?? 0) },
     { id: 'pongs-received', k: m.ember_stat_pongs_received(), v: formatNumber(diag?.ember_dht_pongs_received ?? 0) },
     { id: 'peers', k: m.ember_stat_peers(), v: formatNumber(diag?.ember_peers_known ?? 0) },
+    {
+      id: 'transfer-relays',
+      k: m.ember_stat_transfer_relays(),
+      v: (diag?.relay_sessions_max ?? 0) > 0
+        ? m.ember_stat_transfer_relays_value({
+            active: formatNumber(diag?.relay_sessions_active ?? 0),
+            max: formatNumber(diag?.relay_sessions_max ?? 0),
+          })
+        : m.ember_stat_transfer_relays_off(),
+    },
+    { id: 'transfer-relayed-bytes', k: m.ember_stat_transfer_relayed_bytes(), v: formatBytes(diag?.relay_bytes_relayed ?? 0) },
     { id: 'sessions', k: m.ember_stat_sessions(), v: formatNumber(diag?.ember_sessions ?? 0) },
     { id: 'records', k: m.ember_stat_records(), v: formatNumber(diag?.ember_dht_stored_records ?? 0) },
     { id: 'published-files', k: m.ember_stat_published_files(), v: publishedTotal > 0 ? m.ember_overview_published_of({ published: formatNumber(publishedCount), total: formatNumber(publishedTotal) }) : formatNumber(publishedCount) },

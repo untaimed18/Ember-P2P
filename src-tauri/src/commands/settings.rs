@@ -108,6 +108,8 @@ const BACKEND_OWNED_SETTINGS_FIELDS: &[&str] = &[
     "friend_status",
     // Written by `set_ignored_members` from wherever a member is ignored.
     "ignored_members",
+    // Written by `set_notice_muted` from the notice itself.
+    "muted_notices",
     "shared_folders",
     "ember_releases_folder",
     "feed_share_folders",
@@ -3149,6 +3151,32 @@ pub async fn set_friend_status(
         let changed = settings.friend_status != status;
         settings.friend_status = status;
         Ok(changed)
+    })
+    .await
+}
+
+/// Stop showing one of the [`crate::types::MUTABLE_NOTICES`], or show it again.
+#[ember_macros::command]
+pub async fn set_notice_muted(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    notice: String,
+    muted: bool,
+) -> Result<AppSettings, String> {
+    if !crate::types::MUTABLE_NOTICES.contains(&notice.as_str()) {
+        return Err(coded("settings_notice_unknown", "That notice cannot be hidden"));
+    }
+    save_settings_change(&app, &state, move |settings| {
+        let listed = settings.muted_notices.contains(&notice);
+        if muted == listed {
+            return Ok(false);
+        }
+        if muted {
+            settings.muted_notices.push(notice);
+        } else {
+            settings.muted_notices.retain(|n| *n != notice);
+        }
+        Ok(true)
     })
     .await
 }

@@ -392,7 +392,11 @@ export interface EmberDiagnostics {
   friend_xfer_timed_out?: number;
   friend_xfer_inbound_accepted?: number;
   friend_xfer_inbound_declined?: number;
+  /** Sessions this node is bridging for other peers now. */
   relay_sessions_active: number;
+  /** Most it bridges at once; 0 while relaying for other peers is off. */
+  relay_sessions_max?: number;
+  /** Bytes relayed for other peers this session, running sessions included. */
   relay_bytes_relayed: number;
   ember_sessions: number;
   ember_pings_sent: number;
@@ -1205,6 +1209,9 @@ export interface AppSettings {
   popups_channels: boolean;
   popups_feeds: boolean;
   popups_network: boolean;
+  /** Warnings asked not to be shown again; see `$lib/mutedNotices`. Written
+   *  only by `setNoticeMuted`. May hold names from a later build. */
+  muted_notices: string[];
 
   /** Hold a system sleep inhibitor while a transfer is working, so an
    *  overnight download survives the OS idle timer. Only the system is kept
