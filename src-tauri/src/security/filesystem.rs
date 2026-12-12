@@ -419,6 +419,14 @@ impl ApprovedRootRegistry {
                             next.insert(key, previous.clone());
                         }
                     }
+                    // At startup, as for a mismatch: the root stays unapproved
+                    // rather than the process being unable to launch over it.
+                    Err(error) if on_mismatch == IdentityMismatch::Revoke => {
+                        tracing::warn!(
+                            "Could not approve {}: {error}. It stays unusable until re-approved.",
+                            configured_path.display()
+                        );
+                    }
                     Err(error) => return Err(error),
                 }
             } else if crate::security::is_network_path(configured) {
@@ -722,16 +730,25 @@ pub fn initialize_approved_roots(
     data_dir: &Path,
     configured_roots: &[String],
 ) -> io::Result<Arc<ApprovedRootRegistry>> {
-    initialize_approved_roots_with_additions(data_dir, configured_roots, &[])
+    initialize_approved_roots_with_additions(data_dir, configured_roots, &[], &[], &[])
 }
 
 /// [`initialize_approved_roots`], also approving `explicit_additions` — roots
 /// the user approved in an eMule import's preview before the restart that
-/// applied it. Every one must also be in `configured_roots`.
+/// applied it — and capturing `reapprovals` afresh whatever is on file for
+/// them: the folders emberd's operator names, which every start vouches for
+/// again. A container recreated over the same mounts can give each a new
+/// device and inode, which would otherwise revoke it on every `docker run`.
+/// `reapprovals_if_recorded` are captured afresh the same way, but only those
+/// with a record on file: folders someone approved before, which nothing
+/// else (a restored backup's settings, say) can add by naming them. Every one
+/// must also be in `configured_roots`.
 pub fn initialize_approved_roots_with_additions(
     data_dir: &Path,
     configured_roots: &[String],
     explicit_additions: &[String],
+    reapprovals: &[String],
+    reapprovals_if_recorded: &[String],
 ) -> io::Result<Arc<ApprovedRootRegistry>> {
     let state_path = data_dir.join(ROOT_STATE_FILE);
     let transaction_path = data_dir.join(ROOT_TRANSACTION_FILE);
@@ -836,13 +853,20 @@ pub fn initialize_approved_roots_with_additions(
         configured_roots.to_vec()
     };
     additions.extend(explicit_additions.iter().cloned());
+    let mut reapprovals = reapprovals.to_vec();
+    reapprovals.extend(
+        reapprovals_if_recorded
+            .iter()
+            .filter(|root| registry.is_recorded(Path::new(root.as_str())))
+            .cloned(),
+    );
     // Startup revokes roots whose identity changed rather than refusing to run:
     // a folder that was deleted and recreated (or a re-imaged volume) otherwise
     // left the app unable to launch at all, with no in-app way to recover.
     registry.update_roots_with_policy(
         configured_roots,
         &additions,
-        &[],
+        &reapprovals,
         IdentityMismatch::Revoke,
     )?;
     *global_slot().write() = Some(registry.clone());
@@ -4242,6 +4266,95 @@ mod tests {
             reloaded.roots.is_empty(),
             "revocation must be durable, not re-trusted on the next launch"
         );
+
+        *global_slot().write() = None;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A root re-approved at startup, as emberd does for the folders its
+    /// operator names, is captured afresh whatever is on file: recreating a
+    /// container over the same mounts gives them new identities, and left to
+    /// the revocation above they needed re-approving after every `docker run`.
+    #[test]
+    fn startup_reapproval_recaptures_a_root_whose_identity_changed() {
+        let _registry_guard = test_registry_lock();
+        let base = std::env::temp_dir().join(format!(
+            "ember-root-identity-reapprove-{}-{}",
+            std::process::id(),
+            random_hex()
+        ));
+        let root = base.join("root");
+        let data = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let root_string = root.to_string_lossy().into_owned();
+        initialize_approved_roots(&data, std::slice::from_ref(&root_string)).unwrap();
+
+        let state_path = data.join(ROOT_STATE_FILE);
+        let mut persisted: PersistedRoots =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        for record in &mut persisted.roots {
+            record.configured_identity.file_id ^= 0xFFFF_FFFF;
+            record.target_identity.file_id ^= 0xFFFF_FFFF;
+        }
+        std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let registry = initialize_approved_roots_with_additions(
+            &data,
+            std::slice::from_ref(&root_string),
+            &[],
+            std::slice::from_ref(&root_string),
+            &[],
+        )
+        .unwrap();
+        assert!(registry.verify_root(&root).is_ok(), "re-approved at startup, so usable");
+        let reloaded: PersistedRoots =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(reloaded.roots.len(), 1, "and the new identity is what is on file");
+
+        // A root re-approved that is not there keeps the startup alive.
+        let missing = base.join("missing").to_string_lossy().into_owned();
+        let both = vec![root_string.clone(), missing.clone()];
+        initialize_approved_roots_with_additions(&data, &both, &[], &both, &[])
+            .expect("a re-approved root that is not there must not stop the start");
+
+        *global_slot().write() = None;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// emberd re-approves the folders shared from its web interface only if
+    /// they were approved before: a root merely configured, as a restored
+    /// backup's shares are, stays unapproved, and one on file is captured
+    /// afresh as the operator's are.
+    #[test]
+    fn reapproval_if_recorded_needs_a_record() {
+        let _registry_guard = test_registry_lock();
+        let base = std::env::temp_dir().join(format!(
+            "ember-root-reapprove-recorded-{}-{}",
+            std::process::id(),
+            random_hex()
+        ));
+        let (approved, restored, data) = (base.join("approved"), base.join("restored"), base.join("data"));
+        for dir in [&approved, &restored, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let approved_string = approved.to_string_lossy().into_owned();
+        let restored_string = restored.to_string_lossy().into_owned();
+        initialize_approved_roots(&data, std::slice::from_ref(&approved_string)).unwrap();
+
+        let state_path = data.join(ROOT_STATE_FILE);
+        let mut persisted: PersistedRoots =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        for record in &mut persisted.roots {
+            record.configured_identity.file_id ^= 0xFFFF_FFFF;
+            record.target_identity.file_id ^= 0xFFFF_FFFF;
+        }
+        std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let both = vec![approved_string, restored_string];
+        let registry = initialize_approved_roots_with_additions(&data, &both, &[], &[], &both).unwrap();
+        assert!(registry.verify_root(&approved).is_ok(), "approved before, so captured afresh");
+        assert!(registry.verify_root(&restored).is_err(), "never approved here, so it waits");
 
         *global_slot().write() = None;
         let _ = std::fs::remove_dir_all(base);

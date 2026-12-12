@@ -35,6 +35,14 @@ pub const MAX_PASSWORD_BYTES: usize = 1024;
 const FREE_FAILURES: u32 = 3;
 /// The longest wait between tries.
 const MAX_WAIT: Duration = Duration::from_secs(300);
+/// Wrong tries from every address together that [`GLOBAL_WINDOW`] allows.
+/// The per-address count alone let anyone with many addresses (an IPv6 /48 is
+/// free) guess at the full speed of the password hash, three tries an address,
+/// since a flood of addresses also pushes the oldest out of the table. While
+/// over it, every login waits, the owner's too: a session already open is not
+/// affected.
+const GLOBAL_FAILURES: usize = 30;
+const GLOBAL_WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
@@ -76,7 +84,7 @@ const MAX_TRACKED: usize = 4096;
 
 /// Whose wrong passwords count together: an IPv4 address, or an IPv6
 /// network's /64, which one connection usually has all of to choose from.
-fn throttle_key(ip: IpAddr) -> IpAddr {
+pub(super) fn throttle_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -96,6 +104,8 @@ struct State {
     last_used: HashMap<String, Instant>,
     setup_code: Option<String>,
     failures: HashMap<IpAddr, Failures>,
+    /// When each of the latest wrong tries was counted, from any address.
+    recent_failures: std::collections::VecDeque<Instant>,
 }
 
 pub struct Auth {
@@ -197,7 +207,13 @@ impl Auth {
             .collect();
         let auth = Auth {
             dir: dir.to_path_buf(),
-            state: Mutex::new(State { stored, last_used, setup_code: setup_code.clone(), failures: HashMap::new() }),
+            state: Mutex::new(State {
+                stored,
+                last_used,
+                setup_code: setup_code.clone(),
+                failures: HashMap::new(),
+                recent_failures: std::collections::VecDeque::new(),
+            }),
         };
         if expired {
             let state = auth.state.lock();
@@ -248,16 +264,33 @@ impl Auth {
 
     /// How long `ip` must wait before trying again, if it must.
     fn wait_for(state: &State, ip: IpAddr) -> Option<Duration> {
-        let failures = state.failures.get(&throttle_key(ip))?;
-        if failures.count < FREE_FAILURES {
-            return None;
-        }
-        let wait = Duration::from_secs(1u64 << (failures.count - FREE_FAILURES).min(9)).min(MAX_WAIT);
-        let waited = failures.last.elapsed();
-        (waited < wait).then(|| wait - waited)
+        let global = (state.recent_failures.len() >= GLOBAL_FAILURES)
+            .then(|| state.recent_failures.front())
+            .flatten()
+            .and_then(|oldest| GLOBAL_WINDOW.checked_sub(oldest.elapsed()))
+            .filter(|wait| !wait.is_zero());
+        let own = state.failures.get(&throttle_key(ip)).and_then(|failures| {
+            if failures.count < FREE_FAILURES {
+                return None;
+            }
+            let wait = Duration::from_secs(1u64 << (failures.count - FREE_FAILURES).min(9)).min(MAX_WAIT);
+            let waited = failures.last.elapsed();
+            (waited < wait).then(|| wait - waited)
+        });
+        own.max(global)
     }
 
-    fn note_failure(state: &mut State, ip: IpAddr) {
+    /// Count a try against `ip` and against every address together. Returns
+    /// when, for [`Self::forgive`] to take back if it was the right one.
+    fn note_failure(state: &mut State, ip: IpAddr) -> Instant {
+        let counted = Instant::now();
+        while state.recent_failures.front().is_some_and(|at| at.elapsed() >= GLOBAL_WINDOW) {
+            state.recent_failures.pop_front();
+        }
+        state.recent_failures.push_back(counted);
+        while state.recent_failures.len() > GLOBAL_FAILURES {
+            state.recent_failures.pop_front();
+        }
         let entry = state.failures.entry(throttle_key(ip)).or_insert(Failures { count: 0, last: Instant::now() });
         entry.count = entry.count.saturating_add(1);
         entry.last = Instant::now();
@@ -276,6 +309,17 @@ impl Auth {
             for (ip, _) in by_age.into_iter().take(excess) {
                 state.failures.remove(&ip);
             }
+        }
+        counted
+    }
+
+    /// The try counted at `counted` was right: `ip` starts afresh, and it no
+    /// longer counts towards every address's wait, or the owner logging in
+    /// often would make everyone wait.
+    fn forgive(state: &mut State, ip: IpAddr, counted: Instant) {
+        state.failures.remove(&throttle_key(ip));
+        if let Some(at) = state.recent_failures.iter().position(|at| *at == counted) {
+            state.recent_failures.remove(at);
         }
     }
 
@@ -340,7 +384,7 @@ impl Auth {
     /// Log in. Returns a session. Argon2 takes a moment, so this blocks:
     /// call it off the async runtime.
     pub fn log_in(&self, ip: IpAddr, password: &str) -> Result<String, Refusal> {
-        let stored_hash = {
+        let (stored_hash, counted) = {
             let mut state = self.state.lock();
             let Some(hash) = state.stored.password.clone() else {
                 return Err(Refusal::WrongStep);
@@ -350,8 +394,7 @@ impl Auth {
             }
             // Counted as it starts, so tries made at once wait as tries made
             // one after another do; the right password clears the count.
-            Self::note_failure(&mut state, ip);
-            hash
+            (hash, Self::note_failure(&mut state, ip))
         };
         let matches = password.len() <= MAX_PASSWORD_BYTES && password_matches(&stored_hash, password);
         let mut state = self.state.lock();
@@ -359,7 +402,7 @@ impl Auth {
             Self::failure_found(&mut state, ip);
             return Err(Refusal::Wrong);
         }
-        state.failures.remove(&throttle_key(ip));
+        Self::forgive(&mut state, ip, counted);
         let token = Self::new_session(&mut state);
         self.save(&state.stored).map_err(|_| Refusal::Invalid("server_auth_save_failed"))?;
         Ok(token)
@@ -377,15 +420,14 @@ impl Auth {
         keep: Option<&str>,
     ) -> Result<Option<String>, Refusal> {
         check_new_password(new)?;
-        let stored_hash = {
+        let (stored_hash, counted) = {
             let mut state = self.state.lock();
             if let Some(wait) = Self::wait_for(&state, ip) {
                 return Err(Refusal::Wait(wait));
             }
             let hash = state.stored.password.clone().ok_or(Refusal::WrongStep)?;
             // Counted as it starts, as `log_in` counts.
-            Self::note_failure(&mut state, ip);
-            hash
+            (hash, Self::note_failure(&mut state, ip))
         };
         if !password_matches(&stored_hash, current) {
             Self::failure_found(&mut self.state.lock(), ip);
@@ -393,7 +435,7 @@ impl Auth {
         }
         let hash = hash_password(new).map_err(|_| Refusal::Invalid("server_password_unusable"))?;
         let mut state = self.state.lock();
-        state.failures.remove(&throttle_key(ip));
+        Self::forgive(&mut state, ip, counted);
         state.stored.password = Some(hash);
         let kept = keep.map(token_hash).filter(|kept| state.stored.sessions.iter().any(|s| &s.hash == kept));
         state.stored.sessions.retain(|s| Some(&s.hash) == kept.as_ref());
@@ -446,14 +488,24 @@ impl Auth {
         let hash = token_hash(token);
         let mut state = self.state.lock();
         let last = state.last_used.get(&hash).copied()?;
-        if last.elapsed() > SESSION_IDLE {
+        let wall = now();
+        // The written-down use too, a day behind at most: on a machine up for
+        // less time than the session sat idle, `last` could only start from
+        // when emberd did.
+        let written_limit = i64::try_from((SESSION_IDLE + SESSION_USE_SAVED_EVERY).as_secs()).unwrap_or(i64::MAX);
+        let idle_on_file = state
+            .stored
+            .sessions
+            .iter()
+            .find(|s| s.hash == hash)
+            .is_some_and(|s| wall.saturating_sub(s.last_used.max(s.created)) > written_limit);
+        if last.elapsed() > SESSION_IDLE || idle_on_file {
             state.last_used.remove(&hash);
             state.stored.sessions.retain(|s| s.hash != hash);
             let _ = self.save(&state.stored);
             return None;
         }
         state.last_used.insert(hash.clone(), Instant::now());
-        let wall = now();
         let saved_every = i64::try_from(SESSION_USE_SAVED_EVERY.as_secs()).unwrap_or(i64::MAX);
         let session = state.stored.sessions.iter_mut().find(|s| s.hash == hash)?;
         if wall.saturating_sub(session.last_used.max(session.created)) < saved_every {
@@ -540,6 +592,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Wrong passwords from many addresses, a few each, add up: past the
+    /// overall budget every login waits, whatever address it comes from.
+    #[test]
+    fn wrong_passwords_spread_over_many_addresses_still_slow_down() {
+        let dir = temp_dir();
+        let (auth, _) = Auth::load(&dir).unwrap();
+        auth.set_password("long enough").unwrap();
+        let address = |i: u32| IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        for i in 0..GLOBAL_FAILURES as u32 {
+            assert_eq!(auth.log_in(address(i), "nope"), Err(Refusal::Wrong));
+        }
+        assert!(
+            matches!(auth.log_in(address(9_999), "nope"), Err(Refusal::Wait(_))),
+            "a fresh address waits once the overall budget is spent"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only wrong passwords spend that budget: logging in often does not
+    /// lock everyone out.
+    #[test]
+    fn right_passwords_do_not_spend_the_overall_budget() {
+        let dir = temp_dir();
+        let (auth, _) = Auth::load(&dir).unwrap();
+        auth.set_password("long enough").unwrap();
+        for _ in 0..=GLOBAL_FAILURES {
+            assert!(auth.log_in(IP, "long enough").is_ok());
+        }
+        assert!(auth.state.lock().recent_failures.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A flood from more addresses than are counted stays bounded, and keeps
     /// counting the latest.
     #[test]
@@ -611,6 +695,26 @@ mod tests {
         assert_eq!(again.use_session(&active), Some(false), "and not again the same day");
         let stored = std::fs::read_to_string(dir.join(AUTH_FILE)).unwrap();
         assert!(!stored.contains(&token_hash(&idle)), "the idle one is gone from the file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session idle for longer than the machine has been up ends on what
+    /// was written down, though its clock in memory starts at emberd's start.
+    #[test]
+    fn a_session_idle_past_the_limit_on_file_ends_after_a_short_uptime() {
+        let dir = temp_dir();
+        let (auth, _) = Auth::load(&dir).unwrap();
+        auth.set_password("long enough").unwrap();
+        let session = auth.log_in(IP, "long enough").unwrap();
+        {
+            let mut state = auth.state.lock();
+            let long_ago = now() - (SESSION_IDLE + SESSION_USE_SAVED_EVERY).as_secs() as i64 - 60;
+            for stored in &mut state.stored.sessions {
+                stored.created = long_ago;
+                stored.last_used = long_ago;
+            }
+        }
+        assert!(!auth.session_valid(&session));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -133,7 +133,9 @@ pub async fn open_chat_window(
     let mut builder = WebviewWindowBuilder::new(&app, CHAT_WINDOW_LABEL, WebviewUrl::default())
         .title(title)
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
-        .zoom_hotkeys_enabled(true);
+        // Ember handles Ctrl+/Ctrl−/Ctrl+0 itself (`interfaceScale.ts`), so the
+        // size they set is the one it remembers.
+        .zoom_hotkeys_enabled(false);
     builder = match restore {
         Some(b) => builder.inner_size(b.width, b.height).position(b.x, b.y),
         None => builder.inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT).center(),

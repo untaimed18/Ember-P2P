@@ -160,6 +160,12 @@ export async function setCloseBehavior(behavior: 'ask' | 'tray' | 'exit'): Promi
   return invoke('set_close_behavior', { behavior });
 }
 
+/** Answer the once-only offer of silent updates: it is not made again, and
+ *  `accept` turns them on. Declining never turns them off. */
+export async function answerSilentUpdateOffer(accept: boolean): Promise<void> {
+  return invoke('answer_silent_update_offer', { accept });
+}
+
 /** The limits the tray and the status bar change directly. Fields left out
  *  keep their saved values. */
 export interface QuickLimitsPatch {

@@ -130,6 +130,13 @@
   import { beforeNavigate } from '$app/navigation';
   import { theme, applyTheme, followSystemTheme, themeFollowsSystem, type Theme } from '$lib/stores/theme';
   import {
+    INTERFACE_SIZES,
+    interfaceSize,
+    interfaceZoom,
+    parseInterfaceSize,
+    setInterfaceSize,
+  } from '$lib/stores/interfaceScale';
+  import {
     locales,
     getLocale,
     setLocale,
@@ -1680,7 +1687,8 @@
 
   // `uss_enabled` too: an Unlimited upload set there turns USS off.
   // `friend_overrides` is saved only from a friend's settings dialog, and
-  // `close_to_tray_behavior` also by "Remember my choice" in the close dialog.
+  // `close_to_tray_behavior` also by "Remember my choice" in the close dialog,
+  // and `silent_update_enabled` by the once-only notice offering it.
   const QUICK_LIMIT_KEYS = [
     'alt_speed_enabled',
     'max_upload_speed',
@@ -1690,6 +1698,7 @@
     'uss_enabled',
     'friend_overrides',
     'close_to_tray_behavior',
+    'silent_update_enabled',
   ] as const;
 
   /** The tray, the status bar, a friend's settings dialog or the close dialog
@@ -3277,6 +3286,28 @@
                 </button>
               </div>
             </div>
+            {#if !isServer}
+              <!-- Applies at once, like the theme, rather than with Save. In a
+                   browser the browser's own zoom does this. -->
+              <div class="field">
+                <label for="interface-size">{m.settings_interface_size_label()}</label>
+                <select
+                  id="interface-size"
+                  value={String($interfaceSize)}
+                  onchange={(e) => setInterfaceSize(parseInterfaceSize(e.currentTarget.value))}
+                >
+                  <option value="auto">
+                    {$interfaceSize === 'auto'
+                      ? m.settings_interface_size_auto_now({ percent: Math.round($interfaceZoom * 100) })
+                      : m.settings_interface_size_auto()}
+                  </option>
+                  {#each INTERFACE_SIZES as size (size)}
+                    <option value={String(size)}>{m.settings_interface_size_percent({ percent: Math.round(size * 100) })}</option>
+                  {/each}
+                </select>
+                <span class="hint">{m.settings_interface_size_hint()}</span>
+              </div>
+            {/if}
             <div class="field">
               <span class="field-label">{m.settings_language_label()}</span>
               <!--

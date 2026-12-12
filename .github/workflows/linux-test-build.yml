@@ -16,10 +16,10 @@ name: Linux test build
 # on. glibc is the one thing an AppImage does not bundle, a `.deb` links the
 # host's, and glibc is only forwards compatible.
 #
-#   ubuntu-2204  The .deb as the release builds it, on the glibc baseline
-#                (2.35) Tauri recommends for shipping and the runner
-#                `check-linux` compiles on. Installs on anything that old or
-#                newer.
+#   ubuntu-2204  The .deb as the release builds it, in an Ubuntu 22.04
+#                container: the glibc baseline (2.35) Tauri recommends for
+#                shipping and the one `check-linux` compiles on. Installs on
+#                anything that old or newer.
 #   ubuntu-2404  The AppImage as the release builds it: glibc 2.39, with
 #                Ubuntu 24.04's WebKitGTK. Runs on Ubuntu 24.04, Debian 13,
 #                Fedora 40 and newer.
@@ -50,11 +50,35 @@ concurrency:
 jobs:
   ubuntu-2204:
     name: .deb on Ubuntu 22.04 (as released)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     timeout-minutes: 90
     permissions:
       contents: read
     steps:
+      # As in release.yml's `build-linux-deb`.
+      - name: Install build and desktop dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            xz-utils \
+            build-essential \
+            cmake \
+            pkg-config \
+            file \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            xdg-utils \
+            desktop-file-utils
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,20 +97,6 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: src-tauri
-
-      - name: Install Linux desktop dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libdbus-1-dev \
-            pkg-config \
-            file \
-            xdg-utils \
-            desktop-file-utils
 
       - name: Install frontend dependencies
         run: npm ci

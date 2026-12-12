@@ -26,6 +26,9 @@ ExecStart=/opt/emberd/emberd --config /etc/emberd/emberd.toml
 # process, so systemd sees it keep running.
 Restart=on-failure
 RestartSec=5
+# 2 is a config emberd cannot use (a bad setting, a certificate it cannot
+# read): restarting would only fail the same way.
+RestartPreventExitStatus=2
 # Ember saves its transfers and its database before it stops.
 TimeoutStopSec=60
 # Its home is its state folder: the default download folder is under it, and
@@ -39,7 +42,11 @@ StateDirectoryMode=0700
 # group: `sudo usermod -aG emberd $USER` lets you run `emberd ctl` as yourself.
 RuntimeDirectory=emberd
 RuntimeDirectoryMode=0750
-UMask=0077
+# Readable by the emberd group, so a media server or Samba added to it can
+# read finished downloads in a download folder of their own; 0077 left them
+# readable by emberd alone. The data folder stays private: its own mode
+# (StateDirectoryMode) and Ember's private writes keep it so.
+UMask=0027
 LimitNOFILE=8192
 NoNewPrivileges=yes
 PrivateTmp=yes

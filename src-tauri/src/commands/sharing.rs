@@ -7401,6 +7401,12 @@ pub async fn reapprove_shared_folders(
     let dialog_app = app.clone();
     let dialog_registry = registry.clone();
     let asked = tokio::task::spawn_blocking(move || {
+        // On emberd, only what the operator allows: a restored backup can
+        // bring any path into the settings.
+        let folders: Vec<String> = folders
+            .into_iter()
+            .filter(|folder| crate::commands::share_browser::operator_allows(std::path::Path::new(folder)))
+            .collect();
         let pending = unapproved_among(folders, &dialog_registry);
         if pending.is_empty() {
             return None;
@@ -7505,6 +7511,9 @@ pub async fn reapprove_shared_folder(
         let target = std::path::Path::new(&folder);
         if std::fs::symlink_metadata(target).is_err() {
             return Err(coded("sharing_folder_not_exist", "Folder does not exist"));
+        }
+        if !crate::commands::share_browser::operator_allows(target) {
+            return Err(coded("sharing_browser_blocked", "Cannot share this location"));
         }
         if dialog_registry.verify_root(target).is_ok() {
             return Ok(None);

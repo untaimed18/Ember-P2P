@@ -1215,6 +1215,10 @@ pub struct EmberDiagnostics {
     /// our buddy.
     #[serde(default)]
     pub ember_dht_buddy_endorsements: u32,
+    /// Buddies our firewalled source records are named at now: one, or a few
+    /// for a library one cannot keep on.
+    #[serde(default)]
+    pub ember_dht_source_buddies: u32,
     /// Ember `CALLBACK_REQ` frames we sent (searcher → buddy).
     #[serde(default)]
     pub ember_dht_callback_sent: u32,
@@ -2067,12 +2071,23 @@ pub struct AppSettings {
     pub shared_folder_scan_cursors: std::collections::HashMap<String, String>,
     /// Install updates without asking: wait until nothing is transferring and
     /// the user is away, warn for a minute, then update and reopen the way the
-    /// session was left (`auto_update::silent`). Off by default. Update
+    /// session was left (`auto_update::silent`). On by default, since the
+    /// people who most need a fix are the ones who leave Ember in the tray; a
+    /// profile from before that default is asked instead
+    /// ([`Self::silent_update_offered`]), and one from before silent updates
+    /// existed is read as off (`storage::config::parse_settings`). Update
     /// *checks* have no setting: they always run, at launch and hourly
     /// (`auto_update::scheduler`). Configs from before that still carry
     /// `auto_check_updates` and `update_check_frequency`; serde ignores them.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub silent_update_enabled: bool,
+    /// Whether this profile has been offered silent updates once, after they
+    /// became the default. A one-shot marker: a fresh install has them on and
+    /// nothing to offer (`true`); a profile from before has not been asked
+    /// (`false`), and is, once, by a notice. Backend-owned (see
+    /// `BACKEND_OWNED_SETTINGS_FIELDS`), written by `answer_silent_update_offer`.
+    #[serde(default)]
+    pub silent_update_offered: bool,
 
     /// Keep the installer each update was made with, and share it over eD2K
     /// from `<download folder>/Ember releases`, for people who cannot reach
@@ -3143,7 +3158,7 @@ fn default_close_to_tray_behavior() -> String {
 /// found, so the result may still be rejected downstream (`resolve_data_dir`
 /// can land under `AppData` or `/tmp`); it is absolute and attributable, which
 /// an empty string is not.
-fn default_download_folder() -> String {
+pub(crate) fn default_download_folder() -> String {
     if let Some(user_dirs) = directories::UserDirs::new() {
         if let Some(downloads) = user_dirs.download_dir() {
             return downloads.join("Ember").to_string_lossy().into_owned();
@@ -3286,7 +3301,9 @@ impl Default for AppSettings {
             close_to_tray_behavior: default_close_to_tray_behavior(),
             minimize_to_tray: false,
             launch_maximized: false,
-            silent_update_enabled: false,
+            silent_update_enabled: true,
+            // On already, so there is nothing to offer.
+            silent_update_offered: true,
             share_ember_installer: false,
             seed_ember_releases: false,
             ember_releases_folder: String::new(),
@@ -3920,7 +3937,7 @@ mod tests {
     /// belongs here.
     #[test]
     fn every_field_defaults_the_same_whether_fresh_or_absent_from_a_saved_config() {
-        const MIGRATION_MARKERS: &[&str] = &["ember_default_on_migrated"];
+        const MIGRATION_MARKERS: &[&str] = &["ember_default_on_migrated", "silent_update_offered"];
 
         let defaults = AppSettings::default();
         let serialized =

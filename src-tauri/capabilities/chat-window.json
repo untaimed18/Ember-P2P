@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "chat-window",
-  "description": "The popped-out chat window, granted only what its code calls: events (every chat update arrives as one, and it reports what it shows to the main window; `onMoved`, `onResized` and `onThemeChanged` are event listeners too), the window reads it uses to remember its bounds, and reading and setting its theme. It does not get `core:default` (no tray, menu, image, path or webview access) or `process:allow-restart`. Opening, closing and focusing windows go through Ember's own commands, so no window-management permission is granted here.",
+  "description": "The popped-out chat window, granted only what its code calls: events (every chat update arrives as one, and it reports what it shows to the main window; `onMoved`, `onResized` and `onThemeChanged` are event listeners too), the window reads it uses to remember its bounds, reading and setting its theme, and setting its zoom to the interface size chosen in the main window. It does not get `core:default` (no tray, menu, image or path access, and of the webview only its zoom) or `process:allow-restart`. Opening, closing and focusing windows go through Ember's own commands, so no window-management permission is granted here.",
   "windows": ["chat"],
   "permissions": [
     "core:event:allow-listen",
@@ -13,6 +13,7 @@
     "core:window:allow-outer-position",
     "core:window:allow-inner-size",
     "core:window:allow-theme",
-    "core:window:allow-set-theme"
+    "core:window:allow-set-theme",
+    "core:webview:allow-set-webview-zoom"
   ]
 }

@@ -124,6 +124,9 @@ const BACKEND_OWNED_SETTINGS_FIELDS: &[&str] = &[
     // renderer still must not clear it (it would re-run the migration).
     "ember_default_on_migrated",
     "ember_native_enabled",
+    // One-shot marker, written by `answer_silent_update_offer`: a Settings page
+    // opened before the answer would otherwise ask again.
+    "silent_update_offered",
     // No Settings control binds this: the field exists in `AppSettings` for
     // `config.json` only, so every renderer payload carrying it is an echo of
     // what `get_settings` handed out. Owning it here is what stops a
@@ -222,7 +225,7 @@ pub(crate) fn remember_picked_download_root(path: &std::path::Path) {
 /// happily returns a folder the user cannot write (root-owned, read-only
 /// mount), and nothing else checks until a download starts, where the failure
 /// used to surface only as a retry loop with no mention of the folder.
-fn probe_download_folder_writable(folder: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn probe_download_folder_writable(folder: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
     for sub in ["Temp", "Downloads"] {
         std::fs::create_dir_all(folder.join(sub))?;
@@ -307,6 +310,12 @@ async fn download_root_reapproval_authorized(
     download_folder: &str,
 ) -> bool {
     if download_folder.is_empty() {
+        return false;
+    }
+    // On emberd only a folder the operator allows: a restored backup can put
+    // any path here.
+    if !crate::commands::share_browser::operator_allows(std::path::Path::new(download_folder)) {
+        warn!("Ignoring reapprove_download_root: the download folder is outside what emberd's config allows");
         return false;
     }
     // Picking the folder in the OS dialog *is* the user's authorization, and
@@ -2937,12 +2946,54 @@ pub async fn set_close_behavior(
         ));
     }
     let _settings_save_guard = state.settings_save_lock.lock().await;
-    // Persist before committing the in-memory change (see update_settings) so
-    // a failed write can't leave the live close-behavior diverged from disk.
+    let new_settings = persist_settings_change(&state, |settings| {
+        settings.close_to_tray_behavior = normalized.clone();
+    })
+    .await?;
+    *state.close_behavior.write() = normalized;
+    // An open Settings page holds its own copy, and would otherwise save the
+    // old choice back, or take picking it again for no change.
+    if let Err(error) = app.emit(SETTINGS_CHANGED_EVENT, &new_settings) {
+        tracing::debug!("Could not emit the settings change: {error}");
+    }
+    Ok(())
+}
+
+/// The once-only offer of silent updates to a profile from before they were
+/// the default, answered: not made again, and a yes turns them on. A no
+/// leaves them as they are, so it never turns off what the user turned on.
+#[ember_macros::command(desktop)]
+pub async fn answer_silent_update_offer(
+    app: crate::host::AppHandle,
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+    accept: bool,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let _settings_save_guard = state.settings_save_lock.lock().await;
+    let new_settings = persist_settings_change(&state, |settings| {
+        settings.silent_update_offered = true;
+        settings.silent_update_enabled |= accept;
+    })
+    .await?;
+    if let Err(error) = app.emit(SETTINGS_CHANGED_EVENT, &new_settings) {
+        tracing::debug!("Could not emit the settings change: {error}");
+    }
+    Ok(())
+}
+
+/// Apply `change` to the settings, written to disk before it is kept in
+/// memory (see `update_settings`), so a failed write leaves the two agreeing.
+/// The caller holds `settings_save_lock`.
+#[cfg(feature = "desktop")]
+async fn persist_settings_change(
+    state: &AppState,
+    change: impl FnOnce(&mut AppSettings),
+) -> Result<AppSettings, String> {
     let (new_settings, save_data) = {
         let config = state.config.read().await;
         let mut new_settings = config.settings.clone();
-        new_settings.close_to_tray_behavior = normalized.clone();
+        change(&mut new_settings);
         new_settings.settings_revision = config.settings.settings_revision.saturating_add(1);
         let data = config.prepare_save_settings(&new_settings).map_err(|e| {
             coded_ctx(
@@ -2960,17 +3011,8 @@ pub async fn set_close_behavior(
     .await
     .map_err(|e| coded_ctx("settings_save_failed", "Save failed", e))?
     .map_err(|e| coded_ctx("settings_save_failed", "Save failed", e))?;
-    {
-        let mut config = state.config.write().await;
-        config.settings = new_settings.clone();
-    }
-    *state.close_behavior.write() = normalized;
-    // An open Settings page holds its own copy, and would otherwise save the
-    // old choice back, or take picking it again for no change.
-    if let Err(error) = app.emit(SETTINGS_CHANGED_EVENT, &new_settings) {
-        tracing::debug!("Could not emit the settings change: {error}");
-    }
-    Ok(())
+    state.config.write().await.settings = new_settings.clone();
+    Ok(new_settings)
 }
 
 /// Per-friend overrides as this build keeps them: keys lowercased, entries

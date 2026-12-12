@@ -9,6 +9,7 @@
   import { SETTINGS_CHANGED_EVENT } from '$lib/api/settings';
   import type { AppSettings } from '$lib/types';
   import { initTheme, cleanupTheme } from '$lib/stores/theme';
+  import { initInterfaceScale, cleanupInterfaceScale } from '$lib/stores/interfaceScale';
   import { clearAllToasts, toastError } from '$lib/stores/toast';
   import { initChatWindowSide } from '$lib/chatPopout';
   import { startUserActivityReporting } from '$lib/userActivity';
@@ -46,6 +47,7 @@
 
   onMount(() => {
     initTheme();
+    initInterfaceScale(false);
     let mounted = true;
     let teardown: (() => void) | null = null;
     const stopToastAreaSync = syncToastAreasWithSettings();
@@ -101,6 +103,7 @@
       stopActivityReporting();
       teardown?.();
       cleanupTheme();
+      cleanupInterfaceScale();
       cleanupFriendsStore();
       cleanupRoomDmStore();
       clearAllToasts();

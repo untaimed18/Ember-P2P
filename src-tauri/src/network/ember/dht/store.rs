@@ -874,6 +874,14 @@ pub struct DhtStore {
     /// proof spare one.
     #[cfg(test)]
     pub(super) signature_checks: u64,
+    /// The instant replication reads in place of the real one, so `ember_sim`
+    /// can run its interval on a simulated clock.
+    #[cfg(test)]
+    clock: Option<Instant>,
+    /// Whether a declined offer of a copy we hold stamps it as replicated.
+    /// Off reproduces 1.8.3, which did not.
+    #[cfg(test)]
+    stamp_offered_copies: bool,
 }
 
 /// XOR distance between two 128-bit ids.
@@ -907,7 +915,32 @@ impl DhtStore {
             furthest_key_distance: None,
             #[cfg(test)]
             signature_checks: 0,
+            #[cfg(test)]
+            clock: None,
+            #[cfg(test)]
+            stamp_offered_copies: true,
         }
+    }
+
+    /// The instant replication stamps and intervals are read against, and
+    /// the engine's window for collapsing a re-sent copy.
+    pub(super) fn instant_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(at) = self.clock {
+            return at;
+        }
+        Instant::now()
+    }
+
+    /// Read `at` as the current instant for replication. See `ember_sim`.
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_test(&mut self, at: Instant) {
+        self.clock = Some(at);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stamp_offered_copies_for_test(&mut self, on: bool) {
+        self.stamp_offered_copies = on;
     }
 
     /// Whether a live record under `key` carries a signature starting with
@@ -935,6 +968,11 @@ impl DhtStore {
     /// interval: a copy sent whole reset the others' clocks, and an offer they
     /// declined reset nothing.
     pub fn note_copy_offered(&mut self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
+        #[cfg(test)]
+        if !self.stamp_offered_copies {
+            return self.holds_copy(key, signature_prefix);
+        }
+        let now = self.instant_now();
         let now_unix = chrono::Utc::now().timestamp();
         let Some(record) = self.entries.get_mut(key).and_then(|records| {
             records
@@ -943,7 +981,7 @@ impl DhtStore {
         }) else {
             return false;
         };
-        record.last_republished = Instant::now();
+        record.last_republished = now;
         record.republish_due = false;
         true
     }
@@ -1490,7 +1528,7 @@ impl DhtStore {
             };
         }
 
-        let now = Instant::now();
+        let now = self.instant_now();
         // From the signed body rather than from "now plus what is left", which
         // are the same instant only until a clock moves. `age < ttl_secs` was
         // checked above, so this is still in the future. A body dated ahead of
@@ -2021,7 +2059,7 @@ impl DhtStore {
         max: usize,
         force: bool,
     ) -> Vec<(Vec<u8>, [u8; 64])> {
-        let now = Instant::now();
+        let now = self.instant_now();
         let now_unix = chrono::Utc::now().timestamp();
         let mut out = Vec::new();
         let ordered: Vec<[u8; 16]> = self.entries.keys().copied().collect();
@@ -2297,7 +2335,7 @@ impl DhtStore {
     /// Records the batch never replicates are excluded for the same reason it
     /// skips them.
     pub fn republish_backlog(&self, interval: Duration) -> usize {
-        let now = Instant::now();
+        let now = self.instant_now();
         let now_unix = chrono::Utc::now().timestamp();
         self.entries
             .values()

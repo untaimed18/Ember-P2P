@@ -467,6 +467,10 @@ export function verifyWorkflow({ root = scriptRoot } = {}) {
     for (const line of runExpressions(source)) {
       errors.push(`${path}:${line}: a run script must not interpolate \${{ }}; pass the value through env`);
     }
+    // Jobs that need its glibc run in an `ubuntu:22.04` container instead.
+    for (const [, runner] of source.matchAll(/^\s*(?:runs-on|runner):\s*(ubuntu-22\.04(?:-arm)?)\s*$/gm)) {
+      errors.push(`${path}: ${runner} runners are retired on April 17, 2027; build in an ubuntu:22.04 container on a newer one`);
+    }
 
     for (const [name, body] of releaseJobs(source)) {
       const entries = permissionEntries(body, 4) ?? [];
@@ -589,10 +593,11 @@ export function verifyWorkflow({ root = scriptRoot } = {}) {
   // A `.deb` before 1.8.0 checks no glibc before it takes an update, so a
   // `.deb` built on a newer distro installs on an older one and then cannot
   // start. Until a newer build goes out under the gated entry 1.8.0 reads, the
-  // plain one stays on the distro every earlier `.deb` was built on.
-  if (!/^\s{4}runs-on:\s*ubuntu-22\.04\s*$/m.test(debJob)) {
+  // plain one stays in the distro every earlier `.deb` was built on: a
+  // container of it, now that GitHub retires the runner.
+  if (!/^\s{4}container:\s*ubuntu:22\.04\s*$/m.test(debJob)) {
     errors.push(
-      "build-linux-deb must stay on ubuntu-22.04: nothing stops a .deb built against a newer glibc reaching an older system",
+      "build-linux-deb must stay in ubuntu:22.04: nothing stops a .deb built against a newer glibc reaching an older system",
     );
   }
   // The manifest states the glibc the AppImage's runner measured, but the
@@ -640,9 +645,13 @@ export function verifyWorkflow({ root = scriptRoot } = {}) {
       "build-emberd must build emberd, package it with packaging/emberd/package.sh and check the packages with check-packages.sh",
     );
   }
-  for (const [arch, runner] of [["x86_64", "ubuntu-22.04"], ["aarch64", "ubuntu-22.04-arm"]]) {
+  if (!/^\s{4}container:\s*ubuntu:22\.04\s*$/m.test(emberdJob)) {
+    errors.push("build-emberd must build in ubuntu:22.04: the docs give emberd's glibc as 2.35");
+  }
+  // The container runs on the runner's machine, so the runner is the arch.
+  for (const [arch, runner] of [["x86_64", "ubuntu-24.04"], ["aarch64", "ubuntu-24.04-arm"]]) {
     if (!new RegExp(`^ +- arch: ${arch}[ \\t]*\\r?\\n +runner: ${runner}[ \\t]*$`, "m").test(emberdJob)) {
-      errors.push(`build-emberd must build ${arch} on ${runner}: the docs give emberd's glibc as 2.35`);
+      errors.push(`build-emberd must build ${arch} on ${runner}, a runner of that machine`);
     }
   }
   const emberdDir = signJob.match(/^ {6}EMBERD_OUT_DIR:[ \t]*(\S+)[ \t]*$/m)?.[1]?.replace(/^\.\//, "");

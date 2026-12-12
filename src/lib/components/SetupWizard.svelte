@@ -27,6 +27,7 @@
   import { translateError } from '$lib/i18n';
   import { isServer } from '$lib/runtime';
   import { addToast } from '$lib/stores/toast';
+  import { silentUpdate } from '$lib/stores/silentUpdate';
   import { inertBackground, trapTabKey } from '$lib/a11y';
   import { clampInputUtf8Bytes, formatSpeed, NICKNAME_MAX_BYTES } from '$lib/utils';
 
@@ -56,6 +57,9 @@
   let udpPort = $state(_init.udp_port);
   let upnpEnabled = $state(_init.upnp_enabled);
   let launchAtLogin = $state(_init.launch_at_login);
+  let silentUpdates = $state(_init.silent_update_enabled);
+  /** Asked only where they can run: not the .deb, the MSI, or emberd. */
+  const silentUpdatesHere = $derived(!isServer && ($silentUpdate?.supported ?? false));
   let maxUploadSpeed = $state(_init.max_upload_speed);
   let maxDownloadSpeed = $state(_init.max_download_speed);
   let selectedTheme: Theme = $state(getInitialTheme());
@@ -409,6 +413,7 @@
       udp_port: udpPort,
       upnp_enabled: upnpEnabled,
       launch_at_login: launchAtLogin,
+      silent_update_enabled: silentUpdates,
       max_upload_speed: maxUploadSpeed,
       max_download_speed: maxDownloadSpeed,
       auto_connect_server: false,
@@ -775,6 +780,12 @@
             </div>
             <p class="step-hint toggle-hint">{m.wizard_launch_at_login_hint()}</p>
           {/if}
+          {#if silentUpdatesHere}
+            <div class="toggle-row">
+              <ToggleSwitch bind:checked={silentUpdates} label={m.wizard_silent_update_label()} />
+            </div>
+            <p class="step-hint toggle-hint">{m.wizard_silent_update_hint()}</p>
+          {/if}
         </div>
 
       {:else if step === 8}
@@ -856,6 +867,12 @@
               <div class="summary-row">
                 <span class="summary-label">{m.wizard_launch_at_login_label()}</span>
                 <span class="summary-value">{launchAtLogin ? m.common_yes() : m.common_no()}</span>
+              </div>
+            {/if}
+            {#if silentUpdatesHere}
+              <div class="summary-row">
+                <span class="summary-label">{m.wizard_silent_update_label()}</span>
+                <span class="summary-value">{silentUpdates ? m.common_yes() : m.common_no()}</span>
               </div>
             {/if}
             <div class="summary-row">

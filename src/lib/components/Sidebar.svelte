@@ -660,10 +660,15 @@
       var(--shadow-sm);
   }
 
+  /* The width the expanded sidebar leaves beside the icon (padding, icon and
+     gap of `.logo`, and the border), held through the collapse transition so
+     the tagline wraps once rather than reflowing line by line as the panel
+     widens. */
   .logo-wordmark {
     display: flex;
     flex-direction: column;
-    min-width: 0;
+    flex: none;
+    width: calc(var(--sidebar-width) - 82px);
     overflow: hidden;
   }
 
@@ -686,12 +691,15 @@
     color: var(--accent);
   }
 
+  /* Wraps: in several languages the tagline is longer than one line here. */
   .logo-sub {
     font-size: var(--font-size-2xs);
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 1px;
+    line-height: 1.25;
     margin-top: 1px;
+    white-space: normal;
   }
 
   .nav-list {

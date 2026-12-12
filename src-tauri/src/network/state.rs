@@ -162,6 +162,8 @@ pub(super) struct EmberPendingProxyOverlay {
     pub(super) record: ember::dht::publish::SignedRecord,
     pub(super) reference: EmberRecordRef,
     pub(super) queued_at: std::time::Instant,
+    /// The buddy the record's trailer names, kept as the file's once it acks.
+    pub(super) names: super::ember_publishing::EmberRecordBuddy,
 }
 
 pub(super) const EMBER_PROXY_OVERLAY_TTL: std::time::Duration = std::time::Duration::from_secs(90);
@@ -1485,15 +1487,25 @@ pub(super) struct NetworkState {
     /// schedule but is driven independently of KAD connectivity so it works
     /// on a KAD-less network. A file with no entry is due now.
     pub(super) ember_source_publish_at: HashMap<[u8; 16], std::time::Instant>,
-    /// The buddy our firewalled source records last named. When it changes,
-    /// every record naming the old one is republished rather than left
-    /// pointing searchers at it until its own republish comes round.
-    pub(super) ember_named_source_buddy: Option<ember::dht::EmberNodeId>,
-    /// The buddy, endpoint and key the source records already out name, kept
-    /// through a gap in which none is named: the same buddy coming back as it
-    /// was is not a change, and making the whole library due again for it
-    /// re-proxied everything after every blip.
-    pub(super) ember_records_buddy: Option<(ember::dht::EmberNodeId, std::net::Ipv4Addr, u16, [u8; 32])>,
+    /// The buddies our firewalled source records are named at now, the
+    /// longest-serving first. Each relays a buddy's per-sender allowance a
+    /// minute, so a library one cannot keep on is spread over a few
+    /// (`ember_source_buddies_wanted`).
+    pub(super) ember_named_source_buddies: Vec<ember::dht::EmberNodeId>,
+    /// The buddy, endpoint and key each file's source record out names. A
+    /// file whose buddy is no longer named, or moved, is republished rather
+    /// than left pointing searchers at it until its own republish comes
+    /// round; the rest stay as they are. Kept through a gap in which none is
+    /// named: the same buddy coming back as it was is not a change, and
+    /// making the whole library due again for it re-proxied everything after
+    /// every blip.
+    pub(super) ember_record_buddies: HashMap<[u8; 16], super::ember_publishing::EmberRecordBuddy>,
+    /// Whether a buddy has been named since the session began or we were last
+    /// reachable: until then the records out name none we relay through.
+    pub(super) ember_relaying: bool,
+    /// Files the last firewalled publish pass could have kept on, for how
+    /// many buddies the next one names.
+    pub(super) ember_relayed_publishable: usize,
     /// Unix-second copy of the source-publish stamps, written to known.met
     /// so a restart does not treat the whole library as never-published.
     pub(super) ember_source_publish_unix: HashMap<[u8; 16], u32>,

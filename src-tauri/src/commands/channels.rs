@@ -6038,6 +6038,42 @@ fn discover_room_lists(db: &Database) -> anyhow::Result<(Vec<StoredChannel>, Vec
     Ok((local, db.list_cached_channels().unwrap_or_default()))
 }
 
+/// How long a room a walk heard stays listed through walks that miss it.
+///
+/// A listing is filed on the nodes its owner saw as closest when it published,
+/// so until replication evens them out, nodes hold different listings under
+/// one shard. A walk that heard four of them is settled, and a room none of
+/// those four held dropped off Discover until a later walk reached one that
+/// did: rooms vanished and came back at random, a minute apart.
+const DISCOVER_ABSENCE_GRACE_SECS: i64 = 10 * 60;
+
+/// Cached rooms heard within [`DISCOVER_ABSENCE_GRACE_SECS`]. A hint, so a
+/// failed read is none.
+fn rooms_heard_lately(db: &Database) -> std::collections::HashSet<String> {
+    db.channel_listings_heard_since(chrono::Utc::now().timestamp() - DISCOVER_ABSENCE_GRACE_SECS)
+        .unwrap_or_default()
+}
+
+/// The rooms the last finished walk listed, carried ones included, and when:
+/// what Discover was showing.
+fn last_walk_rooms() -> &'static parking_lot::Mutex<Option<(std::time::Instant, std::collections::HashSet<String>)>> {
+    static LAST: std::sync::OnceLock<
+        parking_lot::Mutex<Option<(std::time::Instant, std::collections::HashSet<String>)>>,
+    > = std::sync::OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// What a page opened now should start from: the last walk's rooms while that
+/// walk is inside [`DISCOVER_ABSENCE_GRACE_SECS`], or `None` to show the cache.
+fn rooms_the_last_walk_listed() -> Option<std::collections::HashSet<String>> {
+    let grace = std::time::Duration::from_secs(DISCOVER_ABSENCE_GRACE_SECS as u64);
+    last_walk_rooms()
+        .lock()
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < grace)
+        .map(|(_, rooms)| rooms.clone())
+}
+
 fn inside_ids(rows: &[StoredChannel]) -> std::collections::HashSet<String> {
     rows.iter()
         .filter(|c| c.in_room_now())
@@ -6096,8 +6132,9 @@ pub(crate) async fn walk_index_shard(state: &AppState, shard: u8, key: [u8; 16])
 }
 
 /// Cached rooms this walk cannot rule out: filed under a shard that did not
-/// settle, or any of them when the directory could not be read. `skip` names
-/// rooms already listed or not to be shown.
+/// settle, heard by a walk inside [`DISCOVER_ABSENCE_GRACE_SECS`] (`lately`),
+/// or any of them when the directory could not be read. `skip` names rooms
+/// already listed or not to be shown.
 ///
 /// Without this a refused shard read as an empty one, and every room in it
 /// dropped off Discover until a later walk happened to get through.
@@ -6105,6 +6142,7 @@ fn carry_forward_cached(
     cached: Vec<CachedChannel>,
     unsettled: &std::collections::HashSet<u8>,
     directory_read: bool,
+    lately: &std::collections::HashSet<String>,
     skip: impl Fn(&str) -> bool,
 ) -> Vec<CachedChannel> {
     cached
@@ -6117,7 +6155,7 @@ fn carry_forward_cached(
             else {
                 return false;
             };
-            !directory_read || unsettled.contains(&channel::index_shard(&id))
+            !directory_read || unsettled.contains(&channel::index_shard(&id)) || lately.contains(&c.channel_id)
         })
         .collect()
 }
@@ -6168,10 +6206,11 @@ pub async fn gather_channels(
 
     require_ember(&state).await?;
     let db = state.db.clone();
-    let (local, cached) = tokio::task::spawn_blocking(move || discover_room_lists(&db))
-        .await
-        .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("channels_list_failed", "Failed to list channels", e))?;
+    let ((local, cached), lately) =
+        tokio::task::spawn_blocking(move || discover_room_lists(&db).map(|lists| (lists, rooms_heard_lately(&db))))
+            .await
+            .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
+            .map_err(|e| coded_ctx("channels_list_failed", "Failed to list channels", e))?;
     let joined_ids = inside_ids(&local);
     let hidden: std::collections::HashSet<String> = local
         .iter()
@@ -6285,6 +6324,7 @@ pub async fn gather_channels(
         cached,
         &unsettled,
         directory_read,
+        &lately,
         |id| signed_at.contains_key(id) || deleted.contains(id) || hidden.contains(id),
     )
     .into_iter()
@@ -6361,6 +6401,8 @@ pub async fn gather_channels(
     for item in out.iter_mut() {
         item.listed_since = first_seen.get(&item.channel_id).copied();
     }
+    *last_walk_rooms().lock() =
+        Some((std::time::Instant::now(), out.iter().map(|c| c.channel_id.clone()).collect()));
 
     Ok(out)
 }
@@ -6378,7 +6420,15 @@ pub async fn cached_channels(
     let ((joined, cached), listed_deleted) = tokio::task::spawn_blocking(move || {
         // Rooms the registry was last seen to list as deleted stay out of the
         // cache's answer too; it is what a slow walk shows first.
-        discover_room_lists(&db).map(|lists| (lists, db.registry_deleted_ids().unwrap_or_default()))
+        discover_room_lists(&db).map(|(joined, mut cached)| {
+            // A walk ran a moment ago, as when the page is opened again: show
+            // what it showed, not every room of the past month, which the
+            // next walk would only take back off.
+            if let Some(shown) = rooms_the_last_walk_listed() {
+                cached.retain(|c| shown.contains(&c.channel_id));
+            }
+            ((joined, cached), db.registry_deleted_ids().unwrap_or_default())
+        })
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
@@ -7132,7 +7182,8 @@ pub async fn open_channel_files_folder(state: crate::host::State<'_, AppState>) 
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
 }
 
-/// Everything currently offered, awaiting an answer, or moving.
+/// Everything currently offered, awaiting an answer, or moving, and on emberd
+/// every file received this session that was not dismissed.
 #[ember_macros::command]
 pub async fn list_channel_transfers(
     state: crate::host::State<'_, AppState>,
@@ -7183,6 +7234,16 @@ pub async fn save_channel_transfer(state: crate::host::State<'_, AppState>, xfer
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     crate::server::saved::offer_file(canonical, &name).await
+}
+
+/// emberd: take a received file off the room's transfers list, in every open
+/// page. The file stays in Channel Files.
+#[ember_macros::command(server)]
+pub fn dismiss_channel_transfer(app: crate::host::AppHandle, xfer_id: String) -> Result<(), String> {
+    let id = parse_xfer_id(&xfer_id)?;
+    crate::network::dismiss_landed_receive(&id);
+    let _ = app.emit("ember:xfer-dismissed", hex::encode(id));
+    Ok(())
 }
 
 fn parse_xfer_id(hex_str: &str) -> Result<[u8; 16], String> {
@@ -7738,22 +7799,23 @@ mod tests {
             kept.into_iter().map(|c| c.channel_id).collect::<Vec<_>>()
         };
         let unsettled = std::collections::HashSet::from([3u8]);
+        let none = std::collections::HashSet::new();
 
         assert_eq!(
-            ids(carry_forward_cached(rows(), &unsettled, true, |_| false)),
+            ids(carry_forward_cached(rows(), &unsettled, true, &none, |_| false)),
             vec![hex::encode([0x03u8; 16]), hex::encode([0x13u8; 16])],
             "both rooms in shard 3 stay, the settled shards' absences stand"
         );
 
         let listed = hex::encode([0x13u8; 16]);
         assert_eq!(
-            ids(carry_forward_cached(rows(), &unsettled, true, |id| id == listed)),
+            ids(carry_forward_cached(rows(), &unsettled, true, &none, |id| id == listed)),
             vec![hex::encode([0x03u8; 16])],
             "a room already listed is not added twice"
         );
 
         assert_eq!(
-            carry_forward_cached(rows(), &std::collections::HashSet::new(), false, |_| false).len(),
+            carry_forward_cached(rows(), &std::collections::HashSet::new(), false, &none, |_| false).len(),
             4,
             "with the directory unread, no absence is evidence"
         );
@@ -7761,10 +7823,36 @@ mod tests {
         let mut bad = rows();
         bad.push(CachedChannel { channel_id: "zz".to_string(), ..cached(0x03) });
         assert_eq!(
-            carry_forward_cached(bad, &unsettled, false, |_| false).len(),
+            carry_forward_cached(bad, &unsettled, false, &none, |_| false).len(),
             4,
             "a malformed id is dropped"
         );
+    }
+
+    /// One settled walk that missed a room is not enough to take it off
+    /// Discover: a room a walk heard within the grace stays, so walks that
+    /// reach different storers do not drop and restore it in turn.
+    #[test]
+    fn a_room_heard_lately_survives_a_walk_that_missed_it() {
+        let room = |first_byte: u8| CachedChannel {
+            channel_id: hex::encode([first_byte; 16]),
+            pubkey: "00".repeat(32),
+            name: format!("Room {first_byte}"),
+            language: String::new(),
+            first_seen: 0,
+        };
+        let heard = std::collections::HashSet::from([hex::encode([0x04u8; 16])]);
+        let kept: Vec<String> = carry_forward_cached(
+            vec![room(0x04), room(0x05)],
+            &std::collections::HashSet::new(),
+            true,
+            &heard,
+            |_| false,
+        )
+        .into_iter()
+        .map(|c| c.channel_id)
+        .collect();
+        assert_eq!(kept, vec![hex::encode([0x04u8; 16])], "heard lately stays; the other's absence stands");
     }
 
     fn reaction_row(msg: &str, member: &str, reaction: u8) -> (String, String, u8) {

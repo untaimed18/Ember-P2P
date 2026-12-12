@@ -156,18 +156,20 @@ journalctl -u emberd</code></pre>
 
   <section id="install-docker">
     <h2>Docker</h2>
-    <pre><code>docker run -d --name emberd --restart unless-stopped \
+    <pre><code>docker run -d --name emberd --restart unless-stopped --stop-timeout 60 \
   -p 4711:4711 -p 4662:4662/tcp -p 4662:4662/udp -p 4672:4672/udp \
   -v emberd-data:/data -v /srv/downloads:/downloads \
   ghcr.io/untaimed18/emberd
 docker logs emberd                      # the setup code for the first visit</code></pre>
-    <p>The image runs on x86-64 and ARM64 alike and is tagged with each version, its <code>major.minor</code>, and <code>latest</code>. Ember&rsquo;s data lives in the <code>/data</code> volume and downloads go to <code>/downloads</code>. The container runs as user ID 1000, so a folder you mount for downloads has to be writable by that ID.</p>
+    <p>The image runs on x86-64 and ARM64 alike and is tagged with each version, its <code>major.minor</code>, and <code>latest</code>. Ember&rsquo;s data lives in the <code>/data</code> volume and downloads go to <code>/downloads</code>. The container runs as user ID 1000, so a folder you mount for downloads has to be writable by that ID (<code>sudo chown -R 1000:1000 /srv/downloads</code>), or run the container as the folder&rsquo;s owner with <code>--user</code>.</p>
+    <p>Always mount both. Without <code>-v</code>, Docker gives each a nameless volume that the next <code>docker run</code> does not reuse, so after an update the password, partial downloads and approved folders seem to have vanished. <code>--stop-timeout 60</code> (in Compose, <code>stop_grace_period: 60s</code>) gives Ember time to save when the container stops; Docker&rsquo;s default of ten seconds can cut it off. If you set <code>EMBERD_LISTEN</code>, give it an address as well as the port, such as <code>0.0.0.0:8080</code>: a bare port listens only inside the container.</p>
     <p>To share a folder, mount it and name it: <code>-v /srv/music:/shared/music:ro -e EMBERD_SHARED_DIRS=/shared/music</code>. Every setting in the config file has an environment variable (see <a href="#configuration">The config file</a>), so a container needs no file at all. With Docker Compose:</p>
     <pre><code>services:
   emberd:
     image: ghcr.io/untaimed18/emberd
     container_name: emberd
     restart: unless-stopped
+    stop_grace_period: 60s
     ports:
       - "4711:4711"
       - "4662:4662/tcp"
@@ -269,12 +271,16 @@ browse_under = ["/srv/media"]</code></pre>
     <p>For nginx:</p>
     <pre><code>location / {
     proxy_pass http://127.0.0.1:4711;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
+    client_max_body_size 0;
+    proxy_request_buffering off;
 }</code></pre>
+    <p><code>$http_host</code> rather than <code>$host</code>, which drops the port: on any port but 443 every request would be refused as coming from another site. <code>X-Forwarded-Proto</code> lets emberd mark its login cookie secure. <code>client_max_body_size 0</code> lifts nginx&rsquo;s 1&nbsp;MB limit, which would refuse a backup to restore or a file to send.</p>
     <p>For Apache, use <code>ProxyPreserveHost On</code> and proxy WebSocket upgrades for <code>/api/events</code> too.</p>
     <div class="callout-warn callout">
       <p><strong>Plain HTTP over a network sends your password unencrypted.</strong> It still works, as many home setups need, but emberd warns in its log at every start and its sign-in page says so. Use HTTPS, a reverse proxy, or a VPN such as WireGuard or Tailscale to reach your home network, before you open the web interface to anything you do not trust. Never forward port 4711 from the internet to plain HTTP.</p>
@@ -415,7 +421,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
     <ul>
       <li><strong>Read the log first:</strong> <code>journalctl -u emberd -f</code>, or <code>docker logs -f emberd</code>. emberd says there why it will not start, which folder a rule refused, or what it could not reach.</li>
       <li><strong>The page does not load from another computer.</strong> emberd listens on <code>127.0.0.1</code> unless told otherwise; see <a href="#remote">Using it from another computer</a>. Behind a proxy, check that it passes the host and forwards WebSockets.</li>
-      <li><strong>&ldquo;That request came from another site&rdquo;</strong> means a reverse proxy is not passing the host the browser asked for: <code>proxy_set_header Host $host;</code> in nginx, <code>ProxyPreserveHost On</code> in Apache.</li>
+      <li><strong>&ldquo;That request came from another site&rdquo;</strong> means a reverse proxy is not passing the host the browser asked for, port included: <code>proxy_set_header Host $http_host;</code> in nginx (not <code>$host</code>, which drops the port), <code>ProxyPreserveHost On</code> in Apache.</li>
       <li><strong>Forgotten password.</strong> Stop emberd and run <code>emberd passwd</code>, as in <a href="#first-visit">The first visit</a>.</li>
       <li><strong>Low ID.</strong> Forward the ports in <a href="#ports">Ports and High ID</a>, then see the Connection Doctor in Settings &gt; Network.</li>
       <li><strong>Downloads cannot be saved, in Docker.</strong> The download folder on the host has to be writable by user ID 1000.</li>

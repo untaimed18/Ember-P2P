@@ -44,7 +44,14 @@ pub(crate) fn settings_json(settings: &AppSettings) -> serde_json::Result<String
 fn parse_settings(data: &str) -> serde_json::Result<(AppSettings, bool)> {
     let value: serde_json::Value = serde_json::from_str(data)?;
     let flagged = value.get(UPLOAD_SLOTS_AUTO_KEY).and_then(serde_json::Value::as_bool) == Some(true);
+    // Written by every Ember since silent updates came (1.7.1). Without it the
+    // profile is older still, and like every existing one is asked rather
+    // than finding them on (`silent_update_offered`).
+    let predates_silent_updates = value.get("silent_update_enabled").is_none();
     let mut settings: AppSettings = serde_json::from_value(value)?;
+    if predates_silent_updates {
+        settings.silent_update_enabled = false;
+    }
     // Written from `max_concurrent_uploads` alone, so a stale flag can never
     // reach the file beside a count set by hand to four.
     settings.extra.remove(UPLOAD_SLOTS_AUTO_KEY);
@@ -332,6 +339,13 @@ impl AppConfig {
         } else {
             AppSettings::default()
         };
+        // Defaults standing in for a file that could not be used are still an
+        // existing profile's, which skips the wizard below: asked about silent
+        // updates, as every existing profile is, rather than switched to them.
+        if config_existed && (corrupt_backup.is_some() || config_missing_during_read) {
+            settings.silent_update_enabled = false;
+            settings.silent_update_offered = false;
+        }
 
         // Existing users who upgrade to a version with the wizard should skip it.
         // Only applies when a real config file existed on disk (not a fresh install).
@@ -585,6 +599,29 @@ mod ember_default_on_tests {
     fn slots(data: &str) -> (u32, bool) {
         let (settings, rewrite) = parse_settings(data).unwrap();
         (settings.max_concurrent_uploads, rewrite)
+    }
+
+    /// Silent updates are on for a new install, but a profile from before is
+    /// asked (`silent_update_offered`) rather than finding them on, even one
+    /// written before the setting existed; what a profile chose stays.
+    #[test]
+    fn an_existing_profile_is_asked_about_silent_updates_rather_than_switched() {
+        let fresh = AppSettings::default();
+        assert!(fresh.silent_update_enabled && fresh.silent_update_offered);
+
+        let mut written = serde_json::to_value(AppSettings::default()).unwrap();
+        written.as_object_mut().unwrap().remove("silent_update_offered");
+        for chosen in [false, true] {
+            written["silent_update_enabled"] = chosen.into();
+            let (settings, _) = parse_settings(&written.to_string()).unwrap();
+            assert_eq!(settings.silent_update_enabled, chosen, "a choice stays");
+            assert!(!settings.silent_update_offered, "and the profile is asked once");
+        }
+
+        written.as_object_mut().unwrap().remove("silent_update_enabled");
+        let (older, _) = parse_settings(&written.to_string()).unwrap();
+        assert!(!older.silent_update_enabled, "from before 1.7.1: off until asked");
+        assert!(!older.silent_update_offered);
     }
 
     /// A config from the opt-in era stores `false` because that was the

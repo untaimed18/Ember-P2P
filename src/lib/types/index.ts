@@ -563,6 +563,7 @@ export interface EmberDiagnostics {
   ember_dht_buddy_endorse_asks?: number;
   /** Peers that agreed, each one we may name as our buddy. */
   ember_dht_buddy_endorsements?: number;
+  ember_dht_source_buddies?: number;
   /** Ember CALLBACK_REQ frames sent (searcher → buddy). */
   ember_dht_callback_sent?: number;
   /** CALLBACK_REQs bounced to a firewalled publisher. */
@@ -1159,6 +1160,9 @@ export interface AppSettings {
    *  is away, after a one-minute warning. Update checks themselves always run
    *  (at launch and hourly) and have no setting. */
   silent_update_enabled: boolean;
+  /** Backend-owned: the once-only offer of silent updates was answered (see
+   *  `answerSilentUpdateOffer`). */
+  silent_update_offered: boolean;
   /** Keep the installer each update was made with and share it over eD2K,
    *  from `<download folder>/Ember releases`. */
   share_ember_installer: boolean;

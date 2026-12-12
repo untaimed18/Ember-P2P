@@ -83,6 +83,8 @@ check "it needs glibc 2.35 at most" "[ \"\$(printf '%s\n' GLIBC_2.35 '$newest' |
 
 echo "== the unit"
 sed "s#/opt/emberd/emberd#$program#" "$work/root/usr/lib/systemd/system/emberd.service" > "$work/emberd.service"
+# Without it the check below would read "command not found" and pass.
+check "systemd-analyze is here to read it" "command -v systemd-analyze >/dev/null"
 systemd-analyze verify "$work/emberd.service" > "$work/verify.txt" 2>&1
 check "systemd reads it without complaint" "! grep 'emberd\.service' '$work/verify.txt' | grep -qvi -e 'user' -e 'group'"
 grep 'emberd\.service' "$work/verify.txt" | sed 's/^/   /'

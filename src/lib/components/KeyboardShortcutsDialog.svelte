@@ -85,6 +85,9 @@
         { keys: ['F1'], label: () => m.shortcuts_show_shortcuts() },
         { keys: [modifierKey, 'B'], label: () => m.shortcuts_toggle_sidebar() },
         { keys: [modifierKey, 'Z'], label: () => m.shortcuts_undo_latest() },
+        { keys: [modifierKey, '+'], label: () => m.shortcuts_interface_larger() },
+        { keys: [modifierKey, '−'], label: () => m.shortcuts_interface_smaller() },
+        { keys: [modifierKey, '0'], label: () => m.shortcuts_interface_reset() },
         ...navShortcuts,
         ...(settingsHasNavDigit
           ? []

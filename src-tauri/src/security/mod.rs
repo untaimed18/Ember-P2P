@@ -18,11 +18,21 @@ pub mod logging {
     pub struct PrivacyMakeWriter<M> {
         inner: M,
         verbose: bool,
+        keep_paths: bool,
     }
 
     impl<M> PrivacyMakeWriter<M> {
         pub fn new(inner: M, verbose: bool) -> Self {
-            Self { inner, verbose }
+            Self { inner, verbose, keep_paths: false }
+        }
+
+        /// The same, leaving local paths as they are: for emberd's console,
+        /// which only its operator reads (journald, `docker logs`), and whose
+        /// messages to them are about folders. A pseudonym there named no
+        /// folder they could fix. Addresses, hashes and peers' text are still
+        /// pseudonymised.
+        pub fn keeping_paths(inner: M, verbose: bool) -> Self {
+            Self { inner, verbose, keep_paths: true }
         }
     }
 
@@ -30,6 +40,7 @@ pub mod logging {
         inner: Option<W>,
         buffer: Vec<u8>,
         verbose: bool,
+        keep_paths: bool,
     }
 
     impl<W: Write> Write for PrivacyWriter<W> {
@@ -52,7 +63,7 @@ pub mod logging {
             let rendered = if self.verbose {
                 raw.into_owned()
             } else {
-                redact_normal_log(&raw)
+                redact_log(&raw, self.keep_paths)
             };
             let _ = inner.write_all(rendered.as_bytes());
             let _ = inner.flush();
@@ -71,6 +82,7 @@ pub mod logging {
                 inner: Some(self.inner.make_writer()),
                 buffer: Vec::with_capacity(512),
                 verbose: self.verbose,
+                keep_paths: self.keep_paths,
             }
         }
     }
@@ -141,6 +153,10 @@ pub mod logging {
     }
 
     pub fn redact_normal_log(input: &str) -> String {
+        redact_log(input, false)
+    }
+
+    fn redact_log(input: &str, keep_paths: bool) -> String {
         static WINDOWS_PATH: OnceLock<Regex> = OnceLock::new();
         static UNIX_PATH: OnceLock<Regex> = OnceLock::new();
         static HEX_ID: OnceLock<Regex> = OnceLock::new();
@@ -170,39 +186,41 @@ pub mod logging {
         // lone `)` closes the bracket the path sits in. A literal `\n`, `\r`
         // or `\t` is a line break escaped by a `Debug` format, not part of
         // the path.
-        value = WINDOWS_PATH
-            .get_or_init(|| {
-                let part = r#"(?:[^\s\\/,;()"']|\([^\s\\/,;()"']*\))"#;
-                Regex::new(&format!(
-                    r"(?i)(^|\\[nrt]|\W)([A-Z]:[\\/]+(?:{part}+(?:\x20+{part}+)*[\\/]+)*(?:{part}+(?:\x20+{part}+\.{part}+)*)?)"
-                ))
-                .expect("static Windows path regex")
-            })
-            .replace_all(&value, |caps: &Captures<'_>| {
-                format!("{}<path:{}>", &caps[1], pseudonym(&caps[2]))
-            })
-            .into_owned();
-        // The leading `/` must follow a delimiter, never a word char or
-        // another `/`, so URLs, ed2k:// links and ratios like 3/4 survive.
-        // A colon counts only when it does not follow another, so IPv6
-        // prefixes like `::/0` survive too. `file://` keeps its scheme, and
-        // an HTTP request line (`GET /x HTTP/1.1`) keeps its target.
-        value = UNIX_PATH
-            .get_or_init(|| {
-                let part = r#"(?:[^\s\\/,;()"']|\([^\s\\/,;()"']*\))"#;
-                let last = format!(r"{part}+(?:\x20+{part}+\.{part}+)*");
-                Regex::new(&format!(
-                    r#"(\b(?:GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)\x20+/\S*\x20+HTTP/)|(^:?|[\s=(\[{{<"'`,]|[^:]:|\\[nrt]|(?i:file://))(/(?:(?:{part}+(?:\x20+{part}+)*/+)+(?:{last})?|{last}))"#
-                ))
-                .expect("static Unix path regex")
-            })
-            .replace_all(&value, |caps: &Captures<'_>| {
-                if caps.get(1).is_some() {
-                    return caps[0].to_owned();
-                }
-                format!("{}<path:{}>", &caps[2], pseudonym(&caps[3]))
-            })
-            .into_owned();
+        if !keep_paths {
+            value = WINDOWS_PATH
+                .get_or_init(|| {
+                    let part = r#"(?:[^\s\\/,;()"']|\([^\s\\/,;()"']*\))"#;
+                    Regex::new(&format!(
+                        r"(?i)(^|\\[nrt]|\W)([A-Z]:[\\/]+(?:{part}+(?:\x20+{part}+)*[\\/]+)*(?:{part}+(?:\x20+{part}+\.{part}+)*)?)"
+                    ))
+                    .expect("static Windows path regex")
+                })
+                .replace_all(&value, |caps: &Captures<'_>| {
+                    format!("{}<path:{}>", &caps[1], pseudonym(&caps[2]))
+                })
+                .into_owned();
+            // The leading `/` must follow a delimiter, never a word char or
+            // another `/`, so URLs, ed2k:// links and ratios like 3/4 survive.
+            // A colon counts only when it does not follow another, so IPv6
+            // prefixes like `::/0` survive too. `file://` keeps its scheme, and
+            // an HTTP request line (`GET /x HTTP/1.1`) keeps its target.
+            value = UNIX_PATH
+                .get_or_init(|| {
+                    let part = r#"(?:[^\s\\/,;()"']|\([^\s\\/,;()"']*\))"#;
+                    let last = format!(r"{part}+(?:\x20+{part}+\.{part}+)*");
+                    Regex::new(&format!(
+                        r#"(\b(?:GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)\x20+/\S*\x20+HTTP/)|(^:?|[\s=(\[{{<"'`,]|[^:]:|\\[nrt]|(?i:file://))(/(?:(?:{part}+(?:\x20+{part}+)*/+)+(?:{last})?|{last}))"#
+                    ))
+                    .expect("static Unix path regex")
+                })
+                .replace_all(&value, |caps: &Captures<'_>| {
+                    if caps.get(1).is_some() {
+                        return caps[0].to_owned();
+                    }
+                    format!("{}<path:{}>", &caps[2], pseudonym(&caps[3]))
+                })
+                .into_owned();
+        }
         value = replace_regex(value, &HEX_ID, r"(?i)\b[0-9a-f]{32,128}\b", "id");
         value = IPV6
             .get_or_init(|| {
@@ -289,6 +307,17 @@ pub mod logging {
                 assert!(!redacted.contains(addr), "{line} -> {redacted}");
                 assert!(redacted.contains("<ip:"), "{line} -> {redacted}");
             }
+        }
+
+        /// emberd's console names the folders its operator has to fix, and
+        /// still hides who was talked to.
+        #[test]
+        fn the_operator_console_keeps_paths_and_hides_addresses() {
+            let line = "Could not create /srv/downloads/Downloads: Permission denied, peer 203.0.113.7";
+            let shown = redact_log(line, true);
+            assert!(shown.contains("/srv/downloads/Downloads"), "{shown}");
+            assert!(!shown.contains("203.0.113.7") && shown.contains("<ip:"), "{shown}");
+            assert!(!redact_normal_log(line).contains("/srv/downloads"), "the log file still hides it");
         }
 
         #[test]

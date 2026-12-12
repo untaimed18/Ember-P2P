@@ -694,3 +694,8 @@ export async function saveChannelTransfer(xferId: string): Promise<void> {
   saveOffered(await invoke<string>('save_channel_transfer', { xferId }));
 }
 
+/** emberd: take a received file off the room's list; it stays on the server. */
+export async function dismissChannelTransfer(xferId: string): Promise<void> {
+  await invoke('dismiss_channel_transfer', { xferId });
+}
+

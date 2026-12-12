@@ -891,7 +891,8 @@ pub struct ChannelTransferSnapshot {
     pub name: String,
     pub size: u64,
     pub transferred: u64,
-    /// `"offered"`, `"awaiting"`, `"active"`.
+    /// `"offered"`, `"awaiting"`, `"active"`; on emberd also `"complete"`, a
+    /// file received this session.
     pub status: String,
     /// The name is a program, shortcut or script, or one dressed up as a
     /// document (`report.pdf.exe`); see `security::is_dangerous_extension`.

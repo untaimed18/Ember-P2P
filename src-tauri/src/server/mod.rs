@@ -259,6 +259,15 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
             config.web_root.display()
         );
     }
+    // Before any network comes up: read only once the web interface started,
+    // a certificate or key emberd cannot use took every network up and down
+    // again, and a service manager restarted it to do so for good.
+    if let Some(tls) = &config.tls {
+        if let Err(e) = http::tls_acceptor(tls) {
+            error!("{e}");
+            return 2;
+        }
+    }
     let (auth, setup_code) = match auth::Auth::load(&data_dir) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -342,6 +351,13 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
             "The web interface is reachable from other computers over plain HTTP: the password and \
              everything you do there travel unencrypted. Use it on a network you trust, or give it a \
              certificate (web.tls_cert and web.tls_key) or put it behind a reverse proxy with HTTPS."
+        );
+    }
+    if config.listen.ip().is_loopback() && in_container() {
+        warn!(
+            "The web interface listens on {address}, which is inside this container only: a published \
+             port cannot reach it. Give EMBERD_LISTEN an address as well as the port, such as 0.0.0.0:{}.",
+            config.listen.port()
         );
     }
 
@@ -445,18 +461,41 @@ pub(crate) fn browse_under() -> Vec<PathBuf> {
     OPERATOR.get().map(|f| f.browse_under.clone()).unwrap_or_default()
 }
 
+/// The download folder the config names, if it names one.
+pub(crate) fn operator_download_folder() -> Option<PathBuf> {
+    OPERATOR.get().and_then(|f| f.download.clone())
+}
+
+/// The folders [`apply_operator_folders`] has approved afresh on every start.
+#[derive(Default)]
+pub(crate) struct OperatorRoots {
+    /// Named in the config: approved whatever is on file for them.
+    pub(crate) named: Vec<String>,
+    /// Shared from the web interface, or downloaded to, inside what the
+    /// config allows: approved again only if they were approved before. A
+    /// restored backup's shares are not, and wait in the Library.
+    pub(crate) approved_before: Vec<String>,
+}
+
 /// Put the operator's folders in the settings before the approved roots are
 /// read, and return them to be approved: naming a folder in the config is the
 /// operator's say-so, as picking it in a dialog is the desktop user's.
-pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppConfig, data_dir: &Path) -> Vec<String> {
+pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppConfig, data_dir: &Path) -> OperatorRoots {
     let Some(folders) = OPERATOR.get() else {
-        return Vec::new();
+        return OperatorRoots::default();
     };
     let mut settings = config.settings.clone();
     let mut approve = Vec::new();
     if let Some(download) = &folders.download {
-        if let Err(e) = std::fs::create_dir_all(download) {
-            warn!("Could not create the download folder {}: {e}", download.display());
+        // A mounted folder that is there but belongs to someone else passes
+        // `create_dir_all`, and every download then failed with nothing to
+        // say which folder or why.
+        if let Err(e) = crate::commands::settings::probe_download_folder_writable(download) {
+            error!(
+                "emberd cannot write to its download folder {}: {e}. {}",
+                download.display(),
+                ownership_hint()
+            );
         }
         let key = folder_key(download);
         // A download folder changed in the config is a move like one made in
@@ -471,6 +510,22 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
                 &settings.previous_download_folders,
                 &key,
             );
+        }
+        // The share Ember seeds, the Downloads folder finished downloads land
+        // in, follows the download folder here. Seeded from the home folder's
+        // default before the config was read, it otherwise stayed on a folder
+        // emberd never downloads to, and finished downloads were not shared.
+        // One the user took off the list is not put back.
+        let completed = Path::new(&key).join("Downloads");
+        let seeded_from = [crate::types::default_download_folder(), settings.download_folder.clone()];
+        if follow_seeded_share(&mut settings.shared_folders, &seeded_from, &completed) {
+            if let Err(e) = std::fs::create_dir_all(&completed) {
+                warn!("Could not create {}: {e}", completed.display());
+            }
+            // Spelled as the settings spell every folder, now that it exists.
+            let completed_key = folder_key(&completed);
+            follow_seeded_share(&mut settings.shared_folders, std::slice::from_ref(&key), Path::new(&completed_key));
+            approve.push(completed_key);
         }
         settings.download_folder = key.clone();
         approve.push(key);
@@ -505,6 +560,21 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
     // Library beside one it names, would make every settings save refuse.
     settings.shared_folders =
         crate::commands::settings::dedupe_overlapping_shared_folders(std::mem::take(&mut settings.shared_folders)).0;
+    // Folders the web interface shared under a `browse_under` folder, and
+    // earlier download folders inside what the config allows: the config
+    // opened that tree, and someone approved them in it. Otherwise a
+    // recreated container revoked them on every start.
+    let approved_before: Vec<String> = settings
+        .shared_folders
+        .iter()
+        .chain(&settings.previous_download_folders)
+        .filter(|folder| !approve.contains(folder))
+        .filter(|folder| {
+            let path = Path::new(folder.as_str());
+            path.is_dir() && crate::commands::share_browser::operator_allows(path)
+        })
+        .cloned()
+        .collect();
     if let Ok(text) = serde_json::to_vec(&named) {
         if let Err(e) = crate::security::atomic_write(&remembered_path, &text, true) {
             warn!("Could not write {}: {e}", remembered_path.display());
@@ -523,7 +593,56 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
         }
         config.settings = settings;
     }
-    approve
+    OperatorRoots { named: approve, approved_before }
+}
+
+/// Docker and Podman mark their containers with these files.
+fn in_container() -> bool {
+    cfg!(target_os = "linux") && (Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists())
+}
+
+/// What to do about a folder emberd cannot write: give it to the user emberd
+/// runs as. In Docker that is uid 1000 unless `--user` says otherwise, and a
+/// folder Docker created for a bind mount belongs to root.
+fn ownership_hint() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` and `getegid` take no arguments, cannot fail and
+        // touch no memory.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        format!(
+            "emberd runs as user {uid}, group {gid}: give them the folder (for a Docker volume, on the host: \
+             sudo chown -R {uid}:{gid} <the folder you mounted>), or run emberd as the folder's owner \
+             (docker run --user)."
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        "Give the account emberd runs as permission to write there.".to_string()
+    }
+}
+
+/// Point the share Ember seeds, the `Downloads` folder of a download folder in
+/// `seeded_from`, at `completed`, and say whether `completed` is shared now.
+/// Only that entry moves: a folder the user shared stays as it is, and one
+/// they took off the list is not put back.
+fn follow_seeded_share(shared: &mut [String], seeded_from: &[String], completed: &Path) -> bool {
+    use crate::commands::settings::normalized_path_components as parts_of;
+    let target = parts_of(completed);
+    let seeded: Vec<Vec<String>> = seeded_from
+        .iter()
+        .filter(|folder| !folder.is_empty())
+        .map(|folder| parts_of(&Path::new(folder).join("Downloads")))
+        .collect();
+    let mut shares = false;
+    for folder in shared.iter_mut() {
+        let parts = parts_of(Path::new(folder.as_str()));
+        if parts == target || seeded.contains(&parts) {
+            *folder = completed.to_string_lossy().into_owned();
+            shares = true;
+        }
+    }
+    shares
 }
 
 fn passwd(config_path: Option<&Path>, stdin: bool) -> i32 {
@@ -535,6 +654,25 @@ fn passwd(config_path: Option<&Path>, stdin: bool) -> i32 {
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
         eprintln!("emberd: could not create {}: {e}", data_dir.display());
         return 1;
+    }
+    // Files root writes there are ones the service, as their owner, cannot
+    // read, and emberd would not start again.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` takes no arguments, cannot fail and touches no
+        // memory.
+        let me = unsafe { libc::geteuid() };
+        if let Ok(owner) = std::fs::metadata(&data_dir).map(|m| m.uid()) {
+            if me == 0 && owner != 0 {
+                eprintln!(
+                    "{} belongs to user {owner}, not root. Run this as that user so emberd can still read \
+                     what it writes: sudo -u '#{owner}' emberd passwd",
+                    data_dir.display()
+                );
+                return 1;
+            }
+        }
     }
     // The running emberd keeps the password in memory and would write over
     // a change made beside it.
@@ -645,5 +783,32 @@ mod tests {
         assert!(parse(&args(&["--config"])).is_err());
         assert!(parse(&args(&["--stdin"])).is_err());
         assert!(parse(&args(&["frobnicate"])).is_err());
+    }
+
+    /// The Downloads folder Ember shares by default was seeded from the home
+    /// folder before `EMBERD_DOWNLOAD_DIR` was read, so in a container it named
+    /// a folder nothing downloads to and finished downloads were not shared.
+    #[test]
+    fn the_seeded_downloads_share_follows_the_download_folder() {
+        let home = "/home/emberd/Downloads/Ember".to_string();
+        let completed = Path::new("/downloads/Downloads");
+
+        let mut shared = vec!["/home/emberd/Downloads/Ember/Downloads".to_string(), "/shared/music".to_string()];
+        assert!(follow_seeded_share(&mut shared, std::slice::from_ref(&home), completed));
+        assert_eq!(shared, ["/downloads/Downloads", "/shared/music"], "only the seeded share moves");
+
+        // Already there: nothing to move, and still shared.
+        assert!(follow_seeded_share(&mut shared, std::slice::from_ref(&home), completed));
+        assert_eq!(shared, ["/downloads/Downloads", "/shared/music"]);
+
+        // Taken off the list by the user: not put back.
+        let mut shared = vec!["/shared/music".to_string()];
+        assert!(!follow_seeded_share(&mut shared, &[home], completed));
+        assert_eq!(shared, ["/shared/music"]);
+
+        // A config that moves the download folder takes its share along.
+        let mut shared = vec!["/srv/old/Downloads".to_string()];
+        assert!(follow_seeded_share(&mut shared, &["/srv/old".to_string()], completed));
+        assert_eq!(shared, ["/downloads/Downloads"]);
     }
 }

@@ -195,7 +195,7 @@ pub(crate) use self::downloads::{
     TransferStatusWriteClock,
 };
 #[cfg(feature = "server")]
-pub(crate) use self::channel_xfer::landed_receive;
+pub(crate) use self::channel_xfer::{dismiss_landed_receive, landed_receive};
 pub(crate) use self::friends::{deliver_friend_request_verdict, FriendRequestVerdict};
 pub use self::search::SearchMoreOutcome;
 pub(crate) use self::search::clip_note_comment;
@@ -1266,8 +1266,10 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_dht_pending_publishes: HashMap::new(),
         ember_dht_maint_pings: HashMap::new(),
         ember_source_publish_at: HashMap::new(),
-        ember_named_source_buddy: None,
-        ember_records_buddy: None,
+        ember_named_source_buddies: Vec::new(),
+        ember_record_buddies: HashMap::new(),
+        ember_relaying: false,
+        ember_relayed_publishable: 0,
         ember_source_publish_unix: HashMap::new(),
         ember_keyword_publish_at: HashMap::new(),
         ember_keyword_publish_unix: HashMap::new(),

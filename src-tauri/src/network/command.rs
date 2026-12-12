@@ -3777,6 +3777,9 @@ async fn handle_command_inner(
                 });
             }
             out.extend(super::room_library::pull_snapshots(state));
+            // emberd's page has no folder to find them in afterwards.
+            #[cfg(feature = "server")]
+            out.extend(super::channel_xfer::landed_receive_rows());
             let _ = tx.send(out);
         }
 

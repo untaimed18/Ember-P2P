@@ -1237,7 +1237,16 @@ against KAD.
   6-hour record life up to about 8,640 stay listed at a slower one. A buddy also
   remembers callbacks for only the 1,024 files a publisher proxied through it
   most recently, so older files' searchers fall back to the park/broker path:
-  in practice about 1,024 callable files per buddy.
+  in practice about 1,024 callable files per buddy. From 1.8.5 a library past
+  that names up to three buddies (`ember_source_buddies_wanted`), each file's
+  record naming the one that acked its `PROXY_STORE`: a file keeps its buddy
+  while that one has allowance and carries no more than its share, others go
+  to the buddy carrying the fewest, and only the files naming a buddy no
+  longer named fall due again (an ask still out to one is let go, so a late
+  ack cannot place a record naming it).
+  Each named buddy gets the keepalive. The overlay is unchanged: a record
+  still names one buddy, and a buddy bounces callbacks only for the files it
+  carried (`callbacks_reach_the_publisher_through_each_of_its_buddies`).
 
   **"If abuse appears" is now a number rather than a judgement.**
   `MAX_STORE_IDENTITIES_PER_ADDR` (8) is the only cap keyed on something a

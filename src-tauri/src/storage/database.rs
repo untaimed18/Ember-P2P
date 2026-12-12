@@ -10003,6 +10003,17 @@ impl Database {
         Ok(out)
     }
 
+    /// Rooms a Discover walk heard a signed listing or directory row for at or
+    /// after `since` (Unix seconds).
+    pub fn channel_listings_heard_since(&self, since: i64) -> anyhow::Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT channel_id FROM channel_index_cache WHERE last_seen >= ?1")?;
+        let ids = stmt
+            .query_map(params![since], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
     /// Rooms an earlier Discover walk found, most recently seen first. The age
     /// bound is applied here too: the prune runs only when a walk turns
     /// something up, and a device whose walks keep failing would otherwise go
@@ -23778,6 +23789,17 @@ mod tests {
         assert!(seen(&db).is_empty(), "unknown");
         db.cache_channel_listings(&[cached("ja")]).unwrap();
         assert!(seen(&db)[&created] >= first);
+
+        // What a walk heard lately, for Discover to keep through one that
+        // missed it.
+        let now = chrono::Utc::now().timestamp();
+        assert!(db.channel_listings_heard_since(now - 60).unwrap().contains(&created));
+        db.conn
+            .lock()
+            .execute("UPDATE channel_index_cache SET last_seen = ?1", params![now - 3600])
+            .unwrap();
+        assert!(db.channel_listings_heard_since(now - 60).unwrap().is_empty(), "heard an hour ago");
+        db.cache_channel_listings(&[cached("ja")]).unwrap();
 
         // A joined room starts from its listing's language until the owner's
         // snapshot says otherwise, and only fills a gap.

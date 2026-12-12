@@ -43,17 +43,28 @@
     });
   }
 
+  function ask(question: Question | null | undefined) {
+    if (question && !closed.has(question.id) && !questions.some((q) => q.id === question.id)) {
+      questions = [...questions, question].sort((a, b) => a.id - b.id);
+    }
+  }
+
   onMount(() => {
     const stops: Array<Promise<() => void>> = [
-      listen<Question>('ember:confirm', (event) => {
-        const question = event.payload;
-        if (question && !questions.some((q) => q.id === question.id)) questions = [...questions, question];
-      }),
+      listen<Question>('ember:confirm', (event) => ask(event.payload)),
       listen<number>('ember:confirm-closed', (event) => {
         closed.add(event.payload);
         settle(event.payload);
       }),
     ];
+    // Asked before this page was listening, as across a reload: emberd
+    // still waits on them.
+    void Promise.all(stops)
+      .then(() => invoke<Question[]>('pending_confirms'))
+      .then((waiting) => {
+        for (const question of waiting) ask(question);
+      })
+      .catch((e) => console.error('Failed to read emberd questions:', e));
     return () => {
       for (const stop of stops) void stop.then((fn) => fn()).catch(() => {});
     };
