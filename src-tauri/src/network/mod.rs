@@ -195,7 +195,7 @@ pub(crate) use self::downloads::{
     TransferStatusWriteClock,
 };
 #[cfg(feature = "server")]
-pub(crate) use self::channel_xfer::landed_receive;
+pub(crate) use self::channel_xfer::{dismiss_landed_receive, landed_receive};
 pub(crate) use self::friends::{deliver_friend_request_verdict, FriendRequestVerdict};
 pub use self::search::SearchMoreOutcome;
 pub(crate) use self::search::clip_note_comment;

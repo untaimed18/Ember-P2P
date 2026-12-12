@@ -21,8 +21,10 @@ import {
   favouriteChannels,
   forgetChannelFavourite,
   initChannelsStore,
+  keptUntilDismissed,
   loadChannelFavourites,
   loadChannelNotifyLevels,
+  mergeChannelTransfers,
   mergeChannelUnreadFromSnapshot,
   mergeTransferSnapshot,
   messageMentionsName,
@@ -534,6 +536,25 @@ describe('transfer snapshots', () => {
     onOffer?.({ payload: { ...offer(), xfer_id: 'x2' } });
     expect('risky' in get(channelTransfers).x2).toBe(false);
     await vi.waitFor(() => expect(get(channelTransfers).x2.risky).toBe(true));
+  });
+
+  it('keeps a file received on emberd listed until it is dismissed', async () => {
+    const received = offer({ xfer_id: 'r1', status: 'complete', transferred: 1 });
+    expect(keptUntilDismissed(received, true)).toBe(true);
+    expect(keptUntilDismissed(received, false), 'the desktop app shows its folder instead').toBe(false);
+    expect(keptUntilDismissed(offer({ status: 'failed' }), true)).toBe(false);
+    expect(keptUntilDismissed(offer({ status: 'complete', direction: 'send' }), true)).toBe(false);
+
+    vi.mocked(listChannels).mockResolvedValue([]);
+    await initChannelsStore();
+    channelTransfers.set({ r1: received });
+    eventHandlers.get('ember:xfer-dismissed')?.({ payload: 'r1' });
+    expect(get(channelTransfers)).toEqual({});
+
+    // A snapshot asked for before the dismissal does not bring it back.
+    vi.mocked(listChannelTransfers).mockResolvedValueOnce([received]);
+    await mergeChannelTransfers();
+    expect(get(channelTransfers)).toEqual({});
   });
 });
 

@@ -2195,8 +2195,9 @@ pub(super) async fn apply_xfer_finish(
         if let Some(sender) = ember::crypto::node_id_from_ed25519_bytes(&result.peer) {
             credit_manager.write().await.add_downloaded_over_ember(&sender, result.size);
         }
+        #[cfg(feature = "server")]
         if let Some(landed) = result.final_path.clone() {
-            note_landed_receive(result.xfer_id, landed);
+            note_landed_receive(&result, landed);
         }
     }
     // Tell the sender how it ended either way. It has no other way to find
@@ -2256,24 +2257,45 @@ pub(super) fn remember_declined_xfer(
 
 /// Receives completed this session, newest last, and where each landed.
 /// emberd's "Save to this device" (`commands::channels::save_channel_transfer`)
-/// reads it; nothing records the path anywhere else. A room's transfers list
-/// shows a completed receive only until the page reloads, which an emberd
-/// restart makes it do, so this needs to outlast one page's session alone.
+/// reads it; nothing records the path anywhere else. Its web page lists them
+/// from here too, until dismissed: it has no folder to open them from, and a
+/// row kept only by the page was gone with a reload.
+#[cfg(feature = "server")]
 const LANDED_RECEIVES_KEPT: usize = 1024;
 
-fn landed_receives() -> &'static parking_lot::Mutex<std::collections::VecDeque<([u8; 16], std::path::PathBuf)>> {
-    static LANDED: std::sync::OnceLock<parking_lot::Mutex<std::collections::VecDeque<([u8; 16], std::path::PathBuf)>>> =
+#[cfg(feature = "server")]
+struct LandedReceive {
+    xfer_id: [u8; 16],
+    path: std::path::PathBuf,
+    row: ChannelTransferSnapshot,
+}
+
+#[cfg(feature = "server")]
+fn landed_receives() -> &'static parking_lot::Mutex<std::collections::VecDeque<LandedReceive>> {
+    static LANDED: std::sync::OnceLock<parking_lot::Mutex<std::collections::VecDeque<LandedReceive>>> =
         std::sync::OnceLock::new();
     LANDED.get_or_init(Default::default)
 }
 
-fn note_landed_receive(xfer_id: [u8; 16], landed: std::path::PathBuf) {
+#[cfg(feature = "server")]
+fn note_landed_receive(result: &XferFinishResult, landed: std::path::PathBuf) {
+    let row = ChannelTransferSnapshot {
+        xfer_id: hex::encode(result.xfer_id),
+        channel_id: hex::encode(result.channel_id),
+        peer_pubkey: hex::encode(result.peer),
+        direction: "receive".into(),
+        name: result.name.clone(),
+        size: result.size,
+        transferred: result.size,
+        status: "complete".into(),
+        risky: crate::security::is_dangerous_extension(&result.name),
+    };
     let mut landed_receives = landed_receives().lock();
-    landed_receives.retain(|(id, _)| *id != xfer_id);
+    landed_receives.retain(|kept| kept.xfer_id != result.xfer_id);
     if landed_receives.len() >= LANDED_RECEIVES_KEPT {
         landed_receives.pop_front();
     }
-    landed_receives.push_back((xfer_id, landed));
+    landed_receives.push_back(LandedReceive { xfer_id: result.xfer_id, path: landed, row });
 }
 
 /// Where the receive `xfer_id` landed, if it completed this session.
@@ -2282,8 +2304,21 @@ pub(crate) fn landed_receive(xfer_id: &[u8; 16]) -> Option<std::path::PathBuf> {
     landed_receives()
         .lock()
         .iter()
-        .find(|(id, _)| id == xfer_id)
-        .map(|(_, path)| path.clone())
+        .find(|kept| kept.xfer_id == *xfer_id)
+        .map(|kept| kept.path.clone())
+}
+
+/// The receives completed this session and not dismissed, as rows for the
+/// room's transfers list.
+#[cfg(feature = "server")]
+pub(crate) fn landed_receive_rows() -> Vec<ChannelTransferSnapshot> {
+    landed_receives().lock().iter().map(|kept| kept.row.clone()).collect()
+}
+
+/// Take `xfer_id` off that list. The file stays where it landed.
+#[cfg(feature = "server")]
+pub(crate) fn dismiss_landed_receive(xfer_id: &[u8; 16]) {
+    landed_receives().lock().retain(|kept| kept.xfer_id != *xfer_id);
 }
 
 /// Receives that have ended here, with the verdict their sender was sent.
@@ -2673,6 +2708,39 @@ pub(super) async fn drive_channel_transfers(
                 "stalled",
             );
         }
+    }
+}
+
+/// emberd lists each file received this session, saved from where it landed,
+/// until the page dismisses it.
+#[cfg(all(test, feature = "server"))]
+mod landed_receive_tests {
+    use super::*;
+
+    #[test]
+    fn a_received_file_is_listed_until_dismissed() {
+        let xfer_id = rand::random::<[u8; 16]>();
+        let landed = std::path::PathBuf::from("Channel Files").join("report.pdf");
+        let result = XferFinishResult {
+            xfer_id,
+            channel_id: [1; 16],
+            peer: [2; 32],
+            key: [3; 32],
+            name: "report.pdf".into(),
+            size: 42,
+            status: "complete",
+            final_path: Some(landed.clone()),
+        };
+        note_landed_receive(&result, landed.clone());
+        let id = hex::encode(xfer_id);
+        let row = landed_receive_rows().into_iter().find(|row| row.xfer_id == id).expect("listed");
+        assert_eq!((row.status.as_str(), row.direction.as_str(), row.transferred), ("complete", "receive", 42));
+        assert_eq!(row.channel_id, hex::encode([1u8; 16]));
+        assert_eq!(landed_receive(&xfer_id), Some(landed));
+
+        dismiss_landed_receive(&xfer_id);
+        assert!(landed_receive_rows().iter().all(|row| row.xfer_id != id));
+        assert_eq!(landed_receive(&xfer_id), None, "dismissed, it can no longer be saved from here");
     }
 }
 

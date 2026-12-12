@@ -18,7 +18,7 @@
   import { startClipboardWatch } from '$lib/clipboardWatch';
   import { startIpFilterWatch } from '$lib/ipFilterWatch';
   import { startNetworkBindWatch } from '$lib/networkBindWatch';
-  import { notify } from '$lib/notifications';
+  import { notify, trackTabFocus } from '$lib/notifications';
   import { formatBytes, formatNumber } from '$lib/utils';
 
   import { initNetworkStore, cleanupNetworkStore, startStatsPoll } from '$lib/stores/network';
@@ -415,6 +415,7 @@
     // sending it as the page goes, which is the best that can be done then.
     const onPageHide = () => { void flushToastActions(); };
     window.addEventListener('pagehide', onPageHide);
+    const stopTabFocus = isServer ? trackTabFocus() : undefined;
 
     // Register before consuming the native latch. A close can be prevented by
     // Tauri before this async registration resolves; the backend records that
@@ -900,6 +901,7 @@
       mounted = false;
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
       window.removeEventListener('pagehide', onPageHide);
+      stopTabFocus?.();
       if (revealTimer !== undefined) window.clearTimeout(revealTimer);
       if (hideTimer !== undefined) window.clearTimeout(hideTimer);
       if (handoffCheckTimer !== undefined) window.clearTimeout(handoffCheckTimer);

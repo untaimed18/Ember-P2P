@@ -407,6 +407,7 @@ ember_macros::command_table! {
     #[server] commands::feeds::save_feed_item,
     #[server] commands::chat_attachments::save_chat_attachment,
     #[server] commands::channels::save_channel_transfer,
+    #[server] commands::channels::dismiss_channel_transfer,
     #[server] commands::collections::create_collection_for_download,
     #[server] commands::emule_import::choose_emule_folder_path,
     #[harness] commands::peers::ember_ping_peer,

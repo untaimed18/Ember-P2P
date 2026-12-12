@@ -114,7 +114,76 @@ let deliveryUnavailable = false;
 function emberIsFocused(category: NotifyCategory): boolean {
   if (typeof document === 'undefined') return false;
   if (category !== 'silent_update' && category !== 'finish_action' && chatWindowFocused()) return true;
+  if (pageIsFocused()) return true;
+  return isServer && anotherTabIsFocused();
+}
+
+function pageIsFocused(): boolean {
   return document.visibilityState === 'visible' && document.hasFocus();
+}
+
+/**
+ * emberd: which of its tabs the user is looking at, written down for the
+ * others. Every tab hears every event and has only its own focus to go on, so
+ * one in the background announced what the one in front was showing. Kept
+ * fresh while it has focus, so a tab that closed without saying so stops
+ * counting.
+ */
+const FOCUSED_TAB_KEY = 'ember.focused-tab';
+const FOCUSED_TAB_FRESH_MS = 15_000;
+const thisTab = Math.random().toString(36).slice(2);
+
+function focusedTab(): { id: string; at: number } | null {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(FOCUSED_TAB_KEY) ?? 'null');
+    if (!parsed || typeof parsed !== 'object') return null;
+    const { id, at } = parsed as { id?: unknown; at?: unknown };
+    return typeof id === 'string' && typeof at === 'number' ? { id, at } : null;
+  } catch {
+    return null;
+  }
+}
+
+function anotherTabIsFocused(now = Date.now()): boolean {
+  const tab = focusedTab();
+  return !!tab && tab.id !== thisTab && now - tab.at < FOCUSED_TAB_FRESH_MS;
+}
+
+/** Keep the note of the focused tab while this page is open; returns the
+ *  cleanup. Called once by the layout, on emberd only. */
+export function trackTabFocus(): () => void {
+  const note = () => {
+    try {
+      if (pageIsFocused()) {
+        localStorage.setItem(FOCUSED_TAB_KEY, JSON.stringify({ id: thisTab, at: Date.now() }));
+      } else if (focusedTab()?.id === thisTab) {
+        localStorage.removeItem(FOCUSED_TAB_KEY);
+      }
+    } catch {
+      // No storage: each tab answers for itself, as before.
+    }
+  };
+  const leave = () => {
+    try {
+      if (focusedTab()?.id === thisTab) localStorage.removeItem(FOCUSED_TAB_KEY);
+    } catch {
+      // As above.
+    }
+  };
+  note();
+  const timer = setInterval(note, FOCUSED_TAB_FRESH_MS / 3);
+  window.addEventListener('focus', note);
+  window.addEventListener('blur', note);
+  document.addEventListener('visibilitychange', note);
+  window.addEventListener('pagehide', leave);
+  return () => {
+    clearInterval(timer);
+    window.removeEventListener('focus', note);
+    window.removeEventListener('blur', note);
+    document.removeEventListener('visibilitychange', note);
+    window.removeEventListener('pagehide', leave);
+    leave();
+  };
 }
 
 function withinRateLimit(now: number): boolean {

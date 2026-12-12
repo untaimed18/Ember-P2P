@@ -7132,7 +7132,8 @@ pub async fn open_channel_files_folder(state: crate::host::State<'_, AppState>) 
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
 }
 
-/// Everything currently offered, awaiting an answer, or moving.
+/// Everything currently offered, awaiting an answer, or moving, and on emberd
+/// every file received this session that was not dismissed.
 #[ember_macros::command]
 pub async fn list_channel_transfers(
     state: crate::host::State<'_, AppState>,
@@ -7183,6 +7184,16 @@ pub async fn save_channel_transfer(state: crate::host::State<'_, AppState>, xfer
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     crate::server::saved::offer_file(canonical, &name).await
+}
+
+/// emberd: take a received file off the room's transfers list, in every open
+/// page. The file stays in Channel Files.
+#[ember_macros::command(server)]
+pub fn dismiss_channel_transfer(app: crate::host::AppHandle, xfer_id: String) -> Result<(), String> {
+    let id = parse_xfer_id(&xfer_id)?;
+    crate::network::dismiss_landed_receive(&id);
+    let _ = app.emit("ember:xfer-dismissed", hex::encode(id));
+    Ok(())
 }
 
 fn parse_xfer_id(hex_str: &str) -> Result<[u8; 16], String> {

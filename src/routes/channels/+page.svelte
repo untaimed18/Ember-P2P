@@ -97,6 +97,7 @@
     markChannelMessagesRead,
     openChannelFilesFolder,
     saveChannelTransfer,
+    dismissChannelTransfer,
     channelPresenceConfig,
     setChannelFocus,
     pickAndOfferChannelTransfer,
@@ -168,6 +169,7 @@
     unreadBadgeTone,
     channelTransfers,
     mergeChannelTransfers,
+    channelTransferDismissed,
     type ChannelNotifyLevel,
   } from '$lib/stores/channels';
   import {
@@ -4911,7 +4913,9 @@
                           </button>
                         </div>
                       {:else if t.status === 'complete' && t.direction === 'receive'}
-                        <div class="xfer-actions">
+                        <!-- Listed until dismissed: this is the only way to the file
+                             from here. Dismissing leaves it on the server. -->
+                        <div class="xfer-actions two">
                           <button
                             type="button"
                             class="secondary"
@@ -4919,6 +4923,16 @@
                               void saveChannelTransfer(t.xfer_id).catch((e) => toastError(translateError(e)))}
                           >
                             {m.server_save_to_computer()}
+                          </button>
+                          <button
+                            type="button"
+                            class="ghost"
+                            onclick={() =>
+                              void dismissChannelTransfer(t.xfer_id)
+                                .then(() => channelTransferDismissed(t.xfer_id))
+                                .catch((e) => toastError(translateError(e)))}
+                          >
+                            {m.common_dismiss()}
                           </button>
                         </div>
                       {/if}

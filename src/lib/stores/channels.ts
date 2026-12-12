@@ -11,6 +11,7 @@ import {
   type ChannelTransferInfo,
 } from '$lib/api/channels';
 import { isAppFocused, isAppVisible } from '$lib/utils';
+import { isServer } from '$lib/runtime';
 import { appSettings } from '$lib/stores/settings';
 import { toastsFor } from '$lib/stores/toast';
 import { notify } from '$lib/notifications';
@@ -962,6 +963,32 @@ const TERMINAL_XFER: ReadonlyArray<ChannelTransferInfo['status']> = [
   'unavailable',
 ];
 
+/** A file received on emberd stays listed until dismissed: its Save button is
+ *  the web page's only way to it, and eight seconds was not enough. */
+export function keptUntilDismissed(xfer: ChannelTransferInfo, server = isServer): boolean {
+  return server && xfer.direction === 'receive' && xfer.status === 'complete';
+}
+
+/** Take a transfer off the list now, as its clear timer would. */
+function dropChannelTransfer(xferId: string): void {
+  channelTransfers.update((cur) => {
+    if (!(xferId in cur)) return cur;
+    const { [xferId]: _gone, ...rest } = cur;
+    return rest;
+  });
+}
+
+/** Received files dismissed here or in another tab, which a snapshot asked
+ *  for before the dismissal must not bring back. */
+const dismissedXfers = new Set<string>();
+
+/** A received file was dismissed (`dismiss_channel_transfer`): off the list,
+ *  and kept off it. */
+export function channelTransferDismissed(xferId: string): void {
+  dismissedXfers.add(xferId);
+  dropChannelTransfer(xferId);
+}
+
 const xferClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function scheduleXferClear(xferId: string, epoch: number): void {
@@ -972,11 +999,7 @@ function scheduleXferClear(xferId: string, epoch: number): void {
     setTimeout(() => {
       xferClearTimers.delete(xferId);
       if (epoch !== storeEpoch) return;
-      channelTransfers.update((cur) => {
-        if (!(xferId in cur)) return cur;
-        const { [xferId]: _done, ...rest } = cur;
-        return rest;
-      });
+      dropChannelTransfer(xferId);
     }, 8000),
   );
 }
@@ -1016,7 +1039,8 @@ export async function mergeChannelTransfers(): Promise<void> {
   try {
     const list = await listChannelTransfers();
     if (epoch !== storeEpoch) return;
-    channelTransfers.update((cur) => mergeTransferSnapshot(cur, list));
+    const kept = list.filter((row) => !dismissedXfers.has(row.xfer_id));
+    channelTransfers.update((cur) => mergeTransferSnapshot(cur, kept));
   } catch (e) {
     console.warn('Channels: could not list transfers already in flight', e);
   }
@@ -1580,9 +1604,15 @@ export async function initChannelsStore() {
         const t = event.payload;
         if (!t?.xfer_id) return;
         channelTransfers.update((cur) => ({ ...cur, [t.xfer_id]: t }));
-        if (TERMINAL_XFER.includes(t.status)) {
+        if (TERMINAL_XFER.includes(t.status) && !keptUntilDismissed(t)) {
           scheduleXferClear(t.xfer_id, myEpoch);
         }
+      }),
+    );
+    registered.push(
+      await listen<string>('ember:xfer-dismissed', (event) => {
+        if (myEpoch !== storeEpoch || typeof event.payload !== 'string') return;
+        channelTransferDismissed(event.payload);
       }),
     );
     if (myEpoch !== storeEpoch) {

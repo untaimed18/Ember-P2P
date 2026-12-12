@@ -106,6 +106,31 @@ describe('emberd in the browser', () => {
     expect(FakeNotification.shown).toHaveLength(0);
   });
 
+  it('stays quiet while the user is looking at another of its tabs', async () => {
+    FakeNotification.permission = 'granted';
+    appSettings.set({
+      notifications_enabled: true,
+      notifications_only_when_unfocused: true,
+      notify_download_complete: true,
+    } as AppSettings);
+    const stored = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    vi.stubGlobal('document', { visibilityState: 'hidden', hasFocus: () => false });
+
+    stored.set('ember.focused-tab', JSON.stringify({ id: 'the-one-in-front', at: Date.now() }));
+    await notify('download_complete', 'Download complete', 'one.mkv');
+    expect(FakeNotification.shown).toHaveLength(0);
+
+    // A tab that went away without saying so stops counting.
+    stored.set('ember.focused-tab', JSON.stringify({ id: 'the-one-in-front', at: Date.now() - 60_000 }));
+    await notify('download_complete', 'Download complete', 'two.mkv');
+    expect(FakeNotification.shown).toHaveLength(1);
+  });
+
   it('asks the browser, and reports what it answered', async () => {
     FakeNotification.requestPermission.mockImplementationOnce(async () => 'granted');
     await expect(askForBrowserNotifications()).resolves.toBe('granted');
