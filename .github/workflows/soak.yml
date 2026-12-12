@@ -28,11 +28,35 @@ concurrency:
 jobs:
   fuzz:
     name: Long fuzz loops
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    # In the Ubuntu 22.04 ci.yml's `check-linux` uses, as a container: GitHub
+    # retires its 22.04 runners on April 17, 2027.
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     timeout-minutes: 120
     permissions:
       contents: read
     steps:
+      # Before `checkout`, as in ci.yml's `check-linux`.
+      - name: Install build and desktop dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            xz-utils \
+            build-essential \
+            cmake \
+            pkg-config \
+            file \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,18 +69,6 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: src-tauri
-
-      - name: Install Linux desktop dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libdbus-1-dev \
-            pkg-config \
-            file
 
       # Optimized: the loops verify signatures and seal envelopes, and at this
       # length a debug build spends the job's time on that rather than on inputs.

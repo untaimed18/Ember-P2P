@@ -5,8 +5,10 @@ name: emberd test build
 # Docker image from source, built to prove the Dockerfile still works. Nothing
 # is published; release.yml and emberd-image.yml do that for a release.
 #
-# Built on Ubuntu 22.04 for the same reason the desktop `.deb` is: glibc is
-# only forwards compatible, and 2.35 runs on every distro still supported.
+# Built in Ubuntu 22.04 for the same reason the desktop `.deb` is: glibc is
+# only forwards compatible, and 2.35 runs on every distro still supported. A
+# container, as in release.yml: GitHub retires its 22.04 runners on April 17,
+# 2027.
 
 on:
   workflow_dispatch:
@@ -21,11 +23,30 @@ concurrency:
 jobs:
   tarball:
     name: Linux x86_64 tarball and .deb
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     timeout-minutes: 90
     permissions:
       contents: read
     steps:
+      # As in release.yml's `build-emberd`.
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            xz-utils \
+            build-essential \
+            cmake \
+            clang \
+            pkg-config \
+            file \
+            systemd
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

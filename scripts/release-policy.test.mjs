@@ -793,9 +793,21 @@ test("emberd is attached to the release and kept out of its update", () => {
       /it is missing build-emberd/,
     ],
     [
-      "          - arch: aarch64\n            runner: ubuntu-22.04-arm\n",
+      // The container would be an x86-64 one, and so would emberd.
       "          - arch: aarch64\n            runner: ubuntu-24.04-arm\n",
-      /build-emberd must build aarch64 on ubuntu-22\.04-arm/,
+      "          - arch: aarch64\n            runner: ubuntu-24.04\n",
+      /build-emberd must build aarch64 on ubuntu-24\.04-arm/,
+    ],
+    [
+      "    runs-on: ${{ matrix.runner }}\n    container: ubuntu:22.04\n",
+      "    runs-on: ${{ matrix.runner }}\n    container: ubuntu:24.04\n",
+      /build-emberd must build in ubuntu:22\.04/,
+    ],
+    [
+      // Gone after April 17, 2027, and failing on chosen days before it.
+      "          - arch: x86_64\n            runner: ubuntu-24.04\n",
+      "          - arch: x86_64\n            runner: ubuntu-22.04\n",
+      /ubuntu-22\.04 runners are retired on April 17, 2027/,
     ],
     [
       'find "$EMBER_WINDOWS_BUNDLE_DIR" "$EMBER_LINUX_BUNDLE_DIR" "$EMBERD_OUT_DIR" \\',
@@ -934,9 +946,9 @@ test("each Linux format is built on its own runner, and the AppImage's glibc rea
     [
       // Nothing gates the .deb by glibc: built here, it installs on 22.04 and
       // does not start there.
-      "    name: Build the Linux .deb\n    needs: verify\n    runs-on: ubuntu-22.04\n",
-      "    name: Build the Linux .deb\n    needs: verify\n    runs-on: ubuntu-24.04\n",
-      /build-linux-deb must stay on ubuntu-22\.04/,
+      "    # The release policy holds this job here until then.\n    container: ubuntu:22.04\n",
+      "    # The release policy holds this job here until then.\n    container: ubuntu:24.04\n",
+      /build-linux-deb must stay in ubuntu:22\.04/,
     ],
     [
       // The manifest would follow the runner; the published notes would not.

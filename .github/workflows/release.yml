@@ -186,11 +186,12 @@ jobs:
   build-linux-deb:
     name: Build the Linux .deb
     needs: verify
-    runs-on: ubuntu-22.04
-    # The glibc baseline (2.35) Tauri recommends for shipping, and the same
-    # runner `check-linux` compiles on. A `.deb` links the host's glibc and
-    # glibc is only forwards compatible, so the distro this is built on is the
-    # oldest one the package can run on.
+    runs-on: ubuntu-24.04
+    # Inside Ubuntu 22.04 for its glibc (2.35), the baseline Tauri recommends
+    # for shipping and the one `check-linux` compiles on. A `.deb` links the
+    # build system's glibc and glibc is only forwards compatible, so the distro
+    # this is built in is the oldest one the package can run on. A container
+    # rather than the runner: GitHub retires its 22.04 runners on April 17, 2027.
     #
     # It stays here while the AppImage moves on because a `.deb` before 1.8.0
     # asks for `linux-x86_64-deb` and checks no glibc, so a build from a newer
@@ -199,10 +200,37 @@ jobs:
     # entry's `min_glibc` (`choose_glibc_target` in `commands/updater.rs`), so
     # a newer build can go out there once enough installs have taken 1.8.0.
     # The release policy holds this job here until then.
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     timeout-minutes: 90
     permissions:
       contents: read
     steps:
+      # Before `checkout`, which needs git to clone rather than fall back to a
+      # source tarball. The image is minimal, so this also brings the C
+      # toolchain, `cmake` for aws-lc-sys, `curl` for rustup, and the
+      # `xz-utils` setup-node unpacks its tarball with.
+      - name: Install build and desktop dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            xz-utils \
+            build-essential \
+            cmake \
+            pkg-config \
+            file \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            xdg-utils \
+            desktop-file-utils
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -221,20 +249,6 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: src-tauri
-
-      - name: Install Linux desktop dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libdbus-1-dev \
-            pkg-config \
-            file \
-            xdg-utils \
-            desktop-file-utils
 
       - name: Install frontend dependencies
         run: npm ci
@@ -367,20 +381,43 @@ jobs:
     # The Docker image is made from the tarballs once the release is
     # published, by `emberd-image.yml`.
     #
-    # Ubuntu 22.04 on both, for its glibc (2.35), as the desktop `.deb`: glibc
-    # is only forwards compatible, and the docs give 2.35 as emberd's floor.
+    # Inside Ubuntu 22.04 on both, for its glibc (2.35), as the desktop `.deb`:
+    # glibc is only forwards compatible, and the docs give 2.35 as emberd's
+    # floor. The container takes the runner's machine, so each arch keeps a
+    # runner of its own.
     strategy:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - arch: aarch64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     timeout-minutes: 90
     permissions:
       contents: read
     steps:
+      # As in `build-linux-deb`, without the desktop's libraries: emberd builds
+      # its libdbus in. `systemd` for check-packages.sh, which reads the unit
+      # with systemd-analyze.
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            xz-utils \
+            build-essential \
+            cmake \
+            clang \
+            pkg-config \
+            file \
+            systemd
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
