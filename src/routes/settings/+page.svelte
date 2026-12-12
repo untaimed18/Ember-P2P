@@ -35,7 +35,6 @@
   import ChannelLanguagePicker from '$lib/components/ChannelLanguagePicker.svelte';
   import { setAppSettings, appSettings } from '$lib/stores/settings';
   import { transfers } from '$lib/stores/transfers';
-  import { completedFirst } from '$lib/stores/transfersView';
   import { chatReopenAtLaunch } from '$lib/chatPopout';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
   import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel } from '$lib/downloadCategories';
@@ -64,9 +63,6 @@
     setAntileechPatterns,
     setAntileechEnabled,
     resetAntileechToDefaults,
-    setBlockPrivateIps,
-    setIpFilterAutoUpdate,
-    setIpFilterEnabled,
   } from '$lib/api/security';
   import type { AntiLeechSnapshot } from '$lib/types';
   import { invoke } from '@tauri-apps/api/core';
@@ -157,7 +153,6 @@
   import DownloadHistoryDialog from '$lib/components/DownloadHistoryDialog.svelte';
   import PortTest from '$lib/components/PortTest.svelte';
   import ConnectionDoctor from '$lib/components/ConnectionDoctor.svelte';
-  import { highlightMatches } from '$lib/stores/highlight';
   import SpeedInput from '$lib/components/SpeedInput.svelte';
 
   /** `types::MAX_UPLOAD_QUOTA_GB` and `types::MIN_UPLOAD_QUOTA_SPEED`. */
@@ -1203,6 +1198,12 @@
     }
     let matches = 0;
     const shownIds = new Set<string>();
+    // A match folded away under Advanced would be found and not shown.
+    // Opened here and never closed by the filter: clearing it must leave the
+    // setting just found, perhaps with a value not yet applied, in view.
+    for (const advanced of grid.querySelectorAll<HTMLDetailsElement>('details.advanced-settings')) {
+      advanced.open = true;
+    }
     for (const card of cards) {
       // A section whose own name matches keeps all of its fields, so
       // searching "backup" shows the Backup section rather than only the
@@ -1406,6 +1407,10 @@
       const section = sections.find((s) => panelId(s) === cardId);
       if (!field || !section) return;
       selectSection(section);
+      // Inside an Advanced area the search opened, which stays open; this is
+      // for one the user closed while searching.
+      const advanced = field.closest('details');
+      if (advanced) advanced.open = true;
       // Switching sections scrolls to the top; bring the setting back.
       void tick().then(() => field.scrollIntoView({ block: 'center' }));
     });
@@ -1631,7 +1636,7 @@
       'max_concurrent_downloads', 'max_concurrent_uploads', 'max_sources_per_file',
       'max_connections', 'max_connections_per_five_secs',
       'download_queue_wait_secs', 'multisource_retry_rounds',
-      'max_download_file_size_gib', 'search_timeout_secs', 'max_friends', 'chat_attachment_auto_accept_mb',
+      'max_download_file_size_gib', 'search_timeout_secs', 'chat_attachment_auto_accept_mb',
       'upload_quota_gb', 'upload_quota_speed',
     ] as const;
     const numericValues = s as unknown as Record<string, unknown>;
@@ -1679,7 +1684,6 @@
     s.multisource_retry_rounds = ci(s.multisource_retry_rounds, 1, 20, 3);
     s.max_download_file_size_gib = ci(s.max_download_file_size_gib, 1, 593, 593);
     s.search_timeout_secs = ci(s.search_timeout_secs, 30, 600, 120);
-    s.max_friends = ci(s.max_friends, 1, 500, 200);
     // 0 is "always ask", not an empty box; the ceiling is the attachment cap.
     s.chat_attachment_auto_accept_mb = cn(s.chat_attachment_auto_accept_mb, 2048, 25);
     s.upload_quota_gb = ci(s.upload_quota_gb, 1, UPLOAD_QUOTA_MAX_GB, 50);
@@ -1777,7 +1781,6 @@
     'tcp_port',
     'udp_port',
     'chat_attachment_auto_accept_mb',
-    'max_friends',
     'channel_username',
   ] as const satisfies readonly (keyof AppSettings)[];
   type ApplyField = (typeof APPLY_FIELDS)[number];
@@ -1802,13 +1805,13 @@
     upload_quota_speed: 'bandwidth',
     bandwidth_schedule: 'bandwidth',
     chat_attachment_auto_accept_mb: 'friends',
-    max_friends: 'friends',
     channel_username: 'channels',
   };
 
   /**
-   * Fields the automatic save leaves alone. The anti-leech and IP switches
-   * have commands of their own that apply them to the running filters, and
+   * Fields the automatic save leaves alone. The anti-leech switch and the IP
+   * filter's (on the Security page) have commands of their own that apply them
+   * to the running filters, and
    * the download folder is saved by its picker, which is the only place the
    * save may ask to re-approve it.
    */
@@ -2611,42 +2614,6 @@
     } finally {
       antileechSaving = false;
     }
-  }
-
-  /**
-   * The IP filter switches apply the moment they flip, as the same switches on
-   * the Security page do. Queued so a quick on-off-on reaches the backend in
-   * the order it was clicked.
-   */
-  let ipToggleQueue: Promise<void> = Promise.resolve();
-  function applyIpToggleLive(
-    field: 'ip_filter_enabled' | 'ip_filter_auto_update' | 'block_private_ips',
-    next: boolean,
-  ) {
-    ipToggleQueue = ipToggleQueue.then(async () => {
-      try {
-        if (field === 'ip_filter_enabled') await setIpFilterEnabled(next);
-        else if (field === 'ip_filter_auto_update') await setIpFilterAutoUpdate(next);
-        else await setBlockPrivateIps(next);
-        if (unmounted) return;
-        // Already on disk, so it is not a pending change. Patch only this
-        // field so other pending edits stay pending.
-        if (originalSettings) {
-          try {
-            const base = JSON.parse(originalSettings) as AppSettings;
-            base[field] = next;
-            originalSettings = JSON.stringify(base);
-          } catch { /* malformed baseline; leave as-is */ }
-        }
-        const persisted = await getSettings().catch(() => null);
-        if (persisted) setAppSettings(persisted);
-        showSaveMsg(m.settings_save_success(), false, 2000);
-      } catch (e: unknown) {
-        if (unmounted) return;
-        if (settings) settings[field] = !next;
-        showSaveMsg(translateError(e, m.settings_save_failed()), true, 6000);
-      }
-    });
   }
 
   async function handleAntileechToggle(checked: boolean, gen: number) {
@@ -4040,36 +4007,13 @@
                 <span class="hint">{m.settings_max_uploads_hint()}</span>
               </div>
             </div>
-
-            <!-- eMule's `MaxSourcesPerFile` is a knob its users tune for rare
-                 files, so it sits here beside the other limits. Applied live
-                 on save to every download's source list and the source
-                 cache; the backend floor is 50. -->
-            <div class="field-row">
-              <div class="field half">
-                <label for="max-sources">{m.settings_max_sources_label()}</label>
-                <div class="apply-input">
-                  <input id="max-sources" type="number" min="50" max="2000" bind:value={settings.max_sources_per_file} onkeydown={(e) => applyOnEnter(e, ['max_sources_per_file'])} />
-                  {@render applyButton(['max_sources_per_file'], m.settings_max_sources_label())}
-                </div>
-                <span class="hint">{m.settings_max_sources_hint()}</span>
-              </div>
-              <div class="field half">
-                <label for="max-dl-gib">{m.settings_max_file_size_label()}</label>
-                <div class="apply-input">
-                  <input id="max-dl-gib" type="number" min="1" max="593" bind:value={settings.max_download_file_size_gib} onkeydown={(e) => applyOnEnter(e, ['max_download_file_size_gib'])} />
-                  {@render applyButton(['max_download_file_size_gib'], m.settings_max_file_size_label())}
-                </div>
-                <span class="hint">{m.settings_max_file_size_hint()}</span>
-              </div>
-            </div>
           </div>
 
           <!-- The remaining protocol budget / retry knobs (queue wait, retry
                rounds) stay in AppSettings for config.json and backend clamps,
                but are intentionally not exposed here. `max_sources_per_file`
-               is above and `max_connections` is under Network, because eMule
-               has always exposed both. -->
+               is under Advanced below and `max_connections` under Network's,
+               because eMule has always exposed both. -->
 
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_behavior()}</h4>
@@ -4095,21 +4039,6 @@
                 bind:checked={settings.open_transfers_on_download}
                 ariaLabelledby="open-transfers-label"
                 ariaDescribedby="open-transfers-hint"
-              />
-            </div>
-            <!-- A view choice kept on this device rather than a saved setting;
-                 the Transfers page's More menu sets the same one. -->
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="completed-first-label" for="completed-first-switch">{m.settings_completed_first()}</label>
-                <span class="hint" id="completed-first-hint">{m.settings_completed_first_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="completed-first-switch"
-                checked={$completedFirst}
-                onchange={(on) => completedFirst.set(on)}
-                ariaLabelledby="completed-first-label"
-                ariaDescribedby="completed-first-hint"
               />
             </div>
             <div class="field toggle-row">
@@ -4156,30 +4085,6 @@
               />
             </div>
             {/if}
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="web-sources-label" for="web-sources-switch">{m.settings_web_sources_label()}</label>
-                <span class="hint" id="web-sources-hint">{m.settings_web_sources_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="web-sources-switch"
-                bind:checked={settings.web_sources_enabled}
-                ariaLabelledby="web-sources-label"
-                ariaDescribedby="web-sources-hint"
-              />
-            </div>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="link-mirrors-label" for="link-mirrors-switch">{m.settings_link_mirrors_label()}</label>
-                <span class="hint" id="link-mirrors-hint">{m.settings_link_mirrors_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="link-mirrors-switch"
-                bind:checked={settings.copied_links_carry_mirrors}
-                ariaLabelledby="link-mirrors-label"
-                ariaDescribedby="link-mirrors-hint"
-              />
-            </div>
           </div>
 
           <div class="settings-group">
@@ -4253,6 +4158,56 @@
               {/if}
             </div>
           </div>
+
+          <!-- eMule's `MaxSourcesPerFile` is a knob its users tune for rare
+               files. Applied live on save to every download's source list and
+               the source cache; the backend floor is 50. -->
+          <details class="settings-group advanced-settings">
+            <summary class="subsection-title">{m.settings_advanced()}</summary>
+            <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="field-row">
+              <div class="field half">
+                <label for="max-sources">{m.settings_max_sources_label()}</label>
+                <div class="apply-input">
+                  <input id="max-sources" type="number" min="50" max="2000" bind:value={settings.max_sources_per_file} onkeydown={(e) => applyOnEnter(e, ['max_sources_per_file'])} />
+                  {@render applyButton(['max_sources_per_file'], m.settings_max_sources_label())}
+                </div>
+                <span class="hint">{m.settings_max_sources_hint()}</span>
+              </div>
+              <div class="field half">
+                <label for="max-dl-gib">{m.settings_max_file_size_label()}</label>
+                <div class="apply-input">
+                  <input id="max-dl-gib" type="number" min="1" max="593" bind:value={settings.max_download_file_size_gib} onkeydown={(e) => applyOnEnter(e, ['max_download_file_size_gib'])} />
+                  {@render applyButton(['max_download_file_size_gib'], m.settings_max_file_size_label())}
+                </div>
+                <span class="hint">{m.settings_max_file_size_hint()}</span>
+              </div>
+            </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="web-sources-label" for="web-sources-switch">{m.settings_web_sources_label()}</label>
+                <span class="hint" id="web-sources-hint">{m.settings_web_sources_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="web-sources-switch"
+                bind:checked={settings.web_sources_enabled}
+                ariaLabelledby="web-sources-label"
+                ariaDescribedby="web-sources-hint"
+              />
+            </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="link-mirrors-label" for="link-mirrors-switch">{m.settings_link_mirrors_label()}</label>
+                <span class="hint" id="link-mirrors-hint">{m.settings_link_mirrors_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="link-mirrors-switch"
+                bind:checked={settings.copied_links_carry_mirrors}
+                ariaLabelledby="link-mirrors-label"
+                ariaDescribedby="link-mirrors-hint"
+              />
+            </div>
+          </details>
         </div>
       </section>
 
@@ -4295,18 +4250,6 @@
                 ariaDescribedby="allow-shared-browse-hint"
               />
             </div>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="skip-compress-video-label" for="skip-compress-video-switch">{m.settings_skip_compress_video()}</label>
-                <span class="hint" id="skip-compress-video-hint">{m.settings_skip_compress_video_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="skip-compress-video-switch"
-                bind:checked={settings.skip_compress_video}
-                ariaLabelledby="skip-compress-video-label"
-                ariaDescribedby="skip-compress-video-hint"
-              />
-            </div>
           </div>
 
           <div class="settings-group">
@@ -4323,22 +4266,10 @@
                 ariaDescribedby="watch-folders-hint"
               />
             </div>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="hash-low-priority-label" for="hash-low-priority-switch">{m.settings_hash_low_priority()}</label>
-                <span class="hint" id="hash-low-priority-hint">{m.settings_hash_low_priority_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="hash-low-priority-switch"
-                bind:checked={settings.hash_low_priority}
-                ariaLabelledby="hash-low-priority-label"
-                ariaDescribedby="hash-low-priority-hint"
-              />
-            </div>
           </div>
 
-          <!-- Both automatic uses of the tag, under one explanation of what the
-               tag is, so neither switch has to be understood on its own. -->
+          <!-- The automatic use of the tag, under an explanation of what the
+               tag is, so the switch does not have to be understood on its own. -->
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_name_tag()}</h4>
             <p class="hint section-intro">{m.settings_name_tag_intro()}</p>
@@ -4354,19 +4285,24 @@
                 ariaDescribedby="tag-downloads-hint"
               />
             </div>
+          </div>
+
+          <details class="settings-group advanced-settings">
+            <summary class="subsection-title">{m.settings_advanced()}</summary>
+            <p class="hint">{m.settings_advanced_hint()}</p>
             <div class="field toggle-row">
               <div class="toggle-info">
-                <label class="toggle-title" id="tag-imports-label" for="tag-imports-switch">{m.settings_tag_imports()}</label>
-                <span class="hint" id="tag-imports-hint">{m.settings_tag_imports_hint()}</span>
+                <label class="toggle-title" id="hash-low-priority-label" for="hash-low-priority-switch">{m.settings_hash_low_priority()}</label>
+                <span class="hint" id="hash-low-priority-hint">{m.settings_hash_low_priority_hint()}</span>
               </div>
               <ToggleSwitch
-                id="tag-imports-switch"
-                bind:checked={settings.tag_shared_imports}
-                ariaLabelledby="tag-imports-label"
-                ariaDescribedby="tag-imports-hint"
+                id="hash-low-priority-switch"
+                bind:checked={settings.hash_low_priority}
+                ariaLabelledby="hash-low-priority-label"
+                ariaDescribedby="hash-low-priority-hint"
               />
             </div>
-          </div>
+          </details>
         </div>
       </section>
 
@@ -4438,7 +4374,24 @@
           </div>
 
           <div class="settings-group">
-            <h4 class="subsection-title">{m.settings_group_results()}</h4>
+            <h4 class="subsection-title">{m.settings_group_history()}</h4>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="save-search-history-label" for="save-search-history-switch">{m.settings_save_search_history()}</label>
+                <span class="hint" id="save-search-history-hint">{m.settings_save_search_history_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="save-search-history-switch"
+                bind:checked={settings.save_search_history}
+                ariaLabelledby="save-search-history-label"
+                ariaDescribedby="save-search-history-hint"
+              />
+            </div>
+          </div>
+
+          <details class="settings-group advanced-settings">
+            <summary class="subsection-title">{m.settings_advanced()}</summary>
+            <p class="hint">{m.settings_advanced_hint()}</p>
             <div class="field">
               <label for="search-timeout-secs">{m.settings_search_timeout_label()}</label>
               <div class="apply-input">
@@ -4463,36 +4416,7 @@
               </div>
               <span class="hint">{m.settings_filename_cleanups_hint_prefix()} <code>{m.settings_filename_cleanups_placeholder()}</code>{m.settings_filename_cleanups_hint_suffix()}</span>
             </div>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="highlight-matches-label" for="highlight-matches-switch">{m.settings_highlight_matches()}</label>
-                <span class="hint" id="highlight-matches-hint">{m.settings_highlight_matches_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="highlight-matches-switch"
-                checked={$highlightMatches}
-                onchange={(on) => highlightMatches.set(on)}
-                ariaLabelledby="highlight-matches-label"
-                ariaDescribedby="highlight-matches-hint"
-              />
-            </div>
-          </div>
-
-          <div class="settings-group">
-            <h4 class="subsection-title">{m.settings_group_history()}</h4>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="save-search-history-label" for="save-search-history-switch">{m.settings_save_search_history()}</label>
-                <span class="hint" id="save-search-history-hint">{m.settings_save_search_history_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="save-search-history-switch"
-                bind:checked={settings.save_search_history}
-                ariaLabelledby="save-search-history-label"
-                ariaDescribedby="save-search-history-hint"
-              />
-            </div>
-          </div>
+          </details>
         </div>
       </section>
 
@@ -5087,18 +5011,6 @@
             <div class="field">
               <PortTest />
             </div>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="stun-keepalive-label" for="stun-keepalive-switch">{m.settings_stun_keepalive_label()}</label>
-                <span class="hint" id="stun-keepalive-hint">{m.settings_stun_keepalive_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="stun-keepalive-switch"
-                bind:checked={settings.stun_keepalive_enabled}
-                ariaLabelledby="stun-keepalive-label"
-                ariaDescribedby="stun-keepalive-hint"
-              />
-            </div>
           </div>
 
           <div class="settings-group">
@@ -5130,33 +5042,6 @@
             </div>
           </div>
 
-          <!-- eMule's Connection page keeps `maxconnections` and
-               `MaxConnectionsPerFiveSeconds` in front of the user, and the
-               first of the two decides how many peers can be waiting in your
-               upload queue at all. Both are about what the router can take,
-               which is why they sit with the ports. -->
-          <div class="settings-group">
-            <h4 class="subsection-title">{m.settings_group_connections()}</h4>
-            <div class="field-row">
-              <div class="field half">
-                <label for="max-connections">{m.settings_max_connections()}</label>
-                <div class="apply-input">
-                  <input id="max-connections" type="number" min="1" max="2000" bind:value={settings.max_connections} onkeydown={(e) => applyOnEnter(e, ['max_connections'])} />
-                  {@render applyButton(['max_connections'], m.settings_max_connections())}
-                </div>
-                <span class="hint">{m.settings_max_connections_hint()}</span>
-              </div>
-              <div class="field half">
-                <label for="max-conn-per-five">{m.settings_max_conn_per_five()}</label>
-                <div class="apply-input">
-                  <input id="max-conn-per-five" type="number" min="0" max="500" bind:value={settings.max_connections_per_five_secs} onkeydown={(e) => applyOnEnter(e, ['max_connections_per_five_secs'])} />
-                  {@render applyButton(['max_connections_per_five_secs'], m.settings_max_conn_per_five())}
-                </div>
-                <span class="hint">{m.settings_max_conn_per_five_hint()}</span>
-              </div>
-            </div>
-          </div>
-
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_networks()}</h4>
             <!-- Neither network has a switch: Ember's DHT bootstraps from other
@@ -5177,8 +5062,8 @@
               node; now a choice, because relay attestations travel between
               friends and a reachable node can be asked to carry traffic for
               pairs it never traded with. The session ceiling stays in
-              config.json (`max_relay_sessions`), like max_friends — the
-              on/off decision is the one worth surfacing.
+              config.json (`max_relay_sessions`) — the on/off decision is the
+              one worth surfacing.
             -->
             <div class="field toggle-row">
               <div class="toggle-info">
@@ -5251,6 +5136,45 @@
               />
             </div>
           </div>
+
+          <!-- eMule's `maxconnections` and `MaxConnectionsPerFiveSeconds`
+               decide how many peers can wait in the upload queue and what the
+               router has to take; STUN keep-alive runs on its own. Each is
+               right as it is for nearly everyone. -->
+          <details class="settings-group advanced-settings">
+            <summary class="subsection-title">{m.settings_advanced()}</summary>
+            <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="field-row">
+              <div class="field half">
+                <label for="max-connections">{m.settings_max_connections()}</label>
+                <div class="apply-input">
+                  <input id="max-connections" type="number" min="1" max="2000" bind:value={settings.max_connections} onkeydown={(e) => applyOnEnter(e, ['max_connections'])} />
+                  {@render applyButton(['max_connections'], m.settings_max_connections())}
+                </div>
+                <span class="hint">{m.settings_max_connections_hint()}</span>
+              </div>
+              <div class="field half">
+                <label for="max-conn-per-five">{m.settings_max_conn_per_five()}</label>
+                <div class="apply-input">
+                  <input id="max-conn-per-five" type="number" min="0" max="500" bind:value={settings.max_connections_per_five_secs} onkeydown={(e) => applyOnEnter(e, ['max_connections_per_five_secs'])} />
+                  {@render applyButton(['max_connections_per_five_secs'], m.settings_max_conn_per_five())}
+                </div>
+                <span class="hint">{m.settings_max_conn_per_five_hint()}</span>
+              </div>
+            </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="stun-keepalive-label" for="stun-keepalive-switch">{m.settings_stun_keepalive_label()}</label>
+                <span class="hint" id="stun-keepalive-hint">{m.settings_stun_keepalive_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="stun-keepalive-switch"
+                bind:checked={settings.stun_keepalive_enabled}
+                ariaLabelledby="stun-keepalive-label"
+                ariaDescribedby="stun-keepalive-hint"
+              />
+            </div>
+          </details>
         </div>
       </section>
 
@@ -5290,41 +5214,15 @@
             </div>
           </div>
 
-          <!-- The list itself — downloading, importing, editing ranges — lives
-               on the Security page; these are the switches that decide how it
-               is used, and they apply at once like the ones there. -->
+          <!-- The IP filter's own switches live on the Security page, beside
+               the list they govern; showing them here as well made two places
+               to look for one setting. -->
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_blocking()}</h4>
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="ip-filter-label" for="ip-filter-switch">{m.settings_ip_filter_label()}</label>
-                <span class="hint" id="ip-filter-hint">
-                  {m.settings_ip_filter_hint()}
-                  <a href="/security" onclick={(e) => { e.preventDefault(); void goto('/security'); }}>{m.settings_open_page({ page: m.nav_security() })}</a>
-                </span>
-              </div>
-              <ToggleSwitch
-                id="ip-filter-switch"
-                bind:checked={settings.ip_filter_enabled}
-                ariaLabelledby="ip-filter-label"
-                ariaDescribedby="ip-filter-hint"
-                onchange={(v) => applyIpToggleLive('ip_filter_enabled', v)}
-              />
-            </div>
-            <div class="field toggle-row nested" class:is-disabled={!settings.ip_filter_enabled}>
-              <div class="toggle-info">
-                <label class="toggle-title" id="ip-filter-auto-update-label" for="ip-filter-auto-update-switch">{m.settings_ip_filter_auto_update_label()}</label>
-                <span class="hint" id="ip-filter-auto-update-hint">{m.security_auto_update_title()}</span>
-              </div>
-              <ToggleSwitch
-                id="ip-filter-auto-update-switch"
-                bind:checked={settings.ip_filter_auto_update}
-                disabled={!settings.ip_filter_enabled}
-                ariaLabelledby="ip-filter-auto-update-label"
-                ariaDescribedby="ip-filter-auto-update-hint"
-                onchange={(v) => applyIpToggleLive('ip_filter_auto_update', v)}
-              />
-            </div>
+            <p class="hint">
+              {m.settings_blocking_on_security_page()}
+              <a href="/security" onclick={(e) => { e.preventDefault(); void goto('/security'); }}>{m.settings_open_page({ page: m.nav_security() })}</a>
+            </p>
 
             <div class="field toggle-row">
               <div class="toggle-info">
@@ -5336,20 +5234,6 @@
                 bind:checked={settings.filter_incoming_connections}
                 ariaLabelledby="filter-incoming-label"
                 ariaDescribedby="filter-incoming-hint"
-              />
-            </div>
-
-            <div class="field toggle-row">
-              <div class="toggle-info">
-                <label class="toggle-title" id="block-private-label" for="block-private-switch">{m.settings_block_private_label()}</label>
-                <span class="hint" id="block-private-hint">{m.settings_block_private_hint()}</span>
-              </div>
-              <ToggleSwitch
-                id="block-private-switch"
-                bind:checked={settings.block_private_ips}
-                ariaLabelledby="block-private-label"
-                ariaDescribedby="block-private-hint"
-                onchange={(v) => applyIpToggleLive('block_private_ips', v)}
               />
             </div>
 
@@ -5619,25 +5503,6 @@
                 ariaLabelledby="friend-browse-folders-label"
                 ariaDescribedby="friend-browse-folders-hint"
               />
-            </div>
-          </div>
-
-          <div class="settings-group">
-            <h4 class="subsection-title">{m.settings_group_limits()}</h4>
-            <div class="field">
-              <label for="max-friends">{m.settings_max_friends()}</label>
-              <div class="apply-input">
-                <input
-                  id="max-friends"
-                  type="number"
-                  min="1"
-                  max="500"
-                  bind:value={settings.max_friends}
-                  onkeydown={(e) => applyOnEnter(e, ['max_friends'])}
-                />
-                {@render applyButton(['max_friends'], m.settings_max_friends())}
-              </div>
-              <span class="hint">{m.settings_max_friends_hint()}</span>
             </div>
           </div>
 
@@ -6338,7 +6203,13 @@
               />
             </div>
             {/if}
+          </div>
 
+          <!-- Helping others get Ember: for a computer that stays on, and
+               for people who cannot reach GitHub. -->
+          <details class="settings-group advanced-settings">
+            <summary class="subsection-title">{m.settings_advanced()}</summary>
+            <p class="hint">{m.settings_advanced_hint()}</p>
             {#if !isServer}
             <div class="field toggle-row">
               <div class="toggle-info">
@@ -6366,7 +6237,7 @@
                 ariaDescribedby="seed-releases-hint"
               />
             </div>
-          </div>
+          </details>
         </div>
       </section>
 
@@ -6825,6 +6696,40 @@
 
   .settings-group.hidden {
     display: none;
+  }
+
+  /* A section's expert tuning, folded away so its everyday choices are what
+     the section shows. Opened by the Settings search, so a match inside is
+     never hidden behind it. */
+  .advanced-settings > summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    user-select: none;
+  }
+  .advanced-settings > summary::-webkit-details-marker {
+    display: none;
+  }
+  .advanced-settings > summary::before {
+    content: '';
+    width: 5px;
+    height: 5px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform var(--transition-fast);
+  }
+  .advanced-settings[open] > summary::before {
+    transform: rotate(45deg);
+  }
+  .advanced-settings:not([open]) {
+    gap: 0;
+  }
+  .advanced-settings > .hint {
+    margin: 0;
   }
 
   /* A line of context ahead of a section's groups, where what it says covers

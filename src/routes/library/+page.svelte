@@ -108,7 +108,6 @@
   import { compareAllTime } from '$lib/libraryStats';
   import * as m from '$lib/paraglide/messages';
   import { codedErrorOf, getLocale, translateError } from '$lib/i18n';
-  import { highlightMatches } from '$lib/stores/highlight';
   import { plural } from '$lib/plural';
   import { openChatFilesFolder } from '$lib/api/friends';
   import { openChannelFilesFolder } from '$lib/api/channels';
@@ -5594,7 +5593,7 @@
         onToggleCheck={toggleCheck}
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
-        highlight={$highlightMatches ? debouncedQuery : ''}
+        highlight={debouncedQuery}
         hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing}
       />
     {/if}

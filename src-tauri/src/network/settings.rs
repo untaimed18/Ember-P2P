@@ -102,10 +102,6 @@ pub(super) fn apply_network_settings(
         new_settings.obfuscation_enabled,
         std::sync::atomic::Ordering::Relaxed,
     );
-    state.skip_compress_video_shared.store(
-        new_settings.skip_compress_video,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     *state.download_folders.write() = new_settings.download_folders();
     crate::sharing::feed_downloads::set_roots(&new_settings.download_roots());
     crate::storage::category_folders::set_folders(&new_settings.download_category_folders);

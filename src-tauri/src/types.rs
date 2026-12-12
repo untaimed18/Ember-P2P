@@ -1746,13 +1746,6 @@ pub struct AppSettings {
     /// Save each download as `[Ember-P2P] <name>` when it completes.
     #[serde(default)]
     pub tag_completed_downloads: bool,
-    /// Rename files new to a shared folder to `[Ember-P2P] <name>` once they
-    /// are hashed. Files in the Library when this is turned on are left as
-    /// they are, and so is any file whose content the Library has seen
-    /// before, so a tag taken off by hand is not put back. Completed
-    /// downloads follow `tag_completed_downloads` instead.
-    #[serde(default)]
-    pub tag_shared_imports: bool,
     /// Globally prioritize the first and last part of every download so media
     /// files become previewable as early as possible (eMule's global "preview
     /// priority" preference). When on, every transfer behaves as if its
@@ -1783,10 +1776,6 @@ pub struct AppSettings {
     /// back to empty is always allowed, because that is the safe default.
     #[serde(default)]
     pub preview_player: String,
-    /// Skip compressing video files during upload (eMule: dontcompressavi).
-    /// On by default: video is already compressed, so zlib only spends CPU.
-    #[serde(default = "default_true")]
-    pub skip_compress_video: bool,
     /// Enable the AntiLeech client-software filter. Pattern list lives in
     /// `<data_dir>/antileech.dat` and is loaded at startup; toggling this
     /// at runtime is supported via the `set_antileech_enabled` Tauri
@@ -1886,9 +1875,6 @@ pub struct AppSettings {
     /// itself is unaffected, and a friend's own `files` override wins.
     #[serde(default)]
     pub friend_files_disabled: bool,
-    /// Maximum number of friends allowed (1–500, default 200)
-    #[serde(default = "default_max_friends")]
-    pub max_friends: u32,
     /// Encrypt friend sessions with RC4 obfuscation (default true)
     #[serde(default = "default_true")]
     pub friend_session_encryption: bool,
@@ -2727,10 +2713,6 @@ fn default_search_timeout_secs() -> u64 {
     120
 }
 
-fn default_max_friends() -> u32 {
-    200
-}
-
 /// Anyone in the room may offer, because an offer is only ever a prompt.
 pub const CHANNEL_FILE_OFFERS_EVERYONE: &str = "everyone";
 pub const CHANNEL_FILE_OFFERS_FRIENDS: &str = "friends";
@@ -2910,9 +2892,13 @@ pub fn normalize_auto_away_minutes(minutes: u32) -> u32 {
         .unwrap_or(0)
 }
 
-/// Friends with overrides kept at most: past the friends list's own ceiling
-/// of 500, so a real list always fits and a hand-edited file cannot grow the
-/// config without bound.
+/// Friends kept at most. Fixed rather than a setting: a cap is only ever met
+/// as something in the way of adding someone, and this one is far past any
+/// real list while keeping the per-friend state bounded.
+pub const MAX_FRIENDS: usize = 500;
+
+/// Friends with overrides kept at most: past [`MAX_FRIENDS`], so a real list
+/// always fits and a hand-edited file cannot grow the config without bound.
 pub const MAX_FRIEND_OVERRIDES: usize = 1_000;
 
 /// The warnings that offer "Don't show again", by the names
@@ -3280,12 +3266,10 @@ impl Default for AppSettings {
             open_transfers_on_download: false,
             remove_finished_downloads: false,
             tag_completed_downloads: false,
-            tag_shared_imports: false,
             preview_priority_all: false,
             web_sources_enabled: true,
             copied_links_carry_mirrors: true,
             preview_player: String::new(),
-            skip_compress_video: true,
             antileech_enabled: true,
             uss_enabled: false,
             filename_cleanups: default_filename_cleanups(),
@@ -3316,7 +3300,6 @@ impl Default for AppSettings {
             friend_overrides: std::collections::BTreeMap::new(),
             friend_status: FriendStatus::Online,
             auto_away_minutes: default_auto_away_minutes(),
-            max_friends: default_max_friends(),
             rendezvous_url: default_rendezvous_url(),
             ember_native_enabled: true,
             // A fresh profile already starts on, so there is nothing for the
@@ -3639,9 +3622,9 @@ mod tests {
             ana.clone(): { "chat": false },
             ben.clone(): { "chat": "no" },
         });
-        value["max_friends"] = serde_json::json!(123);
+        value["search_timeout_secs"] = serde_json::json!(123);
         let parsed: AppSettings = serde_json::from_str(&value.to_string()).expect("config still loads");
-        assert_eq!(parsed.max_friends, 123, "fields after it still read");
+        assert_eq!(parsed.search_timeout_secs, 123, "fields after it still read");
         assert_eq!(parsed.friend_overrides.len(), 1);
         assert_eq!(parsed.friend_overrides[&ana].chat, Some(false));
 
@@ -3802,7 +3785,7 @@ mod tests {
         let good = "ab".repeat(32);
         let mut value = serde_json::to_value(AppSettings {
             room_dm_policy: ROOM_DM_POLICY_OFF.into(),
-            max_friends: 123,
+            search_timeout_secs: 123,
             ..AppSettings::default()
         })
         .unwrap();
@@ -3815,7 +3798,7 @@ mod tests {
             { "pubkey": "ef".repeat(32), "rooms": ["ab".repeat(16)], "later_field": 1 },
         ]);
         let parsed: AppSettings = serde_json::from_str(&value.to_string()).expect("config still loads");
-        assert_eq!(parsed.max_friends, 123, "every other setting still reads");
+        assert_eq!(parsed.search_timeout_secs, 123, "every other setting still reads");
         assert_eq!(parsed.room_dm_policy, ROOM_DM_POLICY_OFF);
         let kept = parsed.ignored_members.expect("still a list");
         assert_eq!(kept.len(), 2);

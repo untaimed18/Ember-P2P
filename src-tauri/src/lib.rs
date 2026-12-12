@@ -2796,24 +2796,6 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         }
     });
 
-    // Files new to a shared folder, tagged `[Ember-P2P]` when the user
-    // asked for that. Polled rather than hooked into each hashing pass:
-    // startup, folder adds, rescans and the watcher all add files, and
-    // one sweep over the index covers every one of them.
-    let tag_handle = app_handle.clone();
-    crate::host::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(commands::sharing::IMPORT_TAG_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut seen: commands::sharing::NameTagSeenCache = None;
-        loop {
-            tick.tick().await;
-            let Some(state) = tag_handle.try_state::<AppState>() else {
-                continue;
-            };
-            commands::sharing::tag_new_shared_imports(&tag_handle, &state, &mut seen).await;
-        }
-    });
-
     info!("Ember P2P application started");
     Ok(())
 }

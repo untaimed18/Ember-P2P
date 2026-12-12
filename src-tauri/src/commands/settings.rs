@@ -1058,7 +1058,6 @@ pub(crate) fn soft_repair_settings(settings: &mut AppSettings) -> bool {
     changed |= clamp_assign(&mut settings.multisource_retry_rounds, 1, 20);
     changed |= clamp_assign(&mut settings.max_download_file_size_gib, 1, 593);
     changed |= clamp_assign(&mut settings.search_timeout_secs, 30, 600);
-    changed |= clamp_assign(&mut settings.max_friends, 1, 500);
     changed |= clamp_assign(&mut settings.low_disk_warning_mb, 0, 100 * 1024);
 
     // Friend session encryption is not a user-facing toggle; keep it on even
@@ -1523,12 +1522,6 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
         return Err(coded(
             "settings_search_timeout_invalid",
             "Search timeout must be between 30 and 600 seconds",
-        ));
-    }
-    if !(1..=500).contains(&settings.max_friends) {
-        return Err(coded(
-            "settings_max_friends_invalid",
-            "Max friends must be between 1 and 500",
         ));
     }
     if settings.nickname.trim().is_empty() {
@@ -2132,13 +2125,6 @@ pub async fn update_settings(
             }
             return Err(error);
         }
-    }
-    // Before the setting takes effect: the next tagging pass reads it from the
-    // config, and must find the files already shared recorded as not new.
-    if settings.tag_shared_imports && !old_settings.tag_shared_imports {
-        crate::commands::sharing::seed_name_tag_seen(&state).await;
-    } else if !settings.tag_shared_imports && old_settings.tag_shared_imports {
-        crate::commands::sharing::unseed_name_tag_seen(&state).await;
     }
     {
         let mut config = state.config.write().await;

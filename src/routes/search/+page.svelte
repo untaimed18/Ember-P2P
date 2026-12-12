@@ -77,7 +77,6 @@
   import { highlightTerms, splitHighlights } from '$lib/highlight';
   import { foldForSearch, splitFoldedHighlights } from '$lib/dockSearch';
   import { getLocale } from '$lib/paraglide/runtime';
-  import { highlightMatches } from '$lib/stores/highlight';
   import { fade, scale, slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import * as m from '$lib/paraglide/messages';
@@ -764,11 +763,8 @@
   let filterColumn: FilterColumn = $state('all');
   let filterTextInput = $state('');
   let filterText = $state('');
-  /** The tab's query and the result filter, marked in each name unless the
-   *  user turned highlighting off. */
-  let nameHighlightTerms = $derived(
-    $highlightMatches ? highlightTerms(activeTab?.query ?? '', filterText) : [],
-  );
+  /** The tab's query and the result filter, marked in each name. */
+  let nameHighlightTerms = $derived(highlightTerms(activeTab?.query ?? '', filterText));
   let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let showAdvancedFilters = $state(false);
 

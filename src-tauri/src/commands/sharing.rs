@@ -1408,21 +1408,18 @@ fn checked_file_name(name: &str) -> Result<String, String> {
     Ok(sanitized)
 }
 
-/// Why [`rename_in_place`] left a file as it was: the coded error, and whether
-/// the same rename may well work on a later try.
+/// Why [`rename_in_place`] left a file as it was: the coded error.
 struct RenameFailure {
     error: String,
-    transient: bool,
 }
 
 impl RenameFailure {
     fn lasting(error: String) -> Self {
-        Self { error, transient: false }
+        Self { error }
     }
 
     fn io(code: &'static str, message: &'static str, e: std::io::Error) -> Self {
-        let transient = rename_error_is_transient(&e);
-        Self { error: coded_ctx(code, message, e), transient }
+        Self { error: coded_ctx(code, message, e) }
     }
 }
 
@@ -1430,21 +1427,6 @@ impl From<RenameFailure> for String {
     fn from(failure: RenameFailure) -> Self {
         failure.error
     }
-}
-
-/// Whether a rename failed for a reason another program or a passing moment
-/// is behind: the file is open elsewhere (Windows' sharing and lock
-/// violations), access was refused, or it was not there when looked for.
-fn rename_error_is_transient(e: &std::io::Error) -> bool {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::PermissionDenied
-            | std::io::ErrorKind::NotFound
-            | std::io::ErrorKind::ResourceBusy
-    ) || (cfg!(windows)
-        && matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)))
 }
 
 /// Rename the file at `indexed_path` to `new_name` inside its own folder, on
@@ -1620,9 +1602,6 @@ pub struct TagReport {
     /// Coded errors about the renames as a whole rather than any one file:
     /// the partly shared folders' lists could not follow the files renamed.
     warnings: Vec<String>,
-    /// Paths among `failed` whose rename may work on a later try.
-    #[serde(skip)]
-    retry: Vec<String>,
 }
 
 /// Add `[Ember-P2P] ` to the start of each Library file's name, or with `add`
@@ -1656,7 +1635,6 @@ pub async fn restore_library_file_names(
     check_path_batch(&paths, MAX_TAG_PATHS * 2)?;
     let mut failed = Vec::new();
     let mut unchanged = 0u32;
-    let mut retry = Vec::new();
     let mut candidates = Vec::new();
     {
         let index = state.local_index.read().await;
@@ -1671,7 +1649,6 @@ pub async fn restore_library_file_names(
                     "File is not in the shared-file index",
                     &rename.to,
                 ));
-                retry.push(rename.to);
                 continue;
             };
             if row.hash.is_empty() {
@@ -1689,11 +1666,11 @@ pub async fn restore_library_file_names(
             }
         }
     }
-    let (moves, warning) = rename_library_paths(&app, &state, candidates, &mut failed, &mut retry).await?;
+    let (moves, warning) = rename_library_paths(&app, &state, candidates, &mut failed).await?;
     if !moves.is_empty() {
         info!("Put back the names of {} library file(s)", moves.len());
     }
-    Ok(tag_report(moves, unchanged, failed, warning, retry))
+    Ok(tag_report(moves, unchanged, failed, warning))
 }
 
 /// The name the file now at `current` had at `original`, when that is a name
@@ -1727,7 +1704,6 @@ fn tag_report(
     unchanged: u32,
     failed: Vec<String>,
     warning: Option<String>,
-    retry: Vec<String>,
 ) -> TagReport {
     TagReport {
         renamed: moves
@@ -1737,12 +1713,11 @@ fn tag_report(
         unchanged,
         failed,
         warnings: warning.into_iter().collect(),
-        retry,
     }
 }
 
-/// [`tag_library_files`] without the batch check, for callers inside the app.
-pub(crate) async fn tag_paths(
+/// [`tag_library_files`] once its batch is checked.
+async fn tag_paths(
     app: &crate::host::AppHandle,
     state: &AppState,
     paths: Vec<String>,
@@ -1750,7 +1725,6 @@ pub(crate) async fn tag_paths(
 ) -> Result<TagReport, String> {
     let mut failed = Vec::new();
     let mut unchanged = 0u32;
-    let mut retry = Vec::new();
     let mut candidates = Vec::new();
     {
         let index = state.local_index.read().await;
@@ -1765,7 +1739,6 @@ pub(crate) async fn tag_paths(
                     "File is not in the shared-file index",
                     &path,
                 ));
-                retry.push(path);
                 continue;
             };
             if row.hash.is_empty() {
@@ -1786,7 +1759,7 @@ pub(crate) async fn tag_paths(
             }
         }
     }
-    let (moves, warning) = rename_library_paths(app, state, candidates, &mut failed, &mut retry).await?;
+    let (moves, warning) = rename_library_paths(app, state, candidates, &mut failed).await?;
     if !moves.is_empty() {
         info!(
             "{} {EMBER_NAME_TAG} on {} library file(s)",
@@ -1794,20 +1767,18 @@ pub(crate) async fn tag_paths(
             moves.len()
         );
     }
-    Ok(tag_report(moves, unchanged, failed, warning, retry))
+    Ok(tag_report(moves, unchanged, failed, warning))
 }
 
 /// Rename each Library file of `candidates`, `(path, new name, hash)`, in its
-/// own folder, and bring the Library, the transfer list and the tag's record
-/// along. Failures go to `failed`, and the paths of those that may pass on a
-/// later try to `retry` as well. Returns the moves made, and the coded error
-/// when the partly shared folders' lists could not follow them.
+/// own folder, and bring the Library and the transfer list along. Failures go
+/// to `failed`. Returns the moves made, and the coded error when the partly
+/// shared folders' lists could not follow them.
 async fn rename_library_paths(
     app: &crate::host::AppHandle,
     state: &AppState,
     candidates: Vec<(String, String, String)>,
     failed: &mut Vec<String>,
-    retry: &mut Vec<String>,
 ) -> Result<(Vec<FileMove>, Option<String>), String> {
     if candidates.is_empty() {
         return Ok((Vec::new(), None));
@@ -1832,477 +1803,14 @@ async fn rename_library_paths(
     for (path, hash, result) in outcome {
         match result {
             Ok(to) => moves.push(FileMove { from: path, to, hash }),
-            Err(failure) => {
-                if failure.transient {
-                    retry.push(path);
-                }
-                failed.push(failure.error);
-            }
+            Err(failure) => failed.push(failure.error),
         }
     }
     for mv in &moves {
         crate::commands::transfers::follow_renamed_finished_download(state, mv).await;
     }
     let warning = relocate_library_files(app, state, &moves).await;
-    if !moves.is_empty() {
-        // Decided about now, by hand or by the import pass, so the pass never
-        // puts back a tag the user took off: not before it reached the file,
-        // not after an Undo, not after the file is edited.
-        let decided: Vec<String> = moves
-            .iter()
-            .flat_map(|mv| {
-                [
-                    mv.hash.to_ascii_lowercase(),
-                    name_tag_seen_path(&mv.from),
-                    name_tag_seen_path(&mv.to.to_string_lossy()),
-                ]
-            })
-            .collect();
-        let db = state.db.clone();
-        match tokio::task::spawn_blocking(move || db.mark_name_tag_seen(&decided)).await {
-            Ok(Ok(())) => {
-                NAME_TAG_SEEN_GENERATION.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(Err(e)) => warn!("Could not record renamed files for the {EMBER_NAME_TAG} tag: {e}"),
-            Err(e) => warn!("Could not record renamed files for the {EMBER_NAME_TAG} tag: {e}"),
-        }
-    }
     Ok((moves, warning))
-}
-
-/// How often the Library looks for files new to a shared folder to tag.
-pub(crate) const IMPORT_TAG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Files tagged in one pass at most. A large folder just shared is worked
-/// through over several passes rather than in one burst of renames.
-const MAX_IMPORT_TAGS_PER_PASS: usize = 500;
-
-/// Whether the normalized path `key` is inside the normalized folder `dir`.
-fn key_is_under(key: &str, dir: &str) -> bool {
-    let dir = dir.trim_end_matches(['/', '\\']);
-    key.strip_prefix(dir)
-        .is_some_and(|rest| rest.starts_with(['/', '\\']))
-}
-
-/// The `name_tag_seen` row that says the files already in the Library were
-/// recorded when `tag_shared_imports` was last turned on.
-const NAME_TAG_SEEDED: &str = "seeded";
-
-/// Bumped whenever `name_tag_seen` is reseeded or reset, so a copy of it
-/// read before is known to be stale.
-static NAME_TAG_SEEN_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// The tagging loop's copy of `name_tag_seen`, with the generation it was
-/// read at.
-pub(crate) type NameTagSeenCache = Option<(u64, HashSet<String>)>;
-
-/// Prefix of the `name_tag_seen` entry holding when `tag_shared_imports` was
-/// last turned on, in Unix seconds. Each time adds one; the newest stands.
-const NAME_TAG_SEEDED_AT: &str = "seeded_at:";
-
-/// The `name_tag_seen` entry for a file's path: it was already there when the
-/// setting was turned on, or has been decided about since. An edit hashes the
-/// file again at the same path, and must not make it new.
-fn name_tag_seen_path(path: &str) -> String {
-    format!("path:{}", crate::search::index::normalize_path_key(path))
-}
-
-/// When `tag_shared_imports` was last turned on, from `seen`.
-fn name_tag_seeded_at(seen: &HashSet<String>) -> Option<i64> {
-    seen.iter()
-        .filter_map(|entry| entry.strip_prefix(NAME_TAG_SEEDED_AT)?.parse::<i64>().ok())
-        .max()
-}
-
-/// Whether the file at `path` may be tagged on its own as new: it came into
-/// being at or after `since`, and Windows does not mark it hidden (the name's
-/// leading dot, checked by `may_auto_tag`, is the only mark elsewhere).
-///
-/// "Came into being" is its creation time, or its modification time where the
-/// platform keeps no creation time. A copy or a download into a shared folder
-/// is created then; a file that was already there was not, however late the
-/// Library listed it. Unreadable counts as not new. Blocking.
-fn appeared_since(path: &str, since: i64) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
-            return false;
-        }
-    }
-    meta.created()
-        .or_else(|_| meta.modified())
-        .ok()
-        .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
-        .is_some_and(|age| i64::try_from(age.as_secs()).is_ok_and(|secs| secs >= since))
-}
-
-/// The innermost of `roots` that holds `path`.
-fn innermost_root<'a>(roots: &'a [String], path: &str) -> Option<&'a str> {
-    roots
-        .iter()
-        .filter(|root| crate::security::path_within_dir(path, root))
-        .max_by_key(|root| root.len())
-        .map(String::as_str)
-}
-
-/// Whether a folder between the shared folder `root` and the file at `path`
-/// keeps the file from being tagged on its own: one below `root` that is
-/// dot-named, or that Windows marks hidden, or one at or below `root` that
-/// holds a `.git`, whose files a repository tracks by name. A folder that
-/// cannot be read keeps it too. Blocking.
-fn in_hidden_or_repository_folder(path: &std::path::Path, root: &str) -> bool {
-    let mut folder = path.parent();
-    while let Some(dir) = folder {
-        let dir_str = dir.to_string_lossy();
-        if !crate::security::path_within_dir(&dir_str, root) {
-            return true;
-        }
-        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
-            return true;
-        }
-        if crate::security::path_within_dir(root, &dir_str) {
-            return false;
-        }
-        if dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
-            return true;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
-            return true;
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-            if meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
-                return true;
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = meta;
-        folder = dir.parent();
-    }
-    true
-}
-
-/// Whether the file at `path` sits in a disc's folder structure (see
-/// [`crate::sharing::name_tag::is_disc_structure_folder`]): one at or below
-/// the shared folder `root` that holds it.
-fn in_disc_structure_folder(path: &std::path::Path, root: &str) -> bool {
-    path.ancestors()
-        .skip(1)
-        .take_while(|dir| crate::security::path_within_dir(&dir.to_string_lossy(), root))
-        .any(|dir| {
-            dir.file_name()
-                .is_some_and(|name| crate::sharing::name_tag::is_disc_structure_folder(&name.to_string_lossy()))
-        })
-}
-
-/// Folder listings for [`has_companion_files`], each taken once and kept for
-/// the pass; `None` for a folder that could not be listed.
-type FolderListings = HashMap<std::path::PathBuf, Option<crate::sharing::name_tag::FolderNames>>;
-
-/// Whether another file in the folder of `path` finds it by name or is found
-/// by it (see [`crate::sharing::name_tag::FolderNames::has_companion`]).
-/// Subfolders are not among them. A folder that cannot be listed counts as
-/// holding companions. Blocking.
-fn has_companion_files(path: &std::path::Path, listings: &mut FolderListings) -> bool {
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-        return true;
-    };
-    let listing = listings.entry(folder.to_path_buf()).or_insert_with(|| {
-        std::fs::read_dir(folder).ok().map(|entries| {
-            crate::sharing::name_tag::FolderNames::new(
-                entries
-                    .filter_map(Result::ok)
-                    .filter(|entry| entry.file_type().map_or(true, |kind| !kind.is_dir()))
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned()),
-            )
-        })
-    });
-    listing
-        .as_ref()
-        .is_none_or(|names| names.has_companion(&name.to_string_lossy()))
-}
-
-/// Whether the file at `path`, in the shared folder `root`, is kept from
-/// being tagged on its own by where it sits or what sits beside it: see
-/// [`in_hidden_or_repository_folder`], [`in_disc_structure_folder`] and
-/// [`has_companion_files`]. Blocking.
-fn left_alone_where_it_sits(path: &std::path::Path, root: &str, listings: &mut FolderListings) -> bool {
-    in_hidden_or_repository_folder(path, root)
-        || in_disc_structure_folder(path, root)
-        || has_companion_files(path, listings)
-}
-
-/// Most passes of `tag_shared_imports` that try a file it could not rename
-/// for a passing reason, before it is recorded as seen like any other.
-const MAX_IMPORT_TAG_ATTEMPTS: u32 = 3;
-
-/// Failed passes so far, by content hash, for files `tag_shared_imports` will
-/// try again. For this run only: after a restart each gets its tries anew.
-static IMPORT_TAG_ATTEMPTS: std::sync::LazyLock<Mutex<HashMap<String, u32>>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// Count one pass that tried the files of `tried`, of which `failed` could not
-/// be renamed for a passing reason. Returns those of `failed` to try again on
-/// the next pass; the others have had their tries.
-fn note_import_tag_attempts(
-    attempts: &mut HashMap<String, u32>,
-    tried: &[String],
-    failed: &HashSet<String>,
-) -> HashSet<String> {
-    for hash in tried {
-        if !failed.contains(hash) {
-            attempts.remove(hash);
-        }
-    }
-    failed
-        .iter()
-        .filter(|hash| {
-            let count = attempts.entry((*hash).clone()).or_insert(0);
-            *count += 1;
-            if *count >= MAX_IMPORT_TAG_ATTEMPTS {
-                attempts.remove(*hash);
-                return false;
-            }
-            true
-        })
-        .cloned()
-        .collect()
-}
-
-/// Record that every file in the Library now has been decided about, and when,
-/// so turning on `tag_shared_imports` renames only files that arrive
-/// afterwards.
-///
-/// The Library is not the record that matters: at launch it is still being
-/// listed, and it never holds a drive that is unplugged or a folder past the
-/// scan's cap, so a file it lacks here may well be one already shared. The
-/// time is what decides — a file created before it is never taken for new
-/// (see [`appeared_since`]) — and the files listed are recorded as well, by
-/// content and by path, so one edited later is not taken for new either.
-pub(crate) async fn seed_name_tag_seen(state: &AppState) {
-    let mut entries: Vec<String> = {
-        let index = state.local_index.read().await;
-        index
-            .all_files()
-            .iter()
-            .flat_map(|row| {
-                let hash = (!row.hash.is_empty()).then(|| row.hash.to_ascii_lowercase());
-                hash.into_iter().chain(std::iter::once(name_tag_seen_path(&row.path)))
-            })
-            .collect()
-    };
-    entries.push(NAME_TAG_SEEDED.to_string());
-    entries.push(format!("{NAME_TAG_SEEDED_AT}{}", chrono::Utc::now().timestamp()));
-    let db = state.db.clone();
-    match tokio::task::spawn_blocking(move || db.mark_name_tag_seen(&entries)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!("Could not record the Library's files for the {EMBER_NAME_TAG} tag: {e}"),
-        Err(e) => warn!("Could not record the Library's files for the {EMBER_NAME_TAG} tag: {e}"),
-    }
-    NAME_TAG_SEEN_GENERATION.fetch_add(1, Ordering::SeqCst);
-}
-
-/// Turning `tag_shared_imports` off: the next time it is turned on, the files
-/// added meanwhile are recorded as already there, not renamed.
-pub(crate) async fn unseed_name_tag_seen(state: &AppState) {
-    let db = state.db.clone();
-    if let Ok(Err(e)) =
-        tokio::task::spawn_blocking(move || db.forget_name_tag_seen(&[NAME_TAG_SEEDED.to_string()])).await
-    {
-        warn!("Could not reset the {EMBER_NAME_TAG} tag's record: {e}");
-    }
-    NAME_TAG_SEEN_GENERATION.fetch_add(1, Ordering::SeqCst);
-}
-
-/// One pass of `tag_shared_imports`: tag hashed files whose content the
-/// Library has not seen before, outside the download folders' `Downloads`
-/// (completed downloads follow `tag_completed_downloads`). Every file looked
-/// at is recorded as seen, renamed or not, so a tag the user takes off stays
-/// off. One that could not be renamed for a passing reason, such as another
-/// program holding it open, is tried again on later passes, up to
-/// [`MAX_IMPORT_TAG_ATTEMPTS`] in all.
-///
-/// `cache` is the loop's copy of `name_tag_seen`, read again only when it
-/// was reseeded or reset since, so a pass over an unchanged Library does not
-/// read the whole table.
-pub(crate) async fn tag_new_shared_imports(
-    app: &crate::host::AppHandle,
-    state: &AppState,
-    cache: &mut NameTagSeenCache,
-) {
-    let (downloads, roots): (Vec<String>, Vec<String>) = {
-        let config = state.config.read().await;
-        if !config.settings.tag_shared_imports {
-            *cache = None;
-            return;
-        }
-        let download_roots = config.settings.download_folders().roots();
-        let downloads = download_roots
-            .iter()
-            .map(|root| {
-                crate::search::index::normalize_path_key(
-                    &std::path::Path::new(root).join("Downloads").to_string_lossy(),
-                )
-            })
-            .collect();
-        let mut roots = config.settings.shared_folders.clone();
-        roots.extend(download_roots);
-        (downloads, roots)
-    };
-    let generation = NAME_TAG_SEEN_GENERATION.load(Ordering::SeqCst);
-    if cache.as_ref().is_none_or(|(read_at, _)| *read_at != generation) {
-        let db = state.db.clone();
-        match tokio::task::spawn_blocking(move || db.name_tag_seen_hashes()).await {
-            Ok(Ok(read)) => *cache = Some((generation, read)),
-            Ok(Err(e)) => {
-                warn!("Could not read which files the {EMBER_NAME_TAG} tag has seen: {e}");
-                return;
-            }
-            Err(e) => {
-                warn!("Could not read which files the {EMBER_NAME_TAG} tag has seen: {e}");
-                return;
-            }
-        }
-    }
-    // Turned on some way that did not record the Library first (a restored
-    // backup, a hand-edited config, a seed that failed to save), or seeded by
-    // a build that recorded no time: record it now and rename nothing this
-    // pass. The time it records is what keeps every file already shared out.
-    let seeded_at = cache
-        .as_ref()
-        .filter(|(_, seen)| seen.contains(NAME_TAG_SEEDED))
-        .and_then(|(_, seen)| name_tag_seeded_at(seen));
-    let Some(seeded_at) = seeded_at else {
-        seed_name_tag_seen(state).await;
-        return;
-    };
-    let Some((_, seen)) = cache.as_mut() else {
-        return;
-    };
-    let mut decided: Vec<String> = Vec::new();
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    {
-        let index = state.local_index.read().await;
-        for row in index.all_files() {
-            if row.hash.is_empty() || seen.contains(&row.hash.to_ascii_lowercase()) {
-                continue;
-            }
-            let key = crate::search::index::normalize_path_key(&row.path);
-            if downloads.iter().any(|dir| key_is_under(&key, dir)) {
-                continue;
-            }
-            if decided.len() >= MAX_IMPORT_TAGS_PER_PASS * 2 {
-                break;
-            }
-            decided.push(row.hash.to_ascii_lowercase());
-            let path_entry = format!("path:{key}");
-            // Here when the setting was turned on, or decided about since and
-            // edited: the same file, not a new one.
-            if seen.contains(&path_entry) {
-                continue;
-            }
-            decided.push(path_entry);
-            // One the user took off the network, in a folder they unshared
-            // inside a shared one, is indexed all the same; it is decided
-            // about here, and left as it is.
-            if row.shared
-                && !crate::sharing::name_tag::has_tag(&row.name)
-                && crate::sharing::name_tag::may_auto_tag_new_shared_file(&row.name)
-            {
-                candidates.push((row.path.clone(), row.hash.to_ascii_lowercase()));
-            }
-        }
-    }
-    if decided.is_empty() {
-        return;
-    }
-    let hash_by_path: HashMap<String, String> = candidates
-        .iter()
-        .map(|(path, hash)| (crate::search::index::normalize_path_key(path), hash.clone()))
-        .collect();
-    // Off the network loop: a look at each file's creation time and at the
-    // folders above it, which on a share that is slow to answer is not free,
-    // and at the download history.
-    //
-    // A completed download is not a new import even outside today's
-    // `Downloads`: in a download folder since replaced, or under a mapped
-    // drive that its row names by UNC path. Those follow
-    // `tag_completed_downloads`, which is off for anyone who wants them left.
-    let db = state.db.clone();
-    let to_tag: Vec<String> = tokio::task::spawn_blocking(move || {
-        let hashes: Vec<String> = candidates.iter().map(|(_, hash)| hash.clone()).collect();
-        let history = db.get_download_history_batch(&hashes).unwrap_or_default();
-        let mut listings = HashMap::new();
-        candidates
-            .into_iter()
-            .filter(|(path, hash)| {
-                history.get(hash).map(String::as_str) != Some("completed")
-                    && appeared_since(path, seeded_at)
-                    && innermost_root(&roots, path).is_some_and(|root| {
-                        !left_alone_where_it_sits(std::path::Path::new(path), root, &mut listings)
-                    })
-            })
-            .map(|(path, _)| path)
-            .collect()
-    })
-    .await
-    .unwrap_or_default();
-    // Turned off while this pass was deciding: rename nothing, and record
-    // nothing, so turning it on again starts from the Library as it is then.
-    // The next pass drops the cache when it finds the setting off.
-    if !state.config.read().await.settings.tag_shared_imports {
-        return;
-    }
-    if !to_tag.is_empty() {
-        let tried: Vec<String> = to_tag
-            .iter()
-            .filter_map(|path| hash_by_path.get(&crate::search::index::normalize_path_key(path)).cloned())
-            .collect();
-        let retry = match tag_paths(app, state, to_tag.clone(), true).await {
-            Ok(report) => {
-                if !report.renamed.is_empty() {
-                    info!(
-                        "Added {EMBER_NAME_TAG} to {} file(s) new to a shared folder",
-                        report.renamed.len()
-                    );
-                }
-                for failure in &report.failed {
-                    debug!("Could not add {EMBER_NAME_TAG} to a new shared file: {failure}");
-                }
-                report.retry
-            }
-            Err(e) => {
-                warn!("Could not add {EMBER_NAME_TAG} to new shared files: {e}");
-                to_tag
-            }
-        };
-        let failed: HashSet<String> = retry
-            .iter()
-            .filter_map(|path| hash_by_path.get(&crate::search::index::normalize_path_key(path)).cloned())
-            .collect();
-        let again = {
-            let mut attempts = IMPORT_TAG_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-            note_import_tag_attempts(&mut attempts, &tried, &failed)
-        };
-        let again_paths: HashSet<String> = hash_by_path
-            .iter()
-            .filter(|(_, hash)| again.contains(*hash))
-            .map(|(key, _)| format!("path:{key}"))
-            .collect();
-        decided.retain(|entry| !again.contains(entry) && !again_paths.contains(entry));
-    }
-    seen.extend(decided.iter().cloned());
-    let db = state.db.clone();
-    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || db.mark_name_tag_seen(&decided)).await {
-        warn!("Could not record files the {EMBER_NAME_TAG} tag has seen: {e}");
-    }
 }
 
 /// Open a folder of the Library's tree — a shared folder or one inside it,
@@ -10786,53 +10294,6 @@ mod tests {
         assert!(store_file_snapshot(&other, Vec::new(), older).await.is_ok());
     }
 
-    /// Only a file that came into being once the setting was on counts as new:
-    /// one already shared is older than that however late the Library lists it,
-    /// and one that cannot be read is not new.
-    #[test]
-    fn only_a_file_created_since_the_setting_was_turned_on_is_new() {
-        let dir = std::env::temp_dir().join(format!("ember-name-tag-age-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("Linux.zip");
-        std::fs::write(&file, b"x").unwrap();
-        let path = file.to_string_lossy().into_owned();
-        let now = chrono::Utc::now().timestamp();
-        assert!(appeared_since(&path, now - 60), "created after the cutoff");
-        assert!(!appeared_since(&path, now + 3600), "created before it");
-        assert!(!appeared_since(&dir.join("missing.zip").to_string_lossy(), 0), "unreadable");
-        #[cfg(windows)]
-        {
-            std::process::Command::new("attrib").arg("+h").arg(&file).status().unwrap();
-            assert!(!appeared_since(&path, now - 60), "hidden on Windows");
-            std::process::Command::new("attrib").arg("-h").arg(&file).status().unwrap();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Turned off and on again, the newest time it was turned on stands.
-    #[test]
-    fn the_newest_seed_time_stands() {
-        let seen: HashSet<String> = [
-            NAME_TAG_SEEDED.to_string(),
-            format!("{NAME_TAG_SEEDED_AT}100"),
-            format!("{NAME_TAG_SEEDED_AT}300"),
-            "seeded_at:junk".to_string(),
-            "path:c:\\share\\a.zip".to_string(),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(name_tag_seeded_at(&seen), Some(300));
-        assert_eq!(name_tag_seeded_at(&HashSet::from([NAME_TAG_SEEDED.to_string()])), None);
-    }
-
-    #[test]
-    fn only_files_inside_a_downloads_folder_count_as_inside_it() {
-        assert!(key_is_under(r"c:\dl\downloads\a.zip", r"c:\dl\downloads"));
-        assert!(key_is_under("/dl/Downloads/Video/a.mkv", "/dl/Downloads/"));
-        assert!(!key_is_under(r"c:\dl\downloads2\a.zip", r"c:\dl\downloads"));
-        assert!(!key_is_under(r"c:\dl\downloads", r"c:\dl\downloads"));
-    }
-
     fn folder_lists(
         entries: &[(&str, &[&str])],
     ) -> std::collections::HashMap<String, Vec<String>> {
@@ -10989,82 +10450,6 @@ mod tests {
         assert!(!relocate_folder_list_entries(&mut allowlists, &mut withheld, &moves), "nothing left to move");
     }
 
-    /// A disc copied whole, and files that others find by name or that find
-    /// others by name, are not renamed on their own; files on their own are.
-    #[test]
-    fn files_in_disc_folders_or_with_companions_are_left_alone() {
-        let root = std::env::temp_dir().join(format!("ember-name-tag-companions-{}", rand::random::<u64>()));
-        let dvd = root.join("Film").join("video_ts");
-        let bluray = root.join("Other Film").join("BDMV").join("STREAM");
-        let movies = root.join("Movies");
-        let music = root.join("Music");
-        let archives = root.join("Archives");
-        let shows = root.join("Shows");
-        let season = root.join("Show Name Season 1");
-        for dir in [&dvd, &bluray, &movies, &music, &archives, &shows, &season.join("Show.S01")] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let files = [
-            dvd.join("VTS_01_1.VOB"),
-            dvd.join("VTS_01_0.IFO"),
-            bluray.join("00000.m2ts"),
-            movies.join("Movie.mkv"),
-            movies.join("Movie.en.srt"),
-            movies.join("Holiday.mkv"),
-            music.join("Album.flac"),
-            music.join("Album.cue"),
-            archives.join("x.rar"),
-            archives.join("x.r00"),
-            archives.join("y.zip"),
-            archives.join("Y.Z01"),
-            archives.join("Disc.img"),
-            archives.join("Disc.ccd"),
-            archives.join("Disc.sub"),
-            archives.join("Linux.iso"),
-            shows.join("Show.S01E01.mkv"),
-            shows.join("Show.S01E02.mkv"),
-            season.join("Show.Name.S01E01.mkv"),
-            season.join("Show.Name.S01E02.mkv"),
-            season.join("Show.S01E03.mkv"),
-            season.join("Show.Name.nfo"),
-            season.join("Show.Name.jpg"),
-        ];
-        for file in &files {
-            std::fs::write(file, b"").unwrap();
-        }
-        let root_str = root.to_string_lossy().into_owned();
-        let mut listings = HashMap::new();
-        for left in [
-            dvd.join("VTS_01_1.VOB"),
-            bluray.join("00000.m2ts"),
-            movies.join("Movie.mkv"),
-            music.join("Album.flac"),
-            archives.join("x.rar"),
-            archives.join("y.zip"),
-            archives.join("Disc.img"),
-        ] {
-            assert!(left_alone_where_it_sits(&left, &root_str, &mut listings), "{}", left.display());
-        }
-        for tagged in [
-            movies.join("Holiday.mkv"),
-            archives.join("Linux.iso"),
-            shows.join("Show.S01E01.mkv"),
-            shows.join("Show.S01E02.mkv"),
-            season.join("Show.Name.S01E01.mkv"),
-            season.join("Show.Name.S01E02.mkv"),
-            season.join("Show.S01E03.mkv"),
-        ] {
-            assert!(!left_alone_where_it_sits(&tagged, &root_str, &mut listings), "{}", tagged.display());
-        }
-        assert!(listings.len() <= 7, "each folder listed once");
-        let disc_root = dvd.to_string_lossy().into_owned();
-        assert!(
-            left_alone_where_it_sits(&dvd.join("VTS_01_1.VOB"), &disc_root, &mut listings),
-            "a disc folder shared itself"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// Undo gives back the name exactly as it was, spaces and all, but only
     /// within the file's own folder and only a name that needs no altering.
     #[test]
@@ -11075,36 +10460,6 @@ mod tests {
         assert!(restored_file_name(&sep("/other/Linux.zip"), &current).is_err(), "another folder");
         assert!(restored_file_name(&sep("/share/a?.zip"), &current).is_err(), "an unsafe name");
         assert!(restored_file_name(&sep("/share/Linux.zip "), &current).is_err(), "one Windows would trim");
-    }
-
-    #[test]
-    fn files_open_elsewhere_or_raced_away_are_worth_another_try() {
-        use std::io::{Error, ErrorKind};
-        assert!(rename_error_is_transient(&Error::from(ErrorKind::PermissionDenied)));
-        assert!(rename_error_is_transient(&Error::from(ErrorKind::NotFound)));
-        assert!(!rename_error_is_transient(&Error::from(ErrorKind::InvalidInput)));
-        #[cfg(windows)]
-        {
-            assert!(rename_error_is_transient(&Error::from_raw_os_error(32)), "sharing violation");
-            assert!(rename_error_is_transient(&Error::from_raw_os_error(33)), "lock violation");
-        }
-    }
-
-    /// A file that keeps failing for a passing reason is tried on three
-    /// passes, then given up on; one that succeeds starts its count over.
-    #[test]
-    fn a_file_is_given_up_on_after_three_failed_passes() {
-        let mut attempts = HashMap::new();
-        let tried = vec!["aa".to_string(), "bb".to_string()];
-        let failed: HashSet<String> = HashSet::from(["aa".to_string()]);
-        assert_eq!(note_import_tag_attempts(&mut attempts, &tried, &failed), failed);
-        assert_eq!(note_import_tag_attempts(&mut attempts, &tried, &failed), failed);
-        assert!(note_import_tag_attempts(&mut attempts, &tried, &failed).is_empty(), "third pass");
-        assert!(attempts.is_empty());
-
-        note_import_tag_attempts(&mut attempts, &tried, &failed);
-        note_import_tag_attempts(&mut attempts, &tried, &HashSet::new());
-        assert!(attempts.is_empty(), "renamed at last");
     }
 
     /// Re-approving a folder while hashing is stopped leaves the Stop alone
@@ -11118,44 +10473,6 @@ mod tests {
         assert!(defer_while_hashing_paused(&paused, &dirty));
         assert!(paused.load(Ordering::Relaxed), "still stopped");
         assert!(dirty.load(Ordering::Relaxed), "the resume's reload picks it up");
-    }
-
-    /// New files under a hidden or dot-named folder, or anywhere in a git
-    /// repository, are not renamed on their own; a plain subfolder is fine.
-    #[test]
-    fn files_in_hidden_folders_and_repositories_are_left_alone() {
-        let root = std::env::temp_dir().join(format!("ember-name-tag-tree-{}", rand::random::<u64>()));
-        let plain = root.join("Movies").join("2026");
-        let dotted = root.join(".cache").join("thumbs");
-        let repo = root.join("project");
-        let objects = repo.join(".git").join("objects").join("e6");
-        let repo_media = repo.join("assets");
-        for dir in [&plain, &dotted, &objects, &repo_media] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let root_str = root.to_string_lossy().into_owned();
-        assert!(!in_hidden_or_repository_folder(&plain.join("a.mkv"), &root_str));
-        assert!(!in_hidden_or_repository_folder(&root.join("a.mkv"), &root_str), "directly in the share");
-        assert!(in_hidden_or_repository_folder(&dotted.join("a.jpg"), &root_str));
-        assert!(in_hidden_or_repository_folder(&objects.join("9de29bb2d1d6434b8b29ae775ad8c2e48c5391"), &root_str));
-        assert!(in_hidden_or_repository_folder(&repo_media.join("logo.png"), &root_str), "a working tree");
-        assert!(in_hidden_or_repository_folder(&repo.join("README.pdf"), &root_str));
-        #[cfg(windows)]
-        {
-            let hidden = root.join("Hidden");
-            std::fs::create_dir_all(&hidden).unwrap();
-            std::process::Command::new("attrib").arg("+h").arg(&hidden).status().unwrap();
-            assert!(in_hidden_or_repository_folder(&hidden.join("a.mkv"), &root_str), "hidden on Windows");
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_innermost_shared_folder_is_the_one_a_file_belongs_to() {
-        let roots = vec![sep("/share"), sep("/share/.inner")];
-        assert_eq!(innermost_root(&roots, &sep("/share/.inner/a.mkv")), Some(roots[1].as_str()));
-        assert_eq!(innermost_root(&roots, &sep("/share/a.mkv")), Some(roots[0].as_str()));
-        assert_eq!(innermost_root(&roots, &sep("/elsewhere/a.mkv")), None);
     }
 
     #[test]

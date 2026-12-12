@@ -1041,7 +1041,6 @@ export interface AppSettings {
   /** External media player for Preview; empty uses the system default handler.
    *  Only settable via `pickPreviewPlayer()` — see that function. */
   preview_player: string;
-  skip_compress_video: boolean;
   /** When on, peers whose advertised client-software string matches any
    *  pattern in `<data_dir>/antileech.dat` are rejected at handshake
    *  (software label plus mod tag). */
@@ -1116,11 +1115,6 @@ export interface AppSettings {
   auto_away_minutes: number;
   /** Save each download as `[Ember-P2P] <name>` when it completes. */
   tag_completed_downloads: boolean;
-  /** Rename files new to a shared folder to `[Ember-P2P] <name>` once
-   *  hashed; files already in the Library are left as they are. */
-  tag_shared_imports: boolean;
-  /** Maximum number of friends allowed (1–500) */
-  max_friends: number;
   /**
    * Rendezvous server URL for Ember friend discovery.
    *

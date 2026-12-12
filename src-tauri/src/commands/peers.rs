@@ -411,15 +411,12 @@ pub async fn add_friend(
         }
     }
 
-    let max_friends = {
-        let config = state.config.read().await;
-        config.settings.max_friends
-    };
+    let max_friends = crate::types::MAX_FRIENDS;
 
     let newly_inserted = {
         let mut friends = state.friend_hashes.write().await;
-        if friends.len() as u32 >= max_friends && !friends.contains(&hash) {
-            return Err(coded_ctx("peers_friend_limit_reached", format!("Friend limit reached ({max_friends}). Increase the limit in Settings > Friends."), max_friends));
+        if friends.len() >= max_friends && !friends.contains(&hash) {
+            return Err(coded_ctx("peers_friend_limit_reached", format!("Friend limit reached ({max_friends}). Remove a friend to add another."), max_friends));
         }
         // `insert` returns false if the hash was already present (e.g. a
         // re-add / nickname update). Track that so a DB failure only rolls
@@ -1594,15 +1591,12 @@ pub async fn accept_friend_request(
         ));
     }
 
-    let max_friends = {
-        let config = state.config.read().await;
-        config.settings.max_friends
-    };
+    let max_friends = crate::types::MAX_FRIENDS;
 
     let newly_inserted = {
         let mut friends = state.friend_hashes.write().await;
-        if friends.len() as u32 >= max_friends && !friends.contains(&hash) {
-            return Err(coded_ctx("peers_friend_limit_reached", format!("Friend limit reached ({max_friends}). Increase the limit in Settings > Friends."), max_friends));
+        if friends.len() >= max_friends && !friends.contains(&hash) {
+            return Err(coded_ctx("peers_friend_limit_reached", format!("Friend limit reached ({max_friends}). Remove a friend to add another."), max_friends));
         }
         // Only roll back below if we actually added a new entry, so a DB
         // failure can't evict a friend who was already in the set.

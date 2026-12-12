@@ -1205,9 +1205,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         obfuscation_enabled_shared: Arc::new(std::sync::atomic::AtomicBool::new(
             settings.obfuscation_enabled,
         )),
-        skip_compress_video_shared: Arc::new(std::sync::atomic::AtomicBool::new(
-            settings.skip_compress_video,
-        )),
         download_folders: settings.download_folders().shared(),
         known_records_shared: Default::default(),
         filter_incoming_shared: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -2124,7 +2121,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         let ul_friends_only = shared_friends_only_hashes.clone();
         let ul_known_records = state.known_records_shared.clone();
         let ul_antileech = shared_antileech.clone();
-        let ul_skip_compress = state.skip_compress_video_shared.clone();
         let ul_filter_incoming = state.filter_incoming_shared.clone();
         let ul_share_browsing = state.share_browsing_shared.clone();
         let ul_obfuscation = state.obfuscation_enabled_shared.clone();
@@ -2196,7 +2192,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 ul_friends_only,
                 ul_known_records,
                 ul_antileech,
-                ul_skip_compress,
                 ul_filter_incoming,
                 ul_share_browsing,
                 ul_fw_probes,
