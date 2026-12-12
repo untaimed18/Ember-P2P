@@ -2,8 +2,9 @@
 # root:
 #
 #   docker build -f packaging/emberd/Dockerfile -t emberd .
-#   docker run -d --name emberd -p 4711:4711 -p 4662:4662/tcp -p 4662:4662/udp \
-#     -p 4672:4672/udp -v emberd-data:/data -v /srv/downloads:/downloads emberd
+#   docker run -d --name emberd --stop-timeout 60 -p 4711:4711 -p 4662:4662/tcp \
+#     -p 4662:4662/udp -p 4672:4672/udp -v emberd-data:/data \
+#     -v /srv/downloads:/downloads emberd
 #   docker logs emberd          (the setup code for the first visit is here)
 #
 # Then open http://<this host>:4711. The web interface listens on every

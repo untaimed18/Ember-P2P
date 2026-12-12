@@ -377,6 +377,12 @@ pub fn answer_confirm(app: crate::host::AppHandle, id: u64, accepted: bool) {
     crate::host::answer_confirm(&app, id, accepted);
 }
 
+/// The `ember:confirm` questions still waiting, for a page that just opened.
+#[ember_macros::command(server)]
+pub fn pending_confirms(app: crate::host::AppHandle) -> Vec<crate::host::ConfirmRequest> {
+    crate::host::pending_confirms(&app)
+}
+
 /// Answers at once: the main window times the round trip to tell its own
 /// thread being busy from the backend being slow to reply (`src/lib/uiStall.ts`).
 #[ember_macros::command]

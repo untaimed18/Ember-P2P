@@ -390,6 +390,7 @@ ember_macros::command_table! {
     #[desktop] finish_action::run_finish_action_now,
     #[desktop] tray::set_tray_labels,
     #[server] commands::system::answer_confirm,
+    #[server] commands::system::pending_confirms,
     #[server] commands::settings::ember_link_address,
     #[server] commands::settings::release_notes_address,
     #[server] commands::settings::support_page_address,

@@ -3147,6 +3147,52 @@ fn mark_restore_applied(staging: &Path) -> bool {
     }
 }
 
+/// emberd's part of [`sanitize_restored_config`]: the download folder becomes
+/// emberd's own (the web interface cannot choose one), the archive's
+/// `Downloads` share follows it there, and earlier download folders and shares
+/// outside what the config allows are dropped. Whether anything changed.
+#[cfg(feature = "server")]
+fn confine_restored_folders(obj: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    use crate::commands::settings::normalized_path_components as parts_of;
+    use crate::commands::share_browser::operator_allows;
+    let mut changed = false;
+    let restored = obj.get("download_folder").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let folder = crate::commands::share_browser::server_download_folder();
+    let folder_text = folder.to_string_lossy().into_owned();
+    // None restored is the default already, which is emberd's.
+    if !restored.is_empty() && parts_of(&folder) != parts_of(Path::new(&restored)) {
+        tracing::warn!("Kept emberd's download folder {folder_text} rather than the restored {restored}");
+        obj.insert("download_folder".to_string(), serde_json::Value::String(folder_text));
+        changed = true;
+        if let Some(shared) = obj.get_mut("shared_folders").and_then(|v| v.as_array_mut()) {
+            let restored_downloads = parts_of(&Path::new(&restored).join("Downloads"));
+            for entry in shared.iter_mut() {
+                if entry.as_str().is_some_and(|path| !restored.is_empty() && parts_of(Path::new(path)) == restored_downloads) {
+                    *entry = serde_json::Value::String(folder.join("Downloads").to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    for (key, what) in [
+        ("previous_download_folders", "earlier download folder(s)"),
+        ("shared_folders", "shared folder(s)"),
+    ] {
+        let Some(folders) = obj.get_mut(key).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        let before = folders.len();
+        folders.retain(|folder| folder.as_str().is_some_and(|path| operator_allows(Path::new(path))));
+        if folders.len() != before {
+            tracing::warn!(
+                "Dropped {} restored {what} outside the folders emberd's config allows",
+                before - folders.len()
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Repair paths in a restored config that only made sense on the machine the
 /// backup came from.
 ///
@@ -3194,6 +3240,15 @@ fn sanitize_restored_config(data_dir: &Path) -> Option<String> {
             serde_json::Value::String(String::new()),
         );
         changed = true;
+    }
+
+    // On emberd the archive does not choose folders: the operator's config
+    // does. A download folder or share it names outside what the config allows
+    // would otherwise be created and approved at the next start (download
+    // folders), or be one Re-approve away from being shared (shares).
+    #[cfg(feature = "server")]
+    {
+        changed |= confine_restored_folders(obj);
     }
 
     if let Some(folder) = obj
@@ -4387,6 +4442,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // On emberd the config's folders win instead: see
+    // `emberd_keeps_its_own_folders_over_a_restored_configs`.
+    #[cfg(not(feature = "server"))]
     #[test]
     fn a_restored_config_pointing_at_a_missing_location_is_repaired() {
         let dir = scratch("sanitize");
@@ -4439,6 +4497,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// emberd's config, not the archive, says where downloads go and what may
+    /// be shared: the restored download folder gives way to emberd's, its
+    /// `Downloads` share follows, and what lies outside the config is dropped.
+    #[cfg(feature = "server")]
+    #[test]
+    fn emberd_keeps_its_own_folders_over_a_restored_configs() {
+        let dir = scratch("confine");
+        let own = crate::commands::share_browser::server_download_folder();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let elsewhere = dir.join("elsewhere");
+        let inside_own = own.join("Older");
+        let mut config = serde_json::json!({
+            "download_folder": text(&elsewhere),
+            "previous_download_folders": [text(&dir.join("older")), text(&inside_own)],
+            "shared_folders": [
+                text(&elsewhere.join("Downloads")),
+                text(&dir.join("music")),
+                text(&own.join("..").join("escaped")),
+            ],
+        });
+        assert!(confine_restored_folders(config.as_object_mut().unwrap()));
+        assert_eq!(config["download_folder"], serde_json::json!(text(&own)));
+        assert_eq!(config["previous_download_folders"], serde_json::json!([text(&inside_own)]));
+        assert_eq!(
+            config["shared_folders"],
+            serde_json::json!([text(&own.join("Downloads"))]),
+            "the archive's Downloads share follows; the rest, `..` included, is outside"
+        );
+
+        let mut bare = serde_json::json!({ "nickname": "kept" });
+        assert!(!confine_restored_folders(bare.as_object_mut().unwrap()));
+        assert!(bare.get("download_folder").is_none(), "none restored is the default already");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A relative download folder would be made wherever the process started,
     /// and is replaced like one that cannot be created.
     #[test]
@@ -4456,6 +4549,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(feature = "server"))]
     #[test]
     fn restored_folders_on_a_network_share_are_not_kept() {
         let dir = scratch("sanitize-share");

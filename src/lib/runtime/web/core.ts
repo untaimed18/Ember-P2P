@@ -9,6 +9,15 @@ import { loggedOut, REQUEST_HEADER } from './session';
 
 export type InvokeArgs = Record<string, unknown>;
 
+/** Set from `pagehide`, ahead of the layout's own listener, which sends what
+ *  Undo toasts held back: a request the page makes as it goes is cancelled
+ *  with it unless it is `keepalive`. */
+let leaving = false;
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => { leaving = true; });
+  window.addEventListener('pageshow', () => { leaving = false; });
+}
+
 export async function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
   let response: Response;
   try {
@@ -17,6 +26,7 @@ export async function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', [REQUEST_HEADER]: '1' },
       body: JSON.stringify(args ?? {}),
+      keepalive: leaving,
     });
   } catch {
     // The browser's own words for it ("Failed to fetch") are English and

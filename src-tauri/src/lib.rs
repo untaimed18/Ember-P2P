@@ -941,11 +941,16 @@ pub(crate) fn init_process() -> Option<tracing_appender::non_blocking::WorkerGua
     // Colours only for a terminal: journald and `docker logs` keep the escape
     // codes as text.
     let colour = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    // emberd's console is its operator's log, and its messages to them name
+    // folders; the log file keeps every path pseudonymised.
+    let console = if cfg!(feature = "server") {
+        security::logging::PrivacyMakeWriter::keeping_paths(std::io::stdout, verbose_diagnostics)
+    } else {
+        security::logging::PrivacyMakeWriter::new(std::io::stdout, verbose_diagnostics)
+    };
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer().with_ansi(colour).with_writer(
-            security::logging::PrivacyMakeWriter::new(std::io::stdout, verbose_diagnostics),
-        ))
+        .with(tracing_subscriber::fmt::layer().with_ansi(colour).with_writer(console))
         .with(file_layer)
         .init();
 
@@ -1233,9 +1238,9 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // Re-approved on every start, not only the first: a container recreated
     // over the same mounts gives them new identities.
     #[cfg(feature = "server")]
-    let reapproved_roots = operator_roots;
+    let server::OperatorRoots { named: reapproved_roots, approved_before: reapproved_if_recorded } = operator_roots;
     #[cfg(not(feature = "server"))]
-    let reapproved_roots: Vec<String> = Vec::new();
+    let (reapproved_roots, reapproved_if_recorded) = (Vec::<String>::new(), Vec::<String>::new());
     // The backup deliberately leaves out `approved_roots.json`, whose
     // records bind folders to one machine's file identities, so the
     // download folders a restore just brought back are approved here,
@@ -1256,6 +1261,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         &configured_roots,
         &import_roots,
         &reapproved_roots,
+        &reapproved_if_recorded,
     )
     .map_err(|error| anyhow::anyhow!("Failed to load approved filesystem roots: {error}"))?;
     sharing::feed_files::allow_list_dirs(&data_dir);

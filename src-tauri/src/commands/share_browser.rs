@@ -710,6 +710,61 @@ pub(crate) fn outside_browse_roots(_path: &Path) -> bool {
     false
 }
 
+/// Whether emberd's operator lets the web interface use `path` without it
+/// having been picked in the folder browser: inside a `browse_under` folder,
+/// named in the config, or inside emberd's download folder (the config's, or
+/// the default when it names none). A folder that reaches the settings some
+/// other way (a restored backup) is otherwise outside what the operator
+/// allowed, however it is approved. Always, for the desktop app.
+#[cfg(feature = "server")]
+pub(crate) fn operator_allows(path: &Path) -> bool {
+    // Taken as written, `..` would climb out of a folder it seems to be in.
+    if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let path = resolved(path);
+    !outside_browse_roots(&path)
+        || crate::server::operator_shared_folders()
+            .iter()
+            .any(|named| resolved(Path::new(named)) == path)
+        || path.starts_with(resolved(&server_download_folder()))
+}
+
+/// `path` with the part of it that exists resolved (links followed, and on
+/// Windows in the `\\?\` form) and the rest as written: a folder not made yet
+/// is still where its parent is, and compares as its parent does.
+#[cfg(feature = "server")]
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut out) = existing.canonicalize() {
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// emberd's download folder: the config's, or the default when it names none
+/// (the web interface cannot choose one).
+#[cfg(feature = "server")]
+pub(crate) fn server_download_folder() -> PathBuf {
+    crate::server::operator_download_folder()
+        .unwrap_or_else(|| PathBuf::from(crate::types::default_download_folder()))
+}
+
+#[cfg(not(feature = "server"))]
+pub(crate) fn operator_allows(_path: &Path) -> bool {
+    true
+}
+
 fn this_pc_children() -> Vec<PendingChild> {
     let mut children = special_folder_children();
     for (letter, path) in logical_drives() {

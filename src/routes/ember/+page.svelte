@@ -27,6 +27,7 @@
   import { EMBER_DIAG_FAILURE_THRESHOLD } from '$lib/emberJoin';
   import { emberJoinTimedOut } from '$lib/stores/emberJoin';
   import { checkForUpdates, installUpdate, restartToUpdate, systemTooOldMessage, updater } from '$lib/stores/updater';
+  import { isServer } from '$lib/runtime';
   import NetworkStatusTiles from '$lib/components/NetworkStatusTiles.svelte';
   import PortTest from '$lib/components/PortTest.svelte';
   import { appSettings } from '$lib/stores/settings';
@@ -765,8 +766,11 @@
       <div class="banner-text">
         <span>{m.ember_version_newer_banner()}</span>
         {#if updateResult}<span class="banner-result">{updateResult}</span>{/if}
+        {#if isServer}<span class="banner-result">{m.server_settings_update_hint()}</span>{/if}
       </div>
-      {#if $updater.phase === 'available'}
+      {#if isServer}
+        <!-- emberd does not update itself. -->
+      {:else if $updater.phase === 'available'}
         <button type="button" class="banner-action" onclick={() => void installUpdate()}>
           {m.updater_install()}
         </button>

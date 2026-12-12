@@ -222,7 +222,7 @@ pub(crate) fn remember_picked_download_root(path: &std::path::Path) {
 /// happily returns a folder the user cannot write (root-owned, read-only
 /// mount), and nothing else checks until a download starts, where the failure
 /// used to surface only as a retry loop with no mention of the folder.
-fn probe_download_folder_writable(folder: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn probe_download_folder_writable(folder: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
     for sub in ["Temp", "Downloads"] {
         std::fs::create_dir_all(folder.join(sub))?;
@@ -307,6 +307,12 @@ async fn download_root_reapproval_authorized(
     download_folder: &str,
 ) -> bool {
     if download_folder.is_empty() {
+        return false;
+    }
+    // On emberd only a folder the operator allows: a restored backup can put
+    // any path here.
+    if !crate::commands::share_browser::operator_allows(std::path::Path::new(download_folder)) {
+        warn!("Ignoring reapprove_download_root: the download folder is outside what emberd's config allows");
         return false;
     }
     // Picking the folder in the OS dialog *is* the user's authorization, and

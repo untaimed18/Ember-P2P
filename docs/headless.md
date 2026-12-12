@@ -77,7 +77,7 @@ names a download folder, downloads go to `/var/lib/emberd/Downloads/Ember`.
 ### With Docker
 
 ```sh
-docker run -d --name emberd --restart unless-stopped \
+docker run -d --name emberd --restart unless-stopped --stop-timeout 60 \
   -p 4711:4711 -p 4662:4662/tcp -p 4662:4662/udp -p 4672:4672/udp \
   -v emberd-data:/data -v /srv/downloads:/downloads ghcr.io/untaimed18/emberd
 docker logs emberd
@@ -85,7 +85,16 @@ docker logs emberd
 
 The image is for x86-64 and ARM64 alike, tagged with each version, its
 `major.minor`, and `latest`. The data volume is `/data` and downloads go to
-`/downloads`. To share a folder, mount it and name it:
+`/downloads`. Always mount both: without `-v`, Docker gives each a nameless
+volume that the next `docker run` does not reuse, so the password, partial
+downloads and approved folders seem to vanish after an update. Downloads mounted
+from the host must be writable by uid 1000 (`sudo chown -R 1000:1000
+/srv/downloads`), or run the container as the folder's owner with `--user`.
+`--stop-timeout 60` gives Ember time to save on `docker stop`, where Docker's
+default ten seconds can cut it off; in Compose that is `stop_grace_period: 60s`.
+If you set `EMBERD_LISTEN`, give it an address as well as the port
+(`0.0.0.0:8080`): a bare port listens only inside the container. To share a
+folder, mount it and name it:
 `-v /srv/music:/shared/music:ro -e EMBERD_SHARED_DIRS=/shared/music`. To build
 the image from source instead:
 `docker build -f packaging/emberd/Dockerfile -t emberd .`
@@ -140,10 +149,13 @@ To use it from elsewhere, set `listen = "0.0.0.0:4711"` and either:
 
 - give it a certificate and key (`tls_cert`, `tls_key`) to serve HTTPS, or
 - put it behind a reverse proxy that serves HTTPS, listening on loopback. The
-  proxy must pass the host the browser asked for, as `Host` or
-  `X-Forwarded-Host` (nginx: `proxy_set_header Host $host;`, Apache:
-  `ProxyPreserveHost On`), and forward WebSocket upgrades for `/api/events`:
-  emberd checks a request's `Origin` against it.
+  proxy must pass the host the browser asked for, port included, as `Host` or
+  `X-Forwarded-Host` (nginx: `proxy_set_header Host $http_host;`, not `$host`,
+  which drops the port; Apache: `ProxyPreserveHost On`), and forward WebSocket
+  upgrades for `/api/events`: emberd checks a request's `Origin` against it.
+  `X-Forwarded-Proto: https` from the proxy makes the session cookie `Secure`,
+  and nginx needs `client_max_body_size 0;` or its 1 MB default refuses
+  backups to restore and files to send.
 
 Over plain HTTP from another computer it still works, and says so: the log
 warns at every start and the sign-in page shows that the password would travel
@@ -201,9 +213,11 @@ into shared code fails to build there.
   kept by type, and `exit` asks `emberd` to stop or restart.
 - **Confirmations** that the desktop asks in a native dialog
   (`host::confirm`) are asked of every open page as an `ember:confirm` event,
-  answered with `answer_confirm`. No page open, or no answer in five minutes,
-  is *no*. A question whose answer opens a web address carries it, so the page
-  opens the tab as the button is clicked, the only time a browser allows it.
+  answered with `answer_confirm`; a page that opens or reloads meanwhile asks
+  `pending_confirms` for the ones still waiting. No page open, or no answer in
+  five minutes, is *no*. A question whose answer opens a web address carries
+  it, so the page opens the tab as the button is clicked, the only time a
+  browser allows it.
 - **Commands** are marked `#[ember_macros::command]` (shared),
   `(desktop)` or `(server)`. `command_table.rs` names every command once;
   `ember_macros::command_table!` turns it into the desktop's
@@ -270,7 +284,8 @@ do.
   first one is chosen with the setup code; changing it signs out every other
   browser and keeps the one that changed it.
 - **Sessions** are random tokens in an `HttpOnly`, `SameSite=Strict` cookie,
-  `Secure` under HTTPS, kept by their SHA-256 and dropped after 30 days unused,
+  `Secure` under HTTPS (emberd's own, or a proxy on this computer that sends
+  `X-Forwarded-Proto: https`), kept by their SHA-256 and dropped after 30 days unused,
   restarts included. A session in use gets a fresh cookie once a day, when its
   last use is written down, so the cookie does not run out on an active one.
 - **Every request is checked.** Everything but the files, the health check and

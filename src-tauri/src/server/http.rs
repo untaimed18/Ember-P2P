@@ -67,6 +67,46 @@ const SMALL_BODY: usize = 16 * 1024;
 /// Connections to the web interface at once, so it cannot take the file
 /// handles Ember's networks need.
 const MAX_CONNECTIONS: usize = 256;
+/// Of those, what one address (an IPv6 /64) may hold, so one client with no
+/// password cannot take every slot and lock the owner out. Loopback is not
+/// counted: behind a reverse proxy every browser arrives from it.
+const MAX_CONNECTIONS_PER_PEER: usize = 32;
+
+/// A connection's place in [`MAX_CONNECTIONS_PER_PEER`], given back when it
+/// ends.
+struct PeerSlot {
+    counts: Arc<parking_lot::Mutex<HashMap<std::net::IpAddr, usize>>>,
+    key: Option<std::net::IpAddr>,
+}
+
+impl PeerSlot {
+    fn take(counts: &Arc<parking_lot::Mutex<HashMap<std::net::IpAddr, usize>>>, peer: std::net::IpAddr) -> Option<Self> {
+        let key = super::auth::throttle_key(peer);
+        if key.is_loopback() {
+            return Some(PeerSlot { counts: counts.clone(), key: None });
+        }
+        let mut held = counts.lock();
+        let count = held.entry(key).or_insert(0);
+        if *count >= MAX_CONNECTIONS_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlot { counts: counts.clone(), key: Some(key) })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let Some(key) = self.key else { return };
+        let mut held = self.counts.lock();
+        if let Some(count) = held.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&key);
+            }
+        }
+    }
+}
 /// The same for the control socket, which a script may hold open beside the
 /// pages; its own count, so neither can crowd the other out.
 #[cfg(unix)]
@@ -74,6 +114,9 @@ const MAX_CONTROL_CONNECTIONS: usize = 64;
 /// How long a connection has to send its request's headers, and a TLS
 /// handshake to finish, so a client that never does lets its connection go.
 const HEADER_WAIT: Duration = Duration::from_secs(30);
+/// How often the event stream pings the page: inside the minute a reverse
+/// proxy lets a quiet socket live.
+const EVENT_PING: Duration = Duration::from_secs(25);
 const TLS_WAIT: Duration = Duration::from_secs(15);
 
 async fn password_turn(web: &Web) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -237,7 +280,21 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
     // cleared rather than left behind a refusal.
     let public = matches!(path.as_str(), "/api/health" | "/api/session" | "/api/setup" | "/api/login" | "/api/logout");
     let control = request.extensions().get::<ControlSocket>().is_some();
+    let from_loopback = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
     let headers = request.headers();
+    // Behind an HTTPS reverse proxy on this computer emberd itself speaks
+    // plain HTTP, and the session cookie went out without `Secure`, so a typed
+    // `http://` address would send it in the clear.
+    let proxied_https = !web.tls
+        && from_loopback
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
     let changes = request.method() != Method::GET && request.method() != Method::HEAD;
     let bearer = bearer_token(headers);
     let mut refresh_cookie: Option<String> = None;
@@ -260,11 +317,7 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
             _ => None,
         };
         let from_page = !matches!(caller, Some(Caller::Token));
-        let via_local_proxy = request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
-        if from_page && !same_origin(headers, via_local_proxy) {
+        if from_page && !same_origin(headers, from_loopback) {
             return refuse(StatusCode::FORBIDDEN, "server_cross_origin", "That request came from another site");
         }
         if from_page && changes && headers.get(REQUEST_HEADER).is_none() {
@@ -286,6 +339,16 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
     if let Some(token) = refresh_cookie {
         if !headers.contains_key(header::SET_COOKIE) {
             headers.insert(header::SET_COOKIE, session_cookie(&web, &token));
+        }
+    }
+    if proxied_https {
+        if let Some(secured) = headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|cookie| cookie.starts_with(SESSION_COOKIE) && !cookie.contains("; Secure"))
+            .and_then(|cookie| HeaderValue::from_str(&format!("{cookie}; Secure")).ok())
+        {
+            headers.insert(header::SET_COOKIE, secured);
         }
     }
     headers.insert(header::CONTENT_SECURITY_POLICY, web.csp.clone());
@@ -539,9 +602,20 @@ async fn stream_events(
 ) {
     let mut recheck = tokio::time::interval(SESSION_RECHECK);
     recheck.tick().await;
+    // A reverse proxy closes a socket with nothing on it for a minute (nginx's
+    // default), and the page then reloads, losing anything typed; a client
+    // that went away is noticed too, rather than holding its slot.
+    let mut ping = tokio::time::interval(EVENT_PING);
+    ping.tick().await;
     let close = |code: u16, reason: &'static str| Message::Close(Some(CloseFrame { code, reason: reason.into() }));
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                let sent = tokio::time::timeout(EVENT_PING, socket.send(Message::Ping(Vec::new().into()))).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    return;
+                }
+            }
             event = receiver.recv() => match event {
                 Ok(event) => {
                     let Ok(text) = serde_json::to_string(&*event) else { continue };
@@ -770,7 +844,7 @@ fn attachment(name: &str) -> String {
 }
 
 /// The certificate and key for HTTPS.
-fn tls_acceptor(tls: &super::config::Tls) -> Result<tokio_rustls::TlsAcceptor, String> {
+pub(super) fn tls_acceptor(tls: &super::config::Tls) -> Result<tokio_rustls::TlsAcceptor, String> {
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     let certs = CertificateDer::pem_file_iter(&tls.cert)
@@ -813,6 +887,7 @@ pub async fn serve(
         shutdown.clone(),
     );
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let per_peer = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     loop {
         let (stream, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -825,6 +900,10 @@ pub async fn serve(
             },
             _ = shutdown.changed() => return Ok(()),
         };
+        let Some(peer_slot) = PeerSlot::take(&per_peer, peer.ip()) else {
+            tracing::debug!("Web interface turned {peer} away: {MAX_CONNECTIONS_PER_PEER} connections open from it");
+            continue;
+        };
         let Ok(held) = connections.clone().try_acquire_owned() else {
             tracing::debug!("Web interface turned {peer} away: {MAX_CONNECTIONS} connections open");
             continue;
@@ -832,7 +911,7 @@ pub async fn serve(
         let router = router.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            let _held = held;
+            let _held = (held, peer_slot);
             let service = tower::ServiceExt::map_request(router, move |mut request: Request<hyper::body::Incoming>| {
                 request.extensions_mut().insert(ConnectInfo(peer));
                 request

@@ -356,7 +356,9 @@ pub fn assess(s: &Signals) -> (Verdict, Vec<Check>, Vec<&'static str>, Vec<Fix>)
         fixes.push(Fix { id: "port_in_use", action: Some("move_ports") });
     }
     if s.firewall_rules == Some(false) {
-        fixes.push(Fix { id: "windows_firewall", action: Some("add_firewall_rules") });
+        // Adding them needs the desktop app's window for the UAC prompt.
+        let action = cfg!(feature = "desktop").then_some("add_firewall_rules");
+        fixes.push(Fix { id: "windows_firewall", action });
     }
     let unreachable = !(tcp_open && udp_open);
     if unreachable && s.router_behind_nat {

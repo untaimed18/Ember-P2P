@@ -4087,16 +4087,28 @@
     }
   }
 
+  /** When Ctrl+V last went to a paste event rather than a clipboard read. */
+  let pasteArmedAt = -Infinity;
+  /** How long after that Ctrl+V its paste event is still its own. */
+  const PASTE_EVENT_WAIT_MS = 300;
+
   // The single entry point for every one-step Paste-link affordance (Ctrl+V,
   // pane menu, row context menu). Re-entrancy is guarded here rather than at
   // the call sites so a second paste cannot start a concurrent batch of up to
   // 256 downloads alongside the first and double-count the same links.
-  async function pasteLinksFromClipboard() {
+  // `pasted` is what a paste event carried, read instead of the clipboard.
+  async function pasteLinksFromClipboard(pasted?: string) {
     if (pasteLinkBusy) return;
     pasteLinkBusy = true;
     try {
-      const text = await readFromClipboard();
-      if (text == null) {
+      const text = pasted ?? (await readFromClipboard());
+      if (!text && pasted === undefined && isServer) {
+        // The browser would not hand the clipboard over (plain HTTP, or
+        // Firefox asking first): the dialog takes a paste instead.
+        addLinksOpen = true;
+        return;
+      }
+      if (!text) {
         // Not "clipboard unavailable" any more: the read goes through the OS
         // clipboard now, so the realistic reason to get nothing back is that
         // there is nothing on it — and reporting a working clipboard as broken
@@ -5694,7 +5706,14 @@
   });
 </script>
 
-<svelte:document onclick={onDocClick} onpointerdowncapture={(e) => (lastPointerTarget = e.target)} onkeydown={(e) => {
+<svelte:document onclick={onDocClick} onpointerdowncapture={(e) => (lastPointerTarget = e.target)} onpaste={(e) => {
+  // Only the paste a Ctrl+V above let through: one into a text field is
+  // that field's.
+  if (performance.now() - pasteArmedAt > PASTE_EVENT_WAIT_MS) return;
+  pasteArmedAt = -Infinity;
+  e.preventDefault();
+  void pasteLinksFromClipboard(e.clipboardData?.getData('text/plain') ?? '');
+}} onkeydown={(e) => {
   if (e.key === 'Tab') lastPointerTarget = null;
   if (e.key === 'Escape') {
     // The dialog handles its own Escape and stops it there; this is the
@@ -5793,6 +5812,19 @@
   // Paste eD2K links, as in eMule. Only outside a text field (guarded above),
   // where a native paste has nowhere to go anyway, and on an empty list too.
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && isShortcutLetter(e, 'v')) {
+    // A browser lets a page read the clipboard only over HTTPS, but hands it
+    // what a paste carries over plain HTTP too: let that paste happen.
+    // Safari sends no paste outside a text field: then the clipboard is
+    // asked, and refusing it opens the dialog.
+    if (isServer) {
+      const armed = (pasteArmedAt = performance.now());
+      setTimeout(() => {
+        if (pasteArmedAt !== armed) return;
+        pasteArmedAt = -Infinity;
+        void pasteLinksFromClipboard();
+      }, PASTE_EVENT_WAIT_MS);
+      return;
+    }
     e.preventDefault();
     void pasteLinksFromClipboard();
     return;

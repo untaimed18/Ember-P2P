@@ -56,8 +56,9 @@ struct Inner {
     exit: watch::Sender<Option<i32>>,
     resource_dir: PathBuf,
     package: PackageInfo,
-    /// Questions waiting on a web page's answer, by id.
-    confirms: parking_lot::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>,
+    /// Questions waiting on a web page's answer, by id, kept to ask a page
+    /// that opens or reloads while they wait.
+    confirms: parking_lot::Mutex<HashMap<u64, (tokio::sync::oneshot::Sender<bool>, ConfirmRequest)>>,
     next_confirm: std::sync::atomic::AtomicU64,
 }
 
@@ -230,7 +231,7 @@ const CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// What a web page shows for an `ember:confirm` event.
 #[derive(Clone, Serialize)]
-struct ConfirmRequest {
+pub struct ConfirmRequest {
     id: u64,
     title: String,
     message: String,
@@ -250,7 +251,6 @@ pub async fn confirm(app: &AppHandle, question: super::Confirm) -> bool {
     }
     let id = app.0.next_confirm.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-    app.0.confirms.lock().insert(id, answer_tx);
     let request = ConfirmRequest {
         id,
         title: question.title,
@@ -260,6 +260,7 @@ pub async fn confirm(app: &AppHandle, question: super::Confirm) -> bool {
         info: question.info,
         opens: question.opens,
     };
+    app.0.confirms.lock().insert(id, (answer_tx, request.clone()));
     let _ = app.emit("ember:confirm", request);
     let answer = tokio::time::timeout(CONFIRM_WAIT, answer_rx).await;
     app.0.confirms.lock().remove(&id);
@@ -276,9 +277,18 @@ pub fn confirm_blocking(app: &AppHandle, question: super::Confirm) -> bool {
 /// A web page's answer to question `id`. A question already answered or
 /// given up on ignores it.
 pub fn answer_confirm(app: &AppHandle, id: u64, accepted: bool) {
-    if let Some(answer) = app.0.confirms.lock().remove(&id) {
+    if let Some((answer, _)) = app.0.confirms.lock().remove(&id) {
         let _ = answer.send(accepted);
     }
+}
+
+/// The questions still waiting, oldest first: a page that reloaded missed
+/// their `ember:confirm`, and the action behind them would wait out
+/// [`CONFIRM_WAIT`] with nobody able to answer.
+pub fn pending_confirms(app: &AppHandle) -> Vec<ConfirmRequest> {
+    let mut waiting: Vec<ConfirmRequest> = app.0.confirms.lock().values().map(|(_, request)| request.clone()).collect();
+    waiting.sort_by_key(|request| request.id);
+    waiting
 }
 
 /// Tauri's `async_runtime`, on the runtime `emberd` starts with.
@@ -518,12 +528,15 @@ mod tests {
                 assert_eq!(asked.event, "ember:confirm");
                 assert_eq!(asked.payload["ok"], "Add");
                 let id = asked.payload["id"].as_u64().unwrap();
+                let waiting = pending_confirms(&app);
+                assert_eq!(waiting.iter().map(|q| q.id).collect::<Vec<_>>(), vec![id], "a reloaded page can ask again");
                 answer_confirm(&app, id, true);
                 answer_confirm(&app, id, false);
             })
         };
         assert!(confirm(&app, question()).await);
         answering.await.unwrap();
+        assert!(pending_confirms(&app).is_empty());
     }
 
     #[tokio::test]

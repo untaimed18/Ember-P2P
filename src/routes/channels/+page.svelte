@@ -3185,7 +3185,9 @@
 
 <!-- What the newer-Ember banners offer: the next step the updater can take. -->
 {#snippet updateAction()}
-  {#if $updater.phase === 'available'}
+  {#if isServer}
+    <!-- emberd does not update itself; Settings says how to. -->
+  {:else if $updater.phase === 'available'}
     <button type="button" class="ghost" onclick={() => void installUpdate()}>{m.updater_install()}</button>
   {:else if $updater.phase === 'ready'}
     <button type="button" class="ghost" onclick={() => void restartToUpdate()}>{m.updater_restart_now()}</button>

@@ -176,10 +176,15 @@ fn remove_older(dir: &Path, keep: Duration) {
         return;
     };
     for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
+        // The newest of the folder and its file: writing a file does not touch
+        // its folder's time, so an upload still arriving after an hour looked
+        // unclaimed by the folder's alone and was taken from under it.
+        let inside = std::fs::read_dir(entry.path()).into_iter().flatten().flatten().map(|file| file.path());
+        let newest = std::iter::once(entry.path())
+            .chain(inside)
+            .filter_map(|path| std::fs::symlink_metadata(path).and_then(|meta| meta.modified()).ok())
+            .max();
+        let old = newest
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > keep);
         if old {
