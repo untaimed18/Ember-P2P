@@ -3143,7 +3143,7 @@ fn default_close_to_tray_behavior() -> String {
 /// found, so the result may still be rejected downstream (`resolve_data_dir`
 /// can land under `AppData` or `/tmp`); it is absolute and attributable, which
 /// an empty string is not.
-fn default_download_folder() -> String {
+pub(crate) fn default_download_folder() -> String {
     if let Some(user_dirs) = directories::UserDirs::new() {
         if let Some(downloads) = user_dirs.download_dir() {
             return downloads.join("Ember").to_string_lossy().into_owned();

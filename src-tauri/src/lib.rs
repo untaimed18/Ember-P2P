@@ -1230,12 +1230,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     let configured_roots = settings.configured_roots();
     let mut import_roots =
         emule_import::apply::pending_root_additions(&data_dir, emule_import.as_ref());
+    // Re-approved on every start, not only the first: a container recreated
+    // over the same mounts gives them new identities.
     #[cfg(feature = "server")]
-    for root in operator_roots {
-        if !import_roots.contains(&root) {
-            import_roots.push(root);
-        }
-    }
+    let reapproved_roots = operator_roots;
+    #[cfg(not(feature = "server"))]
+    let reapproved_roots: Vec<String> = Vec::new();
     // The backup deliberately leaves out `approved_roots.json`, whose
     // records bind folders to one machine's file identities, so the
     // download folders a restore just brought back are approved here,
@@ -1255,6 +1255,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         &data_dir,
         &configured_roots,
         &import_roots,
+        &reapproved_roots,
     )
     .map_err(|error| anyhow::anyhow!("Failed to load approved filesystem roots: {error}"))?;
     sharing::feed_files::allow_list_dirs(&data_dir);

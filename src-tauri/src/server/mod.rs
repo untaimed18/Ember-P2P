@@ -472,6 +472,22 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
                 &key,
             );
         }
+        // The share Ember seeds, the Downloads folder finished downloads land
+        // in, follows the download folder here. Seeded from the home folder's
+        // default before the config was read, it otherwise stayed on a folder
+        // emberd never downloads to, and finished downloads were not shared.
+        // One the user took off the list is not put back.
+        let completed = Path::new(&key).join("Downloads");
+        let seeded_from = [crate::types::default_download_folder(), settings.download_folder.clone()];
+        if follow_seeded_share(&mut settings.shared_folders, &seeded_from, &completed) {
+            if let Err(e) = std::fs::create_dir_all(&completed) {
+                warn!("Could not create {}: {e}", completed.display());
+            }
+            // Spelled as the settings spell every folder, now that it exists.
+            let completed_key = folder_key(&completed);
+            follow_seeded_share(&mut settings.shared_folders, std::slice::from_ref(&key), Path::new(&completed_key));
+            approve.push(completed_key);
+        }
         settings.download_folder = key.clone();
         approve.push(key);
     }
@@ -524,6 +540,29 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
         config.settings = settings;
     }
     approve
+}
+
+/// Point the share Ember seeds, the `Downloads` folder of a download folder in
+/// `seeded_from`, at `completed`, and say whether `completed` is shared now.
+/// Only that entry moves: a folder the user shared stays as it is, and one
+/// they took off the list is not put back.
+fn follow_seeded_share(shared: &mut [String], seeded_from: &[String], completed: &Path) -> bool {
+    use crate::commands::settings::normalized_path_components as parts_of;
+    let target = parts_of(completed);
+    let seeded: Vec<Vec<String>> = seeded_from
+        .iter()
+        .filter(|folder| !folder.is_empty())
+        .map(|folder| parts_of(&Path::new(folder).join("Downloads")))
+        .collect();
+    let mut shares = false;
+    for folder in shared.iter_mut() {
+        let parts = parts_of(Path::new(folder.as_str()));
+        if parts == target || seeded.contains(&parts) {
+            *folder = completed.to_string_lossy().into_owned();
+            shares = true;
+        }
+    }
+    shares
 }
 
 fn passwd(config_path: Option<&Path>, stdin: bool) -> i32 {
@@ -645,5 +684,32 @@ mod tests {
         assert!(parse(&args(&["--config"])).is_err());
         assert!(parse(&args(&["--stdin"])).is_err());
         assert!(parse(&args(&["frobnicate"])).is_err());
+    }
+
+    /// The Downloads folder Ember shares by default was seeded from the home
+    /// folder before `EMBERD_DOWNLOAD_DIR` was read, so in a container it named
+    /// a folder nothing downloads to and finished downloads were not shared.
+    #[test]
+    fn the_seeded_downloads_share_follows_the_download_folder() {
+        let home = "/home/emberd/Downloads/Ember".to_string();
+        let completed = Path::new("/downloads/Downloads");
+
+        let mut shared = vec!["/home/emberd/Downloads/Ember/Downloads".to_string(), "/shared/music".to_string()];
+        assert!(follow_seeded_share(&mut shared, std::slice::from_ref(&home), completed));
+        assert_eq!(shared, ["/downloads/Downloads", "/shared/music"], "only the seeded share moves");
+
+        // Already there: nothing to move, and still shared.
+        assert!(follow_seeded_share(&mut shared, std::slice::from_ref(&home), completed));
+        assert_eq!(shared, ["/downloads/Downloads", "/shared/music"]);
+
+        // Taken off the list by the user: not put back.
+        let mut shared = vec!["/shared/music".to_string()];
+        assert!(!follow_seeded_share(&mut shared, &[home], completed));
+        assert_eq!(shared, ["/shared/music"]);
+
+        // A config that moves the download folder takes its share along.
+        let mut shared = vec!["/srv/old/Downloads".to_string()];
+        assert!(follow_seeded_share(&mut shared, &["/srv/old".to_string()], completed));
+        assert_eq!(shared, ["/downloads/Downloads"]);
     }
 }
