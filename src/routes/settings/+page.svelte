@@ -4165,6 +4165,7 @@
           <details class="settings-group advanced-settings">
             <summary class="subsection-title">{m.settings_advanced()}</summary>
             <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="advanced-body">
             <div class="field-row">
               <div class="field half">
                 <label for="max-sources">{m.settings_max_sources_label()}</label>
@@ -4206,6 +4207,7 @@
                 ariaLabelledby="link-mirrors-label"
                 ariaDescribedby="link-mirrors-hint"
               />
+            </div>
             </div>
           </details>
         </div>
@@ -4290,6 +4292,7 @@
           <details class="settings-group advanced-settings">
             <summary class="subsection-title">{m.settings_advanced()}</summary>
             <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="advanced-body">
             <div class="field toggle-row">
               <div class="toggle-info">
                 <label class="toggle-title" id="hash-low-priority-label" for="hash-low-priority-switch">{m.settings_hash_low_priority()}</label>
@@ -4301,6 +4304,7 @@
                 ariaLabelledby="hash-low-priority-label"
                 ariaDescribedby="hash-low-priority-hint"
               />
+            </div>
             </div>
           </details>
         </div>
@@ -4392,6 +4396,7 @@
           <details class="settings-group advanced-settings">
             <summary class="subsection-title">{m.settings_advanced()}</summary>
             <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="advanced-body">
             <div class="field">
               <label for="search-timeout-secs">{m.settings_search_timeout_label()}</label>
               <div class="apply-input">
@@ -4415,6 +4420,7 @@
                 {@render applyButton(['filename_cleanups'], m.settings_filename_cleanups_label())}
               </div>
               <span class="hint">{m.settings_filename_cleanups_hint_prefix()} <code>{m.settings_filename_cleanups_placeholder()}</code>{m.settings_filename_cleanups_hint_suffix()}</span>
+            </div>
             </div>
           </details>
         </div>
@@ -5144,6 +5150,7 @@
           <details class="settings-group advanced-settings">
             <summary class="subsection-title">{m.settings_advanced()}</summary>
             <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="advanced-body">
             <div class="field-row">
               <div class="field half">
                 <label for="max-connections">{m.settings_max_connections()}</label>
@@ -5173,6 +5180,7 @@
                 ariaLabelledby="stun-keepalive-label"
                 ariaDescribedby="stun-keepalive-hint"
               />
+            </div>
             </div>
           </details>
         </div>
@@ -6210,6 +6218,7 @@
           <details class="settings-group advanced-settings">
             <summary class="subsection-title">{m.settings_advanced()}</summary>
             <p class="hint">{m.settings_advanced_hint()}</p>
+            <div class="advanced-body">
             {#if !isServer}
             <div class="field toggle-row">
               <div class="toggle-info">
@@ -6236,6 +6245,7 @@
                 ariaLabelledby="seed-releases-label"
                 ariaDescribedby="seed-releases-hint"
               />
+            </div>
             </div>
           </details>
         </div>
@@ -6725,11 +6735,20 @@
   .advanced-settings[open] > summary::before {
     transform: rotate(45deg);
   }
-  .advanced-settings:not([open]) {
-    gap: 0;
+  /* `<details>` does not lay its contents out as a flex box in every engine,
+     so the group's gap never reached the rows inside. The heading, the line
+     under it and the rows each get the spacing a group's own children get. */
+  .advanced-settings {
+    display: block;
   }
   .advanced-settings > .hint {
-    margin: 0;
+    margin: 11px 0 0;
+  }
+  .advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    margin-top: 18px;
   }
 
   /* A line of context ahead of a section's groups, where what it says covers
@@ -6993,7 +7012,7 @@
      down the side instead, a notice framed on its own needs none on either
      side, and `.continues` is the second half of the setting above, as
      typing a passphrase again is. */
-  .settings-group > :is(.field, .field-row):not(.schedule-unsaved) + :is(.field, .field-row):not(.nested, .schedule-unsaved, .continues) {
+  :is(.settings-group, .advanced-body) > :is(.field, .field-row):not(.schedule-unsaved) + :is(.field, .field-row):not(.nested, .schedule-unsaved, .continues) {
     border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
     margin-top: -9px;
     padding-top: 9px;
@@ -7001,7 +7020,7 @@
 
   /* While filtering, the row above may be a hidden one, which would leave
      the line under the group's heading. */
-  .cards-grid.filtering .settings-group > :is(.field, .field-row):not(.schedule-unsaved) + :is(.field, .field-row):not(.nested, .schedule-unsaved, .continues) {
+  .cards-grid.filtering :is(.settings-group, .advanced-body) > :is(.field, .field-row):not(.schedule-unsaved) + :is(.field, .field-row):not(.nested, .schedule-unsaved, .continues) {
     border-top: none;
     margin-top: 0;
     padding-top: 0;
