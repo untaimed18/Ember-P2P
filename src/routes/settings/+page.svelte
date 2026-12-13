@@ -86,6 +86,7 @@
     type PendingRestoreStatus,
     type RestoreSummary,
   } from '$lib/api/backup';
+  import { checkBackupPassphrase } from '$lib/backupPassphrase';
   import { collectBackupPrefs } from '$lib/backupPrefs';
   import { lastBackupAt, noteBackupMade } from '$lib/backupReminder';
   import { CHAT_DISAPPEAR_CHOICES, disappearLabel } from '$lib/chatDisappear';
@@ -556,6 +557,9 @@
   let backupPassphrase = $state('');
   let backupPassphraseConfirm = $state('');
   /** Said once both have something in them, not after Export. */
+  /** The rules Export applies, shown while typing rather than after a refusal. */
+  let backupPassphraseCheck = $derived(checkBackupPassphrase(backupPassphrase));
+  let backupPassphraseTyped = $derived(backupPassphrase.length > 0);
   let backupPassphraseMismatch = $derived(
     backupPassphrase.length > 0 && backupPassphraseConfirm.length > 0 && backupPassphrase !== backupPassphraseConfirm,
   );
@@ -5845,8 +5849,36 @@
                 autocomplete="new-password"
                 bind:value={backupPassphrase}
                 placeholder={m.settings_backup_passphrase_placeholder()}
+                aria-describedby="backup-passphrase-rules"
               />
               <span class="hint">{m.settings_backup_passphrase_hint()}</span>
+              <ul class="passphrase-rules" id="backup-passphrase-rules" aria-label={m.settings_backup_rules_label()}>
+                {#each [
+                  { met: backupPassphraseCheck.longEnough, text: m.settings_backup_rule_length() },
+                  {
+                    met: backupPassphraseCheck.hardToGuess,
+                    text: m.settings_backup_rule_strength(),
+                    why: !backupPassphraseTyped
+                      ? null
+                      : backupPassphraseCheck.reason === 'common'
+                        ? m.settings_backup_rule_common()
+                        : backupPassphraseCheck.reason === 'pattern'
+                          ? m.settings_backup_rule_pattern()
+                          : backupPassphraseCheck.reason === 'too_long'
+                            ? m.settings_backup_rule_too_long()
+                            : null,
+                  },
+                ] as rule, i (i)}
+                  <li class:met={backupPassphraseTyped && rule.met} class:unmet={backupPassphraseTyped && !rule.met}>
+                    <span class="rule-icon" aria-hidden="true">{backupPassphraseTyped && rule.met ? '✓' : backupPassphraseTyped ? '✕' : '•'}</span>
+                    <span>
+                      {rule.text}
+                      <span class="sr-only">{backupPassphraseTyped && rule.met ? m.settings_backup_rule_met() : m.settings_backup_rule_unmet()}</span>
+                      {#if rule.why}<span class="rule-why">{rule.why}</span>{/if}
+                    </span>
+                  </li>
+                {/each}
+              </ul>
             </div>
             <div class="field continues">
               <label for="backup-passphrase-confirm">{m.settings_backup_passphrase_confirm_label()}</label>
@@ -5865,7 +5897,7 @@
                 <button
                   class="action-btn primary"
                   onclick={handleExportBackup}
-                  disabled={backupBusy || backupPassphrase.length === 0 || backupPassphrase !== backupPassphraseConfirm}
+                  disabled={backupBusy || !backupPassphraseCheck.ok || backupPassphrase !== backupPassphraseConfirm}
                 >{m.settings_backup_export()}</button>
               </div>
               <p class="backup-callout" role="note">
@@ -6883,6 +6915,43 @@
     margin-top: 0;
     display: block;
     line-height: 1.5;
+  }
+
+  /* The backup passphrase rules, live as the user types. Neutral until then,
+     so an empty field does not open on a row of failures. */
+  .passphrase-rules {
+    list-style: none;
+    margin: 4px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+  }
+  .passphrase-rules li {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    line-height: 1.5;
+  }
+  .passphrase-rules .rule-icon {
+    flex: 0 0 14px;
+    text-align: center;
+    font-weight: 700;
+  }
+  .passphrase-rules li.met {
+    color: var(--success);
+  }
+  .passphrase-rules li.unmet {
+    color: var(--text-secondary);
+  }
+  .passphrase-rules li.unmet .rule-icon {
+    color: var(--badge-danger-text);
+  }
+  .passphrase-rules .rule-why {
+    display: block;
+    color: var(--text-muted);
   }
 
   .hint.hint-error {

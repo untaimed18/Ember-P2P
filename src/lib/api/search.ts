@@ -145,6 +145,27 @@ export async function formatEd2kLink(
   });
 }
 
+/** What saving a Library file's web sources kept (`SavedLibraryWebSources`). */
+export interface SavedLibraryWebSources {
+  /** The list now kept, as copied links will carry it. */
+  saved: string[];
+  /** Lines that can never be a web source, as typed. */
+  refused: string[];
+  /** Valid ones past the per-file cap of 5, left out. */
+  over_limit: string[];
+}
+
+/** The web sources a Library file's copied links carry: added by hand, or kept
+ *  from a finished download's mirrors. */
+export async function getLibraryWebSources(fileHash: string): Promise<string[]> {
+  return invoke('get_library_web_sources', { fileHash });
+}
+
+/** Replace a Library file's web sources with `urls` (one address each). */
+export async function setLibraryWebSources(fileHash: string, urls: string[]): Promise<SavedLibraryWebSources> {
+  return invoke('set_library_web_sources', { fileHash, urls });
+}
+
 /** Format many standard eD2K links in one IPC call (newline-separated). */
 export async function formatEd2kLinks(files: Ed2kLinkFile[]): Promise<string> {
   return invoke('format_ed2k_links', { files });
@@ -376,6 +397,13 @@ export async function getDownloadHistoryStats(): Promise<DownloadHistoryStats> {
 
 export async function getDownloadHistory(hashes: string[]): Promise<Record<string, string>> {
   return invoke('get_download_history', { hashes });
+}
+
+/** When each of `hashes` was first seen in search results here (unix seconds,
+ *  keyed by lowercase hash). One not seen before is stamped now, unless search
+ *  history is off. At most 5,000 a call. */
+export async function getSearchFirstSeen(hashes: string[]): Promise<Record<string, number>> {
+  return invoke('get_search_first_seen', { hashes });
 }
 
 export async function clearDownloadHistory(status: string): Promise<void> {

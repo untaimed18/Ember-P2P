@@ -1073,6 +1073,93 @@ async fn kept_mirrors(
     }
 }
 
+/// Lines the Library's Web sources dialog may send at once, as for a download's
+/// Add web mirror (`MAX_WEB_SOURCE_LINES`).
+const MAX_LIBRARY_WEB_SOURCE_LINES: usize = 20;
+
+/// What saving a Library file's web sources kept, for the dialog to say.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SavedLibraryWebSources {
+    /// The list now kept, in the user's order, as copied links will carry it.
+    pub saved: Vec<String>,
+    /// Lines that can never be a web source (not http or https, carrying a
+    /// password, naming this computer or the local network), whole: the dialog
+    /// puts them back for the user to correct.
+    pub refused: Vec<String>,
+    /// Valid ones past the per-file cap, left out.
+    pub over_limit: Vec<String>,
+}
+
+/// The Library file `file_hash`, lowercased, or the error that it is not one.
+async fn library_file_hash(state: &AppState, file_hash: &str) -> Result<String, String> {
+    let hash = file_hash.trim().to_ascii_lowercase();
+    let known = hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && state.local_index.read().await.get_by_hash(&hash).is_some();
+    if !known {
+        return Err(coded("library_web_sources_not_in_library", "That file is not in your Library"));
+    }
+    Ok(hash)
+}
+
+/// The web sources kept with a Library file, in the order copied links carry
+/// them: ones the user added, and ones a finished download proved.
+#[ember_macros::command]
+pub async fn get_library_web_sources(
+    state: crate::host::State<'_, AppState>,
+    file_hash: String,
+) -> Result<Vec<String>, String> {
+    let hash = library_file_hash(&state, &file_hash).await?;
+    let db = state.db.clone();
+    let lookup = hash.clone();
+    let mut held = tokio::task::spawn_blocking(move || db.library_web_mirrors_for(&[lookup]))
+        .await
+        .map_err(|e| coded_ctx("library_web_sources_failed", "Could not read the file's web sources", e))?
+        .map_err(|e| coded_ctx("library_web_sources_failed", "Could not read the file's web sources", e))?;
+    Ok(held.remove(&hash).unwrap_or_default())
+}
+
+/// Replace a Library file's web sources with the dialog's list, for the links
+/// copied from the Library to carry as `s=` parts. Each line is checked as a
+/// download's mirrors are (`normalize_web_source_url`) and the list capped the
+/// same way. Nothing is fetched from them here: they are for other people's
+/// downloads. The main window's alone, as `add_transfer_web_sources` is.
+#[ember_macros::command]
+pub async fn set_library_web_sources(
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+    file_hash: String,
+    urls: Vec<String>,
+) -> Result<SavedLibraryWebSources, String> {
+    use crate::network::ed2k::web_sources;
+    crate::commands::chat_window::require_main_window(&window)?;
+    if urls.len() > MAX_LIBRARY_WEB_SOURCE_LINES {
+        return Err(coded(
+            "library_web_sources_too_many",
+            "Enter at most 20 web sources at once",
+        ));
+    }
+    let hash = library_file_hash(&state, &file_hash).await?;
+    let mut result = SavedLibraryWebSources::default();
+    for line in urls.iter().map(|line| line.trim()).filter(|line| !line.is_empty()) {
+        match web_sources::normalize_web_source_url(line) {
+            None => result.refused.push(line.to_string()),
+            Some(url) if result.saved.contains(&url) || result.over_limit.contains(&url) => {}
+            Some(url) if result.saved.len() >= web_sources::MAX_WEB_SOURCES_PER_FILE => {
+                result.over_limit.push(url)
+            }
+            Some(url) => result.saved.push(url),
+        }
+    }
+    let db = state.db.clone();
+    let saved = result.saved.clone();
+    tokio::task::spawn_blocking(move || db.replace_library_web_mirrors(&hash, &saved))
+        .await
+        .map_err(|e| coded_ctx("library_web_sources_failed", "Could not save the file's web sources", e))?
+        .map_err(|e| coded_ctx("library_web_sources_failed", "Could not save the file's web sources", e))?;
+    Ok(result)
+}
+
 #[ember_macros::command]
 pub async fn format_ed2k_link(
     state: crate::host::State<'_, AppState>,
@@ -2013,6 +2100,33 @@ pub async fn get_download_history(
     }
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || db.get_download_history_batch(&hashes))
+        .await
+        .map_err(|e| coded_ctx("search_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("search_history_fetch_failed", "Failed to fetch history", e))
+}
+
+/// When each of `hashes` was first seen in search results here (unix seconds),
+/// for the Search page's "First seen" column. One not seen before is stamped
+/// now, unless search history is off: then only dates already kept are read.
+/// Called for the rows the page shows, so it covers every path results arrive
+/// by (servers, KAD, the Ember network and Library hits) in one place.
+#[ember_macros::command]
+pub async fn get_search_first_seen(
+    state: crate::host::State<'_, AppState>,
+    hashes: Vec<String>,
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    const MAX_FIRST_SEEN_BATCH: usize = 5_000;
+    if hashes.len() > MAX_FIRST_SEEN_BATCH {
+        return Err(coded_ctx(
+            "search_history_batch_too_large",
+            format!("Too many hashes in one batch (max {MAX_FIRST_SEEN_BATCH}) — chunk the request"),
+            MAX_FIRST_SEEN_BATCH,
+        ));
+    }
+    let record = state.config.read().await.settings.save_search_history;
+    let db = state.db.clone();
+    let now = chrono::Utc::now().timestamp();
+    tokio::task::spawn_blocking(move || db.note_search_first_seen(&hashes, record, now))
         .await
         .map_err(|e| coded_ctx("search_task_failed", "Task failed", e))?
         .map_err(|e| coded_ctx("search_history_fetch_failed", "Failed to fetch history", e))

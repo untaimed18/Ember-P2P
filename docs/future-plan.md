@@ -378,9 +378,78 @@ with half the nodes on older builds), the overlay held in full each time.
   (`silent_update_offer_*`, `wizard_silent_update_*`), and the buddies
   relaying row (`ember_stat_source_buddies`).
 
+## 9. Requested on GitHub, not yet scheduled
+
+Reviewed on December 12, 2026, with replies on each issue. 1.8.6 takes three
+requests: "First seen" dates in search results (#133), web sources on Library
+files in copied links (#165), and the backup passphrase rules shown as you
+type (#172). These wait:
+
+- **IPv6** (#143). Ember is IPv4-only throughout: eD2K, KAD, the Ember DHT,
+  ban lists, credits and the IP filter. Two parts, in this order. First,
+  IPv6 between Ember clients, announced through the Ember DHT and used for
+  Ember-to-Ember transfers, which needs no other client to agree. Then IPv6
+  through eD2K servers: the issue now names servers (eNode-go, ed2k-rust) and a
+  client (eMule Qt) that exchange IPv6 addresses the same way, so read their
+  format before choosing one. *When:* as its own release; it is dual-stack work
+  across every network.
+- **macOS** (#158), Apple Silicon first. Tauri builds for it; the work is the
+  platform code (tray, `ed2k:` link handler, firewall and UPnP checks in the
+  Connection check, file reveal and trash), code signing and notarisation, and
+  the updater's manifest entries. *When:* as its own release, with a tester on
+  real hardware.
+- **Searching what the network has forgotten** (#160). eD2K servers drop a
+  file's keywords about a day after its last source leaves, and KAD entries
+  live about as long without republishing. 1.8.6's "first seen" record already
+  keeps every file hash Ember meets in search results; keeping their names
+  too, and searching that store beside the networks, is the rest. *When:* after
+  1.8.6, once the first-seen store's size in real use is known.
+- **The ed3k protocol** (#176), a draft from eMule Qt's developers: QUIC,
+  BLAKE3 file ids, Ed25519 identities and Protocol Buffers, beside eD2K. The
+  Ember network already has the first three, so agreeing on shared formats
+  could let the two clients talk. A conversation first (eMule Qt discussion
+  #91 and the specification), not a commitment to implement it.
+
 ## Considered and dropped
 
 Taken off the plan, with why, so they are not added back without a new reason.
+
+- **GitHub requests declined on December 12, 2026** (replies on each issue):
+  - *A minimum upload limit users cannot change* (#147). eMule's ratio rule
+    already limits downloads when upload is set very low
+    (`bandwidth::ratio`), and a locked setting would override users with
+    good reason for low upload, such as metered or shared lines.
+  - *Adding words like "ed2k", "emule" or "p2p" to file names* (#152).
+    Keyword stuffing: it worsens everyone's results and other clients' spam
+    filters push such files down. The prefix itself is the `[Ember-P2P]`
+    tag.
+  - *Notifications through ntfy or email* (#171). It would pass channel
+    messages through a third party's server; desktop notifications with
+    per-channel levels exist. If it comes back: opt-in, the user's own ntfy
+    server, and no message content.
+  - *One contributor identity across several devices* (#174). Any client
+    could claim others' user hashes for its group to raise its queue
+    priority, and no other client would understand it.
+  - *The idea list in #146*: AI search, a Lab section, importing releases
+    from GitHub and GitLab, and an index linking translated versions of a
+    file. Outside what Ember is for, or a lot of upkeep. Its file-name tag
+    exists; a combined network dashboard and a browser extension can come
+    back as issues of their own.
+  - *A weekly development bulletin* (#145). More than can be kept up; the
+    release notes and commit history cover it.
+  - *Badges and team admission in the app* (#138). A links page could live on
+    the website instead.
+  - *Online peer peak-hour statistics* (#173). Ember sees only its own peers,
+    so the chart would mostly show the user's own sessions.
+  - *Easier backup passphrase levels, and a second check during restore
+    through the DHT or offline* (#172). A backup holds the private keys, and
+    anyone with the file can try passphrases offline without the DHT, so the
+    check adds complexity without protection. 1.8.6 shows the rules as you
+    type instead.
+  - *Passing web sources between Ember users automatically, and asking about
+    them in the download dialog* (#165). A web source shows the server the
+    user's address, so it stays the user's choice. 1.8.6 lets a user attach
+    them to Library files for the links they copy.
 
 - **Letting members back into a channel the server lists as deleted.** A
   channel on the rendezvous server's deleted list walks its members out and

@@ -2146,6 +2146,17 @@ pub async fn update_settings(
         )
         .await;
     }
+    // Turning search history off clears what it kept, as the Search bar does
+    // its recent queries: the first-seen dates are a record of what was searched.
+    if old_settings.save_search_history && !settings.save_search_history {
+        let db = state.db.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || db.clear_search_first_seen())
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
+        {
+            tracing::warn!("Could not clear the search first-seen dates: {e}");
+        }
+    }
 
     // Keep the synchronous mirror used by the close-event handler in sync
     // with the canonical config so that a behavior change made here takes

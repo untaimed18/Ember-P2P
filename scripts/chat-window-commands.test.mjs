@@ -275,6 +275,11 @@ const MAIN_WINDOW_ONLY = [
     callers: [["addTransferWebSources", ["src/lib/api/transfers.ts"]]],
   },
   {
+    command: "set_library_web_sources",
+    rust: "commands/search.rs",
+    callers: [["setLibraryWebSources", ["src/lib/api/search.ts"]]],
+  },
+  {
     command: "download_ipfilter",
     rust: "commands/settings.rs",
     callers: [["downloadIpfilter", ["src/lib/api/settings.ts"]]],

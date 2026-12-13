@@ -1,6 +1,6 @@
 <script lang="ts">
   import SearchBar from '$lib/components/SearchBar.svelte';
-  import { searchFiles, searchWatchdogSecs, cancelSearch, searchMore, findNotes, publishNote, markSpam, markNotSpam, undoMarkSpam, type PriorSpamVerdict, explainSpamResult, getDownloadHistory, removeDownloadHistoryEntry, formatEd2kLink, formatEd2kLinks, SEARCH_METHODS, type SearchMethod, type RelatedPlan } from '$lib/api/search';
+  import { searchFiles, searchWatchdogSecs, cancelSearch, searchMore, findNotes, publishNote, markSpam, markNotSpam, undoMarkSpam, type PriorSpamVerdict, explainSpamResult, getDownloadHistory, getSearchFirstSeen, removeDownloadHistoryEntry, formatEd2kLink, formatEd2kLinks, SEARCH_METHODS, type SearchMethod, type RelatedPlan } from '$lib/api/search';
   import {
     pendingRelatedSearch,
     relationKindLabel,
@@ -60,7 +60,7 @@
   import { get } from 'svelte/store';
   import { listen } from '@tauri-apps/api/event';
   import type { SearchResult, SpamExplanation } from '$lib/types';
-  import { formatNumber, formatDecimal, formatSize, formatLiveSpeed, copyToClipboard, sizeUnitLabel, compareFileNames } from '$lib/utils';
+  import { formatNumber, formatDecimal, formatSize, formatLiveSpeed, copyToClipboard, sizeUnitLabel, compareFileNames, formatRelativeTime, formatDateWithYear } from '$lib/utils';
   import { EMBER_DIAG_FAILURE_THRESHOLD, EMBER_JOIN_TIMEOUT_MS } from '$lib/emberJoin';
   import { setToastMessage, toastsFor } from '$lib/stores/toast';
   const { addActionToast, addToast } = toastsFor('search');
@@ -425,6 +425,88 @@
     if (hashes.length > 0) queueHistoryFetch(hashes);
   });
 
+  // ---- "First seen" dates (`get_search_first_seen`) ----
+  // Asked for the rows on screen, like the history badges above: every path a
+  // result arrives by passes through here. A date never changes once known, so
+  // a hash is asked for once and kept, up to the same cap as the history.
+  let firstSeenMap = $state<Record<string, number>>({});
+  /** Bumped when dates land, so a sort by First seen re-runs (`sortPass`). */
+  let firstSeenVersion = $state(0);
+  const firstSeenAsked = new Set<string>();
+  const firstSeenPending = new Set<string>();
+  let firstSeenTimer: ReturnType<typeof setTimeout> | null = null;
+  let firstSeenFailures = 0;
+  /** Wall clock for the relative dates, a minute at a time. */
+  let firstSeenNow = $state(Math.floor(Date.now() / 1000));
+  $effect(() => {
+    const tick = setInterval(() => { firstSeenNow = Math.floor(Date.now() / 1000); }, 60_000);
+    return () => clearInterval(tick);
+  });
+
+  function firstSeenOf(result: SearchResult): number {
+    return result.file.hash ? (firstSeenMap[result.file.hash.toLowerCase()] ?? 0) : 0;
+  }
+
+  async function flushFirstSeen() {
+    firstSeenTimer = null;
+    if (firstSeenPending.size === 0) return;
+    const batch = [...firstSeenPending].slice(0, HISTORY_BATCH_LIMIT);
+    const remaining = firstSeenPending.size > HISTORY_BATCH_LIMIT;
+    for (const h of batch) firstSeenPending.delete(h);
+    try {
+      const result = await getSearchFirstSeen(batch);
+      if (destroyed) return;
+      let applied = 0;
+      for (const [h, ts] of Object.entries(result)) {
+        if (firstSeenMap[h] !== ts) {
+          firstSeenMap[h] = ts;
+          applied++;
+        }
+      }
+      if (applied > 0) {
+        const keys = Object.keys(firstSeenMap);
+        for (let i = 0; i < keys.length - HISTORY_CACHE_MAX; i++) delete firstSeenMap[keys[i]];
+        firstSeenVersion++;
+      }
+      firstSeenFailures = 0;
+    } catch (e) {
+      console.error('Failed to fetch first-seen dates:', e);
+      for (const h of batch) firstSeenAsked.delete(h);
+      if (++firstSeenFailures <= HISTORY_MAX_RETRIES) {
+        for (const h of batch) firstSeenPending.add(h);
+      }
+    } finally {
+      if (!destroyed && !firstSeenTimer && (remaining || firstSeenPending.size > 0)) {
+        firstSeenTimer = setTimeout(flushFirstSeen, remaining ? 0 : 1_000);
+      }
+    }
+  }
+
+  function queueFirstSeen(hashes: string[]) {
+    let added = false;
+    for (const raw of hashes) {
+      const h = raw?.toLowerCase();
+      if (!h || firstSeenAsked.has(h)) continue;
+      firstSeenAsked.add(h);
+      firstSeenPending.add(h);
+      added = true;
+    }
+    if (!added) return;
+    while (firstSeenAsked.size > HISTORY_CACHE_MAX) {
+      const oldest = firstSeenAsked.values().next().value;
+      if (oldest === undefined) break;
+      firstSeenAsked.delete(oldest);
+    }
+    if (firstSeenTimer) return;
+    firstSeenTimer = setTimeout(flushFirstSeen, 250);
+  }
+
+  $effect(() => {
+    if (!columnVis.first_seen && sortField !== 'first_seen') return;
+    const hashes = visibleResults.map(r => r.file.hash);
+    if (hashes.length > 0) queueFirstSeen(hashes);
+  });
+
   // Force a re-fetch of the cached download-history status for a hash. Without
   // this, `queueHistoryFetch` permanently skips any hash already in
   // `historyFetchedHashes`, so a download that finishes (or a history entry
@@ -779,8 +861,9 @@
   // Optional, user-toggleable media-metadata columns (eMule FT_MEDIA_*). Length
   // and bitrate are shown by default (the two classic eMule media columns); the
   // rest — plus the complete-source count — are available from the Columns menu.
-  type MediaColumn = 'length' | 'bitrate' | 'codec' | 'artist' | 'album' | 'title' | 'complete';
+  type MediaColumn = 'length' | 'bitrate' | 'codec' | 'artist' | 'album' | 'title' | 'complete' | 'first_seen';
   const MEDIA_COLUMNS: { key: MediaColumn; readonly label: string }[] = [
+    { key: 'first_seen', get label() { return m.search_col_first_seen(); } },
     { key: 'length', get label() { return m.search_col_length(); } },
     { key: 'bitrate', get label() { return m.search_col_bitrate(); } },
     { key: 'codec', get label() { return m.search_col_codec(); } },
@@ -799,6 +882,9 @@
     // entirely, which is the one thing it cannot afford to be: it says
     // whether anyone in the swarm holds the whole file.
     complete: true,
+    // When this install first met the file in any search (#133). New in 1.8.6,
+    // so stored prefs lack it and pick up this default without a revision.
+    first_seen: true,
   };
   // Bumped when a default above changes in a way that should reach users who
   // already have prefs stored. `columnVis` is persisted wholesale on every
@@ -1142,7 +1228,7 @@
   }
 
   type SortField = 'name' | 'size' | 'type' | 'sources' | 'origin'
-    | 'length' | 'bitrate' | 'codec' | 'artist' | 'album' | 'title' | 'complete';
+    | 'length' | 'bitrate' | 'codec' | 'artist' | 'album' | 'title' | 'complete' | 'first_seen';
   type SortDir = 'asc' | 'desc';
   let sortField: SortField = $state('sources');
   let sortDir: SortDir = $state('desc');
@@ -1156,7 +1242,7 @@
   ]);
   const VALID_SORT_FIELDS = new Set<SortField>([
     'name', 'size', 'type', 'sources', 'origin',
-    'length', 'bitrate', 'codec', 'artist', 'album', 'title', 'complete',
+    'length', 'bitrate', 'codec', 'artist', 'album', 'title', 'complete', 'first_seen',
   ]);
   const VALID_SIZE_UNITS = new Set<number>(SIZE_UNITS.map((u) => u.value));
   const VALID_FILE_TYPES = new Set<string>(FILE_TYPES.map((t) => t.value));
@@ -1935,6 +2021,8 @@
     rows: SearchResult[];
     /** A full sort rather than a held order. */
     sorted: boolean;
+    /** `firstSeenVersion` it read, when sorted by First seen. */
+    firstSeen: number;
   } | null = null;
 
   /**
@@ -1950,7 +2038,11 @@
     const sortKey = `${sortField}:${sortDir}`;
     const tabId = $activeSearchTabId;
     const held = orderHeld;
-    const same = lastSort && lastSort.input === input && lastSort.sortKey === sortKey && lastSort.tabId === tabId;
+    // Dates arrive after their rows, so a sort by First seen re-runs as they
+    // land; held, they slot in without moving the rows under the pointer.
+    const firstSeen = sortField === 'first_seen' ? firstSeenVersion : 0;
+    const same = lastSort && lastSort.input === input && lastSort.sortKey === sortKey && lastSort.tabId === tabId
+      && lastSort.firstSeen === firstSeen;
     if (same && lastSort && (held || lastSort.sorted)) {
       if (!held) heldOrder = null;
       else if (!heldOrder || heldOrder.sortKey !== sortKey || heldOrder.tabId !== tabId) {
@@ -2009,6 +2101,11 @@
         case 'title':
           cmp = sortCollator.compare(a.media?.title ?? '', b.media?.title ?? '');
           break;
+        case 'first_seen':
+          // A date not known yet sorts as the oldest, so newest-first leads
+          // with what has a date.
+          cmp = firstSeenOf(a) - firstSeenOf(b);
+          break;
       }
       return sortDir === 'asc' ? cmp : -cmp;
     };
@@ -2021,7 +2118,7 @@
       sorted = true;
       heldOrder = held ? { sortKey, tabId, ranks: rowRanks(out, resultKey) } : null;
     }
-    lastSort = { input, sortKey, tabId, rows: out, sorted };
+    lastSort = { input, sortKey, tabId, rows: out, sorted, firstSeen };
     return out;
   });
 
@@ -5405,6 +5502,11 @@
               {m.search_col_complete_sources()}{sortIndicator('complete')}
             </th>
           {/if}
+          {#if columnVis.first_seen}
+            <th class="sortable col-first-seen" role="columnheader" title={m.search_col_first_seen_hint()} aria-sort={sortField === 'first_seen' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('first_seen')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('first_seen'))}>
+              {m.search_col_first_seen()}{sortIndicator('first_seen')}
+            </th>
+          {/if}
           {#if columnVis.length}
             <th class="sortable col-length" role="columnheader" aria-sort={sortField === 'length' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('length')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('length'))}>
               {m.search_col_length()}{sortIndicator('length')}
@@ -5584,6 +5686,12 @@
               {:else}
                 <td class="col-complete" title={m.search_complete_ratio_title({ complete: formatNumber(cs.complete), sources: formatNumber(cs.sources) })}>{cs.percent}%</td>
               {/if}
+            {/if}
+            {#if columnVis.first_seen}
+              {@const seen = firstSeenOf(result)}
+              <td class="col-first-seen" title={seen ? m.search_first_seen_title({ date: formatDateWithYear(seen) }) : undefined}>
+                {seen ? formatRelativeTime(seen, firstSeenNow) : '\u2014'}
+              </td>
             {/if}
             {#if columnVis.length}
               <td class="col-length">{result.media?.duration ? formatMediaLength(result.media.duration) : '\u2014'}</td>
@@ -6981,6 +7089,12 @@
     width: 7%;
     text-align: right;
     font-variant-numeric: tabular-nums;
+  }
+
+  .col-first-seen {
+    width: 10%;
+    white-space: nowrap;
+    color: var(--text-secondary);
   }
 
   .col-length,
