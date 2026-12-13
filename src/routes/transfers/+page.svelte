@@ -645,6 +645,19 @@
   // mounted for that long, then the drawer is cleared for real.
   let closingTransferId: string | null = $state(null);
   const SOURCE_DRAWER_CLOSE_MS = 110;
+  // The download whose drawer just opened. Only then do its rows play the
+  // drop-in; a source arriving later just appears, so a busy drawer stays still.
+  let openingTransferId: string | null = $state(null);
+  const SOURCE_DRAWER_OPEN_MS = 140;
+  let openingTimer: ReturnType<typeof setTimeout> | null = null;
+  function markDrawerOpening(id: string) {
+    if (openingTimer) clearTimeout(openingTimer);
+    openingTransferId = id;
+    openingTimer = setTimeout(() => {
+      openingTimer = null;
+      if (openingTransferId === id) openingTransferId = null;
+    }, SOURCE_DRAWER_OPEN_MS * 3);
+  }
 
   async function toggleSourceDetail(t: Transfer) {
     if (expandedTransferId === t.id) {
@@ -666,6 +679,7 @@
     closingTransferId = null;
     const requestId = ++sourceDetailRequestId;
     expandedTransferId = t.id;
+    markDrawerOpening(t.id);
     loadingSources = true;
     sourceLoadError = null;
     emptySourceSnapshotStreak = 0;
@@ -6204,6 +6218,7 @@
               class="dl-row {t.status}"
               class:row-alt={((dlActiveStripeOffset + dlActiveWindow.start + i) & 1) === 1}
               class:expanded={expandedTransferId === t.id}
+              class:drawer-opening={openingTransferId === t.id}
               class:drawer-closing={closingTransferId === t.id}
               class:selected={checkedDlIdSet.has(t.id)}
               class:focused={focusedDlId === t.id}
@@ -9923,10 +9938,11 @@
     border-left: 2px solid var(--accent);
     background: color-mix(in srgb, var(--bg-secondary) 65%, var(--bg-primary));
   }
-  /* Drawer rows drop in from just under the download row and lift back out
-     on close. Only one drawer is ever open, so the closing row's following
-     drawer rows are exactly that drawer's. */
-  .source-child-row {
+  /* Drawer rows drop in from just under the download row as the drawer opens
+     and lift back out on close. Rows that arrive while it is open (a new
+     source, a re-render) just appear. Only one drawer is ever open, so the
+     row's following drawer rows are exactly that drawer's. */
+  .dl-row.drawer-opening ~ .source-child-row {
     animation: source-drawer-in 140ms ease-out;
   }
   .dl-row.drawer-closing ~ .source-child-row {
@@ -9941,7 +9957,7 @@
     to { opacity: 0.2; transform: translateY(-3px); }
   }
   @media (prefers-reduced-motion: reduce) {
-    .source-child-row,
+    .dl-row.drawer-opening ~ .source-child-row,
     .dl-row.drawer-closing ~ .source-child-row {
       animation: none;
     }
