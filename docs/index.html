@@ -189,6 +189,78 @@
           <p>Every Ember release, newest first. These are the same notes published on <a href="https://github.com/untaimed18/Ember-P2P/releases" target="_blank" rel="noopener">GitHub Releases</a>. Ember can also update itself in-app once a signed release is published.</p>
         </div>
 
+        <article class="release" id="release-1-8-6">
+              <div class="release-header">
+                <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.6" target="_blank" rel="noopener">Ember v1.8.6</a></h3>
+                <time class="release-date" datetime="2026-12-13">December 13, 2026</time>
+              </div>
+              <p class="release-tag"><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.6" target="_blank" rel="noopener"><code>v1.8.6</code></a></p>
+              <div class="release-notes">
+                <p>Pausing and resuming a download now works the way eMule does and keeps every source it knew, search results show when you first came across them, the eD2K links you copy can carry web sources you add yourself, and a tidier Settings puts the fine-tuning out of the way. Requested on GitHub: First Seen dates (#133), web sources on Library files (#165) and the backup passphrase rules shown as you type (#172).</p>
+
+                <h4>Before you upgrade</h4>
+
+                <ul>
+                  <li><strong>The Ember DHT wire version is unchanged at version 4, and no channel format changes,</strong> so 1.8.6 works with everyone 1.8.5 works with</li>
+                  <li><strong>&ldquo;Add [Ember-P2P] to new files in shared folders&rdquo; is gone.</strong> Files already tagged keep their names, and you can still add or remove the tag on any file in the Library, and on downloads as they finish</li>
+                  <li><strong>A few switches with one right answer are gone:</strong> video uploads are never recompressed, and the friend list holds up to 500 friends</li>
+                </ul>
+
+                <h4>What&rsquo;s New</h4>
+
+                <h5>Pause, resume and stop, as eMule does them</h5>
+                <ul>
+                  <li><strong>Resume keeps your sources:</strong> a paused download with many sources came back with about fifty and lost the rest. It now gets back every source it knew, the ones that were sending to you or had you in their queue first</li>
+                  <li><strong>Polite to other clients:</strong> a source asked within the last half hour waits for its turn instead of being asked again at once, as eMule does, so pausing and resuming a few times cannot get you banned as an aggressive client. The peers that were sending to you when you paused are asked again straight away, once every ten minutes at most</li>
+                  <li><strong>New sources on resume:</strong> a resumed download asks the server for sources in its next request, rather than waiting out the server&rsquo;s fifteen-minute limit</li>
+                  <li><strong>Stop starts fresh:</strong> as in eMule, Stop drops a download&rsquo;s sources and shows none, and Resume looks for them again from the start. The peers it was downloading from are told it stopped</li>
+                  <li><strong>Sources drawer:</strong> always listed transferring, then queued, then the rest, whatever the Clients tab is sorted by, and it opens and closes with a short animation</li>
+                </ul>
+
+                <h5>Search</h5>
+                <ul>
+                  <li><strong>First Seen:</strong> a new column says when a file first turned up in your searches, such as &ldquo;3 days ago&rdquo;, and sorts newest first. eD2K and KAD do not record when a file was first shared, so this is when you came across it, not an upload date. It is kept on your computer only, and follows <em>Save search history</em>: turning that off clears the dates</li>
+                  <li><strong>No more highlighting:</strong> the words you searched for are no longer marked in results and Library file names</li>
+                  <li><strong>Checked results are unticked</strong> once you download them; ones that failed stay ticked for another try</li>
+                </ul>
+
+                <h5>Library and links</h5>
+                <ul>
+                  <li><strong>Web sources:</strong> right-click a file and choose <em>Web Sources&hellip;</em> to add up to five HTTP or HTTPS addresses for it. The eD2K links you copy for it then carry them as <code>s=</code> parts, which eMule reads too, so whoever downloads from your link can also fetch the file from those servers. Mirrors a finished download kept are listed there too</li>
+                </ul>
+
+                <h5>Settings</h5>
+                <ul>
+                  <li><strong>Tidier:</strong> each switch lives in one place, and expert tuning (connection limits, maximum sources, web sources, search timeout and more) sits in collapsed <em>Advanced</em> areas that the Settings search opens for you. The IP filter switches are on the Security page</li>
+                  <li><strong>Backup passphrase:</strong> the rules show as a checklist under the field and update as you type, with a short reason when the passphrase is too easy to guess</li>
+                  <li><strong>Open Transfers when a download starts:</strong> a new switch, off by default, that takes you to Transfers after you start downloads</li>
+                  <li><strong>Hidden notices:</strong> the UPnP, UDP port and connection-check notices have <em>Don&rsquo;t show again</em>, and Settings brings them back (#184)</li>
+                </ul>
+
+                <h5>Connections</h5>
+                <ul>
+                  <li><strong>UPnP on every adapter:</strong> Ember looks for your router from every network adapter, preferring the one your internet goes through, and tries again when your network changes. On an adapter you chose in Settings it now uses UPnP too, unless that adapter is a VPN&rsquo;s (#187)</li>
+                  <li><strong>Relay traffic:</strong> how many relay sessions you are carrying and how much they have sent show in Settings and on the Ember page (#186)</li>
+                </ul>
+
+                <h4>What&rsquo;s Fixed</h4>
+
+                <ul>
+                  <li><strong>A lighter startup:</strong> hashing and checking files uses half your processor cores, and folders on one disk are read one after another rather than all at once, so the computer stays usable while a large library loads (#182)</li>
+                  <li><strong>Hashing progress is saved</strong> while you add or reload folders, and when Ember closes, so a crash or restart no longer hashes those files again (#183)</li>
+                  <li><strong>Counts:</strong> the status bar counts only files that finished hashing, the Ember page&rsquo;s &ldquo;X of Y&rdquo; counts the files the Ember network can publish, and a file that could not be read says so (#185)</li>
+                  <li><strong>Progress bars</strong> are easy to see in the dark theme without hovering over them</li>
+                  <li><strong>Cursors:</strong> table headers show the pointing hand, and the grabbing hand only while you drag one</li>
+                  <li><strong>Discover channels</strong> shows a spinner while it looks, as Discover on the Feeds page does</li>
+                </ul>
+
+                <p class="full-changelog">
+                  <strong>Full Changelog</strong>
+                  <a href="https://github.com/untaimed18/Ember-P2P/compare/v1.8.5...v1.8.6" target="_blank" rel="noopener">https://github.com/untaimed18/Ember-P2P/compare/v1.8.5...v1.8.6</a>
+                </p>
+              </div>
+            </article>
+
         <article class="release" id="release-1-8-5">
               <div class="release-header">
                 <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.5" target="_blank" rel="noopener">Ember v1.8.5</a></h3>
