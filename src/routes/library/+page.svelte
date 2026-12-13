@@ -5593,7 +5593,6 @@
         onToggleCheck={toggleCheck}
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
-        highlight={debouncedQuery}
         hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing}
       />
     {/if}

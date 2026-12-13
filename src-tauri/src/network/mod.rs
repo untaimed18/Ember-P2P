@@ -1152,6 +1152,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         active_source_senders: HashMap::new(),
         active_established_senders: HashMap::new(),
         active_source_overflow: HashMap::new(),
+        held_sources: HashMap::new(),
         transfer_friend_hint: HashMap::new(),
         chat_flush_due: HashMap::new(),
         chat_session_flushed: HashMap::new(),

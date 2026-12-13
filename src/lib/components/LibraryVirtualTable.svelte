@@ -955,8 +955,10 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
+  /* Pointing hand on hover (same as the fixed Filename column); the
+     closed-hand cursor only appears while the header is actually pressed. */
   .lib-table th.drag-enabled {
-    cursor: grab;
+    cursor: pointer;
   }
   .lib-table th.drag-enabled:active {
     cursor: grabbing;

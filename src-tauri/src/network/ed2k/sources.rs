@@ -281,7 +281,20 @@ pub struct DownloadSourceEntry {
     /// Latest part availability bitmap learned from TCP file status or UDP
     /// OP_REASKACK. Used for NNP and complete-source accounting.
     pub available_parts: Vec<bool>,
+    /// Set by a Pause on a source that was sending to us. The next start may
+    /// ask it again at once rather than after its reask timer — see
+    /// [`PerFileSourceList::grant_pause_redials`].
+    pub sending_at_pause: bool,
+    /// When a resume last used that allowance on this source.
+    pub last_pause_redial: Option<Instant>,
 }
+
+/// How often one source may be asked early because a resume found it was
+/// sending when paused. eMule uploaders count a client that asks for the same
+/// file again inside `MIN_REQUESTTIME` (590 s) and ban it after several, so one
+/// early ask per window can never add up to a ban, however often the user
+/// pauses and resumes.
+const PAUSE_REDIAL_WINDOW_SECS: u64 = 600;
 
 impl DownloadSourceEntry {
     pub fn new(ip: Ipv4Addr, tcp_port: u16) -> Self {
@@ -307,6 +320,8 @@ impl DownloadSourceEntry {
             source_user_hash: None,
             callback_reasks_sent: 0,
             available_parts: Vec::new(),
+            sending_at_pause: false,
+            last_pause_redial: None,
         }
     }
 
@@ -1003,16 +1018,112 @@ impl PerFileSourceList {
     ///
     /// Callback / LowID / relay / friend-connect / banned rows stay out:
     /// their declared address is not a HighID we can TCP-dial.
+    ///
+    /// Ordered the way the drawer lists them — sources we were downloading
+    /// from or queued on first (best known queue rank first), untried ones
+    /// next, ones that had failed or had nothing for us last — because the
+    /// worker hands out its connection permits in this order.
     pub fn dialable_sources(&self) -> Vec<(Ipv4Addr, u16, u16)> {
-        self.sources
+        let mut dialable: Vec<&DownloadSourceEntry> = self
+            .sources
             .iter()
             .filter(|s| {
                 !s.ip.is_unspecified()
                     && s.tcp_port != 0
                     && !s.blocks_outbound_tcp()
             })
+            .collect();
+        dialable.sort_by_key(|s| match s.state {
+            DownloadSourceState::Downloading => (0, 0),
+            DownloadSourceState::OnQueue { rank } => (1, rank.unwrap_or(u32::MAX)),
+            DownloadSourceState::New | DownloadSourceState::Connecting => (2, 0),
+            DownloadSourceState::Failed
+            | DownloadSourceState::TooManyConns
+            | DownloadSourceState::NoneNeededParts => (4, 0),
+            _ => (3, 0),
+        });
+        dialable
+            .into_iter()
             .map(|s| (s.ip, s.tcp_port, s.udp_port))
             .collect()
+    }
+
+    /// Let a starting worker ask the sources that were sending to us when the
+    /// download was paused straight away, instead of holding them for their
+    /// reask timer. A quick pause and resume would otherwise lose exactly the
+    /// peers that were serving us, for up to 29 minutes.
+    ///
+    /// Bounded to one early ask per source per [`PAUSE_REDIAL_WINDOW_SECS`];
+    /// past that a source waits its timer like any other. Every flag is spent
+    /// here, used or not, so only the pause just before this start counts.
+    pub fn grant_pause_redials(&mut self) {
+        let now = Instant::now();
+        let due = now
+            .checked_sub(Duration::from_secs(FILEREASKTIME_SECS as u64 + 1))
+            .unwrap_or(now);
+        for s in &mut self.sources {
+            if !std::mem::take(&mut s.sending_at_pause) {
+                continue;
+            }
+            let allowed = s.last_pause_redial.is_none_or(|at| {
+                now.saturating_duration_since(at).as_secs() >= PAUSE_REDIAL_WINDOW_SECS
+            });
+            if allowed && matches!(s.state, DownloadSourceState::OnQueue { .. }) {
+                s.last_asked = s.last_asked.min(due);
+                s.last_pause_redial = Some(now);
+            }
+        }
+    }
+
+    /// The [`Self::dialable_sources`] that are not due a reask yet, each with
+    /// its queue rank when we are waiting in its queue (`Some(rank)`), else
+    /// `None`. A starting worker leaves these alone until they fall due, as
+    /// eMule's `GetTimeUntilReask` does after a resume: asking a peer again
+    /// inside its reask window is what eMule uploaders count as aggressive.
+    ///
+    /// A row still `Connecting` or `Downloading` is never held: its
+    /// `time_until_reask` reads "not yet" only because the state says a worker
+    /// is on it, and the worker being replaced is that worker (or late events
+    /// from it set the state after Pause reset it). The new worker takes it at
+    /// once, and [`Self::held_source_due`] would drop it from the hold anyway.
+    pub fn held_back_sources(&self) -> HashMap<(Ipv4Addr, u16), Option<Option<u32>>> {
+        self.sources
+            .iter()
+            .filter(|s| {
+                !s.ip.is_unspecified()
+                    && s.tcp_port != 0
+                    && !s.blocks_outbound_tcp()
+                    && !matches!(
+                        s.state,
+                        DownloadSourceState::Connecting | DownloadSourceState::Downloading
+                    )
+                    && s.time_until_reask() > 0
+            })
+            .map(|s| {
+                let queued = match s.state {
+                    DownloadSourceState::OnQueue { rank } => Some(rank),
+                    _ => None,
+                };
+                ((s.ip, s.tcp_port), queued)
+            })
+            .collect()
+    }
+
+    /// For a source [`Self::held_back_sources`] reported: `Some(true)` once it
+    /// is due a reask, `Some(false)` while it is not, `None` when it is no
+    /// longer one to hold — gone from the list, now undialable, or already
+    /// connecting or transferring because something else reached it.
+    pub fn held_source_due(&self, ip: Ipv4Addr, tcp_port: u16) -> Option<bool> {
+        let s = self.sources.iter().find(|s| s.ip == ip && s.tcp_port == tcp_port)?;
+        if s.blocks_outbound_tcp()
+            || matches!(
+                s.state,
+                DownloadSourceState::Connecting | DownloadSourceState::Downloading
+            )
+        {
+            return None;
+        }
+        Some(s.time_until_reask() == 0)
     }
 
     /// Record KAD callback buddy metadata and transition to `WaitCallbackKad`.
@@ -1553,6 +1664,28 @@ impl PerFileSourceList {
             ) {
                 s.state = DownloadSourceState::Failed;
                 s.state_changed = std::time::Instant::now();
+            }
+        }
+    }
+
+    /// [`Self::reset_active_states`] for a user Pause. A source we were
+    /// downloading from did nothing wrong — we hung up on it — so it goes back
+    /// to waiting in its queue rather than to `Failed`, which keeps it at the
+    /// front of [`Self::dialable_sources`] when the download is resumed.
+    pub fn pause_active_states(&mut self) {
+        let now = Instant::now();
+        for s in &mut self.sources {
+            match s.state {
+                DownloadSourceState::Downloading => {
+                    s.state = DownloadSourceState::OnQueue { rank: None };
+                    s.state_changed = now;
+                    s.sending_at_pause = true;
+                }
+                DownloadSourceState::Connecting => {
+                    s.state = DownloadSourceState::Failed;
+                    s.state_changed = now;
+                }
+                _ => {}
             }
         }
     }
@@ -4082,6 +4215,125 @@ mod tests {
             vec![(peer, 4662, 4672)],
             "a previously reachable address still returns to the dial pool"
         );
+    }
+
+    /// A Pause hangs up on every source; Resume reseeds the worker from
+    /// `dialable_sources`, whose order decides who gets a connection first.
+    /// The peers that were sending to us or had us queued must come back
+    /// first, and a pause must not file a sending peer under `Failed`.
+    #[test]
+    fn pause_keeps_sending_and_queued_sources_at_the_front_of_the_resume_seed() {
+        let hash = [0x49; 16];
+        let failed = Ipv4Addr::new(198, 51, 100, 1);
+        let fresh = Ipv4Addr::new(198, 51, 100, 2);
+        let queued_far = Ipv4Addr::new(198, 51, 100, 3);
+        let queued_near = Ipv4Addr::new(198, 51, 100, 4);
+        let sending = Ipv4Addr::new(198, 51, 100, 5);
+        let dialing = Ipv4Addr::new(198, 51, 100, 6);
+        let mut pfs = PerFileSourceList::new(hash, MAX_SOURCES_PER_FILE);
+        for ip in [failed, fresh, queued_far, queued_near, sending, dialing] {
+            assert!(pfs.add_source_full(ip, 4662, 0));
+        }
+        pfs.set_failed_with_penalty(failed, 4662, 1, None);
+        pfs.set_on_queue(queued_far, 4662, Some(80), None);
+        pfs.set_on_queue(queued_near, 4662, Some(3), None);
+        pfs.sources[4].state = DownloadSourceState::Downloading;
+        pfs.sources[5].state = DownloadSourceState::Connecting;
+
+        pfs.pause_active_states();
+
+        assert!(matches!(pfs.sources[4].state, DownloadSourceState::OnQueue { rank: None }));
+        assert!(matches!(pfs.sources[5].state, DownloadSourceState::Failed));
+        let order: Vec<Ipv4Addr> = pfs.dialable_sources().into_iter().map(|(ip, _, _)| ip).collect();
+        assert_eq!(order, vec![queued_near, queued_far, sending, fresh, failed, dialing]);
+    }
+
+    /// eMule leaves each source to its own reask timer after a resume. A queue
+    /// we asked moments ago is held (with its rank, for the drawer) and an
+    /// untried source is not; the held one is released once its timer runs
+    /// out, and stops being ours to hold once something reaches it.
+    #[test]
+    fn a_recently_asked_source_is_held_back_until_its_reask_falls_due() {
+        let hash = [0x4A; 16];
+        let queued = Ipv4Addr::new(198, 51, 100, 21);
+        let fresh = Ipv4Addr::new(198, 51, 100, 22);
+        let mut pfs = PerFileSourceList::new(hash, MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(queued, 4662, 0));
+        assert!(pfs.add_source_full(fresh, 4662, 0));
+        pfs.set_on_queue(queued, 4662, Some(7), None);
+        pfs.sources[0].last_asked = Instant::now();
+
+        let held = pfs.held_back_sources();
+        assert_eq!(held.get(&(queued, 4662)), Some(&Some(Some(7))));
+        assert!(!held.contains_key(&(fresh, 4662)), "never asked, so dialled at once");
+        assert_eq!(pfs.held_source_due(queued, 4662), Some(false));
+
+        pfs.sources[0].last_asked = Instant::now()
+            .checked_sub(Duration::from_secs(FILEREASKTIME_SECS as u64 + 1))
+            .unwrap();
+        assert_eq!(pfs.held_source_due(queued, 4662), Some(true));
+        assert!(pfs.held_back_sources().is_empty());
+
+        pfs.set_connecting(queued, 4662, None);
+        assert_eq!(pfs.held_source_due(queued, 4662), None);
+        assert_eq!(pfs.held_source_due(Ipv4Addr::new(198, 51, 100, 99), 4662), None);
+    }
+
+    /// A quick pause and resume gets back the peers that were sending, once per
+    /// window: the second quick resume holds them for their timer, so repeated
+    /// pause/resume cannot stack early asks into an eMule aggression ban.
+    #[test]
+    fn a_peer_sending_at_pause_is_redialled_once_per_window() {
+        let hash = [0x4D; 16];
+        let sending = Ipv4Addr::new(198, 51, 100, 41);
+        let queued = Ipv4Addr::new(198, 51, 100, 42);
+        let mut pfs = PerFileSourceList::new(hash, MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(sending, 4662, 0));
+        assert!(pfs.add_source_full(queued, 4662, 0));
+        pfs.set_downloading(sending, 4662, None);
+        pfs.set_on_queue(queued, 4662, Some(5), None);
+        for s in &mut pfs.sources {
+            s.last_asked = Instant::now();
+        }
+
+        pfs.pause_active_states();
+        pfs.grant_pause_redials();
+        let held = pfs.held_back_sources();
+        assert!(!held.contains_key(&(sending, 4662)), "was serving us: asked again at once");
+        assert!(held.contains_key(&(queued, 4662)), "only waiting in its queue: keeps its timer");
+
+        // The worker asks it, it sends again, and the user pauses once more.
+        pfs.set_downloading(sending, 4662, None);
+        pfs.sources[0].last_asked = Instant::now();
+        pfs.pause_active_states();
+        pfs.grant_pause_redials();
+        assert!(
+            pfs.held_back_sources().contains_key(&(sending, 4662)),
+            "a second early ask inside the window waits its timer"
+        );
+    }
+
+    /// A row a worker was still on when the next start came — late events from
+    /// the paused worker, or a worker replaced while running — must go to the
+    /// new worker at once. Held, the release pass would read it as "reached
+    /// some other way" and drop it, so the best sources were never dialled.
+    #[test]
+    fn a_source_still_marked_active_is_never_held_back() {
+        let hash = [0x4C; 16];
+        let sending = Ipv4Addr::new(198, 51, 100, 31);
+        let dialing = Ipv4Addr::new(198, 51, 100, 32);
+        let mut pfs = PerFileSourceList::new(hash, MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(sending, 4662, 0));
+        assert!(pfs.add_source_full(dialing, 4662, 0));
+        pfs.set_downloading(sending, 4662, None);
+        pfs.set_connecting(dialing, 4662, None);
+        for s in &mut pfs.sources {
+            s.last_asked = Instant::now();
+        }
+
+        assert!(pfs.held_back_sources().is_empty());
+        let dialable: Vec<Ipv4Addr> = pfs.dialable_sources().into_iter().map(|(ip, _, _)| ip).collect();
+        assert_eq!(dialable, vec![sending, dialing]);
     }
 
     #[test]

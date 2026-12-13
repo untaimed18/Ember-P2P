@@ -74,8 +74,8 @@
   import IconX from '$lib/components/IconX.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import { extensionFromPath, fileTypeKey } from '$lib/fileTypes';
-  import { highlightTerms, splitHighlights } from '$lib/highlight';
-  import { foldForSearch, splitFoldedHighlights } from '$lib/dockSearch';
+  import { splitHighlights } from '$lib/highlight';
+  import { foldForSearch } from '$lib/dockSearch';
   import { getLocale } from '$lib/paraglide/runtime';
   import { fade, scale, slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
@@ -763,8 +763,6 @@
   let filterColumn: FilterColumn = $state('all');
   let filterTextInput = $state('');
   let filterText = $state('');
-  /** The tab's query and the result filter, marked in each name. */
-  let nameHighlightTerms = $derived(highlightTerms(activeTab?.query ?? '', filterText));
   let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let showAdvancedFilters = $state(false);
 
@@ -5504,7 +5502,7 @@
             <td class="col-name" title={displayName(result)}>
               <div class="name-cell-wrap">
                 <FileTypeIcon kind={resultTypeKey(result)} size={18} />
-                <button class="ghost link-btn" onclick={() => showFileDetails(result)}><bdi dir="auto">{#each splitFoldedHighlights(displayName(result), nameHighlightTerms) as part, partIdx (partIdx)}{#if part.mark}<mark class="name-match">{part.text}</mark>{:else}{part.text}{/if}{/each}</bdi></button>
+                <button class="ghost link-btn" onclick={() => showFileDetails(result)}><bdi dir="auto">{displayName(result)}</bdi></button>
                 {#if dlTransfer}
                   <span class="badge sm {dlBadgeClass(dlTransfer)}" title="{dlBadgeLabel(dlTransfer)}: {dlTransfer.file_name}">
                     {dlBadgeLabel(dlTransfer)}
@@ -7463,13 +7461,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .name-match {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: inherit;
-    border-radius: 2px;
-    padding: 0 1px;
   }
 
   .spam-flag-wrap {

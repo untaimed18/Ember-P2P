@@ -103,6 +103,12 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
+    for (transfer_id, released, still_held) in release_held_sources(state, source_manager).await {
+        debug!(
+            "Released {released} held source(s) to {transfer_id} now they are due a reask, {still_held} still held"
+        );
+    }
+
     // Expire stale KAD-callback placeholder rows. A placeholder
     // sits in `Connecting` state until either (a) the LowID
     // peer calls back and the `SourceDetail` handler removes

@@ -1166,15 +1166,30 @@ async fn handle_command_inner(
             // `m_TotalSearchesKad`, so a stopped file searches afresh when it
             // is resumed. (A worker that ends and is re-queued keeps it.)
             state.active_kad_search_state.remove(&transfer_id);
+            // And `ResumeFile` zeroes `m_LastSearchTime`, so the resumed file
+            // rides the next server source frame instead of waiting out
+            // SERVERREASKTIME. A stopped file is asked nothing until then, so
+            // clearing the stamp now has the same effect.
+            if let Some(fh) = cancel_hash.as_deref().and_then(parse_ed2k_hash16) {
+                state.server_tcp_srcreq_file_at.remove(&fh);
+            }
             // `deleting` was captured at the top of this arm, *before*
             // `cleanup_ack.take()` below. The ack is moved into the join task
             // when a worker is running, so a later `cleanup_ack.is_some()`
             // would be false for every live download and would skip tracker
             // removal + `.part.met` suppression — in-flight saves then recreate
             // the sidecar after cleanup.
-            // Cancel (delete) clears known sources; Stop preserves them for resume.
+            // Stop and Cancel both drop the file's live source list, as eMule's
+            // `StopFile` does (`RemoveAllSources`); Pause is what keeps it. Kept,
+            // a resumed stopped file inherited every reask timer from before
+            // the Stop: the peers it had just been downloading from were held
+            // back for up to 29 minutes, and the server and KAD answers naming
+            // them again were not passed on, so the download sat idle. Fresh,
+            // it starts as a new download does — from `SourceManager`'s
+            // registry and whatever the resume's server and KAD asks return.
+            state.per_file_sources.remove(&transfer_id);
+            state.held_sources.remove(&transfer_id);
             if deleting {
-                state.per_file_sources.remove(&transfer_id);
                 for part_path in settings.download_folders().part_paths(&transfer_id) {
                     ed2k::part_tracker::mark_met_saves_suppressed(
                         &part_path.with_extension("part.met"),
@@ -1334,9 +1349,16 @@ async fn handle_command_inner(
                 if let Some(control) = mgr.get_control(&transfer_id) {
                     control.cancel();
                 }
-                release_peer_file_claims(
-                    mgr.get_transfer(&transfer_id).map(|t| t.file_hash.as_str()),
-                );
+                let file_hash = mgr.get_transfer(&transfer_id).map(|t| t.file_hash.as_str());
+                release_peer_file_claims(file_hash);
+                // eMule's `ResumeFile` zeroes `m_LastSearchTime`, so a resumed
+                // file asks the server for sources in its next source frame
+                // rather than waiting out SERVERREASKTIME. No path asks the
+                // server about a paused file, so clearing the stamp here is
+                // the same thing: the first ask after this is the resume's.
+                if let Some(fh) = file_hash.and_then(parse_ed2k_hash16) {
+                    state.server_tcp_srcreq_file_at.remove(&fh);
+                }
             }
             if let Some(handle) = state.download_handles.remove(&transfer_id) {
                 // Same reasoning as `CancelDownload`: snapshot the tracker
@@ -1424,7 +1446,7 @@ async fn handle_command_inner(
                 }
             }
             if let Some(pfs) = state.per_file_sources.get_mut(&transfer_id) {
-                pfs.reset_active_states();
+                pfs.pause_active_states();
             }
 
             // Keep download_source_searches mappings alive so in-flight KAD
@@ -1819,35 +1841,43 @@ async fn handle_command_inner(
                 }
 
                 // Promoting / active start: drop any prior discovery-only
-                // pending entry and pull SM sources into the seed list.
+                // pending entry and pull the sources we already know into the
+                // seed list. `MAX_SEED_EXTRA_SOURCES` bounds what the caller
+                // handed us; these are our own, and a resumed download has to
+                // get all of them back. Capped at 49 too, a paused download
+                // with hundreds of sources came back with fifty, and the rest
+                // stayed out until discovery happened to report them again.
+                // The worker paces its dials with its own connection budget.
+                //
+                // Only the ones due a reask are dialled now. One we asked
+                // inside its reask window — a queue we were waiting in when
+                // the user paused, say — waits in `held_sources` until it
+                // falls due, as eMule's resume leaves each source to its own
+                // `GetTimeUntilReask`. Redialling all of them at once on every
+                // resume is what eMule uploaders score as aggressive, and a
+                // few quick pause/resumes would get us banned across the swarm.
                 state.pending_downloads.remove(&transfer_id);
-                {
-                    let sm = source_manager.read().await;
-                    for (ip, port) in sm.get_sources(&hash_bytes) {
-                        if validated_extras.len() >= MAX_SEED_EXTRA_SOURCES {
-                            break;
-                        }
-                        if !is_source_admissible(state, ip, port, None) {
-                            continue;
-                        }
-                        if !seen_addrs.insert((ip, port)) {
-                            continue;
-                        }
-                        validated_extras.push((ip, port, ip.to_string()));
-                    }
-                }
-                // Also seed from per_file_sources (EPX / soft-kept peers that
-                // may not be in SourceManager). Register into SM so later
-                // rediscovery and pause→resume stay consistent.
-                let pfs_dialable = state
+                let seed_cap = state.max_sources_per_file.max(MAX_SEED_EXTRA_SOURCES);
+                let mut held_list: Vec<(Ipv4Addr, u16)> = Vec::new();
+                // per_file_sources first (EPX / soft-kept peers that may not be
+                // in SourceManager, and the only place that remembers which
+                // ones were sending to us or had us queued). Register into SM
+                // so later rediscovery and pause→resume stay consistent.
+                let (pfs_dialable, held_back) = state
                     .per_file_sources
-                    .get(&transfer_id)
-                    .map(|pfs| pfs.dialable_sources())
+                    .get_mut(&transfer_id)
+                    .map(|pfs| {
+                        pfs.grant_pause_redials();
+                        (pfs.dialable_sources(), pfs.held_back_sources())
+                    })
                     .unwrap_or_default();
+                let sm_sources = source_manager.read().await.get_sources(&hash_bytes);
                 if !pfs_dialable.is_empty() {
+                    let sm_known: std::collections::HashSet<(Ipv4Addr, u16)> =
+                        sm_sources.iter().copied().collect();
                     let mut sm = source_manager.write().await;
                     for (ip, port, udp_port) in pfs_dialable {
-                        if validated_extras.len() >= MAX_SEED_EXTRA_SOURCES {
+                        if validated_extras.len() + held_list.len() >= seed_cap {
                             break;
                         }
                         // Do not re-immortalize inbound callback/push-grant
@@ -1864,8 +1894,53 @@ async fn handle_command_inner(
                         // `per_file_sources` is a mixed pool — EPX peers sit in
                         // it beside ones some other network found — so this
                         // asserts nothing and leaves the origin to whichever
-                        // path actually discovered each peer.
-                        sm.register_source_full(hash_bytes, ip, port, udp_port, [0u8; 16], None);
+                        // path actually discovered each peer. One SM already
+                        // holds keeps the identity and origin it has there.
+                        if !sm_known.contains(&(ip, port)) {
+                            sm.register_source_full(hash_bytes, ip, port, udp_port, [0u8; 16], None);
+                        }
+                        if held_back.contains_key(&(ip, port)) {
+                            held_list.push((ip, port));
+                        } else {
+                            validated_extras.push((ip, port, ip.to_string()));
+                        }
+                    }
+                }
+                for (ip, port) in sm_sources {
+                    if validated_extras.len() + held_list.len() >= seed_cap {
+                        break;
+                    }
+                    if !is_source_admissible(state, ip, port, None) {
+                        continue;
+                    }
+                    if !seen_addrs.insert((ip, port)) {
+                        continue;
+                    }
+                    if held_back.contains_key(&(ip, port)) {
+                        held_list.push((ip, port));
+                    } else {
+                        validated_extras.push((ip, port, ip.to_string()));
+                    }
+                }
+                // The address the download was started with is held back on
+                // the same terms: on a resume it is usually a peer we were
+                // just talking to.
+                let mut dial_primary = primary_ok;
+                if let (true, std::net::IpAddr::V4(v4)) = (primary_ok, source_addr.ip()) {
+                    if held_back.contains_key(&(v4, source_addr.port())) {
+                        dial_primary = false;
+                        held_list.push((v4, source_addr.port()));
+                    }
+                }
+                // With every known source held back there would be no worker
+                // to hand them to as they fall due, so the best of them (first
+                // in `dialable_sources` order) is asked now: one early ask
+                // rather than a download that sits idle.
+                if !dial_primary && validated_extras.is_empty() && !held_list.is_empty() {
+                    let (ip, port) = held_list.remove(0);
+                    if primary_ok && source_addr == SocketAddr::from((ip, port)) {
+                        dial_primary = true;
+                    } else {
                         validated_extras.push((ip, port, ip.to_string()));
                     }
                 }
@@ -1873,8 +1948,8 @@ async fn handle_command_inner(
                 let download_sources = {
                     let sm = source_manager.read().await;
                     let mut sources =
-                        Vec::with_capacity(usize::from(primary_ok) + validated_extras.len());
-                    if primary_ok {
+                        Vec::with_capacity(usize::from(dial_primary) + validated_extras.len());
+                    if dial_primary {
                         let uh = if let std::net::IpAddr::V4(v4) = source_addr.ip() {
                             sm.get_user_hash(&hash_bytes, v4, source_addr.port())
                         } else {
@@ -2011,6 +2086,38 @@ async fn handle_command_inner(
                     state
                         .active_source_senders
                         .insert(tid.clone(), src_inject_tx);
+                    // A held-back queue we were waiting in is shown as that,
+                    // with its rank, as eMule lists such a source On Queue.
+                    // Left alone, the row Pause marked failed would stay
+                    // hidden from the drawer until the source falls due.
+                    for (ip, port) in &held_list {
+                        if let Some(Some(rank)) = held_back.get(&(*ip, *port)) {
+                            let _ = dl_event_tx.try_send(DownloadEvent::SourceDetail {
+                                transfer_id: tid.clone(),
+                                ip: ip.to_string(),
+                                port: *port,
+                                status: "queued".to_string(),
+                                queue_rank: *rank,
+                                speed: 0,
+                                transferred: 0,
+                                client_software: String::new(),
+                                peer_name: String::new(),
+                                failure_kind: None,
+                                available_parts: None,
+                                total_parts: None,
+                                country_code: None,
+                            });
+                        }
+                    }
+                    if held_list.is_empty() {
+                        state.held_sources.remove(&tid);
+                    } else {
+                        info!(
+                            "StartDownload {tid}: {} known source(s) not due a reask yet; held until they are",
+                            held_list.len()
+                        );
+                        state.held_sources.insert(tid.clone(), std::mem::take(&mut held_list));
+                    }
                     state
                         .active_established_senders
                         .insert(tid.clone(), est_inject_tx);
