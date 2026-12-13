@@ -148,8 +148,10 @@ pub struct UpnpMappings {
     wan_disagreements: u32,
     /// The addresses the last failed discovery searched from. Others since,
     /// an adapter up or down or a new network, end the backoff: the search
-    /// that failed says nothing about them.
-    searched_from: Vec<Ipv4Addr>,
+    /// that failed says nothing about them. `None` until a search fails; `Some`
+    /// even when it went out from no adapter at all (started before the network
+    /// was up), so the first adapter to come up still counts as a change.
+    searched_from: Option<Vec<Ipv4Addr>>,
 }
 
 /// The gateway's WAN address while it forwards every Ember port, else zero.
@@ -182,7 +184,7 @@ impl UpnpMappings {
             external_ip: None,
             stood_down: false,
             wan_disagreements: 0,
-            searched_from: Vec::new(),
+            searched_from: None,
         }
     }
 
@@ -554,19 +556,19 @@ impl UpnpMappings {
         let gateway = gateway.or(fallback);
         let Some((ip, gateway)) = gateway else {
             self.note_discovery_failure();
-            self.searched_from = from;
             info!(
                 "UPnP: no router answered a search from {} within {}s; trying again in {} min, or sooner if the network changes",
-                describe_search_addresses(&self.searched_from),
+                describe_search_addresses(&from),
                 DISCOVERY_TIMEOUT.as_secs(),
                 discovery_backoff_mins(self.discovery_failures),
             );
+            self.searched_from = Some(from);
             return false;
         };
         info!("UPnP gateway found: {} (searched from {})", gateway.addr, describe_search_addresses(&[ip]));
         self.discovery_failures = 0;
         self.next_discovery_at = None;
-        self.searched_from.clear();
+        self.searched_from = None;
         self.gateway = Some(gateway);
         self.revision = self.revision.saturating_add(1);
         true
@@ -581,8 +583,9 @@ impl UpnpMappings {
     /// Whether the interfaces a search would go out from are not the ones the
     /// last failed search tried.
     fn network_changed_since_last_search(&self) -> bool {
-        !self.searched_from.is_empty()
-            && SearchPlan::now().is_some_and(|plan| plan.from != self.searched_from)
+        self.searched_from.as_ref().is_some_and(|searched| {
+            SearchPlan::now().is_some_and(|plan| &plan.from != searched)
+        })
     }
 
     /// Periodic maintenance, intended to be called every ~10 minutes:

@@ -501,6 +501,26 @@
     firstSeenTimer = setTimeout(flushFirstSeen, 250);
   }
 
+  // Turning search history off clears the stored dates, and turning it back on
+  // lets new ones be recorded, so what this page holds is stale either way:
+  // start over and ask again for the rows on screen.
+  let firstSeenHistoryOn: boolean | undefined;
+  $effect(() => {
+    const on = $appSettings?.save_search_history ?? true;
+    if (firstSeenHistoryOn !== undefined && on !== firstSeenHistoryOn) {
+      untrack(() => {
+        for (const h of Object.keys(firstSeenMap)) delete firstSeenMap[h];
+        firstSeenAsked.clear();
+        firstSeenPending.clear();
+        firstSeenVersion++;
+        if (columnVis.first_seen || sortField === 'first_seen') {
+          queueFirstSeen(visibleResults.map(r => r.file.hash));
+        }
+      });
+    }
+    firstSeenHistoryOn = on;
+  });
+
   $effect(() => {
     if (!columnVis.first_seen && sortField !== 'first_seen') return;
     const hashes = visibleResults.map(r => r.file.hash);

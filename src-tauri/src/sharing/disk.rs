@@ -236,11 +236,17 @@ pub fn describe_device(path: &Path) -> Option<DeviceInfo> {
 /// on one disk are walked one after another, folders on different disks at
 /// once. The startup scan walked every shared folder at the same moment, and
 /// several on one disk seeking against each other made the whole desktop wait
-/// on that disk (issue #182). An unknown device shares one turn with every
-/// other unknown, as it shares one read budget.
+/// on that disk (issue #182). A network share takes a turn of its own, named by
+/// its server and share: two shares are never one disk of ours, and one slow or
+/// unreachable server must not hold up the folders on another. Any other
+/// unknown device shares one turn with every other, as it shares one read
+/// budget.
 pub fn walk_turn(path: &Path) -> std::sync::Arc<Mutex<()>> {
     static TURNS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
-    let key = describe_device(path).map_or_else(|| "unknown".to_string(), |device| device.key);
+    let key = describe_device(path)
+        .map(|device| device.key)
+        .or_else(|| network_share_key(path))
+        .unwrap_or_else(|| "unknown".to_string());
     TURNS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -248,6 +254,23 @@ pub fn walk_turn(path: &Path) -> std::sync::Arc<Mutex<()>> {
         .entry(key)
         .or_default()
         .clone()
+}
+
+/// `\\server\share` (or `\\?\UNC\server\share`) for a path on a Windows network
+/// share, lowercased, as the key of its walk turn; `None` for anything else.
+fn network_share_key(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some(format!(
+                "unc:{}\\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Reads in progress that the library scheduler did not start, per device.
@@ -560,6 +583,20 @@ fn query_device(_key: &str) -> Option<(String, Option<bool>)> {
 
 #[cfg(test)]
 mod tests {
+    /// Folders on two network shares walk at once; two folders on one share
+    /// take turns.
+    #[cfg(windows)]
+    #[test]
+    fn each_network_share_walks_on_a_turn_of_its_own() {
+        use std::path::Path;
+        let a = super::walk_turn(Path::new(r"\\NAS\Media\Films"));
+        let same = super::walk_turn(Path::new(r"\\?\UNC\nas\media\Music"));
+        let other = super::walk_turn(Path::new(r"\\backup\Media"));
+        assert!(std::sync::Arc::ptr_eq(&a, &same));
+        assert!(!std::sync::Arc::ptr_eq(&a, &other));
+        assert_eq!(super::network_share_key(Path::new(r"C:\Media")), None);
+    }
+
     use super::*;
 
     /// The hash runs in background mode and the thread leaves it afterwards.

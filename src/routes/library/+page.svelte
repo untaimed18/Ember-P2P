@@ -415,9 +415,14 @@
       const result = await setLibraryWebSources(webSourcesDialog.hash, lines);
       webSourcesDialog.busy = false;
       if (result.refused.length > 0) {
-        // Kept as saved, with the lines that could not be used put back to fix.
-        webSourcesDialog.value = [...result.saved, ...result.refused].join('\n');
-        webSourcesDialog.error = m.library_web_sources_refused({ count: formatNumber(result.refused.length) });
+        // Kept as saved, with the lines that could not be used put back to fix,
+        // and any past the cap with them, so a second save cannot drop those
+        // without a word.
+        webSourcesDialog.value = [...result.saved, ...result.refused, ...result.over_limit].join('\n');
+        const refused = m.library_web_sources_refused({ count: formatNumber(result.refused.length) });
+        webSourcesDialog.error = result.over_limit.length > 0
+          ? `${refused}. ${m.library_web_sources_over_limit({ count: formatNumber(result.over_limit.length) })}`
+          : refused;
         return;
       }
       const name = webSourcesDialog.name;

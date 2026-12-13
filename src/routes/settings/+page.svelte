@@ -522,8 +522,10 @@
    *  adapter's router. */
   let vpnChosen = $derived.by(() => {
     const chosen = settings?.bind_interface;
-    if (!chosen) return false;
-    const iface = networkInterfaces?.find((candidate) => candidate.id === chosen);
+    // Not read yet (or the read failed): nothing to tell, so the UPnP switch
+    // is not greyed out on a guess.
+    if (!chosen || networkInterfaces === null) return false;
+    const iface = networkInterfaces.find((candidate) => candidate.id === chosen);
     return !iface || iface.vpn;
   });
 
