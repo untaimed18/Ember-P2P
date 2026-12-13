@@ -24,6 +24,68 @@ fn settings_saved_while_the_network_waits_to_start_are_kept() {
     assert!(!hold_settings_before_start(&mut settings, NetworkCommand::StartupLibraryIndexed));
 }
 
+/// A checkpoint asked for while the network waits to go online writes what
+/// was hashed into known.met there and then, with the part hashes the pass
+/// left, and hands the list on rather than holding the ask until the network
+/// starts (issue #183). Asked again with nothing new, it writes nothing.
+#[tokio::test]
+async fn a_checkpoint_before_the_network_starts_saves_known_met() {
+    let dir = std::env::temp_dir().join(format!(
+        "ember-known-before-start-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("known.met");
+    KnownFileList::new().save(&path).unwrap();
+
+    let hash = [0x5A; 16];
+    let parts = vec![[0x01; 16], [0x02; 16]];
+    let size = 2 * crate::network::ed2k::hash::PARTSIZE - 1;
+    let mut index = LocalIndex::new();
+    index.add_files(vec![FileInfo {
+        id: hex::encode(hash),
+        name: "film.mkv".to_string(),
+        path: dir.join("film.mkv").to_string_lossy().into_owned(),
+        size,
+        hash: hex::encode(hash),
+        aich_hash: String::new(),
+        ember_file_hash: String::new(),
+        extension: "mkv".to_string(),
+        modified_at: 1_700_000_000,
+        priority: "normal".to_string(),
+        requests: 0,
+        accepted: 0,
+        bytes_transferred: 0,
+        alltime_requests: 0,
+        alltime_accepted: 0,
+        alltime_transferred: 0,
+        complete_sources: 0,
+        folder: dir.to_string_lossy().into_owned(),
+        shared: true,
+        friends_only: false,
+        shared_kad: false,
+        shared_ed2k: false,
+        shared_ember: false,
+    }]);
+    let local_index = Arc::new(RwLock::new(index));
+    let fresh = Arc::new(RwLock::new(HashMap::from([(hash, parts.clone())])));
+
+    let mut known = None;
+    save_known_met_before_start(&mut known, &path, &local_index, &fresh).await.unwrap();
+    let on_disk = KnownFileList::load(&path);
+    let record = on_disk.find_by_hash(&hash).expect("the hashed file is in known.met");
+    assert_eq!(record.part_hashes, parts);
+    assert_eq!(record.file_size, size);
+    assert!(fresh.read().await.is_empty(), "the part hashes went into the record");
+    assert!(known.as_ref().is_some_and(|list| !list.is_dirty()), "handed on, saved");
+
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    save_known_met_before_start(&mut known, &path, &local_index, &fresh).await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written, "nothing new, nothing written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The server log is held here so the frontend can ask for it back. It has
 /// to survive a reload of the webview, which wipes the store that used to
 /// be the only copy — and the uploads pane was offering the webview's own

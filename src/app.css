@@ -96,6 +96,11 @@
   /* Over a transparent track, so it has to carry against white panels. */
   --scrollbar-thumb: #b3b9c6;
 
+  /* Progress / parts bar track. A bar is read against the table row behind it,
+     so the empty track needs its own edge rather than borrowing the input's. */
+  --bar-track: var(--bg-input);
+  --bar-track-border: color-mix(in srgb, var(--border) 60%, transparent);
+
   /* Data tables. Every table's rows sit on the page canvas, so one stripe,
      one selection and one header read the same whatever a table's density.
      Derived from the theme colours, so they follow the theme on their own. */
@@ -283,6 +288,11 @@
   --input-border: #3a424e;
   /* Over a transparent track, so it has to carry against every surface. */
   --scrollbar-thumb: #4a525e;
+  /* `--bg-input` is nearly the row colour here, so an empty track vanished
+     until a row hover lifted the row away from it. A deeper inset track with
+     a firm edge reads on the resting, striped and hovered row alike. */
+  --bar-track: #0c0f13;
+  --bar-track-border: #4a5260;
   /* The light theme's 60% mix is a step too small on the dark canvas to
      guide the eye along a wide row. */
   --table-row-alt: var(--bg-secondary);

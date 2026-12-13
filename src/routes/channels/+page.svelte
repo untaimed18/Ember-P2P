@@ -3265,8 +3265,16 @@
     {/if}
   </div>
   <div class="header-actions">
-    <button class="ghost" onclick={handleDiscover} disabled={discovering}>
-      {discovering ? m.channels_discovering() : m.channels_discover()}
+    <button class="ghost refresh-btn" onclick={handleDiscover} disabled={discovering}>
+      {#if discovering}
+        <span class="spinner xs" aria-hidden="true"></span>
+        {m.channels_discovering()}
+      {:else}
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
+        </svg>
+        {m.channels_discover()}
+      {/if}
     </button>
     <button
       class="ghost"
@@ -5409,6 +5417,18 @@
     gap: 8px;
     flex-wrap: wrap;
     justify-content: flex-end;
+  }
+
+  /* Same icon and spinner as Discover on the Feeds page. */
+  .refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .refresh-btn svg {
+    width: 13px;
+    height: 13px;
   }
 
   .header-actions .ghost.active-toggle {

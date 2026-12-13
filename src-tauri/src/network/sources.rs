@@ -467,6 +467,94 @@ pub(super) fn drain_active_source_overflow(state: &mut NetworkState) -> Vec<(Str
     drained
 }
 
+/// Hand a running worker the sources `StartDownload` held back
+/// (`NetworkState::held_sources`) as each falls due a reask. Returns
+/// `(transfer_id, released, still_held)` for every download that released any.
+///
+/// A source is let go without being dialled when the list no longer has it,
+/// it can no longer be dialled, or it was retired or filtered meanwhile; one
+/// discovery already handed to the worker is simply no longer held.
+pub(super) async fn release_held_sources(
+    state: &mut NetworkState,
+    source_manager: &Arc<RwLock<SourceManager>>,
+) -> Vec<(String, usize, usize)> {
+    let mut released_report = Vec::new();
+    let transfer_ids: Vec<String> = state.held_sources.keys().cloned().collect();
+    for transfer_id in transfer_ids {
+        let Some(sender) = state.active_source_senders.get(&transfer_id).cloned() else {
+            // Worker gone (paused, stopped, finished): the next start decides
+            // afresh what is held.
+            state.held_sources.remove(&transfer_id);
+            continue;
+        };
+        let Some(held) = state.held_sources.remove(&transfer_id) else {
+            continue;
+        };
+        let file_hash = state.per_file_sources.get(&transfer_id).map(|pfs| pfs.file_hash);
+        let mut keep = Vec::with_capacity(held.len());
+        let mut released = 0usize;
+        let mut closed = false;
+        for (ip, port) in held {
+            if closed {
+                break;
+            }
+            let Some(fh) = file_hash else {
+                break;
+            };
+            let due = match state.per_file_sources.get(&transfer_id) {
+                Some(pfs) => match pfs.held_source_due(ip, port) {
+                    Some(due) => due,
+                    None => continue,
+                },
+                None => break,
+            };
+            if !due {
+                keep.push((ip, port));
+                continue;
+            }
+            if !is_source_admissible(state, ip, port, None)
+                || state.dead_sources.is_dead_source_for_file(&fh, u32::from(ip), port)
+            {
+                continue;
+            }
+            // As `StartDownload` seeds them: the identity lets the worker
+            // attempt an obfuscated connection.
+            let (peer_user_hash, peer_connect_options) = {
+                let sm = source_manager.read().await;
+                (sm.get_user_hash(&fh, ip, port), sm.get_connect_options(&fh, ip, port))
+            };
+            let source = DownloadSource {
+                peer_ip: ip.to_string(),
+                peer_port: port,
+                available_parts: Vec::new(),
+                peer_user_hash,
+                peer_connect_options,
+            };
+            match sender.try_send(source) {
+                Ok(()) => {
+                    released += 1;
+                    if let Some(pfs) = state.per_file_sources.get_mut(&transfer_id) {
+                        pfs.claim_for_inject(ip, port);
+                    }
+                }
+                // The worker's inbox is full; try again next tick.
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => keep.push((ip, port)),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => closed = true,
+            }
+        }
+        if !closed && !keep.is_empty() {
+            let still_held = keep.len();
+            state.held_sources.insert(transfer_id.clone(), keep);
+            if released > 0 {
+                released_report.push((transfer_id, released, still_held));
+            }
+        } else if released > 0 {
+            released_report.push((transfer_id, released, 0));
+        }
+    }
+    released_report
+}
+
 /// How long a callback placeholder row stays visible before the periodic
 /// sweep removes it. Matches eMule's [`FILEREASKTIME`](crate::network::ed2k::dead_sources::FILEREASKTIME_SECS)
 /// cadence — the row is refreshed whenever we re-send `CallbackReq`.

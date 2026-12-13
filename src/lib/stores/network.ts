@@ -7,6 +7,7 @@ import { getServerLog } from '$lib/api/server';
 import { relatedSearchSupported as apiRelatedSearchSupported } from '$lib/api/search';
 import { isAppVisible, withTimeout } from '$lib/utils';
 import { removeToast, toastsFor } from '$lib/stores/toast';
+import { showMutableNotice } from '$lib/mutedNotices';
 import { appendServerLog, hydrateServerLog } from '$lib/stores/serverLog';
 import { friendDisplayName } from '$lib/stores/friends';
 import { notify } from '$lib/notifications';
@@ -187,7 +188,9 @@ function clearUpnpToast() {
 
 function showUpnpWarning(message: string, retractable: boolean) {
   clearUpnpToast();
-  upnpToastId = addToast('warning', message, 0);
+  const id = showMutableNotice('upnp_failed', () => addToast('warning', message, 0));
+  if (id < 0) return;
+  upnpToastId = id;
   upnpToastRetractable = retractable;
   upnpWarningShown = true;
 }
@@ -472,7 +475,9 @@ export async function initNetworkStore() {
     }>('network-warning', (event) => {
       const { message: msg, code, configured, bound } = event.payload ?? {};
       if (code === 'udp_port_fallback' && typeof configured === 'number' && typeof bound === 'number') {
-        toastWarning(m.network_warning_udp_port_fallback({ configured, bound }));
+        showMutableNotice('udp_port_fallback', () =>
+          addToast('warning', m.network_warning_udp_port_fallback({ configured, bound }), 6000),
+        );
       } else if (msg) {
         toastWarning(translateError(msg, msg));
       }

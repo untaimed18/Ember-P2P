@@ -69,7 +69,7 @@
   // Dark "peer already has" tone — clearly distinct from both the empty track
   // and the green served fill.
   let peerHasColor = $derived(
-    peerColor || 'color-mix(in srgb, var(--text-secondary) 32%, var(--bg-input))'
+    peerColor || 'color-mix(in srgb, var(--text-secondary) 32%, var(--bar-track))'
   );
 
   function decodeBits(hex: string, n: number): boolean[] {
@@ -144,7 +144,7 @@
   // colour edges = crisp part boundaries).
   let gradient = $derived.by(() => {
     const n = states.length;
-    if (n === 0) return 'var(--bg-input)';
+    if (n === 0) return 'var(--bar-track)';
     const seg = 100 / n;
     const runs: { color: string; from: number; to: number }[] = [];
     const push = (color: string, from: number, to: number) => {
@@ -158,7 +158,7 @@
       const start = i * seg;
       const split = start + seg * Math.min(1, Math.max(0, sent));
       push(servedColor, start, split);
-      push(peer ? peerHasColor : 'var(--bg-input)', split, start + seg);
+      push(peer ? peerHasColor : 'var(--bar-track)', split, start + seg);
     }
     const stops = runs.flatMap((r) => [
       `${r.color} ${r.from.toFixed(4)}%`,
@@ -231,8 +231,8 @@
   .parts-bar {
     position: relative;
     height: 16px;
-    background: var(--bg-input);
-    border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    background: var(--bar-track);
+    border: 1px solid var(--bar-track-border);
     border-radius: var(--radius-pill);
     overflow: hidden;
     min-width: 100px;

@@ -540,7 +540,7 @@ mod ember_default_on_tests {
     #[test]
     fn a_bad_ignored_member_keeps_every_other_setting_on_load() {
         let mut value = serde_json::to_value(AppSettings {
-            max_friends: 77,
+            search_timeout_secs: 77,
             auto_away_minutes: 120,
             room_dm_policy: "friends".into(),
             ..AppSettings::default()
@@ -553,7 +553,7 @@ mod ember_default_on_tests {
         let (mut settings, _) = parse_settings(&value.to_string()).expect("still parses");
         crate::commands::settings::soft_repair_settings(&mut settings);
         crate::commands::settings::validate_settings(&settings).expect("still valid");
-        assert_eq!(settings.max_friends, 77);
+        assert_eq!(settings.search_timeout_secs, 77);
         assert_eq!(settings.auto_away_minutes, 120, "a later build's idle time is kept");
         assert_eq!(settings.room_dm_policy, "friends", "and its policy");
         assert_eq!(settings.ignored_members.map(|list| list.len()), Some(1));
@@ -574,7 +574,7 @@ mod ember_default_on_tests {
         assert_eq!(reset.download_folder, AppSettings::default().download_folder, "everything else resets");
 
         let mut unparsable = bound.clone();
-        unparsable["max_friends"] = "many".into();
+        unparsable["search_timeout_secs"] = "many".into();
         assert!(parse_settings(&unparsable.to_string()).is_err());
         assert_eq!(defaults_on_its_interface(&unparsable.to_string()).bind_interface_name, "VPN");
 

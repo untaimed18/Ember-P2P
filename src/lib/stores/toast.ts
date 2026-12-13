@@ -14,6 +14,8 @@ export interface ToastItem {
   action?: ToastAction;
   /** How many times the same toast was raised again while this one was up. */
   repeats?: number;
+  /** Offered as "Don't show again"; the toast is dismissed after it runs. */
+  mute?: () => void;
 }
 
 let nextId = 0;
@@ -179,6 +181,11 @@ export function addActionToast(
 /** Reword a toast still on screen, when what it is about has changed. */
 export function setToastMessage(id: number, message: string) {
   toasts.update((t) => t.map((x) => (x.id === id ? { ...x, message } : x)));
+}
+
+/** Offer "Don't show again" on a toast still on screen. */
+export function setToastMute(id: number, mute: () => void) {
+  toasts.update((t) => t.map((x) => (x.id === id ? { ...x, mute } : x)));
 }
 
 /** Take the newest Undo still on offer. Returns whether there was one. */

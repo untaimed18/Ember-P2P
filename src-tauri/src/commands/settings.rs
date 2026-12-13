@@ -108,6 +108,8 @@ const BACKEND_OWNED_SETTINGS_FIELDS: &[&str] = &[
     "friend_status",
     // Written by `set_ignored_members` from wherever a member is ignored.
     "ignored_members",
+    // Written by `set_notice_muted` from the notice itself.
+    "muted_notices",
     "shared_folders",
     "ember_releases_folder",
     "feed_share_folders",
@@ -1056,7 +1058,6 @@ pub(crate) fn soft_repair_settings(settings: &mut AppSettings) -> bool {
     changed |= clamp_assign(&mut settings.multisource_retry_rounds, 1, 20);
     changed |= clamp_assign(&mut settings.max_download_file_size_gib, 1, 593);
     changed |= clamp_assign(&mut settings.search_timeout_secs, 30, 600);
-    changed |= clamp_assign(&mut settings.max_friends, 1, 500);
     changed |= clamp_assign(&mut settings.low_disk_warning_mb, 0, 100 * 1024);
 
     // Friend session encryption is not a user-facing toggle; keep it on even
@@ -1521,12 +1522,6 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
         return Err(coded(
             "settings_search_timeout_invalid",
             "Search timeout must be between 30 and 600 seconds",
-        ));
-    }
-    if !(1..=500).contains(&settings.max_friends) {
-        return Err(coded(
-            "settings_max_friends_invalid",
-            "Max friends must be between 1 and 500",
         ));
     }
     if settings.nickname.trim().is_empty() {
@@ -2131,13 +2126,6 @@ pub async fn update_settings(
             return Err(error);
         }
     }
-    // Before the setting takes effect: the next tagging pass reads it from the
-    // config, and must find the files already shared recorded as not new.
-    if settings.tag_shared_imports && !old_settings.tag_shared_imports {
-        crate::commands::sharing::seed_name_tag_seen(&state).await;
-    } else if !settings.tag_shared_imports && old_settings.tag_shared_imports {
-        crate::commands::sharing::unseed_name_tag_seen(&state).await;
-    }
     {
         let mut config = state.config.write().await;
         config.settings = settings.clone();
@@ -2157,6 +2145,17 @@ pub async fn update_settings(
             settings.channel_languages(),
         )
         .await;
+    }
+    // Turning search history off clears what it kept, as the Search bar does
+    // its recent queries: the first-seen dates are a record of what was searched.
+    if old_settings.save_search_history && !settings.save_search_history {
+        let db = state.db.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || db.clear_search_first_seen())
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
+        {
+            tracing::warn!("Could not clear the search first-seen dates: {e}");
+        }
     }
 
     // Keep the synchronous mirror used by the close-event handler in sync
@@ -3149,6 +3148,32 @@ pub async fn set_friend_status(
         let changed = settings.friend_status != status;
         settings.friend_status = status;
         Ok(changed)
+    })
+    .await
+}
+
+/// Stop showing one of the [`crate::types::MUTABLE_NOTICES`], or show it again.
+#[ember_macros::command]
+pub async fn set_notice_muted(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    notice: String,
+    muted: bool,
+) -> Result<AppSettings, String> {
+    if !crate::types::MUTABLE_NOTICES.contains(&notice.as_str()) {
+        return Err(coded("settings_notice_unknown", "That notice cannot be hidden"));
+    }
+    save_settings_change(&app, &state, move |settings| {
+        let listed = settings.muted_notices.contains(&notice);
+        if muted == listed {
+            return Ok(false);
+        }
+        if muted {
+            settings.muted_notices.push(notice);
+        } else {
+            settings.muted_notices.retain(|n| *n != notice);
+        }
+        Ok(true)
     })
     .await
 }

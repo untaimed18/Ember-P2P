@@ -198,6 +198,67 @@ pub struct FileDigests {
     pub ember: Option<[u8; 32]>,
 }
 
+/// Linux page-cache hints for a file read once, front to back. Read-ahead is
+/// told so, and what has been digested is dropped from the cache as the read
+/// moves on: a pass over a library otherwise filled the cache with files
+/// nobody would read again, pushing the desktop's own out and, on a small
+/// machine, into swap (issue #182). Dropping only ever drops clean pages, so
+/// nothing another program is writing is lost. A no-op elsewhere.
+struct ReadOnce {
+    #[cfg(target_os = "linux")]
+    dropped_to: u64,
+    #[cfg(target_os = "linux")]
+    read_to: u64,
+}
+
+impl ReadOnce {
+    /// How much is read between drops: often enough to keep the cache small,
+    /// rarely enough to cost nothing.
+    #[cfg(target_os = "linux")]
+    const DROP_EVERY: u64 = 64 * 1024 * 1024;
+
+    fn new(file: &std::fs::File) -> Self {
+        #[cfg(target_os = "linux")]
+        Self::advise(file, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+        ReadOnce {
+            #[cfg(target_os = "linux")]
+            dropped_to: 0,
+            #[cfg(target_os = "linux")]
+            read_to: 0,
+        }
+    }
+
+    fn read(&mut self, file: &std::fs::File, n: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.read_to += n;
+            if self.read_to - self.dropped_to >= Self::DROP_EVERY {
+                Self::advise(file, self.dropped_to, self.read_to - self.dropped_to, libc::POSIX_FADV_DONTNEED);
+                self.dropped_to = self.read_to;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (file, n);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn advise(file: &std::fs::File, offset: u64, len: u64, advice: libc::c_int) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: a hint about the open file this handle owns; a failure (a
+        // filesystem that ignores it) changes nothing.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                offset.min(i64::MAX as u64) as libc::off_t,
+                len.min(i64::MAX as u64) as libc::off_t,
+                advice,
+            );
+        }
+    }
+}
+
 /// Compute the ed2k hash, and whichever of AICH and BLAKE3 were asked for, in a
 /// single pass over an already-open file.
 ///
@@ -274,6 +335,7 @@ pub fn hash_open_file_digests_tracked(
 
     let mut buf = vec![0u8; HASH_BUF_SIZE];
     let mut file_remaining = file_size;
+    let mut cache = ReadOnce::new(file);
 
     while file_remaining > 0 {
         if cancelled.load(Ordering::Relaxed) {
@@ -285,6 +347,7 @@ pub fn hash_open_file_digests_tracked(
             anyhow::bail!("unexpected EOF: {} bytes remaining", file_remaining);
         }
         progress.fetch_add(n as u64, Ordering::Relaxed);
+        cache.read(file, n as u64);
 
         if want.ember {
             ember_hasher.update(&buf[..n]);

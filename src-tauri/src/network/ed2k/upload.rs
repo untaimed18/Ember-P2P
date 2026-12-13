@@ -3923,9 +3923,6 @@ struct UploadHandler {
     /// after Hello/EmuleInfo, before any slot is granted or queue position
     /// is held. Hot-reloadable from disk via the Settings UI.
     antileech: crate::security::antileech::SharedAntiLeechFilter,
-    /// eMule: dontcompressavi — skip compression for video files. Live-
-    /// toggleable from the Settings page; read on every send loop iter.
-    skip_compress_video: Arc<std::sync::atomic::AtomicBool>,
     /// Apply IP filter to incoming TCP connections (when false, only
     /// outbound is filtered). Live-toggleable; checked once per accept.
     filter_incoming_connections: Arc<std::sync::atomic::AtomicBool>,
@@ -5646,7 +5643,6 @@ pub async fn start_upload_server(
     friends_only_hashes: SharedFriendsOnlyHashes,
     known_records: SharedKnownRecords,
     antileech: crate::security::antileech::SharedAntiLeechFilter,
-    skip_compress_video: Arc<std::sync::atomic::AtomicBool>,
     filter_incoming_connections: Arc<std::sync::atomic::AtomicBool>,
     share_browsing_enabled: Arc<std::sync::atomic::AtomicBool>,
     firewall_probe_ips: FirewallProbeSet,
@@ -5777,7 +5773,6 @@ pub async fn start_upload_server(
         friends_only_hashes,
         known_records,
         antileech,
-        skip_compress_video,
         filter_incoming_connections,
         share_browsing_enabled,
         firewall_probe_ips,
@@ -12979,17 +12974,16 @@ impl UploadHandler {
                         const MAX_PACKET_DATA: usize = 10240;
                         const SMALL_PACKET_THRESHOLD: usize = 13000;
 
-                        // Skip compression for video files when configured (eMule: dontcompressavi).
-                        // eMule packs only for data compression version 1
-                        // (`m_byDataCompVer == 1`), the only one there is,
-                        // read from Hello or a later EmuleInfo alike.
+                        // Video is never compressed (eMule's dontcompressavi,
+                        // always on): it is compressed already, so packing it
+                        // again only costs CPU. eMule packs only for data
+                        // compression version 1 (`m_byDataCompVer == 1`), the
+                        // only one there is, read from Hello or a later
+                        // EmuleInfo alike.
                         let use_compression = hello_caps.compression_ver == 1
                             && data.len() > 1024
                             && !is_archive
-                            && !(is_video_ext
-                                && self
-                                    .skip_compress_video
-                                    .load(std::sync::atomic::Ordering::Relaxed));
+                            && !is_video_ext;
                         // Run the zlib pass off the async runtime: compressing a
                         // ~180 KiB block is CPU-bound and would otherwise pin a
                         // Tokio worker for the whole pass, competing with the

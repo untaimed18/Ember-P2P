@@ -636,6 +636,11 @@ pub(super) struct NetworkState {
         HashMap<String, mpsc::Sender<ed2k::multi_source::EstablishedSource>>,
     /// Overflow queue for sources discovered faster than the active download can accept them
     pub(super) active_source_overflow: HashMap<String, VecDeque<DownloadSource>>,
+    /// Known sources a (re)started worker was not given because we asked them
+    /// too recently, as eMule's `GetTimeUntilReask` holds a source back after
+    /// a resume. Handed to the worker one by one as each falls due; see
+    /// `release_held_sources`. Dropped with the worker's sender.
+    pub(super) held_sources: HashMap<String, Vec<(std::net::Ipv4Addr, u16)>>,
     /// Transfers started from a friend's file listing, mapped to that friend's
     /// Ember hash. Seeded by `StartDownload` only after the caller-supplied
     /// hash is checked against live friend membership, so this is always a
@@ -805,8 +810,6 @@ pub(super) struct NetworkState {
     /// directly). Without this, inbound and outbound diverge until
     /// restart.
     pub(super) obfuscation_enabled_shared: Arc<std::sync::atomic::AtomicBool>,
-    /// Shared "skip video compression" flag for the upload sender loop.
-    pub(super) skip_compress_video_shared: Arc<std::sync::atomic::AtomicBool>,
     /// The download folders, live: download workers and the upload listener
     /// hold this rather than the folder they were started with.
     pub(super) download_folders: crate::storage::part_folders::SharedDownloadFolders,

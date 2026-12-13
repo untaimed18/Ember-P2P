@@ -2647,9 +2647,10 @@ const VERIFY_RECORDS_PER_THREAD_MIN: usize = 2048;
 
 impl VerifiedRecords {
     /// Keep the records with a valid signature, in their order. Blocking: one
-    /// verification each, spread over the machine's cores, so call it off the
-    /// runtime. Startup waits on it, and a full store is around a hundred
-    /// thousand checks.
+    /// verification each, spread over half the machine's cores, so call it off
+    /// the runtime. Startup waits on it, and a full store is around a hundred
+    /// thousand checks; every core made a desktop just starting up stall for
+    /// those seconds (issue #182).
     pub fn verify(records: Vec<PersistedRecord>) -> Self {
         let now_unix = chrono::Utc::now().timestamp();
         let keep = |record: &PersistedRecord| {
@@ -2662,7 +2663,7 @@ impl VerifiedRecords {
                 })
         };
         let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
+            .map_or(1, |n| n.get() / 2)
             .min(records.len().div_ceil(VERIFY_RECORDS_PER_THREAD_MIN))
             .max(1);
         if threads == 1 {

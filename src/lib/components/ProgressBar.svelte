@@ -79,8 +79,8 @@
   .progress-bar {
     position: relative;
     height: 16px;
-    background: var(--bg-input);
-    border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    background: var(--bar-track);
+    border: 1px solid var(--bar-track-border);
     border-radius: var(--radius-pill);
     overflow: hidden;
     min-width: 100px;

@@ -198,6 +198,7 @@ pub(in crate::network) async fn save_on_shutdown(
     // maps must be cleared together (see field doc).
     state.active_established_senders.clear();
     state.active_source_overflow.clear();
+    state.held_sources.clear();
     state.active_kad_search_state.clear();
 
     // Save all state on shutdown

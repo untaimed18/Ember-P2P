@@ -180,8 +180,9 @@ mod background {
 /// Four rather than "one per core": the pass is a mix of reading and hashing,
 /// so the useful ceiling is set by the drive's queue depth long before the
 /// CPU's core count, and every extra worker is another 1 MiB buffer and another
-/// file held open. Bounded by `available_parallelism` below, so a dual-core
-/// machine does not run four.
+/// file held open. Bounded by half of `available_parallelism` below, which
+/// counts hyperthreads: four hashes on a two-core laptop left its desktop
+/// nothing (issue #182).
 const SOLID_STATE_HASH_CONCURRENCY: usize = 4;
 
 /// Ceiling on reads in flight across every device at once.
@@ -229,6 +230,47 @@ pub fn describe_device(path: &Path) -> Option<DeviceInfo> {
         .unwrap_or_else(|e| e.into_inner())
         .insert(volume, answer.clone());
     answer
+}
+
+/// The turn to walk a folder on `path`'s device: lock it for the walk. Folders
+/// on one disk are walked one after another, folders on different disks at
+/// once. The startup scan walked every shared folder at the same moment, and
+/// several on one disk seeking against each other made the whole desktop wait
+/// on that disk (issue #182). A network share takes a turn of its own, named by
+/// its server and share: two shares are never one disk of ours, and one slow or
+/// unreachable server must not hold up the folders on another. Any other
+/// unknown device shares one turn with every other, as it shares one read
+/// budget.
+pub fn walk_turn(path: &Path) -> std::sync::Arc<Mutex<()>> {
+    static TURNS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = describe_device(path)
+        .map(|device| device.key)
+        .or_else(|| network_share_key(path))
+        .unwrap_or_else(|| "unknown".to_string());
+    TURNS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone()
+}
+
+/// `\\server\share` (or `\\?\UNC\server\share`) for a path on a Windows network
+/// share, lowercased, as the key of its walk turn; `None` for anything else.
+fn network_share_key(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some(format!(
+                "unc:{}\\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Reads in progress that the library scheduler did not start, per device.
@@ -344,7 +386,7 @@ fn concurrency_for(seeks: Option<bool>) -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    SOLID_STATE_HASH_CONCURRENCY.min(cores).max(1)
+    SOLID_STATE_HASH_CONCURRENCY.min(cores / 2).max(1)
 }
 
 /// The volume `path` sits on, as a key the platform query below understands.
@@ -541,6 +583,20 @@ fn query_device(_key: &str) -> Option<(String, Option<bool>)> {
 
 #[cfg(test)]
 mod tests {
+    /// Folders on two network shares walk at once; two folders on one share
+    /// take turns.
+    #[cfg(windows)]
+    #[test]
+    fn each_network_share_walks_on_a_turn_of_its_own() {
+        use std::path::Path;
+        let a = super::walk_turn(Path::new(r"\\NAS\Media\Films"));
+        let same = super::walk_turn(Path::new(r"\\?\UNC\nas\media\Music"));
+        let other = super::walk_turn(Path::new(r"\\backup\Media"));
+        assert!(std::sync::Arc::ptr_eq(&a, &same));
+        assert!(!std::sync::Arc::ptr_eq(&a, &other));
+        assert_eq!(super::network_share_key(Path::new(r"C:\Media")), None);
+    }
+
     use super::*;
 
     /// The hash runs in background mode and the thread leaves it afterwards.
@@ -613,7 +669,7 @@ mod tests {
             let n = concurrency_for(seeks);
             assert!(n >= 1, "a device must always be readable one at a time");
             assert!(n <= SOLID_STATE_HASH_CONCURRENCY);
-            assert!(n <= cores, "never more workers than cores");
+            assert!(n <= (cores / 2).max(1), "half the threads are left to everything else");
         }
         if let Some(info) = describe_device(&std::env::temp_dir()) {
             assert!(info.concurrency >= 1 && info.concurrency <= MAX_TOTAL_HASH_CONCURRENCY);

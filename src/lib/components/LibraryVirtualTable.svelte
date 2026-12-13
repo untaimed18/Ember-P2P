@@ -80,6 +80,7 @@
     onToggleCheckAll,
     missingPaths = new Set<string>(),
     highlight = '',
+    hashingIdle = false,
   }: {
     sortedFiles: FileInfo[];
     selectedPath: string | null;
@@ -103,6 +104,9 @@
     missingPaths?: Set<string>;
     /** The search text the rows were filtered by, marked in each name. */
     highlight?: string;
+    /** No scan or hash pass is running, and none was stopped: a row still
+     *  without a hash is one whose read stalled, not one waiting its turn. */
+    hashingIdle?: boolean;
   } = $props();
 
   let highlightLower = $derived(highlight.trim().toLowerCase());
@@ -821,6 +825,8 @@
                 <td class="cell-shared" role="gridcell">
                   {#if !file.shared}
                     <span class="not-shared" title={m.library_not_shared_title()}>{m.library_not_shared()}</span>
+                  {:else if !file.hash && hashingIdle}
+                    <span class="hashing-label" title={m.library_hash_unread_title()}>{m.library_hash_unread()}</span>
                   {:else if !file.hash}
                     <span class="hashing-label">{m.common_pending()}</span>
                   {:else if file.friends_only || file.shared_kad || file.shared_ed2k || file.shared_ember}
@@ -949,8 +955,10 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
+  /* Pointing hand on hover (same as the fixed Filename column); the
+     closed-hand cursor only appears while the header is actually pressed. */
   .lib-table th.drag-enabled {
-    cursor: grab;
+    cursor: pointer;
   }
   .lib-table th.drag-enabled:active {
     cursor: grabbing;

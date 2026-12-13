@@ -2239,11 +2239,15 @@ impl TransferManager {
             control.cancel();
         }
         self.controls.remove(id);
+        // eMule's `StopFile` removes every source (`RemoveAllSources`), so a
+        // stopped file lists none; the counts are rebuilt by the next start.
         if let Some(mut transfer) = self.active.remove(id) {
             transfer.status = TransferStatus::Stopped;
             transfer.speed = 0;
+            transfer.sources = 0;
             transfer.active_sources = 0;
             transfer.queued_sources = 0;
+            transfer.a4af_sources = 0;
             Self::clear_runtime_health(&mut transfer);
             self.speed_history.remove(id);
             self.source_details.remove(id);
@@ -2254,9 +2258,12 @@ impl TransferManager {
         if let Some(transfer) = self.queued_mut(id) {
             transfer.status = TransferStatus::Stopped;
             transfer.speed = 0;
+            transfer.sources = 0;
             transfer.active_sources = 0;
             transfer.queued_sources = 0;
+            transfer.a4af_sources = 0;
             Self::clear_runtime_health(transfer);
+            self.source_details.remove(id);
         }
         Vec::new()
     }

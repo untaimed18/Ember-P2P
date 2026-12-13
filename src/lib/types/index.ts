@@ -392,7 +392,11 @@ export interface EmberDiagnostics {
   friend_xfer_timed_out?: number;
   friend_xfer_inbound_accepted?: number;
   friend_xfer_inbound_declined?: number;
+  /** Sessions this node is bridging for other peers now. */
   relay_sessions_active: number;
+  /** Most it bridges at once; 0 while relaying for other peers is off. */
+  relay_sessions_max?: number;
+  /** Bytes relayed for other peers this session, running sessions included. */
   relay_bytes_relayed: number;
   ember_sessions: number;
   ember_pings_sent: number;
@@ -1022,6 +1026,9 @@ export interface AppSettings {
    *  0 disables the gate. */
   max_connections_per_five_secs: number;
   add_downloads_paused: boolean;
+  /** Open the Transfers page when the user starts a download. See
+   *  `$lib/openTransfers`. */
+  open_transfers_on_download: boolean;
   remove_finished_downloads: boolean;
   /** Globally prioritize first/last part of every download for faster preview. */
   preview_priority_all: boolean;
@@ -1034,7 +1041,6 @@ export interface AppSettings {
   /** External media player for Preview; empty uses the system default handler.
    *  Only settable via `pickPreviewPlayer()` — see that function. */
   preview_player: string;
-  skip_compress_video: boolean;
   /** When on, peers whose advertised client-software string matches any
    *  pattern in `<data_dir>/antileech.dat` are rejected at handshake
    *  (software label plus mod tag). */
@@ -1109,11 +1115,6 @@ export interface AppSettings {
   auto_away_minutes: number;
   /** Save each download as `[Ember-P2P] <name>` when it completes. */
   tag_completed_downloads: boolean;
-  /** Rename files new to a shared folder to `[Ember-P2P] <name>` once
-   *  hashed; files already in the Library are left as they are. */
-  tag_shared_imports: boolean;
-  /** Maximum number of friends allowed (1–500) */
-  max_friends: number;
   /**
    * Rendezvous server URL for Ember friend discovery.
    *
@@ -1205,6 +1206,9 @@ export interface AppSettings {
   popups_channels: boolean;
   popups_feeds: boolean;
   popups_network: boolean;
+  /** Warnings asked not to be shown again; see `$lib/mutedNotices`. Written
+   *  only by `setNoticeMuted`. May hold names from a later build. */
+  muted_notices: string[];
 
   /** Hold a system sleep inhibitor while a transfer is working, so an
    *  overnight download survives the OS idle timer. Only the system is kept

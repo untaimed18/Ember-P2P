@@ -29,6 +29,9 @@ vi.mock('$lib/stores/toast', () => {
   };
   return { ...scoped, removeToast: vi.fn(), toastsFor: () => scoped };
 });
+vi.mock('$lib/mutedNotices', () => ({
+  showMutableNotice: (_notice: string, show: () => number) => show(),
+}));
 
 import { get } from 'svelte/store';
 import { addToast, toastError } from '$lib/stores/toast';

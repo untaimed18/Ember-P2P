@@ -358,6 +358,89 @@ fn hold_settings_before_start(settings: &mut AppSettings, command: NetworkComman
     true
 }
 
+/// A checkpoint asked for while [`start_network`] waits to go online, taken
+/// there: known.met is read, the rows hashed since written into it, and saved.
+/// Held for the event loop instead, it waited as long as the network did (an
+/// unacknowledged security reset, a VPN that is not up), and a crash or a
+/// power cut in that time lost every hash made in it (issue #183). The list is
+/// handed on to the event loop's own load rather than read twice.
+async fn save_known_met_before_start(
+    known: &mut Option<KnownFileList>,
+    known_path: &Path,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    fresh_part_hashes: &Arc<RwLock<HashMap<[u8; 16], Vec<[u8; 16]>>>>,
+) -> Result<(), String> {
+    let known_path = known_path.to_path_buf();
+    let mut list = match known.take() {
+        Some(list) => list,
+        None => {
+            let path = known_path.clone();
+            tokio::task::spawn_blocking(move || KnownFileList::load(&path))
+                .await
+                .map_err(|e| format!("Reading known.met failed: {e}"))?
+        }
+    };
+    let mut index_hashes: HashSet<[u8; 16]> = HashSet::new();
+    let mut drifted = Vec::new();
+    {
+        let index = local_index.read().await;
+        for f in index.all_files() {
+            let mut fh = [0u8; 16];
+            if hex::decode_to_slice(&f.hash, &mut fh).is_err() {
+                continue;
+            }
+            index_hashes.insert(fh);
+            if command::known_record_drifted(&list, &fh, f) {
+                drifted.push((fh, f.clone()));
+            }
+        }
+    }
+    if !drifted.is_empty() {
+        let wanted: HashSet<[u8; 16]> = drifted.iter().map(|(hash, _)| *hash).collect();
+        let mut fresh = {
+            let mut store = fresh_part_hashes.write().await;
+            command::drain_fresh_part_hashes(&mut store, &index_hashes, &wanted)
+        };
+        for (fh, f) in &drifted {
+            command::write_known_record(&mut list, *fh, f, &mut fresh, false);
+        }
+    }
+    if !list.is_dirty() {
+        *known = Some(list);
+        return Ok(());
+    }
+    let (list, saved) = tokio::task::spawn_blocking(move || {
+        let saved = list.save_reporting(&known_path);
+        (list, saved)
+    })
+    .await
+    .map_err(|e| format!("Saving known.met failed: {e}"))?;
+    *known = Some(list);
+    match saved {
+        Ok(true) => {
+            info!("Saved {} newly hashed file(s) to known.met while waiting to go online", drifted.len());
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) => Err(format!("Saving known.met failed: {e}")),
+    }
+}
+
+/// The answer to a reconcile asked for before the network went online, once
+/// [`save_known_met_before_start`] has saved what was hashed. An error all the
+/// same: the network has not applied it, and a caller that acts on a
+/// reconcile having landed (the startup pass pruning pending share intents,
+/// whose shares the waiting network drops) must not.
+pub const RECONCILED_BEFORE_START: &str =
+    "Saved to known.met; the network applies it once it is online";
+
+/// The reconcile the event loop runs first, for a checkpoint already answered
+/// before it started: what the network does with the files is still its job.
+fn reconcile_at_start() -> NetworkCommand {
+    let (tx, _answered_already) = tokio::sync::oneshot::channel();
+    NetworkCommand::SharedFilesChangedAck { tx }
+}
+
 pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     let NetworkDeps {
         app_handle,
@@ -397,13 +480,31 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // is still down, and nothing would reconcile again until a share changed.
     // Each is a full pass, so the latest is the one kept.
     let mut held_reconcile: Option<NetworkCommand> = None;
+    // known.met as read and saved by a checkpoint during either wait.
+    let mut known_before_start: Option<KnownFileList> = None;
+    let known_met_before_start = crate::storage::paths::ensure_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("known.met");
     while !security_policy.is_loaded() {
         tokio::select! {
             command = cmd_rx.recv() => {
                 match command {
                     Some(NetworkCommand::Shutdown { .. }) | None => return Ok(()),
                     Some(NetworkCommand::StartupLibraryIndexed) => library_indexed_during_gate = true,
-                    Some(command @ NetworkCommand::SharedFilesChangedAck { .. }) => held_reconcile = Some(command),
+                    Some(NetworkCommand::SharedFilesChangedAck { tx }) => {
+                        let saved = save_known_met_before_start(
+                            &mut known_before_start,
+                            &known_met_before_start,
+                            &local_index,
+                            &fresh_part_hashes,
+                        )
+                        .await;
+                        if let Err(error) = &saved {
+                            warn!("{error}");
+                        }
+                        let _ = tx.send(saved.and(Err(RECONCILED_BEFORE_START.to_string())));
+                        held_reconcile = Some(reconcile_at_start());
+                    }
                     Some(command) => {
                         if !hold_settings_before_start(&mut settings, command) {
                             warn!("Dropping network command while security policy reset is unacknowledged");
@@ -428,7 +529,20 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 match command {
                     Some(NetworkCommand::Shutdown { .. }) | None => return Ok(()),
                     Some(NetworkCommand::StartupLibraryIndexed) => library_indexed_during_gate = true,
-                    Some(command @ NetworkCommand::SharedFilesChangedAck { .. }) => held_reconcile = Some(command),
+                    Some(NetworkCommand::SharedFilesChangedAck { tx }) => {
+                        let saved = save_known_met_before_start(
+                            &mut known_before_start,
+                            &known_met_before_start,
+                            &local_index,
+                            &fresh_part_hashes,
+                        )
+                        .await;
+                        if let Err(error) = &saved {
+                            warn!("{error}");
+                        }
+                        let _ = tx.send(saved.and(Err(RECONCILED_BEFORE_START.to_string())));
+                        held_reconcile = Some(reconcile_at_start());
+                    }
                     Some(command) => {
                         if !hold_settings_before_start(&mut settings, command) {
                             debug!("Dropping network command while the chosen network interface is not connected");
@@ -677,9 +791,12 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
 
     // Read once: gates the maintenance retries, the QUIC port mapping and the
     // shutdown teardown for the whole session, so a change applies at restart.
-    // Off while Ember is kept on one interface: UPnP would ask the home router
-    // to open ports for traffic that leaves by the VPN instead.
-    let upnp_enabled = settings.upnp_enabled && !crate::net_bind::is_configured();
+    // Off while Ember is kept on a VPN's interface: UPnP would ask the home
+    // router to open ports for traffic that leaves by the VPN instead. Kept on
+    // an ordinary adapter, the router on it is asked, from that adapter.
+    let upnp_kept_off_by_interface =
+        crate::net_bind::is_configured() && crate::net_bind::chosen_is_vpn();
+    let upnp_enabled = settings.upnp_enabled && !upnp_kept_off_by_interface;
 
     // Defer UPnP gateway discovery/mapping and heavy disk loads until after
     // the event loop is running so splash IPC / GetNetworkStats are not
@@ -909,7 +1026,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             session_tcp_port: tcp_port,
             session_udp_port: settings.udp_port,
             session_upnp_enabled: settings.upnp_enabled,
-            interface_bound: crate::net_bind::is_configured(),
+            interface_bound: upnp_kept_off_by_interface,
             ..Default::default()
         },
         pending_keyword_searches: HashMap::new(),
@@ -1035,6 +1152,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         active_source_senders: HashMap::new(),
         active_established_senders: HashMap::new(),
         active_source_overflow: HashMap::new(),
+        held_sources: HashMap::new(),
         transfer_friend_hint: HashMap::new(),
         chat_flush_due: HashMap::new(),
         chat_session_flushed: HashMap::new(),
@@ -1087,9 +1205,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         )),
         obfuscation_enabled_shared: Arc::new(std::sync::atomic::AtomicBool::new(
             settings.obfuscation_enabled,
-        )),
-        skip_compress_video_shared: Arc::new(std::sync::atomic::AtomicBool::new(
-            settings.skip_compress_video,
         )),
         download_folders: settings.download_folders().shared(),
         known_records_shared: Default::default(),
@@ -2007,7 +2122,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         let ul_friends_only = shared_friends_only_hashes.clone();
         let ul_known_records = state.known_records_shared.clone();
         let ul_antileech = shared_antileech.clone();
-        let ul_skip_compress = state.skip_compress_video_shared.clone();
         let ul_filter_incoming = state.filter_incoming_shared.clone();
         let ul_share_browsing = state.share_browsing_shared.clone();
         let ul_obfuscation = state.obfuscation_enabled_shared.clone();
@@ -2079,7 +2193,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 ul_friends_only,
                 ul_known_records,
                 ul_antileech,
-                ul_skip_compress,
                 ul_filter_incoming,
                 ul_share_browsing,
                 ul_fw_probes,
@@ -2589,7 +2702,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             if ranges_ready {
                 filter.mark_ranges_ready();
             }
-            let known_files = KnownFileList::load(&known_met_path);
+            let known_files =
+                known_before_start.unwrap_or_else(|| KnownFileList::load(&known_met_path));
             info!("Loaded {} known files", known_files.file_count());
 
             let known2 = match ed2k::aich::Known2Store::open(&known2_met_path) {

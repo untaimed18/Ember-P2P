@@ -750,8 +750,9 @@ pub struct NetworkStats {
     pub session_udp_port: u16,
     #[serde(default)]
     pub session_upnp_enabled: bool,
-    /// This session keeps every connection on one chosen network interface,
-    /// so UPnP does not run whatever `session_upnp_enabled` says.
+    /// This session keeps every connection on a chosen network interface that
+    /// is a VPN's, so UPnP does not run whatever `session_upnp_enabled` says.
+    /// Kept on an ordinary adapter, UPnP runs from it and this is false.
     #[serde(default)]
     pub interface_bound: bool,
     /// The ports peers are told to dial (`advertised_tcp_port` and
@@ -820,6 +821,10 @@ pub struct EmberDiagnostics {
     pub friend_xfer_inbound_declined: u32,
     /// Relay sessions this node is currently bridging for other peers.
     pub relay_sessions_active: u32,
+    /// Most relay sessions carried at once (`max_relay_sessions`); 0 while
+    /// relaying for other peers is off.
+    #[serde(default)]
+    pub relay_sessions_max: u32,
     /// Total bytes this node has relayed for other peers this session
     /// (in-flight sessions plus completed ones).
     pub relay_bytes_relayed: u64,
@@ -1329,10 +1334,11 @@ pub struct EmberDiagnostics {
     /// set behind the Library's Ember badge, so the two cannot disagree.
     #[serde(default)]
     pub ember_dht_published_files: u32,
-    /// Complete, publicly listable shared files Ember will advertise. The
-    /// denominator for the Ember page's "published of total" readout; the
-    /// gap vs [`Self::ember_dht_published_files`] is files still waiting
-    /// for a confirmed source record.
+    /// Complete, publicly listable shared files Ember will advertise: hashed,
+    /// with their BLAKE3 digest. The denominator for the Ember page's
+    /// "published of total" readout; the gap vs
+    /// [`Self::ember_dht_published_files`] is files still waiting for a
+    /// confirmed source record.
     #[serde(default)]
     pub ember_dht_publishable_files: u32,
     /// Every source listed in an EPX payload we accepted, before any
@@ -1728,19 +1734,18 @@ pub struct AppSettings {
     /// Add new downloads in paused state (eMule: addnewfilespaused)
     #[serde(default)]
     pub add_downloads_paused: bool,
+    /// Open the Transfers page when the user starts a download: from Search,
+    /// a link, the download history, a friend's offer, or "Download selected"
+    /// in a friend's files. Never for downloads Ember starts on its own.
+    /// Frontend-only, like the `popups_*` switches.
+    #[serde(default)]
+    pub open_transfers_on_download: bool,
     /// Automatically remove completed downloads from the list
     #[serde(default)]
     pub remove_finished_downloads: bool,
     /// Save each download as `[Ember-P2P] <name>` when it completes.
     #[serde(default)]
     pub tag_completed_downloads: bool,
-    /// Rename files new to a shared folder to `[Ember-P2P] <name>` once they
-    /// are hashed. Files in the Library when this is turned on are left as
-    /// they are, and so is any file whose content the Library has seen
-    /// before, so a tag taken off by hand is not put back. Completed
-    /// downloads follow `tag_completed_downloads` instead.
-    #[serde(default)]
-    pub tag_shared_imports: bool,
     /// Globally prioritize the first and last part of every download so media
     /// files become previewable as early as possible (eMule's global "preview
     /// priority" preference). When on, every transfer behaves as if its
@@ -1771,10 +1776,6 @@ pub struct AppSettings {
     /// back to empty is always allowed, because that is the safe default.
     #[serde(default)]
     pub preview_player: String,
-    /// Skip compressing video files during upload (eMule: dontcompressavi).
-    /// On by default: video is already compressed, so zlib only spends CPU.
-    #[serde(default = "default_true")]
-    pub skip_compress_video: bool,
     /// Enable the AntiLeech client-software filter. Pattern list lives in
     /// `<data_dir>/antileech.dat` and is loaded at startup; toggling this
     /// at runtime is supported via the `set_antileech_enabled` Tauri
@@ -1874,9 +1875,6 @@ pub struct AppSettings {
     /// itself is unaffected, and a friend's own `files` override wins.
     #[serde(default)]
     pub friend_files_disabled: bool,
-    /// Maximum number of friends allowed (1–500, default 200)
-    #[serde(default = "default_max_friends")]
-    pub max_friends: u32,
     /// Encrypt friend sessions with RC4 obfuscation (default true)
     #[serde(default = "default_true")]
     pub friend_session_encryption: bool,
@@ -2175,6 +2173,14 @@ pub struct AppSettings {
     pub popups_feeds: bool,
     #[serde(default = "default_true")]
     pub popups_network: bool,
+    /// Warnings the user asked not to be shown again, by the names in
+    /// [`MUTABLE_NOTICES`]. Each comes back at every start while the condition
+    /// it reports lasts, which is not news after the first time.
+    ///
+    /// Backend-owned: only `set_notice_muted` writes it. A name this build
+    /// does not know is kept as read: it may be a later build's.
+    #[serde(default)]
+    pub muted_notices: Vec<String>,
 
     /// Hold a system sleep inhibitor while a transfer is actually working, so
     /// an overnight download is not cut off by the OS idle timer. The display
@@ -2707,10 +2713,6 @@ fn default_search_timeout_secs() -> u64 {
     120
 }
 
-fn default_max_friends() -> u32 {
-    200
-}
-
 /// Anyone in the room may offer, because an offer is only ever a prompt.
 pub const CHANNEL_FILE_OFFERS_EVERYONE: &str = "everyone";
 pub const CHANNEL_FILE_OFFERS_FRIENDS: &str = "friends";
@@ -2890,10 +2892,20 @@ pub fn normalize_auto_away_minutes(minutes: u32) -> u32 {
         .unwrap_or(0)
 }
 
-/// Friends with overrides kept at most: past the friends list's own ceiling
-/// of 500, so a real list always fits and a hand-edited file cannot grow the
-/// config without bound.
+/// Friends kept at most. Fixed rather than a setting: a cap is only ever met
+/// as something in the way of adding someone, and this one is far past any
+/// real list while keeping the per-friend state bounded.
+pub const MAX_FRIENDS: usize = 500;
+
+/// Friends with overrides kept at most: past [`MAX_FRIENDS`], so a real list
+/// always fits and a hand-edited file cannot grow the config without bound.
 pub const MAX_FRIEND_OVERRIDES: usize = 1_000;
+
+/// The warnings that offer "Don't show again", by the names
+/// [`AppSettings::muted_notices`] keeps: the offer of the connection check,
+/// UPnP not forwarding the ports (failed at start or lost later), and the UDP
+/// port taken by something else.
+pub const MUTABLE_NOTICES: &[&str] = &["doctor_offer", "upnp_failed", "udp_port_fallback"];
 
 /// One friend's exceptions to the global friend settings. Every field left
 /// `None` follows the global one. The friend's name is not here: it is the
@@ -3251,14 +3263,13 @@ impl Default for AppSettings {
             max_connections: 500,
             max_connections_per_five_secs: 20,
             add_downloads_paused: false,
+            open_transfers_on_download: false,
             remove_finished_downloads: false,
             tag_completed_downloads: false,
-            tag_shared_imports: false,
             preview_priority_all: false,
             web_sources_enabled: true,
             copied_links_carry_mirrors: true,
             preview_player: String::new(),
-            skip_compress_video: true,
             antileech_enabled: true,
             uss_enabled: false,
             filename_cleanups: default_filename_cleanups(),
@@ -3289,7 +3300,6 @@ impl Default for AppSettings {
             friend_overrides: std::collections::BTreeMap::new(),
             friend_status: FriendStatus::Online,
             auto_away_minutes: default_auto_away_minutes(),
-            max_friends: default_max_friends(),
             rendezvous_url: default_rendezvous_url(),
             ember_native_enabled: true,
             // A fresh profile already starts on, so there is nothing for the
@@ -3327,6 +3337,7 @@ impl Default for AppSettings {
             popups_channels: true,
             popups_feeds: true,
             popups_network: true,
+            muted_notices: Vec::new(),
             prevent_sleep_while_active: true,
             bandwidth_schedule_enabled: false,
             bandwidth_schedule: Vec::new(),
@@ -3611,9 +3622,9 @@ mod tests {
             ana.clone(): { "chat": false },
             ben.clone(): { "chat": "no" },
         });
-        value["max_friends"] = serde_json::json!(123);
+        value["search_timeout_secs"] = serde_json::json!(123);
         let parsed: AppSettings = serde_json::from_str(&value.to_string()).expect("config still loads");
-        assert_eq!(parsed.max_friends, 123, "fields after it still read");
+        assert_eq!(parsed.search_timeout_secs, 123, "fields after it still read");
         assert_eq!(parsed.friend_overrides.len(), 1);
         assert_eq!(parsed.friend_overrides[&ana].chat, Some(false));
 
@@ -3774,7 +3785,7 @@ mod tests {
         let good = "ab".repeat(32);
         let mut value = serde_json::to_value(AppSettings {
             room_dm_policy: ROOM_DM_POLICY_OFF.into(),
-            max_friends: 123,
+            search_timeout_secs: 123,
             ..AppSettings::default()
         })
         .unwrap();
@@ -3787,7 +3798,7 @@ mod tests {
             { "pubkey": "ef".repeat(32), "rooms": ["ab".repeat(16)], "later_field": 1 },
         ]);
         let parsed: AppSettings = serde_json::from_str(&value.to_string()).expect("config still loads");
-        assert_eq!(parsed.max_friends, 123, "every other setting still reads");
+        assert_eq!(parsed.search_timeout_secs, 123, "every other setting still reads");
         assert_eq!(parsed.room_dm_policy, ROOM_DM_POLICY_OFF);
         let kept = parsed.ignored_members.expect("still a list");
         assert_eq!(kept.len(), 2);

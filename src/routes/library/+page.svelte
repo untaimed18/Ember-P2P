@@ -59,7 +59,13 @@
   } from '$lib/categoryFolders';
   import { getFileComments, setFileComment, type FileCommentInfo } from '$lib/api/comments';
   import { getStatistics, type TransferStats } from '$lib/api/statistics';
-  import { formatEd2kLink, formatEd2kLinks, buildEd2kLink } from '$lib/api/search';
+  import {
+    formatEd2kLink,
+    formatEd2kLinks,
+    buildEd2kLink,
+    getLibraryWebSources,
+    setLibraryWebSources,
+  } from '$lib/api/search';
   import { startRelatedSearch } from '$lib/relatedSearch';
   import { pickAndLoadCollection, createCollectionWithDialog, downloadCollectionFiles, type Collection, type CollectionFile } from '$lib/api/collections';
   import { collectionFolders } from '$lib/collectionFolders';
@@ -108,7 +114,6 @@
   import { compareAllTime } from '$lib/libraryStats';
   import * as m from '$lib/paraglide/messages';
   import { codedErrorOf, getLocale, translateError } from '$lib/i18n';
-  import { highlightMatches } from '$lib/stores/highlight';
   import { plural } from '$lib/plural';
   import { openChatFilesFolder } from '$lib/api/friends';
   import { openChannelFilesFolder } from '$lib/api/channels';
@@ -350,6 +355,90 @@
     } catch (e: unknown) {
       renameDialog.busy = false;
       renameDialog.error = toErr(e);
+    }
+  }
+
+  // --- Web sources of a file, for the links copied from the Library ---
+  const WEB_SOURCES_CLOSED = { open: false, hash: '', name: '', value: '', error: null as string | null, busy: false, loading: false };
+  let webSourcesDialog = $state({ ...WEB_SOURCES_CLOSED });
+  let webSourcesOverlayEl: HTMLDivElement | undefined = $state(undefined);
+  let webSourcesModalEl: HTMLDivElement | undefined = $state(undefined);
+  let webSourcesInputEl: HTMLTextAreaElement | undefined = $state(undefined);
+  let webSourcesReturnFocus: HTMLElement | null = null;
+  /** Copied links leave the list out while this setting is off. */
+  let linksCarryMirrors = $derived($appSettings?.copied_links_carry_mirrors ?? true);
+  $effect(() => {
+    if (!webSourcesDialog.open || !webSourcesOverlayEl) return;
+    return inertBackground(webSourcesOverlayEl);
+  });
+
+  async function openWebSources(f: FileInfo) {
+    if (!f.hash) {
+      toastWarning(m.library_web_sources_not_hashed());
+      return;
+    }
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    webSourcesReturnFocus = active instanceof HTMLElement && active !== document.body ? active : null;
+    webSourcesDialog = { ...WEB_SOURCES_CLOSED, open: true, hash: f.hash, name: f.name, loading: true };
+    const hash = f.hash;
+    try {
+      const urls = await getLibraryWebSources(hash);
+      if (!webSourcesDialog.open || webSourcesDialog.hash !== hash) return;
+      webSourcesDialog.value = urls.join('\n');
+    } catch (e: unknown) {
+      if (webSourcesDialog.hash === hash) webSourcesDialog.error = toErr(e);
+    } finally {
+      if (webSourcesDialog.hash === hash) webSourcesDialog.loading = false;
+    }
+    requestAnimationFrame(() => webSourcesInputEl?.focus());
+  }
+
+  function closeWebSources() {
+    if (webSourcesDialog.busy) return;
+    webSourcesDialog = { ...WEB_SOURCES_CLOSED };
+    const target = webSourcesReturnFocus;
+    webSourcesReturnFocus = null;
+    requestAnimationFrame(() => {
+      if (target && document.contains(target)) target.focus();
+    });
+  }
+
+  async function submitWebSources() {
+    if (!webSourcesDialog.open || webSourcesDialog.busy || webSourcesDialog.loading) return;
+    const lines = webSourcesDialog.value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    webSourcesDialog.busy = true;
+    webSourcesDialog.error = null;
+    try {
+      const result = await setLibraryWebSources(webSourcesDialog.hash, lines);
+      webSourcesDialog.busy = false;
+      if (result.refused.length > 0) {
+        // Kept as saved, with the lines that could not be used put back to fix,
+        // and any past the cap with them, so a second save cannot drop those
+        // without a word.
+        webSourcesDialog.value = [...result.saved, ...result.refused, ...result.over_limit].join('\n');
+        const refused = m.library_web_sources_refused({ count: formatNumber(result.refused.length) });
+        webSourcesDialog.error = result.over_limit.length > 0
+          ? `${refused}. ${m.library_web_sources_over_limit({ count: formatNumber(result.over_limit.length) })}`
+          : refused;
+        return;
+      }
+      const name = webSourcesDialog.name;
+      closeWebSources();
+      if (result.over_limit.length > 0) {
+        toastWarning(m.library_web_sources_over_limit({ count: formatNumber(result.over_limit.length) }));
+      } else {
+        toastSuccess(
+          result.saved.length > 0
+            ? m.library_web_sources_saved({ count: formatNumber(result.saved.length), name })
+            : m.library_web_sources_cleared({ name }),
+        );
+      }
+    } catch (e: unknown) {
+      webSourcesDialog.busy = false;
+      webSourcesDialog.error = toErr(e);
     }
   }
 
@@ -3359,7 +3448,7 @@
     // panel is an inline collapsible (the file table stays visible and
     // interactive below it), not a modal, and it has no keyboard handling of
     // its own that these shortcuts could conflict with.
-    if (createCollectionOpen || renameDialog.open || addFolderOpen || confirmOpen || tagExplainOpen || confirmDiscardComment || stopConfirmVisible || categoriesOpen) {
+    if (createCollectionOpen || renameDialog.open || webSourcesDialog.open || addFolderOpen || confirmOpen || tagExplainOpen || confirmDiscardComment || stopConfirmVisible || categoriesOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -3563,6 +3652,7 @@
         case 'open_file': await openSharedFileExternally(f.path); break;
         case 'open_folder': await openSharedFolder(f.path); break;
         case 'rename': openRename(f); break;
+        case 'web_sources': void openWebSources(f); break;
         case 'tag_add': {
           const targets = emberTagTargets(f, true);
           if (targets.length > 0 && (await confirmFirstEmberTag())) {
@@ -5038,6 +5128,76 @@
   </div>
 {/if}
 
+{#if webSourcesDialog.open}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="modal-overlay"
+    bind:this={webSourcesOverlayEl}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="lib-web-sources-title"
+    aria-busy={webSourcesDialog.busy || webSourcesDialog.loading}
+    tabindex="-1"
+    onmousedown={(e) => (overlayPressTarget = e.target)}
+    onclick={(e) => { if (e.target === e.currentTarget && overlayPressTarget === e.currentTarget) closeWebSources(); }}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeWebSources();
+        return;
+      }
+      trapTabKey(e, webSourcesModalEl);
+    }}
+    transition:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+    onoutrostart={inertDuringOutro}
+  >
+    <div
+      class="modal-content rename-modal"
+      bind:this={webSourcesModalEl}
+      transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
+    >
+      <div class="modal-header">
+        <span id="lib-web-sources-title" class="modal-title">{m.library_web_sources_title()}</span>
+        <button type="button" class="icon-close" onclick={closeWebSources} disabled={webSourcesDialog.busy} aria-label={m.common_close()}><IconX size={15} /></button>
+      </div>
+      <form onsubmit={(e) => { e.preventDefault(); void submitWebSources(); }}>
+        <div class="modal-body">
+          <p class="web-sources-file"><bdi dir="auto">{webSourcesDialog.name}</bdi></p>
+          <div class="form-row">
+            <label class="form-label" for="lib-web-sources-input">{m.library_web_sources_label()}</label>
+            <textarea
+              id="lib-web-sources-input"
+              class="form-input web-sources-input"
+              rows="5"
+              placeholder="https://"
+              bind:this={webSourcesInputEl}
+              bind:value={webSourcesDialog.value}
+              disabled={webSourcesDialog.busy || webSourcesDialog.loading}
+              spellcheck="false"
+              autocomplete="off"
+              aria-describedby="lib-web-sources-help"
+            ></textarea>
+          </div>
+          <p id="lib-web-sources-help" class="web-sources-help">
+            {m.library_web_sources_help()}
+            {#if !linksCarryMirrors}
+              <strong>{m.library_web_sources_links_off()}</strong>
+            {/if}
+          </p>
+          {#if webSourcesDialog.error}
+            <p class="rename-error" role="alert">{webSourcesDialog.error}</p>
+          {/if}
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="ghost" onclick={closeWebSources} disabled={webSourcesDialog.busy}>{m.common_cancel()}</button>
+          <button type="submit" disabled={webSourcesDialog.busy || webSourcesDialog.loading}>{m.common_save()}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
 {#if error}
   <div class="error-banner" role="alert">
     <span>{error}</span>
@@ -5594,7 +5754,7 @@
         onToggleCheck={toggleCheck}
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
-        highlight={$highlightMatches ? debouncedQuery : ''}
+        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing}
       />
     {/if}
 
@@ -6141,6 +6301,13 @@
       title={fileHashed ? undefined : m.library_rename_not_hashed()}
       onclick={() => ctxAction('rename')}
     >{m.library_rename()}</button>
+    <button
+      class="ctx-item"
+      role="menuitem"
+      disabled={!fileHashed}
+      title={fileHashed ? m.library_web_sources_menu_title() : m.library_web_sources_not_hashed()}
+      onclick={() => ctxAction('web_sources')}
+    >{m.library_web_sources_menu()}</button>
     {#if tagAddTargets.length > 0}
       <button class="ctx-item" role="menuitem" disabled={bulkBusy} title={m.library_bulk_tag_title()} onclick={() => ctxAction('tag_add')}>
         {tagAddTargets.length > 1
@@ -8408,6 +8575,30 @@
     color: var(--danger);
     font-size: var(--font-size-sm);
     overflow-wrap: anywhere;
+  }
+  .web-sources-file {
+    margin: 0 0 10px;
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .web-sources-input {
+    resize: vertical;
+    min-height: 90px;
+    font-family: var(--font-mono, monospace);
+    font-size: var(--font-size-sm);
+  }
+  .web-sources-help {
+    margin: 8px 0 0;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+  .web-sources-help strong {
+    display: block;
+    margin-top: 4px;
+    color: var(--warning);
+    font-weight: 600;
   }
   .modal-header {
     display: flex;

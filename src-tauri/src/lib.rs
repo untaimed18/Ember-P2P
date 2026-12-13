@@ -258,7 +258,7 @@ pub(crate) fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
     Menu::with_items(manager, &items)
 }
 
-async fn reconcile_shared_files(network_tx: &mpsc::Sender<network::NetworkCommand>) -> bool {
+async fn reconcile_shared_files(network_tx: &mpsc::Sender<network::NetworkCommand>) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     if tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -267,12 +267,13 @@ async fn reconcile_shared_files(network_tx: &mpsc::Sender<network::NetworkComman
     .await
     .is_err()
     {
-        return false;
+        return Err("the network task is not taking commands".to_string());
     }
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(15), rx).await,
-        Ok(Ok(Ok(())))
-    )
+    match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => Err("the network task dropped the request".to_string()),
+        Err(_) => Err("the network task did not answer".to_string()),
+    }
 }
 
 /// Ceiling on the whole graceful teardown. Must exceed the network task's
@@ -372,6 +373,15 @@ pub(crate) async fn run_graceful_shutdown(
             scanning.load(std::sync::atomic::Ordering::Relaxed),
             SCAN_QUIESCE_GRACE.as_secs()
         );
+    }
+
+    // What the scans hashed since their last checkpoint, into known.met before
+    // the final save writes it: that save keeps only records the network task
+    // already holds, and a file hashed in the last half-minute was not one yet
+    // (issue #183). Bounded, as the network task may not be taking commands.
+    const RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+    if tokio::time::timeout(RECONCILE_GRACE, reconcile_shared_files(&state.network_tx)).await.is_err() {
+        tracing::warn!("Shutdown: files hashed in the last moments may be hashed again next launch");
     }
 
     // While the manager still holds the session's order: the network
@@ -1834,6 +1844,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                         match FileIndexer::refuse_unapproved_root(&f) {
                             Some(refused) => (true, false, refused),
                             None => {
+                                let turn = sharing::disk::walk_turn(std::path::Path::new(&f));
+                                let _walking = turn.lock().unwrap_or_else(|e| e.into_inner());
                                 let result = FileIndexer::discover_directory_page_in(
                                     &f,
                                     cursor.as_deref(),
@@ -2477,10 +2489,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                             || last_known_met_persist.elapsed()
                                 >= std::time::Duration::from_secs(30)
                         {
-                            if reconcile_shared_files(&net_tx).await {
-                                last_known_met_persist = std::time::Instant::now();
-                                hashed_since_persist = 0;
-                            }
+                            // Waited out again even when it failed: the network
+                            // holds the ack while it waits to go online, and
+                            // asking after every file made each one wait too.
+                            let _ = reconcile_shared_files(&net_tx).await;
+                            last_known_met_persist = std::time::Instant::now();
+                            hashed_since_persist = 0;
                         }
                     }
                     commands::sharing::release_in_flight_hash(&file.path, hash_claim);
@@ -2614,12 +2628,16 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
 
         drop(scan_guard);
         startup_cancel_flags.write().await.remove("__startup__");
-        if !reconcile_shared_files(&net_tx).await {
-            // The network holds it until then (`start_network`).
-            if net_bind::binding() == net_bind::Binding::Unavailable {
+        let reconciled = reconcile_shared_files(&net_tx).await;
+        if let Err(error) = &reconciled {
+            // The network saves what was hashed and applies the rest once it
+            // is online (`start_network`).
+            if error == network::RECONCILED_BEFORE_START {
+                tracing::info!("Startup shared-file reconciliation: {error}");
+            } else if net_bind::binding() == net_bind::Binding::Unavailable {
                 tracing::info!("Startup shared-file reconciliation runs once the chosen network interface is connected");
             } else {
-                tracing::warn!("Startup shared-file reconciliation failed");
+                tracing::warn!("Startup shared-file reconciliation failed: {error}");
             }
         } else if !was_cancelled {
             // known.met now owns everything hashed this pass — sweep
@@ -2775,24 +2793,6 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                      Restart Ember to resume limited transfers; see logs for details.",
                 ),
             );
-        }
-    });
-
-    // Files new to a shared folder, tagged `[Ember-P2P]` when the user
-    // asked for that. Polled rather than hooked into each hashing pass:
-    // startup, folder adds, rescans and the watcher all add files, and
-    // one sweep over the index covers every one of them.
-    let tag_handle = app_handle.clone();
-    crate::host::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(commands::sharing::IMPORT_TAG_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut seen: commands::sharing::NameTagSeenCache = None;
-        loop {
-            tick.tick().await;
-            let Some(state) = tag_handle.try_state::<AppState>() else {
-                continue;
-            };
-            commands::sharing::tag_new_shared_imports(&tag_handle, &state, &mut seen).await;
         }
     });
 

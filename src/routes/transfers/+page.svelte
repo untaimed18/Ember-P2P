@@ -641,9 +641,34 @@
   // One empty read can race discovery writes; two in a row (or a
   // post-write `sources-updated` empty) is treated as authoritative.
   let emptySourceSnapshotStreak = 0;
+  // The download whose drawer is playing its close animation. The rows stay
+  // mounted for that long, then the drawer is cleared for real.
+  let closingTransferId: string | null = $state(null);
+  const SOURCE_DRAWER_CLOSE_MS = 110;
+  // The download whose drawer just opened. Only then do its rows play the
+  // drop-in; a source arriving later just appears, so a busy drawer stays still.
+  let openingTransferId: string | null = $state(null);
+  const SOURCE_DRAWER_OPEN_MS = 140;
+  let openingTimer: ReturnType<typeof setTimeout> | null = null;
+  function markDrawerOpening(id: string) {
+    if (openingTimer) clearTimeout(openingTimer);
+    openingTransferId = id;
+    openingTimer = setTimeout(() => {
+      openingTimer = null;
+      if (openingTransferId === id) openingTransferId = null;
+    }, SOURCE_DRAWER_OPEN_MS * 3);
+  }
 
   async function toggleSourceDetail(t: Transfer) {
     if (expandedTransferId === t.id) {
+      if (closingTransferId === t.id) return;
+      if (!prefersReducedMotion.current) {
+        closingTransferId = t.id;
+        await new Promise((r) => setTimeout(r, SOURCE_DRAWER_CLOSE_MS));
+        if (closingTransferId !== t.id) return;
+        closingTransferId = null;
+        if (expandedTransferId !== t.id) return;
+      }
       expandedTransferId = null;
       expandedSources = [];
       emptySourceSnapshotStreak = 0;
@@ -651,8 +676,10 @@
       sourceDetailRequestId += 1;
       return;
     }
+    closingTransferId = null;
     const requestId = ++sourceDetailRequestId;
     expandedTransferId = t.id;
+    markDrawerOpening(t.id);
     loadingSources = true;
     sourceLoadError = null;
     emptySourceSnapshotStreak = 0;
@@ -6191,6 +6218,8 @@
               class="dl-row {t.status}"
               class:row-alt={((dlActiveStripeOffset + dlActiveWindow.start + i) & 1) === 1}
               class:expanded={expandedTransferId === t.id}
+              class:drawer-opening={openingTransferId === t.id}
+              class:drawer-closing={closingTransferId === t.id}
               class:selected={checkedDlIdSet.has(t.id)}
               class:focused={focusedDlId === t.id}
               class:ctx-target={ctxMenu?.transfer.id === t.id && focusedDlId !== t.id && !checkedDlIdSet.has(t.id)}
@@ -6304,7 +6333,10 @@
                 </tr>
               {:else}
                 {@const transferPaused = t.status === 'paused'}
-                {@const visibleSources = sortSources(
+                <!-- The drawer has no column headers, so a sort picked on
+                     the Clients tab must not reorder it: it always lists
+                     transferring, then queued, then everything else. -->
+                {@const visibleSources = sortSourcesByPriority(
                   expandedSources.filter((s) => transferPaused || s.status !== 'failed'),
                 )}
                 <!--
@@ -6327,7 +6359,7 @@
                 {@const waitingSlotCount = expandedSources.filter(s => s.status === 'waiting_for_slot').length}
                 {@const partsBusyCount = expandedSources.filter(s => s.status === 'parts_busy').length}
                 {@const otherCount = expandedSources.filter(s => !SOURCE_CHIP_STATUSES.has(s.status)).length}
-                <tr class="source-child-row source-summary-row" in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}>
+                <tr class="source-child-row source-summary-row">
                   <td class="source-child-cell" colspan={dlColCount}>
                     <span class="source-summary">
                       <strong>{expandedSources.length}</strong> {peersNoun(expandedSources.length)}
@@ -6346,7 +6378,7 @@
                   </td>
                 </tr>
                 {#each visibleSources as src (src.ip + ':' + src.port)}
-                  <tr class="source-child-row src-{src.status}" in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}>
+                  <tr class="source-child-row src-{src.status}">
                     <td class="source-child-cell" colspan={dlColCount}>
                       <span class="source-fields">
                         <span class="source-status-dot src-dot-{src.status}" title={sourceStatusLabel(src, transferPaused)}></span>
@@ -9189,8 +9221,10 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
+  /* Pointing hand on hover (same as the fixed, non-draggable columns); the
+     closed-hand cursor only appears while the header is actually pressed. */
   .transfer-table th.drag-enabled {
-    cursor: grab;
+    cursor: pointer;
   }
   .transfer-table th.drag-enabled:active {
     cursor: grabbing;
@@ -9903,6 +9937,30 @@
     border-bottom: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
     border-left: 2px solid var(--accent);
     background: color-mix(in srgb, var(--bg-secondary) 65%, var(--bg-primary));
+  }
+  /* Drawer rows drop in from just under the download row as the drawer opens
+     and lift back out on close. Rows that arrive while it is open (a new
+     source, a re-render) just appear. Only one drawer is ever open, so the
+     row's following drawer rows are exactly that drawer's. */
+  .dl-row.drawer-opening ~ .source-child-row {
+    animation: source-drawer-in 140ms ease-out;
+  }
+  .dl-row.drawer-closing ~ .source-child-row {
+    animation: source-drawer-out 110ms ease-in forwards;
+  }
+  @keyframes source-drawer-in {
+    from { opacity: 0.2; transform: translateY(-3px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes source-drawer-out {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0.2; transform: translateY(-3px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dl-row.drawer-opening ~ .source-child-row,
+    .dl-row.drawer-closing ~ .source-child-row {
+      animation: none;
+    }
   }
   .source-child-row:last-of-type td {
     border-bottom: 1px solid var(--border);

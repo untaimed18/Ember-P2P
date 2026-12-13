@@ -12,7 +12,7 @@ function loadCompletedFirst(): boolean {
 
 /** The Completed / Failed section above the downloads still running, for
  *  whoever reads the list for what has just finished. Off unless chosen; set
- *  from the Transfers page's More menu or from Settings. */
+ *  from the Transfers page's More menu. */
 export const completedFirst = writable(loadCompletedFirst());
 
 completedFirst.subscribe((value) => {

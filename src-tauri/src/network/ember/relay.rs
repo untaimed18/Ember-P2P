@@ -157,6 +157,10 @@ pub struct RelaySession {
     pub created: Instant,
     pub last_activity: Instant,
     pub bytes_relayed: u64,
+    /// What the bridge has moved and not yet added to `bytes_relayed`. Shared
+    /// with the bridge task, so the totals count a session as it runs rather
+    /// than only once it ends: a relay can carry hundreds of MiB over an hour.
+    moving: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,6 +194,7 @@ impl RelaySession {
             created: now,
             last_activity: now,
             bytes_relayed: 0,
+            moving: std::sync::Arc::default(),
         }
     }
 
@@ -214,9 +219,25 @@ impl RelaySession {
         self.last_activity = Instant::now();
     }
 
+    #[cfg(test)]
     pub fn add_relayed_bytes(&mut self, count: u64) {
         self.bytes_relayed += count;
         self.last_activity = Instant::now();
+    }
+
+    /// The counter the bridge adds each chunk to as it lands.
+    pub fn bridge_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.moving.clone()
+    }
+
+    /// Bytes relayed so far, the bridge's running count included.
+    pub fn bytes_so_far(&self) -> u64 {
+        self.bytes_relayed + self.moving.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Move the bridge's running count into `bytes_relayed`.
+    fn settle(&mut self) {
+        self.bytes_relayed += self.moving.swap(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// One-line routing description used in relay lifecycle logs. Reading the
@@ -444,7 +465,8 @@ impl RelayManager {
     /// other way (the common case) silently dropped their bytes from the
     /// lifetime counter reported in stats/logs.
     pub fn remove_session(&mut self, id: u32) -> Option<RelaySession> {
-        let session = self.sessions.remove(&id)?;
+        let mut session = self.sessions.remove(&id)?;
+        session.settle();
         self.total_bytes_relayed += session.bytes_relayed;
         Some(session)
     }
@@ -478,8 +500,13 @@ impl RelayManager {
         self.sessions.len()
     }
 
+    /// Sessions carried at once at most; 0 while relaying is off.
+    pub fn session_limit(&self) -> usize {
+        if self.enabled { self.max_sessions } else { 0 }
+    }
+
     pub fn total_bytes_relayed(&self) -> u64 {
-        self.total_bytes_relayed + self.sessions.values().map(|s| s.bytes_relayed).sum::<u64>()
+        self.total_bytes_relayed + self.sessions.values().map(RelaySession::bytes_so_far).sum::<u64>()
     }
 }
 
@@ -3153,20 +3180,21 @@ async fn bridge_relay_request(
         return;
     };
 
-    let session_present = {
+    let moved = {
         let mut mgr_lock = mgr.lock().await;
-        if let Some(session) = mgr_lock.get_session_mut(session_id) {
+        let counter = mgr_lock.get_session_mut(session_id).map(|session| {
             session.mark_active();
+            session.bridge_counter()
+        });
+        if counter.is_some() {
             info!(
                 "Relay session {session_id}: bridging ({} active sessions)",
                 mgr_lock.active_count()
             );
-            true
-        } else {
-            false
         }
+        counter
     };
-    if !session_present {
+    let Some(moved) = moved else {
         // Cleanup can reap the slot while the target connect is in
         // flight; bridging without it would leave the later
         // `remove_session` as a no-op. Nothing is accepted yet, so
@@ -3174,7 +3202,7 @@ async fn bridge_relay_request(
         let _ = tgt_send.finish();
         send_relay_reject(&mut init_send, peer_session_id, REJECT_CAPACITY).await;
         return;
-    }
+    };
 
     let accept_msg = build_relay_accept(peer_session_id);
     if let Err(e) =
@@ -3187,7 +3215,6 @@ async fn bridge_relay_request(
     }
 
     let bw_limit = RELAY_MAX_BYTES_PER_DIRECTION;
-    let moved = std::sync::atomic::AtomicU64::new(0);
     let relay_result = tokio::time::timeout(RELAY_MAX_DURATION, async {
         let mut i2t_limited = init_recv.take(bw_limit);
         let mut t2i_limited = tgt_recv.take(bw_limit);
@@ -3252,8 +3279,6 @@ async fn bridge_relay_request(
     if relay_result.is_err() {
         debug!("Relay session {session_id}: max duration reached");
     }
-    let total_bytes = moved.load(std::sync::atomic::Ordering::Relaxed);
-
     // Returning drops both connections, and quinn discards whatever they still
     // hold unsent, as it did the REJECT in `send_relay_reject`.
     let _ = init_send.finish();
@@ -3265,14 +3290,6 @@ async fn bridge_relay_request(
 
     {
         let mut mgr_lock = mgr.lock().await;
-        // Record the final byte count on the still-active
-        // session *before* removing it, so `remove_session`'s
-        // fold into the manager's cumulative
-        // `total_bytes_relayed` counter actually includes
-        // this session's bytes instead of the pre-transfer 0.
-        if let Some(session) = mgr_lock.get_session_mut(session_id) {
-            session.add_relayed_bytes(total_bytes);
-        }
         if let Some(session) = mgr_lock.remove_session(session_id) {
             info!(
                 "Relay session {session_id} ended: {} bytes relayed ({} active, {} total relayed)",
@@ -3975,6 +3992,31 @@ mod tests {
 
         mgr.remove_session(sid);
         assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[test]
+    fn a_running_bridge_counts_before_it_ends_and_only_once() {
+        let mut mgr = RelayManager::new();
+        let sid = mgr
+            .create_session(
+                [0xA3; 16],
+                Ipv4Addr::new(1, 2, 3, 4),
+                4662,
+                Ipv4Addr::new(5, 6, 7, 8),
+                4663,
+                [4u8; 16],
+            )
+            .unwrap();
+        let session = mgr.get_session_mut(sid).unwrap();
+        session.mark_active();
+        let bridge = session.bridge_counter();
+        bridge.fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(mgr.total_bytes_relayed(), 4096, "a session counts while it runs");
+
+        bridge.fetch_add(1024, std::sync::atomic::Ordering::Relaxed);
+        let removed = mgr.remove_session(sid).unwrap();
+        assert_eq!(removed.bytes_relayed, 5120);
+        assert_eq!(mgr.total_bytes_relayed(), 5120, "ending it does not count it twice");
     }
 
     #[test]

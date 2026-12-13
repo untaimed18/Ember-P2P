@@ -196,6 +196,12 @@ export async function setFriendStatus(status: FriendStatus): Promise<AppSettings
   return invoke('set_friend_status', { status });
 }
 
+/** Stop showing one of the warnings that offer it, or show it again. Resolves
+ *  with the settings as saved; {@link SETTINGS_CHANGED_EVENT} follows. */
+export async function setNoticeMuted(notice: string, muted: boolean): Promise<AppSettings> {
+  return invoke('set_notice_muted', { notice, muted });
+}
+
 /** Persist and apply speed limits without a full settings save. Resolves with
  *  the settings as saved; {@link SETTINGS_CHANGED_EVENT} follows. */
 export async function setQuickLimits(patch: QuickLimitsPatch): Promise<AppSettings> {

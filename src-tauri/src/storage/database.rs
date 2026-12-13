@@ -27,6 +27,9 @@ pub use room_dm::{DmIncoming, DmMessage, DmThread, DM_STATE_REQUEST};
 
 const MAX_PEERS_ROWS: i64 = 10_000;
 const MAX_DOWNLOAD_HISTORY_ROWS: i64 = 5_000;
+/// File hashes the Search page's "First seen" column remembers: about 10 MB at
+/// most. Past it, the ones longest out of any search go first.
+const MAX_SEARCH_FIRST_SEEN_ROWS: i64 = 200_000;
 /// Finished downloads kept in `transfers` from one start to the next: those
 /// that finished last, the only ones a crash can have cut short. As many as
 /// the list keeps finished rows (`sharing::manager::MAX_FINISHED_ROWS`).
@@ -6133,58 +6136,6 @@ impl Database {
                 secident_key BLOB NOT NULL
             );",
         )?;
-        Ok(())
-    }
-
-    /// Content the Library has already decided about for the `[Ember-P2P]`
-    /// tag on new shared files, by eD2K hash: tagged then, or already there
-    /// when the setting was turned on. A table of its own, as
-    /// [`Self::ensure_credit_ember_links_locked`] explains.
-    fn ensure_name_tag_seen_locked(conn: &Connection) -> anyhow::Result<()> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS name_tag_seen (
-                hash TEXT PRIMARY KEY
-            );",
-        )?;
-        Ok(())
-    }
-
-    pub fn name_tag_seen_hashes(&self) -> anyhow::Result<std::collections::HashSet<String>> {
-        let conn = self.conn.lock();
-        Self::ensure_name_tag_seen_locked(&conn)?;
-        let mut stmt = conn.prepare("SELECT hash FROM name_tag_seen")?;
-        let hashes = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-        Ok(hashes)
-    }
-
-    pub fn mark_name_tag_seen(&self, hashes: &[String]) -> anyhow::Result<()> {
-        if hashes.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.conn.lock();
-        Self::ensure_name_tag_seen_locked(&conn)?;
-        let tx = conn.transaction()?;
-        {
-            let mut insert = tx.prepare("INSERT OR IGNORE INTO name_tag_seen (hash) VALUES (?1)")?;
-            for hash in hashes {
-                insert.execute(params![hash])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn forget_name_tag_seen(&self, entries: &[String]) -> anyhow::Result<()> {
-        let conn = self.conn.lock();
-        Self::ensure_name_tag_seen_locked(&conn)?;
-        for entry in entries {
-            conn.execute(
-                "DELETE FROM name_tag_seen WHERE hash = ?1",
-                params![entry],
-            )?;
-        }
         Ok(())
     }
 
@@ -13836,6 +13787,26 @@ impl Database {
         Ok(())
     }
 
+    /// Put `urls` in place of every mirror kept for `file_hash`: the Library's
+    /// Web sources dialog, which shows the whole list and saves it whole.
+    /// Capped like [`Self::keep_library_web_mirrors`]; an empty list clears it.
+    pub fn replace_library_web_mirrors(&self, file_hash: &str, urls: &[String]) -> anyhow::Result<()> {
+        let file_hash = file_hash.to_ascii_lowercase();
+        let conn = self.conn.lock();
+        Self::ensure_library_web_mirrors_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM library_web_mirrors WHERE file_hash = ?1", params![file_hash])?;
+        let now = chrono::Utc::now().timestamp();
+        for url in urls.iter().take(crate::network::ed2k::web_sources::MAX_WEB_SOURCES_PER_FILE) {
+            tx.execute(
+                "INSERT OR IGNORE INTO library_web_mirrors (file_hash, url, kept_at) VALUES (?1, ?2, ?3)",
+                params![file_hash, url, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The mirrors kept for each of `file_hashes` that has any, oldest first.
     pub fn library_web_mirrors_for(
         &self,
@@ -17919,6 +17890,93 @@ impl Database {
             )",
             params![MAX_DOWNLOAD_HISTORY_ROWS],
         )?;
+        Ok(())
+    }
+
+    fn ensure_search_first_seen_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS search_first_seen (
+                file_hash TEXT PRIMARY KEY,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_search_first_seen_last_seen
+                ON search_first_seen(last_seen);",
+        )?;
+        Ok(())
+    }
+
+    /// When each of `hashes` was first seen in search results here, for the
+    /// Search page's "First seen" column. With `record`, a hash not seen before
+    /// is stamped `now` first and every one is marked seen again, so the store's
+    /// cap drops the files longest out of sight rather than the oldest finds.
+    /// Hashes that are not 32 hex characters are skipped. Created lazily, as a
+    /// numbered migration would stop older builds opening the database.
+    pub fn note_search_first_seen(
+        &self,
+        hashes: &[String],
+        record: bool,
+        now: i64,
+    ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+        let hashes: Vec<String> = hashes
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        let mut result = std::collections::HashMap::new();
+        if hashes.is_empty() {
+            return Ok(result);
+        }
+        let conn = self.conn.lock();
+        Self::ensure_search_first_seen_locked(&conn)?;
+        if record {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO search_first_seen (file_hash, first_seen, last_seen) VALUES (?1, ?2, ?2)
+                     ON CONFLICT(file_hash) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)",
+                )?;
+                for hash in &hashes {
+                    stmt.execute(params![hash, now])?;
+                }
+            }
+            let held: i64 = tx.query_row("SELECT COUNT(*) FROM search_first_seen", [], |row| row.get(0))?;
+            if held > MAX_SEARCH_FIRST_SEEN_ROWS {
+                tx.execute(
+                    "DELETE FROM search_first_seen WHERE file_hash IN (
+                        SELECT file_hash FROM search_first_seen
+                        ORDER BY last_seen ASC
+                        LIMIT ?1
+                    )",
+                    params![held - MAX_SEARCH_FIRST_SEEN_ROWS],
+                )?;
+            }
+            tx.commit()?;
+        }
+        const CHUNK_SIZE: usize = 900;
+        for chunk in hashes.chunks(CHUNK_SIZE) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT file_hash, first_seen FROM search_first_seen WHERE file_hash IN ({})",
+                placeholders.join(",")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (hash, first_seen) = row?;
+                result.insert(hash, first_seen);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Forget every first-seen date: the Search page's history was cleared.
+    pub fn clear_search_first_seen(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_search_first_seen_locked(&conn)?;
+        conn.execute("DELETE FROM search_first_seen", [])?;
         Ok(())
     }
 
@@ -29646,6 +29704,69 @@ mod tests {
         let held = db.library_web_mirrors_for(&[file.clone(), other.clone()]).unwrap();
         assert!(!held.contains_key(&file.to_ascii_lowercase()));
         assert!(held.contains_key(&other));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_hash_keeps_the_date_it_was_first_seen() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-first-seen-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Database::open_at(&path).expect("open db");
+        let a = "AA".repeat(16);
+        let b = "bb".repeat(16);
+
+        let seen = db.note_search_first_seen(&[a.clone(), "not a hash".into()], true, 1_000).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen.get(&a.to_ascii_lowercase()), Some(&1_000));
+
+        // Seen again later, beside a new one: the first date stands.
+        let seen = db.note_search_first_seen(&[a.clone(), b.clone()], true, 5_000).unwrap();
+        assert_eq!(seen.get(&a.to_ascii_lowercase()), Some(&1_000));
+        assert_eq!(seen.get(&b), Some(&5_000));
+
+        // Not recording (search history off): dates already known still read,
+        // a new hash is not stamped.
+        let c = "cc".repeat(16);
+        let seen = db.note_search_first_seen(&[b.clone(), c.clone()], false, 9_000).unwrap();
+        assert_eq!(seen.get(&b), Some(&5_000));
+        assert!(!seen.contains_key(&c));
+
+        db.clear_search_first_seen().unwrap();
+        assert!(db.note_search_first_seen(&[a, b], false, 9_000).unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_files_web_sources_saved_whole_replace_what_was_kept() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-library-mirrors-replace-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Database::open_at(&path).expect("open db");
+        let file = "AB".repeat(16);
+        let kept: Vec<String> = (0..3).map(|i| format!("https://kept{i}.example/f")).collect();
+        db.keep_library_web_mirrors(&file, &kept).unwrap();
+
+        // The user's list, in the user's order, past the cap.
+        let edited: Vec<String> = ["https://b.example/f", "https://kept1.example/f", "https://a.example/f"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain((0..5).map(|i| format!("https://extra{i}.example/f")))
+            .collect();
+        db.replace_library_web_mirrors(&file, &edited).unwrap();
+        let held = db.library_web_mirrors_for(std::slice::from_ref(&file)).unwrap();
+        assert_eq!(held.get(&file.to_ascii_lowercase()), Some(&edited[..5].to_vec()));
+
+        db.replace_library_web_mirrors(&file, &[]).unwrap();
+        assert!(db.library_web_mirrors_for(std::slice::from_ref(&file)).unwrap().is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
