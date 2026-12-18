@@ -9021,6 +9021,7 @@
     overflow: auto;
     min-height: 0;
     overflow-anchor: none;
+    container-type: inline-size;
   }
 
   /* --- Bottom pane tabs --- */
@@ -9457,6 +9458,15 @@
   }
   .empty-row:hover td.empty-cell {
     background: transparent;
+  }
+  /* The cell spans the table's full scroll width, which outgrows the pane on
+     a narrow window; pinned to the pane's visible width the message stays
+     centred in view instead of running off the right edge. */
+  .empty-row .empty-state {
+    position: sticky;
+    inset-inline-start: 0;
+    width: 100cqi;
+    box-sizing: border-box;
   }
   .selection-footer {
     display: flex;

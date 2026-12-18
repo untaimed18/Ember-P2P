@@ -30,6 +30,8 @@
     width: number;
     minWidth: number;
     sortField?: SortField;
+    /** Header tooltip, where the label alone doesn't explain the cells. */
+    hint?: () => string;
   };
 
   // `shared` is sized for the badge row rather than its header: a file can
@@ -41,12 +43,12 @@
     { key: 'size',        label: () => m.library_col_size(),        width: 75,  minWidth: 56,  sortField: 'size' },
     { key: 'type',        label: () => m.library_col_type(),        width: 70,  minWidth: 56,  sortField: 'extension' },
     { key: 'priority',    label: () => m.library_col_priority(),    width: 72,  minWidth: 60,  sortField: 'priority' },
-    { key: 'transferred', label: () => m.library_col_transferred(), width: 90,  minWidth: 60,  sortField: 'bytes_transferred' },
+    { key: 'transferred', label: () => m.library_col_transferred(), width: 90,  minWidth: 60,  sortField: 'bytes_transferred', hint: () => m.library_col_session_alltime_hint() },
     { key: 'sources',     label: () => m.library_col_peers(),       width: 118, minWidth: 84,  sortField: 'complete_sources' },
     { key: 'shared',      label: () => m.library_col_published(),   width: 132, minWidth: 96 },
     { key: 'hash',        label: () => m.library_col_file_id(),     width: 120, minWidth: 80,  sortField: 'hash' },
-    { key: 'requests',    label: () => m.library_col_requests(),    width: 70,  minWidth: 50,  sortField: 'requests' },
-    { key: 'accepted',    label: () => m.library_col_accepted(),    width: 70,  minWidth: 50,  sortField: 'accepted' },
+    { key: 'requests',    label: () => m.library_col_requests(),    width: 70,  minWidth: 50,  sortField: 'requests', hint: () => m.library_col_session_alltime_hint() },
+    { key: 'accepted',    label: () => m.library_col_accepted(),    width: 70,  minWidth: 50,  sortField: 'accepted', hint: () => m.library_col_session_alltime_hint() },
     { key: 'folder',      label: () => m.library_col_folder(),      width: 100, minWidth: 60,  sortField: 'folder' },
     { key: 'modified',    label: () => m.library_col_modified(),    width: 100, minWidth: 80,  sortField: 'modified_at' },
   ];
@@ -709,7 +711,7 @@
             ondrop={(e) => onDrop(e, col.key)}
             ondragend={onDragEnd}
           >
-            <span class="header-content" title={col.label()}>
+            <span class="header-content" title={col.hint?.() ?? col.label()}>
               {col.label()}{#if col.sortField}<span aria-hidden="true">{arrow(col.sortField)}</span>{/if}
             </span>
             <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->

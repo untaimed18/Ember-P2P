@@ -706,9 +706,8 @@
           {rangeCountText(stats.range_count)}
         </span>
         <span class="inline-sep">&middot;</span>
-        <!-- Red only when there is something to be red about. A permanent
-             danger-coloured "0 hits" trains the eye to ignore the one place
-             on the page that reports blocks actually happening. -->
+        <!-- Stands out once something has been blocked, but not in red: a
+             block is the filter working, not a fault to fix. -->
         <span class="inline-stat" class:hits-stat={stats.total_hits > 0}>
           {hitsCountText(stats.total_hits)}
         </span>
@@ -1003,7 +1002,7 @@
   }
   .inline-stat { font-variant-numeric: tabular-nums; }
   .inline-sep { opacity: 0.45; }
-  .hits-stat { color: var(--danger); font-weight: 600; }
+  .hits-stat { color: var(--text-primary); font-weight: 600; }
 
   .add-range-btn {
     font-size: var(--font-size-sm);
@@ -1270,8 +1269,9 @@
     text-align: center;
   }
   /* Remove button stays visible (no opacity-0 default) so touch and
-     keyboard users can reach it without first hovering the row. Faded
-     baseline keeps it from competing with the IP/description text. */
+     keyboard users can reach it without first hovering the row. A faded,
+     uncoloured baseline keeps it from competing with the IP/description
+     text; it turns red only on its own row. */
   .btn-remove {
     display: inline-flex;
     align-items: center;
@@ -1279,24 +1279,26 @@
     width: 22px;
     height: 22px;
     padding: 0;
-    border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--border));
+    border: 1px solid transparent;
     border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-    color: var(--danger);
+    background: transparent;
+    color: var(--text-muted);
     cursor: pointer;
     line-height: 1;
     opacity: 0.7;
     transition: opacity var(--transition-normal), background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
   }
-  .btn-remove:hover {
-    color: var(--on-danger);
-    border-color: var(--danger);
-    background: var(--danger);
-    opacity: 1;
-  }
   .ip-table tbody tr:hover .btn-remove,
   .ip-table tbody tr:focus-within .btn-remove,
   .btn-remove:focus-visible {
     opacity: 1;
+    border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+  }
+  .ip-table tbody tr .btn-remove:hover {
+    color: var(--on-danger);
+    border-color: var(--danger);
+    background: var(--danger);
   }
 </style>

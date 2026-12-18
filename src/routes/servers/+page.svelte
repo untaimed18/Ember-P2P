@@ -1186,10 +1186,6 @@
       {/if}
     </div>
     <div class="stat-card">
-      <div class="label">{m.servers_stat_selected()}</div>
-      <div class="value">{formatNumber(selectionCount)}</div>
-    </div>
-    <div class="stat-card">
       <div class="label">{m.servers_stat_high_failure()}</div>
       <div class="value">{formatNumber(failedServerCount)}</div>
     </div>
@@ -1763,15 +1759,26 @@
     width: 22px;
     height: 22px;
     padding: 0;
-    border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--border));
+    border: 1px solid transparent;
     border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-    color: var(--danger);
+    background: transparent;
+    color: var(--text-muted);
     cursor: pointer;
     line-height: 1;
   }
 
-  .server-remove:hover {
+  /* Red only on its own row: a red button on every row turns the list into
+     a column of warnings. */
+  tr:hover .server-remove,
+  tr.selected .server-remove,
+  tr:focus-visible .server-remove,
+  .server-remove:focus-visible {
+    border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+  }
+
+  tbody tr .server-remove:hover {
     color: var(--on-danger);
     border-color: var(--danger);
     background: var(--danger);
@@ -2222,7 +2229,7 @@
 
   .stats-row {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
   }
 
@@ -2230,12 +2237,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  @media (max-width: 1200px) {
-    .stats-row {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
   }
 
   @media (max-width: 980px) {

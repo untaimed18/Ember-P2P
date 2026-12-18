@@ -1630,7 +1630,7 @@
     // an element that is about to move. `focusInput` selects as well as
     // focuses, so a query restored from a previous session is replaced by
     // typing rather than appended to.
-    const focusFrame = requestAnimationFrame(() => searchBar?.focusInput());
+    const focusFrame = requestAnimationFrame(() => searchBar?.focusInput({ showRecent: false }));
     getSettings()
       .then((s) => {
         searchTimeoutSecs = s.search_timeout_secs;

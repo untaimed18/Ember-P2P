@@ -473,6 +473,12 @@
     }
   }
 
+  /** Publishing and routing upkeep are Ember's own errands, rerun on their
+   *  own timers: cancelling one only delays it, so the row offers no button. */
+  function userCancellable(type: string): boolean {
+    return !(type.startsWith('Store ') || type === 'Node' || type === 'Buddy');
+  }
+
   function kadSearchTypeLabel(type: string): string {
     switch (type) {
       case 'Node': return m.kad_search_type_node();
@@ -1504,7 +1510,7 @@
                   {/if}
                 {/each}
                 <td>
-                  {#if search.status === 'active'}
+                  {#if search.status === 'active' && userCancellable(search.type)}
                     <button
                       type="button"
                       class="cancel-btn"

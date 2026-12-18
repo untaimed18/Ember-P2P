@@ -215,6 +215,18 @@
   let browseFriendIp = $state('');
   let browseFriendPort = $state(0);
 
+  const HOW_COLLAPSED_KEY = 'friends-how-collapsed';
+  let howOpen = $state(readHowOpen());
+  function readHowOpen(): boolean {
+    try { return localStorage.getItem(HOW_COLLAPSED_KEY) !== '1'; } catch { return true; }
+  }
+  function saveHowOpen() {
+    try {
+      if (howOpen) localStorage.removeItem(HOW_COLLAPSED_KEY);
+      else localStorage.setItem(HOW_COLLAPSED_KEY, '1');
+    } catch { /* storage unavailable: it opens again next time */ }
+  }
+
   let isDiscoverable = $derived($isDiscoverableStore);
   let registrationFailed = $derived($discoverabilityFailedStore);
   let processingRequests: Set<string> = $state(new Set());
@@ -1180,9 +1192,8 @@
           <span class="my-id-label">{m.friends_your_id_label()}</span>
           <span class="my-id-hash">{myHash}</span>
           <span class="my-id-hint">{m.friends_id_share_hint()}</span>
-          {#if isFirewalled}
-            <span class="my-id-status firewalled">{m.friends_status_firewalled_short()}</span>
-          {:else if isDiscoverable}
+          <!-- Discoverability only: the banner above already says firewalled. -->
+          {#if isDiscoverable}
             <span class="my-id-status discoverable">{m.friends_status_discoverable()}</span>
           {:else if undiscoverable}
             <span class="my-id-status undiscoverable">{m.friends_status_undiscoverable()}</span>
@@ -1256,15 +1267,15 @@
   {/if}
 
   <!-- How Friends work -->
-  <div class="how-panel" role="region" aria-label={m.friends_how_title()}>
-    <div class="how-title">{m.friends_how_title()}</div>
+  <details class="how-panel" bind:open={howOpen} ontoggle={saveHowOpen}>
+    <summary class="how-title">{m.friends_how_title()}</summary>
     <ul class="how-list">
       <li>{m.friends_how_share()}</li>
       <li>{m.friends_how_mutual()}</li>
       <li>{m.friends_how_priority()}</li>
       <li>{m.friends_how_encrypted()}</li>
     </ul>
-  </div>
+  </details>
 
   <!-- Pending friend requests -->
   {#if pendingOffers.length > 0}
@@ -1981,11 +1992,6 @@
     color: var(--success);
   }
 
-  .my-id-status.firewalled {
-    background: color-mix(in srgb, var(--warning) 16%, transparent);
-    color: color-mix(in srgb, var(--warning) 85%, var(--text-primary));
-  }
-
   .my-id-status.undiscoverable {
     background: color-mix(in srgb, var(--danger) 14%, transparent);
     color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
@@ -2077,11 +2083,12 @@
     font-size: var(--font-size-sm);
     font-weight: 600;
     color: var(--text-primary);
-    margin-bottom: 6px;
+    cursor: pointer;
+    width: fit-content;
   }
 
   .how-list {
-    margin: 0;
+    margin: 6px 0 0;
     padding-left: 18px;
     display: flex;
     flex-direction: column;

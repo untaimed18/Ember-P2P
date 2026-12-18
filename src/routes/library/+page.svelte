@@ -7664,6 +7664,11 @@
     color: var(--text-primary);
     font-weight: 600;
   }
+  .dupes-toggle.active::before {
+    content: '\2713' / '';
+    margin-inline-end: 5px;
+    color: var(--accent);
+  }
   .dupes-toggle:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -8581,6 +8586,9 @@
   .rename-modal .form-row {
     flex-direction: column;
     align-items: stretch;
+  }
+  .rename-modal .form-label {
+    width: auto;
   }
   .rename-modal .form-input {
     width: 100%;

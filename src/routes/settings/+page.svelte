@@ -87,6 +87,7 @@
     type RestoreSummary,
   } from '$lib/api/backup';
   import { checkBackupPassphrase } from '$lib/backupPassphrase';
+  import { settingsTextMatcher } from '$lib/settingsFilter';
   import { collectBackupPrefs } from '$lib/backupPrefs';
   import { lastBackupAt, noteBackupMade } from '$lib/backupReminder';
   import { CHAT_DISAPPEAR_CHOICES, disappearLabel } from '$lib/chatDisappear';
@@ -1155,6 +1156,23 @@
   let filterShownSections: SettingsSection[] = $state([]);
   let cardsGridEl: HTMLDivElement | undefined = $state(undefined);
 
+  /** An element's text for the filter, one text node at a time with a space
+   *  between: `textContent` runs an `{#each}` list's labels together
+   *  ("OffAfter 5 minutes"), which hides every label but the first from a
+   *  match at word starts. Leaves out anything marked `data-filter-skip`: the
+   *  language picker names every language in its own tongue, and "port"
+   *  finding Language through "Português" is noise. */
+  function searchableText(el: Element | null | undefined): string {
+    if (!el) return '';
+    const parts: string[] = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) =>
+        node.parentElement?.closest('[data-filter-skip]') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) parts.push(node.textContent ?? '');
+    return parts.join(' ');
+  }
+
   /** The section's card is on screen: it is the open tab, or it has a match
    *  while filtering. What a section loads lazily waits for this. */
   function sectionOnScreen(section: SettingsSection): boolean {
@@ -1175,6 +1193,7 @@
     const query = filterQuery;
     const grid = cardsGridEl;
     if (!grid) return;
+    const textHit = settingsTextMatcher(query, getLocale());
     // Referenced so the effect re-runs once the sections have rendered their
     // contents, not just when the query changes, including what a section
     // loads once it is on screen.
@@ -1214,8 +1233,7 @@
       // A section whose own name matches keeps all of its fields, so
       // searching "backup" shows the Backup section rather than only the
       // rows that happen to repeat the word.
-      const heading = card.querySelector('.card-header')?.textContent?.toLowerCase() ?? '';
-      const wholeCard = heading.includes(query);
+      const wholeCard = textHit(searchableText(card.querySelector('.card-header')));
       let cardMatches = 0;
       for (const field of card.querySelectorAll<HTMLElement>('.field')) {
         // Likewise a group's heading and the line explaining it: "power" finds
@@ -1223,11 +1241,11 @@
         // same for its own fields: "friends" finds the friend notifications.
         const group = field.closest('.settings-group');
         const groupText = Array.from(group?.querySelectorAll(':scope > .subsection-title, :scope > .hint') ?? [])
-          .map((el) => el.textContent ?? '')
+          .map(searchableText)
           .join(' ');
-        const subgroupText = field.closest('.settings-subgroup')?.querySelector(':scope > .subgroup-title')?.textContent ?? '';
-        const wholeGroup = `${groupText} ${subgroupText}`.toLowerCase().includes(query);
-        const hit = wholeCard || wholeGroup || (field.textContent?.toLowerCase().includes(query) ?? false);
+        const subgroupText = searchableText(field.closest('.settings-subgroup')?.querySelector(':scope > .subgroup-title'));
+        const wholeGroup = textHit(`${groupText} ${subgroupText}`);
+        const hit = wholeCard || wholeGroup || textHit(searchableText(field));
         if (hit) {
           field.removeAttribute('data-filtered');
           cardMatches += 1;
@@ -1267,7 +1285,7 @@
           }
           continue;
         }
-        const hit = wholeCard || (block.textContent?.toLowerCase().includes(query) ?? false);
+        const hit = wholeCard || textHit(searchableText(block));
         if (hit) {
           block.removeAttribute('data-filtered');
           cardMatches += 1;
@@ -3220,7 +3238,7 @@
             })}
           </p>
           <button type="button" class="ghost settings-filter-clear" onclick={() => (settingsFilter = '')}>
-            {m.common_clear_filters()}
+            {m.settings_filter_clear()}
           </button>
         {/if}
       </aside>
@@ -3349,7 +3367,7 @@
                 "Spanish") because users recognize their native
                 language faster than a translation of it.
               -->
-              <div class="behavior-picker lang-picker" role="radiogroup" aria-label={m.settings_language_label()}>
+              <div class="behavior-picker lang-picker" role="radiogroup" aria-label={m.settings_language_label()} data-filter-skip>
                 <!--
                   "System" radio: clears the explicit localStorage
                   choice and reloads, letting Paraglide's strategy
@@ -7885,14 +7903,21 @@
     width: 120px;
   }
 
+  /* `background`/`color` hold off the global `button:hover` accent fill,
+     which otherwise floods the label strip under the preview. */
   .theme-swatch:hover {
     border-color: var(--border-light);
     box-shadow: var(--shadow-md);
+    background: transparent;
+    color: inherit;
   }
 
   .theme-swatch.selected {
     border-color: var(--accent);
     box-shadow: 0 0 0 1px var(--accent);
+  }
+  .theme-swatch.selected .swatch-label {
+    color: var(--text-primary);
   }
 
   .swatch-preview {

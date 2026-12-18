@@ -2087,8 +2087,9 @@
     <h2>
       {m.nav_feeds()}
     </h2>
-  </div>
-  <div class="header-actions">
+    <!-- Beside the title rather than among the actions: the action on the
+         right changes width with the tab and its state, and would slide the
+         tabs out from under the pointer. -->
     <div class="segmented" role="tablist" aria-label={m.nav_feeds()} {@attach segmentThumb(tab)}>
       <span class="seg-thumb" aria-hidden="true"></span>
       {#each TABS as t (t)}
@@ -2121,6 +2122,8 @@
         </button>
       {/each}
     </div>
+  </div>
+  <div class="header-actions">
     {#if tab === 'following'}
       {#if anyUnread || markingAll}
         <button type="button" class="secondary refresh-btn" disabled={markingAll} bind:this={markAllButton} onclick={() => void markAllRead()}>

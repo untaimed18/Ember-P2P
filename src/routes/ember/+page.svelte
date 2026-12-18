@@ -487,13 +487,19 @@
   let sharingTone: PillTone = $derived(
     publishedTotal === 0 && !sharingPublished
       ? 'muted'
-      : publishedInProgress || !isConnected
+      : publishedInProgress || !isConnected || reachability === 'waiting_buddy'
         ? 'warn'
         : 'ok',
   );
+  // Waiting for a relay outranks "published": nobody passes connection
+  // requests on to this node and no record can be refreshed until a relay is
+  // found, so "other users can find your files" would contradict the
+  // Reachability card beside it.
   let sharingHint = $derived(
     publishedTotal === 0 && !sharingPublished
       ? m.ember_health_sharing_waiting_hint()
+      : reachability === 'waiting_buddy'
+        ? m.ember_health_sharing_waiting_relay_hint()
       : publishedInProgress && isConnected
         ? m.ember_health_sharing_publishing_hint({
             remaining: formatNumber(publishedTotal - publishedCount),
