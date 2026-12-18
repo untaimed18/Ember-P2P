@@ -168,6 +168,11 @@
   let treeFiles: LibraryRow[] = $state.raw([]);
   let aggregateStats = $state<TransferStats | null>(null);
   let scanning = $state(false);
+  /** Hashing may still be running though nothing on the page says so: one
+   *  folder pass reported done while another may still be going, or the
+   *  scan-status poll gave up after repeated failures. Rows waiting for a hash
+   *  are not called unreadable until a poll says no pass is in flight. */
+  let hashingUnconfirmed = $state(false);
   /** `[done, total]` while the background digest pass is running. Not part of
    *  `scanning`: every file it touches is already shared and searchable, so the
    *  Library is complete whether or not this is going. It is shown only so that
@@ -4329,6 +4334,7 @@
         if (!mounted) return;
         hashTopUp = topUp;
         scanPollFailures = 0;
+        if (!isScanning) hashingUnconfirmed = false;
         if (scanning && !isScanning) {
           scanning = false;
           hashProgress = null;
@@ -4343,6 +4349,10 @@
           scanning = false;
           hashProgress = null;
           scanPollFailures = 0;
+          // The banner comes down so it cannot be stranded, but hashing may
+          // well be going on: rows are not called unreadable until a poll
+          // answers again.
+          hashingUnconfirmed = true;
           console.warn('library: scan-status polling failed repeatedly; clearing scanning state');
         }
       } finally {
@@ -4395,6 +4405,12 @@
             if (event.payload.done) {
               hashProgress = null;
               scanning = false;
+              // One folder pass finishing is not hashing finishing: another may
+              // still be running, and its waiting rows read "Couldn't read"
+              // until its next progress event. Asking the backend now does not
+              // settle it either, as the pass that sent this still holds its
+              // own scan guard. The next poll does.
+              hashingUnconfirmed = true;
               refresh();
             } else {
               hashProgress = {
@@ -5754,7 +5770,7 @@
         onToggleCheck={toggleCheck}
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
-        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing}
+        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing && !hashingUnconfirmed}
       />
     {/if}
 

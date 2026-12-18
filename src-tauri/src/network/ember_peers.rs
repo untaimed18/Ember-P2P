@@ -522,6 +522,49 @@ impl std::fmt::Display for RendezvousAdvert {
     }
 }
 
+/// How one rendezvous lookup's adverts stood, for its summary line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RendezvousTally {
+    contact: usize,
+    no_udp_port: usize,
+    unroutable: usize,
+    no_noise_key: usize,
+    key_conflict: usize,
+    dialable_new: usize,
+    dialable_unanswered: usize,
+}
+
+impl RendezvousTally {
+    fn add(&mut self, status: RendezvousAdvert) {
+        match status {
+            RendezvousAdvert::Contact => self.contact += 1,
+            RendezvousAdvert::NoUdpPort => self.no_udp_port += 1,
+            RendezvousAdvert::Unroutable => self.unroutable += 1,
+            RendezvousAdvert::NoNoiseKey => self.no_noise_key += 1,
+            RendezvousAdvert::KeyConflict => self.key_conflict += 1,
+            RendezvousAdvert::Dialable { misses: 0 } => self.dialable_new += 1,
+            RendezvousAdvert::Dialable { .. } => self.dialable_unanswered += 1,
+        }
+    }
+}
+
+impl std::fmt::Display for RendezvousTally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} already contacts, {} dialable and not yet pinged, {} dialable with pings unanswered, \
+             {} with no UDP port, {} unroutable, {} with no Noise key, {} whose key differs from a live contact's",
+            self.contact,
+            self.dialable_new,
+            self.dialable_unanswered,
+            self.no_udp_port,
+            self.unroutable,
+            self.no_noise_key,
+            self.key_conflict,
+        )
+    }
+}
+
 /// One debug line per rendezvous advert, read once its lookup's keys are
 /// harvested, so the gap between listed peers and contacts can be read off a
 /// single run: never dialable, still unanswered, or a contact already. The
@@ -533,6 +576,7 @@ pub(super) fn note_rendezvous_adverts(
     established: &HashSet<(Ipv4Addr, u16)>,
 ) {
     let session = ember_verified_session_addrs(state);
+    let mut tally = RendezvousTally::default();
     for advert in peers {
         let status = rendezvous_advert_status(
             advert,
@@ -541,10 +585,19 @@ pub(super) fn note_rendezvous_adverts(
             &state.ember_noise_keys,
             &state.ember_kad_bridge_attempted,
         );
+        tally.add(status);
         debug!(
             "Ember rendezvous advert {}:{} (TCP {}): {status}",
             advert.ip, advert.udp_port, advert.tcp_port
         );
+    }
+    // The per-advert lines are debug, which a normal run does not log, so the
+    // question they answer (expired adverts, or reachable nodes failing to
+    // join?) went unanswered. One line per lookup carries the split, and
+    // "answered" is logged at info when a dialable one replies; the bridge's
+    // own lines follow each advert at debug.
+    if !peers.is_empty() {
+        info!("Ember rendezvous lookup listed {} peer(s): {tally}", peers.len());
     }
     state.ember_rendezvous_listed = peers
         .iter()

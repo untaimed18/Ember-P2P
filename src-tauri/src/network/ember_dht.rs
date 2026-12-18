@@ -2857,8 +2857,10 @@ pub(super) async fn handle_ember_dht_message(
         // way back.
         if let std::net::IpAddr::V4(v4) = from.ip() {
             state.ember_kad_bridge_attempted.remove(&(v4, from.port()));
+            // Info, beside the lookup's summary line: the two together say how
+            // many dialable adverts were reachable nodes, in a normal log.
             if state.ember_rendezvous_listed.remove(&(v4, from.port())) {
-                debug!("Ember rendezvous advert {from}: answered");
+                info!("Ember rendezvous advert {from}: answered");
             }
         }
         // And if this peer was a lead somebody named, that name has just been
@@ -3662,8 +3664,8 @@ mod lookup_rtt_tests {
         assert_eq!(table.budget(addr(), now), EMBER_SEARCH_QUERY_TIMEOUT);
     }
 
-    /// Answers past a cut-short deadline are never measured, so each cut doubles
-    /// the budget toward the fixed one, and an answer in time resets it.
+    /// A node that slows down keeps being stalled, so each stall doubles its
+    /// budget toward the fixed one, and the next answer resets it.
     #[test]
     fn a_node_that_slows_down_backs_off_to_the_fixed_budget() {
         let mut table = LookupRttTable::default();
