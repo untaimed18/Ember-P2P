@@ -763,6 +763,11 @@ pub struct IterativeSearch {
     next_request_id: u32,
     /// Request IDs we've sent mapped to what we asked for.
     pending_requests: HashMap<u32, PendingQuery>,
+    /// Outstanding requests past their node's own round-trip budget. Still
+    /// pending, so a late answer is taken and nothing is spent, but they give up
+    /// their concurrency slot (at most [`ALPHA`] of them) so the walk asks
+    /// someone else meanwhile. See [`Self::mark_stalled`].
+    stalled: HashSet<u32>,
     /// Nodes that reported records past the page they served, with the offset to
     /// resume at. Drained by [`Self::next_to_query`].
     page_queue: VecDeque<OwedPage>,
@@ -937,6 +942,7 @@ impl IterativeSearch {
             started_at: Instant::now(),
             complete: false,
             pending_requests: HashMap::new(),
+            stalled: HashSet::new(),
             page_queue: VecDeque::new(),
             parked_pages: VecDeque::new(),
             page_turn_owed: false,
@@ -1355,6 +1361,31 @@ impl IterativeSearch {
             .count()
     }
 
+    /// Stalled requests still awaiting an answer, as many as free a slot: no
+    /// more than [`ALPHA`], so a walk of slow nodes holds at most twice its
+    /// usual queries outstanding.
+    fn stalled_count(&self) -> usize {
+        self.stalled
+            .iter()
+            .filter(|id| self.pending_requests.contains_key(id))
+            .count()
+            .min(ALPHA)
+    }
+
+    /// A query has outlived its node's own round-trip budget, before the fixed
+    /// one. It stays pending: an answer still arriving is accepted, and only the
+    /// fixed deadline fails it, spends an attempt or holds it against the node.
+    /// But the walk stops waiting on it for its next query, the way a dead node
+    /// used to hold a slot for the full 5 seconds. Returns whether it was
+    /// outstanding.
+    pub fn mark_stalled(&mut self, request_id: u32) -> bool {
+        if !self.pending_requests.contains_key(&request_id) {
+            return false;
+        }
+        self.stalled.insert(request_id);
+        true
+    }
+
     /// Referral `FIND_NODE`s currently awaiting an answer.
     fn referrals_in_flight(&self) -> usize {
         self.pending_requests
@@ -1399,6 +1430,7 @@ impl IterativeSearch {
             .count()
             + self.pages_in_flight()
             + self.referrals_in_flight();
+        let in_flight = in_flight.saturating_sub(self.stalled_count());
 
         let can_send = ALPHA.saturating_sub(in_flight);
         if can_send == 0 {
@@ -1729,6 +1761,7 @@ impl IterativeSearch {
             }
             return ResponseOutcome::REFUSED;
         }
+        self.stalled.remove(&request_id);
         let (asked_start, asked_resume, asked_referral, asked_first) = expected
             .map(|p| (p.start_position, p.resume_after, p.referral, !p.is_follow_up()))
             .unwrap_or_default();
@@ -2276,6 +2309,7 @@ impl IterativeSearch {
             self.check_complete();
             return None;
         };
+        self.stalled.remove(&request_id);
         let node_id = pending.node;
         // A page follow-up that went unanswered leaves the node exactly as it
         // was: it has already answered this search at least once, so it is not a
@@ -4883,6 +4917,40 @@ mod tests {
     /// The timeout sweep charges the routing table only for the address and
     /// key it actually dialled, which is the shortlist's copy — possibly an
     /// address some other peer's `FOUND_NODE` paired with a real node's id.
+    /// A query past its node's round trips frees its slot for another node, at
+    /// most ALPHA of them, and its late answer is still taken.
+    #[test]
+    fn a_stalled_query_frees_its_slot_and_its_late_answer_still_counts() {
+        let target = make_id(0x01);
+        let mut rt = RoutingTable::new(make_id(0x00), false);
+        for id in 0x10..0x30u8 {
+            rt.add_contact(make_contact(id));
+        }
+        let mut sm = SearchManager::new();
+        let sid = sm.start_find_node(target, &rt).expect("slot");
+        let search = sm.get_mut(sid).unwrap();
+
+        let first = search.next_to_query();
+        assert_eq!(first.len(), ALPHA);
+        assert!(search.next_to_query().is_empty(), "every slot taken");
+
+        assert!(search.mark_stalled(first[0].request_id));
+        assert_eq!(search.next_to_query().len(), 1, "the stalled query's slot");
+
+        for query in &first[1..] {
+            search.mark_stalled(query.request_id);
+        }
+        let more = search.next_to_query();
+        for query in &more {
+            search.mark_stalled(query.request_id);
+        }
+        assert!(search.next_to_query().is_empty(), "no more than ALPHA slots are freed");
+
+        let late = search.process_unpaged(first[0].request_id, &first[0].contact.node_id, vec![], vec![]);
+        assert!(late.accepted, "a late answer is taken");
+        assert!(!search.mark_stalled(first[0].request_id), "answered: no longer outstanding");
+    }
+
     #[test]
     fn queried_contact_is_what_the_shortlist_dialled() {
         let target = make_id(0x01);

@@ -862,14 +862,15 @@ struct LookupRtt {
 /// How long each node's lookup queries are given, from its own round trips,
 /// instead of a fixed [`EMBER_SEARCH_QUERY_TIMEOUT`] for every node.
 ///
-/// A dead node used to hold a lookup the full 5 seconds even when the nodes
-/// around it answer in a few hundred milliseconds. Now a node that has answered
-/// [`LOOKUP_RTT_MIN_SAMPLES`] times gets its mean plus four deviations, never
-/// less than [`EMBER_LOOKUP_MIN_TIMEOUT`] and never more than the fixed budget,
-/// so no node waits longer than it did. Only answers that beat their deadline
-/// are measured, so a node that slowed down would keep being cut short and
-/// never be measured again; each cut doubles its budget toward the fixed one
-/// (Karn's backoff) until an answer arrives in time and resets it.
+/// A dead node used to hold a lookup's slot the full 5 seconds even when the
+/// nodes around it answer in a few hundred milliseconds. Now a node that has
+/// answered [`LOOKUP_RTT_MIN_SAMPLES`] times gets its mean plus four
+/// deviations, never less than [`EMBER_LOOKUP_MIN_TIMEOUT`] and never more than
+/// the fixed budget. Past it the query is stalled, not failed: the search asks
+/// another node in its place and still takes the answer until the fixed
+/// deadline, so a slow node loses nothing it would have had before. Each stall
+/// doubles the node's budget toward the fixed one (Karn's backoff) so it stops
+/// costing an extra query; an answer resets it, and a late one is measured too.
 #[derive(Debug, Default)]
 pub(super) struct LookupRttTable {
     by_addr: HashMap<std::net::SocketAddr, LookupRtt>,

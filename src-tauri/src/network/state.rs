@@ -1952,10 +1952,15 @@ pub(super) struct EmberSearchRequest {
     /// peer yet, and charging it the ordinary budget expired it before it had
     /// been asked anything — which on a cold table is every first contact.
     pub(super) deadline: std::time::Instant,
-    /// When it was sent: the start of its round trip, and of the fixed budget a
-    /// query cut short by its node's own budget is still judged against before
-    /// the node is held to account.
+    /// When it was sent: the start of its round trip.
     pub(super) sent_at: std::time::Instant,
+    /// When its node's own round trips say it should have answered, if that is
+    /// before `deadline`. Past it the query is stalled, not failed: the search
+    /// asks someone else meanwhile and still takes the answer until `deadline`.
+    /// See `ember_dht::LookupRttTable`.
+    pub(super) stall_at: Option<std::time::Instant>,
+    /// Whether the sweep has already stalled it.
+    pub(super) stalled: bool,
     /// Unix time the query was issued, so the sweep can tell whether the peer
     /// has been heard from since. Same rule as the liveness ping: a peer that
     /// answered something else while this query was outstanding is alive, and

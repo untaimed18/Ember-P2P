@@ -701,13 +701,17 @@ rest of its budget.
 query on a live session is given its node's smoothed round trip plus four mean
 deviations, as TCP's retransmit timer is (RFC 6298), once the node has answered
 three times; never less than 1.5 seconds (`EMBER_LOOKUP_MIN_TIMEOUT`, the sweep
-runs once a second) and never more than the fixed 5, so no node waits longer
-than before. Only answers that beat their deadline are measured, so a node cut
-short doubles its budget toward the 5 seconds each time (Karn's backoff) until
-an answer in time resets it. A query cut short moves the lookup on but is not
-held against the node unless the fixed 5 seconds have passed too, so a slow but
-working contact is not walked toward eviction. Queries behind a first contact's
-handshake keep the 12- and 6-second budgets: there is nothing to measure yet.
+runs once a second) and never more than the fixed 5. Past it the query is
+stalled, not failed (`IterativeSearch::mark_stalled`): it gives up its
+concurrency slot, at most ALPHA of them per search, so the walk asks another
+node in its place, but it stays pending until the fixed 5 seconds, so a late
+answer is still taken and measured. Only that fixed deadline fails a query,
+spends one of its two attempts or holds it against the node, exactly as before,
+so a slow node loses nothing it would have had. Each stall doubles the node's
+budget toward the 5 seconds (Karn's backoff), so a node that slowed down stops
+costing an extra query, and an answer resets it. Queries behind a first
+contact's handshake keep the 12- and 6-second budgets: there is nothing to
+measure yet.
 Built ahead of the reading it was waiting on, as it is safe either way: it
 changes nothing on the wire and cannot make a lookup wait longer.
 

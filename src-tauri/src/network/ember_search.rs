@@ -581,12 +581,15 @@ async fn drive_ember_search_once(socket: &UdpSocket, state: &mut NetworkState, s
         }
         batch_sent = batch_sent.saturating_add(1);
         let sent_at = std::time::Instant::now();
-        // A first contact behind a handshake has no round trips to go by.
         let budget = if behind_handshake {
             EMBER_SEARCH_QUEUED_QUERY_TIMEOUT
         } else {
-            state.ember_lookup_rtt.budget(contact.addr, sent_at)
+            EMBER_SEARCH_QUERY_TIMEOUT
         };
+        // A first contact behind a handshake has no round trips to go by.
+        let stall_after = (!behind_handshake)
+            .then(|| state.ember_lookup_rtt.budget(contact.addr, sent_at))
+            .filter(|own| *own < EMBER_SEARCH_QUERY_TIMEOUT);
         state.ember_dht_search_requests.insert(
             wire_req_id,
             EmberSearchRequest {
@@ -594,6 +597,8 @@ async fn drive_ember_search_once(socket: &UdpSocket, state: &mut NetworkState, s
                 per_search_req_id,
                 deadline: sent_at + budget,
                 sent_at,
+                stall_at: stall_after.map(|own| sent_at + own),
+                stalled: false,
                 sent_unix: chrono::Utc::now().timestamp(),
                 handshake_to: behind_handshake.then_some((contact.addr, contact.noise_pub)),
                 handshake_deadline: behind_handshake.then(|| sent_at + EMBER_SEARCH_HANDSHAKE_TIMEOUT),
