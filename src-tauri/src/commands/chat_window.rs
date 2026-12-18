@@ -135,7 +135,10 @@ pub async fn open_chat_window(
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
         // Ember handles Ctrl+/Ctrl−/Ctrl+0 itself (`interfaceScale.ts`), so the
         // size they set is the one it remembers.
-        .zoom_hotkeys_enabled(false);
+        .zoom_hotkeys_enabled(false)
+        // WebView2 otherwise offers past entries under text boxes, even ones
+        // marked autocomplete="off".
+        .general_autofill_enabled(false);
     builder = match restore {
         Some(b) => builder.inner_size(b.width, b.height).position(b.x, b.y),
         None => builder.inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT).center(),
