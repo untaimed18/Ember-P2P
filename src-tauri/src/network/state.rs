@@ -1453,6 +1453,9 @@ pub(super) struct NetworkState {
     /// `FOUND_NODE` can be routed to the right search and shortlist
     /// entry, and stale queries can be expired.
     pub(super) ember_dht_search_requests: HashMap<u32, EmberSearchRequest>,
+    /// Each node's lookup round trips, which set its queries' budgets; see
+    /// `ember_dht::LookupRttTable`.
+    pub(super) ember_lookup_rtt: super::ember_dht::LookupRttTable,
     /// Iterative-lookup waiters keyed by `search_id`. Resolved with the
     /// closest contacts that responded once the search converges (or
     /// with an empty set if it times out).
@@ -1949,6 +1952,10 @@ pub(super) struct EmberSearchRequest {
     /// peer yet, and charging it the ordinary budget expired it before it had
     /// been asked anything — which on a cold table is every first contact.
     pub(super) deadline: std::time::Instant,
+    /// When it was sent: the start of its round trip, and of the fixed budget a
+    /// query cut short by its node's own budget is still judged against before
+    /// the node is held to account.
+    pub(super) sent_at: std::time::Instant,
     /// Unix time the query was issued, so the sweep can tell whether the peer
     /// has been heard from since. Same rule as the liveness ping: a peer that
     /// answered something else while this query was outstanding is alive, and

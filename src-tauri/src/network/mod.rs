@@ -1373,6 +1373,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_dht_pending_finds: HashMap::new(),
         ember_search: ember::dht::search::SearchManager::new(),
         ember_dht_search_requests: HashMap::new(),
+        ember_lookup_rtt: Default::default(),
         ember_dht_pending_lookups: HashMap::new(),
         ember_dht_pending_value_lookups: HashMap::new(),
         ember_dht_value_lookup_responded: HashMap::new(),

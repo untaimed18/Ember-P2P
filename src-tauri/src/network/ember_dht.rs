@@ -826,6 +826,103 @@ pub(super) const EMBER_SEARCH_QUEUED_QUERY_TIMEOUT: std::time::Duration = std::t
 /// the handshake completes, the query keeps the rest of its budget.
 pub(super) const EMBER_SEARCH_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// Fold an answered lookup query into its node's round trips. Only a query sent
+/// on a live session: one that waited behind a handshake timed the handshake.
+fn note_lookup_answer(state: &mut NetworkState, req: &EmberSearchRequest) {
+    if req.handshake_to.is_none() {
+        let now = std::time::Instant::now();
+        state
+            .ember_lookup_rtt
+            .note_answer(req.sent_to, now.saturating_duration_since(req.sent_at), now);
+    }
+}
+
+/// The least a lookup query on a live session is given once its node's round
+/// trips are known. The sweep runs once a second, so a shorter budget would
+/// only be rounded up to the next tick.
+pub(super) const EMBER_LOOKUP_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Answers a node must have given before its own round trips set its budget.
+const LOOKUP_RTT_MIN_SAMPLES: u32 = 3;
+/// Nodes whose round trips are remembered. Far more than a routing table
+/// holds; past it, the one asked longest ago is forgotten.
+const LOOKUP_RTT_MAX_NODES: usize = 4096;
+
+/// One node's lookup round trips: a smoothed mean and mean deviation, as TCP
+/// keeps for its retransmit timer (RFC 6298), and a backoff that doubles each
+/// time a query is cut short by them.
+#[derive(Debug, Clone, Copy)]
+struct LookupRtt {
+    srtt_ms: f64,
+    rttvar_ms: f64,
+    samples: u32,
+    backoff: u32,
+    last_used: std::time::Instant,
+}
+
+/// How long each node's lookup queries are given, from its own round trips,
+/// instead of a fixed [`EMBER_SEARCH_QUERY_TIMEOUT`] for every node.
+///
+/// A dead node used to hold a lookup the full 5 seconds even when the nodes
+/// around it answer in a few hundred milliseconds. Now a node that has answered
+/// [`LOOKUP_RTT_MIN_SAMPLES`] times gets its mean plus four deviations, never
+/// less than [`EMBER_LOOKUP_MIN_TIMEOUT`] and never more than the fixed budget,
+/// so no node waits longer than it did. Only answers that beat their deadline
+/// are measured, so a node that slowed down would keep being cut short and
+/// never be measured again; each cut doubles its budget toward the fixed one
+/// (Karn's backoff) until an answer arrives in time and resets it.
+#[derive(Debug, Default)]
+pub(super) struct LookupRttTable {
+    by_addr: HashMap<std::net::SocketAddr, LookupRtt>,
+}
+
+impl LookupRttTable {
+    /// Fold in an answer that came `rtt` after its query was sent.
+    pub(super) fn note_answer(&mut self, addr: std::net::SocketAddr, rtt: std::time::Duration, now: std::time::Instant) {
+        let r = rtt.as_secs_f64() * 1000.0;
+        match self.by_addr.get_mut(&addr) {
+            Some(entry) => {
+                entry.rttvar_ms = 0.75 * entry.rttvar_ms + 0.25 * (entry.srtt_ms - r).abs();
+                entry.srtt_ms = 0.875 * entry.srtt_ms + 0.125 * r;
+                entry.samples = entry.samples.saturating_add(1);
+                entry.backoff = 1;
+                entry.last_used = now;
+            }
+            None => {
+                if self.by_addr.len() >= LOOKUP_RTT_MAX_NODES {
+                    if let Some(oldest) = self.by_addr.iter().min_by_key(|(_, e)| e.last_used).map(|(a, _)| *a) {
+                        self.by_addr.remove(&oldest);
+                    }
+                }
+                self.by_addr.insert(
+                    addr,
+                    LookupRtt { srtt_ms: r, rttvar_ms: r / 2.0, samples: 1, backoff: 1, last_used: now },
+                );
+            }
+        }
+    }
+
+    /// A query to `addr` was cut short by its own budget, before the fixed one.
+    pub(super) fn note_cut_short(&mut self, addr: std::net::SocketAddr) {
+        if let Some(entry) = self.by_addr.get_mut(&addr) {
+            entry.backoff = entry.backoff.saturating_mul(2).min(64);
+        }
+    }
+
+    /// The budget for a lookup query on a live session with `addr`.
+    pub(super) fn budget(&mut self, addr: std::net::SocketAddr, now: std::time::Instant) -> std::time::Duration {
+        let Some(entry) = self.by_addr.get_mut(&addr) else {
+            return EMBER_SEARCH_QUERY_TIMEOUT;
+        };
+        entry.last_used = now;
+        if entry.samples < LOOKUP_RTT_MIN_SAMPLES {
+            return EMBER_SEARCH_QUERY_TIMEOUT;
+        }
+        let ms = (entry.srtt_ms + 4.0 * entry.rttvar_ms) * f64::from(entry.backoff);
+        std::time::Duration::from_secs_f64((ms / 1000.0).max(0.0))
+            .clamp(EMBER_LOOKUP_MIN_TIMEOUT, EMBER_SEARCH_QUERY_TIMEOUT)
+    }
+}
+
 // ── DHT maintenance (slice 6) ──
 
 /// How often the maintenance loop runs (bucket refresh, liveness pings,
@@ -3321,7 +3418,9 @@ pub(super) async fn handle_ember_dht_message(
                 true
             };
             if consumed {
-                state.ember_dht_search_requests.remove(&rid);
+                if let Some(req) = state.ember_dht_search_requests.remove(&rid) {
+                    note_lookup_answer(state, &req);
+                }
                 drive_ember_search(socket, state, search_id).await;
             } else {
                 debug!(
@@ -3490,7 +3589,9 @@ pub(super) async fn handle_ember_dht_message(
                 true
             };
             if consumed {
-                state.ember_dht_search_requests.remove(&rid);
+                if let Some(req) = state.ember_dht_search_requests.remove(&rid) {
+                    note_lookup_answer(state, &req);
+                }
                 drive_ember_search(socket, state, search_id).await;
             } else {
                 debug!(
@@ -3521,5 +3622,81 @@ pub(super) async fn handle_ember_dht_message(
         if let Some(from_id) = inbound.sender_id {
             handle_inbound_channel_relay(socket, state, db, app_handle, body, from_id).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod lookup_rtt_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn addr() -> std::net::SocketAddr {
+        "203.0.113.20:4672".parse().unwrap()
+    }
+
+    /// A node is given the fixed budget until it has answered a few times,
+    /// then about what its own answers take, never below the floor.
+    #[test]
+    fn a_quick_node_is_given_what_its_answers_take() {
+        let mut table = LookupRttTable::default();
+        let now = Instant::now();
+        assert_eq!(table.budget(addr(), now), EMBER_SEARCH_QUERY_TIMEOUT, "unknown node");
+        table.note_answer(addr(), Duration::from_millis(200), now);
+        table.note_answer(addr(), Duration::from_millis(220), now);
+        assert_eq!(table.budget(addr(), now), EMBER_SEARCH_QUERY_TIMEOUT, "two answers are not enough");
+        for _ in 0..10 {
+            table.note_answer(addr(), Duration::from_millis(210), now);
+        }
+        assert_eq!(table.budget(addr(), now), EMBER_LOOKUP_MIN_TIMEOUT, "fast and steady: the floor");
+    }
+
+    /// No node is ever given longer than the fixed budget, however slow.
+    #[test]
+    fn a_slow_node_never_waits_longer_than_before() {
+        let mut table = LookupRttTable::default();
+        let now = Instant::now();
+        for ms in [3_000, 4_500, 2_500, 4_800] {
+            table.note_answer(addr(), Duration::from_millis(ms), now);
+        }
+        assert_eq!(table.budget(addr(), now), EMBER_SEARCH_QUERY_TIMEOUT);
+    }
+
+    /// Answers past a cut-short deadline are never measured, so each cut doubles
+    /// the budget toward the fixed one, and an answer in time resets it.
+    #[test]
+    fn a_node_that_slows_down_backs_off_to_the_fixed_budget() {
+        let mut table = LookupRttTable::default();
+        let now = Instant::now();
+        // A second a round trip: above the floor, so the backoff shows.
+        for _ in 0..5 {
+            table.note_answer(addr(), Duration::from_millis(1_000), now);
+        }
+        let quick = table.budget(addr(), now);
+        assert!(quick > EMBER_LOOKUP_MIN_TIMEOUT && quick < EMBER_SEARCH_QUERY_TIMEOUT);
+        table.note_cut_short(addr());
+        let backed_off = table.budget(addr(), now);
+        assert!(backed_off > quick);
+        for _ in 0..6 {
+            table.note_cut_short(addr());
+        }
+        assert_eq!(table.budget(addr(), now), EMBER_SEARCH_QUERY_TIMEOUT);
+        table.note_answer(addr(), Duration::from_millis(1_000), now);
+        assert!(table.budget(addr(), now) < EMBER_SEARCH_QUERY_TIMEOUT, "answered in time: reset");
+    }
+
+    /// The table stays bounded, forgetting the node asked longest ago.
+    #[test]
+    fn the_table_forgets_the_node_asked_longest_ago() {
+        let mut table = LookupRttTable::default();
+        let start = Instant::now();
+        for i in 0..LOOKUP_RTT_MAX_NODES {
+            let a = std::net::SocketAddr::from(([198, 51, (i / 256) as u8, (i % 256) as u8], 4672));
+            table.note_answer(a, Duration::from_millis(100), start + Duration::from_millis(i as u64 + 1));
+        }
+        let oldest = std::net::SocketAddr::from(([198, 51, 0, 0], 4672));
+        table.note_answer(addr(), Duration::from_millis(100), start + Duration::from_secs(60));
+        assert_eq!(table.by_addr.len(), LOOKUP_RTT_MAX_NODES);
+        assert!(!table.by_addr.contains_key(&oldest));
+        assert!(table.by_addr.contains_key(&addr()));
     }
 }

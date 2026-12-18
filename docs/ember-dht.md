@@ -696,10 +696,20 @@ unchanged. And a query queued behind a first contact's handshake fails at
 completed by then, rather than at 12; once it completes, the query keeps the
 rest of its budget.
 
-*Still open.* Per-peer timeouts from measured round-trip times instead of the
-fixed 5 and 12 seconds, so one slow node stops setting the pace. Pick it up if
-the overall lookup average on `/ember` stays well above "Keyword search avg.
-time" (`ember_dht_keyword_search_elapsed_ms_sum`) on 1.8.0.
+*Built in 1.8.7.* Per-peer timeouts from measured round trips
+(`ember_dht::LookupRttTable`), so one slow node stops setting the pace. A lookup
+query on a live session is given its node's smoothed round trip plus four mean
+deviations, as TCP's retransmit timer is (RFC 6298), once the node has answered
+three times; never less than 1.5 seconds (`EMBER_LOOKUP_MIN_TIMEOUT`, the sweep
+runs once a second) and never more than the fixed 5, so no node waits longer
+than before. Only answers that beat their deadline are measured, so a node cut
+short doubles its budget toward the 5 seconds each time (Karn's backoff) until
+an answer in time resets it. A query cut short moves the lookup on but is not
+held against the node unless the fixed 5 seconds have passed too, so a slow but
+working contact is not walked toward eviction. Queries behind a first contact's
+handshake keep the 12- and 6-second budgets: there is nothing to measure yet.
+Built ahead of the reading it was waiting on, as it is safe either way: it
+changes nothing on the wire and cannot make a lookup wait longer.
 
 **7d. Rendezvous adverts that never become contacts.**
 

@@ -118,12 +118,6 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 
 **Waiting on a number:**
 
-- **Per-peer lookup timeouts from measured round trips,** instead of the fixed
-  5 and 12 seconds. 1.8.0 lets source and presence lookups stop once the
-  closest nodes have answered, and gives up on a silent first contact after 6
-  seconds rather than 12; the 1.7.6 run averaged 20 seconds a lookup against
-  9.7 on 1.7.3. *When:* the overall lookup average on 1.8.0 still stays well
-  above "Keyword search avg. time".
 - **Hole punching through an introducer** (BitTorrent's BEP 55 on the DHT), so
   a node that says it is firewalled can be a routing contact. *When:*
   `ember_dht_contacts_reach_firewalled` reaches tens of percent of verified
@@ -216,6 +210,28 @@ replicated every record every interval, at about 75 a minute against stores
 of 80,000. A declined offer of a copy we hold now stamps it the same way. That
 makes faster replication unnecessary for now: the backlog should fall back to
 1.8.2's hundreds as storers update, which the "Republish backlog" row shows.
+
+*Live, December 15, 2026* (a friend's node, not the 266-file node of
+the runs above, sharing 6 files, all published; the Ember page after a run of a
+few days, about 39 nodes, 31 answering): no "waiting on a number" item has
+reached its mark. Rendezvous key load peaked at 3% (mark: 90). No answering
+contact reported being firewalled (mark: tens of percent). The address ceiling
+refused nothing and 27 frames were rate-limited. The lookup-timeout and
+keyword-indexing items cannot be judged from it: no keyword search ran, so
+"Keyword search avg. time" read "—", and no search compared both DHTs. (The
+lookup timeouts were built for 1.8.7 anyway, as they cannot make a lookup slower;
+see `ember-dht.md` item 7c.) Search lookups averaged 10.9 seconds (1.7.6: 20;
+1.7.3: 9.7), answered by 19 nodes.
+The store was 94% full (45.1 of 48 MB, 82,475 records under 14,224 keys) and
+refused 211,738 records as not closest, 118,001 as lapsed or dated ahead and
+21,994 over a publisher's share, against 120 of ours refused as not closest.
+Stores failed 243,276 of 2,664,558 (9.1%), so storing our library on 10 nodes
+stays off. The republish backlog read 2,484: well down from 1.8.3's 20,700 but
+not yet 1.8.2's hundreds. 3,305 contacts were evicted as silent, and 1,331 of
+9,696 liveness pings were answered. For the next reading: run a few keyword
+searches so the two timing rows can be compared, and keep the log, whose
+publish heartbeat has the unanswered split and "replication offered" that the
+page does not show.
 
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
