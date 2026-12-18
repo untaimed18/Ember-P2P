@@ -1394,6 +1394,87 @@ pub async fn move_files_to_category(
     })
 }
 
+/// Share the Library files filed under `category` as a download of it
+/// finishing now would be: not at all, with friends only, or with everyone. Each through the command the Library itself uses, so a file
+/// the user unshared or restricted one by one is changed too: that is what
+/// applying the choice means. Returns how many files changed.
+#[ember_macros::command]
+pub async fn apply_category_sharing(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    category: String,
+) -> Result<u32, String> {
+    use crate::types::{CATEGORY_SHARING_FRIENDS, CATEGORY_SHARING_OFF};
+    if category.is_empty() || category.len() > 256 {
+        return Err(coded("transfers_category_too_long", "Category name too long (max 256 bytes)"));
+    }
+    // As a download of the category finishing now would be shared: with
+    // "Share completed downloads" off, not at all, whatever the category says.
+    let choice = {
+        let config = state.config.read().await;
+        if config.settings.share_completed_downloads {
+            config.settings.download_category_sharing.get(&category).cloned()
+        } else {
+            Some(CATEGORY_SHARING_OFF.to_string())
+        }
+    };
+    let db = state.db.clone();
+    let filed = tokio::task::spawn_blocking(move || db.file_categories())
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("sharing_file_categories_failed", "Could not read the files' categories", e))?;
+    let paths: Vec<String> = {
+        let index = state.local_index.read().await;
+        let mut paths: Vec<String> = filed
+            .iter()
+            .filter(|(_, filed_under)| **filed_under == category)
+            .flat_map(|(hash, _)| {
+                let lower = index.paths_for_hash(hash);
+                if lower.is_empty() { index.paths_for_hash(&hash.to_ascii_uppercase()) } else { lower }
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    let mut changed = 0u32;
+    for batch in paths.chunks(MAX_BATCH_IDS) {
+        let batch = batch.to_vec();
+        changed += match choice.as_deref() {
+            Some(CATEGORY_SHARING_OFF) => batch_unshare(app.clone(), state.clone(), batch).await?,
+            // Restricted before shared, so no file is offered to everyone
+            // between the two, or left so if the restriction fails.
+            Some(CATEGORY_SHARING_FRIENDS) => {
+                let scoped = set_files_friends_only(app.clone(), state.clone(), batch.clone(), true).await?;
+                let shared = share_library_files(app.clone(), state.clone(), batch).await?;
+                shared.max(scoped)
+            }
+            _ => {
+                let scoped = set_files_friends_only(app.clone(), state.clone(), batch.clone(), false).await?;
+                let shared = share_library_files(app.clone(), state.clone(), batch).await?;
+                shared.max(scoped)
+            }
+        };
+    }
+    Ok(changed)
+}
+
+/// Whether each of `paths` is shared, for those the Library holds; the rest
+/// are left out. For the Transfers page, which offers to share or stop sharing
+/// finished downloads without reading the whole Library.
+#[ember_macros::command]
+pub async fn library_shared_states(
+    state: crate::host::State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<HashMap<String, bool>, String> {
+    check_path_batch(&paths, MAX_BATCH_IDS)?;
+    let index = state.local_index.read().await;
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| index.get_by_path(&path).map(|file| file.shared).map(|shared| (path, shared)))
+        .collect())
+}
+
 /// The download category each finished file was filed under, by lowercase
 /// file hash: set when a download finishes, when a finished download's
 /// category changes, and by [`move_files_to_category`].

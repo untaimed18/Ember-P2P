@@ -34,6 +34,7 @@
   } from '$lib/channelLanguages';
   import ChannelLanguagePicker from '$lib/components/ChannelLanguagePicker.svelte';
   import { setAppSettings, appSettings } from '$lib/stores/settings';
+  import { applyCategorySharing } from '$lib/api/sharing';
   import { transfers } from '$lib/stores/transfers';
   import { chatReopenAtLaunch } from '$lib/chatPopout';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
@@ -44,6 +45,7 @@
     isCategoryTaken,
     removeUserCategory,
     setCategoryFolder,
+    setCategorySharing,
   } from '$lib/categorySettings';
   import {
     channels as channelsStore,
@@ -120,6 +122,7 @@
   } from '$lib/bandwidthSchedule';
   import type {
     AppSettings,
+    CategorySharing,
     BandwidthScheduleRule,
     RuntimeStatus,
     SpamStats,
@@ -412,12 +415,14 @@
     if (!saved || !settings) return;
     settings.download_categories = saved.download_categories;
     settings.download_category_folders = saved.download_category_folders;
+    settings.download_category_sharing = saved.download_category_sharing;
     settings.settings_revision = saved.settings_revision;
     if (!originalSettings) return;
     try {
       const base = JSON.parse(originalSettings) as AppSettings;
       base.download_categories = saved.download_categories;
       base.download_category_folders = saved.download_category_folders;
+      base.download_category_sharing = saved.download_category_sharing;
       base.settings_revision = saved.settings_revision;
       originalSettings = JSON.stringify(base);
     } catch { /* malformed baseline; leave as-is */ }
@@ -441,6 +446,13 @@
   async function saveCategoryFolder(category: string, folder: string | null) {
     try {
       await setCategoryFolder(category, folder);
+    } finally {
+      foldCategorySettings();
+    }
+  }
+  async function saveCategorySharing(category: string, choice: CategorySharing | null) {
+    try {
+      await setCategorySharing(category, choice);
     } finally {
       foldCategorySettings();
     }
@@ -4077,6 +4089,18 @@
                 ariaDescribedby="auto-remove-hint"
               />
             </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="share-completed-label" for="share-completed-switch">{m.settings_share_completed()}</label>
+                <span class="hint" id="share-completed-hint">{m.settings_share_completed_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="share-completed-switch"
+                bind:checked={settings.share_completed_downloads}
+                ariaLabelledby="share-completed-label"
+                ariaDescribedby="share-completed-hint"
+              />
+            </div>
             <!-- Turning it on raises a native confirmation from the backend;
                  declining it leaves the save holding the Recycle Bin, which
                  the switch then shows again. emberd always deletes outright. -->
@@ -6325,6 +6349,10 @@
   onadd={addCategory}
   onremove={removeCategory}
   onfolder={saveCategoryFolder}
+  sharing={$appSettings?.download_category_sharing ?? {}}
+  shareCompleted={$appSettings?.share_completed_downloads ?? true}
+  onsharing={saveCategorySharing}
+  onapplysharing={applyCategorySharing}
 />
 
 <!--

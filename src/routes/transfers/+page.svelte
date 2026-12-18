@@ -9,7 +9,7 @@
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
   import { categoryDestinationLabel, categorySubdir } from '$lib/categoryFolders';
   import {
-    addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder,
+    addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder, setCategorySharing,
   } from '$lib/categorySettings';
   import { transfers, transfersLoaded, forgetTransfer, markDownloadRemoved, clearDownloadRemoved, holdDownloadRemoved, setLocalCategory, setLocalFileName, IDLE_STATUSES, effectiveUploadSpeed, resumableFailedDownloads } from '$lib/stores/transfers';
   import { removeToast, setToastMessage, toastsFor } from '$lib/stores/toast';
@@ -25,6 +25,7 @@
     getTransferSources, openFile, openTransferFileLocation, openDownloadsFolder, recoverArchive, startDownload,
     getUploadQueue, getKnownClients, getKnownClientCounts, getDownloadFileDetails,
   } from '$lib/api/transfers';
+  import { applyCategorySharing, batchUnshare, libraryShareStates, shareLibraryFiles } from '$lib/api/sharing';
   import { distinctLinks, findSources, parseEd2kLinks, formatEd2kLink, formatEd2kLinks } from '$lib/api/search';
   import { startRelatedSearch } from '$lib/relatedSearch';
   import { previewFile } from '$lib/api/preview';
@@ -3656,6 +3657,52 @@
   }
 
   function closeCtx() { ctxMenu = null; ctxSubs.open(null); }
+
+  // --- Sharing finished downloads ---
+  /** Whether each finished download the menu acts on is shared, by path, as
+   *  the Library has it; `null` until asked. A file the Library does not hold
+   *  (moved, deleted, or never shared) is absent, and offers neither item. */
+  let ctxShareStates = $state<Record<string, boolean> | null>(null);
+
+  /** The finished downloads of `list` whose file the Library can share. */
+  function shareablePaths(list: Transfer[]): string[] {
+    return list
+      .filter((t) => t.direction === 'download' && t.status === 'completed' && !!t.completed_path)
+      .map((t) => t.completed_path!);
+  }
+
+  // Once per menu opened: the rows behind it are rebuilt on every progress
+  // update, and asking again each time blanked the items under the pointer.
+  $effect(() => {
+    const menu = ctxMenu;
+    ctxShareStates = null;
+    if (!menu || menu.section === 'upload') return;
+    const paths = untrack(() => shareablePaths(ctxTargets.length > 1 ? ctxTargets : [menu.transfer]));
+    if (paths.length === 0) return;
+    let current = true;
+    libraryShareStates(paths)
+      .then((states) => { if (current) ctxShareStates = states; })
+      .catch((e) => console.warn('transfers: could not read share states', e));
+    return () => { current = false; };
+  });
+
+  async function setFinishedShared(paths: string[], share: boolean, names: Map<string, string>) {
+    closeCtx();
+    try {
+      const count = share ? await shareLibraryFiles(paths) : await batchUnshare(paths);
+      if (count === 0) return;
+      const name = paths.length === 1 ? names.get(paths[0]) : undefined;
+      toastSuccess(
+        name !== undefined
+          ? (share ? m.library_shared_named({ name }) : m.library_unshared_named({ name }))
+          : share
+            ? plural(count, { one: () => m.library_shared_one({ count: formatNumber(count) }), oneShowsCount: true, other: () => m.library_shared_other({ count: formatNumber(count) }) })
+            : plural(count, { one: () => m.library_unshared_one({ count: formatNumber(count) }), oneShowsCount: true, other: () => m.library_unshared_other({ count: formatNumber(count) }) }),
+      );
+    } catch (e: unknown) {
+      toastError(translateError(e, m.transfers_operation_failed()));
+    }
+  }
   function closeKnownCtx() { knownCtxMenu = null; }
   function closeColumnMenu() { columnMenu = null; }
   function closePaneCtx() { paneCtxMenu = null; }
@@ -6038,6 +6085,10 @@
   onadd={addCategory}
   onremove={removeCategory}
   onfolder={setCategoryFolder}
+  sharing={$appSettings?.download_category_sharing ?? {}}
+  shareCompleted={$appSettings?.share_completed_downloads ?? true}
+  onsharing={setCategorySharing}
+  onapplysharing={applyCategorySharing}
 />
 
 {#if transferError}
@@ -7666,6 +7717,28 @@
 
 <!-- `current` is the category the rows share ('None' for none), or null when
      they differ. The choice goes to every row `categoryTargets(t)` names. -->
+{#snippet shareItems(list: Transfer[])}
+  <!-- Sharing is the Library's, by file; offered here for downloads that just
+       finished, once the Library has said which of them are shared. -->
+  {@const paths = shareablePaths(list)}
+  {#if paths.length > 0 && ctxShareStates}
+    {@const states = ctxShareStates}
+    {@const shared = paths.filter((p) => states[p] === true)}
+    {@const unshared = paths.filter((p) => states[p] === false)}
+    {@const names = new Map(list.filter((t) => t.completed_path).map((t) => [t.completed_path!, t.file_name]))}
+    {#if shared.length > 0}
+      <button class="ctx-item" role="menuitem" onclick={() => void setFinishedShared(shared, false, names)}>
+        {paths.length > 1 ? m.library_ctx_unshare_count({ count: formatNumber(shared.length) }) : m.library_unshare_file_title()}
+      </button>
+    {/if}
+    {#if unshared.length > 0}
+      <button class="ctx-item" role="menuitem" onclick={() => void setFinishedShared(unshared, true, names)}>
+        {paths.length > 1 ? m.library_ctx_share_count({ count: formatNumber(unshared.length) }) : m.library_share_file_title()}
+      </button>
+    {/if}
+  {/if}
+{/snippet}
+
 {#snippet categorySubmenu(t: Transfer, current: string | null)}
   <div
     class="ctx-submenu-wrap"
@@ -7860,6 +7933,7 @@
         <div class="ctx-sep" role="separator"></div>
       {/if}
       {@render categorySubmenu(ctxTransfer, sharedValue(ctxTargets, (x) => x.category || 'None') ?? null)}
+      {@render shareItems(ctxTargets)}
       <div class="ctx-sep" role="separator"></div>
       <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link')}>{m.transfers_copy_links_btn()}</button>
       <button
@@ -7999,6 +8073,7 @@
       {#if ctxTransfer.status === 'completed'}
         {@render categorySubmenu(ctxTransfer, ctxTransfer.category || 'None')}
       {/if}
+      {@render shareItems([ctxTransfer])}
       <div class="ctx-sep" role="separator"></div>
       <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link')}>{m.transfers_ctx_copy_link()}</button>
       <button

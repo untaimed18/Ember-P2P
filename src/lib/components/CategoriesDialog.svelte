@@ -19,6 +19,7 @@
   import { FILE_TYPE_FILTERS, type FileTypeKey } from '$lib/fileTypes';
   import IconX from '$lib/components/IconX.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
+  import type { CategorySharing } from '$lib/types';
 
   /** The backend's limits, so what the box accepts is what is kept. */
   const CATEGORY_MAX_CHARS = 40;
@@ -42,6 +43,10 @@
     onadd,
     onremove,
     onfolder,
+    sharing = {},
+    shareCompleted = true,
+    onsharing,
+    onapplysharing,
   }: {
     open?: boolean;
     categories: string[];
@@ -61,7 +66,20 @@
     onremove: (name: string) => Promise<void>;
     /** Set a category's folder; `null` finishes its downloads in Downloads itself. */
     onfolder: (category: string, folder: string | null) => Promise<void>;
+    /** How each category's finished downloads are shared, as saved. */
+    sharing?: Record<string, CategorySharing>;
+    /** Settings → Share completed downloads: off, no category shares them. */
+    shareCompleted?: boolean;
+    /** Set how a category's finished downloads are shared; `null` is with
+     *  everyone. */
+    onsharing?: (category: string, choice: CategorySharing | null) => Promise<void>;
+    /** Share the files already filed under a category as its choice says;
+     *  resolves with how many changed. */
+    onapplysharing?: (category: string) => Promise<number>;
   } = $props();
+
+  /** What applying a category's choice to its files did, by category. */
+  let applied = $state<Record<string, string>>({});
 
   const instanceId = Math.random().toString(36).slice(2, 10);
   let name = $state('');
@@ -123,6 +141,7 @@
     busy = false;
     drafts = {};
     saved = {};
+    applied = {};
     confirmingRemove = null;
     query = '';
     // Read once: the list changing while the dialog is open must not reset it.
@@ -287,6 +306,44 @@
     drafts[category] = '';
     await saveFolder(category);
     field?.focus();
+  }
+
+  async function saveSharing(category: string, field: HTMLSelectElement) {
+    if (!onsharing) return;
+    const value = field.value;
+    const choice: CategorySharing | null = value === 'friends' || value === 'off' ? value : null;
+    const before = sharing[category] ?? null;
+    if (choice === before) return;
+    error = null;
+    busy = true;
+    try {
+      await onsharing(category, choice);
+    } catch (e: unknown) {
+      error = translateError(e, m.transfers_operation_failed());
+      // Not saved: show what still holds.
+      field.value = before ?? 'everyone';
+    }
+    busy = false;
+  }
+
+  async function applySharing(category: string) {
+    if (!onapplysharing || busy) return;
+    error = null;
+    busy = true;
+    delete applied[category];
+    try {
+      const count = await onapplysharing(category);
+      applied[category] = count === 0
+        ? m.transfers_categories_sharing_applied_none()
+        : plural(count, {
+            one: () => m.transfers_categories_sharing_applied_one({ count: formatNumber(count) }),
+            oneShowsCount: true,
+            other: () => m.transfers_categories_sharing_applied_other({ count: formatNumber(count) }),
+          });
+    } catch (e: unknown) {
+      error = translateError(e, m.transfers_operation_failed());
+    }
+    busy = false;
   }
 
   /** The folder named after a category, as shown in the user's language, for
@@ -575,6 +632,40 @@
       </button>
     {/if}
   </div>
+
+  {#if onsharing}
+    {@const choice = sharing[category] ?? 'everyone'}
+    <div class="cat-field">
+      <label class="cat-field-label" for="categories-sharing-{instanceId}">{m.transfers_categories_sharing_label()}</label>
+      <select
+        id="categories-sharing-{instanceId}"
+        class="cat-sharing"
+        value={choice}
+        disabled={busy}
+        aria-describedby="categories-sharing-hint-{instanceId}"
+        onchange={(e) => void saveSharing(category, e.currentTarget)}
+      >
+        <option value="everyone">{m.transfers_categories_sharing_everyone()}</option>
+        <option value="friends">{m.transfers_categories_sharing_friends()}</option>
+        <option value="off">{m.transfers_categories_sharing_off()}</option>
+      </select>
+      <p class="cat-folder-preview" id="categories-sharing-hint-{instanceId}">
+        {shareCompleted || choice === 'off' ? m.transfers_categories_sharing_hint() : m.transfers_categories_sharing_hint_off()}
+      </p>
+      {#if onapplysharing}
+        <div class="cat-apply">
+          <button
+            type="button"
+            class="secondary"
+            disabled={busy}
+            title={m.transfers_categories_sharing_apply_title()}
+            onclick={() => void applySharing(category)}
+          >{m.transfers_categories_sharing_apply()}</button>
+          <span class="cat-apply-result" aria-live="polite">{applied[category] ?? ''}</span>
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   <p class="cat-footnote">
     <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
@@ -1226,6 +1317,21 @@
     gap: 4px;
     font-size: var(--font-size-xs);
     font-weight: 500;
+    color: var(--success);
+  }
+  .cat-sharing {
+    align-self: flex-start;
+    min-width: 16rem;
+    max-width: 100%;
+  }
+  .cat-apply {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .cat-apply-result {
+    font-size: var(--font-size-sm);
     color: var(--success);
   }
   .cat-folder-preview {

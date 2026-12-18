@@ -5301,6 +5301,10 @@
           </button>
         {/if}
       </div>
+      <!-- Floats over what is below rather than taking a line: shown on focus
+           and gone on blur, a line in the flow moved the results under the
+           pointer as it went to click one. -->
+      <p id="filter-text-help" class="filter-help" hidden={!filterTextFocused}>{filterHelpParts[0]}<code>-</code>{filterHelpParts[1]}</p>
     </div>
 
     <div class="filter-group">
@@ -5493,7 +5497,6 @@
     {/if}
   {/if}
 
-  <p id="filter-text-help" class="filter-help" hidden={!filterTextFocused}>{filterHelpParts[0]}<code>-</code>{filterHelpParts[1]}</p>
 </div>
 
 <div class="page-content results-scroll" bind:this={resultsScrollEl} use:passiveScroll={onResultsScroll}>
@@ -6811,6 +6814,7 @@
   }
 
   .filter-text-group {
+    position: relative;
     min-width: 260px;
     max-width: 620px;
     flex: 1 1 360px;
@@ -6949,9 +6953,20 @@
   }
 
   .filter-help {
-    margin-top: 4px;
+    position: absolute;
+    top: calc(100% + 4px);
+    inset-inline-start: 0;
+    z-index: 20;
+    max-width: 100%;
+    margin: 0;
+    padding: 5px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-md);
     font-size: var(--font-size-xs);
     color: var(--text-muted);
+    pointer-events: none;
   }
 
   .filter-error {

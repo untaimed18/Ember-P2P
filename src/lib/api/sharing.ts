@@ -385,6 +385,17 @@ export async function getFileCategories(): Promise<Record<string, string>> {
   return invoke('get_file_categories');
 }
 
+/** Share the Library files filed under `category` as its sharing choice says
+ *  now. Resolves with how many files changed. */
+export async function applyCategorySharing(category: string): Promise<number> {
+  return invoke('apply_category_sharing', { category });
+}
+
+/** Whether each of `paths` is shared, by path, for those in the Library. */
+export async function libraryShareStates(paths: string[]): Promise<Record<string, boolean>> {
+  return invoke('library_shared_states', { paths });
+}
+
 /** Take a deleted category off every file filed under it. */
 export async function forgetFileCategory(category: string): Promise<void> {
   return invoke('forget_file_category', { category });

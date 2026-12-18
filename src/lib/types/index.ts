@@ -952,6 +952,10 @@ export interface FriendOverrides {
   disappear_secs?: number;
 }
 
+/** How a download category's finished downloads are shared, besides with
+ *  everyone: mutual friends only, or not at all. */
+export type CategorySharing = 'friends' | 'off';
+
 export interface AppSettings {
   nickname: string;
   /** Add Ember's website after `nickname` where eMule clients and eD2K
@@ -1010,6 +1014,9 @@ export interface AppSettings {
   /** Each category's folder inside Downloads, `/`-separated; a category with
    *  no entry finishes in Downloads itself. */
   download_category_folders?: Record<string, string>;
+  /** How each category's finished downloads are shared: `friends` or `off`;
+   *  a category not listed is shared like any other download. */
+  download_category_sharing?: Record<string, CategorySharing>;
   block_private_ips: boolean;
   filter_servers_by_ip: boolean;
   add_servers_from_server: boolean;
@@ -1030,6 +1037,9 @@ export interface AppSettings {
    *  `$lib/openTransfers`. */
   open_transfers_on_download: boolean;
   remove_finished_downloads: boolean;
+  /** Share each download as it finishes. Parts of running downloads are
+   *  shared either way. */
+  share_completed_downloads: boolean;
   /** Globally prioritize first/last part of every download for faster preview. */
   preview_priority_all: boolean;
   /** Download from the HTTP/HTTPS mirrors (`s=`) an ed2k link names. On by

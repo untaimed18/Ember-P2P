@@ -236,6 +236,16 @@ fn drop_refuted_remote_ember_pin(
 /// something they restricted must not republish it, and a friend's restriction
 /// must not take back something they already share openly. Only new content
 /// inherits the friend's restriction (still shared, but only with friends).
+/// How a download in `category` is shared when it finishes: whether at all,
+/// and whether only with mutual friends.
+fn completed_download_sharing(settings: &AppSettings, category: &str) -> (bool, bool) {
+    let choice = settings.download_category_sharing.get(category).map(String::as_str);
+    (
+        settings.share_completed_downloads && choice != Some(crate::types::CATEGORY_SHARING_OFF),
+        choice == Some(crate::types::CATEGORY_SHARING_FRIENDS),
+    )
+}
+
 fn completed_download_friends_only(
     from_restricting_friend: bool,
     existing_record: Option<bool>,
@@ -520,9 +530,10 @@ pub(in crate::network) async fn on_download_event(
                 t.total_size,
                 t.transferred,
                 t.friends_only,
+                t.category.clone(),
             ))
         };
-        if let Some((peer_id, file_hash, file_name, file_size, _transferred, from_restricting_friend)) =
+        if let Some((peer_id, file_hash, file_name, file_size, _transferred, from_restricting_friend, category)) =
             completed_snapshot
         {
             if let Some((ip_str, port_str)) = peer_id.split_once(':') {
@@ -594,6 +605,42 @@ pub(in crate::network) async fn on_download_event(
                     fh.copy_from_slice(&hash_bytes);
                     use crate::storage::known_files::KnownFileRecord;
                     let existing = known_files.find_by_hash(&fh).cloned();
+                    // Only for content not already known: how the user shares a
+                    // file they already have, from wherever it is, stands, and a
+                    // category must not take back or narrow it by hash.
+                    let (share_completed, category_friends_only) = if existing.is_none() {
+                        completed_download_sharing(settings, &category)
+                    } else {
+                        (true, false)
+                    };
+                    // Recorded in the share intent before the file is indexed
+                    // or published, as the user's own choice: a scan finding
+                    // the file afterwards, or a catalog lost later, must not
+                    // offer what the settings kept back. Off the loop: these
+                    // are fsync'd writes.
+                    if !share_completed || category_friends_only {
+                        let recorded = tokio::task::spawn_blocking(move || {
+                            if !share_completed {
+                                crate::storage::share_intent::set_explicit_batch_from(
+                                    &[(fh, false)],
+                                    crate::storage::share_intent::UnshareOrigin::User,
+                                )?;
+                            }
+                            if category_friends_only {
+                                crate::storage::share_intent::set_friends_only_batch(&[(fh, true)])?;
+                            }
+                            Ok::<_, std::io::Error>(())
+                        })
+                        .await;
+                        if !matches!(recorded, Ok(Ok(()))) {
+                            warn!("Could not record how finished download {transfer_id} is shared; known.met still holds it");
+                        }
+                    }
+                    let completed_shared = share_completed
+                        && crate::storage::share_intent::effective_shared(
+                            &fh,
+                            existing.as_ref().map(|record| record.is_shared).unwrap_or(true),
+                        );
                     // What the completion arrived without, recomputed
                     // below in one read of the finished file.
                     let mut recompute_parts = false;
@@ -701,17 +748,12 @@ pub(in crate::network) async fn on_download_event(
                             .as_ref()
                             .map(|record| record.last_shared)
                             .unwrap_or(0),
-                        is_shared: crate::storage::share_intent::effective_shared(
-                            &fh,
-                            existing
-                                .as_ref()
-                                .map(|record| record.is_shared)
-                                .unwrap_or(true),
-                        ),
-                        friends_only: completed_download_friends_only(
-                            from_restricting_friend,
-                            existing.as_ref().map(|record| record.friends_only),
-                        ),
+                        is_shared: completed_shared,
+                        friends_only: category_friends_only
+                            || completed_download_friends_only(
+                                from_restricting_friend,
+                                existing.as_ref().map(|record| record.friends_only),
+                            ),
                         complete_sources: existing
                             .as_ref()
                             .map(|record| record.complete_sources)
@@ -834,6 +876,13 @@ pub(in crate::network) async fn on_download_event(
                     });
                     let completed_friends_only = record.friends_only;
                     known_files.add_or_update(record.clone());
+                    // Kept back by the settings: saved soon as a restriction
+                    // is, so a crash before the periodic save cannot leave a
+                    // file with no record and no denial, which the next scan
+                    // would share.
+                    if !completed_shared {
+                        state.known_met_save_soon = true;
+                    }
                     if completed_friends_only {
                         sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
                         // Saved now, as `SetFilesFriendsOnly` does, rather than
@@ -895,13 +944,7 @@ pub(in crate::network) async fn on_download_event(
                             .map(|record| record.complete_sources)
                             .unwrap_or(0),
                         folder,
-                        shared: crate::storage::share_intent::effective_shared(
-                            &fh,
-                            existing
-                                .as_ref()
-                                .map(|record| record.is_shared)
-                                .unwrap_or(true),
-                        ),
+                        shared: completed_shared,
                         friends_only: completed_friends_only,
                         shared_kad: false,
                         shared_ed2k: false,
@@ -948,6 +991,10 @@ pub(in crate::network) async fn on_download_event(
                                 index.add_file(row);
                             }
                         }
+                        // The same for a download the settings keep unshared.
+                        if !completed_shared {
+                            index.set_shared_by_paths(std::slice::from_ref(&shared_file.path), false);
+                        }
                         index
                             .get_by_path(&shared_file.path)
                             .cloned()
@@ -973,6 +1020,27 @@ pub(in crate::network) async fn on_download_event(
                             &state.ember_published_sources,
                         );
                         let _ = crate::commands::sharing::store_file_snapshot(shared_files, snap, ticket).await;
+                    }
+
+                    // A running download is advertised as a partial source on
+                    // KAD, Ember and the server whatever its category. Kept
+                    // back from the open network now it is done, those go, as
+                    // they do for any file unshared or restricted to friends.
+                    if !completed_shared || completed_friends_only {
+                        let kad_id = md4_bytes_to_kad_id(&fh);
+                        state.publish_manager.remove_file(&kad_id);
+                        state.source_publish_acks.remove(&kad_id);
+                        crate::network::ember_publishing::retract_ember_publish(
+                            state,
+                            known_files,
+                            &HashSet::from([fh]),
+                        );
+                        source_manager.write().await.remove_file(&fh);
+                        state.ember_payload_dirty = true;
+                        state.offered_ed2k_hashes.remove(&fh);
+                        if state.server_connected {
+                            state.request_offer_files = true;
+                        }
                     }
 
                     if kad_may_advertise_complete(
@@ -2152,6 +2220,21 @@ mod friends_only_completion_tests {
         assert!(completed_download_friends_only(true, Some(true)));
         assert!(!completed_download_friends_only(false, Some(false)));
         assert!(!completed_download_friends_only(false, None));
+    }
+
+    #[test]
+    fn a_finished_download_is_shared_as_the_settings_and_its_category_say() {
+        let mut settings = AppSettings::default();
+        settings.download_category_sharing.insert("Private".into(), "off".into());
+        settings.download_category_sharing.insert("Family".into(), "friends".into());
+        assert_eq!(completed_download_sharing(&settings, ""), (true, false));
+        assert_eq!(completed_download_sharing(&settings, "Video"), (true, false));
+        assert_eq!(completed_download_sharing(&settings, "Family"), (true, true));
+        assert_eq!(completed_download_sharing(&settings, "Private"), (false, false));
+
+        settings.share_completed_downloads = false;
+        assert_eq!(completed_download_sharing(&settings, "Video"), (false, false));
+        assert!(!completed_download_sharing(&settings, "Family").0, "the switch keeps every category back");
     }
 }
 

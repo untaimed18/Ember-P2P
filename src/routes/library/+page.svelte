@@ -32,6 +32,7 @@
     getFileMediaMetadata,
     moveFilesToCategory,
     getFileCategories,
+    applyCategorySharing,
     renameLibraryFile,
     tagLibraryFiles,
     restoreLibraryFileNames,
@@ -48,6 +49,7 @@
     isCategoryTaken,
     removeUserCategory,
     setCategoryFolder,
+    setCategorySharing,
   } from '$lib/categorySettings';
   import { transfers } from '$lib/stores/transfers';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
@@ -4677,6 +4679,14 @@
     await refresh();
   }}
   onfolder={setCategoryFolder}
+  sharing={$appSettings?.download_category_sharing ?? {}}
+  shareCompleted={$appSettings?.share_completed_downloads ?? true}
+  onsharing={setCategorySharing}
+  onapplysharing={async (category) => {
+    const count = await applyCategorySharing(category);
+    if (count > 0) await refresh();
+    return count;
+  }}
 />
 
 <ConfirmDialog

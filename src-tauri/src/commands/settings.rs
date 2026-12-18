@@ -905,6 +905,25 @@ fn normalize_download_category_folders(
         .collect()
 }
 
+/// The category sharing choices kept: one per category that exists, as for
+/// the folders, and only the choices there are. Removing a category drops its
+/// choice with it.
+fn normalize_download_category_sharing(
+    sharing: &std::collections::BTreeMap<String, String>,
+    categories: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    use crate::types::{CATEGORY_SHARING_FRIENDS, CATEGORY_SHARING_OFF};
+    sharing
+        .iter()
+        .filter(|(category, _)| {
+            (BUILTIN_DOWNLOAD_CATEGORIES.contains(&category.as_str()) && category.as_str() != "None")
+                || categories.iter().any(|name| name == *category)
+        })
+        .filter(|(_, choice)| choice.as_str() == CATEGORY_SHARING_FRIENDS || choice.as_str() == CATEGORY_SHARING_OFF)
+        .map(|(category, choice)| (category.clone(), choice.clone()))
+        .collect()
+}
+
 fn clamp_assign<T: Ord + Copy>(value: &mut T, min: T, max: T) -> bool {
     let clamped = (*value).clamp(min, max);
     if clamped != *value {
@@ -1084,6 +1103,14 @@ pub(crate) fn soft_repair_settings(settings: &mut AppSettings) -> bool {
     );
     if category_folders != settings.download_category_folders {
         settings.download_category_folders = category_folders;
+        changed = true;
+    }
+    let category_sharing = normalize_download_category_sharing(
+        &settings.download_category_sharing,
+        &settings.download_categories,
+    );
+    if category_sharing != settings.download_category_sharing {
+        settings.download_category_sharing = category_sharing;
         changed = true;
     }
 
@@ -1762,6 +1789,10 @@ pub async fn update_settings(
     settings.download_categories = normalize_download_categories(&settings.download_categories);
     settings.download_category_folders = normalize_download_category_folders(
         &settings.download_category_folders,
+        &settings.download_categories,
+    );
+    settings.download_category_sharing = normalize_download_category_sharing(
+        &settings.download_category_sharing,
         &settings.download_categories,
     );
     // Not exposed in Settings UI — always keep friend sessions encrypted.
@@ -4871,6 +4902,42 @@ mod tests {
             settings.download_category_folders.keys().collect::<Vec<_>>(),
             vec!["Video"],
             "the removed category's folder goes with it"
+        );
+    }
+
+    /// A sharing choice belongs to a category that exists and is one of the
+    /// choices there are.
+    #[test]
+    fn category_sharing_follows_the_categories_and_is_cleaned() {
+        let mut settings = AppSettings {
+            download_categories: vec!["TV Series".into()],
+            ..AppSettings::default()
+        };
+        assert!(settings.share_completed_downloads, "shared by default, as eMule does");
+        for (category, choice) in [
+            ("TV Series", "friends"),
+            ("Video", "off"),
+            ("Audio", "everyone"),
+            ("None", "off"),
+            ("Gone", "off"),
+        ] {
+            settings.download_category_sharing.insert(category.into(), choice.into());
+        }
+        assert!(soft_repair_settings(&mut settings));
+        let kept: Vec<(&str, &str)> = settings
+            .download_category_sharing
+            .iter()
+            .map(|(c, s)| (c.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(kept, vec![("TV Series", "friends"), ("Video", "off")]);
+        assert!(!soft_repair_settings(&mut settings), "a clean map is left alone");
+
+        settings.download_categories.clear();
+        assert!(soft_repair_settings(&mut settings));
+        assert_eq!(
+            settings.download_category_sharing.keys().collect::<Vec<_>>(),
+            vec!["Video"],
+            "the removed category's choice goes with it"
         );
     }
 
