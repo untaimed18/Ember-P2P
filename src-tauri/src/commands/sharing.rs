@@ -1380,6 +1380,11 @@ pub async fn move_files_to_category(
         recategorized +=
             crate::commands::transfers::follow_moved_finished_downloads(&state, &stayed, &category).await;
     }
+    crate::commands::transfers::save_file_categories(
+        &state,
+        moves.iter().chain(&stayed).map(|mv| (mv.hash.clone(), category.clone())).collect(),
+    )
+    .await;
     Ok(CategoryMoveReport {
         moved: u32::try_from(moves.len()).unwrap_or(u32::MAX),
         unchanged: u32::try_from(stayed.len()).unwrap_or(u32::MAX),
@@ -1387,6 +1392,47 @@ pub async fn move_files_to_category(
         failed,
         warnings,
     })
+}
+
+/// The download category each finished file was filed under, by lowercase
+/// file hash: set when a download finishes, when a finished download's
+/// category changes, and by [`move_files_to_category`].
+#[ember_macros::command]
+pub async fn get_file_categories(
+    state: crate::host::State<'_, AppState>,
+) -> Result<HashMap<String, String>, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.file_categories())
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("sharing_file_categories_failed", "Could not read the files' categories", e))
+}
+
+/// Take a deleted category off every file filed under it, as it is taken off
+/// the downloads in the transfer list.
+#[ember_macros::command]
+pub async fn forget_file_category(
+    state: crate::host::State<'_, AppState>,
+    category: String,
+) -> Result<(), String> {
+    if category.len() > 256 {
+        return Err(coded(
+            "transfers_category_too_long",
+            "Category name too long (max 256 bytes)",
+        ));
+    }
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.forget_file_category(&category))
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?
+        .map_err(|e| {
+            coded_ctx(
+                "sharing_file_category_forget_failed",
+                "Could not take the category off the Library's files",
+                e,
+            )
+        })?;
+    Ok(())
 }
 
 /// `name` if it is already a valid file name. One that would have to be

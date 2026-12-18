@@ -3703,6 +3703,8 @@ impl Database {
         // Key links for Ember-stream credit, also outside the chain: a table
         // 1.7.5 never names, so its backups and downgrades are untouched.
         Self::ensure_credit_key_links_locked(&conn)?;
+        // Finished files' download categories, for the same reason.
+        Self::ensure_file_categories_locked(&conn)?;
         // Finish a v23 encryption pass that was deferred because chat was
         // locked at the time. The version is already 23 or later, so the
         // migration itself will never run again — without this the history
@@ -6031,6 +6033,66 @@ impl Database {
             params![category, transfer_id],
         )?;
         Ok(())
+    }
+
+    /// The download category each finished file was filed under, by file
+    /// hash, which the Library shows after the transfer list has forgotten
+    /// the download. A table outside the numbered migrations, so older builds
+    /// still open the database and never read it.
+    fn ensure_file_categories_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS file_categories (
+                file_hash TEXT NOT NULL PRIMARY KEY,
+                category TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// File each hash under its category. An empty category, or `None`, is
+    /// kept as `''`: a file the user took out of every category, which the
+    /// Library must not file again by the folder it is still in.
+    pub fn set_file_categories(&self, entries: &[(String, String)]) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        for (hash, category) in entries {
+            let hash = hash.trim().to_ascii_lowercase();
+            if hash.is_empty() {
+                continue;
+            }
+            let category = if category == "None" { "" } else { category.as_str() };
+            tx.execute(
+                "INSERT INTO file_categories (file_hash, category) VALUES (?1, ?2)
+                 ON CONFLICT(file_hash) DO UPDATE SET category = excluded.category",
+                params![hash, category],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every filed file's category, by lowercase file hash.
+    pub fn file_categories(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT file_hash, category FROM file_categories")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Take `category` off every file filed under it, as a deleted category
+    /// is taken off the downloads in the transfer list.
+    pub fn forget_file_category(&self, category: &str) -> anyhow::Result<usize> {
+        if category.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE file_categories SET category = '' WHERE category = ?1",
+            params![category],
+        )?)
     }
 
     pub fn update_transfer_file_name(
@@ -20418,6 +20480,42 @@ mod tests {
     /// A database from before key links (1.7.5's) gets `credit_key_links` at
     /// open, with the schema version left where 1.7.5 can still open it, and
     /// its rows follow the flushed credit rows as the display links do.
+    #[test]
+    fn file_categories_are_kept_by_hash_and_added_without_a_schema_bump() {
+        let path = temp_db_path("file-categories");
+        let db = Database::open_at(&path).expect("open");
+        assert_eq!(db.schema_version(), MAX_SUPPORTED_SCHEMA_VERSION);
+        let a = "AB".repeat(16);
+        let b = "cd".repeat(16);
+        db.set_file_categories(&[(a.clone(), "Video".into()), (b.clone(), "Linux ISOs".into())])
+            .unwrap();
+        let read = db.file_categories().unwrap();
+        assert_eq!(read.get(&a.to_ascii_lowercase()).map(String::as_str), Some("Video"), "keyed lowercase");
+        assert_eq!(read.get(&b).map(String::as_str), Some("Linux ISOs"));
+
+        db.set_file_categories(&[(a.clone(), "Audio".into())]).unwrap();
+        assert_eq!(db.file_categories().unwrap()[&a.to_ascii_lowercase()], "Audio", "a later filing replaces");
+        db.set_file_categories(&[(a.clone(), "None".into())]).unwrap();
+        assert_eq!(
+            db.file_categories().unwrap()[&a.to_ascii_lowercase()],
+            "",
+            "None is kept, so the folder the file is in cannot file it again"
+        );
+
+        assert_eq!(db.forget_file_category("Linux ISOs").unwrap(), 1);
+        assert_eq!(db.file_categories().unwrap()[&b], "");
+        assert!(db.file_categories().unwrap().values().all(String::is_empty));
+
+        // An older build's database, without the table, gets it at open.
+        db.conn.lock().execute_batch("DROP TABLE file_categories;").unwrap();
+        drop(db);
+        let db = Database::open_at(&path).expect("reopen");
+        assert!(db.file_categories().unwrap().is_empty());
+        assert_eq!(db.schema_version(), MAX_SUPPORTED_SCHEMA_VERSION);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn credit_key_links_are_added_at_open_without_a_schema_bump() {
         let path = temp_db_path("key-links");

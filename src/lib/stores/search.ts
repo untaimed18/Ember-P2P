@@ -15,6 +15,7 @@ import {
   type PersistedSearch,
 } from '$lib/searchPersistence';
 import { appSettings } from './settings';
+import { isChatWindow } from '$lib/windowRole';
 import { dev } from '$app/environment';
 
 /** Marks a tab as the result of "find related files" rather than a typed
@@ -93,6 +94,25 @@ function withNotice(tab: SearchTab, notice: string): SearchTab {
  * and a tab can hold thousands of rows, so serialising on each update would
  * cost far more than the one write that actually matters.
  */
+/** The search page's preferences in `localStorage`. */
+export const SEARCH_PREFS_KEY = 'search-prefs-v1';
+
+/**
+ * What the search page was showing when it was left, so coming back to it
+ * finds it as it was. Lives as long as the window, as the tabs do; the page
+ * reads it when it opens and writes it when it closes.
+ */
+export const searchPageView: {
+  /** The tab the rest belongs to. */
+  tabId: string | null;
+  /** The search box, which may hold a query not run yet. */
+  barQuery: string | null;
+  filterText: string | null;
+  checked: string[];
+  /** Each tab's scroll position, by tab id. */
+  scrollByTab: Map<string, number>;
+} = { tabId: null, barQuery: null, filterText: null, checked: [], scrollByTab: new Map() };
+
 /**
  * Whether anything has changed since the last write that landed.
  *
@@ -109,55 +129,125 @@ function withNotice(tab: SearchTab, notice: string): SearchTab {
  * cost the user the rest of the session's results as well.
  */
 let persistDirty = true;
+/** The same, for the copy kept across a restart. Apart because the two are
+ *  written under different conditions: that one only while search history is
+ *  on, and never before the settings are known. */
+let restartCopyDirty = true;
+
+/** How long the tabs must stay unchanged before they are written: results
+ *  stream in bursts, and a tab can hold thousands of rows. */
+const PERSIST_SETTLE_MS = 3000;
+
+/** The same tabs in `localStorage`, so they are there after Ember restarts.
+ *  Kept only while "Save search history" is on: with it off, a search ends
+ *  with the window, as it always did. */
+const SEARCH_RESTART_KEY = 'ember.searchTabs.saved.v1';
+
+/** Rows per tab in that copy. Smaller than a reload's: `localStorage` is
+ *  shared with every preference, and a copy that filled it would leave their
+ *  writes failing. */
+const RESTART_COPY_LIMITS = [100, 25];
+
+/** The chat pop-out runs this module too, with no search page of its own.
+ *  It shares `localStorage` with the main window, so it must neither read nor
+ *  write the copy kept across a restart. */
+const keepsRestartCopy = typeof window !== 'undefined' && !isChatWindow();
+
+/** Whether searches may outlive the window. Unknown until the settings load,
+ *  which leaves the stored copy alone either way. */
+function keepSearchesAcrossRestart(): boolean | null {
+  if (!keepsRestartCopy) return false;
+  const settings = get(appSettings);
+  return settings ? settings.save_search_history !== false : null;
+}
 
 function persistSearch() {
   if (typeof sessionStorage === 'undefined') return;
-  if (!persistDirty) return;
   const tabs = get(searchTabs);
-  if (tabs.length === 0) {
-    try {
-      sessionStorage.removeItem(SEARCH_STORAGE_KEY);
-      persistDirty = false;
-    } catch {
-      /* nothing to lose */
-    }
-    return;
-  }
   const activeId = get(activeSearchTabId);
+  if (persistDirty) {
+    if (tabs.length === 0) {
+      try {
+        sessionStorage.removeItem(SEARCH_STORAGE_KEY);
+        persistDirty = false;
+      } catch {
+        /* nothing to lose */
+      }
+    } else if (writeSearchPayload(sessionStorage, SEARCH_STORAGE_KEY, tabs, activeId, PERSIST_RETRY_LIMITS)) {
+      persistDirty = false;
+    }
+  }
+  if (!restartCopyDirty || !keepsRestartCopy) return;
+  const keep = keepSearchesAcrossRestart();
+  if (keep === null) return;
+  if (!keep || tabs.length === 0) {
+    forgetSearchesAcrossRestart();
+    restartCopyDirty = false;
+  } else if (writeSearchPayload(localStorage, SEARCH_RESTART_KEY, tabs, activeId, RESTART_COPY_LIMITS)) {
+    restartCopyDirty = false;
+  }
+}
+
+/** Write the tabs to `storage`, smaller and smaller until it fits. */
+function writeSearchPayload(
+  storage: Storage,
+  key: string,
+  tabs: SearchTab[],
+  activeId: string | null,
+  limits: readonly number[],
+): boolean {
   // Built once at the largest limit and then trimmed down, rather than rebuilt
   // from the live tabs per limit — see `trimPersistPayload`.
   let payload: PersistedSearch | null = null;
-  for (const limit of PERSIST_RETRY_LIMITS) {
+  for (const limit of limits) {
     payload = payload === null
       ? buildPersistPayload(tabs, activeId, limit)
       : trimPersistPayload(payload, limit);
     try {
-      sessionStorage.setItem(SEARCH_STORAGE_KEY, JSON.stringify(payload));
-      persistDirty = false;
-      return;
+      storage.setItem(key, JSON.stringify(payload));
+      return true;
     } catch {
       // Quota, or a value that would not serialise. Try a smaller payload.
     }
   }
+  return false;
 }
 
-/** Read the persisted blob, or `null` if it cannot be read at all.
+function forgetSearchesAcrossRestart() {
+  try {
+    localStorage.removeItem(SEARCH_RESTART_KEY);
+  } catch {
+    /* nothing stored */
+  }
+}
+
+/** Read the persisted blob, or `null` if it cannot be read at all, and
+ *  whether it is the copy kept across a restart.
  *
  *  `persistSearch` already wraps its writes, but this read was guarded only
  *  against `sessionStorage` being undefined. A webview with storage disabled by
  *  policy throws `SecurityError` from the property access itself, and because
  *  this runs at module scope that throw takes the store — and the whole search
  *  page — down with it. */
-function readPersistedSearch(): string | null {
+function readPersistedSearch(): { raw: string | null; fromRestartCopy: boolean } {
   try {
-    if (typeof sessionStorage === 'undefined') return null;
-    return sessionStorage.getItem(SEARCH_STORAGE_KEY);
+    if (typeof sessionStorage === 'undefined') return { raw: null, fromRestartCopy: false };
+    // This window's copy first: after a reload it is the newer. A fresh
+    // window has none, and takes what the last one kept across the restart.
+    const session = sessionStorage.getItem(SEARCH_STORAGE_KEY);
+    if (session !== null || !keepsRestartCopy) return { raw: session, fromRestartCopy: false };
+    return { raw: localStorage.getItem(SEARCH_RESTART_KEY), fromRestartCopy: true };
   } catch {
-    return null;
+    return { raw: null, fromRestartCopy: false };
   }
 }
 
-const persistedSearch = parsePersistedSearch(readPersistedSearch());
+const persistedRead = readPersistedSearch();
+const persistedSearch = parsePersistedSearch(persistedRead.raw);
+/** The tabs on screen are the ones the last window kept across a restart, and
+ *  nothing has happened to them since: an update restart's own snapshot of the
+ *  window it ended, taken at the last moment, is newer than they are. */
+let tabsAreRestartCopy = persistedRead.fromRestartCopy && persistedSearch.tabs.length > 0;
 
 export const searchTabs = writable<SearchTab[]>(persistedSearch.tabs);
 export const activeSearchTabId = writable<string | null>(persistedSearch.activeId);
@@ -180,10 +270,11 @@ export function searchResumeSnapshot(): string | null {
 
 /**
  * Put back the tabs an update restart carried over, through the same validation
- * a reload's restore uses. Tabs that already exist win: they are newer.
+ * a reload's restore uses. Tabs searched in this window win: they are newer.
+ * Tabs only restored from the copy kept across a restart do not.
  */
 export function restoreSearchFromResume(raw: string): void {
-  if (get(searchTabs).length > 0) return;
+  if (get(searchTabs).length > 0 && !tabsAreRestartCopy) return;
   const restored = parsePersistedSearch(raw);
   if (restored.tabs.length === 0) return;
   searchTabs.set(restored.tabs);
@@ -200,13 +291,60 @@ if (typeof window !== 'undefined') {
   // See `persistDirty`. Both fire once on subscribe, which leaves the first
   // persist after a restore to write the restored payload straight back — one
   // wasted write, and the safe direction to be wrong in.
-  searchTabs.subscribe(() => {
+  // Quitting from the tray can end the window without either event, so the
+  // tabs are also written once they have been still for a few seconds.
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let subscribed = false;
+  const markDirty = () => {
     persistDirty = true;
-  });
-  activeSearchTabId.subscribe(() => {
-    persistDirty = true;
+    restartCopyDirty = true;
+    // The subscriptions' first calls are the restore itself, not a change.
+    if (subscribed) tabsAreRestartCopy = false;
+    if (settleTimer !== null) clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      if (keepSearchesAcrossRestart()) persistSearch();
+    }, PERSIST_SETTLE_MS);
+  };
+  searchTabs.subscribe(markDirty);
+  activeSearchTabId.subscribe(markDirty);
+  subscribed = true;
+  // Turning search history off takes the kept searches with it, at once; on
+  // again, the tabs open now are kept from then on.
+  let historyWasOn: boolean | null = null;
+  appSettings.subscribe((settings) => {
+    if (!settings || !keepsRestartCopy) return;
+    const on = settings.save_search_history !== false;
+    if (!on) {
+      forgetSearchesAcrossRestart();
+      // On the switch only: this fires for every settings change, and the
+      // text filter carried between visits in this window is not history.
+      if (historyWasOn !== false) forgetSearchFilterText();
+    } else if (historyWasOn === false) {
+      markDirty();
+    }
+    historyWasOn = on;
   });
 }
+
+/** Take the text filter out of the saved search preferences and out of what
+ *  the page will be shown with next: it is what was being looked for, kept
+ *  only while search history is. Here rather than on the page, which is not
+ *  open while the setting is changed. */
+function forgetSearchFilterText() {
+  searchPageView.filterText = null;
+  try {
+    const raw = localStorage.getItem(SEARCH_PREFS_KEY);
+    if (!raw) return;
+    const prefs = JSON.parse(raw);
+    if (!prefs || typeof prefs !== 'object' || !prefs.filterText) return;
+    prefs.filterText = '';
+    localStorage.setItem(SEARCH_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    /* nothing readable to clear */
+  }
+}
+
 /** Bumped when learned spam data is wiped so the search page can drop
  *  tooltip caches that would otherwise outlive empty `spam_reasons`. */
 export const spamFilterEpoch = writable(0);

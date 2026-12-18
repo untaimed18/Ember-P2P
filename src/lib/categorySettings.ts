@@ -5,6 +5,7 @@ import { get } from 'svelte/store';
 import * as m from '$lib/paraglide/messages';
 import { getSettings, updateSettings } from '$lib/api/settings';
 import { setTransfersCategory } from '$lib/api/transfers';
+import { forgetFileCategory } from '$lib/api/sharing';
 import { setAppSettings } from '$lib/stores/settings';
 import { setLocalCategory, transfers } from '$lib/stores/transfers';
 import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel, isUncategorized } from '$lib/downloadCategories';
@@ -82,6 +83,7 @@ export async function removeUserCategory(name: string): Promise<void> {
     if (changes.changed.length > 0) setLocalCategory(new Set(changes.changed), '');
     if (changes.error) throw changes.error;
   }
+  await forgetFileCategory(name);
   await saveUserCategories((current) => current.filter((cat) => cat !== name));
 }
 

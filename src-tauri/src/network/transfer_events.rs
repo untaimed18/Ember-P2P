@@ -902,10 +902,15 @@ pub(super) async fn handle_download_event(
                 return;
             }
 
-            let history_row = {
+            let (history_row, filed) = {
                 let mgr = transfer_manager.read().await;
-                mgr.get_transfer(&transfer_id)
-                    .map(|t| (t.file_hash.clone(), t.file_name.clone(), t.total_size))
+                let t = mgr.get_transfer(&transfer_id);
+                (
+                    t.map(|t| (t.file_hash.clone(), t.file_name.clone(), t.total_size)),
+                    // The category the file was filed under, for the Library
+                    // once the transfer list forgets the download.
+                    t.map(|t| (t.file_hash.clone(), t.category.clone())),
+                )
             };
             // For the notification of a download the Transfers page does not
             // list, a feed's, which the page has no row to name it from.
@@ -927,6 +932,11 @@ pub(super) async fn handle_download_event(
                     remove_finished,
                     completed_seq,
                 );
+                if let Some(filed) = filed {
+                    if let Err(e) = db_for_completion.set_file_categories(&[filed]) {
+                        warn!("Could not save the category of finished download {completion_transfer_id}: {e}");
+                    }
+                }
             });
 
             let _ = app_handle.emit(

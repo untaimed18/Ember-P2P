@@ -15,6 +15,7 @@
     | 'name'
     | 'size'
     | 'extension'
+    | 'category'
     | 'priority'
     | 'hash'
     | 'requests'
@@ -42,6 +43,7 @@
     { key: 'name',        label: () => m.library_col_filename(),    width: 280, minWidth: 140, sortField: 'name' },
     { key: 'size',        label: () => m.library_col_size(),        width: 75,  minWidth: 56,  sortField: 'size' },
     { key: 'type',        label: () => m.library_col_type(),        width: 70,  minWidth: 56,  sortField: 'extension' },
+    { key: 'category',    label: () => m.transfers_col_category(),  width: 90,  minWidth: 60,  sortField: 'category' },
     { key: 'priority',    label: () => m.library_col_priority(),    width: 72,  minWidth: 60,  sortField: 'priority' },
     { key: 'transferred', label: () => m.library_col_transferred(), width: 90,  minWidth: 60,  sortField: 'bytes_transferred', hint: () => m.library_col_session_alltime_hint() },
     { key: 'sources',     label: () => m.library_col_peers(),       width: 118, minWidth: 84,  sortField: 'complete_sources' },
@@ -69,6 +71,7 @@
     onOpenFile,
     onRowContextMenu,
     fileType,
+    categoryLabel,
     priorityLabel,
     formatTransferred,
     toggleSort,
@@ -92,6 +95,8 @@
     onOpenFile: (path: string) => void;
     onRowContextMenu: (e: MouseEvent, file: FileInfo) => void;
     fileType: (ext: string) => string;
+    /** The download category a file is filed under, as shown; '' for none. */
+    categoryLabel: (file: FileInfo) => string;
     priorityLabel: (p: string) => string;
     formatTransferred: (session: number, alltime: number) => string;
     toggleSort: (field: SortField) => void;
@@ -799,6 +804,9 @@
                 <td class="cell-num" role="gridcell">{formatSize(file.size)}</td>
               {:else if col.key === 'type'}
                 <td class="cell-type" role="gridcell" title={fileType(file.extension)}>{fileType(file.extension)}</td>
+              {:else if col.key === 'category'}
+                {@const category = categoryLabel(file)}
+                <td class="cell-category" role="gridcell" title={category}>{category || '\u2014'}</td>
               {:else if col.key === 'priority'}
                 <td class="cell-prio prio-{file.priority}" role="gridcell" title={priorityLabel(file.priority)}>{priorityLabel(file.priority)}</td>
               {:else if col.key === 'hash'}

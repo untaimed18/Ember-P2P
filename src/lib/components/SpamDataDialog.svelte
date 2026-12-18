@@ -451,8 +451,8 @@
   .spam-panel {
     display: flex;
     flex-direction: column;
-    width: min(760px, calc(100vw - 40px));
-    height: min(78vh, 680px);
+    width: min(960px, calc(100vw - 40px));
+    height: min(86vh, 820px);
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);

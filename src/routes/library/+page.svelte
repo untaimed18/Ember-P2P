@@ -31,6 +31,7 @@
     setFolderPriority,
     getFileMediaMetadata,
     moveFilesToCategory,
+    getFileCategories,
     renameLibraryFile,
     tagLibraryFiles,
     restoreLibraryFileNames,
@@ -40,7 +41,7 @@
     type SharedFolderPick,
     type TagReport,
   } from '$lib/api/sharing';
-  import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel } from '$lib/downloadCategories';
+  import { BUILTIN_DOWNLOAD_CATEGORIES, UNCATEGORIZED_FILTER, downloadCategoryLabel, inCategoryFilter } from '$lib/downloadCategories';
   import {
     addUserCategory,
     countDownloadCategories,
@@ -1206,6 +1207,8 @@
       // null and [] it read as "0 B uploaded" and hid every Re-approve button.
       getStatistics().catch(() => undefined),
       getUnapprovedSharedFolders().catch(() => undefined),
+      // Like the two above: a failure keeps the categories shown.
+      getFileCategories().catch(() => undefined),
     ]);
     // The watchdog must not discard the in-flight result. A large library can
     // take longer than 5s, and racing Promise.race used to drop that payload
@@ -1221,9 +1224,12 @@
       }
     }, 5000);
     try {
-      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved] = await work;
+      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories] = await work;
       if (!mounted || gen !== loadGen) return;
       folders = newFolders;
+      if (newFileCategories && !sameFileCategories(fileCategories, newFileCategories)) {
+        fileCategories = newFileCategories;
+      }
       if (newUnapproved !== undefined) unapprovedFolders = newUnapproved;
       if (!stoppedByUser) scanning = isScanning;
       // Unshared files stay listed, as Not shared, so they can be shared again
@@ -1459,6 +1465,69 @@
     return f.hash ? downloadsSubdirOf(f.path, downloadFolder, IS_WINDOWS) : null;
   }
 
+  /** The category each finished file was filed under, by lowercase hash, as
+   *  the backend keeps it after the transfer list forgets the download. */
+  let fileCategories = $state<Record<string, string>>({});
+
+  function sameFileCategories(a: Record<string, string>, b: Record<string, string>): boolean {
+    const keys = Object.keys(a);
+    if (keys.length !== Object.keys(b).length) return false;
+    return keys.every((key) => a[key] === b[key]);
+  }
+
+  /** A file's category, cached per hash and path: the rows are re-sent on
+   *  every upload tick, and the folder fallback parses the path. Rebuilt
+   *  whenever what it is worked out from changes. */
+  let categoryCache = $derived.by(() => {
+    void fileCategories; void categoryFolders; void downloadFolder;
+    return new Map<string, string>();
+  });
+
+  /** The category a file was filed under; for one finished before categories
+   *  were kept, the one whose folder it is in, when only one has that
+   *  folder. Empty for none. */
+  function fileCategoryOf(f: FileInfo): string {
+    const key = `${f.hash}\0${f.path}`;
+    const cached = categoryCache.get(key);
+    if (cached !== undefined) return cached;
+    // '' is a file taken out of every category: no folder files it again.
+    const recorded = f.hash ? fileCategories[f.hash.toLowerCase()] : undefined;
+    let category = recorded ?? '';
+    if (recorded === undefined) {
+      const subdir = categorySubdirOfFile(f);
+      if (subdir && subdir.length > 0) {
+        const owners = categoriesWithFolder(subdir, categoryFolders, IS_WINDOWS);
+        if (owners.length === 1) category = owners[0];
+      }
+    }
+    categoryCache.set(key, category);
+    return category;
+  }
+
+  function fileCategoryLabel(f: FileInfo): string {
+    const category = fileCategoryOf(f);
+    return category ? downloadCategoryLabel(category) : '';
+  }
+
+  /** The Category filter's choices: the built-in categories, the user's own,
+   *  then any other a file still carries. */
+  let categoryFilterOptions = $derived.by(() => {
+    const out: string[] = [...BUILTIN_DOWNLOAD_CATEGORIES, ...($appSettings?.download_categories ?? [])];
+    const seen = new Set(out);
+    const others = new Set<string>();
+    for (const category of Object.values(fileCategories)) {
+      if (category && !seen.has(category)) others.add(category);
+    }
+    return [...out, ...[...others].sort(compareFileNames)];
+  });
+  /** '' for every file, [`UNCATEGORIZED_FILTER`] for those with none. */
+  let categoryFilter = $state('');
+  /** The saved filter only applies while it is still a choice, so a category
+   *  deleted since cannot leave the list blank with nothing to pick. */
+  let activeCategoryFilter = $derived(
+    categoryFilter === UNCATEGORIZED_FILTER || categoryFilterOptions.includes(categoryFilter) ? categoryFilter : '',
+  );
+
   /** The files a category picked for `f` applies to: the checked selection
    *  when `f` is in it, as for the other bulk actions, less those no
    *  category can move. */
@@ -1508,6 +1577,7 @@
     bulkBusy = true;
     movedAway = new Map(targets.filter((t) => !!t.hash).map((t) => [t.path, t.hash]));
     const folder = categoryDestinationLabel(categorySubdir(category, categoryFolders));
+    const filedAlready = targets.every((t) => fileCategoryOf(t) === (category === 'None' ? '' : category));
     try {
       const report = { moved: 0, unchanged: 0, recategorized: 0, failed: [] as string[], warning: null as string | null };
       for (let i = 0; i < targets.length; i += MAX_CATEGORY_MOVE_BATCH) {
@@ -1537,10 +1607,11 @@
                 other: () => m.library_moved_count_other({ count: formatNumber(report.moved), folder }),
               }),
         );
-      } else if (report.failed.length === 0 && report.recategorized > 0) {
-        toastSuccess(m.library_category_set_in_place({ category: downloadCategoryLabel(category), folder }));
-      } else if (report.failed.length === 0) {
+      } else if (report.failed.length === 0 && filedAlready) {
         toastInfo(m.library_move_already_there({ folder }));
+      } else if (report.failed.length === 0) {
+        // The Library files a file that stays put under the category too.
+        toastSuccess(m.library_category_set_in_place({ category: downloadCategoryLabel(category), folder }));
       }
       if (report.failed.length === 1) {
         toastError(translateError(report.failed[0], m.transfers_operation_failed()));
@@ -2000,7 +2071,9 @@
     const neverOnly = showNeverRequestedOnly;
     const hasSize = sizeFilter !== 'any';
     const [minSize, maxSize] = SIZE_FILTERS[sizeFilter];
-    if (!hasFolder && !hasQuery && !hasType && !dupOnly && !missOnly && !hasScope && !neverOnly && !hasSize) return files;
+    const category = activeCategoryFilter;
+    const hasCategory = category !== '';
+    if (!hasFolder && !hasQuery && !hasType && !dupOnly && !missOnly && !hasScope && !neverOnly && !hasSize && !hasCategory) return files;
     // Normalized once per pass rather than once per row: `isPathInFolder`
     // re-derived it from `folder` on every call.
     const normalizedFolder = hasFolder ? normalizePathForMatch(folder!) : '';
@@ -2013,6 +2086,7 @@
       if (missOnly && !missingPathSet.has(f.path)) return false;
       if (hasScope && shareScopeOf(f) !== scope) return false;
       if (neverOnly && !neverRequested(f)) return false;
+      if (hasCategory && !inCategoryFilter(fileCategoryOf(f), category)) return false;
       return true;
     });
   });
@@ -2045,6 +2119,16 @@
     return n;
   });
 
+  /** Files per category, '' for none, for the labels in the Category filter. */
+  let libraryCategoryCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const f of treeFiles) {
+      const category = fileCategoryOf(f);
+      counts.set(category, (counts.get(category) ?? 0) + 1);
+    }
+    return counts;
+  });
+
   /** Counts per sharing state, for the labels in the sharing-state filter. */
   let shareScopeCounts = $derived.by(() => {
     const counts: Record<Exclude<ShareScopeFilter, 'all'>, number> = { not_shared: 0, friends_only: 0, unpublished: 0, hashing: 0 };
@@ -2065,7 +2149,7 @@
     });
   });
 
-  let hasActiveLibraryFilters = $derived(!!filterFolder || !!searchQuery.trim() || typeFilter !== 'All' || sizeFilter !== 'any' || showDuplicatesOnly || showMissingOnly || showNeverRequestedOnly || shareScopeFilter !== 'all');
+  let hasActiveLibraryFilters = $derived(!!filterFolder || !!searchQuery.trim() || typeFilter !== 'All' || sizeFilter !== 'any' || showDuplicatesOnly || showMissingOnly || showNeverRequestedOnly || shareScopeFilter !== 'all' || activeCategoryFilter !== '');
   let libraryHashedCount = $derived.by(() => {
     let hashed = 0;
     for (const f of treeFiles) if (f.hash) hashed++;
@@ -2082,6 +2166,7 @@
     searchQuery = '';
     typeFilter = 'All';
     sizeFilter = 'any';
+    categoryFilter = '';
     showDuplicatesOnly = false;
     showMissingOnly = false;
     showNeverRequestedOnly = false;
@@ -2734,7 +2819,7 @@
   }
 
   // --- Sorting ---
-  type SortField = 'name' | 'size' | 'extension' | 'priority' | 'hash' | 'requests' | 'accepted' | 'bytes_transferred' | 'folder' | 'complete_sources' | 'modified_at';
+  type SortField = 'name' | 'size' | 'extension' | 'category' | 'priority' | 'hash' | 'requests' | 'accepted' | 'bytes_transferred' | 'folder' | 'complete_sources' | 'modified_at';
   let sortField: SortField = $state('name');
   let sortAsc = $state(true);
 
@@ -2773,6 +2858,8 @@
         return (f) => f.name;
       case 'extension':
         return (f) => `${f.matchType}\0${f.extension}\0${f.name}`;
+      case 'category':
+        return (f) => `${fileCategoryOf(f)}\0${f.name}`;
       default: {
         const key = field;
         return (f) => `${f[key]}\0${f.name}`;
@@ -2798,12 +2885,25 @@
       }
       return label;
     };
+    // By the name shown, files with none last.
+    const categoryLabels = new Map<string, string>();
+    const categorySortKey = (f: LibraryRow): string => {
+      const category = fileCategoryOf(f);
+      if (!category) return '\uFFFF';
+      let label = categoryLabels.get(category);
+      if (label === undefined) {
+        label = downloadCategoryLabel(category);
+        categoryLabels.set(category, label);
+      }
+      return label;
+    };
     const compare = (a: LibraryRow, b: LibraryRow): number => {
       let cmp = 0;
       switch (field) {
         case 'name': cmp = compareFileNames(a.name, b.name); break;
         case 'size': cmp = a.size - b.size; break;
         case 'extension': cmp = compareFileNames(typeSortKey(a), typeSortKey(b)) || compareFileNames(a.extension, b.extension); break;
+        case 'category': cmp = compareFileNames(categorySortKey(a), categorySortKey(b)); break;
         case 'priority': cmp = (priorityOrder[a.priority] ?? 2) - (priorityOrder[b.priority] ?? 2); break;
         case 'hash': cmp = compareFileNames(a.hash, b.hash); break;
         case 'requests': cmp = compareAllTime(a.requests, a.alltime_requests, b.requests, b.alltime_requests); break;
@@ -4005,7 +4105,7 @@
   const FILTERS_KEY = 'library-filters-v1';
   const VALID_TYPE_FILTERS = new Set(typeFilterOptions);
   const VALID_SORT_FIELDS: Set<SortField> = new Set([
-    'name', 'size', 'extension', 'priority', 'hash', 'requests', 'accepted',
+    'name', 'size', 'extension', 'category', 'priority', 'hash', 'requests', 'accepted',
     'bytes_transferred', 'folder', 'complete_sources', 'modified_at',
   ]);
   let filtersRestored = $state(false);
@@ -4041,6 +4141,11 @@
         }
         if (typeof parsed.sizeFilter === 'string' && (SIZE_FILTER_KEYS as string[]).includes(parsed.sizeFilter)) {
           sizeFilter = parsed.sizeFilter as SizeFilter;
+        }
+        // Checked against the categories as they are once loaded; see
+        // `activeCategoryFilter`.
+        if (typeof parsed.categoryFilter === 'string' && parsed.categoryFilter.length <= 300) {
+          categoryFilter = parsed.categoryFilter;
         }
         // Deferred like "missing only" below: put back once the library is
         // loaded, and only if it still matches something. "Still hashing"
@@ -4099,6 +4204,7 @@
         showDuplicatesOnly,
         showNeverRequestedOnly,
         sizeFilter,
+        categoryFilter,
         // Still waiting on the first missing-file scan: keep what was saved.
         showMissingOnly: showMissingOnly || pendingRestoreMissingOnly,
         shareScopeFilter: pendingShareScope ?? shareScopeFilter,
@@ -4114,7 +4220,7 @@
     if (!filtersRestored) return;
     // Track dependencies explicitly so this effect re-runs when any filter/sort changes.
     void typeFilter; void filterFolder; void searchQuery; void sortField; void sortAsc; void showDuplicatesOnly; void showMissingOnly; void shareScopeFilter; void pendingShareScope;
-    void showNeverRequestedOnly; void sizeFilter;
+    void showNeverRequestedOnly; void sizeFilter; void categoryFilter;
     void topPanelOpen; void topPanelMetric; void topPanelScope; void expandedFolders;
     persistFilters();
   });
@@ -4565,7 +4671,11 @@
   counts={categoryCounts}
   isTaken={(name) => isCategoryTaken(name, userCategories)}
   onadd={addCategory}
-  onremove={removeUserCategory}
+  onremove={async (name) => {
+    await removeUserCategory(name);
+    // The files filed under it lose it too.
+    await refresh();
+  }}
   onfolder={setCategoryFolder}
 />
 
@@ -4699,6 +4809,13 @@
     <select class="filter-type" bind:value={typeFilter} aria-label={m.library_type_filter_aria()}>
       {#each typeFilterOptions as opt}
         <option value={opt}>{fileTypeFilterLabel(opt)}</option>
+      {/each}
+    </select>
+    <select class="filter-type" bind:value={categoryFilter} aria-label={m.library_category_filter_aria()}>
+      <option value="">{m.library_category_filter_all()}</option>
+      <option value={UNCATEGORIZED_FILTER}>{m.transfers_category_filter_uncategorized()} ({formatNumber(libraryCategoryCounts.get('') ?? 0)})</option>
+      {#each categoryFilterOptions as category (category)}
+        <option value={category}>{downloadCategoryLabel(category)} ({formatNumber(libraryCategoryCounts.get(category) ?? 0)})</option>
       {/each}
     </select>
     <select class="filter-type" bind:value={sizeFilter} aria-label={m.library_size_filter_aria()}>
@@ -5758,6 +5875,7 @@
         onOpenFile={openSharedFile}
         onRowContextMenu={onCtx}
         {fileType}
+        categoryLabel={fileCategoryLabel}
         {priorityLabel}
         {formatTransferred}
         {toggleSort}

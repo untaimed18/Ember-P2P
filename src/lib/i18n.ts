@@ -426,7 +426,20 @@ const SPAM_REASON_CODES = new Map<string, (reason: SpamReason) => string>([
       m.search_spam_reason_loosely_similar_name({ percent: r.percent ?? 0, weight: r.weight ?? 0 }),
   ],
   ['size_signature', (r) => m.search_spam_reason_size_signature({ weight: r.weight ?? 0 })],
+  ['spam_fingerprint', (r) => m.search_spam_reason_spam_fingerprint({ weight: r.weight ?? 0 })],
   ['fake_pattern', (r) => m.search_spam_reason_fake_pattern({ weight: r.weight ?? 0 })],
+  [
+    'disguised_executable',
+    (r) => m.search_spam_reason_disguised_executable({ weight: r.weight ?? 0 }),
+  ],
+  [
+    'executable_claims_video',
+    (r) => m.search_spam_reason_executable_claims_video({ weight: r.weight ?? 0 }),
+  ],
+  [
+    'implausible_video_size',
+    (r) => m.search_spam_reason_implausible_video_size({ weight: r.weight ?? 0 }),
+  ],
   [
     'community_fake_majority',
     (r) =>
@@ -459,6 +472,10 @@ const SPAM_REASON_CODES = new Map<string, (reason: SpamReason) => string>([
   [
     'batch_source_concentration',
     (r) => m.search_spam_reason_batch_source_concentration({ weight: r.weight ?? 0 }),
+  ],
+  [
+    'batch_size_flood',
+    (r) => m.search_spam_reason_batch_size_flood({ count: r.count ?? 0 }),
   ],
   ['spam_source_ip', (r) => m.search_spam_reason_spam_source_ip({ weight: r.weight ?? 0 })],
   [

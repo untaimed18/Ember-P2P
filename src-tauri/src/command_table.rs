@@ -128,6 +128,8 @@ ember_macros::command_table! {
     #[desktop] commands::sharing::open_shared_folder,
     #[desktop] commands::sharing::open_library_folder,
     commands::sharing::move_files_to_category,
+    commands::sharing::get_file_categories,
+    commands::sharing::forget_file_category,
     commands::sharing::rename_library_file,
     commands::sharing::tag_library_files,
     commands::sharing::restore_library_file_names,

@@ -376,6 +376,7 @@
     try {
       const saved = localStorage.getItem('transfers-split');
       if (saved) { const v = parseFloat(saved); if (Number.isFinite(v)) splitPercent = Math.max(20, Math.min(80, v)); }
+      uploadsCollapsed = localStorage.getItem('transfers-uploads-collapsed') === '1';
     } catch (e) {
       console.warn('transfers: localStorage unavailable for split prefs', e);
     }
@@ -1217,13 +1218,17 @@
   // carries the queue count, so the poll cannot stop when the tab is hidden —
   // it just slows down to what a count badge is worth.
   const QUEUE_BADGE_POLL_INTERVAL_MS = 15000;
-  let queueTabActive = $derived(bottomView === 'queued');
+  /** The bottom pane folded down to its tab bar, Downloads taking the rest;
+   *  the split is kept for when it opens again. */
+  let uploadsCollapsed = $state(false);
+  // A folded bottom pane shows no tab's rows, only the tabs' counts.
+  let queueTabActive = $derived(bottomView === 'queued' && !uploadsCollapsed);
   const KNOWN_POLL_INTERVAL_MS = 8000;
   // Cadence for the counts-only poll that runs on every other bottom tab.
   // Slower than the queue's badge poll because credit records accrue far more
   // slowly than queue rank changes, and this is a number in a label.
   const KNOWN_BADGE_POLL_INTERVAL_MS = 30000;
-  let knownLedgerActive = $derived(isKnownLedgerView(bottomView));
+  let knownLedgerActive = $derived(isKnownLedgerView(bottomView) && !uploadsCollapsed);
   // Monotonic sequence guards: an overlapping/slow poll response must not apply
   // out of order on top of a newer one (last-started wins, regardless of which
   // request's promise resolves first).
@@ -1710,7 +1715,7 @@
     if (typeof document !== 'undefined' && knownVisibilityHandler === null) {
       knownVisibilityHandler = () => {
         if (document.visibilityState !== 'visible') return;
-        if (isKnownLedgerView(bottomView)) pollKnownClients();
+        if (isKnownLedgerView(bottomView) && !uploadsCollapsed) pollKnownClients();
         else pollKnownCounts();
       };
       document.addEventListener('visibilitychange', knownVisibilityHandler);
@@ -2277,16 +2282,16 @@
   const BUILTIN_CATEGORIES = BUILTIN_DOWNLOAD_CATEGORIES;
   let userCategories = $derived($appSettings?.download_categories ?? []);
   let categoryCounts = $derived(countDownloadCategories(allDownloads));
-  /** The filter chips: the built-in categories in use, then the user's own
-   *  even while empty, then any other a download still carries (one the user
-   *  has since deleted, say). */
+  /** The filter chips: the built-in categories and the user's own, even while
+   *  empty, then any other a download still carries (one the user has since
+   *  deleted, say). */
   let categoryChips = $derived.by(() => {
     const out: string[] = [];
     const seen = new Set<string>();
     const add = (cat: string) => {
       if (!seen.has(cat)) { seen.add(cat); out.push(cat); }
     };
-    for (const cat of BUILTIN_CATEGORIES) if (categoryCounts[cat]) add(cat);
+    for (const cat of BUILTIN_CATEGORIES) add(cat);
     for (const cat of userCategories) add(cat);
     for (const cat of Object.keys(categoryCounts).sort(sortCollator.compare)) add(cat);
     return out;
@@ -4786,7 +4791,20 @@
 
   // --- Splitter ---
   let splitPercent = $state(60);
+  /** Dragged below this share of the height, the bottom pane folds away. */
+  const COLLAPSE_AT_PERCENT = 92;
   let dragging = $state(false);
+
+  function setUploadsCollapsed(collapsed: boolean) {
+    uploadsCollapsed = collapsed;
+    safeSetItem('transfers-uploads-collapsed', collapsed ? '1' : '0');
+  }
+
+  /** A bottom tab picked while the pane is folded opens it on that tab. */
+  function showBottomView(view: typeof bottomView) {
+    bottomView = view;
+    if (uploadsCollapsed) setUploadsCollapsed(false);
+  }
   let containerEl: HTMLDivElement | undefined = $state(undefined);
 
   let dragCleanup: (() => void) | null = $state(null);
@@ -4797,7 +4815,11 @@
     const onMove = (ev: MouseEvent) => {
       if (!containerEl) return;
       const rect = containerEl.getBoundingClientRect();
-      splitPercent = Math.max(20, Math.min(80, ((ev.clientY - rect.top) / rect.height) * 100));
+      const percent = ((ev.clientY - rect.top) / rect.height) * 100;
+      // Pulled to the bottom, the pane folds away; pulled back up, it opens
+      // where the pointer is.
+      uploadsCollapsed = percent >= COLLAPSE_AT_PERCENT;
+      if (!uploadsCollapsed) splitPercent = Math.max(20, Math.min(80, percent));
     };
     const onUp = () => {
       dragging = false;
@@ -4809,6 +4831,7 @@
       dragCleanup = null;
       try {
         localStorage.setItem('transfers-split', String(splitPercent));
+        localStorage.setItem('transfers-uploads-collapsed', uploadsCollapsed ? '1' : '0');
       } catch (e) {
         console.warn('transfers: failed to persist split position', e);
       }
@@ -4831,13 +4854,33 @@
   function onSplitterKeydown(e: KeyboardEvent) {
     let newVal = splitPercent;
     switch (e.key) {
-      case 'ArrowUp': newVal = splitPercent - 5; break;
-      case 'ArrowDown': newVal = splitPercent + 5; break;
+      case 'ArrowUp':
+        // Folded: the first step up opens it where it was.
+        if (uploadsCollapsed) {
+          e.preventDefault();
+          setUploadsCollapsed(false);
+          return;
+        }
+        newVal = splitPercent - 5;
+        break;
+      case 'ArrowDown':
+        // Past the lowest split, the next step down folds it away.
+        if (uploadsCollapsed || splitPercent >= 80) {
+          e.preventDefault();
+          setUploadsCollapsed(true);
+          return;
+        }
+        newVal = splitPercent + 5;
+        break;
       case 'Home': newVal = 20; break;
-      case 'End': newVal = 80; break;
+      case 'End':
+        e.preventDefault();
+        setUploadsCollapsed(true);
+        return;
       default: return;
     }
     e.preventDefault();
+    if (uploadsCollapsed) setUploadsCollapsed(false);
     splitPercent = Math.max(20, Math.min(80, newVal));
     safeSetItem('transfers-split', String(splitPercent));
   }
@@ -6012,7 +6055,7 @@
 
 <div class="transfers-split" bind:this={containerEl}>
   <!-- TOP PANE: Downloads -->
-  <div class="pane downloads-pane" style="flex: 0 0 {splitPercent}%;">
+  <div class="pane downloads-pane" style="flex: {uploadsCollapsed ? '1 1 0' : `0 0 ${splitPercent}%`};">
     <div class="transfer-overview-bar">
       <span class="overview-chip"><span class="overview-label">{m.transfers_overview_label_active()}</span> {transferringDownloads}</span>
       <span class="overview-chip"><span class="overview-label">{m.transfers_overview_label_sources()}</span> {activeConnectedSources}/{totalKnownSources}</span>
@@ -6694,7 +6737,7 @@
        backed by on-demand backend snapshots (`get_upload_queue`,
        `get_known_clients`) polled only while the matching tab is visible
        — see the `$effect`s above. -->
-  <div class="pane uploads-pane" style="flex: 1;">
+  <div class="pane uploads-pane" class:collapsed={uploadsCollapsed} style="flex: {uploadsCollapsed ? '0 0 auto' : '1'};">
     <div class="pane-toolbar tabs-bar">
       <!--
         ARIA tablist semantics: each `<button>` is a `tab` inside a
@@ -6727,7 +6770,7 @@
             return;
           }
           e.preventDefault();
-          bottomView = next;
+          showBottomView(next);
           e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[order.indexOf(next)]?.focus();
         }}
       >
@@ -6738,7 +6781,7 @@
           aria-selected={bottomView === 'uploading'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'uploading' ? 0 : -1}
-          onclick={() => bottomView = 'uploading'}
+          onclick={() => showBottomView('uploading')}
         >{m.transfers_tab_uploading({ count: formatNumber(filteredActiveUploads.length) })}</button>
         <button
           class="tab-btn"
@@ -6747,7 +6790,7 @@
           aria-selected={bottomView === 'queued'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'queued' ? 0 : -1}
-          onclick={() => bottomView = 'queued'}
+          onclick={() => showBottomView('queued')}
           title={m.transfers_tab_queued_title()}
         >{uploadQueueLoaded && !uploadQueueLoadFailed ? m.transfers_tab_queued_count({ count: formatNumber(uploadQueueClients.length) }) : m.transfers_tab_queued()}</button>
         <button
@@ -6757,7 +6800,7 @@
           aria-selected={bottomView === 'known_clients'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'known_clients' ? 0 : -1}
-          onclick={() => bottomView = 'known_clients'}
+          onclick={() => showBottomView('known_clients')}
           title={m.transfers_tab_known_title()}
         >{knownCounts ? m.transfers_tab_known_count({ count: formatNumber(knownCounts.ed2k_total) }) : m.transfers_tab_known()}</button>
         <button
@@ -6767,7 +6810,7 @@
           aria-selected={bottomView === 'known_ember'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'known_ember' ? 0 : -1}
-          onclick={() => bottomView = 'known_ember'}
+          onclick={() => showBottomView('known_ember')}
           title={m.transfers_tab_known_ember_title()}
         >{knownCounts ? m.transfers_tab_known_ember_count({ count: formatNumber(knownCounts.ember_total) }) : m.transfers_tab_known_ember()}</button>
         <button
@@ -6777,10 +6820,29 @@
           aria-selected={bottomView === 'download_clients'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'download_clients' ? 0 : -1}
-          onclick={() => bottomView = 'download_clients'}
+          onclick={() => showBottomView('download_clients')}
         >{m.transfers_tab_download_clients()}</button>
       </div>
-      <button type="button" class="tb-btn tabs-refresh" onclick={refreshBottomPane}>{m.common_refresh()}</button>
+      {#if !uploadsCollapsed}
+        <button type="button" class="tb-btn tabs-refresh" onclick={refreshBottomPane}>{m.common_refresh()}</button>
+      {/if}
+      <button
+        type="button"
+        class="tb-btn tabs-collapse"
+        aria-expanded={!uploadsCollapsed}
+        aria-controls="bottom-pane-content"
+        title={uploadsCollapsed ? m.transfers_bottom_pane_restore() : m.transfers_bottom_pane_minimize()}
+        aria-label={uploadsCollapsed ? m.transfers_bottom_pane_restore() : m.transfers_bottom_pane_minimize()}
+        onclick={() => setUploadsCollapsed(!uploadsCollapsed)}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          {#if uploadsCollapsed}
+            <path d="M4 10l4-4 4 4"/>
+          {:else}
+            <path d="M4 6l4 4 4-4"/>
+          {/if}
+        </svg>
+      </button>
     </div>
     <!-- `tabindex`: answering the pane's own right-click makes this element
          interactive as far as the a11y check is concerned, which then wants it
@@ -9044,8 +9106,21 @@
   .bottom-tabs::-webkit-scrollbar {
     display: none;
   }
+  .tabs-collapse {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 3px;
+    padding: 3px 7px;
+  }
+  /* Folded to its tab bar: the rows go, the tabs and their counts stay. */
+  .uploads-pane.collapsed .pane-content {
+    display: none;
+  }
   .tabs-refresh {
     flex-shrink: 0;
+    margin-inline-start: auto;
     margin-bottom: 3px;
   }
   .tab-btn {
