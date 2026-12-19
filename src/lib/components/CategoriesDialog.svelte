@@ -1427,7 +1427,7 @@
     padding: 12px 14px;
     border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--raised-border));
     border-radius: var(--radius-md);
-    background: var(--raised-bg);
+    background: color-mix(in srgb, var(--danger) 5%, var(--bg-surface));
     box-shadow: var(--raised-shadow);
   }
   .cat-danger.confirming {

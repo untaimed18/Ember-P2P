@@ -1475,6 +1475,8 @@
   "library_title": "Bibliothek",
   "library_opening": "Wird geöffnet…",
   "library_open_collection": "eMule-Sammlung öffnen",
+  "library_received_files": "Empfangene Dateien",
+  "library_collections_button": "Sammlungen",
   "library_chat_files": "Chat Files",
   "library_chat_files_title": "Öffnet den Ordner mit Dateien, die Ihnen Freunde im Chat geschickt haben. Er wird nicht geteilt.",
   "library_channel_files": "Channel Files",

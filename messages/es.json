@@ -1475,6 +1475,8 @@
   "library_title": "Biblioteca",
   "library_opening": "Abriendo…",
   "library_open_collection": "Abrir colección de eMule",
+  "library_received_files": "Archivos recibidos",
+  "library_collections_button": "Colecciones",
   "library_chat_files": "Chat Files",
   "library_chat_files_title": "Abre la carpeta con los archivos que tus amigos te enviaron por chat. No se comparte.",
   "library_channel_files": "Channel Files",

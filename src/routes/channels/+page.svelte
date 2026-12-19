@@ -3671,6 +3671,7 @@
         inert={listCollapsed && !!selected}
       >
         {#if directoryList.length > 0}
+          <div class="list-search-header">
           <div class="search-wrap">
             <span class="search-icon" aria-hidden="true">
               <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
@@ -3698,6 +3699,7 @@
             <!-- The arrow keys move a highlight the search box cannot
                  describe on its own, so the room under it is read out. -->
             <span class="sr-only" aria-live="polite">{highlightedRow?.name ?? ''}</span>
+          </div>
           </div>
         {/if}
         <div class="list-scroll" bind:this={listScrollEl}>
@@ -3985,16 +3987,6 @@
                       </svg>
                     </button>
                   {:else}
-                    <button
-                      type="button"
-                      class="chan-door chan-join"
-                      disabled={joiningIds.includes(ch.channel_id) || needsUsername}
-                      title={needsUsername ? m.channels_username_required() : undefined}
-                      aria-label={joiningIds.includes(ch.channel_id) ? undefined : m.channels_join_room_aria({ name: ch.name })}
-                      onclick={() => joinCard(ch)}
-                    >{joiningIds.includes(ch.channel_id)
-                      ? m.channels_joining()
-                      : m.channels_join()}</button>
                     {#if !ch.is_owner}
                       {@const stored = storedChannelIds.has(ch.channel_id)}
                       <button
@@ -4022,6 +4014,16 @@
                         </svg>
                       </button>
                     {/if}
+                    <button
+                      type="button"
+                      class="chan-door chan-join"
+                      disabled={joiningIds.includes(ch.channel_id) || needsUsername}
+                      title={needsUsername ? m.channels_username_required() : undefined}
+                      aria-label={joiningIds.includes(ch.channel_id) ? undefined : m.channels_join_room_aria({ name: ch.name })}
+                      onclick={() => joinCard(ch)}
+                    >{joiningIds.includes(ch.channel_id)
+                      ? m.channels_joining()
+                      : m.channels_join()}</button>
                   {/if}
                 </div>
               </div>
@@ -6006,7 +6008,35 @@
 
   :global([data-theme="dark"]) .conversation-pane { background: var(--bg-secondary); }
 
-  .list-pane { padding: 8px; }
+  .list-pane { padding: 0; }
+
+  .list-search-header {
+    padding: 10px 10px 9px;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-primary) 55%, var(--bg-secondary));
+    flex-shrink: 0;
+  }
+
+  .list-search-header .search-wrap {
+    margin: 0;
+  }
+
+  .list-search-header .search-input {
+    padding: 7px 28px 7px 31px;
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    box-shadow: var(--shadow-sm);
+  }
+
+  :global([data-theme="dark"]) .list-search-header .search-input {
+    background: var(--bg-input);
+    box-shadow: none;
+  }
+
+  .list-search-header .search-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-halo);
+  }
 
   .search-wrap {
     position: relative;
@@ -6101,7 +6131,14 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+    padding: 6px 8px 10px;
     scroll-padding-top: 40px;
+  }
+
+  .list-scroll [role="list"] {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .list-empty { padding: 16px 10px; text-align: center; font-size: var(--font-size-sm); }
@@ -6116,9 +6153,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    min-height: 22px;
-    margin: 10px 0 2px;
-    padding: 2px 6px 2px 8px;
+    min-height: 24px;
+    margin: 6px 0 4px;
+    padding: 4px 6px 4px 8px;
     position: sticky;
     top: 0;
     z-index: 1;
@@ -6187,17 +6224,17 @@
   .chan-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     width: 100%;
     text-align: left;
-    padding: 4px 6px 4px 4px;
+    padding: 2px 6px 2px 9px;
     border: 0;
     background: transparent;
     color: inherit;
     border-radius: var(--radius-md);
     /* Anchors the joining sweep below. */
     position: relative;
-    transition: background-color var(--transition-fast) ease;
+    transition: background-color var(--transition-fast) ease, box-shadow var(--transition-fast) ease;
   }
 
   .chan-row-main {
@@ -6207,7 +6244,7 @@
     flex: 1;
     min-width: 0;
     text-align: left;
-    padding: 6px 4px;
+    padding: 5px 2px;
     border: 0;
     background: transparent;
     color: inherit;
@@ -6384,25 +6421,27 @@
   }
 
   .chan-door {
-    font-size: var(--font-size-sm);
-    padding: 5px 12px;
-    min-width: 62px;
+    font-size: var(--font-size-xs);
+    padding: 4px 11px;
+    min-width: 54px;
     text-align: center;
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     transition: transform var(--transition-fast) ease;
   }
 
-  /* Tinted at rest so a column of them does not outshout the rooms you are
-     in, and filled once the row is reached, where the click is about to go. */
+  /* Raised crisp button at rest so Discover matches the rest of the app,
+     filling solid accent once the row is reached where the click is headed. */
   .chan-join {
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    background: var(--btn-bg);
     color: var(--text-accent);
-    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--btn-border));
+    box-shadow: var(--btn-shadow);
     font-weight: 600;
     transition:
       background-color var(--transition-fast) ease,
       border-color var(--transition-fast) ease,
       color var(--transition-fast) ease,
+      box-shadow var(--transition-fast) ease,
       transform var(--transition-fast) ease;
   }
 
@@ -6412,6 +6451,7 @@
     background: var(--accent);
     border-color: var(--accent);
     color: var(--on-accent);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 28%, transparent);
   }
 
   .chan-join:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
@@ -6431,12 +6471,20 @@
   .chan-members {
     display: inline-flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 3px;
+    min-width: 24px;
     flex-shrink: 0;
     font-size: var(--font-size-xs);
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     line-height: 1;
+    transition: color var(--transition-fast) ease;
+  }
+
+  .chan-row:hover .chan-members,
+  .chan-row.active .chan-members {
+    color: var(--text-secondary);
   }
 
   .chan-members svg {
@@ -6501,14 +6549,18 @@
 
   .chan-snooze svg { width: 12px; height: 12px; }
 
-  /* Hidden until the row is reached, like Remove on a Discover row, and in
-     the same slot, so joined and unjoined rows line up. */
+  /* Hidden until the row is reached, softly visible on the active row so the
+     options menu is discoverable without cluttering inactive rooms. */
   .row-more > summary {
+    width: 24px;
+    height: 24px;
     opacity: 0;
     transition:
       opacity var(--transition-fast) ease,
       background-color var(--transition-fast) ease;
   }
+
+  .chan-row.active .row-more > summary { opacity: 0.55; }
 
   .chan-row:hover .row-more > summary,
   .chan-row:focus-within .row-more > summary,
@@ -6522,25 +6574,27 @@
   }
 
   .chan-row.active {
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg-hover));
+    background: color-mix(in srgb, var(--accent) 11%, var(--bg-hover));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
   .chan-row.active::before {
     content: '';
     position: absolute;
     inset-block: 7px;
-    inset-inline-start: 0;
-    width: 2px;
+    inset-inline-start: 3px;
+    width: 3px;
     border-radius: var(--radius-pill);
     background: var(--accent);
   }
 
   .chan-row.active .chan-name {
     color: var(--text-accent);
+    font-weight: 600;
   }
 
-  /* Filled accent with a white hash, in the list and the header. A wash
-     disappears against both the room card and the surface bar. */
+  /* Filled accent with a white hash in the conversation header; in the list,
+     three quiet tiers separate the active room, your other rooms, and Discover. */
   .chan-avatar {
     width: var(--avatar-size);
     height: var(--avatar-size);
@@ -6553,28 +6607,52 @@
     align-items: center;
     justify-content: center;
     position: relative;
+    transition:
+      background-color var(--transition-fast) ease,
+      border-color var(--transition-fast) ease,
+      color var(--transition-fast) ease,
+      box-shadow var(--transition-fast) ease;
   }
 
   .chan-avatar svg { width: 14px; height: 15px; }
 
-  /* Not joined yet: the same mark, outlined, so your rooms and the ones on
-     offer read apart before any heading is read. It fills as the row is
-     reached, the way joining would make it. */
-  .chan-row.discover .chan-avatar {
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  .chan-row .chan-avatar {
+    width: var(--avatar-size-compact);
+    height: var(--avatar-size-compact);
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
     color: var(--text-accent);
-    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
-    transition:
-      background-color var(--transition-fast) ease,
-      border-color var(--transition-fast) ease,
-      color var(--transition-fast) ease;
+    border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+
+  .chan-row .chan-avatar svg { width: 13px; height: 14px; }
+
+  .chan-row:not(.discover):hover .chan-avatar {
+    background: color-mix(in srgb, var(--accent) 18%, var(--bg-secondary));
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+
+  .chan-row.active .chan-avatar,
+  .chan-row.active:hover .chan-avatar {
+    background: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 75%, var(--border));
+    color: var(--on-accent);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+
+  /* Not joined yet: a calm neutral mark so your rooms and the ones on offer
+     read apart before any heading is read, warming to accent on hover. */
+  .chan-row.discover .chan-avatar {
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    border-color: var(--border);
   }
 
   .chan-row.discover:hover .chan-avatar,
   .chan-row.discover.highlighted .chan-avatar {
-    background: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 72%, var(--border));
-    color: var(--on-accent);
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg-secondary));
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    color: var(--text-accent);
   }
 
   .chan-avatar.sm { width: var(--avatar-size-compact); height: var(--avatar-size-compact); }
@@ -7272,7 +7350,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 0 8px 8px;
+    padding: 8px;
+    background: var(--bg-primary);
   }
 
   /* Same card as a friend chat's file attachment: corners, padding, lift. */

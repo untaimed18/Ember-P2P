@@ -5713,8 +5713,8 @@
         <button class="secondary bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
           {copyingLinks === 'checked' ? m.library_copying() : plural(checkedCount, { one: m.search_bulk_copy_link_one, other: () => m.search_bulk_copy_links_other({ count: formatNumber(checkedCount) }) })}
         </button>
-        <button class="ghost bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
-        <button class="ghost bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
+        <button class="secondary bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
+        <button class="secondary bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
         {#if bulkDownloadMessage}
           <span class={bulkDownloadHasFailures ? 'error-msg' : 'success-msg'}>{bulkDownloadMessage}</span>
         {/if}

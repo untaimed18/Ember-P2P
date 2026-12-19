@@ -1475,6 +1475,8 @@
   "library_title": "資源庫",
   "library_opening": "正在開啟…",
   "library_open_collection": "開啟 eMule 合集",
+  "library_received_files": "已接收檔案",
+  "library_collections_button": "合集",
   "library_chat_files": "Chat Files",
   "library_chat_files_title": "開啟好友在聊天中傳給你的檔案所在的資料夾。此資料夾不會分享。",
   "library_channel_files": "Channel Files",

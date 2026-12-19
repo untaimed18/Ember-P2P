@@ -124,8 +124,8 @@
   import { isServer } from '$lib/runtime';
   import { saveToThisComputer } from '$lib/runtime/web/files';
   import { binIsRecycleBin } from '$lib/platform';
-  import { inertBackground, inertDuringOutro, trapTabKey } from '$lib/a11y';
-  import { ctxMenuPosition, ctxSubmenuPlacement } from '$lib/actions/ctxMenu';
+  import { inertBackground, inertDuringOutro, menuKeydown, trapTabKey } from '$lib/a11y';
+  import { ctxMenuPosition, ctxSubmenuPlacement, resolveSubmenuPlacement } from '$lib/actions/ctxMenu';
   import { hoverSubmenus } from '$lib/hoverSubmenus';
   import { appSettings } from '$lib/stores/settings';
   import { openWebService } from '$lib/api/settings';
@@ -3536,7 +3536,104 @@
     }
     return false;
   }
-  function onDocClick() { if (mounted) closeCtx(); }
+  let headerMenuReflow: (() => void) | null = null;
+  let headerMenuReflowOwner: HTMLDetailsElement | null = null;
+
+  function clearHeaderMenuReflow() {
+    if (headerMenuReflow) {
+      window.removeEventListener('resize', headerMenuReflow);
+      headerMenuReflow = null;
+      headerMenuReflowOwner = null;
+    }
+  }
+
+  function closeHeaderMenus(except?: HTMLDetailsElement | null) {
+    if (typeof document === 'undefined') return;
+    for (const el of document.querySelectorAll<HTMLDetailsElement>('.header-menu[open]')) {
+      if (el !== except) el.open = false;
+    }
+  }
+
+  function placeHeaderMenu(menuDetails: HTMLDetailsElement) {
+    const panel = menuDetails.querySelector<HTMLElement>('.header-menu-panel');
+    const trigger = menuDetails.querySelector('summary');
+    if (!menuDetails.open || !panel || !trigger) return;
+    panel.style.maxHeight = '';
+    panel.style.overflowY = '';
+    const rect = trigger.getBoundingClientRect();
+    const gap = 4;
+    const margin = 8;
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
+    const placement = resolveSubmenuPlacement(
+      { top: rect.bottom + gap, bottom: rect.top - gap, left: rect.left, right: rect.right },
+      { width, height },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+    const shown = placement.maxHeight ?? height;
+    if (placement.maxHeight !== null) {
+      panel.style.maxHeight = `${placement.maxHeight}px`;
+      panel.style.overflowY = 'auto';
+    }
+    panel.style.top = `${placement.flipUp ? rect.top - gap - shown : rect.bottom + gap}px`;
+    panel.style.left = `${Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin))}px`;
+  }
+
+  function onHeaderMenuToggle(e: Event & { currentTarget: HTMLDetailsElement }) {
+    const menuDetails = e.currentTarget;
+    if (!menuDetails.open) {
+      if (headerMenuReflowOwner === menuDetails) clearHeaderMenuReflow();
+      return;
+    }
+    clearHeaderMenuReflow();
+    closeHeaderMenus(menuDetails);
+    const reflow = () => placeHeaderMenu(menuDetails);
+    headerMenuReflow = reflow;
+    headerMenuReflowOwner = menuDetails;
+    reflow();
+    window.addEventListener('resize', reflow);
+  }
+
+  function onHeaderMenuKeydown(e: KeyboardEvent & { currentTarget: HTMLDetailsElement }) {
+    const menuDetails = e.currentTarget;
+    if (e.key === 'Escape' && menuDetails.open) {
+      e.preventDefault();
+      e.stopPropagation();
+      menuDetails.open = false;
+      menuDetails.querySelector('summary')?.focus();
+      return;
+    }
+    if (!menuDetails.open) {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      menuDetails.open = true;
+    }
+    menuKeydown(e, menuDetails.querySelector<HTMLElement>('.header-menu-panel'));
+  }
+
+  function onHeaderMenuFocusout(e: FocusEvent & { currentTarget: HTMLDetailsElement }) {
+    const menuDetails = e.currentTarget;
+    if (menuDetails.open && e.relatedTarget instanceof Node && !menuDetails.contains(e.relatedTarget)) {
+      menuDetails.open = false;
+    }
+  }
+
+  function runFromHeaderMenu(e: MouseEvent & { currentTarget: HTMLElement }, run: () => void) {
+    const menuDetails = e.currentTarget.closest('details');
+    if (menuDetails) {
+      menuDetails.open = false;
+      menuDetails.querySelector('summary')?.focus();
+    }
+    run();
+  }
+
+  function onDocClick(e: MouseEvent) {
+    if (!mounted) return;
+    closeCtx();
+    const target = e.target;
+    for (const el of document.querySelectorAll<HTMLDetailsElement>('.header-menu[open]')) {
+      if (!(target instanceof Node && el.contains(target))) el.open = false;
+    }
+  }
 
   function isTypingTarget(el: EventTarget | null): boolean {
     if (!(el instanceof HTMLElement)) return false;
@@ -3620,6 +3717,16 @@
   function onPageKeyDown(e: KeyboardEvent) {
     if (!mounted) return;
     if ((ctxMenu || folderCtx) && e.key === 'Escape') { closeCtxAndRefocus(); e.preventDefault(); e.stopPropagation(); return; }
+    if (e.key === 'Escape') {
+      const openHeaderMenu = document.querySelector<HTMLDetailsElement>('.header-menu[open]');
+      if (openHeaderMenu) {
+        openHeaderMenu.open = false;
+        openHeaderMenu.querySelector('summary')?.focus();
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
     // Tab leaves the menu, so the menu goes with it, as the column menu does.
     if ((ctxMenu || folderCtx) && e.key === 'Tab') { closeCtxAndRefocus(); return; }
     if ((ctxMenu || folderCtx) && handleCtxMenuKey(e)) return;
@@ -4737,6 +4844,7 @@
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onScanVisibilityChange);
       }
+      clearHeaderMenuReflow();
       refreshDebounce.cancel();
       if (searchDebounceTimer) { clearTimeout(searchDebounceTimer); searchDebounceTimer = null; }
       if (commentSaveTimer) {
@@ -4847,14 +4955,14 @@
     {#if narrowLayout}
       <button
         type="button"
-        class="ghost folder-btn"
+        class="ghost header-btn"
         bind:this={foldersToggleEl}
         aria-expanded={foldersPanelOpen}
         aria-controls="library-folders"
         onclick={() => (foldersPanelOpen ? closeFoldersPanel() : openFoldersPanel())}
       >
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
+        <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>
         </svg>
         {m.library_shared_folders()}
       </button>
@@ -4862,52 +4970,134 @@
       <span class="header-divider" aria-hidden="true"></span>
     {/if}
     {#if !isServer}
-    <!-- Files people handed you, kept apart from Downloads and not shared. -->
-    <button
-      type="button"
-      class="ghost folder-btn"
-      title={m.library_chat_files_title()}
-      onclick={() => void openChatFilesFolder().catch((e) => toastError(translateError(e)))}
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
-      </svg>
-      {m.library_chat_files()}
-    </button>
-    <button
-      type="button"
-      class="ghost folder-btn"
-      title={m.library_channel_files_title()}
-      onclick={() => void openChannelFilesFolder().catch((e) => toastError(translateError(e)))}
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
-      </svg>
-      {m.library_channel_files()}
-    </button>
-    <button
-      type="button"
-      class="ghost folder-btn"
-      title={m.library_feed_files_title()}
-      onclick={() => void openFeedFilesFolder().catch((e) => toastError(translateError(e)))}
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
-      </svg>
-      {m.library_feed_files()}
-    </button>
-    <span class="header-divider" aria-hidden="true"></span>
+      <!-- Files people handed you, kept apart from Downloads and not shared. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <details class="header-menu" onkeydown={onHeaderMenuKeydown} onfocusout={onHeaderMenuFocusout} ontoggle={onHeaderMenuToggle}>
+        <summary class="header-menu-trigger" aria-haspopup="menu">
+          <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>
+          </svg>
+          {m.library_received_files()}
+          <svg class="header-menu-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 4.5l3 3 3-3"/>
+          </svg>
+        </summary>
+        <div class="header-menu-panel" role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            class="header-menu-item"
+            title={m.library_chat_files_title()}
+            onclick={(e) => runFromHeaderMenu(e, () => void openChatFilesFolder().catch((err) => toastError(translateError(err))))}
+          >
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/>
+            </svg>
+            <span class="header-menu-label">{m.library_chat_files()}</span>
+            <svg class="header-menu-ext" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5h5v5"/><path d="M9.5 2.5L3 9"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="header-menu-item"
+            title={m.library_channel_files_title()}
+            onclick={(e) => runFromHeaderMenu(e, () => void openChannelFilesFolder().catch((err) => toastError(translateError(err))))}
+          >
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="6.2" y1="2.5" x2="4.8" y2="13.5"/><line x1="11.2" y1="2.5" x2="9.8" y2="13.5"/>
+              <line x1="2.5" y1="6" x2="13.5" y2="6"/><line x1="2.5" y1="10" x2="13.5" y2="10"/>
+            </svg>
+            <span class="header-menu-label">{m.library_channel_files()}</span>
+            <svg class="header-menu-ext" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5h5v5"/><path d="M9.5 2.5L3 9"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="header-menu-item"
+            title={m.library_feed_files_title()}
+            onclick={(e) => runFromHeaderMenu(e, () => void openFeedFilesFolder().catch((err) => toastError(translateError(err))))}
+          >
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/>
+              <path d="M3 7.8a5.2 5.2 0 0 1 5.2 5.2"/>
+              <path d="M3 3.5a9.5 9.5 0 0 1 9.5 9.5"/>
+            </svg>
+            <span class="header-menu-label">{m.library_feed_files()}</span>
+            <svg class="header-menu-ext" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5h5v5"/><path d="M9.5 2.5L3 9"/>
+            </svg>
+          </button>
+        </div>
+      </details>
     {/if}
-    <button class="ghost" onclick={handleOpenCollection} disabled={collectionLoading}>
-      {#if collectionLoading}
-        <span class="spinner xs current" aria-hidden="true"></span> {m.library_opening()}
-      {:else}
-        {m.library_open_collection()}
-      {/if}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <details class="header-menu" onkeydown={onHeaderMenuKeydown} onfocusout={onHeaderMenuFocusout} ontoggle={onHeaderMenuToggle}>
+      <summary class="header-menu-trigger" aria-haspopup="menu">
+        {#if collectionLoading}
+          <span class="spinner xs current" aria-hidden="true"></span>
+        {:else}
+          <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.2 2 5.3l6 3.1 6-3.1-6-3.1z"/>
+            <path d="M2 8.2l6 3.1 6-3.1"/>
+            <path d="M2 11.1l6 3.1 6-3.1"/>
+          </svg>
+        {/if}
+        {m.library_collections_button()}
+        <svg class="header-menu-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 4.5l3 3 3-3"/>
+        </svg>
+      </summary>
+      <div class="header-menu-panel" role="menu">
+        <button
+          type="button"
+          role="menuitem"
+          class="header-menu-item"
+          disabled={collectionLoading}
+          onclick={(e) => runFromHeaderMenu(e, () => void handleOpenCollection())}
+        >
+          {#if collectionLoading}
+            <span class="spinner xs current" aria-hidden="true"></span>
+            <span class="header-menu-label">{m.library_opening()}</span>
+          {:else}
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 5a1 1 0 0 1 1-1h3l1.3 1.4H13a1 1 0 0 1 1 1v1.2H2z"/>
+              <path d="M2 7.6h12l-.9 4.6a1 1 0 0 1-1 .8H3.9a1 1 0 0 1-1-.8z"/>
+            </svg>
+            <span class="header-menu-label">{m.library_open_collection()}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="header-menu-item"
+          onclick={(e) => runFromHeaderMenu(e, () => openCreateDialog())}
+        >
+          <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="11" height="11" rx="2"/>
+            <line x1="8" y1="5.2" x2="8" y2="10.8"/>
+            <line x1="5.2" y1="8" x2="10.8" y2="8"/>
+          </svg>
+          <span class="header-menu-label">{m.library_create_collection()}</span>
+        </button>
+      </div>
+    </details>
+    <button type="button" class="ghost header-btn" onclick={() => (categoriesOpen = true)} title={m.transfers_categories_subtitle()}>
+      <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2.5 8.6V3.5a1 1 0 0 1 1-1h5.1a1 1 0 0 1 .7.3l4.2 4.2a1 1 0 0 1 0 1.4l-4.6 4.6a1 1 0 0 1-1.4 0L2.8 9.3a1 1 0 0 1-.3-.7z"/>
+        <circle cx="5.8" cy="5.8" r="0.9" fill="currentColor" stroke="none"/>
+      </svg>
+      {m.library_categories_button()}
     </button>
-    <button class="ghost" onclick={() => openCreateDialog()}>{m.library_create_collection()}</button>
-    <button class="ghost" onclick={() => (categoriesOpen = true)} title={m.transfers_categories_subtitle()}>{m.library_categories_button()}</button>
-    <button class="ghost" onclick={handleReload} disabled={reloading}>{m.library_reload()}</button>
+    <button type="button" class="ghost header-btn" onclick={handleReload} disabled={reloading}>
+      <svg class="header-btn-icon" class:spinning={reloading} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
+      </svg>
+      {m.library_reload()}
+    </button>
   </div>
 </div>
 
@@ -6966,16 +7156,146 @@
   .page-header h2 { margin: 0; }
   .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-  .folder-btn {
+  .header-btn,
+  .header-menu-trigger {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    padding: 7px 12px;
+    line-height: 1.25;
+    white-space: nowrap;
   }
 
-  .folder-btn svg {
+  .header-btn-icon {
     width: 15px;
     height: 15px;
     flex-shrink: 0;
+    color: var(--text-secondary);
+    transition: color var(--transition-fast);
+  }
+  .header-btn:hover:not(:disabled) .header-btn-icon,
+  .header-menu-trigger:hover .header-btn-icon,
+  .header-menu[open] > .header-menu-trigger .header-btn-icon {
+    color: var(--text-primary);
+  }
+  .header-btn-icon.spinning {
+    animation: header-spin 0.85s linear infinite;
+  }
+  @keyframes header-spin {
+    to { transform: rotate(360deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .header-btn-icon.spinning { animation: none; }
+  }
+
+  .header-menu {
+    position: relative;
+  }
+  .header-menu-trigger {
+    list-style: none;
+    padding-right: 10px;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: 500;
+    color: var(--text-primary);
+    background: var(--btn-bg);
+    border: 1px solid var(--btn-border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--btn-shadow);
+    cursor: pointer;
+    user-select: none;
+    transition:
+      background-color var(--transition-normal) ease,
+      color var(--transition-normal) ease,
+      border-color var(--transition-normal) ease,
+      box-shadow var(--transition-normal) ease;
+  }
+  .header-menu-trigger::-webkit-details-marker {
+    display: none;
+  }
+  .header-menu-trigger:hover,
+  .header-menu[open] > .header-menu-trigger {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
+  }
+  .header-menu-trigger:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .header-menu-chevron {
+    margin-inline-start: 1px;
+    color: var(--text-muted);
+    transition: transform var(--transition-fast), color var(--transition-fast);
+  }
+  .header-menu[open] .header-menu-chevron {
+    transform: rotate(180deg);
+    color: var(--text-primary);
+  }
+  .header-menu-panel {
+    position: fixed;
+    z-index: 9999;
+    min-width: 196px;
+    padding: 4px;
+    background: var(--ctx-surface);
+    border: 1px solid var(--ctx-border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--ctx-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    animation: ctx-menu-in 0.12s ease-out;
+  }
+  .header-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    padding: 7px 10px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-primary);
+    box-shadow: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .header-menu-item:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .header-menu-item:disabled {
+    background: transparent;
+    color: var(--text-disabled);
+    cursor: not-allowed;
+    opacity: 0.7;
+  }
+  .header-menu-icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+  .header-menu-item:hover:not(:disabled) .header-menu-icon {
+    color: var(--text-primary);
+  }
+  .header-menu-label {
+    flex: 1;
+  }
+  .header-menu-ext {
+    width: 11px;
+    height: 11px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+    opacity: 0.65;
+    transition: opacity var(--transition-fast), transform var(--transition-fast);
+  }
+  .header-menu-item:hover:not(:disabled) .header-menu-ext {
+    opacity: 1;
+    transform: translate(1px, -1px);
   }
 
   .header-divider {
@@ -7102,7 +7422,7 @@
     text-transform: none;
     letter-spacing: normal;
   }
-  .folder-tree { flex: 1 1 auto; overflow-y: auto; padding: 8px; min-height: 80px; container-type: inline-size; }
+  .folder-tree { flex: 1 1 auto; overflow-y: auto; padding: 8px; min-height: 80px; container-type: inline-size; background: var(--bg-primary); }
   /* Beside a share's three buttons a narrow sidebar left the name almost no
      room, so below this the buttons take a line of their own under it. */
   @container (max-width: 220px) {
@@ -8071,8 +8391,9 @@
   .bulk-prio-seg {
     display: inline-flex;
     align-items: stretch;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-sm);
+    box-shadow: var(--btn-shadow);
     overflow: hidden;
   }
   /* 22px inside the group's 1px border, level with the 24px `.tb-btn`s. */
@@ -8082,10 +8403,10 @@
     padding: 2px 9px;
     min-height: 22px;
     border: none;
-    border-left: 1px solid var(--border);
+    border-left: 1px solid var(--btn-border);
     border-radius: 0;
-    background: var(--bg-secondary);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    color: var(--text-primary);
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--transition-fast) ease, color var(--transition-fast) ease;

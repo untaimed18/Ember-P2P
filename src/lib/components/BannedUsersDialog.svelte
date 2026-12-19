@@ -384,6 +384,7 @@
     min-height: 180px;
     overflow-y: auto;
     padding: 8px 12px 12px;
+    background: var(--bg-primary);
   }
 
   .banned-placeholder {
@@ -430,7 +431,7 @@
     top: -8px;
     z-index: 1;
     padding: 8px 10px 6px;
-    background: var(--bg-secondary);
+    background: var(--bg-primary);
     font-size: var(--font-size-2xs);
     font-weight: 700;
     letter-spacing: 0.5px;
