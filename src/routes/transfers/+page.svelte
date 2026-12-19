@@ -77,6 +77,8 @@
   import { passiveScroll } from '$lib/actions/passiveScroll';
   import { MQ_MAX_LG } from '$lib/layoutBreakpoints';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
+  import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import { TableWindow } from '$lib/tableWindow.svelte';
   import { isShortcutLetter } from '$lib/shortcutKey';
 
@@ -593,10 +595,12 @@
   let renameDialog: {
     open: boolean;
     id: string;
+    /** The name it had when the dialog opened, so Save waits for a change. */
+    oldName: string;
     value: string;
     error: string | null;
     busy: boolean;
-  } = $state({ open: false, id: '', value: '', error: null, busy: false });
+  } = $state({ open: false, id: '', oldName: '', value: '', error: null, busy: false });
   let renameInputEl: HTMLInputElement | undefined = $state();
   let renameModalEl: HTMLDivElement | undefined = $state();
   let renameOverlayEl: HTMLDivElement | undefined = $state();
@@ -1563,6 +1567,18 @@
   // only those near the viewport are mounted. The whole ledger is reachable;
   // it used to stop at its first 1,000 rows.
   let bottomPaneEl: HTMLDivElement | undefined = $state(undefined);
+
+  // A tab's content eases in like the underline beneath the tab, rather than
+  // the table swapping in a single frame. Not on the first draw.
+  let bottomViewShown: string | null = null;
+  $effect(() => {
+    const view = bottomView;
+    const el = untrack(() => bottomPaneEl);
+    const first = bottomViewShown === null;
+    bottomViewShown = view;
+    if (first || !el || untrack(() => prefersReducedMotion.current) || typeof el.animate !== 'function') return;
+    el.animate([{ opacity: 0.3 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
+  });
   const queueWindow = new TableWindow(() => filteredUploadQueueClients.length, {
     minRows: 150,
     rowHeight: 28,
@@ -3176,6 +3192,7 @@
     renameDialog = {
       open: true,
       id: t.id,
+      oldName: t.file_name,
       value: t.file_name,
       error: null,
       busy: false,
@@ -3184,7 +3201,7 @@
 
   function closeRename() {
     if (renameDialog.busy) return;
-    renameDialog = { open: false, id: '', value: '', error: null, busy: false };
+    renameDialog = { open: false, id: '', oldName: '', value: '', error: null, busy: false };
   }
 
   async function submitRename() {
@@ -3195,7 +3212,7 @@
     renameDialog.error = null;
     try {
       setLocalFileName(id, await renameTransfer(id, value));
-      renameDialog = { open: false, id: '', value: '', error: null, busy: false };
+      renameDialog = { open: false, id: '', oldName: '', value: '', error: null, busy: false };
     } catch (e: unknown) {
       renameDialog.busy = false;
       renameDialog.error = toErrorMsg(e);
@@ -4756,6 +4773,17 @@
     if (moves.includes(e.key) || (e.key.length === 1 && e.key !== ' ')) e.preventDefault();
   }
 
+  function chooseFinishAction(action: FinishAction) {
+    if (action === finishChoice) return;
+    setFinishAction(action).then(() => {
+      // Said once, out loud: otherwise nothing explains why choosing it with
+      // nothing downloading does nothing yet.
+      if ($finishAction?.waitingForDownloads) showInfo(m.transfers_finish_action_waiting());
+    }, (err: unknown) => {
+      transferError = toErrorMsg(err);
+    });
+  }
+
   /** No confirmation: the rows can be had back from the Undo toast, and
    *  clearing only takes them off the list. */
   function clearCompletedWithUndo() {
@@ -6051,7 +6079,10 @@
 }} />
 
 <div class="page-header">
-  <h2>{m.transfers_title()}</h2>
+  <div>
+    <h2>{m.transfers_title()}</h2>
+    <p class="page-subtitle">{m.transfers_page_subtitle()}</p>
+  </div>
   <div class="header-actions">
     <button
       class="ghost paste-link-btn"
@@ -6188,46 +6219,30 @@
         {/if}
       </span>
       <div class="toolbar-actions">
-        {#if !isServer}
-        <label
-          class="finish-action"
-          class:armed={finishChoice !== 'none'}
-          title={$finishAction?.waitingForDownloads ? m.transfers_finish_action_waiting() : m.transfers_finish_action_title()}
-        >
-          <span>{m.transfers_finish_action_label()}</span>
-          <select
-            class="tb-btn tb-select"
-            value={finishChoice}
-            onkeydown={holdClosedSelectKeys}
-            onchange={(e) => {
-              const select = e.currentTarget;
-              setFinishAction(select.value as FinishAction).then(() => {
-                // Said once, out loud: otherwise only the tooltip explains
-                // why choosing it with nothing downloading does nothing yet.
-                if ($finishAction?.waitingForDownloads) showInfo(m.transfers_finish_action_waiting());
-              }, (err: unknown) => {
-                select.value = finishChoice;
-                transferError = toErrorMsg(err);
-              });
-            }}
-          >
-            <option value="none">{m.transfers_finish_action_none()}</option>
-            <option value="exit">{m.transfers_finish_action_exit()}</option>
-            {#if $finishAction?.sleepSupported}
-              <option value="sleep">{m.transfers_finish_action_sleep()}</option>
-            {/if}
-          </select>
-        </label>
-        <span class="toolbar-sep"></span>
-        {/if}
         <div class="tb-segmented" role="group" aria-label={m.transfers_toggle_cols_title()} title={m.transfers_toggle_cols_title()}>
           <button type="button" class="tb-btn" aria-pressed={!showAdvancedDlCols} onclick={() => { if (showAdvancedDlCols) toggleAdvancedDlCols(); }}>{m.transfers_toggle_compact()}</button>
           <button type="button" class="tb-btn" aria-pressed={showAdvancedDlCols} onclick={() => { if (!showAdvancedDlCols) toggleAdvancedDlCols(); }}>{m.transfers_toggle_full()}</button>
         </div>
-        <span class="toolbar-sep"></span>
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <details class="toolbar-more" onkeydown={onMoreKeydown} onfocusout={onMoreFocusout} ontoggle={onMoreToggle}>
-          <summary class="tb-btn" title={m.common_more()} aria-haspopup="menu">{m.common_more()}</summary>
+          <!-- Tinted with a dot while an exit or sleep is armed: the choice
+               lives in this menu now, and must not be out of sight. -->
+          <summary
+            class="tb-btn"
+            class:finish-armed={finishChoice !== 'none'}
+            title={finishChoice === 'exit'
+              ? m.transfers_finish_action_armed({ action: m.transfers_finish_action_exit() })
+              : finishChoice === 'sleep'
+                ? m.transfers_finish_action_armed({ action: m.transfers_finish_action_sleep() })
+                : m.common_more()}
+            aria-haspopup="menu"
+          >
+            {#if finishChoice !== 'none'}<span class="finish-armed-dot" aria-hidden="true"></span>{/if}
+            {m.common_more()}
+            <svg class="toolbar-more-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5l3 3 3-3"/>
+            </svg>
+          </summary>
           <div class="toolbar-more-menu" role="menu">
             <button type="button" role="menuitem" onclick={(e) => runFromMore(e, () => void handlePauseAll())}>{m.transfers_pause_all()}</button>
             <button type="button" role="menuitem" onclick={(e) => runFromMore(e, () => void handleResumeAll())}>{m.transfers_resume_all()}</button>
@@ -6240,6 +6255,16 @@
             {/if}
             <div class="toolbar-more-sep" role="separator"></div>
             <button type="button" role="menuitemcheckbox" aria-checked={completedFirst} onclick={(e) => runFromMore(e, () => completedFirstPref.update((on) => !on))}>{m.transfers_completed_first()}</button>
+            {#if !isServer}
+              <div class="toolbar-more-sep" role="separator"></div>
+              <div class="toolbar-more-label" role="presentation" title={m.transfers_finish_action_title()}>{m.transfers_finish_action_menu_label()}</div>
+              <button type="button" role="menuitemradio" aria-checked={finishChoice === 'none'} onclick={(e) => runFromMore(e, () => chooseFinishAction('none'))}>{m.transfers_finish_action_none()}</button>
+              <button type="button" role="menuitemradio" aria-checked={finishChoice === 'exit'} onclick={(e) => runFromMore(e, () => chooseFinishAction('exit'))}>{m.transfers_finish_action_exit()}</button>
+              {#if $finishAction?.sleepSupported}
+                <button type="button" role="menuitemradio" aria-checked={finishChoice === 'sleep'} onclick={(e) => runFromMore(e, () => chooseFinishAction('sleep'))}>{m.transfers_finish_action_sleep()}</button>
+              {/if}
+              <p class="toolbar-more-note">{m.transfers_finish_action_idle_note()}</p>
+            {/if}
           </div>
         </details>
       </div>
@@ -8289,8 +8314,15 @@
       bind:this={fileDetailsModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="dl-file-details-title" class="modal-title">{m.transfers_file_details_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="file" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="dl-file-details-title" class="dlg-title">{m.transfers_file_details_title()}</span>
+          <span class="dlg-subtitle">
+            <span class="dl-details-status status-{t.status}">{dlStatusLabel(t)}</span>
+            <span>{formatSize(t.total_size)}</span>
+          </span>
+        </div>
         <button
           type="button"
           class="icon-close"
@@ -8302,7 +8334,7 @@
           <IconX size={15} />
         </button>
       </div>
-      <div class="modal-body">
+      <div class="modal-body dl-details-body">
         <!-- The file leads: its type, its full name (release names need the
              width), and where it stands. -->
         <div class="dl-details-hero">
@@ -8320,10 +8352,6 @@
             {:else}
               <bdi class="dl-details-name" dir="auto">{t.file_name}</bdi>
             {/if}
-            <div class="dl-details-meta">
-              <span class="dl-details-status status-{t.status}">{dlStatusLabel(t)}</span>
-              <span class="dl-details-sub">{formatSize(t.total_size)}</span>
-            </div>
           </div>
         </div>
 
@@ -8346,7 +8374,7 @@
             <p class="dl-details-note dl-details-callout">{m.transfers_file_details_untracked()}</p>
           {:else}
             <section class="dl-details-card">
-              <h4 class="dl-details-card-title">{m.transfers_file_details_chunk_map()}</h4>
+              <DialogCardTitle icon="layers" tag="h4">{m.transfers_file_details_chunk_map()}</DialogCardTitle>
               <PartsBar
                 partStatus={d.local_part_status}
                 peerPartStatus={d.swarm_part_status}
@@ -8366,7 +8394,7 @@
           {/if}
 
           <section class="dl-details-card">
-            <h4 class="dl-details-card-title">{m.transfers_file_details_section_progress()}</h4>
+            <DialogCardTitle icon="download" tag="h4">{m.transfers_file_details_section_progress()}</DialogCardTitle>
             <dl class="dl-details-tiles">
               <!-- The tracker's figures where there is one, the transfer row's
                    otherwise: both are gap-derived, and a dialog that shows
@@ -8406,7 +8434,7 @@
           </section>
 
           <section class="dl-details-card">
-            <h4 class="dl-details-card-title">{m.transfers_file_details_section_availability()}</h4>
+            <DialogCardTitle icon="network" tag="h4">{m.transfers_file_details_section_availability()}</DialogCardTitle>
             <dl class="dl-details-tiles">
               <div class="dl-details-tile">
                 <dt>{m.transfers_col_sources()}</dt>
@@ -8495,8 +8523,12 @@
       bind:this={renameModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="dl-rename-title" class="modal-title">{m.transfers_rename_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="pencil" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="dl-rename-title" class="dlg-title">{m.transfers_rename_title()}</span>
+          <span class="dlg-subtitle"><bdi class="dlg-subtitle-text" dir="auto" title={renameDialog.oldName}>{renameDialog.oldName}</bdi></span>
+        </div>
         <button
           type="button"
           class="icon-close"
@@ -8512,13 +8544,17 @@
         class="modal-body"
         onsubmit={(e) => { e.preventDefault(); void submitRename(); }}
       >
-        <label class="rename-label" for="dl-rename-input">{m.transfers_rename_label()}</label>
+        <div class="dlg-field-head">
+          <label class="rename-label" for="dl-rename-input">{m.transfers_rename_label()}</label>
+          <span class="dlg-count" aria-hidden="true">{[...renameDialog.value].length}/255</span>
+        </div>
         <input
           id="dl-rename-input"
           class="rename-input"
           bind:this={renameInputEl}
           bind:value={renameDialog.value}
           disabled={renameDialog.busy}
+          maxlength="255"
           spellcheck="false"
           aria-invalid={renameDialog.error ? 'true' : undefined}
           aria-describedby={renameDialog.error ? 'dl-rename-error' : undefined}
@@ -8528,7 +8564,7 @@
         {/if}
         <div class="modal-footer rename-actions">
           <button type="button" class="ghost" disabled={renameDialog.busy} onclick={closeRename}>{m.common_cancel()}</button>
-          <button type="submit" disabled={renameDialog.busy || !renameDialog.value.trim()}>{renameDialog.busy ? m.transfers_renaming() : m.transfers_rename_save()}</button>
+          <button type="submit" disabled={renameDialog.busy || !renameDialog.value.trim() || renameDialog.value.trim() === renameDialog.oldName}>{renameDialog.busy ? m.transfers_renaming() : m.transfers_rename_save()}</button>
         </div>
       </form>
     </div>
@@ -8562,8 +8598,12 @@
       bind:this={mirrorModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="dl-mirror-title" class="modal-title">{m.transfers_mirror_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="link" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="dl-mirror-title" class="dlg-title">{m.transfers_mirror_title()}</span>
+          <span class="dlg-subtitle"><bdi class="dlg-subtitle-text" dir="auto" title={mirrorDialog.name}>{mirrorDialog.name}</bdi></span>
+        </div>
         <button
           type="button"
           class="icon-close"
@@ -8579,7 +8619,6 @@
         class="modal-body"
         onsubmit={(e) => { e.preventDefault(); void submitAddMirror(); }}
       >
-        <p class="dl-details-note mirror-file" title={mirrorDialog.name}>{mirrorDialog.name}</p>
         <label class="rename-label" for="dl-mirror-input">{m.transfers_mirror_label()}</label>
         <textarea
           id="dl-mirror-input"
@@ -8692,13 +8731,6 @@
     overflow-wrap: anywhere;
   }
 
-  .dl-details-meta {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
   .dl-details-status {
     padding: 1px 8px;
     border-radius: var(--radius-pill);
@@ -8725,6 +8757,10 @@
     margin-bottom: 16px;
   }
 
+  .dl-details-body {
+    background: var(--bg-primary);
+  }
+
   /* Each group of figures on its own card, so the eye can find "how much is
      left" and "who has it" without reading a single long list. */
   .dl-details-card {
@@ -8733,21 +8769,13 @@
     gap: 8px;
     padding: 12px 14px;
     margin-bottom: 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-primary);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
   .dl-details-card:last-child {
     margin-bottom: 0;
-  }
-
-  .dl-details-card-title {
-    margin: 0;
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-secondary);
   }
 
   .dl-details-tiles {
@@ -8841,13 +8869,6 @@
     font-size: var(--font-size-sm);
   }
 
-  .mirror-file {
-    margin: 0 0 10px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   .rename-actions {
     margin-top: 14px;
     padding: 0;
@@ -8939,10 +8960,11 @@
     align-items: center;
     gap: 5px;
     padding: 2px 9px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-pill);
-    background: var(--bg-primary);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
+    color: var(--text-primary);
     font-size: var(--font-size-xs);
     font-weight: 500;
     white-space: nowrap;
@@ -9018,10 +9040,20 @@
     font-weight: 600;
     color: var(--text-secondary);
   }
+  /* One height, radius and weight for every control in the row, with spacing
+     rather than divider rules between the groups. */
   .toolbar-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
+    --tb-h: 26px;
+  }
+  .toolbar-actions .tb-btn {
+    height: var(--tb-h);
+    min-height: var(--tb-h);
+    border-radius: var(--radius-sm);
+    font-weight: 500;
+    line-height: 1;
   }
   /* Below the shared mid breakpoint the action row wraps under the pane title
      rather than running off the pane; the advanced columns have already gone
@@ -9034,12 +9066,6 @@
     .toolbar-actions {
       flex-wrap: wrap;
     }
-  }
-  .toolbar-sep {
-    width: 1px;
-    height: 14px;
-    background: var(--border);
-    margin: 0 2px;
   }
   .tb-btn-wrap {
     display: inline-flex;
@@ -9054,38 +9080,77 @@
     height: auto;
     cursor: pointer;
   }
-  .finish-action {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--font-size-sm);
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-  .finish-action.armed .tb-select {
+  /* An exit or sleep armed from the menu: the button itself says so. */
+  .toolbar-actions .tb-btn.finish-armed {
     border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-secondary));
     color: var(--accent);
   }
-  /* A view option rather than an action: the column set in use is the pressed
-     half. */
-  .tb-segmented {
-    display: inline-flex;
+  .finish-armed-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
-  .tb-segmented .tb-btn {
+  .toolbar-more-label {
+    padding: 4px 10px 2px;
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: default;
+  }
+  .toolbar-more-note {
+    max-width: 220px;
+    margin: 2px 10px 4px 26px;
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
     color: var(--text-muted);
   }
-  .tb-segmented .tb-btn:first-child {
-    border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  /* A view option rather than an action: a track with the column set in use
+     raised out of it, like a switch, instead of two outlined buttons. */
+  .tb-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: var(--tb-h);
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-tertiary);
   }
-  .tb-segmented .tb-btn:last-child {
-    margin-left: -1px;
-    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  .toolbar-actions .tb-segmented .tb-btn {
+    height: calc(var(--tb-h) - 4px);
+    min-height: 0;
+    padding: 0 12px;
+    border: none;
+    border-radius: calc(var(--radius-sm) - 2px);
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
   }
-  .tb-segmented .tb-btn[aria-pressed="true"] {
-    position: relative;
-    background: var(--bg-hover);
-    border-color: var(--accent);
+  .toolbar-actions .tb-segmented .tb-btn:hover:not([aria-pressed="true"]) {
+    background: transparent;
     color: var(--text-primary);
+  }
+  .toolbar-actions .tb-segmented .tb-btn[aria-pressed="true"] {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-sm), 0 0 0 1px var(--border);
+  }
+  /* Dark surfaces get darker as they recede, so the track sinks to the input
+     tone and the chosen half lifts to the hover tone. */
+  :global([data-theme="dark"]) .tb-segmented {
+    background: var(--bg-input);
+  }
+  :global([data-theme="dark"]) .toolbar-actions .tb-segmented .tb-btn[aria-pressed="true"] {
+    background: var(--bg-hover);
+  }
+  .toolbar-more-chevron {
+    margin-inline-start: 1px;
+    opacity: 0.7;
+    transition: transform var(--transition-fast);
+  }
+  .toolbar-more[open] .toolbar-more-chevron {
+    transform: rotate(180deg);
   }
   .toolbar-more {
     position: relative;
@@ -9108,6 +9173,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    animation: ctx-menu-in 0.12s ease-out;
   }
   .toolbar-more-menu button {
     text-align: left;
@@ -9137,7 +9203,8 @@
   }
   /* A setting rather than a command: its tick, drawn as the context menus
      draw theirs, from `aria-checked` so it cannot disagree with it. */
-  .toolbar-more-menu button[role="menuitemcheckbox"] {
+  .toolbar-more-menu button[role="menuitemcheckbox"],
+  .toolbar-more-menu button[role="menuitemradio"] {
     position: relative;
     padding-left: 26px;
   }

@@ -7,6 +7,7 @@
   import { NAV_SHORTCUT_LIMIT, navItems, navShortcutDigit } from '$lib/navItems';
   import { binIsRecycleBin, shortcutAltSymbol, shortcutModSymbol } from '$lib/platform';
   import IconX from './IconX.svelte';
+  import DialogIcon from './DialogIcon.svelte';
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import { inertBackground, trapTabKey } from '$lib/a11y';
@@ -231,8 +232,11 @@
       bind:this={panelEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="shortcut-header">
-        <h3 id="kbd-shortcut-title">{m.shortcuts_dialog_title()}</h3>
+      <div class="shortcut-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="keyboard" size={18} /></span>
+        <div class="dlg-heading">
+          <h3 id="kbd-shortcut-title" class="dlg-title">{m.shortcuts_dialog_title()}</h3>
+        </div>
         <button type="button" class="icon-close" title={m.common_close()} aria-label={m.common_close()} onclick={() => (open = false)}><IconX size={16} /></button>
       </div>
       <!-- Focusable so the list can be scrolled from the keyboard: focus opens
@@ -240,6 +244,7 @@
            that needs a tab stop. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div class="shortcut-body" tabindex="0" role="group" aria-labelledby="kbd-shortcut-title">
+        <div class="shortcut-columns">
         {#each groups as group, gi (gi)}
           <section class="shortcut-group">
             <h4>{group.title()}</h4>
@@ -258,6 +263,7 @@
             </dl>
           </section>
         {/each}
+        </div>
       </div>
       <div class="shortcut-footer">
         <span class="shortcut-hint">{m.shortcuts_dialog_hint_press()} <kbd>{m.shortcuts_key_esc()}</kbd> {m.shortcuts_dialog_hint_to_close()}</span>
@@ -284,32 +290,40 @@
     box-shadow:
       inset 0 1px 0 var(--surface-highlight),
       var(--shadow-lg);
-    width: min(640px, calc(100vw - 40px));
-    max-height: min(80vh, 720px);
+    width: min(1000px, calc(100vw - 40px));
+    max-height: min(90vh, 860px);
     display: flex;
     flex-direction: column;
   }
   .shortcut-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 20px;
+    padding: 12px 16px;
     border-bottom: 1px solid var(--border);
-  }
-
-  .shortcut-header h3 {
-    margin: 0;
-    font-size: var(--font-size-lg);
-    font-weight: 600;
   }
 
   .shortcut-body {
     padding: 16px 20px;
     overflow-y: auto;
     flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
+  }
+
+  /* The groups flow down two columns, so the sheet reads at a glance rather
+     than as one long list. On a wrapper of natural height inside the scroller:
+     columns on a box of fixed height add more columns sideways instead of
+     growing down. A group never splits across them. */
+  .shortcut-columns {
+    column-count: 2;
+    column-gap: 32px;
+  }
+
+  .shortcut-group {
+    break-inside: avoid;
+    margin-bottom: 18px;
+  }
+
+  @media (max-width: 760px) {
+    .shortcut-columns {
+      column-count: 1;
+    }
   }
 
   .shortcut-body:focus-visible {
@@ -335,7 +349,7 @@
 
   .shortcut-row {
     display: grid;
-    grid-template-columns: 180px 1fr;
+    grid-template-columns: 150px 1fr;
     align-items: center;
     gap: 12px;
     padding: 5px 0;

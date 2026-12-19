@@ -74,6 +74,8 @@
   import { openWebService } from '$lib/api/settings';
   import { serviceAvailableFor } from '$lib/webServices';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
+  import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import { extensionFromPath, fileTypeKey } from '$lib/fileTypes';
   import { splitHighlights } from '$lib/highlight';
@@ -5093,7 +5095,10 @@
 }} />
 
 <div class="page-header">
-  <h2>{m.search_title()}</h2>
+  <div>
+    <h2>{m.search_title()}</h2>
+    <p class="page-subtitle">{m.search_page_subtitle()}</p>
+  </div>
 </div>
 
 <div class="search-area">
@@ -5174,7 +5179,7 @@
            with somewhere left to ask; see `can_search_more`. -->
       <button
         type="button"
-        class="ghost search-more-btn"
+        class="secondary search-more-btn"
         onclick={() => void continueSearch()}
         disabled={searchMoreBusy}
         title={m.search_more_title()}
@@ -5317,12 +5322,12 @@
       <span id="filter-type-hint" class="sr-only">{m.search_filter_by_filetype()}</span>
     </div>
 
-    <button class="ghost advanced-toggle" aria-expanded={showAdvancedFilters} aria-controls={showAdvancedFilters ? 'search-advanced-filters' : undefined} onclick={() => (showAdvancedFilters = !showAdvancedFilters)}>
+    <button class="secondary advanced-toggle" aria-expanded={showAdvancedFilters} aria-controls={showAdvancedFilters ? 'search-advanced-filters' : undefined} onclick={() => (showAdvancedFilters = !showAdvancedFilters)}>
       {showAdvancedFilters ? m.search_hide_advanced() : (advancedFilterCount > 0 ? m.search_advanced_filters_count({ count: formatNumber(advancedFilterCount) }) : m.search_advanced_filters())}
     </button>
 
     {#if hasActiveFilters}
-      <button class="ghost clear-filters" onclick={clearFilters}>{m.common_clear_filters()}</button>
+      <button class="secondary clear-filters" onclick={clearFilters}>{m.common_clear_filters()}</button>
     {/if}
 
     <div class="spam-controls">
@@ -5374,7 +5379,7 @@
           </div>
         </span>
       </label>
-      <button type="button" class="ghost spam-data-btn" title={m.settings_spam_db_label()} onclick={() => (spamDataOpen = true)}>
+      <button type="button" class="secondary spam-data-btn" title={m.settings_spam_db_label()} onclick={() => (spamDataOpen = true)}>
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4Z"/>
           <path d="M5.75 8.25 7.25 9.75l3-3.25"/>
@@ -5690,22 +5695,22 @@
           </div>
         </details>
         <button
-          class="ghost copy-links-btn"
+          class="secondary copy-links-btn"
           disabled={copyingLinks !== null || filteredResults.length === 0}
           aria-busy={copyingLinks === 'all'}
           title={m.search_copy_all_links_title()}
           onclick={requestCopyAllLinks}
         >{copyingLinks === 'all' ? m.library_copying() : m.search_copy_all_links()}</button>
-        <button class="ghost clear-results-btn" onclick={requestClearResults}>{m.search_clear_results()}</button>
+        <button class="secondary clear-results-btn" onclick={requestClearResults}>{m.search_clear_results()}</button>
       </div>
     </div>
     {#if checkedCount > 0}
-      <div class="bulk-actions" role="toolbar" aria-label={m.search_bulk_actions_aria()}>
+      <div class="bulk-actions" role="toolbar" aria-label={m.search_bulk_actions_aria()} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
         <span class="bulk-count">{m.search_bulk_selected({ count: formatNumber(checkedCount) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
         <button class="bulk-download-btn" onclick={() => downloadChecked()} disabled={bulkDownloadPending}>
           {bulkDownloadPending ? m.search_downloading_ellipsis() : plural(checkedCount, { one: () => m.search_bulk_download_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_download_other({ count: formatNumber(checkedCount) }) })}
         </button>
-        <button class="ghost bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
+        <button class="secondary bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
           {copyingLinks === 'checked' ? m.library_copying() : plural(checkedCount, { one: m.search_bulk_copy_link_one, other: () => m.search_bulk_copy_links_other({ count: formatNumber(checkedCount) }) })}
         </button>
         <button class="ghost bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
@@ -6309,8 +6314,17 @@
           bind:this={detailsModalEl}
           transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
         >
-        <div class="modal-header">
-          <span id="file-details-title" class="modal-title">{m.search_file_details()}</span>
+        <div class="modal-header dlg-header">
+          <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="file" size={18} /></span>
+          <div class="dlg-heading">
+            <span id="file-details-title" class="dlg-title">{m.search_file_details()}</span>
+            <span class="dlg-subtitle">
+              <span>{formatSize(selectedResult.file.size)}</span>
+              {#if selectedSpam?.is_spam}
+                <span class="dlg-chip danger">{m.search_spam_flagged({ profile: spamProfileText(selectedSpam.profile) })}</span>
+              {/if}
+            </span>
+          </div>
           <button type="button" class="icon-close" bind:this={detailsCloseBtn} title={m.search_close_details_aria()} aria-label={m.search_close_details_aria()} onclick={closeFileDetails}>
             <IconX size={15} />
           </button>
@@ -6413,7 +6427,7 @@
           </div>
           {#if selectedDlTransfer}
             <div class="detail-section">
-              <h4>{m.search_download_status()}</h4>
+              <DialogCardTitle icon="download" tag="h4">{m.search_download_status()}</DialogCardTitle>
               <dl class="detail-grid">
                 <dt>{m.search_status_label()}</dt>
                 <dd><span class="badge {dlBadgeClass(selectedDlTransfer)}">{dlBadgeLabel(selectedDlTransfer)}</span></dd>
@@ -6442,7 +6456,7 @@
             </div>
           {/if}
 
-          <h4>{m.search_notes_comments()}</h4>
+          <DialogCardTitle icon="chat" tag="h4">{m.search_notes_comments()}</DialogCardTitle>
           {#if loadingNotes}
             <p class="hint">{m.search_loading_notes()}</p>
           {:else if notesError}
@@ -6467,7 +6481,7 @@
           {/if}
           
           <div class="publish-note">
-            <h4>{m.search_add_note()}</h4>
+            <DialogCardTitle icon="note" tag="h4">{m.search_add_note()}</DialogCardTitle>
             <div class="note-form">
               <label for="note-rating">{m.search_rating_label()}</label>
               <select id="note-rating" bind:value={noteRating}>
@@ -6477,7 +6491,10 @@
                 {/each}
               </select>
               <label for="note-comment">{m.search_comment_label()}</label>
-              <input id="note-comment" type="text" maxlength="128" bind:value={noteComment} placeholder={m.search_comment_placeholder()} />
+              <span class="note-comment-field">
+                <input id="note-comment" type="text" maxlength="128" bind:value={noteComment} placeholder={m.search_comment_placeholder()} />
+                <span class="dlg-count" aria-hidden="true">{[...noteComment].length}/128</span>
+              </span>
               <button onclick={handlePublishNote} disabled={publishingNote || !selectedResult.file.hash}>{publishingNote ? m.search_publishing() : m.search_publish_note()}</button>
               {#if publishMessage}
                 <span class={publishSuccess ? 'success-msg' : 'error-msg'}>{publishMessage}</span>
@@ -6635,12 +6652,12 @@
     display: flex;
     align-items: stretch;
     max-width: min(240px, 100%);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     background: var(--bg-surface);
     overflow: hidden;
     flex-shrink: 0;
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
     transition: transform var(--transition-fast) ease, box-shadow var(--transition-normal) ease, border-color var(--transition-normal) ease, background-color var(--transition-normal) ease;
   }
 
@@ -7000,10 +7017,11 @@
     justify-content: center;
     font-size: var(--font-size-base);
     font-weight: 700;
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     cursor: pointer;
   }
 
@@ -7148,10 +7166,11 @@
     gap: 6px;
     font-size: var(--font-size-sm);
     padding: 4px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
+    color: var(--text-primary);
     cursor: pointer;
     list-style: none;
     user-select: none;
@@ -7794,8 +7813,25 @@
     border-top: 1px solid var(--border);
   }
 
-  .detail-section h4 {
-    margin: 0 0 8px;
+  .file-details-modal :global(.dlg-card-title) {
+    margin: 16px 0 8px;
+  }
+
+  .detail-section :global(.dlg-card-title) {
+    margin-top: 0;
+  }
+
+  .note-comment-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 12em;
+  }
+
+  .note-comment-field input {
+    flex: 1;
+    min-width: 0;
   }
 
   .spam-chip,
@@ -7841,11 +7877,6 @@
 
   .publish-note {
     margin-top: 12px;
-  }
-
-  .publish-note h4 {
-    font-size: var(--font-size-md);
-    margin-bottom: 8px;
   }
 
   .note-form {
@@ -7925,6 +7956,7 @@
     color: var(--text-secondary);
     font-size: var(--font-size-xs);
     line-height: 1.35;
+    animation: ctx-menu-in 0.12s ease-out;
   }
 
   .spam-tooltip-title {
@@ -7959,10 +7991,11 @@
     align-items: center;
     gap: 6px;
     font-size: var(--font-size-sm);
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-pill);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     padding: 5px 10px;
     cursor: pointer;
     user-select: none;
@@ -7970,7 +8003,7 @@
   }
 
   .filter-toggle:hover {
-    border-color: var(--border-light);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
     background: var(--bg-hover);
     color: var(--text-primary);
   }

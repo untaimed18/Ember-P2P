@@ -352,7 +352,7 @@
     >
       <header class="history-header">
         <div class="history-heading">
-          <span class="history-icon" aria-hidden="true">
+          <span class="dlg-avatar" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M3 12a9 9 0 1 0 3-6.7" />
               <path d="M3 4v4h4" />
@@ -534,17 +534,6 @@
     align-items: flex-start;
     gap: 12px;
     min-width: 0;
-  }
-  .history-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 34px;
-    height: 34px;
-    border-radius: var(--radius-md);
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
   .history-header h3 {
     margin: 0;

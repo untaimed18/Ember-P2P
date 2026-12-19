@@ -23,6 +23,7 @@
   import { translateError } from '$lib/i18n';
   import { inertBackground, inertDuringOutro, trapTabKey } from '$lib/a11y';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import * as m from '$lib/paraglide/messages';
 
@@ -323,6 +324,7 @@
       onoutrostart={inertDuringOutro}
     >
       <div class="picker-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="layers" size={18} /></span>
         <div class="picker-header-text">
           <h3 id="feed-picker-title-{instanceId}">{m.feeds_add_files()}</h3>
           <p class="picker-subtitle" title={feedTitle}><bdi dir="auto">{feedTitle}</bdi></p>
@@ -640,15 +642,15 @@
 
   .picker-header {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
+    align-items: center;
     gap: 12px;
-    padding: 16px 20px;
+    padding: 12px 16px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
 
   .picker-header-text {
+    flex: 1;
     min-width: 0;
   }
 

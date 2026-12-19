@@ -97,6 +97,7 @@
   import { idleAwaySupported } from '$lib/stores/friends';
   import {
     clampInputUtf8Bytes,
+    utf8ByteLength,
     formatDateTime,
     formatDecimal,
     formatNumber,
@@ -129,6 +130,8 @@
     DownloadHistoryStats,
   } from '$lib/types';
   import { onMount, tick, untrack } from 'svelte';
+  import { slide } from 'svelte/transition';
+  import { prefersReducedMotion } from 'svelte/motion';
   import { beforeNavigate } from '$app/navigation';
   import { theme, applyTheme, followSystemTheme, themeFollowsSystem, type Theme } from '$lib/stores/theme';
   import {
@@ -3055,7 +3058,10 @@
 </script>
 
 <div class="page-header sticky-header">
-  <h2>{m.settings_title()}</h2>
+  <div>
+    <h2>{m.settings_title()}</h2>
+    <p class="page-subtitle">{m.settings_page_subtitle()}</p>
+  </div>
   <div class="header-actions">
     <!-- Always present: a live region added together with its text is often
          not announced. -->
@@ -3460,7 +3466,10 @@
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_identity()}</h4>
             <div class="field">
-              <label for="nickname">{m.settings_nickname_label()}</label>
+              <div class="dlg-field-head">
+                <label for="nickname">{m.settings_nickname_label()}</label>
+                <span class="dlg-count" aria-hidden="true">{utf8ByteLength(settings.nickname)}/{NICKNAME_MAX_BYTES}</span>
+              </div>
               <div class="apply-input">
                 <input
                   id="nickname"
@@ -4193,6 +4202,7 @@
               </div>
               <div class="action-row">
                 <button class="action-btn" onclick={() => (historyDataOpen = true)}>{m.settings_history_view()}</button>
+                <span class="action-spacer" aria-hidden="true"></span>
                 <button class="action-btn danger" onclick={() => requestClearHistory('completed')}>{m.settings_clear_completed()}</button>
                 <button class="action-btn danger" onclick={() => requestClearHistory('cancelled')}>{m.settings_clear_cancelled()}</button>
                 <button class="action-btn danger" onclick={() => requestClearHistory('all')}>{m.settings_clear_all_history()}</button>
@@ -4417,6 +4427,7 @@
               <div class="action-row">
                 <button class="action-btn" onclick={() => (spamDataOpen = true)} disabled={spamResetting}>{m.settings_spam_data_view()}</button>
                 <button class="action-btn" onclick={refreshSpamStats} disabled={spamStatsLoading || spamResetting}>{m.settings_refresh_stats()}</button>
+                <span class="action-spacer" aria-hidden="true"></span>
                 <button class="action-btn danger" onclick={handleResetSpamData} disabled={spamResetting}>
                   {spamResetting ? m.settings_resetting() : m.settings_reset_spam_data()}
                 </button>
@@ -4528,7 +4539,10 @@
             <div class="field">
               <div class="webservice-add">
                 <label class="webservice-field">
-                  <span class="hint">{m.webservices_name_label()}</span>
+                  <span class="dlg-field-head">
+                    <span class="webservice-label">{m.webservices_name_label()}</span>
+                    <span class="dlg-count" aria-hidden="true">{[...newWebServiceName].length}/64</span>
+                  </span>
                   <input
                     type="text"
                     bind:value={newWebServiceName}
@@ -4538,7 +4552,7 @@
                   />
                 </label>
                 <label class="webservice-field webservice-field-url">
-                  <span class="hint">{m.webservices_url_label()}</span>
+                  <span class="webservice-label">{m.webservices_url_label()}</span>
                   <input
                     type="text"
                     bind:value={newWebServiceUrl}
@@ -4547,7 +4561,7 @@
                     placeholder={m.webservices_url_placeholder()}
                   />
                 </label>
-                <button class="action-btn" onclick={addWebService}>{m.webservices_add()}</button>
+                <button class="action-btn" onclick={addWebService} disabled={!newWebServiceName.trim() || !newWebServiceUrl.trim()}>{m.webservices_add()}</button>
               </div>
               <span class="hint">{m.webservices_placeholders()}</span>
               <div class="action-row">
@@ -4818,7 +4832,7 @@
                  blocked with nothing on screen to fix. Shown dimmed in that case:
                  still not in force, but reachable. -->
             {#if settings.bandwidth_schedule_enabled || scheduleHasError}
-              <div class="field schedule-editor" class:is-inactive={!settings.bandwidth_schedule_enabled || settings.alt_speed_enabled}>
+              <div class="field schedule-editor" class:is-inactive={!settings.bandwidth_schedule_enabled || settings.alt_speed_enabled} transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
                 {#if settings.bandwidth_schedule.length === 0}
                   <p class="schedule-empty">{m.schedule_empty()}</p>
                 {:else}
@@ -5306,7 +5320,7 @@
               />
             </div>
             {#if settings.antileech_enabled}
-              <div class="field nested antileech-block">
+              <div class="field nested antileech-block" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
                 {#if !antileechLoaded}
                   {#if antileechMessage && antileechMessage.kind === 'err'}
                     <span class="feedback error">{antileechMessage.text}</span>
@@ -5589,7 +5603,10 @@
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_identity()}</h4>
             <div class="field">
-              <label for="channel_username">{m.settings_channel_username_label()}</label>
+              <div class="dlg-field-head">
+                <label for="channel_username">{m.settings_channel_username_label()}</label>
+                <span class="dlg-count" aria-hidden="true">{[...(settings.channel_username ?? '')].length}/{CHANNEL_USERNAME_MAX}</span>
+              </div>
               <div class="apply-input">
                 <input
                   id="channel_username"
@@ -5865,6 +5882,7 @@
                 <button class="action-btn primary" onclick={performRestart} disabled={backupBusy}>
                   {m.settings_restart_now()}
                 </button>
+                <span class="action-spacer" aria-hidden="true"></span>
                 <button class="action-btn danger" onclick={handleDiscardPendingRestore} disabled={backupBusy}>
                   {m.settings_backup_pending_discard()}
                 </button>
@@ -6055,7 +6073,9 @@
 
           <!-- Joined Backup because both move a whole profile in. The scan of
                eMule's folder waits for the section to open (`importOpened`). -->
-          <div class="settings-group">
+          <!-- Across both columns: the import lays its own sections out in two
+               (EmuleImport's container query), too tall for one. -->
+          <div class="settings-group span-columns">
             <h4 class="subsection-title">{m.settings_group_import()}</h4>
             <div class="field">
               <span class="hint">{m.settings_import_desc()}</span>
@@ -6562,7 +6582,9 @@
     grid-template-columns: 220px minmax(0, 1fr);
     gap: 20px;
     padding: 8px 24px 20px;
-    max-width: 1200px;
+    /* The window's width, not a fixed cap: a wide section lays its groups
+       out in two columns (`.card-body` below), which is what lets most of
+       them fit without scrolling. */
     width: 100%;
     box-sizing: border-box;
     min-width: 0;
@@ -6574,9 +6596,10 @@
     flex-direction: column;
     gap: 6px;
     padding: 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     background: var(--bg-secondary);
+    box-shadow: var(--raised-shadow);
     /* Stays in view down a long section, so switching never means scrolling
        back up first. Capped so a short window can still reach every tab. */
     position: sticky;
@@ -6669,9 +6692,9 @@
 
   .card {
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
     overflow: hidden;
     overflow-anchor: none;
     /*
@@ -6696,7 +6719,6 @@
   .card.hidden {
     display: none;
   }
-
   /* Filter mode. `data-filtered` is written by the effect that reads rendered
      text; Svelte never manages it, so the two cannot fight over the same
      attribute.
@@ -6746,14 +6768,13 @@
     gap: 18px;
   }
 
-  /* Names the run of fields under it. */
+  /* Names the run of fields under it, in the card-title style the app's
+     settings windows use, under a section header that carries the icon. */
   .subsection-title {
     margin: 0;
-    font-size: var(--font-size-xs);
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-secondary);
+    font-size: var(--font-size-md);
+    font-weight: 600;
+    color: var(--text-primary);
   }
 
   /* A heading belongs to the controls beneath it, so it sits nearer them than
@@ -6821,6 +6842,9 @@
   .advanced-settings {
     display: block;
   }
+  .advanced-settings:not([open]) > .subsection-title {
+    margin-bottom: 0;
+  }
   .advanced-settings > .hint {
     margin: 11px 0 0;
   }
@@ -6852,17 +6876,20 @@
     background: var(--bg-surface);
   }
 
+  /* The settings windows' header tile (`.dlg-avatar`), so a section reads as
+     the same kind of thing as a window. */
   .card-icon {
     font-size: var(--font-size-2xl);
-    width: 36px;
-    height: 36px;
+    width: 38px;
+    height: 38px;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, #000));
     border-radius: var(--radius-md);
     flex-shrink: 0;
-    color: var(--accent);
+    color: var(--on-accent);
+    box-shadow: var(--shadow-sm);
   }
 
   .card-icon svg {
@@ -6892,6 +6919,85 @@
     padding: 20px 20px 24px;
   }
 
+  /* Measured for the two-column layout below; a container query styles what
+     is inside the container, so the body's own columns hang off its card. */
+  .cards-grid > .card {
+    container-type: inline-size;
+    container-name: settings-section;
+  }
+
+  /*
+   * Wide enough for two: the groups flow down two columns, each its own
+   * titled card as in the app's settings windows, instead of one column long
+   * enough to scroll. A group never splits across the columns. What is not a
+   * group (a section's intro line, a banner) runs across both, and so does a
+   * group too wide for half the width (`.span-columns`).
+   */
+  @container settings-section (min-width: 860px) {
+    /* A tinted floor for the group cards to stand on, so they read as raised
+       rather than as outlines on white. */
+    .card-body {
+      display: block;
+      column-count: 2;
+      column-gap: 16px;
+      background: var(--bg-primary);
+    }
+
+    .card-body > * {
+      break-inside: avoid;
+    }
+
+    /* An Advanced group too: opening it would otherwise rebalance the
+       columns and move the groups above it under the pointer. */
+    .card-body > :not(.settings-group),
+    .card-body > .settings-group.span-columns,
+    .card-body > .settings-group.advanced-settings {
+      column-span: all;
+    }
+
+    .card-body > :not(.settings-group) {
+      margin-bottom: 16px;
+    }
+
+    /* An inline line (a status message) only spans and spaces as a block. */
+    .card-body > span {
+      display: block;
+    }
+
+    .card-body > .settings-group {
+      margin: 0 0 16px;
+      padding: 14px 16px 16px;
+      border: 1px solid var(--raised-border);
+      border-radius: var(--radius-md);
+      background: var(--raised-bg);
+      box-shadow: var(--raised-shadow);
+    }
+
+    /* The cards are their own separation; the single column's hairline
+       between groups (and the filter's removal of it) give way to the
+       card's own edge. */
+    .card-body > .settings-group ~ .settings-group,
+    .cards-grid.filtering .card-body > .settings-group ~ .settings-group {
+      border-top: 1px solid var(--raised-border);
+      margin-top: 0;
+      padding-top: 14px;
+    }
+
+    /* Chromium drops the trailing margin-bottom of the last card inside a
+       multi-column row before a `column-span: all` block; give spanning cards
+       (Advanced, full-width groups) their own top gap so they never butt up
+       against the row above them. */
+    .card-body > .settings-group ~ .settings-group:is(.advanced-settings, .span-columns),
+    .cards-grid.filtering .card-body > .settings-group ~ .settings-group:is(.advanced-settings, .span-columns) {
+      margin-top: 16px;
+    }
+
+    /* Keep collapsed Advanced cards tidy and evenly padded vertically. */
+    .card-body > .settings-group.advanced-settings:not([open]) {
+      padding-bottom: 14px;
+    }
+  }
+
   /* ── Fields ────────────────────────────────────── */
   .field {
     margin-bottom: 0;
@@ -6906,6 +7012,7 @@
   /* Same weight and colour as `.toggle-title`, so a labelled box and a switch
      read as the same kind of row. */
   .field > label,
+  .field > .dlg-field-head > label,
   .field > .field-label {
     display: flex;
     align-items: center;
@@ -7191,7 +7298,8 @@
     border-top: 1px solid var(--border);
   }
 
-  /* The sidebar's icon for the area, on the tint the card header's icon has. */
+  /* The sidebar's icon for the area, on the tint the app's card-title tiles
+     use (`.dlg-card-icon`). */
   .area-icon {
     width: 24px;
     height: 24px;
@@ -7308,10 +7416,10 @@
 
   .folder-btn {
     border: none;
-    border-left: 1px solid var(--border);
+    border-left: 1px solid var(--btn-border);
     border-radius: 0;
     background: var(--bg-surface);
-    color: var(--text-secondary);
+    color: var(--text-primary);
     padding: 0 14px;
     font-size: var(--font-size-sm);
     font-weight: 600;
@@ -7333,13 +7441,20 @@
     flex-wrap: wrap;
   }
 
+  /* Puts the row's destructive buttons at its far end, apart from the
+     everyday ones beside which a slip would cost data. */
+  .action-spacer {
+    flex: 1;
+  }
+
   .action-btn {
     font-size: var(--font-size-sm);
     font-weight: 600;
     padding: 6px 14px;
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
+    box-shadow: var(--btn-shadow);
     border-radius: var(--radius-sm);
     transition: background var(--transition-normal), color var(--transition-normal), border-color var(--transition-normal);
   }
@@ -7372,7 +7487,7 @@
   .action-btn.danger:hover {
     color: var(--danger);
     border-color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 10%, var(--bg-surface));
+    background: color-mix(in srgb, var(--danger) 10%, var(--btn-bg));
   }
 
   .about-identity {
@@ -7524,9 +7639,10 @@
     gap: 12px;
     width: 100%;
     padding: 10px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     color: inherit;
     font-family: inherit;
     font-weight: 400;
@@ -7864,6 +7980,11 @@
     flex: 1;
     min-width: 220px;
   }
+  .webservice-label {
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
   .webservice-field input {
     font-family: var(--font-mono);
     font-size: var(--font-size-sm);
@@ -7906,7 +8027,7 @@
     color: var(--text-primary);
   }
   .action-btn.ghost {
-    background: transparent;
+    background: var(--btn-bg);
   }
 
   /* ── Theme picker ──────────────────────────────── */
@@ -7922,9 +8043,10 @@
     align-items: center;
     gap: 8px;
     padding: 0;
-    border: 2px solid var(--border);
+    border: 2px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: transparent;
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     cursor: pointer;
     transition: border-color var(--transition-normal), box-shadow var(--transition-normal);
     overflow: hidden;
@@ -7934,9 +8056,9 @@
   /* `background`/`color` hold off the global `button:hover` accent fill,
      which otherwise floods the label strip under the preview. */
   .theme-swatch:hover {
-    border-color: var(--border-light);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
     box-shadow: var(--shadow-md);
-    background: transparent;
+    background: var(--btn-bg);
     color: inherit;
   }
 
@@ -8046,9 +8168,10 @@
     align-items: flex-start;
     gap: 6px;
     padding: 14px 14px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
@@ -8450,10 +8573,12 @@
     }
   }
 
+  /* Inset into the group card: the page's floor tint in both themes, so the
+     figures sit in the card rather than matching it. */
   .stat {
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--bg-surface);
+    background: var(--bg-primary);
     padding: 8px 10px;
     display: flex;
     flex-direction: column;
@@ -8607,6 +8732,7 @@
     place-items: center;
     background: var(--bg-primary);
     padding: 20px;
+    animation: restart-cover-in 200ms ease-out;
   }
 
   .restart-card {
@@ -8614,6 +8740,17 @@
     flex-direction: column;
     align-items: center;
     gap: 16px;
+    animation: restart-card-in 250ms ease-out;
+  }
+
+  @keyframes restart-cover-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes restart-card-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
   }
 
   .restart-title {

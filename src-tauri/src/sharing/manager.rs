@@ -4754,4 +4754,93 @@ mod tests {
         manager.pause_many(&["forgotten".to_string()]);
         assert_eq!(count(&manager, &mut ran), 3, "run again, then parked, it holds too");
     }
+
+    #[test]
+    fn a_download_that_has_received_nothing_for_an_hour_stops_holding_the_finish_action() {
+        use crate::finish_action::{count_outstanding_at, OutstandingTrack, IDLE_AFTER_SECS};
+        const ARMED: i64 = 1_000_000;
+        let mut manager = TransferManager::new(5);
+        let mut stuck = download("stuck");
+        stuck.last_received = Some(ARMED - 10 * IDLE_AFTER_SECS);
+        manager.enqueue(stuck);
+        let mut flowing = download("flowing");
+        flowing.last_received = Some(ARMED + 60);
+        manager.enqueue(flowing);
+        let mut track = OutstandingTrack { armed_at: ARMED, ..Default::default() };
+        fn row<'a>(m: &'a mut TransferManager, id: &str) -> &'a mut Transfer {
+            m.active
+                .values_mut()
+                .chain(m.queue.iter_mut())
+                .find(|t| t.id == id)
+                .unwrap()
+        }
+
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, ARMED),
+            2,
+            "old timestamps from the last session: idleness counts from arming"
+        );
+        let later = ARMED + IDLE_AFTER_SECS;
+        assert_eq!(count_outstanding_at(&manager, &mut track, later), 1, "only the one with data recently");
+
+        row(&mut manager, "flowing").last_received = Some(later);
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, later + IDLE_AFTER_SECS - 1),
+            1,
+            "still receiving: still waited on"
+        );
+
+        row(&mut manager, "stuck").speed = 1024;
+        assert_eq!(count_outstanding_at(&manager, &mut track, later + 10), 2, "data again: it counts again");
+
+        row(&mut manager, "stuck").speed = 0;
+        manager.pause_many(&["stuck".to_string()]);
+        assert_eq!(count_outstanding_at(&manager, &mut track, later + 20), 2, "paused after running: holds");
+    }
+
+    #[test]
+    fn a_queued_download_holds_the_finish_action_and_goes_idle_only_after_its_slot() {
+        use crate::finish_action::{count_outstanding_at, OutstandingTrack, IDLE_AFTER_SECS};
+        const ARMED: i64 = 1_000_000;
+        let mut manager = TransferManager::new(1);
+        for id in ["running", "waiting"] {
+            let mut row = sourced(id, 1);
+            row.started_at = ARMED - 100;
+            if id == "running" {
+                row.status = TransferStatus::Active;
+            }
+            manager.enqueue(row);
+        }
+        assert_eq!(manager.queue.len(), 1, "the cap keeps the second one queued");
+        let mut track = OutstandingTrack { armed_at: ARMED, ..Default::default() };
+        fn row_status(m: &mut TransferManager, id: &str, status: TransferStatus) {
+            m.active.get_mut(id).unwrap().status = status;
+        }
+
+        assert_eq!(count_outstanding_at(&manager, &mut track, ARMED), 2);
+        let much_later = ARMED + 5 * IDLE_AFTER_SECS;
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, much_later),
+            0,
+            "the only slot is held by an idle download, so the queue behind it cannot move"
+        );
+
+        row_status(&mut manager, "running", TransferStatus::Verifying);
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, much_later),
+            2,
+            "verifying is disk work, never idle, and frees the slot when done"
+        );
+        row_status(&mut manager, "running", TransferStatus::Active);
+        assert_eq!(count_outstanding_at(&manager, &mut track, much_later), 0, "back to idle");
+
+        manager.stop("running");
+        assert!(manager.active.contains_key("waiting"), "the queued one takes the slot");
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, much_later + 1),
+            1,
+            "just promoted: its hour starts now, and the idle one stopped is not waited on"
+        );
+        assert_eq!(count_outstanding_at(&manager, &mut track, much_later + 1 + IDLE_AFTER_SECS), 0);
+    }
 }

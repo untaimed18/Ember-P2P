@@ -1394,6 +1394,55 @@ pub async fn move_files_to_category(
     })
 }
 
+/// The paths of the Library files that `category` holds only by being in its
+/// folder: finished before categories were kept, so never filed, and in a
+/// folder below `Downloads` that is `category`'s and no other category's. The
+/// Library counts these under the category, so applying it must reach them.
+fn folder_filed_paths(
+    files: &[FileInfo],
+    filed: &HashMap<String, String>,
+    download_folder: &str,
+    category: &str,
+    folders: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    use crate::storage::category_folders::folder_segments;
+    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    let same = |a: &[String], b: &[String]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fold(x) == fold(y))
+    };
+    if download_folder.is_empty() {
+        return Vec::new();
+    }
+    let Some(segments) = folders.get(category).map(|folder| folder_segments(folder)) else {
+        return Vec::new();
+    };
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let owners = folders.values().filter(|folder| same(&folder_segments(folder), &segments)).count();
+    if owners != 1 {
+        return Vec::new();
+    }
+    // The index's own path key: on Windows it drops the `\\?\` prefix that
+    // finished downloads are recorded with, and ignores case.
+    let normalize = |p: &std::path::Path| {
+        crate::search::index::normalize_path_key(&p.to_string_lossy())
+            .trim_end_matches(['\\', '/'])
+            .to_string()
+    };
+    let mut folder = std::path::PathBuf::from(download_folder).join("Downloads");
+    for segment in &segments {
+        folder.push(segment);
+    }
+    let folder = normalize(&folder);
+    files
+        .iter()
+        .filter(|f| !f.hash.is_empty() && !filed.contains_key(&f.hash.to_ascii_lowercase()))
+        .filter(|f| std::path::Path::new(&f.path).parent().is_some_and(|parent| normalize(parent) == folder))
+        .map(|f| f.path.clone())
+        .collect()
+}
+
 /// Share the Library files filed under `category` as a download of it
 /// finishing now would be: not at all, with friends only, or with everyone. Each through the command the Library itself uses, so a file
 /// the user unshared or restricted one by one is changed too: that is what
@@ -1410,13 +1459,18 @@ pub async fn apply_category_sharing(
     }
     // As a download of the category finishing now would be shared: with
     // "Share completed downloads" off, not at all, whatever the category says.
-    let choice = {
+    let (choice, download_folder, category_folders) = {
         let config = state.config.read().await;
-        if config.settings.share_completed_downloads {
+        let choice = if config.settings.share_completed_downloads {
             config.settings.download_category_sharing.get(&category).cloned()
         } else {
             Some(CATEGORY_SHARING_OFF.to_string())
-        }
+        };
+        (
+            choice,
+            config.settings.download_folder.clone(),
+            config.settings.download_category_folders.clone(),
+        )
     };
     let db = state.db.clone();
     let filed = tokio::task::spawn_blocking(move || db.file_categories())
@@ -1433,6 +1487,13 @@ pub async fn apply_category_sharing(
                 if lower.is_empty() { index.paths_for_hash(&hash.to_ascii_uppercase()) } else { lower }
             })
             .collect();
+        paths.extend(folder_filed_paths(
+            index.all_files(),
+            &filed,
+            &download_folder,
+            &category,
+            &category_folders,
+        ));
         paths.sort();
         paths.dedup();
         paths
@@ -10663,6 +10724,45 @@ mod tests {
             shared_kad: false,
             shared_ed2k: false,
             shared_ember: false,
+        }
+    }
+
+    #[test]
+    fn applying_a_category_reaches_the_unfiled_files_in_its_own_folder_only() {
+        let files = vec![
+            indexed_file("/dl/Downloads/Films/old.mkv", "AA"),
+            indexed_file("/dl/Downloads/Films/filed.mkv", "BB"),
+            indexed_file("/dl/Downloads/Films/Extras/deeper.mkv", "CC"),
+            indexed_file("/dl/Downloads/loose.mkv", "DD"),
+            indexed_file("/dl/Downloads/Films/hashing.mkv", ""),
+        ];
+        let filed = HashMap::from([("bb".to_string(), "Music".to_string())]);
+        let mut folders = std::collections::BTreeMap::new();
+        folders.insert("Video".to_string(), "Films".to_string());
+        folders.insert("Music".to_string(), "Music".to_string());
+
+        assert_eq!(
+            folder_filed_paths(&files, &filed, "/dl", "Video", &folders),
+            vec!["/dl/Downloads/Films/old.mkv".to_string()],
+            "a file filed elsewhere, one deeper, one loose in Downloads and one unhashed are left alone"
+        );
+        assert!(folder_filed_paths(&files, &filed, "/dl", "Archives", &folders).is_empty(), "no folder of its own");
+
+        if cfg!(windows) {
+            let verbatim = vec![indexed_file(r"\\?\C:\dl\Downloads\Films\old.mkv", "EE")];
+            assert_eq!(
+                folder_filed_paths(&verbatim, &filed, r"C:\dl", "Video", &folders),
+                vec![r"\\?\C:\dl\Downloads\Films\old.mkv".to_string()],
+                "a finished download recorded with the extended-length prefix is the same place"
+            );
+        }
+
+        folders.insert("Movies".to_string(), "films".to_string());
+        if cfg!(windows) {
+            assert!(
+                folder_filed_paths(&files, &filed, "/dl", "Video", &folders).is_empty(),
+                "a folder two categories share says nothing about which one a file is"
+            );
         }
     }
 

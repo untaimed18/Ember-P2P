@@ -611,11 +611,11 @@
 
   /* ---- Section cards ---- */
   .card {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     padding: 18px 20px;
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
   .card-head {
     display: flex;

@@ -110,8 +110,8 @@
     flex-direction: column;
     gap: 14px;
     padding: 28px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
   }

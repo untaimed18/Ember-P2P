@@ -19,6 +19,8 @@
   import { passiveScroll } from '$lib/actions/passiveScroll';
   import { formatNumber, formatRelativeTime } from '$lib/utils';
   import { onMount, untrack } from 'svelte';
+  import { slide } from 'svelte/transition';
+  import { prefersReducedMotion } from 'svelte/motion';
   import { listen } from '@tauri-apps/api/event';
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
@@ -635,7 +637,7 @@
 
 {#if showUrlForm}
   <div id="ipfilter-url-form" class="ipfilter-url-form" role="group" aria-label={m.security_fetch_url_aria()}>
-    <label for="ipfilter-url-input" class="sr-only">{m.security_url_label()}</label>
+    <label for="ipfilter-url-input" class="ipfilter-url-label">{m.security_url_label()}</label>
     <input
       id="ipfilter-url-input"
       type="url"
@@ -697,7 +699,7 @@
             onchange={(v) => { void persistAutoUpdate(v); }}
           />
         </span>
-        <button class="ghost add-range-btn" onclick={() => (showAddForm = !showAddForm)}>
+        <button class="secondary add-range-btn" onclick={() => (showAddForm = !showAddForm)}>
           {showAddForm ? m.common_cancel() : m.security_add_range()}
         </button>
       </div>
@@ -732,7 +734,7 @@
     {/if}
 
     {#if showAddForm}
-      <div class="add-form">
+      <div class="add-form" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
         <form
           class="add-form-inner"
           onsubmit={(e) => { e.preventDefault(); void handleAddRange(); }}
@@ -750,7 +752,7 @@
             <span class="add-field-label">{m.security_description_optional()}</span>
             <input bind:value={newDescription} placeholder={m.security_description_placeholder()} class="desc-input" aria-label={m.security_description_optional()} />
           </label>
-          <button type="submit" class="add-form-submit" disabled={addingRange}>{m.common_add()}</button>
+          <button type="submit" class="add-form-submit" disabled={addingRange || !newStartIp.trim() || !newEndIp.trim()}>{m.common_add()}</button>
         </form>
       </div>
     {/if}
@@ -937,6 +939,12 @@
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
   }
+  .ipfilter-url-label {
+    flex-shrink: 0;
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
   .ipfilter-url-form input[type='url'] {
     flex: 1;
     min-width: 0;
@@ -1017,7 +1025,7 @@
   }
   .add-form-inner {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 10px;
     flex-wrap: wrap;
   }
@@ -1031,11 +1039,9 @@
     min-width: 140px;
   }
   .add-field-label {
-    font-size: var(--font-size-2xs);
-    color: var(--text-muted);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+    font-weight: 500;
   }
   .ip-input {
     width: 156px;

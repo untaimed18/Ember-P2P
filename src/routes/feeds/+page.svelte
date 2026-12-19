@@ -5,7 +5,8 @@
    */
   import { onMount, tick, untrack } from 'svelte';
   import { on } from 'svelte/events';
-  import { fade, fly } from 'svelte/transition';
+  import { fade, fly, slide } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import { cubicOut } from 'svelte/easing';
   import { prefersReducedMotion } from 'svelte/motion';
   import { page } from '$app/state';
@@ -87,7 +88,7 @@
   import { menuKeydown } from '$lib/a11y';
   import { codedErrorOf, getLocale, transferFailureReasonText, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
-  import { copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed } from '$lib/utils';
+  import { copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed, utf8ByteLength } from '$lib/utils';
   import { pauseTransfer, resumeTransfer } from '$lib/api/transfers';
   import { extensionFromPath, fileTypeFilterLabel, fileTypeKey, type FileTypeKey } from '$lib/fileTypes';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -2210,30 +2211,40 @@
       {:else if compose === 'create' && tab === 'mine'}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape from any of its fields) -->
         <form class="compose-card" onsubmit={(e) => { e.preventDefault(); unlessDirty(() => void create()); }} onkeydown={composeKeydown}>
+          <!-- Labelled above, and counted in the bytes the network holds
+               them to, so a field that stops taking text says why. -->
           <div class="compose-row">
-            <input
-              type="text"
-              class="compose-input plain"
-              bind:value={newTitle}
-              oninput={(e) => {
-                if (!composing(e)) newTitle = fitBytes(newTitle, TITLE_MAX);
-              }}
-              oncompositionend={() => (newTitle = fitBytes(newTitle, TITLE_MAX))}
-              placeholder={m.feeds_title_placeholder()}
-              aria-label={m.feeds_title_placeholder()}
-              {@attach (el: HTMLInputElement) => el.focus()}
-            />
-            <input
-              type="text"
-              class="compose-input plain grow"
-              bind:value={newDescription}
-              oninput={(e) => {
-                if (!composing(e)) newDescription = fitBytes(newDescription, DESCRIPTION_MAX);
-              }}
-              oncompositionend={() => (newDescription = fitBytes(newDescription, DESCRIPTION_MAX))}
-              placeholder={m.feeds_description_placeholder()}
-              aria-label={m.feeds_description_placeholder()}
-            />
+            <label class="compose-field">
+              <span class="dlg-field-head">
+                <span class="compose-label">{m.feeds_title_placeholder()}</span>
+                <span class="dlg-count" aria-hidden="true">{utf8ByteLength(newTitle)}/{TITLE_MAX}</span>
+              </span>
+              <input
+                type="text"
+                class="compose-input plain"
+                bind:value={newTitle}
+                oninput={(e) => {
+                  if (!composing(e)) newTitle = fitBytes(newTitle, TITLE_MAX);
+                }}
+                oncompositionend={() => (newTitle = fitBytes(newTitle, TITLE_MAX))}
+                {@attach (el: HTMLInputElement) => el.focus()}
+              />
+            </label>
+            <label class="compose-field grow">
+              <span class="dlg-field-head">
+                <span class="compose-label">{m.feeds_description_placeholder()}</span>
+                <span class="dlg-count" aria-hidden="true">{utf8ByteLength(newDescription)}/{DESCRIPTION_MAX}</span>
+              </span>
+              <input
+                type="text"
+                class="compose-input plain"
+                bind:value={newDescription}
+                oninput={(e) => {
+                  if (!composing(e)) newDescription = fitBytes(newDescription, DESCRIPTION_MAX);
+                }}
+                oncompositionend={() => (newDescription = fitBytes(newDescription, DESCRIPTION_MAX))}
+              />
+            </label>
             <button type="submit" class="primary" disabled={creating || !newTitle.trim()}>{m.feeds_create()}</button>
           </div>
           <fieldset class="visibility">
@@ -2294,6 +2305,8 @@
                 {#each followedShown as feed (keyOf(feed))}
                   {@const active = keyOf(feed) === selectedKey}
                   <button
+                    out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
                     type="button"
                     class="feed-row"
                     class:active
@@ -2464,7 +2477,7 @@
                         />
                       </div>
                       {#if autoOpen}
-                        <div class="auto-body">
+                        <div class="auto-body" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
                           <div class="auto-grid">
                             <label class="field">
                               <span class="field-label">{m.feeds_auto_max_item()}</span>
@@ -3026,6 +3039,8 @@
               {#each mineShown as feed (feed.salt)}
                 {@const active = feed.salt === mineSelected}
                 <button
+                  out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+                  animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
                   type="button"
                   class="feed-row"
                   class:active
@@ -3119,18 +3134,22 @@
                     </button>
                   </div>
                 </header>
-                <textarea
-                  class="desc-input"
-                  rows="2"
-                  bind:value={editDescription}
-                  disabled={busy}
-                  oninput={(e) => {
-                    if (!composing(e)) editDescription = fitBytes(editDescription, DESCRIPTION_MAX);
-                  }}
-                  oncompositionend={() => (editDescription = fitBytes(editDescription, DESCRIPTION_MAX))}
-                  placeholder={m.feeds_description_placeholder()}
-                  aria-label={m.feeds_description_placeholder()}
-                ></textarea>
+                <label class="desc-field">
+                  <span class="dlg-field-head">
+                    <span class="compose-label">{m.feeds_description_placeholder()}</span>
+                    <span class="dlg-count" aria-hidden="true">{utf8ByteLength(editDescription)}/{DESCRIPTION_MAX}</span>
+                  </span>
+                  <textarea
+                    class="desc-input"
+                    rows="2"
+                    bind:value={editDescription}
+                    disabled={busy}
+                    oninput={(e) => {
+                      if (!composing(e)) editDescription = fitBytes(editDescription, DESCRIPTION_MAX);
+                    }}
+                    oncompositionend={() => (editDescription = fitBytes(editDescription, DESCRIPTION_MAX))}
+                  ></textarea>
+                </label>
 
                 <div class="share-row">
                   <span class="share-label">{m.feeds_share_label()}</span>
@@ -3597,17 +3616,46 @@
   .compose-card {
     flex-shrink: 0;
     padding: 12px 14px;
-    background: var(--bg-secondary);
-    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    background: var(--raised-bg);
+    border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--raised-border));
     border-radius: var(--radius-lg);
-    box-shadow: inset 0 1px 0 var(--surface-highlight);
+    box-shadow: var(--raised-shadow);
     animation: feeds-drop-in 0.18s ease;
   }
 
   .compose-row {
     display: flex;
+    align-items: flex-end;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .compose-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 200px;
+  }
+
+  .compose-field.grow {
+    flex: 1;
+  }
+
+  .compose-field .compose-input.plain {
+    width: 100%;
+  }
+
+  .compose-label {
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .desc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0 18px 12px;
   }
 
   .compose-input-wrap {
@@ -3644,10 +3692,6 @@
     padding-left: 12px;
   }
 
-  .compose-input.grow {
-    flex: 1;
-  }
-
   .compose-input:focus,
   .title-input:focus,
   .desc-input:focus,
@@ -3674,30 +3718,31 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
   }
 
   .empty-card .empty-state {
     max-width: 440px;
   }
 
+  /* The app's empty-state icon (`.empty-state .icon` in app.css). */
   .empty-glyph {
     display: grid;
     place-items: center;
-    width: 56px;
-    height: 56px;
-    border-radius: 16px;
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-    margin-bottom: 4px;
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
   }
 
   .empty-glyph :global(svg) {
-    width: 26px;
-    height: 26px;
+    width: 30px;
+    height: 30px;
   }
 
   /* ── Workspace: list beside detail ────────────────────────────────── */
@@ -3715,10 +3760,10 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    box-shadow: inset 0 1px 0 var(--surface-highlight);
+    box-shadow: var(--raised-shadow);
   }
 
   .list-pane {
@@ -4531,7 +4576,7 @@
   }
 
   .desc-input {
-    margin: 0 18px 12px;
+    margin: 0;
     resize: none;
     line-height: 1.5;
     color: var(--text-secondary);
@@ -4904,6 +4949,7 @@
     min-height: 0;
     overflow: auto;
     padding: 10px 14px 14px;
+    background: var(--bg-primary);
   }
 
   .discover-grid {
@@ -4919,9 +4965,10 @@
     min-width: 0;
     min-height: 148px;
     padding: 14px 14px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-primary);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
   }
 

@@ -108,9 +108,10 @@
     gap: 12px;
     width: 100%;
     padding: 10px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     color: inherit;
     font-family: inherit;
     font-weight: 400;

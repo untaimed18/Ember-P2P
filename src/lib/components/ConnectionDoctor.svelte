@@ -18,6 +18,7 @@
   const { toast, toastError } = toastsFor('network');
   import { copyToClipboard } from '$lib/utils';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+  import { portal } from '$lib/actions/portal';
   import * as m from '$lib/paraglide/messages';
 
   interface Props {
@@ -373,16 +374,21 @@
   {/if}
 </div>
 
-<ConfirmDialog
-  bind:open={confirmFirewall}
-  title={m.doctor_fix_windows_firewall()}
-  message={m.doctor_firewall_confirm()}
-  confirmLabel={m.doctor_action_add_firewall_rules()}
-  onconfirm={() => {
-    const fix = report?.fixes.find((f) => f.action === 'add_firewall_rules');
-    if (fix) void act(fix);
-  }}
-/>
+<!-- On <body>: the Settings card this sits in is a layout container, which
+     would hold the dialog's fixed overlay inside the card instead of over the
+     window. -->
+<div class="doctor-dialog-host" use:portal>
+  <ConfirmDialog
+    bind:open={confirmFirewall}
+    title={m.doctor_fix_windows_firewall()}
+    message={m.doctor_firewall_confirm()}
+    confirmLabel={m.doctor_action_add_firewall_rules()}
+    onconfirm={() => {
+      const fix = report?.fixes.find((f) => f.action === 'add_firewall_rules');
+      if (fix) void act(fix);
+    }}
+  />
+</div>
 
 <style>
   .doctor {

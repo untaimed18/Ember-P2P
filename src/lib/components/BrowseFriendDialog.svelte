@@ -60,6 +60,7 @@
   import { plural } from '$lib/plural';
   import { inertBackground, inertDuringOutro, trapTabKey } from '$lib/a11y';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
 
   interface Props {
     open: boolean;
@@ -1012,6 +1013,7 @@
       onoutrostart={inertDuringOutro}
     >
       <div class="browse-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="folder" size={18} /></span>
         <div class="browse-header-text">
           <h3 id="browse-title-{instanceId}">{m.browse_title_prefix()}</h3>
           <p id="browse-subtitle-{instanceId}" class="browse-subtitle" title={friendName || friendHash}>
@@ -1457,15 +1459,15 @@
 
   .browse-header {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
+    align-items: center;
     gap: 12px;
-    padding: 16px 20px;
+    padding: 12px 16px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
 
   .browse-header-text {
+    flex: 1;
     min-width: 0;
   }
 

@@ -1215,7 +1215,7 @@
               <button type="button" class="filter-clear" onclick={() => (serverFilter = '')} title={m.servers_filter_clear()} aria-label={m.servers_filter_clear()}><IconX size={12} /></button>
             {/if}
           </div>
-          <button class="ghost btn-sm" onclick={handleRemoveAll} disabled={servers.length === 0}>{m.servers_remove_all()}</button>
+          <button class="secondary btn-sm" onclick={handleRemoveAll} disabled={servers.length === 0}>{m.servers_remove_all()}</button>
         </div>
       </div>
 
@@ -1496,7 +1496,7 @@
               />
             </div>
           </div>
-          <button class="form-btn" onclick={handleAddServer} disabled={addingServer} aria-busy={addingServer}>{addingServer ? m.friends_adding() : m.servers_add_server()}</button>
+          <button class="form-btn" onclick={handleAddServer} disabled={addingServer || !String(newIp ?? '').trim()} aria-busy={addingServer}>{addingServer ? m.friends_adding() : m.servers_add_server()}</button>
         </div>
       </div>
 
@@ -1515,7 +1515,7 @@
               onkeydown={handleKeydownMet}
             />
           </div>
-          <button class="form-btn secondary" onclick={handleUpdateServerMet} disabled={updatingMet} aria-busy={updatingMet}>
+          <button class="form-btn secondary" onclick={handleUpdateServerMet} disabled={updatingMet || !String(serverMetUrl ?? '').trim()} aria-busy={updatingMet}>
             {#if updatingMet}<span class="spinner xs current" aria-hidden="true"></span>{/if}
             {updatingMet ? m.servers_updating() : m.servers_update()}
           </button>
@@ -1552,7 +1552,7 @@
   >
     <div class="log-toolbar">
       <span class="toolbar-label">{m.servers_log_title()}</span>
-      <button class="ghost btn-sm" onclick={clearLog}>{m.common_clear()}</button>
+      <button class="secondary btn-sm" onclick={clearLog}>{m.common_clear()}</button>
     </div>
     <div class="log-area" bind:this={logArea}>
       {#if $serverLog.length === 0}
@@ -1650,9 +1650,9 @@
     overflow: hidden;
     min-height: 540px;
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
 
   .server-upper {

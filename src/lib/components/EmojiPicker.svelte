@@ -37,7 +37,9 @@
     ...EMOJI_CATEGORIES,
   ];
 
-  let section = $state<Section>(sections[0].id);
+  /** Opens on Recent only once it holds a full row; one or two emoji alone in
+   *  the grid read as a picker with nothing in it. */
+  let section = $state<Section>(recent.length >= COLUMNS ? 'recent' : EMOJI_CATEGORIES[0].id);
   let shown = $derived(sections.find((entry) => entry.id === section)?.emoji ?? []);
   let gridEl: HTMLDivElement | undefined = $state();
   /** The one cell in the tab order; the arrow keys move between the rest, so
@@ -47,6 +49,7 @@
   function showSection(next: Section) {
     section = next;
     activeCell = 0;
+    gridEl?.scrollTo({ top: 0 });
   }
 
   function cells(): HTMLButtonElement[] {
@@ -210,8 +213,11 @@
   .emoji-grid {
     display: grid;
     grid-template-columns: repeat(8, 1fr);
+    align-content: start;
     gap: 2px;
-    max-height: 216px;
+    /* Fixed, not capped: a short section (Recent) would otherwise shrink the
+       picker and move every tab under the pointer. */
+    height: 216px;
     overflow-y: auto;
   }
 

@@ -1275,10 +1275,10 @@
   /* --- Technical details: the routing table and protocol tables, folded --- */
 
   .ember-details {
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
 
   .details-summary {
@@ -1311,10 +1311,11 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     overflow: hidden;
     background: var(--bg-secondary);
+    box-shadow: var(--raised-shadow);
   }
 
   /* --- Panel chrome, as on the KAD page --- */
@@ -1397,10 +1398,10 @@
 
   .stats-panel {
     padding: 12px 14px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     container-type: inline-size;
   }
 
@@ -1415,15 +1416,15 @@
     align-items: center;
     gap: 18px 32px;
     padding: 20px 22px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     background:
       linear-gradient(
         120deg,
-        color-mix(in srgb, var(--hero-tone) 9%, var(--bg-secondary)) 0%,
-        var(--bg-secondary) 55%
+        color-mix(in srgb, var(--hero-tone) 9%, var(--raised-bg)) 0%,
+        var(--raised-bg) 55%
       );
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
 
   .hero.hero-ok {
@@ -1585,10 +1586,10 @@
 
   .health-card {
     padding: 14px 16px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     min-width: 0;
   }
 
@@ -1847,10 +1848,11 @@
     height: 360px;
     display: flex;
     flex-direction: column;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     overflow: hidden;
     background: var(--bg-secondary);
+    box-shadow: var(--raised-shadow);
   }
 
   .lower-header {
@@ -2141,6 +2143,7 @@
     place-items: center;
     background: var(--bg-primary);
     padding: 20px;
+    animation: restart-cover-in 200ms ease-out;
   }
 
   .restart-card {
@@ -2148,6 +2151,17 @@
     flex-direction: column;
     align-items: center;
     gap: 16px;
+    animation: restart-card-in 250ms ease-out;
+  }
+
+  @keyframes restart-cover-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes restart-card-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
   }
 
   .restart-title {

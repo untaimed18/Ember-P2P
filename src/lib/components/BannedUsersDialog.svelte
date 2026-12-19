@@ -203,7 +203,7 @@
     >
       <header class="banned-header">
         <div class="banned-heading">
-          <span class="banned-icon" aria-hidden="true">
+          <span class="dlg-avatar danger" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 2l7 4v6c0 4.4-3 8.5-7 10-4-1.5-7-5.6-7-10V6l7-4z" />
               <line x1="8.5" y1="8.5" x2="15.5" y2="15.5" />
@@ -342,17 +342,6 @@
     gap: 12px;
     min-width: 0;
   }
-  .banned-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 34px;
-    height: 34px;
-    border-radius: var(--radius-md);
-    color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-  }
   .banned-header h3 {
     display: flex;
     align-items: center;
@@ -462,9 +451,10 @@
   }
   .banned-row {
     padding: 9px 10px;
-    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     transition: border-color var(--transition-normal), background var(--transition-normal);
   }
   .banned-row:hover {

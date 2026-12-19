@@ -5,7 +5,7 @@
   // drives the same store, so progress shown here also reflects a check
   // started from there.
   import * as m from '$lib/paraglide/messages';
-  import { fly } from 'svelte/transition';
+  import { fly, slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import { chatDockOpen } from '$lib/stores/chatTabs';
   import {
@@ -142,7 +142,7 @@
         {m.updater_whats_new()}
       </button>
       {#if showNotes}
-        <div class="notice-notes"><ReleaseNotes notes={$updater.notes} /></div>
+        <div class="notice-notes" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}><ReleaseNotes notes={$updater.notes} /></div>
       {/if}
     {/if}
 

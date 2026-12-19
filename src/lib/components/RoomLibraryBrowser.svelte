@@ -280,7 +280,7 @@
     >
       <header class="shelf-header">
         <div class="shelf-heading">
-          <span class="shelf-icon" aria-hidden="true">
+          <span class="dlg-avatar" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4 4.5h4v15H4zM10 4.5h4v15h-4z" />
               <path d="m16 5.2 3.8-1 3.4 14.4-3.8 1z" />
@@ -465,17 +465,6 @@
     align-items: flex-start;
     gap: 12px;
     min-width: 0;
-  }
-  .shelf-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 34px;
-    height: 34px;
-    border-radius: var(--radius-md);
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
   .shelf-header h3 {
     margin: 0;
