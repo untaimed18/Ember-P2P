@@ -189,6 +189,75 @@
           <p>Every Ember release, newest first. These are the same notes published on <a href="https://github.com/untaimed18/Ember-P2P/releases" target="_blank" rel="noopener">GitHub Releases</a>. Ember can also update itself in-app once a signed release is published.</p>
         </div>
 
+        <article class="release" id="release-1-9-0">
+              <div class="release-header">
+                <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.0" target="_blank" rel="noopener">Ember v1.9.0</a></h3>
+                <time class="release-date" datetime="2026-12-20">December 20, 2026</time>
+              </div>
+              <p class="release-tag"><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.0" target="_blank" rel="noopener"><code>v1.9.0</code></a></p>
+              <div class="release-notes">
+                <p>Browse shared files of eMule and aMule peers straight from Transfers, control how finished downloads and categories are shared, catch disguised programs and same-size floods with a smarter spam filter and bulk Mark as spam, pick up Search right where you left it, and enjoy a sharper interface with faster Ember DHT lookups and lower memory and CPU use.</p>
+
+                <h4>Before you upgrade</h4>
+
+                <ul>
+                  <li><strong>The Ember DHT wire version is unchanged at version 4, and no channel format changes,</strong> so 1.9.0 works with everyone 1.8.6 works with</li>
+                </ul>
+
+                <h4>What&rsquo;s New</h4>
+
+                <h5>Browse eMule and aMule peers&rsquo; shared files</h5>
+                <ul>
+                  <li><strong>View Files from Transfers:</strong> peers that allow browsing show a blue <code>B</code> badge across a download&rsquo;s Sources drawer, Download Clients, Uploads, Upload Queue, and Known Clients. Right-click a row and choose <em>Browse files</em> to view their shared files and folders, filter or sort large shares (up to 25,000 files with virtual scrolling), and queue downloads directly</li>
+                  <li><strong>Works with firewalled peers and friends:</strong> firewalled LowID peers are browsed over their callback connection, and mutual Ember friends automatically open through Ember&rsquo;s encrypted friend-browse protocol</li>
+                </ul>
+
+                <h5>Download sharing and Library categories</h5>
+                <ul>
+                  <li><strong>Share completed downloads:</strong> a new switch in Settings &gt; Transfers (on by default, as in eMule) lets you keep finished downloads unshared until you choose to share them. Parts of running downloads are shared either way</li>
+                  <li><strong>Per-category sharing:</strong> each category can share finished downloads with everyone, with friends only, or not at all, with <em>Apply to files already downloaded</em> (and confirmation) to update files already in the Library</li>
+                  <li><strong>Share or stop sharing on Transfers:</strong> right-click any finished download to share it or stop sharing it directly from the transfer list</li>
+                  <li><strong>Library Category column and filter:</strong> finished downloads remember their category in the Library, with a Category column, filter, and a roomier Categories dialog showing file counts. Built-in category chips stay visible on Transfers</li>
+                  <li><strong>Minimizable Uploads panel:</strong> collapse the bottom Uploads panel down to its tab bar and restore it by button, tab click, splitter drag, or keyboard; background polling slows down while it is minimized</li>
+                  <li><strong>Smarter finish actions:</strong> <em>When downloads finish</em> moves into the Transfers <em>More</em> menu, and downloads that have sat idle for an hour no longer hold up sleep or exit actions</li>
+                </ul>
+
+                <h5>Smarter spam filter and remembered Search</h5>
+                <ul>
+                  <li><strong>Disguised programs and same-size floods:</strong> executables masquerading as media or documents (such as <code>film.avi.exe</code>) are caught on Balanced by themselves, and floods of differently named archives or programs of nearly the same size are flagged so marking one fake hides the rest (split archives, media, and disk images are exempt)</li>
+                  <li><strong>Bulk Mark as spam:</strong> mark all checked search results as spam from the right-click menu or selection toolbar, with a single re-score and one Undo for the whole batch</li>
+                  <li><strong>Search remembers where you were:</strong> filter text, unsent queries, ticked rows, and per-tab scroll survive switching pages, and open search tabs and filter text survive restarts while <em>Save search history</em> is on (turning it off clears them at once)</li>
+                  <li><strong>Steadier search controls:</strong> the filter help tip floats over the page instead of shifting results under the pointer, recent searches wait for a click or ArrowDown, and WebView2 autofill suggestions are turned off in search and filter boxes</li>
+                </ul>
+
+                <h5>Interface polish and Channels</h5>
+                <ul>
+                  <li><strong>Cleaner headers and sharper contrast:</strong> raised card and button contrast in light and dark themes, a two-column Settings layout, unified dialog headers and empty states, and a tidier Library header grouping <strong>Received Files</strong> and <strong>Collections</strong> into dropdown menus</li>
+                  <li><strong>Channels and chat:</strong> right-click message context menu, reserved hover-reaction space so messages do not jump, in-room search highlights, and a polished Channels sidebar and transfer drawer</li>
+                  <li><strong>App-wide walkthrough polish:</strong> whole-word Settings search, <em>Web Mirrors</em> wording in Library, centred empty states on wide Transfers tables, collapsible <em>How Friends Work</em> card, and a clearer relay-waiting warning on the Ember Network page</li>
+                </ul>
+
+                <h5>Ember DHT and performance</h5>
+                <ul>
+                  <li><strong>Per-node lookup budgets:</strong> Ember DHT lookups adapt to each peer&rsquo;s measured round-trip time so slow or dead nodes no longer stall searches for five seconds, while still accepting late replies. Rendezvous lookups now log a single summary line, and the EmberDHT specification has been updated to match</li>
+                </ul>
+
+                <h4>What&rsquo;s Fixed</h4>
+
+                <ul>
+                  <li><strong>Lower memory and CPU use:</strong> bounded in-memory caches and session maps, offloaded blocking disk and database work off the network loop, immediate generation-based channel cache invalidation, and paused hidden-window polling and countdown timers</li>
+                  <li><strong>Library scan status:</strong> rows waiting for a hash no longer flicker <em>Couldn&rsquo;t read</em> while another folder scan pass is still running, and sharing an unshared file in a partly shared folder reliably admits it</li>
+                  <li><strong>Consistent multi-window theme:</strong> secondary chat windows now sync their native window theme immediately when switching between light, dark, and system themes</li>
+                  <li><strong>Reliable room libraries and category edits:</strong> serialized category settings saves so rapid edits cannot overwrite each other, and guarded room library pagination and downloads against close/reopen races</li>
+                </ul>
+
+                <p class="full-changelog">
+                  <strong>Full Changelog</strong>
+                  <a href="https://github.com/untaimed18/Ember-P2P/compare/v1.8.6...v1.9.0" target="_blank" rel="noopener">https://github.com/untaimed18/Ember-P2P/compare/v1.8.6...v1.9.0</a>
+                </p>
+              </div>
+            </article>
+
         <article class="release" id="release-1-8-6">
               <div class="release-header">
                 <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.8.6" target="_blank" rel="noopener">Ember v1.8.6</a></h3>
