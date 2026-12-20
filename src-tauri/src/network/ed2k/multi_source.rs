@@ -44,6 +44,22 @@ pub type SharedTrackerRegistry = Arc<parking_lot::Mutex<HashMap<String, Arc<RwLo
 /// StartDownload can insert a replacement Arc under the same transfer id
 /// while a timed-out predecessor is still unwinding; a bare `remove(id)`
 /// would delete the live worker's tracker.
+/// RAII guard that removes this worker's `PartTracker` from
+/// `SharedTrackerRegistry` on every exit path — normal return, `?`/`bail!`,
+/// or `JoinHandle::abort()` on Stop/Pause — without touching a newer worker's
+/// replacement tracker.
+struct TrackerRegistryGuard {
+    registry: SharedTrackerRegistry,
+    transfer_id: String,
+    tracker: Arc<RwLock<PartTracker>>,
+}
+
+impl Drop for TrackerRegistryGuard {
+    fn drop(&mut self) {
+        unregister_own_tracker(&self.registry, &self.transfer_id, &self.tracker);
+    }
+}
+
 fn unregister_own_tracker(
     registry: &SharedTrackerRegistry,
     transfer_id: &str,
@@ -231,7 +247,7 @@ fn note_inconclusive_final_verify(transfer_id: &str) -> u32 {
     *n
 }
 
-pub(super) fn clear_inconclusive_final_verifies(transfer_id: &str) {
+pub(crate) fn clear_inconclusive_final_verifies(transfer_id: &str) {
     if let Ok(mut runs) = final_verify_inconclusive_runs().lock() {
         runs.remove(transfer_id);
     }
@@ -1554,6 +1570,7 @@ struct PeerConnection {
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
     held: Arc<peer_sessions::HeldRequests>,
+    tap: Arc<super::source_browse::Tap>,
     peer_addr: SocketAddr,
     peer_user_hash: [u8; 16],
     hello_caps: super::messages::PeerCapabilities,
@@ -1570,6 +1587,14 @@ impl PeerConnection {
         session: Option<peer_sessions::PeerSession>,
     ) -> Self {
         let held = Arc::new(peer_sessions::HeldRequests::default());
+        let (reader, writer, tap) = super::source_browse::tap_connection(
+            reader,
+            writer,
+            peer_addr,
+            peer_user_hash,
+            &hello_caps,
+            true,
+        );
         Self {
             reader: Box::new(peer_sessions::HoldingReader::new(reader, held.clone())),
             writer: Box::new(peer_sessions::FrameTrackingWriter::new(
@@ -1577,6 +1602,7 @@ impl PeerConnection {
                 held.clone(),
             )),
             held,
+            tap,
             peer_addr,
             peer_user_hash,
             hello_caps,
@@ -1588,6 +1614,14 @@ impl PeerConnection {
 impl Drop for PeerConnection {
     fn drop(&mut self) {
         if !self.held.ready_for_handover() {
+            if self.tap.capturing() {
+                super::source_browse::linger(
+                    self.tap.clone(),
+                    std::mem::replace(&mut self.reader, Box::new(tokio::io::empty())),
+                    std::mem::replace(&mut self.writer, Box::new(tokio::io::sink())),
+                    self.session.take(),
+                );
+            }
             return;
         }
         self.held.release();
@@ -1598,12 +1632,26 @@ impl Drop for PeerConnection {
             peer_user_hash: self.peer_user_hash,
             hello_caps: std::mem::take(&mut self.hello_caps),
             session: self.session.take(),
+            tap: Some(self.tap.clone()),
         };
-        if peer_sessions::hand_over(handover) {
-            debug!(
-                "Passing connection to {} to the upload server: the peer asked us for files on it",
-                self.peer_addr
-            );
+        match peer_sessions::hand_over(handover) {
+            Ok(()) => {
+                debug!(
+                    "Passing connection to {} to the upload server: the peer asked us for files on it",
+                    self.peer_addr
+                );
+            }
+            Err(rejected) => {
+                if self.tap.capturing() {
+                    let rejected = *rejected;
+                    super::source_browse::linger(
+                        self.tap.clone(),
+                        rejected.reader,
+                        rejected.writer,
+                        rejected.session,
+                    );
+                }
+            }
         }
     }
 }
@@ -1623,7 +1671,7 @@ pub(super) const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 20;
 /// this window is treated as dead for this attempt and re-asked later. The OS
 /// SYN-retransmit timeout on Windows is ~21s, so this mostly just trims the
 /// tail for half-reachable hosts and bounds the obf→plain retry cost.
-const PEER_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub(super) const PEER_CONNECT_TIMEOUT_SECS: u64 = 15;
 
 /// Why `CreditManager::set_public_key` refused a source's key, for its log
 /// line: a peer that sent no user hash names no one to bind a key to.
@@ -1713,7 +1761,7 @@ pub(crate) fn tune_peer_stream(stream: &tokio::net::TcpStream) {
 /// decide whether a cleartext handshake is worth retrying with obfuscation:
 /// many modern eMule clients silently RST a plain connection (`os error
 /// 10054` on Windows) when they want obfuscation, or FIN it (unexpected EOF).
-fn is_connection_reset(err: &anyhow::Error) -> bool {
+pub(super) fn is_connection_reset(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             match io_err.kind() {
@@ -2624,7 +2672,10 @@ fn note_session_end(
     let key = (ip.to_string(), port);
     if let Err(e) = result {
         if super::transfer::is_no_file_error(&e.to_string()) {
-            outcomes.no_file.insert(key.clone());
+            const MAX_NO_FILE_PEERS: usize = 8_192;
+            if outcomes.no_file.len() < MAX_NO_FILE_PEERS {
+                outcomes.no_file.insert(key.clone());
+            }
         }
     }
     if let Some(kind) = cooldown_for_session_end(result) {
@@ -2944,11 +2995,16 @@ impl MultiSourceDownload {
         super::transfer::apply_control_rename(&self.control, &mut pt);
         let tracker = Arc::new(RwLock::new(pt));
 
-        if let Some(ref registry) = self.tracker_registry {
+        let _tracker_registry_guard = self.tracker_registry.as_ref().map(|registry| {
             registry
                 .lock()
                 .insert(self.transfer_id.clone(), tracker.clone());
-        }
+            TrackerRegistryGuard {
+                registry: registry.clone(),
+                transfer_id: self.transfer_id.clone(),
+                tracker: tracker.clone(),
+            }
+        });
 
         // If .part.met shows progress but the .part file is missing, the tracker
         // is stale (e.g. user deleted the file manually).  Reset so we don't get
@@ -5079,6 +5135,23 @@ impl MultiSourceDownload {
                         .entry(key)
                         .and_modify(|entry| entry.1 = kind)
                         .or_insert((now, kind));
+                }
+                const MAX_DIAL_HISTORY: usize = 8_192;
+                if source_dial_history.len() > MAX_DIAL_HISTORY {
+                    source_dial_history.retain(|_, (at, kind)| {
+                        now.saturating_duration_since(*at) < kind.cooldown()
+                    });
+                    if source_dial_history.len() > MAX_DIAL_HISTORY {
+                        let drop_n = (source_dial_history.len() / 4).max(1);
+                        let mut oldest: Vec<_> = source_dial_history
+                            .iter()
+                            .map(|(k, (at, _))| (*at, k.clone()))
+                            .collect();
+                        oldest.sort_unstable_by_key(|(at, _)| *at);
+                        for (_, k) in oldest.into_iter().take(drop_n) {
+                            source_dial_history.remove(&k);
+                        }
+                    }
                 }
                 outcomes.no_file.clone()
             };
@@ -7396,6 +7469,26 @@ async fn download_parts_from_source(
         }
     }
 
+    // Now that the handshake has converged (dialed or adopted) we know the
+    // peer's authoritative user hash. Claim it BEFORE registering a browse
+    // `Tap` via `PeerConnection::new` so a duplicate connection never wakes a
+    // browse `Waiter` onto a socket that immediately drops.
+    let live_id = live_peer_id(&peer_user_hash, &source.peer_ip);
+    if !claim_live_peer(&transfer_id, live_id.clone()) {
+        debug!(
+            "Source {} ({}) dropping duplicate connection: peer already live via another source",
+            _src_idx, addr,
+        );
+        // Clear the Connecting SourceDetail without a fail_count penalty —
+        // another live route owns this peer.
+        emit_source!("duplicate", None, 0u64);
+        return Ok(SessionEnd::Finished);
+    }
+    let _live_guard = LivePeerGuard {
+        transfer_id: transfer_id.clone(),
+        id: live_id,
+    };
+
     if let Some(session) = &peer_session {
         session.identify(peer_user_hash);
         if hello_caps.is_ember {
@@ -7412,30 +7505,6 @@ async fn download_parts_from_source(
     );
     let reader = &mut peer_conn.reader;
     let writer = &mut peer_conn.writer;
-
-    // Now that the handshake has converged (dialed or adopted) we know the
-    // peer's authoritative user hash. Claim it as the live identity for this
-    // transfer so any other source task for the same peer — typically a stale
-    // direct list entry duplicating a callback-adopted LowID source — skips its
-    // own dial. If another source is already connected to this peer we are the
-    // duplicate (e.g. we dialed just before the callback was adopted): drop this
-    // connection cleanly. We never claimed the slot, so there is nothing to
-    // release, and the `_global_conn_permit` (if any) frees as we return.
-    let live_id = live_peer_id(&peer_user_hash, &source.peer_ip);
-    if !claim_live_peer(&transfer_id, live_id.clone()) {
-        debug!(
-            "Source {} ({}) dropping duplicate connection: peer already live via another source",
-            _src_idx, addr,
-        );
-        // Clear the Connecting SourceDetail without a fail_count penalty —
-        // another live route owns this peer.
-        emit_source!("duplicate", None, 0u64);
-        return Ok(SessionEnd::Finished);
-    }
-    let _live_guard = LivePeerGuard {
-        transfer_id: transfer_id.clone(),
-        id: live_id,
-    };
 
     // Proactive SecIdent kick-off for paths that didn't already fire one.
     // Covers the modern-eMule fast path where the peer's HelloAnswer
@@ -12937,7 +13006,10 @@ fn commit_known_source(
     ip: &str,
     port: u16,
 ) -> u32 {
-    known.insert((ip.to_string(), port));
+    const MAX_KNOWN_SOURCES: usize = 8_192;
+    if known.len() < MAX_KNOWN_SOURCES {
+        known.insert((ip.to_string(), port));
+    }
     let distinct = known.len() as u32;
     total.store(distinct, Ordering::Relaxed);
     distinct
@@ -13810,7 +13882,7 @@ async fn read_packet_timeout_ms<R: AsyncReadExt + Unpin + ?Sized>(
 /// that byte or nothing, so `Ok(None)` leaves the stream on a packet boundary.
 /// Once a packet has begun, abandoning it would strand the reader mid-frame,
 /// so that expiry is an error carrying [`PacketStreamDesynced`].
-async fn read_packet_within_ms<R: AsyncReadExt + Unpin + ?Sized>(
+pub(super) async fn read_packet_within_ms<R: AsyncReadExt + Unpin + ?Sized>(
     reader: &mut R,
     start_within: std::time::Duration,
     finish_within: std::time::Duration,
@@ -13909,7 +13981,7 @@ async fn read_packet_body_ms<R: AsyncReadExt + Unpin + ?Sized>(
     Ok((protocol, opcode, payload))
 }
 
-async fn write_packet_async_ms<W: AsyncWriteExt + Unpin + ?Sized>(
+pub(super) async fn write_packet_async_ms<W: AsyncWriteExt + Unpin + ?Sized>(
     writer: &mut W,
     protocol: u8,
     opcode: u8,

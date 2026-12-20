@@ -54,9 +54,9 @@
   let error = $state<string | null>(null);
   /** Files whose fetch is being asked for; those on their way, by the room
    *  transfer each arrives as; and those that arrived. */
-  let asking = $state<string[]>([]);
+  let asking = $state<Set<string>>(new Set());
   let requested = $state<Record<string, string>>({});
-  let arrived = $state<string[]>([]);
+  let arrived = $state<Set<string>>(new Set());
   /** Where a fetch ends without the file, which can then be asked for again. */
   const ENDED_WITHOUT_FILE = new Set([
     'unavailable',
@@ -71,6 +71,7 @@
     'too_large',
   ]);
   let loadSeq = 0;
+  let sessionSeq = 0;
   let queryTimer: ReturnType<typeof setTimeout> | null = null;
   let unmounted = false;
 
@@ -99,28 +100,45 @@
       missing = false;
       loadError = null;
     }
+    const seen = new Set(more ? entries.map((e) => e.id) : []);
+    const added: RoomLibraryEntry[] = [];
+    let offset = more ? fetched : 0;
     try {
-      const goal = fetched + BATCH;
+      const goal = offset + BATCH;
       let page: RoomLibraryPage;
       do {
-        page = await browseRoomLibrary(channelId, memberPubkey, at.folder, at.query, fetched);
+        page = await browseRoomLibrary(channelId, memberPubkey, at.folder, at.query, offset);
         if (unmounted || seq !== loadSeq) return;
         if (page.closed || page.missing) {
           closed = page.closed;
           missing = page.missing;
           entries = [];
+          fetched = 0;
+          added.length = 0;
           total = 0;
           break;
         }
         total = page.total;
-        const seen = new Set(entries.map((e) => e.id));
-        entries = [...entries, ...page.entries.filter((e) => !seen.has(e.id))];
-        fetched += page.entries.length;
-      } while (page.entries.length > 0 && fetched < total && fetched < goal);
+        for (const item of page.entries) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            added.push(item);
+          }
+        }
+        offset += page.entries.length;
+      } while (page.entries.length > 0 && offset < total && offset < goal);
+      if (added.length > 0) entries = [...entries, ...added];
+      if (!closed && !missing) fetched = offset;
       loadError = null;
     } catch (e: unknown) {
       if (unmounted || seq !== loadSeq) return;
-      if (!more) entries = [];
+      if (more) {
+        if (added.length > 0) entries = [...entries, ...added];
+        fetched = offset;
+      } else {
+        entries = [];
+        fetched = 0;
+      }
       loadError = translateError(e, m.channels_library_load_failed());
     } finally {
       if (!unmounted && seq === loadSeq) {
@@ -157,53 +175,65 @@
   }
 
   function unavailable(entry: RoomLibraryEntry): boolean {
-    return asking.includes(entry.id) || entry.id in requested || arrived.includes(entry.id);
+    return asking.has(entry.id) || entry.id in requested || arrived.has(entry.id);
   }
 
   // A fetch is followed through its room transfer: one that arrives stays
   // marked, one that ends without the file can be asked for again.
   $effect(() => {
     const rows = $channelTransfers;
+    const pending = Object.entries(requested);
     untrack(() => {
       let next: Record<string, string> | null = null;
-      for (const [entryId, xferId] of Object.entries(requested)) {
+      let nextArrived: Set<string> | null = null;
+      for (const [entryId, xferId] of pending) {
         const status = rows[xferId]?.status;
         if (status === 'complete') {
-          if (!arrived.includes(entryId)) arrived = [...arrived, entryId];
+          if (!arrived.has(entryId)) {
+            nextArrived ??= new Set(arrived);
+            nextArrived.add(entryId);
+          }
         } else if (!status || !ENDED_WITHOUT_FILE.has(status)) {
           continue;
         }
         next ??= { ...requested };
         delete next[entryId];
       }
+      if (nextArrived) arrived = nextArrived;
       if (next) requested = next;
     });
   });
 
   async function download(entry: RoomLibraryEntry) {
     if (entry.is_folder || unavailable(entry)) return;
-    asking = [...asking, entry.id];
+    const seq = sessionSeq;
+    asking = new Set(asking).add(entry.id);
     error = null;
     try {
       const xferId = await fetchRoomLibraryFile(channelId, memberPubkey, entry);
-      if (unmounted) return;
+      if (unmounted || seq !== sessionSeq) return;
       requested = { ...requested, [entry.id]: xferId };
       toastSuccess(m.channels_library_download_queued({ name: entry.name }));
     } catch (e: unknown) {
-      if (!unmounted) error = translateError(e, m.browse_download_failed());
+      if (!unmounted && seq === sessionSeq) error = translateError(e, m.browse_download_failed());
     } finally {
-      if (!unmounted) asking = asking.filter((id) => id !== entry.id);
+      if (!unmounted && seq === sessionSeq) {
+        const next = new Set(asking);
+        next.delete(entry.id);
+        asking = next;
+      }
     }
   }
 
   $effect(() => {
     if (!open) return;
+    sessionSeq++;
     untrack(() => {
       trail = [];
       query = '';
-      asking = [];
+      asking = new Set();
       requested = {};
-      arrived = [];
+      arrived = new Set();
       error = null;
       void load();
     });
@@ -212,6 +242,7 @@
     requestAnimationFrame(() => (searchEl ?? panelEl)?.focus());
     return () => {
       loadSeq++;
+      sessionSeq++;
       if (queryTimer) clearTimeout(queryTimer);
       queryTimer = null;
       const el = returnFocusEl;
@@ -280,7 +311,7 @@
     >
       <header class="shelf-header">
         <div class="shelf-heading">
-          <span class="shelf-icon" aria-hidden="true">
+          <span class="dlg-avatar" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4 4.5h4v15H4zM10 4.5h4v15h-4z" />
               <path d="m16 5.2 3.8-1 3.4 14.4-3.8 1z" />
@@ -390,10 +421,10 @@
                     aria-disabled={unavailable(entry)}
                     aria-label={m.channels_library_download_aria({ name: entry.name })}
                   >
-                    {#if asking.includes(entry.id)}
+                    {#if asking.has(entry.id)}
                       <span class="spinner xs current" aria-hidden="true"></span>
                     {/if}
-                    {arrived.includes(entry.id)
+                    {arrived.has(entry.id)
                       ? m.search_history_downloaded()
                       : entry.id in requested
                         ? m.channels_library_requested()
@@ -465,17 +496,6 @@
     align-items: flex-start;
     gap: 12px;
     min-width: 0;
-  }
-  .shelf-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 34px;
-    height: 34px;
-    border-radius: var(--radius-md);
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
   .shelf-header h3 {
     margin: 0;

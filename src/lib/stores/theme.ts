@@ -83,9 +83,14 @@ function applyThemeToDOM(t: Theme) {
  * window pinned to the theme the OS had last would also pin
  * `prefers-color-scheme`, and the next OS change would never be seen.
  */
+let lastNativeTheme: Theme | null | undefined;
+
 function applyThemeToNativeWindow(t: Theme | null) {
   if (!hasTauri()) return;
+  if (lastNativeTheme === t) return;
+  lastNativeTheme = t;
   void getCurrentWindow().setTheme(t).catch((error) => {
+    lastNativeTheme = undefined;
     console.warn('Failed to apply native window theme:', error);
   });
 }
@@ -166,6 +171,22 @@ export function initTheme() {
       unlistenNative?.();
     };
   }
+}
+
+/** Re-apply the theme stored in localStorage without tearing down OS theme
+ *  listeners — used when a secondary window regains focus after the main
+ *  window changed theme. */
+export function syncThemeFromStorage() {
+  if (!browser) return;
+  const stored = readStoredTheme();
+  const explicit = stored === 'light' || stored === 'dark' ? stored : null;
+  sessionChoice = explicit;
+  applyThemeToNativeWindow(explicit);
+  const next: Theme = explicit ?? (prefersDark() ? 'dark' : 'light');
+  applyThemeToDOM(next);
+  theme.set(next);
+  themeFollowsSystem.set(explicit === null);
+  if (explicit === null) void resolveSystemTheme();
 }
 
 export function cleanupTheme() {

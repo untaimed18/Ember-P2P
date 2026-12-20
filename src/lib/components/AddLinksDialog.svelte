@@ -12,6 +12,8 @@
   import { formatBytes, formatNumber, readFromClipboard } from '$lib/utils';
   import { plural } from '$lib/plural';
   import { translateError } from '$lib/i18n';
+  import IconX from './IconX.svelte';
+  import DialogIcon from './DialogIcon.svelte';
 
   let {
     open = $bindable(false),
@@ -187,7 +189,13 @@
       bind:this={dialogEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <h3 id="add-links-title-{instanceId}">{m.transfers_add_links_title()}</h3>
+      <div class="dlg-header add-links-head">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="link" size={18} /></span>
+        <div class="dlg-heading">
+          <h3 id="add-links-title-{instanceId}" class="dlg-title">{m.transfers_add_links_title()}</h3>
+        </div>
+        <button type="button" class="icon-close" title={m.common_close()} aria-label={m.common_close()} disabled={submitting} onclick={close}><IconX size={15} /></button>
+      </div>
       <p id="add-links-hint-{instanceId}">{m.transfers_add_links_hint()}</p>
       <textarea
         bind:this={textareaEl}
@@ -231,6 +239,14 @@
   .add-links-dialog {
     width: min(560px, calc(100vw - 48px));
     max-width: none;
+  }
+
+  .add-links-head {
+    margin-bottom: 12px;
+  }
+
+  .add-links-head h3 {
+    margin: 0;
   }
 
   .add-links-input {

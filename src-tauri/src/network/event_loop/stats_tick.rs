@@ -158,7 +158,7 @@ pub(in crate::network) async fn on_stats_tick(
         maybe_beat_channel_presence(udp_socket, state, db, settings).await;
         // Ahead of the emit, so a member heard from during this
         // tick is reported on this tick rather than the next.
-        flush_channel_member_touches(state, db);
+        flush_channel_member_touches(state, db, app_handle);
         emit_channel_presence_deltas(state, app_handle);
         maybe_sync_channel_history(udp_socket, state, db, settings).await;
         drain_channel_origin_retry(udp_socket, state, db).await;

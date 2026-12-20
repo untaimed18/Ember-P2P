@@ -136,7 +136,11 @@ export class TableWindow {
 
   #update(): void {
     const total = this.#total();
-    if (total <= this.#minRows) return;
+    if (total <= this.#minRows) {
+      this.#start = 0;
+      this.#end = this.#minRows;
+      return;
+    }
     const scroller = this.scroller;
     const body = this.body;
     if (!scroller || !body || !body.isConnected) {

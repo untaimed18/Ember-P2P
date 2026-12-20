@@ -300,7 +300,7 @@
     >
       <header class="spam-header">
         <div class="spam-heading">
-          <span class="spam-icon" aria-hidden="true">
+          <span class="dlg-avatar" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M3 5h18l-7 8v5l-4 2v-7z" />
             </svg>
@@ -451,8 +451,8 @@
   .spam-panel {
     display: flex;
     flex-direction: column;
-    width: min(760px, calc(100vw - 40px));
-    height: min(78vh, 680px);
+    width: min(960px, calc(100vw - 40px));
+    height: min(86vh, 820px);
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
@@ -474,17 +474,6 @@
     align-items: flex-start;
     gap: 12px;
     min-width: 0;
-  }
-  .spam-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 34px;
-    height: 34px;
-    border-radius: var(--radius-md);
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
   .spam-header h3 {
     margin: 0;

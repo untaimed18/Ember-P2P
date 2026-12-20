@@ -36,6 +36,7 @@
   import IconX from '$lib/components/IconX.svelte';
   import { relaunch } from '@tauri-apps/plugin-process';
   import { flushToastActionsBeforeExit } from '$lib/stores/toast';
+  import { TableWindow } from '$lib/tableWindow.svelte';
   import * as m from '$lib/paraglide/messages';
 
   let diag = $state<EmberDiagnostics | null>(null);
@@ -232,11 +233,11 @@
   function compareContacts(a: EmberDhtContact, b: EmberDhtContact): number {
     switch (contactSortCol) {
       case 'node':
-        return a.node_id.localeCompare(b.node_id);
+        return a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0;
       case 'distance':
         // Hex of one length, so text order is numeric order; unknown last.
         if (!a.distance || !b.distance) return a.distance ? -1 : b.distance ? 1 : 0;
-        return a.distance.localeCompare(b.distance);
+        return a.distance < b.distance ? -1 : a.distance > b.distance ? 1 : 0;
       case 'seen':
         return bySeen(a, b);
       case 'answered': {
@@ -261,6 +262,16 @@
         c.node_id.toLowerCase().includes(q) ||
         (c.distance ?? '').toLowerCase().includes(q),
     );
+  });
+
+  const contactsWindow = new TableWindow(() => filteredContacts.length, {
+    minRows: 120,
+    rowHeight: 34,
+    rowSelector: 'tr.contact-row',
+  });
+  let visibleContacts = $derived(contactsWindow.slice(filteredContacts));
+  $effect(() => {
+    contactsWindow.scroller = contactScrollEl;
   });
 
   function emberSearchTypeLabel(type: string): string {
@@ -487,13 +498,19 @@
   let sharingTone: PillTone = $derived(
     publishedTotal === 0 && !sharingPublished
       ? 'muted'
-      : publishedInProgress || !isConnected
+      : publishedInProgress || !isConnected || reachability === 'waiting_buddy'
         ? 'warn'
         : 'ok',
   );
+  // Waiting for a relay outranks "published": nobody passes connection
+  // requests on to this node and no record can be refreshed until a relay is
+  // found, so "other users can find your files" would contradict the
+  // Reachability card beside it.
   let sharingHint = $derived(
     publishedTotal === 0 && !sharingPublished
       ? m.ember_health_sharing_waiting_hint()
+      : reachability === 'waiting_buddy'
+        ? m.ember_health_sharing_waiting_relay_hint()
       : publishedInProgress && isConnected
         ? m.ember_health_sharing_publishing_hint({
             remaining: formatNumber(publishedTotal - publishedCount),
@@ -989,10 +1006,13 @@
                 {@render sortHeader('distance', m.ember_dht_col_distance(), '')}
               </tr>
             </thead>
-            <tbody>
-              {#each filteredContacts as c (c.node_id)}
+            <tbody bind:this={contactsWindow.body}>
+              {#if contactsWindow.topPad > 0}
+                <tr class="vpad-row" aria-hidden="true" style="height: {contactsWindow.topPad}px;"><td colspan="4"></td></tr>
+              {/if}
+              {#each visibleContacts as c (c.node_id)}
                 {@const answered = contactAnswered(c)}
-                <tr class:unanswered={!answered}>
+                <tr class="contact-row" class:unanswered={!answered}>
                   <td class="mono-cell">
                     <div class="cell-inner">
                       <span class="cell-content" title={c.node_id}>{c.node_id}</span>
@@ -1021,6 +1041,9 @@
                   <td class="mono-cell distance">{c.distance || '—'}</td>
                 </tr>
               {/each}
+              {#if contactsWindow.bottomPad > 0}
+                <tr class="vpad-row" aria-hidden="true" style="height: {contactsWindow.bottomPad}px;"><td colspan="4"></td></tr>
+              {/if}
             </tbody>
           </table>
         {/if}
@@ -1269,10 +1292,10 @@
   /* --- Technical details: the routing table and protocol tables, folded --- */
 
   .ember-details {
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
 
   .details-summary {
@@ -1305,10 +1328,11 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     overflow: hidden;
     background: var(--bg-secondary);
+    box-shadow: var(--raised-shadow);
   }
 
   /* --- Panel chrome, as on the KAD page --- */
@@ -1391,10 +1415,10 @@
 
   .stats-panel {
     padding: 12px 14px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     container-type: inline-size;
   }
 
@@ -1409,15 +1433,15 @@
     align-items: center;
     gap: 18px 32px;
     padding: 20px 22px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     background:
       linear-gradient(
         120deg,
-        color-mix(in srgb, var(--hero-tone) 9%, var(--bg-secondary)) 0%,
-        var(--bg-secondary) 55%
+        color-mix(in srgb, var(--hero-tone) 9%, var(--raised-bg)) 0%,
+        var(--raised-bg) 55%
       );
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
 
   .hero.hero-ok {
@@ -1579,10 +1603,10 @@
 
   .health-card {
     padding: 14px 16px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     min-width: 0;
   }
 
@@ -1841,10 +1865,11 @@
     height: 360px;
     display: flex;
     flex-direction: column;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     overflow: hidden;
     background: var(--bg-secondary);
+    box-shadow: var(--raised-shadow);
   }
 
   .lower-header {
@@ -2135,6 +2160,7 @@
     place-items: center;
     background: var(--bg-primary);
     padding: 20px;
+    animation: restart-cover-in 200ms ease-out;
   }
 
   .restart-card {
@@ -2142,6 +2168,17 @@
     flex-direction: column;
     align-items: center;
     gap: 16px;
+    animation: restart-card-in 250ms ease-out;
+  }
+
+  @keyframes restart-cover-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes restart-card-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
   }
 
   .restart-title {

@@ -508,7 +508,7 @@ export async function initRoomDmStore(): Promise<void> {
     else await listenAsMain(registered);
   } catch (e) {
     for (const fn of registered) fn();
-    initialized = false;
+    if (mine === epoch) initialized = false;
     throw e;
   }
   if (mine !== epoch) {

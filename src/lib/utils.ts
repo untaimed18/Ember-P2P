@@ -408,6 +408,12 @@ function graphemes(text: string): Iterable<string> {
   return Array.from(graphemeSegmenter.segment(text), (s) => s.segment);
 }
 
+/** How many UTF-8 bytes `text` takes: the unit a byte-capped field's counter
+ *  shows, matching what {@link clampUtf8Bytes} cuts to. */
+export function utf8ByteLength(text: string): number {
+  return utf8.encode(text).length;
+}
+
 /** Cut `text` to at most `maxBytes` UTF-8 bytes, for fields the backend caps in
  *  bytes where `maxlength` counts UTF-16 units. Cuts between characters as
  *  {@link graphemes} sees them. */

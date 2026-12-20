@@ -136,11 +136,17 @@ export const ctxMenuPosition: Action<HTMLElement, CtxMenuAnchor> = (node, anchor
   const reflow = () => place(current);
   place(anchor);
   window.addEventListener('resize', reflow);
+  // Items that arrive after the menu opens (an answer the menu waited on)
+  // change its height, and placed for the shorter menu it could run off the
+  // screen. Only the items are watched, not the styles `place` writes.
+  const items = typeof MutationObserver === 'undefined' ? null : new MutationObserver(reflow);
+  items?.observe(node, { childList: true, subtree: true });
 
   return {
     update: place,
     destroy() {
       window.removeEventListener('resize', reflow);
+      items?.disconnect();
     },
   };
 };

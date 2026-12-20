@@ -906,8 +906,14 @@ pub fn spawn_startup_scan(app: crate::host::AppHandle) {
     crate::host::async_runtime::spawn(async move {
         let due = match app.try_state::<AppState>() {
             Some(state) => {
-                let owed = state.db.owned_rooms_list_read_owed().unwrap_or(false);
-                let owns = !state.db.owned_room_salts().unwrap_or_default().is_empty();
+                let db = state.db.clone();
+                let (owed, owns) = tokio::task::spawn_blocking(move || {
+                    let owed = db.owned_rooms_list_read_owed().unwrap_or(false);
+                    let owns = !db.owned_room_salts().unwrap_or_default().is_empty();
+                    (owed, owns)
+                })
+                .await
+                .unwrap_or((false, false));
                 let uses_channels =
                     !state.config.read().await.settings.channel_username.trim().is_empty();
                 owed || owns || uses_channels
@@ -983,7 +989,12 @@ fn spawn_list_read(app: crate::host::AppHandle, delay: std::time::Duration) {
             let wait = match scan_owned_rooms(&state, Some(&app), pass).await {
                 Ok(scan) if scan.unsettled == 0 => {
                     failures = 0;
-                    let owns = !state.db.owned_room_salts().unwrap_or_default().is_empty();
+                    let db = state.db.clone();
+                    let owns = tokio::task::spawn_blocking(move || {
+                        !db.owned_room_salts().unwrap_or_default().is_empty()
+                    })
+                    .await
+                    .unwrap_or(false);
                     if owns {
                         settled_reread_wait(
                             chrono::Utc::now().timestamp(),

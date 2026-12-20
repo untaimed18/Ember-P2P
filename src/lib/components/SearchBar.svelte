@@ -128,19 +128,37 @@
     submit(value);
   }
 
+  // Set only for the duration of a `focusInput({ showRecent: false })`: a box
+  // focused for the user on arrival must not drop the recent list over the
+  // filters below it before they have asked for anything.
+  let quietFocus = false;
+
   /**
    * Put the caret in the query box.
    *
    * Exposed so a page can offer a "focus search" shortcut without reaching into
    * the DOM for an input this component owns.
    */
-  export function focusInput() {
+  export function focusInput(opts: { showRecent?: boolean } = {}) {
+    quietFocus = opts.showRecent === false;
     inputEl?.focus();
+    quietFocus = false;
     inputEl?.select();
+  }
+
+  function openRecentIfEmpty() {
+    if (!showRecent && recentKey && historyEnabled && recent.length > 0 && value === '') {
+      showRecent = true;
+    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.isComposing || e.keyCode === 229) return;
+    if (!showRecent && e.key === 'ArrowDown' && value === '' && recent.length > 0) {
+      e.preventDefault();
+      openRecentIfEmpty();
+      return;
+    }
     if (showRecent && recent.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -203,9 +221,8 @@
   }
 
   function handleFocus() {
-    if (recentKey && historyEnabled && recent.length > 0 && value === '') {
-      showRecent = true;
-    }
+    if (quietFocus) return;
+    openRecentIfEmpty();
   }
 
   function handleBlur(e: FocusEvent) {
@@ -257,6 +274,7 @@
         oninput={handleInput}
         onfocus={handleFocus}
         onblur={handleBlur}
+        onclick={openRecentIfEmpty}
         aria-label={m.search_bar_aria()}
         role="combobox"
         aria-autocomplete="list"

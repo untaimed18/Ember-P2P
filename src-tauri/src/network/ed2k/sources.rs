@@ -287,6 +287,10 @@ pub struct DownloadSourceEntry {
     pub sending_at_pause: bool,
     /// When a resume last used that allowance on this source.
     pub last_pause_redial: Option<Instant>,
+    /// One-shot callback requested by the user clicking Browse on a
+    /// firewalled source — even when the row is already `OnQueue` rather than
+    /// `WaitCallbackKad`. Cleared as soon as the sweep sends the callback.
+    pub browse_callback_requested: bool,
 }
 
 /// How often one source may be asked early because a resume found it was
@@ -322,6 +326,7 @@ impl DownloadSourceEntry {
             available_parts: Vec::new(),
             sending_at_pause: false,
             last_pause_redial: None,
+            browse_callback_requested: false,
         }
     }
 
@@ -385,11 +390,17 @@ impl DownloadSourceEntry {
     /// other states, so a lost callback is retried promptly. Gated on having
     /// buddy info so we never spin on a source we can't actually call back.
     pub fn kad_callback_reask_due(&self) -> bool {
+        let has_kad_buddy = self.callback_buddy_ip.is_some()
+            && self.callback_buddy_hash.is_some()
+            && self.callback_ember_buddy_noise.is_none();
+        if !has_kad_buddy {
+            return false;
+        }
+        if self.browse_callback_requested {
+            return true;
+        }
         matches!(self.state, DownloadSourceState::WaitCallbackKad)
             && !self.callback_route_exhausted()
-            && self.callback_buddy_ip.is_some()
-            && self.callback_buddy_hash.is_some()
-            && self.callback_ember_buddy_noise.is_none()
             && self.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
     }
 
@@ -400,16 +411,22 @@ impl DownloadSourceEntry {
     /// the initial dial checked. A row whose trailer has lapsed stops reasking
     /// rather than spending the rest of its budget on consent that has expired.
     pub fn ember_callback_reask_due(&self, now: i64) -> bool {
-        matches!(self.state, DownloadSourceState::WaitCallbackKad)
-            && !self.callback_route_exhausted()
-            && self.callback_buddy_ip.is_some()
+        let has_ember_buddy = self.callback_buddy_ip.is_some()
             && self.callback_ember_buddy_noise.is_some()
             && self.callback_ember_buddy_id.is_some()
             && self.callback_ember_publisher.is_some()
             && self.callback_ember_token.is_some()
             && self
                 .callback_ember_endorsed_until
-                .is_some_and(|until| until > now)
+                .is_some_and(|until| until > now);
+        if !has_ember_buddy {
+            return false;
+        }
+        if self.browse_callback_requested {
+            return true;
+        }
+        matches!(self.state, DownloadSourceState::WaitCallbackKad)
+            && !self.callback_route_exhausted()
             && self.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
     }
 
@@ -1282,6 +1299,48 @@ impl PerFileSourceList {
         })
     }
 
+    /// Make a firewalled row's next callback request due now, for a browse
+    /// the user just asked for, as eMule's "View Files" calls a LowID client
+    /// back at once (`CUpDownClient::RequestSharedFileList`). Works even when
+    /// the peer already queued us (`OnQueue`) and disconnected — the buddy is
+    /// still on the row and the sweep sends one callback without disturbing
+    /// the queue state, under the same per-buddy rate limit as any other.
+    /// `false` when the row has no callback buddy to ask.
+    pub fn hurry_callback(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: Option<[u8; 16]>,
+    ) -> bool {
+        let idx = self.resolve_idx(ip, port, user_hash).or_else(|| {
+            user_hash.and_then(|h| self.sources.iter().position(|s| s.source_user_hash == Some(h)))
+        });
+        let Some(s) = idx.map(|i| &mut self.sources[i]) else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let has_kad_buddy = s.callback_buddy_ip.is_some()
+            && s.callback_buddy_hash.is_some()
+            && s.callback_ember_buddy_noise.is_none();
+        let has_ember_buddy = s.callback_buddy_ip.is_some()
+            && s.callback_ember_buddy_noise.is_some()
+            && s.callback_ember_buddy_id.is_some()
+            && s.callback_ember_publisher.is_some()
+            && s.callback_ember_token.is_some()
+            && s.callback_ember_endorsed_until.is_some_and(|until| until > now);
+        if !(has_kad_buddy || has_ember_buddy) {
+            return false;
+        }
+        s.browse_callback_requested = true;
+        if matches!(s.state, DownloadSourceState::WaitCallbackKad) {
+            let due = Duration::from_secs(KAD_CALLBACK_REASK_SECS as u64);
+            if s.last_asked.elapsed() < due {
+                s.last_asked = Instant::now().checked_sub(due).unwrap_or(s.last_asked);
+            }
+        }
+        true
+    }
+
     /// Callback requests already sent for this row, so the caller can vary
     /// which candidate buddy port the next one targets.
     pub fn callback_attempts(&self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) -> u32 {
@@ -1298,8 +1357,13 @@ impl PerFileSourceList {
         user_hash: Option<[u8; 16]>,
     ) {
         if let Some(s) = self.find_mut(ip, port, user_hash) {
-            s.last_asked = Instant::now();
-            s.callback_reasks_sent = s.callback_reasks_sent.saturating_add(1);
+            let was_browse_only =
+                s.browse_callback_requested && !matches!(s.state, DownloadSourceState::WaitCallbackKad);
+            s.browse_callback_requested = false;
+            if !was_browse_only {
+                s.last_asked = Instant::now();
+                s.callback_reasks_sent = s.callback_reasks_sent.saturating_add(1);
+            }
         }
     }
 
@@ -1501,7 +1565,9 @@ impl PerFileSourceList {
     where
         F: Fn(Ipv4Addr, u16) -> bool,
     {
-        let mut ready: Vec<&DownloadSourceEntry> = self
+        // Precompute `(rank, fail_count, score)` once per ready source rather
+        // than invoking `score_fn` inside `sort_by` (up to O(S log S) calls).
+        let mut ready: Vec<(u32, u32, i32, Ipv4Addr, u16)> = self
             .sources
             .iter()
             .filter(|s| {
@@ -1510,26 +1576,16 @@ impl PerFileSourceList {
                     && !s.blocks_outbound_tcp()
                     && !is_banned(s.ip, s.tcp_port)
             })
+            .map(|s| {
+                let rank = match &s.state {
+                    DownloadSourceState::OnQueue { rank } => rank.unwrap_or(u32::MAX),
+                    _ => u32::MAX,
+                };
+                (rank, s.fail_count, score_fn(s.ip, s.tcp_port), s.ip, s.tcp_port)
+            })
             .collect();
-        ready.sort_by(|a, b| {
-            let rank_a = match &a.state {
-                DownloadSourceState::OnQueue { rank } => rank.unwrap_or(u32::MAX),
-                _ => u32::MAX,
-            };
-            let rank_b = match &b.state {
-                DownloadSourceState::OnQueue { rank } => rank.unwrap_or(u32::MAX),
-                _ => u32::MAX,
-            };
-            rank_a
-                .cmp(&rank_b)
-                .then_with(|| a.fail_count.cmp(&b.fail_count))
-                .then_with(|| {
-                    let rep_a = score_fn(a.ip, a.tcp_port);
-                    let rep_b = score_fn(b.ip, b.tcp_port);
-                    rep_b.cmp(&rep_a)
-                })
-        });
-        ready.into_iter().map(|s| (s.ip, s.tcp_port)).collect()
+        ready.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)));
+        ready.into_iter().map(|(_, _, _, ip, port)| (ip, port)).collect()
     }
 
     /// Sources that need a UDP reask ping (~27 min after last ask).
@@ -1872,6 +1928,16 @@ fn origin_from_persist_byte(tag: u8) -> Option<crate::types::SourceOrigin> {
 pub struct SourceManager {
     sources: HashMap<[u8; 16], Vec<SourceEntry>>,
     max_per_file: usize,
+    /// Secondary O(1) indexes over `(ip, tcp_port)` for `find_user_hash_by_addr`,
+    /// `get_user_hash_by_addr`, and `get_connect_options_by_addr`. Maintained on
+    /// insert and rebuilt on removal/eviction/load so hot retry ticks never
+    /// linearly scan all tracked files.
+    addr_hash_index: HashMap<(Ipv4Addr, u16), [u8; 16]>,
+    addr_opts_index: HashMap<(Ipv4Addr, u16), u8>,
+    /// Number of entries in `sources` at each `(ip, tcp_port)` so single-file
+    /// evictions and removals drop from `addr_hash_index` / `addr_opts_index`
+    /// in O(1) without scanning every tracked file.
+    addr_ref_counts: HashMap<(Ipv4Addr, u16), u32>,
     /// `last_sx_sent` for a `(file, ip, port)` we asked for sources but hold no
     /// row for, so [`Self::can_request_sources_for`] can apply its intervals to
     /// it too. Runtime only, bounded by [`MAX_UNREGISTERED_SX_STAMPS`].
@@ -1889,8 +1955,167 @@ impl SourceManager {
         Self {
             sources: HashMap::new(),
             max_per_file: MAX_SOURCES_PER_FILE,
+            addr_hash_index: HashMap::new(),
+            addr_opts_index: HashMap::new(),
+            addr_ref_counts: HashMap::new(),
             unregistered_sx_sent: HashMap::new(),
         }
+    }
+
+    fn index_addr_new(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: [u8; 16],
+        connect_options: u8,
+    ) {
+        if ip.is_unspecified() || port == 0 {
+            return;
+        }
+        *self.addr_ref_counts.entry((ip, port)).or_insert(0) += 1;
+        if user_hash != [0u8; 16] {
+            self.addr_hash_index.entry((ip, port)).or_insert(user_hash);
+        }
+        if connect_options != 0 {
+            self.addr_opts_index.entry((ip, port)).or_insert(connect_options);
+        }
+    }
+
+    fn index_addr_merge(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: [u8; 16],
+        connect_options: u8,
+    ) {
+        if ip.is_unspecified() || port == 0 {
+            return;
+        }
+        if user_hash != [0u8; 16] {
+            self.addr_hash_index.entry((ip, port)).or_insert(user_hash);
+        }
+        if connect_options != 0 {
+            self.addr_opts_index.entry((ip, port)).or_insert(connect_options);
+        }
+    }
+
+    /// Reconcile the secondary indexes after removing `removed_count` row(s)
+    /// at `(ip, port)` from `self.sources`. O(1) when this was the last file
+    /// tracking `(ip, port)`; only falls back to rescanning `(ip, port)` when
+    /// another file still holds a row at the same address.
+    fn unindex_addr(&mut self, ip: Ipv4Addr, port: u16, removed_count: u32) {
+        if ip.is_unspecified() || port == 0 || removed_count == 0 {
+            return;
+        }
+        let key = (ip, port);
+        let remaining = match self.addr_ref_counts.get_mut(&key) {
+            Some(c) if *c > removed_count => {
+                *c -= removed_count;
+                *c
+            }
+            _ => {
+                self.addr_ref_counts.remove(&key);
+                0
+            }
+        };
+        if remaining == 0 {
+            self.addr_hash_index.remove(&key);
+            self.addr_opts_index.remove(&key);
+            return;
+        }
+        let need_hash = self.addr_hash_index.contains_key(&key);
+        let need_opts = self.addr_opts_index.contains_key(&key);
+        if !need_hash && !need_opts {
+            return;
+        }
+        let mut hash: Option<[u8; 16]> = None;
+        let mut opts: Option<u8> = None;
+        'scan: for entries in self.sources.values() {
+            for e in entries {
+                if e.ip == ip && e.tcp_port == port {
+                    if need_hash && hash.is_none() && e.user_hash != [0u8; 16] {
+                        hash = Some(e.user_hash);
+                    }
+                    if need_opts && opts.is_none() && e.connect_options != 0 {
+                        opts = Some(e.connect_options);
+                    }
+                    if (!need_hash || hash.is_some()) && (!need_opts || opts.is_some()) {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if need_hash {
+            match hash {
+                Some(h) => {
+                    self.addr_hash_index.insert(key, h);
+                }
+                None => {
+                    self.addr_hash_index.remove(&key);
+                }
+            }
+        }
+        if need_opts {
+            match opts {
+                Some(o) => {
+                    self.addr_opts_index.insert(key, o);
+                }
+                None => {
+                    self.addr_opts_index.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn rebuild_addr_index(&mut self) {
+        self.addr_hash_index.clear();
+        self.addr_opts_index.clear();
+        self.addr_ref_counts.clear();
+        for entries in self.sources.values() {
+            for e in entries {
+                if e.ip.is_unspecified() || e.tcp_port == 0 {
+                    continue;
+                }
+                let key = (e.ip, e.tcp_port);
+                *self.addr_ref_counts.entry(key).or_insert(0) += 1;
+                if e.user_hash != [0u8; 16] {
+                    self.addr_hash_index.entry(key).or_insert(e.user_hash);
+                }
+                if e.connect_options != 0 {
+                    self.addr_opts_index.entry(key).or_insert(e.connect_options);
+                }
+            }
+        }
+    }
+
+    /// Enforce `MAX_TRACKED_FILES`: first purge expired entries, then evict a
+    /// 10% batch of least-recently-seen files if live files still exceed the
+    /// cap — preventing both unbounded growth and an O(F*M) scan on every
+    /// subsequent insert.
+    fn enforce_file_cap(&mut self) {
+        if self.sources.len() <= MAX_TRACKED_FILES {
+            return;
+        }
+        self.cleanup_expired();
+        if self.sources.len() <= MAX_TRACKED_FILES {
+            return;
+        }
+        let target = MAX_TRACKED_FILES * 9 / 10;
+        let drop_count = self.sources.len().saturating_sub(target);
+        let mut by_age: Vec<([u8; 16], i64)> = self
+            .sources
+            .iter()
+            .map(|(fh, entries)| {
+                let newest = entries.iter().map(|e| e.last_seen).max().unwrap_or(0);
+                (*fh, newest)
+            })
+            .collect();
+        by_age.sort_unstable_by_key(|(_, newest)| *newest);
+        for (fh, _) in by_age.into_iter().take(drop_count) {
+            self.sources.remove(&fh);
+            self.unregistered_sx_sent.retain(|(f, _, _), _| *f != fh);
+        }
+        self.rebuild_addr_index();
     }
 
     pub fn set_max_per_file(&mut self, max: u32) {
@@ -1898,6 +2123,7 @@ impl SourceManager {
         for entries in self.sources.values_mut() {
             trim_sources(entries, self.max_per_file);
         }
+        self.rebuild_addr_index();
     }
 
     /// eMule `GetMaxSourcePerFileUDP()`: keep discovering (server UDP and TCP
@@ -1919,7 +2145,9 @@ impl SourceManager {
 
     /// Drop every remembered source for `file_hash` (friends-only retract).
     pub fn remove_file(&mut self, file_hash: &[u8; 16]) {
-        self.sources.remove(file_hash);
+        if self.sources.remove(file_hash).is_some() {
+            self.rebuild_addr_index();
+        }
         self.unregistered_sx_sent.retain(|(fh, _, _), _| fh != file_hash);
     }
 
@@ -2217,13 +2445,19 @@ impl SourceManager {
             if not_for_reconnect {
                 existing.not_for_reconnect = true;
             }
+            let merged_hash = existing.user_hash;
+            let merged_opts = existing.connect_options;
+            self.index_addr_merge(ip, tcp_port, merged_hash, merged_opts);
             return;
         }
 
-        if entries.len() >= self.max_per_file {
+        let evicted = if entries.len() >= self.max_per_file {
             let evict_idx = source_eviction_index(entries);
-            entries.remove(evict_idx);
-        }
+            let row = entries.remove(evict_idx);
+            Some((row.ip, row.tcp_port))
+        } else {
+            None
+        };
 
         entries.push(SourceEntry {
             ip,
@@ -2242,22 +2476,16 @@ impl SourceManager {
             not_for_reconnect,
             origin,
         });
-
-        if self.sources.len() > MAX_TRACKED_FILES {
-            self.cleanup_expired();
+        if let Some((ev_ip, ev_port)) = evicted {
+            self.unindex_addr(ev_ip, ev_port, 1);
         }
+        self.index_addr_new(ip, tcp_port, user_hash, connect_options);
+        self.enforce_file_cap();
     }
 
     /// Look up the user_hash for a source by IP:port across all tracked files.
     pub fn find_user_hash_by_addr(&self, ip: Ipv4Addr, port: u16) -> Option<[u8; 16]> {
-        for entries in self.sources.values() {
-            for e in entries {
-                if e.ip == ip && e.tcp_port == port && e.user_hash != [0u8; 16] {
-                    return Some(e.user_hash);
-                }
-            }
-        }
-        None
+        self.addr_hash_index.get(&(ip, port)).copied()
     }
 
     /// Return the single eD2k user hash associated with `ip` across all tracked
@@ -2407,6 +2635,9 @@ impl SourceManager {
                 }
             }
         }
+        if !relocated.is_empty() {
+            self.rebuild_addr_index();
+        }
         relocated
     }
 
@@ -2489,8 +2720,15 @@ impl SourceManager {
     }
 
     pub fn remove_source(&mut self, file_hash: &[u8; 16], ip: &Ipv4Addr, port: u16) {
-        if let Some(entries) = self.sources.get_mut(file_hash) {
+        let removed = if let Some(entries) = self.sources.get_mut(file_hash) {
+            let before = entries.len();
             entries.retain(|e| !(e.ip == *ip && e.tcp_port == port));
+            before.saturating_sub(entries.len()) as u32
+        } else {
+            0
+        };
+        if removed > 0 {
+            self.unindex_addr(*ip, port, removed);
         }
     }
 
@@ -2512,6 +2750,7 @@ impl SourceManager {
             });
         }
         self.sources.retain(|_, v| !v.is_empty());
+        self.rebuild_addr_index();
     }
 
     /// Number of **currently-known** sources for a file: entries whose
@@ -2881,15 +3120,7 @@ impl SourceManager {
     /// source. Without this, crypt-required server HighID sources stay
     /// plaintext and get reset (`os error 10054`).
     pub fn get_user_hash_by_addr(&self, ip: Ipv4Addr, port: u16) -> Option<[u8; 16]> {
-        for entries in self.sources.values() {
-            if let Some(e) = entries
-                .iter()
-                .find(|e| e.ip == ip && e.tcp_port == port && e.user_hash != [0u8; 16])
-            {
-                return Some(e.user_hash);
-            }
-        }
-        None
+        self.addr_hash_index.get(&(ip, port)).copied()
     }
 
     /// Which network first told us about the peer at `ip:port`, for the UI's
@@ -2999,15 +3230,7 @@ impl SourceManager {
     /// Look up stored connect/crypt options for a peer by IP:port across ALL
     /// tracked files (see [`get_user_hash_by_addr`]).
     pub fn get_connect_options_by_addr(&self, ip: Ipv4Addr, port: u16) -> Option<u8> {
-        for entries in self.sources.values() {
-            if let Some(e) = entries
-                .iter()
-                .find(|e| e.ip == ip && e.tcp_port == port && e.connect_options != 0)
-            {
-                return Some(e.connect_options);
-            }
-        }
-        None
+        self.addr_opts_index.get(&(ip, port)).copied()
     }
 
     /// Persist the source cache to disk (eMule keeps source identities in its
@@ -3265,6 +3488,7 @@ impl SourceManager {
         // preferred dialable endpoint; mark the rest session-only so they
         // age out and never re-seed resume.
         self.collapse_legacy_reconnect_duplicates();
+        self.rebuild_addr_index();
         Ok(loaded)
     }
 
@@ -3381,13 +3605,16 @@ impl SourceManager {
             return;
         }
 
-        if entries.len() >= self.max_per_file {
+        let evicted = if entries.len() >= self.max_per_file {
             // Same policy as the HighID path: dropping the plain oldest row
             // let a server hand us `max_per_file` distinct LowID ids and
             // evict a real, already-contacted source on every insert.
             let evict_idx = source_eviction_index(entries);
-            entries.remove(evict_idx);
-        }
+            let row = entries.remove(evict_idx);
+            Some((row.ip, row.tcp_port))
+        } else {
+            None
+        };
 
         entries.push(SourceEntry {
             ip: Ipv4Addr::UNSPECIFIED,
@@ -3406,6 +3633,10 @@ impl SourceManager {
             not_for_reconnect: false,
             origin,
         });
+        if let Some((ev_ip, ev_port)) = evicted {
+            self.unindex_addr(ev_ip, ev_port, 1);
+        }
+        self.enforce_file_cap();
     }
 
     /// Return non-expired LowID sources that haven't had a callback requested
@@ -3494,6 +3725,61 @@ impl SourceManager {
                 entry.last_callback_at = Some(now);
             }
         }
+    }
+
+    /// Make the LowID source with `user_hash` due an `OP_CALLBACKREQUEST` on
+    /// the next sweep, for a browse the user just asked for. Only a live
+    /// (non-expired) row on the currently connected server whose identity an
+    /// earlier answer confirmed — matching `get_lowid_sources_needing_callback`.
+    pub fn hurry_lowid_callback(
+        &mut self,
+        file_hash: &[u8; 16],
+        user_hash: [u8; 16],
+        server_ip: u32,
+        server_port: u16,
+    ) -> bool {
+        if user_hash == [0u8; 16] {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let Some(entries) = self.sources.get_mut(file_hash) else {
+            return false;
+        };
+        let mut hurried = false;
+        for entry in entries.iter_mut().filter(|e| {
+            e.client_id > 0
+                && e.user_hash == user_hash
+                && e.callback_answered_at.is_some()
+                && e.server_ip == server_ip
+                && e.server_port == server_port
+                && now.saturating_sub(e.last_seen) < SOURCE_EXPIRY_SECS
+        }) {
+            entry.last_callback_at = None;
+            hurried = true;
+        }
+        hurried
+    }
+
+    /// Same as [`Self::hurry_lowid_callback`] across the active/pending
+    /// download files `active_files`, for a browse started outside a specific
+    /// download (Uploads, Queue, Clients).
+    pub fn hurry_lowid_callback_any(
+        &mut self,
+        active_files: &[[u8; 16]],
+        user_hash: [u8; 16],
+        server_ip: u32,
+        server_port: u16,
+    ) -> bool {
+        if user_hash == [0u8; 16] {
+            return false;
+        }
+        let mut hurried = false;
+        for file_hash in active_files {
+            if self.hurry_lowid_callback(file_hash, user_hash, server_ip, server_port) {
+                hurried = true;
+            }
+        }
+        hurried
     }
 
     /// Link a just-connected server-LowID callback to the LowID source row we
@@ -3891,6 +4177,130 @@ mod tests {
         assert!(pfs.callback_reask_due(ip, 4662, None));
         pfs.mark_callback_requested(ip, 4662, None);
         assert!(!pfs.callback_reask_due(ip, 4662, None));
+    }
+
+    /// A browse asked for a firewalled source makes its buddy callback due at
+    /// once, without spending an attempt; a row with no callback route is
+    /// left alone.
+    #[test]
+    fn a_browse_hurries_only_a_row_waiting_on_a_callback() {
+        let hash = [0x45; 16];
+        let ip = Ipv4Addr::new(5, 5, 5, 6);
+        let user = [0xBC; 16];
+        let mut pfs = PerFileSourceList::new(hash, MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(ip, 4662, 0));
+        assert!(!pfs.hurry_callback(ip, 4662, None), "no buddy, nothing to hurry");
+
+        pfs.set_kad_callback_buddy(ip, 4662, Ipv4Addr::new(6, 6, 6, 7), 4672, [0xAA; 16], Some(user), true);
+        pfs.mark_callback_requested(ip, 4662, None);
+        assert!(!pfs.callback_reask_due(ip, 4662, None));
+        let attempts = pfs.callback_attempts(ip, 4662, None);
+
+        assert!(pfs.hurry_callback(Ipv4Addr::new(9, 9, 9, 9), 1, Some(user)), "found by user hash");
+        assert!(pfs.callback_reask_due(ip, 4662, None));
+        assert_eq!(pfs.callback_attempts(ip, 4662, None), attempts);
+
+        // Once the source has called back and queued us, Browse can still send
+        // one callback without disturbing the OnQueue state or spending attempts.
+        pfs.mark_callback_requested(ip, 4662, None);
+        pfs.set_on_queue(ip, 4662, Some(17), None);
+        assert!(!pfs.callback_reask_due(ip, 4662, None));
+        let queued_attempts = pfs.callback_attempts(ip, 4662, None);
+        assert!(pfs.hurry_callback(ip, 4662, Some(user)));
+        assert!(pfs.callback_reask_due(ip, 4662, None));
+        pfs.mark_callback_requested(ip, 4662, None);
+        assert!(!pfs.callback_reask_due(ip, 4662, None), "one-shot flag clears after send");
+        assert_eq!(pfs.callback_attempts(ip, 4662, None), queued_attempts);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { rank: Some(17) }));
+    }
+
+    /// Only a LowID row whose identity a callback confirmed is hurried, and
+    /// clearing its stamp puts it back among those needing a callback.
+    #[test]
+    fn a_browse_hurries_a_confirmed_lowid_callback() {
+        let file = [0x46; 16];
+        let inactive_file = [0x47; 16];
+        let user = [0xCD; 16];
+        let (server_ip, server_port) = (0x0102_0304, 4661);
+        let (other_ip, other_port) = (0x0506_0708, 4661);
+        let mut sm = SourceManager::new();
+        sm.register_lowid_source(file, 1234, 4662, server_ip, server_port, user, 0, None);
+        assert!(
+            !sm.hurry_lowid_callback(&file, user, server_ip, server_port),
+            "the hash was never confirmed"
+        );
+
+        sm.mark_callback_sent(&file, 1234);
+        sm.link_lowid_callback_identity(server_ip, server_port, 4662, user);
+        assert!(sm
+            .get_lowid_sources_needing_callback(&file, server_ip, server_port, FILEREASKTIME_SECS)
+            .is_empty());
+        assert!(
+            !sm.hurry_lowid_callback(&file, user, other_ip, other_port),
+            "wrong server must not match"
+        );
+        assert!(
+            !sm.hurry_lowid_callback_any(&[inactive_file], user, server_ip, server_port),
+            "inactive download must not match"
+        );
+        assert!(sm.hurry_lowid_callback_any(&[inactive_file, file], user, server_ip, server_port));
+        assert_eq!(
+            sm.get_lowid_sources_needing_callback(&file, server_ip, server_port, FILEREASKTIME_SECS),
+            vec![1234]
+        );
+        assert!(!sm.hurry_lowid_callback(&file, [0xEE; 16], server_ip, server_port));
+
+        // Expired rows must not be hurried.
+        sm.mark_callback_sent(&file, 1234);
+        for e in sm.sources.get_mut(&file).unwrap().iter_mut() {
+            e.last_seen -= SOURCE_EXPIRY_SECS + 60;
+        }
+        assert!(!sm.hurry_lowid_callback(&file, user, server_ip, server_port));
+    }
+
+    #[test]
+    fn addr_indexes_stay_bounded_and_synchronized_across_eviction_removal_and_relocation() {
+        let file = [0x91; 16];
+        let mut sm = SourceManager::new();
+        sm.set_max_per_file(50);
+
+        // Flood 200 distinct peers into one file capped at 50: secondary
+        // indexes must stay bounded by live entries and evicted rows must vanish.
+        for i in 0..200u32 {
+            let ip = Ipv4Addr::new(198, 51, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8);
+            let mut hash = [0x10u8; 16];
+            hash[0..4].copy_from_slice(&i.to_le_bytes());
+            sm.register_source_full_opts(file, ip, 4662, 0, hash, 0x03, None);
+        }
+        assert!(
+            sm.addr_hash_index.len() <= 50 && sm.addr_opts_index.len() <= 50,
+            "secondary indexes must not grow past live entries on per-file eviction"
+        );
+        let evicted_ip = Ipv4Addr::new(198, 51, 0, 0);
+        assert_eq!(sm.find_user_hash_by_addr(evicted_ip, 4662), None);
+        assert_eq!(sm.get_connect_options_by_addr(evicted_ip, 4662), None);
+
+        // Direct removal clears the secondary index too.
+        let kept_ip = Ipv4Addr::new(198, 51, 0, 199);
+        assert!(sm.find_user_hash_by_addr(kept_ip, 4662).is_some());
+        sm.remove_source(&file, &kept_ip, 4662);
+        assert_eq!(sm.find_user_hash_by_addr(kept_ip, 4662), None);
+        assert_eq!(sm.get_connect_options_by_addr(kept_ip, 4662), None);
+
+        // Relocation (including onto an existing hashless row) drops the old
+        // endpoint and indexes the new one.
+        let old_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let new_ip = Ipv4Addr::new(203, 0, 113, 20);
+        let peer_hash = [0xAB; 16];
+        sm.register_source_full_opts(file, old_ip, 4662, 0, peer_hash, 0x05, None);
+        sm.register_source_full_opts(file, new_ip, 5662, 0, [0u8; 16], 0, None);
+        assert_eq!(sm.find_user_hash_by_addr(new_ip, 5662), None);
+        let moved = sm.relocate_user_hash(peer_hash, new_ip, 5662);
+        assert!(!moved.is_empty());
+        assert_eq!(sm.find_user_hash_by_addr(old_ip, 4662), None);
+        assert_eq!(sm.get_connect_options_by_addr(old_ip, 4662), None);
+        assert_eq!(sm.find_user_hash_by_addr(new_ip, 5662), Some(peer_hash));
+        assert_eq!(sm.get_connect_options_by_addr(new_ip, 5662), Some(0x05));
     }
 
     /// The active-download source search re-reports a firewalled peer every

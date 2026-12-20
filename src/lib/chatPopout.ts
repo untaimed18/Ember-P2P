@@ -22,7 +22,7 @@ import {
 import { activeChatHash } from '$lib/stores/friends';
 import { isAcceptedFriendInput } from '$lib/friendCode';
 import { loadAppSettings } from '$lib/stores/settings';
-import { initTheme } from '$lib/stores/theme';
+import { syncThemeFromStorage } from '$lib/stores/theme';
 import { toastError } from '$lib/stores/toast';
 import { chatWindowPresence, isChatWindow, type ChatWindowPresence } from '$lib/windowRole';
 import { feedLinksIn } from '$lib/feedLinks';
@@ -451,7 +451,7 @@ export async function initChatWindowSide(): Promise<() => void> {
     // Changed in the main window while this one was in the background.
     if (followLocale()) return;
     report();
-    initTheme();
+    syncThemeFromStorage();
     void loadAppSettings().catch(() => {});
   };
   const onBlur = () => {

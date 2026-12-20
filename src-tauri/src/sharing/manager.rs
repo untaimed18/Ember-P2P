@@ -399,6 +399,7 @@ pub struct TransferManager {
     /// Bumped by every structural change to `queue` made here. Nothing
     /// outside this file reorders the queue; code that starts to must call
     /// [`Self::queue_changed`] too.
+    completed_generation: u64,
     queue_generation: u64,
     queue_index: std::sync::Mutex<QueueIndex>,
     revisions: std::sync::Mutex<TransferRevisions>,
@@ -538,23 +539,6 @@ pub fn serde_fingerprint<T: serde::Serialize + ?Sized>(buf: &mut Vec<u8>, value:
     mix_bytes(FINGERPRINT_SEED, buf)
 }
 
-/// [`serde_fingerprint`] of a whole list, one row at a time so the scratch
-/// buffer only ever holds a single row.
-pub fn serde_fingerprint_rows<'a, T, I>(rows: I) -> u64
-where
-    T: serde::Serialize + 'a,
-    I: IntoIterator<Item = &'a T>,
-{
-    let mut buf = Vec::new();
-    let mut h = FINGERPRINT_SEED;
-    let mut count = 0u64;
-    for row in rows {
-        h = mix_word(h, serde_fingerprint(&mut buf, row));
-        count += 1;
-    }
-    mix_word(h, count)
-}
-
 /// Rows changed since a caller's last [`TransferManager::get_transfers_since`].
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TransferDelta {
@@ -579,6 +563,10 @@ struct RowRevision {
     fingerprint: u64,
     revision: u64,
     pass: u64,
+    /// True while this row lives in `TransferManager::completed`, so a delta
+    /// poll that skips the unchanged `completed` ring preserves its entry
+    /// instead of emitting a bogus removal tombstone.
+    in_completed: bool,
 }
 
 /// Change detection by fingerprint rather than by instrumenting writers: the
@@ -588,6 +576,12 @@ struct TransferRevisions {
     epoch: u64,
     revision: u64,
     pass: u64,
+    /// `(completed_generation, completed.len())` at the last full pass that
+    /// fingerprinted `completed`. When unchanged and the caller already has
+    /// `completed_synced_rev`, `sync` skips `completed` completely instead of
+    /// JSON-serializing up to 11,000 finished/failed rows on every 3s poll.
+    last_completed_stamp: Option<(u64, usize)>,
+    completed_synced_rev: u64,
     rows: HashMap<String, RowRevision>,
     tombstones: VecDeque<(u64, String)>,
     /// Revision of the newest tombstone dropped for space; a delta from any
@@ -608,6 +602,8 @@ impl TransferRevisions {
             epoch: epoch.max(1),
             revision: 0,
             pass: 0,
+            last_completed_stamp: None,
+            completed_synced_rev: 0,
             rows: HashMap::new(),
             tombstones: VecDeque::new(),
             floor: 0,
@@ -615,20 +611,26 @@ impl TransferRevisions {
         }
     }
 
-    /// Fingerprint every row, stamp the changed ones with a new revision, and
-    /// return the rows whose revision is newer than `since` (all of them when
-    /// `since` is `None`).
+    /// Fingerprint every live row (and `completed` whenever `completed` has
+    /// changed since the last pass, or the caller needs rows from before
+    /// `completed_synced_rev`), stamp the changed ones with a new revision,
+    /// and return rows newer than `since` (all of them when `since` is `None`).
     fn sync<'a>(
         &mut self,
-        rows: impl Iterator<Item = (&'a Transfer, bool)>,
+        live_rows: impl Iterator<Item = (&'a Transfer, bool)>,
+        completed_rows: impl Iterator<Item = (&'a Transfer, bool)>,
+        completed_stamp: (u64, usize),
         since: Option<u64>,
     ) -> Vec<(&'a Transfer, bool)> {
+        let scan_completed = since.is_none()
+            || self.last_completed_stamp != Some(completed_stamp)
+            || since.is_some_and(|s| s < self.completed_synced_rev);
         self.pass = self.pass.wrapping_add(1);
         let pass = self.pass;
         let next = self.revision + 1;
         let mut bumped = false;
         let mut out = Vec::new();
-        for (transfer, preview_ready) in rows {
+        let mut visit = |transfer: &'a Transfer, preview_ready: bool, in_completed: bool| {
             let fingerprint = mix_word(
                 serde_fingerprint(&mut self.buf, transfer),
                 u64::from(preview_ready),
@@ -640,10 +642,11 @@ impl TransferRevisions {
                     if since.is_none() {
                         out.push((transfer, preview_ready));
                     }
-                    continue;
+                    return;
                 }
                 Some(entry) => {
                     entry.pass = pass;
+                    entry.in_completed = in_completed;
                     if entry.fingerprint != fingerprint {
                         entry.fingerprint = fingerprint;
                         entry.revision = next;
@@ -658,6 +661,7 @@ impl TransferRevisions {
                             fingerprint,
                             revision: next,
                             pass,
+                            in_completed,
                         },
                     );
                     bumped = true;
@@ -667,10 +671,18 @@ impl TransferRevisions {
             if since.is_none_or(|since| revision > since) {
                 out.push((transfer, preview_ready));
             }
+        };
+        for (transfer, preview_ready) in live_rows {
+            visit(transfer, preview_ready, false);
+        }
+        if scan_completed {
+            for (transfer, preview_ready) in completed_rows {
+                visit(transfer, preview_ready, true);
+            }
         }
         let mut removed = Vec::new();
         self.rows.retain(|id, entry| {
-            if entry.pass == pass {
+            if entry.pass == pass || (!scan_completed && entry.in_completed) {
                 true
             } else {
                 removed.push(id.clone());
@@ -690,6 +702,10 @@ impl TransferRevisions {
         }
         if bumped {
             self.revision = next;
+        }
+        if scan_completed {
+            self.last_completed_stamp = Some(completed_stamp);
+            self.completed_synced_rev = self.revision;
         }
         out
     }
@@ -738,11 +754,16 @@ impl TransferManager {
             restore_rejoins: HashSet::new(),
             failed_partials: HashSet::new(),
             source_details: HashMap::new(),
+            completed_generation: 0,
             queue_generation: 0,
             queue_index: std::sync::Mutex::new(QueueIndex::default()),
             revisions: std::sync::Mutex::new(TransferRevisions::new()),
             restored: false,
         }
+    }
+
+    pub fn completed_changed(&mut self) {
+        self.completed_generation = self.completed_generation.wrapping_add(1);
     }
 
     pub fn queue_changed(&mut self) {
@@ -917,7 +938,11 @@ impl TransferManager {
         if let Some(pos) = self.queue_position(id) {
             return self.queue.get_mut(pos);
         }
-        self.completed.iter_mut().find(|t| t.id == id)
+        if let Some(pos) = self.completed.iter().position(|t| t.id == id) {
+            self.completed_changed();
+            return self.completed.get_mut(pos);
+        }
+        None
     }
 
     fn clear_runtime_health(transfer: &mut Transfer) {
@@ -1125,7 +1150,11 @@ impl TransferManager {
         if self.active.contains_key(&id) || self.queue_position(&id).is_some() {
             return false;
         }
+        let before = self.completed.len();
         self.completed.retain(|t| t.id != id);
+        if self.completed.len() != before {
+            self.completed_changed();
+        }
         self.failed_partials.remove(&id);
         if transfer.direction == TransferDirection::Upload {
             self.active.insert(id, transfer);
@@ -1468,6 +1497,7 @@ impl TransferManager {
     /// list was the only place it could be seen. Over their own cap, the
     /// oldest whose `.part` is gone go first.
     pub fn push_finished(&mut self, transfer: Transfer) {
+        self.completed_changed();
         self.completed.push(transfer);
         let failed = self
             .completed
@@ -1594,6 +1624,7 @@ impl TransferManager {
             .iter()
             .position(|t| t.id == id && Self::failure_allows_resume(t))?;
         let mut transfer = self.completed.remove(pos);
+        self.completed_changed();
         self.failed_partials.remove(id);
         Self::clear_failure_context(&mut transfer);
         Self::clear_runtime_health(&mut transfer);
@@ -1782,7 +1813,15 @@ impl TransferManager {
     }
 
     /// Update or insert a per-source detail entry for a transfer.
+    ///
+    /// Ignores late `SourceDetail` events for transfers that are no longer
+    /// active or queued, so unwinding workers after completion/cancel/remove
+    /// cannot recreate zombie `source_details` entries that would never be
+    /// pruned again.
     pub fn update_source_detail(&mut self, transfer_id: &str, source: crate::types::SourceInfo) {
+        if !self.active.contains_key(transfer_id) && self.queue_position(transfer_id).is_none() {
+            return;
+        }
         let sources = self
             .source_details
             .entry(transfer_id.to_string())
@@ -1831,6 +1870,12 @@ impl TransferManager {
             // a worker event means we are in contact, which is precisely what
             // stops the row being a placeholder.
             existing.placeholder = source.placeholder;
+            if source.browsable.is_some() {
+                existing.browsable = source.browsable;
+            }
+            if source.friend_hash.is_some() {
+                existing.friend_hash = source.friend_hash;
+            }
         } else {
             const MAX_SOURCES_PER_TRANSFER: usize = 500;
             if sources.len() >= MAX_SOURCES_PER_TRANSFER {
@@ -1863,6 +1908,59 @@ impl TransferManager {
         );
         if seen_complete {
             self.note_seen_complete(transfer_id, chrono::Utc::now().timestamp());
+        }
+    }
+
+    /// Clear the "B" badge on every download source row and active upload row
+    /// belonging to a peer that just refused our browse (`OP_ASKSHAREDDENIEDANS`).
+    pub fn mark_peer_not_browsable(
+        &mut self,
+        user_hash: Option<[u8; 16]>,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+    ) {
+        let ip_str = (!ip.is_unspecified()).then(|| ip.to_string());
+        let clean_hash = user_hash.filter(|h| *h != [0u8; 16]);
+        let hash_hex = clean_hash.map(hex::encode);
+        for sources in self.source_details.values_mut() {
+            for s in sources.iter_mut() {
+                let row_hash = s.user_hash.filter(|h| *h != [0u8; 16]);
+                let same_hash = matches!((clean_hash, row_hash), (Some(a), Some(b)) if a == b);
+                let conflicting_hash =
+                    matches!((clean_hash, row_hash), (Some(a), Some(b)) if a != b);
+                let same_addr = !conflicting_hash
+                    && ip_str
+                        .as_deref()
+                        .is_some_and(|addr| s.ip == addr && (port == 0 || s.port == port));
+                if same_hash || same_addr {
+                    s.browsable = Some(false);
+                }
+            }
+        }
+        for transfer in self.active.values_mut() {
+            if transfer.direction != TransferDirection::Upload {
+                continue;
+            }
+            let row_hash = transfer.user_hash.as_deref().filter(|h| !h.is_empty());
+            let same_hash = matches!(
+                (hash_hex.as_deref(), row_hash),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+            );
+            let conflicting_hash = matches!(
+                (hash_hex.as_deref(), row_hash),
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+            );
+            let same_ip = !conflicting_hash
+                && ip_str.as_deref().is_some_and(|addr| {
+                    transfer.peer_id == addr
+                        || transfer
+                            .peer_id
+                            .strip_prefix(addr)
+                            .is_some_and(|rest| rest.starts_with(':'))
+                });
+            if same_hash || same_ip {
+                transfer.browsable = Some(false);
+            }
         }
     }
 
@@ -2491,7 +2589,11 @@ impl TransferManager {
         // Also drop any completed/failed copy so a Failed event that raced
         // ahead of cancel can't leave a sticky red "failed" row in memory
         // (and therefore in get_transfers) after the user cancelled.
+        let before = self.completed.len();
         self.completed.retain(|t| t.id != id);
+        if self.completed.len() != before {
+            self.completed_changed();
+        }
         self.failed_partials.remove(id);
         self.restore_rejoins.remove(id);
         self.restore_verifications.remove(id);
@@ -2508,7 +2610,11 @@ impl TransferManager {
         let was_active = self.active.remove(id).is_some();
         self.queue.retain(|t| t.id != id);
         self.queue_changed();
+        let before = self.completed.len();
         self.completed.retain(|t| t.id != id);
+        if self.completed.len() != before {
+            self.completed_changed();
+        }
         self.failed_partials.remove(id);
         self.restore_rejoins.remove(id);
         self.restore_verifications.remove(id);
@@ -2548,6 +2654,7 @@ impl TransferManager {
             crate::storage::category_folders::note_category(id, category);
         } else if let Some(transfer) = self.completed.iter_mut().find(|t| t.id == id) {
             transfer.category = category.to_string();
+            self.completed_changed();
         }
     }
 
@@ -2753,14 +2860,10 @@ impl TransferManager {
         all
     }
 
-    /// Every row in `get_all` order, with the live preview flag `get_all`
-    /// overlays. For the Transfers poll, so a fetch for the feeds code is not
-    /// among them, nor a feed's files, which the Feeds page shows.
-    fn snapshot_rows(&self) -> impl Iterator<Item = (&Transfer, bool)> {
+    fn live_snapshot_rows(&self) -> impl Iterator<Item = (&Transfer, bool)> {
         self.active
             .values()
             .chain(self.queue.iter())
-            .chain(self.completed.iter())
             .filter(|t| {
                 !crate::sharing::feed_files::is_internal_fetch(&t.id)
                     && !crate::sharing::feed_downloads::is_feed_download(&t.id)
@@ -2772,6 +2875,31 @@ impl TransferManager {
                     .map_or(t.preview_ready, |c| c.is_preview_ready());
                 (t, preview_ready)
             })
+    }
+
+    fn completed_snapshot_rows(&self) -> impl Iterator<Item = (&Transfer, bool)> {
+        self.completed
+            .iter()
+            .filter(|t| {
+                !crate::sharing::feed_files::is_internal_fetch(&t.id)
+                    && !crate::sharing::feed_downloads::is_feed_download(&t.id)
+            })
+            .map(|t| (t, t.preview_ready))
+    }
+
+    pub fn clear_friend_hash_on_sources(&mut self, ember_hash: [u8; 16]) {
+        let friend_hex = hex::encode(ember_hash);
+        for sources in self.source_details.values_mut() {
+            for source in sources {
+                if source
+                    .friend_hash
+                    .as_deref()
+                    .is_some_and(|fh| fh.eq_ignore_ascii_case(&friend_hex))
+                {
+                    source.friend_hash = None;
+                }
+            }
+        }
     }
 
     pub fn get_transfer(&self, id: &str) -> Option<&Transfer> {
@@ -2790,13 +2918,24 @@ impl TransferManager {
             && since > 0
             && since <= revisions.revision
             && since >= revisions.floor;
-        let changed = revisions.sync(self.snapshot_rows(), delta_possible.then_some(since));
+        let completed_stamp = (self.completed_generation, self.completed.len());
+        let changed = revisions.sync(
+            self.live_snapshot_rows(),
+            self.completed_snapshot_rows(),
+            completed_stamp,
+            delta_possible.then_some(since),
+        );
         // Tombstones evicted during this very sync can raise the floor.
         let full = !delta_possible || since < revisions.floor;
         let changed = if full && delta_possible {
             // Rare: walk again to collect every row. Nothing changed since the
             // first walk, so the revision does not move.
-            revisions.sync(self.snapshot_rows(), None)
+            revisions.sync(
+                self.live_snapshot_rows(),
+                self.completed_snapshot_rows(),
+                completed_stamp,
+                None,
+            )
         } else {
             changed
         };
@@ -3166,6 +3305,8 @@ mod tests {
             up_peer_part_status: None,
             ember_verified: false,
             friends_only: false,
+            browsable: None,
+            friend_hash: None,
         }
     }
 
@@ -3198,6 +3339,8 @@ mod tests {
             user_hash: None,
             origin: None,
             placeholder: false,
+            browsable: None,
+            friend_hash: None,
         }
     }
 
@@ -4001,6 +4144,8 @@ mod tests {
                 user_hash: None,
                 origin: None,
                 placeholder: false,
+                browsable: None,
+                friend_hash: None,
             },
         );
         assert!(
@@ -4753,5 +4898,94 @@ mod tests {
         assert_eq!(count(&manager, &mut ran), 3);
         manager.pause_many(&["forgotten".to_string()]);
         assert_eq!(count(&manager, &mut ran), 3, "run again, then parked, it holds too");
+    }
+
+    #[test]
+    fn a_download_that_has_received_nothing_for_an_hour_stops_holding_the_finish_action() {
+        use crate::finish_action::{count_outstanding_at, OutstandingTrack, IDLE_AFTER_SECS};
+        const ARMED: i64 = 1_000_000;
+        let mut manager = TransferManager::new(5);
+        let mut stuck = download("stuck");
+        stuck.last_received = Some(ARMED - 10 * IDLE_AFTER_SECS);
+        manager.enqueue(stuck);
+        let mut flowing = download("flowing");
+        flowing.last_received = Some(ARMED + 60);
+        manager.enqueue(flowing);
+        let mut track = OutstandingTrack { armed_at: ARMED, ..Default::default() };
+        fn row<'a>(m: &'a mut TransferManager, id: &str) -> &'a mut Transfer {
+            m.active
+                .values_mut()
+                .chain(m.queue.iter_mut())
+                .find(|t| t.id == id)
+                .unwrap()
+        }
+
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, ARMED),
+            2,
+            "old timestamps from the last session: idleness counts from arming"
+        );
+        let later = ARMED + IDLE_AFTER_SECS;
+        assert_eq!(count_outstanding_at(&manager, &mut track, later), 1, "only the one with data recently");
+
+        row(&mut manager, "flowing").last_received = Some(later);
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, later + IDLE_AFTER_SECS - 1),
+            1,
+            "still receiving: still waited on"
+        );
+
+        row(&mut manager, "stuck").speed = 1024;
+        assert_eq!(count_outstanding_at(&manager, &mut track, later + 10), 2, "data again: it counts again");
+
+        row(&mut manager, "stuck").speed = 0;
+        manager.pause_many(&["stuck".to_string()]);
+        assert_eq!(count_outstanding_at(&manager, &mut track, later + 20), 2, "paused after running: holds");
+    }
+
+    #[test]
+    fn a_queued_download_holds_the_finish_action_and_goes_idle_only_after_its_slot() {
+        use crate::finish_action::{count_outstanding_at, OutstandingTrack, IDLE_AFTER_SECS};
+        const ARMED: i64 = 1_000_000;
+        let mut manager = TransferManager::new(1);
+        for id in ["running", "waiting"] {
+            let mut row = sourced(id, 1);
+            row.started_at = ARMED - 100;
+            if id == "running" {
+                row.status = TransferStatus::Active;
+            }
+            manager.enqueue(row);
+        }
+        assert_eq!(manager.queue.len(), 1, "the cap keeps the second one queued");
+        let mut track = OutstandingTrack { armed_at: ARMED, ..Default::default() };
+        fn row_status(m: &mut TransferManager, id: &str, status: TransferStatus) {
+            m.active.get_mut(id).unwrap().status = status;
+        }
+
+        assert_eq!(count_outstanding_at(&manager, &mut track, ARMED), 2);
+        let much_later = ARMED + 5 * IDLE_AFTER_SECS;
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, much_later),
+            0,
+            "the only slot is held by an idle download, so the queue behind it cannot move"
+        );
+
+        row_status(&mut manager, "running", TransferStatus::Verifying);
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, much_later),
+            2,
+            "verifying is disk work, never idle, and frees the slot when done"
+        );
+        row_status(&mut manager, "running", TransferStatus::Active);
+        assert_eq!(count_outstanding_at(&manager, &mut track, much_later), 0, "back to idle");
+
+        manager.stop("running");
+        assert!(manager.active.contains_key("waiting"), "the queued one takes the slot");
+        assert_eq!(
+            count_outstanding_at(&manager, &mut track, much_later + 1),
+            1,
+            "just promoted: its hour starts now, and the idle one stopped is not waited on"
+        );
+        assert_eq!(count_outstanding_at(&manager, &mut track, much_later + 1 + IDLE_AFTER_SECS), 0);
     }
 }

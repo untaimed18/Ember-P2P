@@ -174,6 +174,10 @@ export interface Transfer {
    *  had at request time — eMule's `m_abyUpPartStatus`. Shaded dark beneath the
    *  green served-this-session fill. */
   up_peer_part_status?: string;
+  /** Upload-direction only: whether the peer lets others view its shared files. */
+  browsable?: boolean;
+  /** Upload-direction only: verified mutual friend Ember hash (32-char hex). */
+  friend_hash?: string;
 }
 
 export interface SourceInfo {
@@ -200,6 +204,15 @@ export interface SourceInfo {
    *  and persisted in `sources.met`. Absent only when we genuinely never
    *  recorded one. */
   origin?: SourceOrigin;
+  /** Seeded from discovery and not contacted yet. */
+  placeholder?: boolean;
+  /** Whether the peer lets others view its shared files, from its Hello.
+   *  Absent until we have spoken to it or when its client does not say;
+   *  `true` is still only a maybe, as eMule cannot say "friends only" here. */
+  browsable?: boolean;
+  /** Verified mutual friend's Ember hash (32-char hex) when this source is
+   *  already a mutual friend, so Browse routes through Ember's friend browse. */
+  friend_hash?: string;
 }
 
 /** The networks a download source can be discovered through. Mirrors the Rust
@@ -819,6 +832,10 @@ export interface UploadQueueClient {
   ident_state: string;
   country_code: string | null;
   is_friend: boolean;
+  /** Verified friend Ember hash (32-char hex) for routing mutual friends to friend browse. */
+  friend_hash?: string | null;
+  /** Whether the peer's Hello lets others view its shared files. */
+  browsable?: boolean;
   emule_version: number;
 }
 
@@ -883,6 +900,10 @@ export interface KnownClient {
   is_friend: boolean;
   /** Friend nickname from the friends DB when this row is a friend. */
   nickname?: string;
+  /** Whether the peer's Hello this session lets others view its shared files. */
+  browsable?: boolean;
+  /** Listening port this peer advertised in its Hello this session. */
+  listen_port?: number;
 }
 
 /** Row counts for the two known-peer tabs, split the same way `KnownClient`
@@ -952,6 +973,10 @@ export interface FriendOverrides {
   disappear_secs?: number;
 }
 
+/** How a download category's finished downloads are shared, besides with
+ *  everyone: mutual friends only, or not at all. */
+export type CategorySharing = 'friends' | 'off';
+
 export interface AppSettings {
   nickname: string;
   /** Add Ember's website after `nickname` where eMule clients and eD2K
@@ -1010,6 +1035,9 @@ export interface AppSettings {
   /** Each category's folder inside Downloads, `/`-separated; a category with
    *  no entry finishes in Downloads itself. */
   download_category_folders?: Record<string, string>;
+  /** How each category's finished downloads are shared: `friends` or `off`;
+   *  a category not listed is shared like any other download. */
+  download_category_sharing?: Record<string, CategorySharing>;
   block_private_ips: boolean;
   filter_servers_by_ip: boolean;
   add_servers_from_server: boolean;
@@ -1030,6 +1058,9 @@ export interface AppSettings {
    *  `$lib/openTransfers`. */
   open_transfers_on_download: boolean;
   remove_finished_downloads: boolean;
+  /** Share each download as it finishes. Parts of running downloads are
+   *  shared either way. */
+  share_completed_downloads: boolean;
   /** Globally prioritize first/last part of every download for faster preview. */
   preview_priority_all: boolean;
   /** Download from the HTTP/HTTPS mirrors (`s=`) an ed2k link names. On by

@@ -21,6 +21,7 @@ pub mod server_crypt;
 pub mod server_list;
 pub mod server_obfuscation;
 pub mod server_udp;
+pub mod source_browse;
 pub mod sources;
 pub mod tcp_obfuscation;
 pub mod transfer;

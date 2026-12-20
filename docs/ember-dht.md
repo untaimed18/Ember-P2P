@@ -696,10 +696,24 @@ unchanged. And a query queued behind a first contact's handshake fails at
 completed by then, rather than at 12; once it completes, the query keeps the
 rest of its budget.
 
-*Still open.* Per-peer timeouts from measured round-trip times instead of the
-fixed 5 and 12 seconds, so one slow node stops setting the pace. Pick it up if
-the overall lookup average on `/ember` stays well above "Keyword search avg.
-time" (`ember_dht_keyword_search_elapsed_ms_sum`) on 1.8.0.
+*Built in 1.8.7.* Per-peer timeouts from measured round trips
+(`ember_dht::LookupRttTable`), so one slow node stops setting the pace. A lookup
+query on a live session is given its node's smoothed round trip plus four mean
+deviations, as TCP's retransmit timer is (RFC 6298), once the node has answered
+three times; never less than 1.5 seconds (`EMBER_LOOKUP_MIN_TIMEOUT`, the sweep
+runs once a second) and never more than the fixed 5. Past it the query is
+stalled, not failed (`IterativeSearch::mark_stalled`): it gives up its
+concurrency slot, at most ALPHA of them per search, so the walk asks another
+node in its place, but it stays pending until the fixed 5 seconds, so a late
+answer is still taken and measured. Only that fixed deadline fails a query,
+spends one of its two attempts or holds it against the node, exactly as before,
+so a slow node loses nothing it would have had. Each stall doubles the node's
+budget toward the 5 seconds (Karn's backoff), so a node that slowed down stops
+costing an extra query, and an answer resets it. Queries behind a first
+contact's handshake keep the 12- and 6-second budgets: there is nothing to
+measure yet.
+Built ahead of the reading it was waiting on, as it is safe either way: it
+changes nothing on the wire and cannot make a lookup wait longer.
 
 **7d. Rendezvous adverts that never become contacts.**
 
@@ -711,7 +725,28 @@ they are reachable nodes failing to join, that is a real loss, and the log has
 no line that says which. A debug line per listed peer the bridge tries, and how
 it ended, would settle it in one run.
 
-**7e. Bring the specification up to date.**
+*Built in 1.8.0, readable from 1.8.7.* `note_rendezvous_adverts` gives each
+advert a debug line (already a contact, no UDP port, unroutable, no Noise key,
+a key differing from a live contact's, or dialable with how many pings went
+unanswered), and the bridge logs its ping, any refusal and the answer. Those
+are debug, which a normal run does not log, so 1.8.7 adds an info line per
+lookup with the split (`RendezvousTally`) and logs each advert that answers at
+info. *Left:* read one multi-day log. Many dialable adverts that never answer
+point at reachable nodes failing to join (or adverts outliving their node);
+adverts with no key or no UDP port are ones the bridge could never use, which
+cost nothing.
+
+**7e. Bring the specification up to date — done for 1.8.7.**
+
+*Done.* The reachability tag, the refusal reasons and the publisher-side 150
+per keyword were already in by 1.8.6. 1.8.7 adds the STORE budget (§6.5, §6.8,
+§9.1), `STORE_OFFER` and its ack (new §6.10, §9.2), the catalog rows and
+constants, corrects §9.2's heartbeat names, notes the per-node lookup stall
+(§8.1), and dates the spec to 1.8.7. Rebuilt with WeasyPrint. On Windows the
+script's `bash` may be WSL's, whose Python lacks WeasyPrint; running its one
+`python -m weasyprint` line with the GTK runtime on `PATH` does the same.
+
+The original list, kept for reference:
 
 The spec PDF and its HTML source predate the 1.7.7 additive wire changes, so
 they need the following, each marked additive as the spec's convention is,
@@ -983,10 +1018,11 @@ against KAD.
   a verified contact; gossip-only no longer looks connected. After the
   join timeout with still-zero verified peers, Search shows the muted
   no-peers hint.
-- Storer-side replication telemetry. The publish side logs an
-  `Ember publish cycle` heartbeat each minute. Maintenance has no heartbeat of
-  its own; the replication counters in Ember diagnostics are where storer-side
-  work shows.
+- ~~Storer-side replication telemetry.~~ Done in 1.8.0: beside the
+  `Ember publish cycle` heartbeat (which carries replication offered and
+  wanted), each minute logs an `Ember store cycle` line with what the store
+  holds for others, space used, records accepted and refused by reason, lookups
+  answered, records republished and the replication backlog.
 
 ### Integrity and downloads
 

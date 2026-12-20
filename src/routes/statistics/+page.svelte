@@ -128,13 +128,23 @@
     loadStats();
     // Skip while hidden, matching the shared stats poll and the KAD page: two
     // IPC round-trips every 2s is pure waste behind a minimized window.
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadStats();
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     refreshInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       loadStats();
     }, 2000);
-    tickInterval = setInterval(() => tickCounter++, 1000);
+    tickInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      tickCounter++;
+    }, 1000);
     return () => {
       unmounted = true;
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
       if (refreshInterval) { clearInterval(refreshInterval); refreshInterval = null; }
       if (tickInterval) { clearInterval(tickInterval); tickInterval = null; }
     };
@@ -611,11 +621,11 @@
 
   /* ---- Section cards ---- */
   .card {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     padding: 18px 20px;
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
   .card-head {
     display: flex;

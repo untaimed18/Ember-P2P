@@ -3307,14 +3307,29 @@ fn read_tag_value(
 ///
 /// A record is kept only when all its tags were read and it names a file and
 /// a size: a record cut short by a bad tag has lost whatever followed it.
-fn parse_search_result(payload: &[u8]) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
+pub(crate) fn parse_search_result(
+    payload: &[u8],
+) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
+    parse_offered_files(payload, 1000)
+}
+
+/// Same `<count 4>(<HASH 16><ID 4><PORT 2><tags>)` record stream as
+/// [`parse_search_result`], with a caller-chosen cap on records read — eMule
+/// uses the identical layout for `OP_ASKSHAREDFILESANSWER` and
+/// `OP_ASKSHAREDFILESDIRANS`, where a peer's library can exceed a server
+/// search page.
+pub(crate) fn parse_offered_files(
+    payload: &[u8],
+    max_results: usize,
+) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
     let mut cursor = Cursor::new(payload);
     let count = ReadBytesExt::read_u32::<LittleEndian>(&mut cursor)? as usize;
-    let mut results = Vec::with_capacity(count.min(1000));
+    let limit = count.min(max_results);
+    let mut results = Vec::with_capacity(limit.min(4096));
     let mut records_read = 0usize;
     let mut last_in_sync = true;
 
-    for _ in 0..count.min(1000) {
+    for _ in 0..limit {
         let mut file_hash = [0u8; 16];
         if Read::read_exact(&mut cursor, &mut file_hash).is_err() {
             break;

@@ -309,6 +309,24 @@ fn remove_leftover_partial(path: &std::path::Path, root: &str) -> std::io::Resul
     }
 }
 
+/// Verified mutual friend's Ember hash for an eD2K peer, from the
+/// friend-proven link on its credit record (`ember_hash`, never the
+/// SecIdent-vouched `proven_ember_hash`, which only proves a key was shown).
+async fn verified_mutual_friend(
+    user_hash: Option<[u8; 16]>,
+    credit_manager: &Arc<RwLock<CreditManager>>,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
+) -> Option<String> {
+    let uh = user_hash.filter(|h| *h != [0u8; 16])?;
+    let eh = credit_manager.read().await.get_record(&uh)?.ember_hash?;
+    mutual_friend_hashes
+        .read()
+        .await
+        .contains(&eh)
+        .then(|| hex::encode(eh))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_download_event(
     event: DownloadEvent,
     app_handle: &crate::host::AppHandle,
@@ -320,6 +338,7 @@ pub(super) async fn handle_download_event(
     remove_finished: bool,
     a4af: &Arc<RwLock<ed2k::a4af::A4AFManager>>,
     credit_manager: &Arc<RwLock<CreditManager>>,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
     download_roots: &[String],
     db_progress_batch: &mut DbProgressBatch,
     // Pending-since tracking for KAD callback placeholder rows. When
@@ -655,6 +674,10 @@ pub(super) async fn handle_download_event(
             } else {
                 (None, None)
             };
+            let browsable =
+                crate::network::ed2k::source_browse::peer_browsable(live_hash, &ip, port);
+            let friend_hash =
+                verified_mutual_friend(live_hash, credit_manager, mutual_friend_hashes).await;
             let (placeholder_removed, source_payload, detail_origin, seen_complete) = {
                 let mut mgr = transfer_manager.write().await;
                 let counts_before = mgr.source_counts(&transfer_id);
@@ -686,6 +709,8 @@ pub(super) async fn handle_download_event(
                         // We are in contact with this peer, so whatever row is
                         // here stops being a not-yet-contacted placeholder.
                         placeholder: false,
+                        browsable,
+                        friend_hash: friend_hash.clone(),
                     },
                 );
                 // Report what the row now holds, not only what this lookup
@@ -787,6 +812,8 @@ pub(super) async fn handle_download_event(
                     // discovery placeholder was seeded for) shows its Origin
                     // straight away, rather than blank until the next snapshot.
                     "origin": detail_origin,
+                    "browsable": browsable,
+                    "friend_hash": friend_hash,
                 }),
             );
             if let Some(payload) = source_payload {
@@ -809,15 +836,37 @@ pub(super) async fn handle_download_event(
                 mgr.remove(&transfer_id);
             }
             db_progress_batch.forget(&transfer_id);
-            let outcome = match final_path {
-                Some(path) if ember_verified => crate::sharing::feed_files::FetchOutcome::Done(path.into()),
-                Some(path) => {
-                    let _ = std::fs::remove_file(path);
-                    crate::sharing::feed_files::FetchOutcome::Failed("not checked against its digest".into())
+            super::event_loop::forget_download_retry_state(&transfer_id);
+            super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);
+            match final_path {
+                Some(path) if ember_verified => {
+                    let id = transfer_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::sharing::feed_files::report_fetch(
+                            &id,
+                            crate::sharing::feed_files::FetchOutcome::Done(path.into()),
+                        );
+                    });
                 }
-                None => crate::sharing::feed_files::FetchOutcome::Failed("no file".into()),
-            };
-            crate::sharing::feed_files::report_fetch(&transfer_id, outcome);
+                Some(path) => {
+                    let id = transfer_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_file(path);
+                        crate::sharing::feed_files::report_fetch(
+                            &id,
+                            crate::sharing::feed_files::FetchOutcome::Failed(
+                                "not checked against its digest".into(),
+                            ),
+                        );
+                    });
+                }
+                None => {
+                    crate::sharing::feed_files::report_fetch(
+                        &transfer_id,
+                        crate::sharing::feed_files::FetchOutcome::Failed("no file".into()),
+                    );
+                }
+            }
         }
         DownloadEvent::Failed { transfer_id, error, .. }
             if crate::sharing::feed_files::is_internal_fetch(&transfer_id) =>
@@ -832,6 +881,8 @@ pub(super) async fn handle_download_event(
                 mgr.remove(&transfer_id);
             }
             db_progress_batch.forget(&transfer_id);
+            super::event_loop::forget_download_retry_state(&transfer_id);
+            super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);
             crate::sharing::feed_files::report_fetch(
                 &transfer_id,
                 crate::sharing::feed_files::FetchOutcome::failed(error),
@@ -902,10 +953,18 @@ pub(super) async fn handle_download_event(
                 return;
             }
 
-            let history_row = {
+            let is_private_feed = crate::sharing::feed_downloads::is_private(&transfer_id);
+            let (history_row, filed) = {
                 let mgr = transfer_manager.read().await;
-                mgr.get_transfer(&transfer_id)
-                    .map(|t| (t.file_hash.clone(), t.file_name.clone(), t.total_size))
+                let t = mgr.get_transfer(&transfer_id);
+                (
+                    t.map(|t| (t.file_hash.clone(), t.file_name.clone(), t.total_size)),
+                    // The category the file was filed under, for the Library
+                    // once the transfer list forgets the download (never for
+                    // private feed downloads or uncategorized rows).
+                    t.filter(|t| !is_private_feed && !t.category.is_empty())
+                        .map(|t| (t.file_hash.clone(), t.category.clone())),
+                )
             };
             // For the notification of a download the Transfers page does not
             // list, a feed's, which the page has no row to name it from.
@@ -927,6 +986,11 @@ pub(super) async fn handle_download_event(
                     remove_finished,
                     completed_seq,
                 );
+                if let Some(filed) = filed {
+                    if let Err(e) = db_for_completion.set_file_categories(&[filed]) {
+                        warn!("Could not save the category of finished download {completion_transfer_id}: {e}");
+                    }
+                }
             });
 
             let _ = app_handle.emit(
@@ -1089,10 +1153,13 @@ pub(super) async fn handle_download_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_upload_event(
     event: UploadEvent,
     app_handle: &crate::host::AppHandle,
     transfer_manager: &Arc<RwLock<TransferManager>>,
+    credit_manager: &Arc<RwLock<CreditManager>>,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
     promoted_out: &mut Vec<Transfer>,
     stats_manager: &mut StatsManager,
     upload_speed_limit: u64,
@@ -1110,6 +1177,16 @@ pub(super) async fn handle_upload_event(
             wait_seconds,
             ember_hash,
         } => {
+            let uh_bytes = user_hash.as_deref().and_then(parse_ed2k_hash16);
+            let (peer_ip, peer_port) = peer_addr
+                .parse::<std::net::SocketAddr>()
+                .map(|a| (a.ip().to_string(), a.port()))
+                .unwrap_or_else(|_| (peer_addr.clone(), 0));
+            let browsable = crate::network::ed2k::source_browse::peer_browsable(
+                uh_bytes, &peer_ip, peer_port,
+            );
+            let friend_hash =
+                verified_mutual_friend(uh_bytes, credit_manager, mutual_friend_hashes).await;
             let transfer = Transfer {
                 id: event.transfer_id.clone(),
                 file_name,
@@ -1160,6 +1237,8 @@ pub(super) async fn handle_upload_event(
                 up_peer_part_status: None,
                 ember_verified: false,
                 friends_only: false,
+                browsable,
+                friend_hash,
             };
             {
                 let mut mgr = transfer_manager.write().await;
@@ -1309,6 +1388,7 @@ pub(super) async fn handle_upload_event(
                 let mut mgr = transfer_manager.write().await;
                 let promoted = mgr.complete(&event.transfer_id);
                 mgr.completed.retain(|t| t.id != event.transfer_id);
+                mgr.completed_changed();
                 promoted
             };
             let Some(promoted) = completed else {
@@ -1355,6 +1435,7 @@ pub(super) async fn handle_upload_event(
                 let mut mgr = transfer_manager.write().await;
                 let promoted = mgr.fail(&event.transfer_id, upload_failure, None, None);
                 mgr.completed.retain(|t| t.id != event.transfer_id);
+                mgr.completed_changed();
                 promoted
             };
             let Some(promoted) = failed else {

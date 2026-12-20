@@ -1,8 +1,9 @@
+import { get } from 'svelte/store';
 import * as m from '$lib/paraglide/messages';
 import { downloadAndLoadIpfilter, getIpFilterStats, type IpFilterApplyResult } from '$lib/api/security';
 import { getSettings } from '$lib/api/settings';
 import { translateError } from '$lib/i18n';
-import { setAppSettings } from '$lib/stores/settings';
+import { appSettings, setAppSettings } from '$lib/stores/settings';
 import { addActionToast, removeToast, toast, toastError } from '$lib/stores/toast';
 
 /** How often the filter is looked at, and how many looks in a row must find it
@@ -49,6 +50,7 @@ export async function downloadDefaultIpFilter(): Promise<void> {
  *  window. Returns the stop. */
 export function startIpFilterWatch(): () => void {
   let stopped = false;
+  let inFlight = false;
   let looks = 0;
   let toastId: number | null = null;
   let dismissed = false;
@@ -88,7 +90,18 @@ export function startIpFilterWatch(): () => void {
     );
   };
 
+  const isVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
+
   async function look() {
+    if (stopped || inFlight) return;
+    // Skip IPC altogether when settings explicitly confirm the IP filter is off.
+    if (get(appSettings)?.ip_filter_enabled === false) {
+      looks = 0;
+      hide();
+      dismissed = false;
+      return;
+    }
+    inFlight = true;
     let blocking: boolean;
     try {
       // In the order the ranges are kept, so the page asked for costs no sort.
@@ -97,6 +110,8 @@ export function startIpFilterWatch(): () => void {
     } catch {
       // The network task is busy or starting: the next look asks again.
       return;
+    } finally {
+      inFlight = false;
     }
     if (stopped) return;
     looks = blocking ? looks + 1 : 0;
@@ -108,11 +123,22 @@ export function startIpFilterWatch(): () => void {
     }
   }
 
-  const timer = setInterval(() => void look(), WATCH_MS);
+  const timer = setInterval(() => {
+    if (isVisible()) void look();
+  }, WATCH_MS);
+  const onVisible = () => {
+    if (isVisible()) void look();
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisible);
+  }
   void look();
   return () => {
     stopped = true;
     clearInterval(timer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisible);
+    }
     hide();
   };
 }

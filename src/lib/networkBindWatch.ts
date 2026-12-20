@@ -46,6 +46,7 @@ async function restart() {
  *  window. Returns the stop. */
 export function startNetworkBindWatch(): () => void {
   let stopped = false;
+  let inFlight = false;
   let looks = 0;
   let toastId: number | null = null;
   let shownFor: Missing | null = null;
@@ -94,12 +95,18 @@ export function startNetworkBindWatch(): () => void {
     );
   };
 
+  const isVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
+
   async function look() {
+    if (stopped || inFlight) return;
+    inFlight = true;
     let binding: NetworkBinding;
     try {
       binding = await getNetworkBinding();
     } catch {
       return;
+    } finally {
+      inFlight = false;
     }
     if (stopped) return;
     if (!isMissing(binding)) {
@@ -112,11 +119,22 @@ export function startNetworkBindWatch(): () => void {
     if (looks >= LOOKS_TO_WARN) show(binding);
   }
 
-  const timer = setInterval(() => void look(), WATCH_MS);
+  const timer = setInterval(() => {
+    if (isVisible()) void look();
+  }, WATCH_MS);
+  const onVisible = () => {
+    if (isVisible()) void look();
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisible);
+  }
   void look();
   return () => {
     stopped = true;
     clearInterval(timer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisible);
+    }
     hide();
   };
 }

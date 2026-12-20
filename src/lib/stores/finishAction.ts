@@ -69,14 +69,24 @@ export async function initFinishAction(): Promise<UnlistenFn> {
   // An event that lands while the first read is in flight is newer than
   // whatever that read returns.
   let heard = false;
-  const unlistenStatus = await listen<FinishActionStatus>(STATUS_EVENT, (event) => {
-    heard = true;
-    apply(event.payload);
-  });
-  const unlistenFailed = await listen(SLEEP_FAILED_EVENT, () => {
-    toastWarning(m.finish_action_sleep_failed());
-    void notify('finish_action', m.finish_action_notify_title(), m.finish_action_sleep_failed());
-  });
+  const registered: UnlistenFn[] = [];
+  try {
+    registered.push(
+      await listen<FinishActionStatus>(STATUS_EVENT, (event) => {
+        heard = true;
+        apply(event.payload);
+      }),
+    );
+    registered.push(
+      await listen(SLEEP_FAILED_EVENT, () => {
+        toastWarning(m.finish_action_sleep_failed());
+        void notify('finish_action', m.finish_action_notify_title(), m.finish_action_sleep_failed());
+      }),
+    );
+  } catch (e) {
+    registered.forEach((fn) => fn());
+    throw e;
+  }
   try {
     const status = await invoke<FinishActionStatus>('get_finish_action');
     if (!heard) apply(status);
@@ -84,8 +94,7 @@ export async function initFinishAction(): Promise<UnlistenFn> {
     console.warn('finish action: could not load the status', e);
   }
   return () => {
-    unlistenStatus();
-    unlistenFailed();
+    registered.forEach((fn) => fn());
   };
 }
 

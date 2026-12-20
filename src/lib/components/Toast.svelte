@@ -17,9 +17,15 @@
    *  it. Measured when toasts appear and on navigation, since headers differ
    *  in height from page to page and with the window width. */
   let stackTop = $state(4);
+  /** A page can mark a second header with `data-toast-below` (a room's own
+   *  action bar under the page's) to keep the stack under that too. Capped at
+   *  half the window so a tall layout never pushes toasts off the screen. */
   function measureHeader() {
-    const header = document.querySelector('#main-content .page-header');
-    stackTop = header ? Math.max(4, Math.round(header.getBoundingClientRect().bottom)) : 4;
+    let bottom = 4;
+    for (const el of document.querySelectorAll('#main-content .page-header, #main-content [data-toast-below]')) {
+      bottom = Math.max(bottom, Math.round(el.getBoundingClientRect().bottom));
+    }
+    stackTop = Math.min(bottom, Math.round(window.innerHeight / 2));
   }
   $effect(() => {
     if ($toasts.length > 0) measureHeader();

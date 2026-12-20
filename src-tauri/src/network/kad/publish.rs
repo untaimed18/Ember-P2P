@@ -238,19 +238,23 @@ pub(crate) fn round_robin_next<V>(
         *cursor = None;
         return None;
     }
-    let mut keys: Vec<KadId> = map.keys().copied().collect();
-    keys.sort();
-    let next = match *cursor {
-        Some(c) => match keys.iter().position(|k| *k == c) {
-            Some(pos) => keys[(pos + 1) % keys.len()],
-            // Cursor's previous entry is gone (file unshared / keyword
-            // pruned) — eMule's index would now point at whatever shifted
-            // into that slot; restarting from the front is the simplest
-            // equivalent and still guarantees a full sweep.
-            None => keys[0],
-        },
-        None => keys[0],
-    };
+    // Single-pass zero-allocation scan equivalent to sorting all keys and
+    // advancing `(pos + 1) % len` (or restarting at `min_key` when the cursor
+    // was removed).
+    let cursor_live = cursor.filter(|c| map.contains_key(c));
+    let mut min_key: Option<KadId> = None;
+    let mut next_after: Option<KadId> = None;
+    for &k in map.keys() {
+        if min_key.is_none_or(|m| k < m) {
+            min_key = Some(k);
+        }
+        if let Some(c) = cursor_live {
+            if k > c && next_after.is_none_or(|n| k < n) {
+                next_after = Some(k);
+            }
+        }
+    }
+    let next = next_after.or(min_key)?;
     *cursor = Some(next);
     Some(next)
 }

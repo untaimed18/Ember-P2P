@@ -19,6 +19,8 @@
   import { passiveScroll } from '$lib/actions/passiveScroll';
   import { formatNumber, formatRelativeTime } from '$lib/utils';
   import { onMount, untrack } from 'svelte';
+  import { slide } from 'svelte/transition';
+  import { prefersReducedMotion } from 'svelte/motion';
   import { listen } from '@tauri-apps/api/event';
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
@@ -635,7 +637,7 @@
 
 {#if showUrlForm}
   <div id="ipfilter-url-form" class="ipfilter-url-form" role="group" aria-label={m.security_fetch_url_aria()}>
-    <label for="ipfilter-url-input" class="sr-only">{m.security_url_label()}</label>
+    <label for="ipfilter-url-input" class="ipfilter-url-label">{m.security_url_label()}</label>
     <input
       id="ipfilter-url-input"
       type="url"
@@ -697,7 +699,7 @@
             onchange={(v) => { void persistAutoUpdate(v); }}
           />
         </span>
-        <button class="ghost add-range-btn" onclick={() => (showAddForm = !showAddForm)}>
+        <button class="secondary add-range-btn" onclick={() => (showAddForm = !showAddForm)}>
           {showAddForm ? m.common_cancel() : m.security_add_range()}
         </button>
       </div>
@@ -706,9 +708,8 @@
           {rangeCountText(stats.range_count)}
         </span>
         <span class="inline-sep">&middot;</span>
-        <!-- Red only when there is something to be red about. A permanent
-             danger-coloured "0 hits" trains the eye to ignore the one place
-             on the page that reports blocks actually happening. -->
+        <!-- Stands out once something has been blocked, but not in red: a
+             block is the filter working, not a fault to fix. -->
         <span class="inline-stat" class:hits-stat={stats.total_hits > 0}>
           {hitsCountText(stats.total_hits)}
         </span>
@@ -733,7 +734,7 @@
     {/if}
 
     {#if showAddForm}
-      <div class="add-form">
+      <div class="add-form" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
         <form
           class="add-form-inner"
           onsubmit={(e) => { e.preventDefault(); void handleAddRange(); }}
@@ -751,7 +752,7 @@
             <span class="add-field-label">{m.security_description_optional()}</span>
             <input bind:value={newDescription} placeholder={m.security_description_placeholder()} class="desc-input" aria-label={m.security_description_optional()} />
           </label>
-          <button type="submit" class="add-form-submit" disabled={addingRange}>{m.common_add()}</button>
+          <button type="submit" class="add-form-submit" disabled={addingRange || !newStartIp.trim() || !newEndIp.trim()}>{m.common_add()}</button>
         </form>
       </div>
     {/if}
@@ -938,6 +939,12 @@
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
   }
+  .ipfilter-url-label {
+    flex-shrink: 0;
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
   .ipfilter-url-form input[type='url'] {
     flex: 1;
     min-width: 0;
@@ -1003,7 +1010,7 @@
   }
   .inline-stat { font-variant-numeric: tabular-nums; }
   .inline-sep { opacity: 0.45; }
-  .hits-stat { color: var(--danger); font-weight: 600; }
+  .hits-stat { color: var(--text-primary); font-weight: 600; }
 
   .add-range-btn {
     font-size: var(--font-size-sm);
@@ -1018,7 +1025,7 @@
   }
   .add-form-inner {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 10px;
     flex-wrap: wrap;
   }
@@ -1032,11 +1039,9 @@
     min-width: 140px;
   }
   .add-field-label {
-    font-size: var(--font-size-2xs);
-    color: var(--text-muted);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+    font-weight: 500;
   }
   .ip-input {
     width: 156px;
@@ -1270,8 +1275,9 @@
     text-align: center;
   }
   /* Remove button stays visible (no opacity-0 default) so touch and
-     keyboard users can reach it without first hovering the row. Faded
-     baseline keeps it from competing with the IP/description text. */
+     keyboard users can reach it without first hovering the row. A faded,
+     uncoloured baseline keeps it from competing with the IP/description
+     text; it turns red only on its own row. */
   .btn-remove {
     display: inline-flex;
     align-items: center;
@@ -1279,24 +1285,26 @@
     width: 22px;
     height: 22px;
     padding: 0;
-    border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--border));
+    border: 1px solid transparent;
     border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-    color: var(--danger);
+    background: transparent;
+    color: var(--text-muted);
     cursor: pointer;
     line-height: 1;
     opacity: 0.7;
     transition: opacity var(--transition-normal), background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
   }
-  .btn-remove:hover {
-    color: var(--on-danger);
-    border-color: var(--danger);
-    background: var(--danger);
-    opacity: 1;
-  }
   .ip-table tbody tr:hover .btn-remove,
   .ip-table tbody tr:focus-within .btn-remove,
   .btn-remove:focus-visible {
     opacity: 1;
+    border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+  }
+  .ip-table tbody tr .btn-remove:hover {
+    color: var(--on-danger);
+    border-color: var(--danger);
+    background: var(--danger);
   }
 </style>

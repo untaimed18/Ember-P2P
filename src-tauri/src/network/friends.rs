@@ -18,9 +18,11 @@ pub(super) async fn forget_friend_network_state(
     settings: &AppSettings,
     app_handle: &crate::host::AppHandle,
     upload_queue: &ed2k::upload::UploadQueueRef,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
     friend: [u8; 16],
     browse_error: &str,
 ) {
+    transfer_manager.write().await.clear_friend_hash_on_sources(friend);
     ed2k::upload::revoke_all_secure_sessions(friend);
     state.online_friends.remove(&friend);
     state.friend_statuses.remove(&friend);

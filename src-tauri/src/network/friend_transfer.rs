@@ -1142,6 +1142,8 @@ async fn park_friend_source(
                 // in `update_source_detail` keeps whatever origin it has.
                 origin: None,
                 placeholder: false,
+                browsable: None,
+                friend_hash: None,
             },
         );
         transferred
@@ -1276,6 +1278,8 @@ pub(super) async fn release_friend_connect_sources(
                     // Releasing an existing row — see the parking site.
                     origin: None,
                     placeholder: false,
+                    browsable: None,
+                    friend_hash: None,
                 },
             );
             released_bytes.push((*ip, *port, transferred));

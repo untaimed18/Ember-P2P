@@ -5,30 +5,41 @@ import { get } from 'svelte/store';
 import * as m from '$lib/paraglide/messages';
 import { getSettings, updateSettings } from '$lib/api/settings';
 import { setTransfersCategory } from '$lib/api/transfers';
+import { forgetFileCategory } from '$lib/api/sharing';
 import { setAppSettings } from '$lib/stores/settings';
 import { setLocalCategory, transfers } from '$lib/stores/transfers';
 import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel, isUncategorized } from '$lib/downloadCategories';
 import { normalizeCategoryFolder } from '$lib/categoryFolders';
-import type { Transfer } from '$lib/types';
+import type { CategorySharing, Transfer } from '$lib/types';
+
+let settingsWriteQueue: Promise<void> = Promise.resolve();
+
+function runSerializedSettingsWrite<T>(task: () => Promise<T>): Promise<T> {
+  const next = settingsWriteQueue.then(task, task);
+  settingsWriteQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 /** Edits the categories and their folders as the backend holds them now,
  *  not as the calling page last saw them. */
-async function saveCategorySettings(
+function saveCategorySettings(
   edit: (categories: string[], folders: Record<string, string>) => {
     categories: string[];
     folders: Record<string, string>;
   },
 ): Promise<{ before: string[]; saved: string[] }> {
-  const current = await getSettings();
-  const before = current.download_categories ?? [];
-  const next = edit(before, current.download_category_folders ?? {});
-  const result = await updateSettings({
-    ...current,
-    download_categories: next.categories,
-    download_category_folders: next.folders,
+  return runSerializedSettingsWrite(async () => {
+    const current = await getSettings();
+    const before = current.download_categories ?? [];
+    const next = edit(before, current.download_category_folders ?? {});
+    const result = await updateSettings({
+      ...current,
+      download_categories: next.categories,
+      download_category_folders: next.folders,
+    });
+    setAppSettings(result.settings);
+    return { before, saved: result.settings.download_categories ?? [] };
   });
-  setAppSettings(result.settings);
-  return { before, saved: result.settings.download_categories ?? [] };
 }
 
 function saveUserCategories(edit: (current: string[]) => string[]) {
@@ -42,6 +53,19 @@ export async function setCategoryFolder(category: string, folder: string | null)
     if (folder) next[category] = folder;
     else delete next[category];
     return { categories, folders: next };
+  });
+}
+
+/** How `category`'s downloads are shared once they finish; `null` shares
+ *  them like any other download. */
+export async function setCategorySharing(category: string, choice: CategorySharing | null): Promise<void> {
+  await runSerializedSettingsWrite(async () => {
+    const current = await getSettings();
+    const sharing = { ...(current.download_category_sharing ?? {}) };
+    if (choice) sharing[category] = choice;
+    else delete sharing[category];
+    const result = await updateSettings({ ...current, download_category_sharing: sharing });
+    setAppSettings(result.settings);
   });
 }
 
@@ -82,6 +106,7 @@ export async function removeUserCategory(name: string): Promise<void> {
     if (changes.changed.length > 0) setLocalCategory(new Set(changes.changed), '');
     if (changes.error) throw changes.error;
   }
+  await forgetFileCategory(name);
   await saveUserCategories((current) => current.filter((cat) => cat !== name));
 }
 

@@ -1978,6 +1978,8 @@ pub(crate) async fn start_download_to(
         up_peer_part_status: None,
         ember_verified: false,
         friends_only: from_restricting_friend,
+        browsable: None,
+        friend_hash: None,
     };
 
     // A Failed download of this file whose progress is kept is resumed rather
@@ -3731,21 +3733,24 @@ pub async fn set_transfers_category(
     .map_err(|e| coded_ctx("transfers_category_task_failed", "Category update failed", e))?;
 
     let mut finished = Vec::new();
+    let mut filed = Vec::new();
     {
         let mut manager = state.transfer_manager.write().await;
         for id in &saved {
             manager.set_category(id, &category);
-            // A feed's file stays in its feed folder: a category folder is in
-            // `Downloads`, which may be shared.
-            if !move_finished.unwrap_or(true) || crate::sharing::feed_downloads::is_feed_download(id) {
-                continue;
-            }
             let Some(t) = manager.get_transfer(id).filter(|t| {
                 t.direction == TransferDirection::Download
                     && t.status == crate::types::TransferStatus::Completed
             }) else {
                 continue;
             };
+            // The Library shows a finished file's category, moved or not.
+            filed.push((t.file_hash.clone(), category.clone()));
+            // A feed's file stays in its feed folder: a category folder is in
+            // `Downloads`, which may be shared.
+            if !move_finished.unwrap_or(true) || crate::sharing::feed_downloads::is_feed_download(id) {
+                continue;
+            }
             let Some(from) = t.completed_path.clone().filter(|p| !p.is_empty()) else {
                 continue;
             };
@@ -3760,6 +3765,7 @@ pub async fn set_transfers_category(
             });
         }
     }
+    save_file_categories(&state, filed).await;
     let mut changes = CategoryChanges { changed: saved, error, ..Default::default() };
     if finished.is_empty() {
         return Ok(changes);
@@ -3944,6 +3950,19 @@ pub(crate) async fn follow_moved_finished_downloads(
         }
     }
     count
+}
+
+/// File finished files under their categories for the Library, by hash; an
+/// empty category forgets one. Best effort.
+pub(crate) async fn save_file_categories(state: &AppState, filed: Vec<(String, String)>) {
+    if filed.is_empty() {
+        return;
+    }
+    let db = state.db.clone();
+    let saved = tokio::task::spawn_blocking(move || db.set_file_categories(&filed)).await;
+    if !matches!(saved, Ok(Ok(()))) {
+        tracing::warn!("Could not save the categories of finished files");
+    }
 }
 
 /// A Library file was renamed: a finished download in the transfer list that
@@ -4318,6 +4337,9 @@ pub async fn clear_completed(
             true
         }
     });
+    if !ids.is_empty() {
+        manager.completed_changed();
+    }
     let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
     // What `TransferManager::remove` forgets with a row: its collection
     // folder, kept past completion on purpose, and its feed folder.

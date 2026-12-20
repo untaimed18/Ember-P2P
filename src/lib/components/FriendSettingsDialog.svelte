@@ -27,6 +27,8 @@
   import type { FriendInfo } from '$lib/api/friends';
   import type { FriendOverrides } from '$lib/types';
   import IconX from './IconX.svelte';
+  import DialogIcon from './DialogIcon.svelte';
+  import DialogCardTitle from './DialogCardTitle.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   let {
@@ -96,20 +98,10 @@
   let disappearDefault = $derived($appSettings?.chat_disappear_secs ?? 0);
   let disappearOn = $derived((disappear === 'default' ? disappearDefault : Number(disappear)) > 0);
 
-  /** The form as the user has it, to tell whether closing would lose edits. */
+  /** The effective form state (matching what `save()` persists), to tell
+   *  whether closing would lose real edits. */
   function formState(): string {
-    return JSON.stringify([
-      name.trim(),
-      chat,
-      files,
-      browse,
-      readReceipts,
-      notifyOnline,
-      notifyMessages,
-      autoChoice,
-      autoChoice === 'up_to' ? autoMb : null,
-      disappear,
-    ]);
+    return JSON.stringify([name.trim(), overridesNow()]);
   }
   const formAtOpen = untrack(formState);
   let edited = $derived(formState() !== formAtOpen);
@@ -253,10 +245,36 @@
     bind:this={dialogEl}
     transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
   >
-    <div class="fs-header">
-      <h3 id="fs-title-{instanceId}" class="fs-title">
-        {m.friend_settings_title({ name: friend.nickname || shortId })}
-      </h3>
+    <!-- Who this is and whether they are here, in the header as the other
+         settings windows put their subject. -->
+    <div class="fs-header dlg-header">
+      <span class="dlg-avatar fs-header-avatar" aria-hidden="true">
+        <DialogIcon name="user" size={18} />
+        <span
+          class="fs-dot"
+          class:online={presence === 'online'}
+          class:away={presence === 'away'}
+          class:busy={presence === 'busy'}
+        ></span>
+      </span>
+      <div class="dlg-heading">
+        <h3 id="fs-title-{instanceId}" class="dlg-title fs-title">
+          {m.friend_settings_title({ name: friend.nickname || shortId })}
+        </h3>
+        <span class="dlg-subtitle">
+          <span
+            class="dlg-chip"
+            class:success={presence === 'online'}
+            class:warning={presence === 'away'}
+            class:danger={presence === 'busy'}
+            class:muted={presence !== 'online' && presence !== 'away' && presence !== 'busy'}
+          >{friendPresenceLabel(presence)}</span>
+          {#if !friend.mutual}
+            <span class="dlg-chip warning">{m.friends_status_waiting_accept()}</span>
+          {/if}
+          <code class="fs-id" title={friend.user_hash}>{shortId}</code>
+        </span>
+      </div>
       <button
         type="button"
         class="icon-close"
@@ -271,53 +289,34 @@
 
     <form class="fs-form" onsubmit={(e) => { e.preventDefault(); void save(); }}>
       <div class="fs-body">
-        <!-- The friend leads, as the file does in File Details: who this is,
-             whether they are here, and how far these settings stray from the
-             defaults. -->
-        <div class="fs-hero">
-          <span class="fs-avatar" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="8" r="4" />
-              <path d="M4 21c0-4.418 3.582-8 8-8s8 3.582 8 8" />
-            </svg>
-            <span
-              class="fs-dot"
-              class:online={presence === 'online'}
-              class:away={presence === 'away'}
-              class:busy={presence === 'busy'}
-            ></span>
+        <!-- How far these settings stray from the defaults, beside what they
+             are for. -->
+        <div class="fs-callout">
+          <p id="fs-hint-{instanceId}" class="fs-note">{m.friend_settings_hint()}</p>
+          <span class="fs-custom" class:has-custom={customCount > 0}>
+            {customCount === 0
+              ? m.friend_settings_custom_none()
+              : plural(customCount, {
+                  one: () => m.friend_settings_custom_one({ count: customCount }),
+                  oneShowsCount: true,
+                  few: () => m.friend_settings_custom_few({ count: customCount }),
+                  other: () => m.friend_settings_custom_other({ count: customCount }),
+                })}
           </span>
-          <div class="fs-hero-text">
-            <bdi class="fs-name" dir="auto">{displayName}</bdi>
-            <div class="fs-meta">
-              <span
-                class="fs-pill"
-                class:online={presence === 'online'}
-                class:away={presence === 'away'}
-                class:busy={presence === 'busy'}
-              >{friendPresenceLabel(presence)}</span>
-              {#if !friend.mutual}
-                <span class="fs-pill waiting">{m.friends_status_waiting_accept()}</span>
-              {/if}
-              <code class="fs-id" title={friend.user_hash}>{shortId}</code>
-            </div>
-            <span class="fs-custom" class:has-custom={customCount > 0}>
-              {customCount === 0
-                ? m.friend_settings_custom_none()
-                : plural(customCount, {
-                    one: () => m.friend_settings_custom_one({ count: customCount }),
-                    oneShowsCount: true,
-                    few: () => m.friend_settings_custom_few({ count: customCount }),
-                    other: () => m.friend_settings_custom_other({ count: customCount }),
-                  })}
-            </span>
-          </div>
         </div>
 
-        <p id="fs-hint-{instanceId}" class="fs-note fs-callout">{m.friend_settings_hint()}</p>
-
+        <!-- Two columns, so every choice is on screen at once: the long chat
+             card on one side, the name, sharing and notifications on the other. -->
+        <div class="fs-columns">
+        <div class="fs-col">
         <section class="fs-card">
-          <label class="fs-card-title" for="fs-name-{instanceId}">{m.friend_settings_name()}</label>
+          <div class="dlg-field-head">
+            <label class="dlg-card-title" for="fs-name-{instanceId}">
+              <span class="dlg-card-icon" aria-hidden="true"><DialogIcon name="pencil" /></span>
+              <span>{m.friend_settings_name()}</span>
+            </label>
+            <span class="dlg-count" class:over={nameTooLong} aria-hidden="true">{[...name].length}/{NAME_MAX_CHARS}</span>
+          </div>
           <input
             id="fs-name-{instanceId}"
             class="fs-input"
@@ -337,8 +336,31 @@
           </span>
         </section>
 
+        <section class="fs-card" aria-labelledby="fs-sec-sharing-{instanceId}">
+          <DialogCardTitle icon="share" tag="h4" id="fs-sec-sharing-{instanceId}">{m.friend_settings_section_sharing()}</DialogCardTitle>
+          <fieldset class="fs-fields" disabled={busy}>
+            {@render triSelect(`fs-browse-${instanceId}`, m.friend_settings_browse(), browse, (v) => (browse = v), browseDefault)}
+            {#if !friend.mutual}
+              <p class="fs-note">{m.friend_settings_browse_needs_mutual()}</p>
+            {/if}
+          </fieldset>
+        </section>
+
+        <section class="fs-card" aria-labelledby="fs-sec-notify-{instanceId}">
+          <DialogCardTitle icon="bell" tag="h4" id="fs-sec-notify-{instanceId}">{m.friend_settings_section_notify()}</DialogCardTitle>
+          <fieldset class="fs-fields" disabled={busy}>
+            {@render triSelect(`fs-online-${instanceId}`, m.friend_settings_notify_online(), notifyOnline, (v) => (notifyOnline = v), notifyOnlineDefault)}
+            {@render triSelect(`fs-messages-${instanceId}`, m.friend_settings_notify_messages(), notifyMessages, (v) => (notifyMessages = v), notifyMessagesDefault)}
+            {#if notificationsOff}
+              <p class="fs-note">{m.friend_settings_notify_master_off()}</p>
+            {/if}
+          </fieldset>
+        </section>
+        </div>
+
+        <div class="fs-col">
         <section class="fs-card" aria-labelledby="fs-sec-chat-{instanceId}">
-          <h4 id="fs-sec-chat-{instanceId}" class="fs-card-title">{m.friend_settings_section_chat()}</h4>
+          <DialogCardTitle icon="chat" tag="h4" id="fs-sec-chat-{instanceId}">{m.friend_settings_section_chat()}</DialogCardTitle>
           <fieldset class="fs-fields" disabled={busy}>
             {@render triSelect(`fs-chat-${instanceId}`, m.friend_settings_chat(), chat, (v) => (chat = v), chatDefault)}
             {@render triSelect(`fs-files-${instanceId}`, m.friend_settings_files(), files, (v) => (files = v), filesDefault, !chatOn)}
@@ -399,27 +421,8 @@
             <p class="fs-note">{chatOn ? m.friend_settings_risky_note() : m.friend_settings_needs_chat()}</p>
           </fieldset>
         </section>
-
-        <section class="fs-card" aria-labelledby="fs-sec-sharing-{instanceId}">
-          <h4 id="fs-sec-sharing-{instanceId}" class="fs-card-title">{m.friend_settings_section_sharing()}</h4>
-          <fieldset class="fs-fields" disabled={busy}>
-            {@render triSelect(`fs-browse-${instanceId}`, m.friend_settings_browse(), browse, (v) => (browse = v), browseDefault)}
-            {#if !friend.mutual}
-              <p class="fs-note">{m.friend_settings_browse_needs_mutual()}</p>
-            {/if}
-          </fieldset>
-        </section>
-
-        <section class="fs-card" aria-labelledby="fs-sec-notify-{instanceId}">
-          <h4 id="fs-sec-notify-{instanceId}" class="fs-card-title">{m.friend_settings_section_notify()}</h4>
-          <fieldset class="fs-fields" disabled={busy}>
-            {@render triSelect(`fs-online-${instanceId}`, m.friend_settings_notify_online(), notifyOnline, (v) => (notifyOnline = v), notifyOnlineDefault)}
-            {@render triSelect(`fs-messages-${instanceId}`, m.friend_settings_notify_messages(), notifyMessages, (v) => (notifyMessages = v), notifyMessagesDefault)}
-            {#if notificationsOff}
-              <p class="fs-note">{m.friend_settings_notify_master_off()}</p>
-            {/if}
-          </fieldset>
-        </section>
+        </div>
+        </div>
 
         {#if error}
           <p class="fs-note fs-error-text fs-error" role="alert">{error}</p>
@@ -430,7 +433,7 @@
         <button type="button" class="ghost" disabled={busy || customCount === 0} onclick={reset}>{m.friend_settings_reset()}</button>
         <span class="fs-spacer"></span>
         <button type="button" class="ghost" disabled={busy} onclick={close}>{m.common_cancel()}</button>
-        <button type="submit" disabled={busy || !loadedAtOpen || nameTooLong || !autoMbValid} aria-busy={busy}>{busy ? m.settings_saving() : m.common_save()}</button>
+        <button type="submit" disabled={busy || !loadedAtOpen || !edited || nameTooLong || !autoMbValid} aria-busy={busy}>{busy ? m.settings_saving() : m.common_save()}</button>
       </div>
     </form>
   </div>
@@ -463,8 +466,8 @@
   }
 
   .fs-dialog {
-    width: min(520px, 100%);
-    max-height: min(680px, calc(100vh - 48px));
+    width: min(880px, 100%);
+    max-height: calc(100vh - 48px);
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -508,37 +511,17 @@
     min-height: 0;
     overflow-y: auto;
     padding: 16px;
+    background: var(--bg-primary);
   }
 
-  .fs-hero {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    margin-bottom: 12px;
-  }
-
-  .fs-avatar {
+  .fs-header-avatar {
     position: relative;
-    flex-shrink: 0;
-    width: 44px;
-    height: 44px;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--accent-dim);
-    color: var(--accent);
-  }
-
-  .fs-avatar svg {
-    width: 22px;
-    height: 22px;
   }
 
   .fs-dot {
     position: absolute;
-    right: 0;
-    bottom: 0;
+    right: -3px;
+    bottom: -3px;
     width: 12px;
     height: 12px;
     border-radius: 50%;
@@ -558,55 +541,24 @@
     background: var(--danger);
   }
 
-  .fs-hero-text {
+  .fs-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+
+  .fs-col {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 12px;
     min-width: 0;
-    flex: 1;
   }
 
-  .fs-name {
-    font-size: var(--font-size-md);
-    font-weight: 600;
-    line-height: 1.35;
-    overflow-wrap: anywhere;
-  }
-
-  .fs-meta {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .fs-pill {
-    padding: 1px 8px;
-    border-radius: var(--radius-pill);
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    color: var(--text-secondary);
-    background: color-mix(in srgb, var(--text-muted) 16%, transparent);
-  }
-
-  .fs-pill.online {
-    color: var(--success);
-    background: color-mix(in srgb, var(--success) 14%, transparent);
-  }
-
-  .fs-pill.away {
-    color: var(--warning);
-    background: color-mix(in srgb, var(--warning) 14%, transparent);
-  }
-
-  .fs-pill.busy {
-    color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
-  }
-
-  .fs-pill.waiting {
-    color: var(--warning);
-    background: color-mix(in srgb, var(--warning) 14%, transparent);
+  @media (max-width: 760px) {
+    .fs-columns {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   .fs-id {
@@ -631,20 +583,12 @@
     flex-direction: column;
     gap: 8px;
     min-width: 0;
-    margin: 0 0 12px;
-    padding: 12px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--bg-primary);
-  }
-
-  .fs-card-title {
     margin: 0;
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-secondary);
+    padding: 12px 14px;
+    border: 1px solid var(--raised-border);
+    border-radius: var(--radius-md);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
 
   /* Only here to disable a card's controls while saving; no frame of its own. */
@@ -719,6 +663,9 @@
   }
 
   .fs-callout {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
     margin-bottom: 12px;
     padding: 10px 12px;
     border-radius: var(--radius-md);

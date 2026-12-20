@@ -158,6 +158,15 @@
 
   --shadow-sm: 0 1px 2px rgba(0,0,0,0.06);
   --shadow-md: 0 2px 6px rgba(0,0,0,0.08);
+  /* A card raised off a tinted page or panel, and a button raised off a card:
+     white with a firmer edge and a soft shadow, so neither melts into the
+     near-white surfaces around it. Inner tiles keep `--bg-surface`'s tint. */
+  --raised-bg: #ffffff;
+  --raised-border: #d3d8e2;
+  --raised-shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.05);
+  --btn-bg: #ffffff;
+  --btn-border: #c6ccd8;
+  --btn-shadow: 0 1px 2px rgba(16, 24, 40, 0.07);
   --shadow-lg: 0 8px 24px rgba(0,0,0,0.12);
   --shadow-panel-left: -4px 0 18px rgba(0,0,0,0.12);
   --shadow-up-sm: 0 -2px 6px -4px rgba(0,0,0,0.16);
@@ -300,6 +309,14 @@
   /* Deeper, more diffuse shadows so elevated surfaces visibly lift. */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.38);
+  /* Raised steps up the bg ladder rather than to white: a card one step
+     above its panel, a button one above that, each with the top highlight. */
+  --raised-bg: #1d2229;
+  --raised-border: #303741;
+  --raised-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --btn-bg: #262c35;
+  --btn-border: #3a424e;
+  --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow-lg: 0 18px 52px rgba(0, 0, 0, 0.46);
   --shadow-panel-left: -8px 0 30px rgba(0, 0, 0, 0.38);
   --shadow-up-sm: 0 -4px 12px -6px rgba(0, 0, 0, 0.42);
@@ -348,15 +365,16 @@
   color: var(--text-primary);
 }
 :where([data-theme="dark"]) button.secondary {
-  background: var(--bg-tertiary);
+  background: var(--btn-bg);
   color: var(--text-primary);
   font-weight: 500;
-  border: 1px solid var(--border);
+  border: 1px solid var(--btn-border);
+  box-shadow: var(--btn-shadow);
 }
 :where([data-theme="dark"]) button.secondary:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
-  border-color: var(--border-light);
+  border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
 }
 :where([data-theme="dark"]) button.primary {
   background: var(--accent);
@@ -517,15 +535,16 @@ button.ghost:hover {
 }
 
 button.secondary {
-  background: var(--bg-secondary);
+  background: var(--btn-bg);
   color: var(--text-primary);
-  border: 1px solid var(--border);
+  border: 1px solid var(--btn-border);
+  box-shadow: var(--btn-shadow);
 }
 
 button.secondary:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
-  border-color: var(--border-light);
+  border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
 }
 
 button.primary {
@@ -867,10 +886,29 @@ tr:hover td {
   padding: 40px 16px;
 }
 
+/* One treatment for every page's empty state: the icon in a soft circle, as
+   Channels and Friends drew it. Sized here, so a page's own width attribute
+   on the svg no longer decides it. Works on an `svg.icon` or a wrapper. */
 .empty-state .icon {
-  font-size: 48px;
-  opacity: 0.45;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  width: 64px;
+  height: 64px;
+  padding: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   color: var(--text-muted);
+}
+.empty-state .icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.empty-state.compact .icon {
+  width: 52px;
+  height: 52px;
+  padding: 13px;
 }
 
 /*
@@ -932,6 +970,35 @@ tr:hover td {
   flex-shrink: 0;
   padding: 8px 20px;
   font-size: var(--font-size-md);
+  /* Eases in rather than snapping the page down under it. */
+  animation: banner-in 180ms ease-out;
+}
+@keyframes banner-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Expandable sections: the content eases down as the section opens rather
+   than appearing in a single frame. Named rather than every `<details>`, since
+   the dropdown menus built on `<details>` have their own entrance. */
+:is(.advanced-settings, .how-panel, .ember-details, .doctor-details, .customize)[open] > :not(summary) {
+  animation: banner-in 180ms ease-out;
+}
+
+/* Help text toggled with `hidden`: the animation replays each time it is
+   shown, since leaving `display: none` restarts it. */
+:is(.tile-help, .term-help-text, .filter-help):not([hidden]) {
+  animation: banner-in 160ms ease-out;
+}
+
+/* Buttons that appear once there is something to clear fade in rather than
+   pop. Opacity only: several are centred with a transform. */
+:is(.search-clear, .pill-search-clear, .clear-filters) {
+  animation: clear-btn-in 140ms ease-out;
+}
+@keyframes clear-btn-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 .error-banner,
 .search-error-banner {
@@ -976,6 +1043,12 @@ tr:hover td {
     transparent 100%
   ) 1;
 }
+/* The title and its subtitle give way before the actions do: the subtitle
+   wraps onto another line rather than pushing a page's buttons onto one. */
+.page-header > :first-child:not(.header-actions) {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
 
 .page-header h2 {
   font-size: var(--font-size-xl);
@@ -990,6 +1063,29 @@ tr:hover td {
   line-height: 1.5;
   color: var(--text-muted);
   max-width: 70ch;
+}
+
+/* Header-bar ghost actions sit on the page chrome, so give them the same
+   crisp edge as secondary buttons rather than letting them float as bare text. */
+.page-header .header-actions button.ghost {
+  background: var(--btn-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--btn-border);
+  box-shadow: var(--btn-shadow);
+}
+
+.page-header .header-actions button.ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
+}
+
+.page-header .header-actions button.ghost:disabled {
+  background: var(--bg-disabled);
+  color: var(--text-disabled);
+  border-color: var(--border);
+  box-shadow: none;
+  opacity: 0.7;
 }
 
 .page-content {
@@ -1047,11 +1143,11 @@ tr:hover td {
  */
 .stat-card {
   min-width: 0;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
+  background: var(--raised-bg);
+  border: 1px solid var(--raised-border);
   border-radius: var(--radius-lg);
   padding: 14px 16px;
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--raised-shadow);
 }
 
 .stat-card .label {
@@ -1464,9 +1560,10 @@ button.ctx-backdrop:active {
   gap: 5px;
   min-height: 24px;
   padding: 2px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--btn-border);
   border-radius: var(--radius-sm);
-  background: var(--bg-secondary);
+  background: var(--btn-bg);
+  box-shadow: var(--btn-shadow);
   color: var(--text-primary);
   font-size: var(--font-size-sm);
   font-weight: 500;
@@ -1479,7 +1576,7 @@ button.ctx-backdrop:active {
 }
 .tb-btn:hover:not(:disabled) {
   background: var(--bg-hover);
-  border-color: var(--border-light);
+  border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
   color: var(--text-primary);
 }
 .tb-btn:disabled {
@@ -1593,6 +1690,12 @@ button.icon-close:active:not(:disabled) {
   .shortcut-overlay,
   .browse-overlay,
   .banned-overlay,
+  .spam-overlay,
+  .history-overlay,
+  .library-overlay,
+  .fs-overlay,
+  .shelf-overlay,
+  .picker-overlay,
   .policy-reset-backdrop
 ) {
   backdrop-filter: blur(6px) saturate(1.15);
@@ -1631,6 +1734,131 @@ button.icon-close:active:not(:disabled) {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/*
+ * The chrome every settings-style window shares: a header with an icon tile,
+ * the title and a line of context with a status chip; cards whose titles carry
+ * a small tinted icon; a counter beside capped text. Written once so each
+ * window reads as part of the same app rather than restating its own.
+ */
+.dlg-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.dlg-header > .icon-close {
+  margin-inline-start: auto;
+}
+.dlg-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, #000));
+  color: var(--on-accent);
+  box-shadow: var(--shadow-sm);
+}
+.dlg-avatar.danger {
+  background: linear-gradient(135deg, var(--danger), color-mix(in srgb, var(--danger) 70%, #000));
+}
+.dlg-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.dlg-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+.dlg-subtitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+.dlg-subtitle-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dlg-chip {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--badge-accent-text);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dlg-chip.success {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--badge-success-text);
+}
+.dlg-chip.warning {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--badge-warning-text);
+}
+.dlg-chip.danger {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--badge-danger-text);
+}
+.dlg-chip.muted {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+.dlg-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--text-primary);
+}
+.dlg-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+}
+.dlg-card-icon.danger {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  color: var(--danger);
+}
+.dlg-count {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.dlg-count.over {
+  color: var(--danger);
+}
+.dlg-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

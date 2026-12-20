@@ -1453,6 +1453,9 @@ pub(super) struct NetworkState {
     /// `FOUND_NODE` can be routed to the right search and shortlist
     /// entry, and stale queries can be expired.
     pub(super) ember_dht_search_requests: HashMap<u32, EmberSearchRequest>,
+    /// Each node's lookup round trips, which set its queries' budgets; see
+    /// `ember_dht::LookupRttTable`.
+    pub(super) ember_lookup_rtt: super::ember_dht::LookupRttTable,
     /// Iterative-lookup waiters keyed by `search_id`. Resolved with the
     /// closest contacts that responded once the search converges (or
     /// with an empty set if it times out).
@@ -1757,13 +1760,14 @@ pub(super) struct NetworkState {
     /// holds `AppSettings`.
     pub(super) rendezvous_url: String,
     /// Member Ed25519 → Noise static key from presence extra (no IP).
-    pub(super) ember_channel_noise_keys: HashMap<[u8; 32], [u8; 32]>,
+    pub(super) ember_channel_noise_keys: HashMap<[u8; 32], ([u8; 32], std::time::Instant)>,
     /// When `channel_member_touches` was last written through to SQLite. See
     /// [`flush_channel_member_touches`].
     pub(super) channel_member_touch_flushed_at: Option<std::time::Instant>,
-    /// Channel roster as last read from SQLite, and when. See
-    /// [`channels_lite_cached`].
-    pub(super) channel_roster_cache: Option<(Arc<Vec<crate::storage::database::StoredChannel>>, std::time::Instant)>,
+    /// Channel roster as last read from SQLite, when, and at which generation.
+    /// See [`channels_lite_cached`].
+    pub(super) channel_roster_cache:
+        Option<(Arc<Vec<crate::storage::database::StoredChannel>>, std::time::Instant, u64)>,
     /// Last rendezvous lookup attempt per neighbor Ed25519 pubkey.
     pub(super) channel_neighbor_lookup_at: HashMap<[u8; 32], std::time::Instant>,
     pub(super) channel_neighbor_lookup_inflight: HashSet<[u8; 32]>,
@@ -1949,6 +1953,15 @@ pub(super) struct EmberSearchRequest {
     /// peer yet, and charging it the ordinary budget expired it before it had
     /// been asked anything — which on a cold table is every first contact.
     pub(super) deadline: std::time::Instant,
+    /// When it was sent: the start of its round trip.
+    pub(super) sent_at: std::time::Instant,
+    /// When its node's own round trips say it should have answered, if that is
+    /// before `deadline`. Past it the query is stalled, not failed: the search
+    /// asks someone else meanwhile and still takes the answer until `deadline`.
+    /// See `ember_dht::LookupRttTable`.
+    pub(super) stall_at: Option<std::time::Instant>,
+    /// Whether the sweep has already stalled it.
+    pub(super) stalled: bool,
     /// Unix time the query was issued, so the sweep can tell whether the peer
     /// has been heard from since. Same rule as the liveness ping: a peer that
     /// answered something else while this query was outstanding is alive, and

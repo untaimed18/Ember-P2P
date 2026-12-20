@@ -332,6 +332,38 @@ export async function getTransferSources(transferId: string): Promise<SourceInfo
   );
 }
 
+/** An eD2K peer to browse, from a download's sources drawer or from Uploads,
+ *  Upload Queue, or Known Clients. */
+export interface BrowseSourceTarget {
+  /** The download row this source came from, when opened from the sources drawer. */
+  transferId?: string;
+  ip: string;
+  port: number;
+  /** 32-char hex eD2K user hash, when the row knows it. */
+  userHash?: string;
+  /** The row waits for the peer to call back, so it must not be dialed. */
+  awaitingCallback: boolean;
+  /** What the dialog calls the peer. */
+  name: string;
+}
+
+/** Ask an eD2K peer for its shared files (eMule's "View Files"). The
+ *  list arrives as `source-browse:result` or `source-browse:error`. */
+export async function browseSource(target: BrowseSourceTarget, requestId: string): Promise<void> {
+  return invoke('browse_source', {
+    transferId: target.transferId ?? null,
+    ip: target.ip,
+    port: target.port,
+    userHash: target.userHash ?? null,
+    awaitingCallback: target.awaitingCallback,
+    requestId,
+  });
+}
+
+export async function cancelBrowseSource(requestId: string): Promise<void> {
+  return invoke('cancel_browse_source', { requestId });
+}
+
 export async function openFile(transferId: string): Promise<void> {
   return invoke('open_file', { transferId });
 }

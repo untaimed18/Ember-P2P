@@ -1972,6 +1972,61 @@ pub async fn cancel_browse_friend(
     .await
 }
 
+/// Browse the shared files of an eD2K peer (a download source, upload peer,
+/// queued client, or known client), as eMule's "View Files" does. Returns once
+/// the browse has started; its files arrive as `source-browse:result`, or
+/// `source-browse:error`.
+#[ember_macros::command]
+pub async fn browse_source(
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+    transfer_id: Option<String>,
+    ip: String,
+    port: u16,
+    user_hash: Option<String>,
+    awaiting_callback: bool,
+    request_id: String,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let transfer_id = transfer_id.filter(|id| !id.is_empty());
+    if request_id.is_empty()
+        || request_id.len() > 128
+        || transfer_id.as_ref().is_some_and(|id| id.len() > 256)
+        || ip.len() > 45
+    {
+        return Err(coded("source_browse_invalid", "Invalid browse request"));
+    }
+    let user_hash = match user_hash.filter(|h| !h.is_empty()) {
+        Some(hex) => Some(parse_user_hash(&hex.to_lowercase())?),
+        None => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    bounded_send(
+        &state.network_tx,
+        NetworkCommand::BrowseSource {
+            transfer_id,
+            ip,
+            port,
+            user_hash,
+            awaiting_callback,
+            request_id,
+            tx,
+        },
+    )
+    .await?;
+    await_reply(rx, "source_browse_failed", "Could not browse this user").await?
+}
+
+#[ember_macros::command]
+pub async fn cancel_browse_source(
+    window: crate::host::WebviewWindow,
+    request_id: String,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    crate::network::ed2k::source_browse::cancel(&request_id);
+    Ok(())
+}
+
 async fn resolve_kad_host(input: &str, port: u16) -> Result<String, String> {
     if let Ok(ip) = input.parse::<std::net::Ipv4Addr>() {
         if crate::security::is_special_use_v4(ip) {

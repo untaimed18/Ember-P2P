@@ -15,6 +15,7 @@
     | 'name'
     | 'size'
     | 'extension'
+    | 'category'
     | 'priority'
     | 'hash'
     | 'requests'
@@ -22,7 +23,8 @@
     | 'bytes_transferred'
     | 'folder'
     | 'complete_sources'
-    | 'modified_at';
+    | 'modified_at'
+    | 'shared';
 
   type LibraryColumn = {
     key: string;
@@ -30,6 +32,8 @@
     width: number;
     minWidth: number;
     sortField?: SortField;
+    /** Header tooltip, where the label alone doesn't explain the cells. */
+    hint?: () => string;
   };
 
   // `shared` is sized for the badge row rather than its header: a file can
@@ -40,13 +44,14 @@
     { key: 'name',        label: () => m.library_col_filename(),    width: 280, minWidth: 140, sortField: 'name' },
     { key: 'size',        label: () => m.library_col_size(),        width: 75,  minWidth: 56,  sortField: 'size' },
     { key: 'type',        label: () => m.library_col_type(),        width: 70,  minWidth: 56,  sortField: 'extension' },
+    { key: 'category',    label: () => m.transfers_col_category(),  width: 90,  minWidth: 60,  sortField: 'category' },
     { key: 'priority',    label: () => m.library_col_priority(),    width: 72,  minWidth: 60,  sortField: 'priority' },
-    { key: 'transferred', label: () => m.library_col_transferred(), width: 90,  minWidth: 60,  sortField: 'bytes_transferred' },
-    { key: 'sources',     label: () => m.library_col_peers(),       width: 118, minWidth: 84,  sortField: 'complete_sources' },
-    { key: 'shared',      label: () => m.library_col_published(),   width: 132, minWidth: 96 },
+    { key: 'transferred', label: () => m.library_col_transferred(), width: 90,  minWidth: 60,  sortField: 'bytes_transferred', hint: () => m.library_col_session_alltime_hint() },
+    { key: 'sources',     label: () => m.library_col_peers(),       width: 118, minWidth: 84,  sortField: 'complete_sources', hint: () => m.library_meta_peers_title() },
+    { key: 'shared',      label: () => m.library_col_published(),   width: 132, minWidth: 96,  sortField: 'shared' },
     { key: 'hash',        label: () => m.library_col_file_id(),     width: 120, minWidth: 80,  sortField: 'hash' },
-    { key: 'requests',    label: () => m.library_col_requests(),    width: 70,  minWidth: 50,  sortField: 'requests' },
-    { key: 'accepted',    label: () => m.library_col_accepted(),    width: 70,  minWidth: 50,  sortField: 'accepted' },
+    { key: 'requests',    label: () => m.library_col_requests(),    width: 70,  minWidth: 50,  sortField: 'requests', hint: () => m.library_col_session_alltime_hint() },
+    { key: 'accepted',    label: () => m.library_col_accepted(),    width: 70,  minWidth: 50,  sortField: 'accepted', hint: () => m.library_col_session_alltime_hint() },
     { key: 'folder',      label: () => m.library_col_folder(),      width: 100, minWidth: 60,  sortField: 'folder' },
     { key: 'modified',    label: () => m.library_col_modified(),    width: 100, minWidth: 80,  sortField: 'modified_at' },
   ];
@@ -67,6 +72,7 @@
     onOpenFile,
     onRowContextMenu,
     fileType,
+    categoryLabel,
     priorityLabel,
     formatTransferred,
     toggleSort,
@@ -79,8 +85,8 @@
     onToggleCheck,
     onToggleCheckAll,
     missingPaths = new Set<string>(),
-    highlight = '',
     hashingIdle = false,
+    notSharedTitle = () => m.library_not_shared_title(),
   }: {
     sortedFiles: FileInfo[];
     selectedPath: string | null;
@@ -90,6 +96,8 @@
     onOpenFile: (path: string) => void;
     onRowContextMenu: (e: MouseEvent, file: FileInfo) => void;
     fileType: (ext: string) => string;
+    /** The download category a file is filed under, as shown; '' for none. */
+    categoryLabel: (file: FileInfo) => string;
     priorityLabel: (p: string) => string;
     formatTransferred: (session: number, alltime: number) => string;
     toggleSort: (field: SortField) => void;
@@ -102,33 +110,21 @@
     onToggleCheck?: (path: string, shiftKey: boolean) => void;
     onToggleCheckAll?: () => void;
     missingPaths?: Set<string>;
-    /** The search text the rows were filtered by, marked in each name. */
-    highlight?: string;
     /** No scan or hash pass is running, and none was stopped: a row still
      *  without a hash is one whose read stalled, not one waiting its turn. */
     hashingIdle?: boolean;
+    /** Why an unshared file is not shared, for its Not shared label. */
+    notSharedTitle?: (file: FileInfo) => string;
   } = $props();
 
-  let highlightLower = $derived(highlight.trim().toLowerCase());
+  let kadConnected = $derived($networkStats.status === 'connected');
+  let serverConnected = $derived($serverStatus === 'connected');
+  let emberReady = $derived(($networkStats.ember_dht_verified_contacts ?? 0) > 0);
   let publishNetworks = $derived({
-    kad: $networkStats.status === 'connected',
-    server: $serverStatus === 'connected',
-    ember: ($networkStats.ember_dht_verified_contacts ?? 0) > 0,
+    kad: kadConnected,
+    server: serverConnected,
+    ember: emberReady,
   });
-
-  /** `name` split around its first case-insensitive match of the search, the
-   *  same test the filter uses; `null` when there is nothing to mark. */
-  function splitOnMatch(name: string): [string, string, string] | null {
-    const q = highlightLower;
-    if (!q) return null;
-    const lower = name.toLowerCase();
-    // Lower-casing that changes the length (a few non-Latin letters) would
-    // put the index on the wrong characters of the original.
-    if (lower.length !== name.length) return null;
-    const at = lower.indexOf(q);
-    if (at < 0) return null;
-    return [name.slice(0, at), name.slice(at, at + q.length), name.slice(at + q.length)];
-  }
 
   // --- Virtualization ---
   const ROW_HEIGHT = 28;
@@ -306,9 +302,18 @@
         result.push(v);
       }
     }
-    for (const k of allKeys) {
-      if (!seen.has(k)) result.push(k);
-    }
+    // A column added since the order was saved goes back beside the one it
+    // follows by default, not after every column the user arranged.
+    allKeys.forEach((k, i) => {
+      if (seen.has(k)) return;
+      let at = 0;
+      for (let j = i - 1; j >= 0; j--) {
+        const before = result.indexOf(allKeys[j]);
+        if (before >= 0) { at = before + 1; break; }
+      }
+      result.splice(at, 0, k);
+      seen.add(k);
+    });
     const fixedIdx = result.indexOf(FIXED_KEY);
     if (fixedIdx > 0) {
       result.splice(fixedIdx, 1);
@@ -709,7 +714,7 @@
             ondrop={(e) => onDrop(e, col.key)}
             ondragend={onDragEnd}
           >
-            <span class="header-content" title={col.label()}>
+            <span class="header-content" title={col.hint?.() ?? col.label()}>
               {col.label()}{#if col.sortField}<span aria-hidden="true">{arrow(col.sortField)}</span>{/if}
             </span>
             <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -783,7 +788,6 @@
             {/if}
             {#each visibleColumns as col (col.key)}
               {#if col.key === 'name'}
-                {@const nameParts = splitOnMatch(file.name)}
                 <td class="cell-name" role="gridcell" title={missingPaths.has(file.path) ? m.library_row_missing_title({ path: file.path }) : file.path}>
                   <FileTypeIcon kind={fileTypeKey(file.extension || extensionFromPath(file.path))} size={18} />
                   {#if missingPaths.has(file.path)}
@@ -791,12 +795,15 @@
                       <path d="M8 1.5 1 14h14z"/><line x1="8" y1="6.5" x2="8" y2="9.5"/><line x1="8" y1="11.5" x2="8" y2="11.5"/>
                     </svg>
                   {/if}
-                  {#if nameParts}{nameParts[0]}<mark class="name-match">{nameParts[1]}</mark>{nameParts[2]}{:else}{file.name}{/if}
+                  {file.name}
                 </td>
               {:else if col.key === 'size'}
                 <td class="cell-num" role="gridcell">{formatSize(file.size)}</td>
               {:else if col.key === 'type'}
                 <td class="cell-type" role="gridcell" title={fileType(file.extension)}>{fileType(file.extension)}</td>
+              {:else if col.key === 'category'}
+                {@const category = categoryLabel(file)}
+                <td class="cell-category" role="gridcell" title={category}>{category || '\u2014'}</td>
               {:else if col.key === 'priority'}
                 <td class="cell-prio prio-{file.priority}" role="gridcell" title={priorityLabel(file.priority)}>{priorityLabel(file.priority)}</td>
               {:else if col.key === 'hash'}
@@ -824,7 +831,7 @@
                      reached, so that is what a shared row shows. -->
                 <td class="cell-shared" role="gridcell">
                   {#if !file.shared}
-                    <span class="not-shared" title={m.library_not_shared_title()}>{m.library_not_shared()}</span>
+                    <span class="not-shared" title={notSharedTitle(file)}>{m.library_not_shared()}</span>
                   {:else if !file.hash && hashingIdle}
                     <span class="hashing-label" title={m.library_hash_unread_title()}>{m.library_hash_unread()}</span>
                   {:else if !file.hash}
@@ -1166,12 +1173,6 @@
   }
   .row-missing .cell-name :global(.file-type-icon) {
     opacity: 0.55;
-  }
-  .name-match {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: inherit;
-    border-radius: 2px;
-    padding: 0 1px;
   }
   .row-missing :global(td:not(.cell-name)) {
     opacity: 0.55;

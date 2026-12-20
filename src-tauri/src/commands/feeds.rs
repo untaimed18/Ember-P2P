@@ -1547,7 +1547,8 @@ fn tombstone_of(feed: &OwnFeed, now: i64, now_ms: u64) -> Option<DeletedFeed> {
 /// withdrawn from it by the service's tick, daily until its listing lapses.
 #[ember_macros::command]
 pub async fn delete_feed(app: crate::host::AppHandle, state: crate::host::State<'_, AppState>, salt: String) -> Result<(), String> {
-    let salt = hex::encode(hex_salt(&salt)?);
+    let salt_bytes = hex_salt(&salt)?;
+    let salt = hex::encode(salt_bytes);
     let _publishing = publish_lock().lock().await;
     let dir = feeds_dir(&app);
     let db = state.db.clone();
@@ -1569,6 +1570,8 @@ pub async fn delete_feed(app: crate::host::AppHandle, state: crate::host::State<
     )
     .await?;
     republish_retry().lock().remove(&salt);
+    follower_counts().lock().remove(&salt);
+    listing_share_sent().lock().remove(&salt_bytes);
     withdraw_lists(&state, released).await;
     refresh_served_files(&state).await;
     let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "salt": salt }));
@@ -3071,6 +3074,7 @@ pub async fn unfollow_feed(
     too_large().lock().remove(&key);
     needs_newer().lock().remove(&key);
     listing_fallbacks().lock().remove(&key);
+    auto_retry_last().lock().remove(&key);
     // Its last reach of the publisher, which would hold a follow again off
     // reaching it for the rest of the cooldown.
     reaching().lock().1.remove(&key);
@@ -4015,6 +4019,8 @@ fn list_transfer(id: &str, feed: &FollowedFeed, list_hash: &[u8; 16]) -> Transfe
         up_peer_part_status: None,
         ember_verified: false,
         friends_only: false,
+        browsable: None,
+        friend_hash: None,
     }
 }
 
@@ -4535,12 +4541,17 @@ const AUTO_RETRY_SECS: i64 = 10 * 60;
 /// to take and has not started, at most every [`AUTO_RETRY_SECS`]. A feed
 /// turned on before the window was kept starts it now, rather than taking
 /// every file it was ever listed.
+fn auto_retry_last() -> &'static parking_lot::Mutex<HashMap<(String, String), i64>> {
+    static LAST: std::sync::OnceLock<parking_lot::Mutex<HashMap<(String, String), i64>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
 async fn retry_auto_downloads(app: &crate::host::AppHandle, state: &AppState, followed: &[FollowedFeed], now: i64) {
-    static LAST: std::sync::OnceLock<parking_lot::Mutex<HashMap<(String, String), i64>>> = std::sync::OnceLock::new();
     for feed in followed.iter().filter(|feed| feed.auto_download && !feed.deleted) {
         let key = (feed.publisher.clone(), feed.salt.clone());
         {
-            let mut last = LAST.get_or_init(Default::default).lock();
+            let mut last = auto_retry_last().lock();
             if last.get(&key).is_some_and(|at| !elapsed(now, *at, AUTO_RETRY_SECS)) {
                 continue;
             }

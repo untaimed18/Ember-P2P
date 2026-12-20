@@ -322,6 +322,14 @@ pub struct Transfer {
     /// friends-only once complete. Only ever set, never cleared.
     #[serde(default)]
     pub friends_only: bool,
+    /// Uploads only: whether the peer's Hello lets others view its shared
+    /// files (or `Some(false)` after a refusal). `None` for downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
+    /// Uploads only: verified mutual friend's Ember hash (32-char hex), so
+    /// clicking Browse routes through Ember's friend-browse protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_hash: Option<String>,
 }
 
 fn default_priority() -> String {
@@ -414,6 +422,16 @@ pub struct SourceInfo {
     /// `client_software` free to mean only what the peer's Hello said.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placeholder: bool,
+    /// Whether the peer lets others view its shared files (eMule's "View
+    /// Files"), from the MISCOPTIONS1 tag of its Hello. `None` until we have
+    /// handshaken with it, or when its client sends no such tag. `Some(true)`
+    /// is still only a maybe: eMule cannot say "friends only" in this flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
+    /// Verified mutual friend's Ember hash (32-char hex) when this source is
+    /// already a mutual friend, so Browse routes through Ember's friend browse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_hash: Option<String>,
 }
 
 /// Where a source was first learned from — eMule's `CUpDownClient::m_nSourceFrom`
@@ -1556,6 +1574,13 @@ pub enum NetworkStatus {
     Disconnected,
 }
 
+/// `AppSettings::download_category_sharing`: a category's finished downloads
+/// are offered to mutual friends only.
+pub const CATEGORY_SHARING_FRIENDS: &str = "friends";
+/// `AppSettings::download_category_sharing`: a category's finished downloads
+/// are not shared.
+pub const CATEGORY_SHARING_OFF: &str = "off";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // Do not use `deny_unknown_fields`: a config.json written by a newer Ember
 // build (extra keys) must still load on downgrade. Unknown keys are kept in
@@ -1683,6 +1708,13 @@ pub struct AppSettings {
     /// `storage::category_folders`.
     #[serde(default)]
     pub download_category_folders: std::collections::BTreeMap<String, String>,
+    /// How each category's downloads are shared once they finish:
+    /// [`CATEGORY_SHARING_FRIENDS`] for mutual friends only,
+    /// [`CATEGORY_SHARING_OFF`] for not at all. A category not listed is
+    /// shared as `share_completed_downloads` says. Read when a download
+    /// finishes, like the folders.
+    #[serde(default)]
+    pub download_category_sharing: std::collections::BTreeMap<String, String>,
     /// Block private/LAN/CGNAT IPs across KAD contact admission, outbound
     /// dials, UDP ingest, and (when filter-incoming is on) inbound TCP.
     /// Bogus/unroutable space is always rejected regardless of this toggle.
@@ -1743,6 +1775,12 @@ pub struct AppSettings {
     /// Automatically remove completed downloads from the list
     #[serde(default)]
     pub remove_finished_downloads: bool,
+    /// Share each download as it finishes, as eMule does. Off, a finished
+    /// download stays unshared until shared from the Library or Transfers.
+    /// Parts of a download still running are shared either way: that is how
+    /// an eD2K swarm spreads a file.
+    #[serde(default = "default_true")]
+    pub share_completed_downloads: bool,
     /// Save each download as `[Ember-P2P] <name>` when it completes.
     #[serde(default)]
     pub tag_completed_downloads: bool,
@@ -2537,6 +2575,13 @@ pub struct UploadQueueClient {
     /// ISO 3166-1 alpha-2 country code, geoip-resolved from `peer_ip`.
     pub country_code: Option<String>,
     pub is_friend: bool,
+    /// Verified Ember hash of a friend row (32-char hex), so Browse can route
+    /// mutual friends through Ember's friend-browse protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_hash: Option<String>,
+    /// Whether this peer's Hello lets others view its shared files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
     /// Raw eMule version byte (Hello CT_EMULE_VERSION). Surfaces in the UI
     /// as a tooltip / column for diagnosing legacy-client penalties.
     pub emule_version: u8,
@@ -2678,6 +2723,13 @@ pub struct KnownClient {
     /// Clients can show a readable name even with no transfer history.
     #[serde(default)]
     pub nickname: String,
+    /// Whether this peer's Hello this session lets others view its shared files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
+    /// Listening TCP port this peer advertised in its Hello this session, when
+    /// known (`clients.met` only stores the IP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
 }
 
 /// Auto: as many upload slots as the upload rate can feed, by eMule's rule.
@@ -3246,6 +3298,7 @@ impl Default for AppSettings {
             web_services: default_web_services(),
             download_categories: Vec::new(),
             download_category_folders: std::collections::BTreeMap::new(),
+            download_category_sharing: std::collections::BTreeMap::new(),
             block_private_ips: true,
             filter_servers_by_ip: true,
             add_servers_from_server: true,
@@ -3265,6 +3318,7 @@ impl Default for AppSettings {
             add_downloads_paused: false,
             open_transfers_on_download: false,
             remove_finished_downloads: false,
+            share_completed_downloads: true,
             tag_completed_downloads: false,
             preview_priority_all: false,
             web_sources_enabled: true,

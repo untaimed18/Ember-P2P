@@ -677,6 +677,11 @@ function finishedDownloadRow(
   // Claimed only once the row is one we would actually announce, so an event
   // that arrives before the row exists does not burn the id.
   announcedTerminal.add(id);
+  while (announcedTerminal.size > 500) {
+    const oldest = announcedTerminal.values().next().value;
+    if (oldest === undefined) break;
+    announcedTerminal.delete(oldest);
+  }
   return row;
 }
 
@@ -959,7 +964,7 @@ export async function initTransferStore() {
       if (speed !== null) effectiveUploadSpeed.set(speed);
     });
   } catch (e) {
-    initialized = false;
+    if (myEpoch === storeEpoch) initialized = false;
     // Registration is sequential, so a failure part-way through leaves the
     // earlier subscriptions live. Dropping the handles here leaked them: the
     // handlers stayed attached to a store the caller is about to treat as

@@ -135,7 +135,10 @@ pub async fn open_chat_window(
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
         // Ember handles Ctrl+/Ctrl−/Ctrl+0 itself (`interfaceScale.ts`), so the
         // size they set is the one it remembers.
-        .zoom_hotkeys_enabled(false);
+        .zoom_hotkeys_enabled(false)
+        // WebView2 otherwise offers past entries under text boxes, even ones
+        // marked autocomplete="off".
+        .general_autofill_enabled(false);
     builder = match restore {
         Some(b) => builder.inner_size(b.width, b.height).position(b.x, b.y),
         None => builder.inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT).center(),
@@ -208,6 +211,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "add_ip_filter_range",
     "add_room_library_folder_path",
     "add_server",
+    "apply_category_sharing",
     "ban_peer",
     "batch_unshare",
     "browse_room_library",
@@ -226,13 +230,16 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "export_backup",
     "fetch_room_library_file",
     "follow_feed",
+    "forget_file_category",
     "forget_not_spam",
     "get_download_history_entries",
+    "get_file_categories",
     "get_learned_spam",
     "get_network_binding",
     "get_room_library",
     "import_backup",
     "kad_bootstrap_url",
+    "library_shared_states",
     "list_network_interfaces",
     "list_room_library_members",
     "mark_not_spam",

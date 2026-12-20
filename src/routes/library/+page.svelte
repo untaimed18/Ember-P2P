@@ -31,6 +31,8 @@
     setFolderPriority,
     getFileMediaMetadata,
     moveFilesToCategory,
+    getFileCategories,
+    applyCategorySharing,
     renameLibraryFile,
     tagLibraryFiles,
     restoreLibraryFileNames,
@@ -40,15 +42,14 @@
     type SharedFolderPick,
     type TagReport,
   } from '$lib/api/sharing';
-  import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel } from '$lib/downloadCategories';
+  import { BUILTIN_DOWNLOAD_CATEGORIES, UNCATEGORIZED_FILTER, downloadCategoryLabel, inCategoryFilter } from '$lib/downloadCategories';
   import {
     addUserCategory,
-    countDownloadCategories,
     isCategoryTaken,
     removeUserCategory,
     setCategoryFolder,
+    setCategorySharing,
   } from '$lib/categorySettings';
-  import { transfers } from '$lib/stores/transfers';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
   import {
     categoriesWithFolder,
@@ -87,7 +88,7 @@
   } from '$lib/utils';
   import type { FileInfo, MediaMetadata } from '$lib/types';
   import { onMount, tick, untrack } from 'svelte';
-  import { fade, fly, scale } from 'svelte/transition';
+  import { fade, fly, scale, slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
 
   import { listen } from '@tauri-apps/api/event';
@@ -99,6 +100,8 @@
   import ToggleSwitch from '$lib/components/ToggleSwitch.svelte';
   import ShareFolderBrowser from '$lib/components/ShareFolderBrowser.svelte';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
+  import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import {
     FILE_TYPE_FILTERS,
     extensionFromPath,
@@ -121,8 +124,8 @@
   import { isServer } from '$lib/runtime';
   import { saveToThisComputer } from '$lib/runtime/web/files';
   import { binIsRecycleBin } from '$lib/platform';
-  import { inertBackground, inertDuringOutro, trapTabKey } from '$lib/a11y';
-  import { ctxMenuPosition, ctxSubmenuPlacement } from '$lib/actions/ctxMenu';
+  import { inertBackground, inertDuringOutro, menuKeydown, trapTabKey } from '$lib/a11y';
+  import { ctxMenuPosition, ctxSubmenuPlacement, resolveSubmenuPlacement } from '$lib/actions/ctxMenu';
   import { hoverSubmenus } from '$lib/hoverSubmenus';
   import { appSettings } from '$lib/stores/settings';
   import { openWebService } from '$lib/api/settings';
@@ -168,6 +171,11 @@
   let treeFiles: LibraryRow[] = $state.raw([]);
   let aggregateStats = $state<TransferStats | null>(null);
   let scanning = $state(false);
+  /** Hashing may still be running though nothing on the page says so: one
+   *  folder pass reported done while another may still be going, or the
+   *  scan-status poll gave up after repeated failures. Rows waiting for a hash
+   *  are not called unreadable until a poll says no pass is in flight. */
+  let hashingUnconfirmed = $state(false);
   /** `[done, total]` while the background digest pass is running. Not part of
    *  `scanning`: every file it touches is already shared and searchable, so the
    *  Library is complete whether or not this is going. It is shown only so that
@@ -359,7 +367,8 @@
   }
 
   // --- Web sources of a file, for the links copied from the Library ---
-  const WEB_SOURCES_CLOSED = { open: false, hash: '', name: '', value: '', error: null as string | null, busy: false, loading: false };
+  /** `loaded`: the list as it was read, so Save waits for a change to it. */
+  const WEB_SOURCES_CLOSED = { open: false, hash: '', name: '', value: '', loaded: '', error: null as string | null, busy: false, loading: false };
   let webSourcesDialog = $state({ ...WEB_SOURCES_CLOSED });
   let webSourcesOverlayEl: HTMLDivElement | undefined = $state(undefined);
   let webSourcesModalEl: HTMLDivElement | undefined = $state(undefined);
@@ -385,6 +394,7 @@
       const urls = await getLibraryWebSources(hash);
       if (!webSourcesDialog.open || webSourcesDialog.hash !== hash) return;
       webSourcesDialog.value = urls.join('\n');
+      webSourcesDialog.loaded = webSourcesDialog.value;
     } catch (e: unknown) {
       if (webSourcesDialog.hash === hash) webSourcesDialog.error = toErr(e);
     } finally {
@@ -419,6 +429,9 @@
         // and any past the cap with them, so a second save cannot drop those
         // without a word.
         webSourcesDialog.value = [...result.saved, ...result.refused, ...result.over_limit].join('\n');
+        // What is stored now, so Save compares against that rather than the
+        // list as it was opened.
+        webSourcesDialog.loaded = result.saved.join('\n');
         const refused = m.library_web_sources_refused({ count: formatNumber(result.refused.length) });
         webSourcesDialog.error = result.over_limit.length > 0
           ? `${refused}. ${m.library_web_sources_over_limit({ count: formatNumber(result.over_limit.length) })}`
@@ -597,8 +610,11 @@
     const timer = setTimeout(() => (collectionQuery = q), 150);
     return () => clearTimeout(timer);
   });
-  let collectionNamesLower = $derived(hashedLibraryFiles.map((f) => f.name.toLowerCase()));
+  let collectionNamesLower = $derived(
+    createCollectionOpen ? hashedLibraryFiles.map((f) => f.name.toLowerCase()) : [],
+  );
   let collectionFilteredFiles = $derived.by(() => {
+    if (!createCollectionOpen) return [];
     const q = collectionQuery.trim().toLowerCase();
     if (!q) return hashedLibraryFiles;
     return hashedLibraryFiles.filter((_, i) => collectionNamesLower[i].includes(q));
@@ -1146,13 +1162,35 @@
     else refreshDebounce.schedule(IDLE_REFRESH_DEBOUNCE_MS, IDLE_REFRESH_MAX_WAIT_MS);
   }
 
+  /** Bumped only when an upload counter tick transitions a file from
+   *  "never requested" to requested, so `neverRequestedCount` does not rescan
+   *  every file on ordinary byte-progress ticks. */
+  let neverRequestedBump = $state(0);
+
   /** Upload counters arrive on their own event so they can be patched into the
    *  affected rows without the full re-read `refresh()` does. The header total
    *  is advanced by the same growth until the next refresh re-reads it. */
   function applyUploadStats(stats: SharedFileStats[]) {
+    let anyLeftNeverRequested = false;
+    if (stats.length > 0 && files.length > 0) {
+      const byHash = new Set(
+        stats
+          .filter((s) => s.requests > 0 || s.alltime_requests > 0)
+          .map((s) => s.hash.toLowerCase()),
+      );
+      if (byHash.size > 0) {
+        for (const f of files) {
+          if (f.hash && byHash.has(f.hash.toLowerCase()) && neverRequested(f)) {
+            anyLeftNeverRequested = true;
+            break;
+          }
+        }
+      }
+    }
     const applied = applySharedFileStats(files, stats);
     if (!applied.changed) return;
     files = applied.rows;
+    if (anyLeftNeverRequested) neverRequestedBump += 1;
     if (applied.uploadedDelta > 0 && aggregateStats) {
       aggregateStats = {
         ...aggregateStats,
@@ -1201,6 +1239,8 @@
       // null and [] it read as "0 B uploaded" and hid every Re-approve button.
       getStatistics().catch(() => undefined),
       getUnapprovedSharedFolders().catch(() => undefined),
+      // Like the two above: a failure keeps the categories shown.
+      getFileCategories().catch(() => undefined),
     ]);
     // The watchdog must not discard the in-flight result. A large library can
     // take longer than 5s, and racing Promise.race used to drop that payload
@@ -1216,9 +1256,13 @@
       }
     }, 5000);
     try {
-      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved] = await work;
+      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories] = await work;
       if (!mounted || gen !== loadGen) return;
       folders = newFolders;
+      if (newFileCategories && !sameFileCategories(fileCategories, newFileCategories)) {
+        fileCategories = newFileCategories;
+      }
+      if (newFileCategories) fileCategoriesKnown = true;
       if (newUnapproved !== undefined) unapprovedFolders = newUnapproved;
       if (!stoppedByUser) scanning = isScanning;
       // Unshared files stay listed, as Not shared, so they can be shared again
@@ -1454,6 +1498,93 @@
     return f.hash ? downloadsSubdirOf(f.path, downloadFolder, IS_WINDOWS) : null;
   }
 
+  /** The category each finished file was filed under, by lowercase hash, as
+   *  the backend keeps it after the transfer list forgets the download. */
+  let fileCategories = $state<Record<string, string>>({});
+
+  function sameFileCategories(a: Record<string, string>, b: Record<string, string>): boolean {
+    const keys = Object.keys(a);
+    if (keys.length !== Object.keys(b).length) return false;
+    return keys.every((key) => a[key] === b[key]);
+  }
+
+  /** A file's category, cached per hash and path: the rows are re-sent on
+   *  every upload tick, and the folder fallback parses the path. Rebuilt
+   *  whenever what it is worked out from changes. */
+  let categoryCache = $derived.by(() => {
+    void fileCategories; void categoryFolders; void downloadFolder;
+    return new Map<string, string>();
+  });
+
+  /** The category a file was filed under; for one finished before categories
+   *  were kept, the one whose folder it is in, when only one has that
+   *  folder. Empty for none. */
+  function fileCategoryOf(f: FileInfo): string {
+    const key = `${f.hash}\0${f.path}`;
+    const cached = categoryCache.get(key);
+    if (cached !== undefined) return cached;
+    // '' is a file taken out of every category: no folder files it again.
+    const recorded = f.hash ? fileCategories[f.hash.toLowerCase()] : undefined;
+    let category = recorded ?? '';
+    if (recorded === undefined) {
+      const subdir = categorySubdirOfFile(f);
+      if (subdir && subdir.length > 0) {
+        const owners = categoriesWithFolder(subdir, categoryFolders, IS_WINDOWS);
+        if (owners.length === 1) category = owners[0];
+      }
+    }
+    categoryCache.set(key, category);
+    return category;
+  }
+
+  function fileCategoryLabel(f: FileInfo): string {
+    const category = fileCategoryOf(f);
+    return category ? downloadCategoryLabel(category) : '';
+  }
+
+  /** Why an unshared file is not shared, as far as the settings tell: a
+   *  finished download kept back by "Share completed downloads" or by its
+   *  category, or else one the user stopped sharing. */
+  function notSharedReason(f: FileInfo): string {
+    const inDownloads = categorySubdirOfFile(f) !== null;
+    if (inDownloads && $appSettings?.share_completed_downloads === false) {
+      return m.library_not_shared_completed_off();
+    }
+    const category = fileCategoryOf(f);
+    if (category && $appSettings?.download_category_sharing?.[category] === 'off') {
+      return m.library_not_shared_category_off({ category: downloadCategoryLabel(category) });
+    }
+    return m.library_not_shared_title();
+  }
+
+  /** The Category filter's choices: the built-in categories, the user's own,
+   *  then any other a file still carries. */
+  let categoryFilterOptions = $derived.by(() => {
+    const out: string[] = [...BUILTIN_DOWNLOAD_CATEGORIES, ...($appSettings?.download_categories ?? [])];
+    const seen = new Set(out);
+    const others = new Set<string>();
+    for (const category of Object.values(fileCategories)) {
+      if (category && !seen.has(category)) others.add(category);
+    }
+    return [...out, ...[...others].sort(compareFileNames)];
+  });
+  /** '' for every file, [`UNCATEGORIZED_FILTER`] for those with none. */
+  let categoryFilter = $state('');
+  /** The saved filter only applies while it is still a choice, so a category
+   *  deleted since cannot leave the list blank with nothing to pick. */
+  let activeCategoryFilter = $derived(
+    categoryFilter === UNCATEGORIZED_FILTER || categoryFilterOptions.includes(categoryFilter) ? categoryFilter : '',
+  );
+  /** The files' categories have been read at least once, so a category none
+   *  of the lists carries is truly gone rather than not loaded yet. */
+  let fileCategoriesKnown = $state(false);
+  // Forgotten once that is certain: kept, it left the dropdown on no option
+  // with no Clear filters, and came back if a category of that name was made.
+  $effect(() => {
+    if (!fileCategoriesKnown || !$appSettings || !categoryFilter) return;
+    if (activeCategoryFilter === '') categoryFilter = '';
+  });
+
   /** The files a category picked for `f` applies to: the checked selection
    *  when `f` is in it, as for the other bulk actions, less those no
    *  category can move. */
@@ -1503,6 +1634,7 @@
     bulkBusy = true;
     movedAway = new Map(targets.filter((t) => !!t.hash).map((t) => [t.path, t.hash]));
     const folder = categoryDestinationLabel(categorySubdir(category, categoryFolders));
+    const filedAlready = targets.every((t) => fileCategoryOf(t) === (category === 'None' ? '' : category));
     try {
       const report = { moved: 0, unchanged: 0, recategorized: 0, failed: [] as string[], warning: null as string | null };
       for (let i = 0; i < targets.length; i += MAX_CATEGORY_MOVE_BATCH) {
@@ -1532,10 +1664,11 @@
                 other: () => m.library_moved_count_other({ count: formatNumber(report.moved), folder }),
               }),
         );
-      } else if (report.failed.length === 0 && report.recategorized > 0) {
-        toastSuccess(m.library_category_set_in_place({ category: downloadCategoryLabel(category), folder }));
-      } else if (report.failed.length === 0) {
+      } else if (report.failed.length === 0 && filedAlready) {
         toastInfo(m.library_move_already_there({ folder }));
+      } else if (report.failed.length === 0) {
+        // The Library files a file that stays put under the category too.
+        toastSuccess(m.library_category_set_in_place({ category: downloadCategoryLabel(category), folder }));
       }
       if (report.failed.length === 1) {
         toastError(translateError(report.failed[0], m.transfers_operation_failed()));
@@ -1546,6 +1679,19 @@
         }));
       }
       if (report.warning) toastWarning(translateError(report.warning, m.transfers_operation_failed()));
+      // Moving files does not change how they are shared; say so when the
+      // destination would have shared them differently.
+      if (report.moved + report.unchanged > 0 && category !== 'None') {
+        const choice = $appSettings?.share_completed_downloads === false
+          ? 'off'
+          : $appSettings?.download_category_sharing?.[category];
+        const label = downloadCategoryLabel(category);
+        if (choice === 'off' && targets.some((t) => t.shared)) {
+          toastInfo(m.library_move_sharing_kept_off({ category: label }));
+        } else if (choice === 'friends' && targets.some((t) => t.shared && !t.friends_only)) {
+          toastInfo(m.library_move_sharing_kept_friends({ category: label }));
+        }
+      }
     } catch (e: unknown) {
       toastError(toErr(e));
     } finally {
@@ -1557,7 +1703,17 @@
 
   let categoriesOpen = $state(false);
   let userCategories = $derived($appSettings?.download_categories ?? []);
-  let categoryCounts = $derived(countDownloadCategories($transfers));
+  /** Library files under each category, as the Category column files them:
+   *  what Apply in the dialog works on. Only while it is open. */
+  let categoryCounts = $derived.by(() => {
+    const out: Record<string, number> = {};
+    if (!categoriesOpen) return out;
+    for (const f of files) {
+      const category = fileCategoryOf(f);
+      if (category) out[category] = (out[category] ?? 0) + 1;
+    }
+    return out;
+  });
 
   async function addCategory(name: string, ownFolder: boolean) {
     const { folderError } = await addUserCategory(name, ownFolder);
@@ -1976,13 +2132,10 @@
     }
   }
 
-  // --- Filtering ---
-  // Combine all five predicates into a single pass. The previous chain
-  // allocated a new intermediate array for each active filter (so up to 5
-  // mid-sized copies on every keystroke-triggered re-derive with ~50k
-  // files in the library). Collapsing to one `.filter` also lets the JIT
-  // fuse the hot path and cuts one dependency read per skipped row.
-  let filteredFiles = $derived.by(() => {
+  // Structural filter indices computed over `treeFiles` (not `files`), so
+  // `shared-file-stats` upload counter ticks never re-run string/path/scope
+  // predicates over tens of thousands of rows when `!showNeverRequestedOnly`.
+  let structuralFilteredIndices = $derived.by((): number[] | null => {
     const q = debouncedQuery.trim().toLowerCase();
     const hasFolder = !!filterFolder;
     const folder = filterFolder;
@@ -1992,24 +2145,45 @@
     const missOnly = showMissingOnly;
     const scope = shareScopeFilter;
     const hasScope = scope !== 'all';
-    const neverOnly = showNeverRequestedOnly;
     const hasSize = sizeFilter !== 'any';
     const [minSize, maxSize] = SIZE_FILTERS[sizeFilter];
-    if (!hasFolder && !hasQuery && !hasType && !dupOnly && !missOnly && !hasScope && !neverOnly && !hasSize) return files;
-    // Normalized once per pass rather than once per row: `isPathInFolder`
-    // re-derived it from `folder` on every call.
+    const category = activeCategoryFilter;
+    const hasCategory = category !== '';
+    if (!hasFolder && !hasQuery && !hasType && !dupOnly && !missOnly && !hasScope && !hasSize && !hasCategory) {
+      return null;
+    }
     const normalizedFolder = hasFolder ? normalizePathForMatch(folder!) : '';
-    return files.filter((f) => {
-      if (hasFolder && !rowInFolder(f, normalizedFolder)) return false;
-      if (hasQuery && !f.matchName.includes(q)) return false;
-      if (hasType && f.matchType !== typeFilter) return false;
-      if (hasSize && (f.size < minSize || f.size >= maxSize)) return false;
-      if (dupOnly && (!f.hash || !duplicateHashes.has(f.hash))) return false;
-      if (missOnly && !missingPathSet.has(f.path)) return false;
-      if (hasScope && shareScopeOf(f) !== scope) return false;
-      if (neverOnly && !neverRequested(f)) return false;
-      return true;
-    });
+    const out: number[] = [];
+    for (let i = 0; i < treeFiles.length; i++) {
+      const f = treeFiles[i];
+      if (hasFolder && !rowInFolder(f, normalizedFolder)) continue;
+      if (hasQuery && !f.matchName.includes(q)) continue;
+      if (hasType && f.matchType !== typeFilter) continue;
+      if (hasSize && (f.size < minSize || f.size >= maxSize)) continue;
+      if (dupOnly && (!f.hash || !duplicateHashes.has(f.hash))) continue;
+      if (missOnly && !missingPathSet.has(f.path)) continue;
+      if (hasScope && shareScopeOf(f) !== scope) continue;
+      if (hasCategory && !inCategoryFilter(fileCategoryOf(f), category)) continue;
+      out.push(i);
+    }
+    return out;
+  });
+
+  let filteredFiles = $derived.by(() => {
+    const indices = structuralFilteredIndices;
+    if (!showNeverRequestedOnly) {
+      if (indices === null) return files;
+      const out: LibraryRow[] = new Array(indices.length);
+      for (let i = 0; i < indices.length; i++) out[i] = files[indices[i]];
+      return out;
+    }
+    if (indices === null) return files.filter(neverRequested);
+    const out: LibraryRow[] = [];
+    for (const idx of indices) {
+      const row = files[idx];
+      if (row && neverRequested(row)) out.push(row);
+    }
+    return out;
   });
 
   let libraryTotalSize = $derived.by(() => {
@@ -2035,9 +2209,22 @@
   }
 
   let neverRequestedCount = $derived.by(() => {
+    void treeFiles;
+    void neverRequestedBump;
+    const rows = untrack(() => files);
     let n = 0;
-    for (const f of files) if (neverRequested(f)) n++;
+    for (const f of rows) if (neverRequested(f)) n++;
     return n;
+  });
+
+  /** Files per category, '' for none, for the labels in the Category filter. */
+  let libraryCategoryCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const f of treeFiles) {
+      const category = fileCategoryOf(f);
+      counts.set(category, (counts.get(category) ?? 0) + 1);
+    }
+    return counts;
   });
 
   /** Counts per sharing state, for the labels in the sharing-state filter. */
@@ -2060,7 +2247,7 @@
     });
   });
 
-  let hasActiveLibraryFilters = $derived(!!filterFolder || !!searchQuery.trim() || typeFilter !== 'All' || sizeFilter !== 'any' || showDuplicatesOnly || showMissingOnly || showNeverRequestedOnly || shareScopeFilter !== 'all');
+  let hasActiveLibraryFilters = $derived(!!filterFolder || !!searchQuery.trim() || typeFilter !== 'All' || sizeFilter !== 'any' || showDuplicatesOnly || showMissingOnly || showNeverRequestedOnly || shareScopeFilter !== 'all' || activeCategoryFilter !== '');
   let libraryHashedCount = $derived.by(() => {
     let hashed = 0;
     for (const f of treeFiles) if (f.hash) hashed++;
@@ -2077,6 +2264,7 @@
     searchQuery = '';
     typeFilter = 'All';
     sizeFilter = 'any';
+    categoryFilter = '';
     showDuplicatesOnly = false;
     showMissingOnly = false;
     showNeverRequestedOnly = false;
@@ -2334,7 +2522,9 @@
     }
   }
 
-  async function bulkShare() {
+  /** Share the checked files that are not shared; `friendsOnly` restricts
+   *  each batch first, so none is offered to everyone on the way. */
+  async function bulkShare(friendsOnly = false) {
     if (bulkBusy) return;
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash && !f.shared);
@@ -2346,12 +2536,26 @@
     }
     bulkBusy = true;
     try {
-      const count = await runBulkBatches(targets, shareLibraryFiles);
-      toastSuccess(plural(count, {
-        one: () => m.library_shared_one({ count: formatNumber(count) }),
-        oneShowsCount: true,
-        other: () => m.library_shared_other({ count: formatNumber(count) }),
-      }));
+      const count = await runBulkBatches(targets, friendsOnly
+        ? async (paths) => {
+            await setFilesFriendsOnly(paths, true);
+            return shareLibraryFiles(paths);
+          }
+        : async (paths) => {
+            await setFilesFriendsOnly(paths, false);
+            return shareLibraryFiles(paths);
+          });
+      toastSuccess(friendsOnly
+        ? plural(count, {
+            one: () => m.library_shared_friends_one({ count: formatNumber(count) }),
+            oneShowsCount: true,
+            other: () => m.library_shared_friends_other({ count: formatNumber(count) }),
+          })
+        : plural(count, {
+            one: () => m.library_shared_one({ count: formatNumber(count) }),
+            oneShowsCount: true,
+            other: () => m.library_shared_other({ count: formatNumber(count) }),
+          }));
     } catch (e: unknown) { toastError(toErr(e)); }
     finally {
       await refresh();
@@ -2487,7 +2691,7 @@
       }
       bulkProgress = null;
       if (selectedPath && deletedPaths.has(selectedPath)) {
-        selectedPath = null;
+        selectedPath = neighbourOutside(selectedPath, deletedPaths);
       }
       // Files that failed, or were never tried after a "Keep file", stay
       // checked so a retry does not mean selecting them all again.
@@ -2729,7 +2933,16 @@
   }
 
   // --- Sorting ---
-  type SortField = 'name' | 'size' | 'extension' | 'priority' | 'hash' | 'requests' | 'accepted' | 'bytes_transferred' | 'folder' | 'complete_sources' | 'modified_at';
+  type SortField = 'name' | 'size' | 'extension' | 'category' | 'priority' | 'hash' | 'requests' | 'accepted' | 'bytes_transferred' | 'folder' | 'complete_sources' | 'modified_at' | 'shared';
+
+  /** The Published column's order: not shared, still hashing, friends only,
+   *  then by how many networks the file has reached. */
+  function sharedRank(f: FileInfo): number {
+    if (!f.shared) return 0;
+    if (!f.hash) return 1;
+    if (f.friends_only) return 2;
+    return 3 + (f.shared_kad ? 1 : 0) + (f.shared_ed2k ? 1 : 0) + (f.shared_ember ? 1 : 0);
+  }
   let sortField: SortField = $state('name');
   let sortAsc = $state(true);
 
@@ -2768,6 +2981,10 @@
         return (f) => f.name;
       case 'extension':
         return (f) => `${f.matchType}\0${f.extension}\0${f.name}`;
+      case 'category':
+        return (f) => `${fileCategoryOf(f)}\0${f.name}`;
+      case 'shared':
+        return (f) => `${sharedRank(f)}\0${f.name}`;
       default: {
         const key = field;
         return (f) => `${f[key]}\0${f.name}`;
@@ -2793,12 +3010,25 @@
       }
       return label;
     };
+    // By the name shown, files with none last.
+    const categoryLabels = new Map<string, string>();
+    const categorySortKey = (f: LibraryRow): string => {
+      const category = fileCategoryOf(f);
+      if (!category) return '\uFFFF';
+      let label = categoryLabels.get(category);
+      if (label === undefined) {
+        label = downloadCategoryLabel(category);
+        categoryLabels.set(category, label);
+      }
+      return label;
+    };
     const compare = (a: LibraryRow, b: LibraryRow): number => {
       let cmp = 0;
       switch (field) {
         case 'name': cmp = compareFileNames(a.name, b.name); break;
         case 'size': cmp = a.size - b.size; break;
         case 'extension': cmp = compareFileNames(typeSortKey(a), typeSortKey(b)) || compareFileNames(a.extension, b.extension); break;
+        case 'category': cmp = compareFileNames(categorySortKey(a), categorySortKey(b)); break;
         case 'priority': cmp = (priorityOrder[a.priority] ?? 2) - (priorityOrder[b.priority] ?? 2); break;
         case 'hash': cmp = compareFileNames(a.hash, b.hash); break;
         case 'requests': cmp = compareAllTime(a.requests, a.alltime_requests, b.requests, b.alltime_requests); break;
@@ -2807,6 +3037,7 @@
         case 'folder': cmp = compareFileNames(a.folder, b.folder); break;
         case 'complete_sources': cmp = a.complete_sources - b.complete_sources; break;
         case 'modified_at': cmp = (a.modified_at || 0) - (b.modified_at || 0); break;
+        case 'shared': cmp = sharedRank(a) - sharedRank(b); break;
       }
       // Stable, deterministic ordering for ties: fall back to the file name
       // (and then the full path, which is unique) so equal sizes/priorities/
@@ -2887,6 +3118,7 @@
   }
 
   let topFiles = $derived.by(() => {
+    if (!topPanelOpen) return [];
     const bestByHash = new Map<string, FileInfo>();
     for (const file of files) {
       if (topValueFor(file) <= 0) continue;
@@ -3120,10 +3352,13 @@
    * `relatedSearchSupported`.
    */
   let relatedSearchReady = $derived($serverStatus === 'connected' && $relatedSearchSupported !== false);
+  let kadConnected = $derived($networkStats.status === 'connected');
+  let serverConnected = $derived($serverStatus === 'connected');
+  let emberReady = $derived(($networkStats.ember_dht_verified_contacts ?? 0) > 0);
   let publishNetworks = $derived({
-    kad: $networkStats.status === 'connected',
-    server: $serverStatus === 'connected',
-    ember: ($networkStats.ember_dht_verified_contacts ?? 0) > 0,
+    kad: kadConnected,
+    server: serverConnected,
+    ember: emberReady,
   });
   let ctxPrioritySub = $state(false);
   let ctxCopySub = $state(false);
@@ -3351,7 +3586,104 @@
     }
     return false;
   }
-  function onDocClick() { if (mounted) closeCtx(); }
+  let headerMenuReflow: (() => void) | null = null;
+  let headerMenuReflowOwner: HTMLDetailsElement | null = null;
+
+  function clearHeaderMenuReflow() {
+    if (headerMenuReflow) {
+      window.removeEventListener('resize', headerMenuReflow);
+      headerMenuReflow = null;
+      headerMenuReflowOwner = null;
+    }
+  }
+
+  function closeHeaderMenus(except?: HTMLDetailsElement | null) {
+    if (typeof document === 'undefined') return;
+    for (const el of document.querySelectorAll<HTMLDetailsElement>('.header-menu[open]')) {
+      if (el !== except) el.open = false;
+    }
+  }
+
+  function placeHeaderMenu(menuDetails: HTMLDetailsElement) {
+    const panel = menuDetails.querySelector<HTMLElement>('.header-menu-panel');
+    const trigger = menuDetails.querySelector('summary');
+    if (!menuDetails.open || !panel || !trigger) return;
+    panel.style.maxHeight = '';
+    panel.style.overflowY = '';
+    const rect = trigger.getBoundingClientRect();
+    const gap = 4;
+    const margin = 8;
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
+    const placement = resolveSubmenuPlacement(
+      { top: rect.bottom + gap, bottom: rect.top - gap, left: rect.left, right: rect.right },
+      { width, height },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+    const shown = placement.maxHeight ?? height;
+    if (placement.maxHeight !== null) {
+      panel.style.maxHeight = `${placement.maxHeight}px`;
+      panel.style.overflowY = 'auto';
+    }
+    panel.style.top = `${placement.flipUp ? rect.top - gap - shown : rect.bottom + gap}px`;
+    panel.style.left = `${Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin))}px`;
+  }
+
+  function onHeaderMenuToggle(e: Event & { currentTarget: HTMLDetailsElement }) {
+    const menuDetails = e.currentTarget;
+    if (!menuDetails.open) {
+      if (headerMenuReflowOwner === menuDetails) clearHeaderMenuReflow();
+      return;
+    }
+    clearHeaderMenuReflow();
+    closeHeaderMenus(menuDetails);
+    const reflow = () => placeHeaderMenu(menuDetails);
+    headerMenuReflow = reflow;
+    headerMenuReflowOwner = menuDetails;
+    reflow();
+    window.addEventListener('resize', reflow);
+  }
+
+  function onHeaderMenuKeydown(e: KeyboardEvent & { currentTarget: HTMLDetailsElement }) {
+    const menuDetails = e.currentTarget;
+    if (e.key === 'Escape' && menuDetails.open) {
+      e.preventDefault();
+      e.stopPropagation();
+      menuDetails.open = false;
+      menuDetails.querySelector('summary')?.focus();
+      return;
+    }
+    if (!menuDetails.open) {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      menuDetails.open = true;
+    }
+    menuKeydown(e, menuDetails.querySelector<HTMLElement>('.header-menu-panel'));
+  }
+
+  function onHeaderMenuFocusout(e: FocusEvent & { currentTarget: HTMLDetailsElement }) {
+    const menuDetails = e.currentTarget;
+    if (menuDetails.open && e.relatedTarget instanceof Node && !menuDetails.contains(e.relatedTarget)) {
+      menuDetails.open = false;
+    }
+  }
+
+  function runFromHeaderMenu(e: MouseEvent & { currentTarget: HTMLElement }, run: () => void) {
+    const menuDetails = e.currentTarget.closest('details');
+    if (menuDetails) {
+      menuDetails.open = false;
+      menuDetails.querySelector('summary')?.focus();
+    }
+    run();
+  }
+
+  function onDocClick(e: MouseEvent) {
+    if (!mounted) return;
+    closeCtx();
+    const target = e.target;
+    for (const el of document.querySelectorAll<HTMLDetailsElement>('.header-menu[open]')) {
+      if (!(target instanceof Node && el.contains(target))) el.open = false;
+    }
+  }
 
   function isTypingTarget(el: EventTarget | null): boolean {
     if (!(el instanceof HTMLElement)) return false;
@@ -3435,6 +3767,16 @@
   function onPageKeyDown(e: KeyboardEvent) {
     if (!mounted) return;
     if ((ctxMenu || folderCtx) && e.key === 'Escape') { closeCtxAndRefocus(); e.preventDefault(); e.stopPropagation(); return; }
+    if (e.key === 'Escape') {
+      const openHeaderMenu = document.querySelector<HTMLDetailsElement>('.header-menu[open]');
+      if (openHeaderMenu) {
+        openHeaderMenu.open = false;
+        openHeaderMenu.querySelector('summary')?.focus();
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
     // Tab leaves the menu, so the menu goes with it, as the column menu does.
     if ((ctxMenu || folderCtx) && e.key === 'Tab') { closeCtxAndRefocus(); return; }
     if ((ctxMenu || folderCtx) && handleCtxMenuKey(e)) return;
@@ -3729,6 +4071,10 @@
           if (multi) await bulkShare();
           else await shareOneFile(f);
           break;
+        case 'share_friends':
+          if (multi) await bulkShare(true);
+          else await shareOneFileFriendsOnly(f);
+          break;
         case 'send_to_friend': {
           if (!extra) break;
           const { offerFileToFriend } = await import('$lib/api/friends');
@@ -3765,9 +4111,19 @@
   }
 
   async function shareOneFile(f: FileInfo) {
+    if (f.friends_only) await setFilesFriendsOnly([f.path], false);
     await shareLibraryFiles([f.path]);
     await refresh();
     toastSuccess(m.library_shared_named({ name: f.name }));
+  }
+
+  /** Restricted before it is shared, so the file is never offered to the
+   *  server or published to KAD on its way to friends only. */
+  async function shareOneFileFriendsOnly(f: FileInfo) {
+    await setFilesFriendsOnly([f.path], true);
+    await shareLibraryFiles([f.path]);
+    await refresh();
+    toastSuccess(m.library_shared_friends_named({ name: f.name }));
   }
 
   /** Files a delete is confirming or running for. A second Delete press while
@@ -3791,12 +4147,28 @@
       );
       if (!confirmed) return;
       await deleteSharedFile(f.path, f.hash || undefined);
-      if (selectedPath === f.path) selectedPath = null;
+      if (selectedPath === f.path) selectedPath = neighbourOutside(f.path, new Set([f.path]));
       toastSuccess(m.library_deleted_named({ name: f.name }));
       await refresh();
     } finally {
       deletingPaths.delete(f.path);
     }
+  }
+
+  /** The row to select once `gone` has left the list: the next one below
+   *  `from` in the order shown, else the nearest above, so Delete then ↓
+   *  carries on from where it was rather than from the top. */
+  function neighbourOutside(from: string, gone: Set<string>): string | null {
+    const rows = sortedFiles;
+    const at = rows.findIndex((row) => row.path === from);
+    if (at < 0) return null;
+    for (let i = at + 1; i < rows.length; i++) {
+      if (!gone.has(rows[i].path)) return rows[i].path;
+    }
+    for (let i = at - 1; i >= 0; i--) {
+      if (!gone.has(rows[i].path)) return rows[i].path;
+    }
+    return null;
   }
 
   async function applyFilePriority(f: FileInfo, priority: FileInfo['priority']) {
@@ -4000,8 +4372,8 @@
   const FILTERS_KEY = 'library-filters-v1';
   const VALID_TYPE_FILTERS = new Set(typeFilterOptions);
   const VALID_SORT_FIELDS: Set<SortField> = new Set([
-    'name', 'size', 'extension', 'priority', 'hash', 'requests', 'accepted',
-    'bytes_transferred', 'folder', 'complete_sources', 'modified_at',
+    'name', 'size', 'extension', 'category', 'priority', 'hash', 'requests', 'accepted',
+    'bytes_transferred', 'folder', 'complete_sources', 'modified_at', 'shared',
   ]);
   let filtersRestored = $state(false);
 
@@ -4019,7 +4391,11 @@
         } else if (parsed.filterFolder === null) {
           filterFolder = null;
         }
-        if (typeof parsed.searchQuery === 'string' && parsed.searchQuery.length <= 500) {
+        if (
+          typeof parsed.searchQuery === 'string'
+          && parsed.searchQuery.length <= 500
+          && $appSettings?.save_search_history !== false
+        ) {
           searchQuery = parsed.searchQuery;
         }
         if (typeof parsed.sortField === 'string' && VALID_SORT_FIELDS.has(parsed.sortField as SortField)) {
@@ -4036,6 +4412,11 @@
         }
         if (typeof parsed.sizeFilter === 'string' && (SIZE_FILTER_KEYS as string[]).includes(parsed.sizeFilter)) {
           sizeFilter = parsed.sizeFilter as SizeFilter;
+        }
+        // Checked against the categories as they are once loaded; see
+        // `activeCategoryFilter`.
+        if (typeof parsed.categoryFilter === 'string' && parsed.categoryFilter.length <= 300) {
+          categoryFilter = parsed.categoryFilter;
         }
         // Deferred like "missing only" below: put back once the library is
         // loaded, and only if it still matches something. "Still hashing"
@@ -4088,12 +4469,15 @@
       localStorage.setItem(FILTERS_KEY, JSON.stringify({
         typeFilter,
         filterFolder,
-        searchQuery,
+        // What was looked for, so kept on disk (and in backups) only while
+        // search history is, as on the Search page.
+        searchQuery: ($appSettings?.save_search_history ?? true) ? searchQuery : '',
         sortField,
         sortAsc,
         showDuplicatesOnly,
         showNeverRequestedOnly,
         sizeFilter,
+        categoryFilter,
         // Still waiting on the first missing-file scan: keep what was saved.
         showMissingOnly: showMissingOnly || pendingRestoreMissingOnly,
         shareScopeFilter: pendingShareScope ?? shareScopeFilter,
@@ -4109,7 +4493,7 @@
     if (!filtersRestored) return;
     // Track dependencies explicitly so this effect re-runs when any filter/sort changes.
     void typeFilter; void filterFolder; void searchQuery; void sortField; void sortAsc; void showDuplicatesOnly; void showMissingOnly; void shareScopeFilter; void pendingShareScope;
-    void showNeverRequestedOnly; void sizeFilter;
+    void showNeverRequestedOnly; void sizeFilter; void categoryFilter; void $appSettings?.save_search_history;
     void topPanelOpen; void topPanelMetric; void topPanelScope; void expandedFolders;
     persistFilters();
   });
@@ -4329,6 +4713,7 @@
         if (!mounted) return;
         hashTopUp = topUp;
         scanPollFailures = 0;
+        if (!isScanning) hashingUnconfirmed = false;
         if (scanning && !isScanning) {
           scanning = false;
           hashProgress = null;
@@ -4343,6 +4728,10 @@
           scanning = false;
           hashProgress = null;
           scanPollFailures = 0;
+          // The banner comes down so it cannot be stranded, but hashing may
+          // well be going on: rows are not called unreadable until a poll
+          // answers again.
+          hashingUnconfirmed = true;
           console.warn('library: scan-status polling failed repeatedly; clearing scanning state');
         }
       } finally {
@@ -4395,6 +4784,12 @@
             if (event.payload.done) {
               hashProgress = null;
               scanning = false;
+              // One folder pass finishing is not hashing finishing: another may
+              // still be running, and its waiting rows read "Couldn't read"
+              // until its next progress event. Asking the backend now does not
+              // settle it either, as the pass that sent this still holds its
+              // own scan guard. The next poll does.
+              hashingUnconfirmed = true;
               refresh();
             } else {
               hashProgress = {
@@ -4500,6 +4895,7 @@
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onScanVisibilityChange);
       }
+      clearHeaderMenuReflow();
       refreshDebounce.cancel();
       if (searchDebounceTimer) { clearTimeout(searchDebounceTimer); searchDebounceTimer = null; }
       if (commentSaveTimer) {
@@ -4547,10 +4943,23 @@
   labelFor={downloadCategoryLabel}
   folders={categoryFolders}
   counts={categoryCounts}
+  countFiles
   isTaken={(name) => isCategoryTaken(name, userCategories)}
   onadd={addCategory}
-  onremove={removeUserCategory}
+  onremove={async (name) => {
+    await removeUserCategory(name);
+    // The files filed under it lose it too.
+    await refresh();
+  }}
   onfolder={setCategoryFolder}
+  sharing={$appSettings?.download_category_sharing ?? {}}
+  shareCompleted={$appSettings?.share_completed_downloads ?? true}
+  onsharing={setCategorySharing}
+  onapplysharing={async (category) => {
+    const count = await applyCategorySharing(category);
+    if (count > 0) await refresh();
+    return count;
+  }}
 />
 
 <ConfirmDialog
@@ -4587,21 +4996,24 @@
 />
 
 <div class="page-header">
-  <h2>{m.library_title()}</h2>
+  <div>
+    <h2>{m.library_title()}</h2>
+    <p class="page-subtitle">{m.library_page_subtitle()}</p>
+  </div>
   <div class="header-actions">
     <!-- A narrow window has no room for the folder sidebar, so it slides out
          from here instead. -->
     {#if narrowLayout}
       <button
         type="button"
-        class="ghost folder-btn"
+        class="ghost header-btn"
         bind:this={foldersToggleEl}
         aria-expanded={foldersPanelOpen}
         aria-controls="library-folders"
         onclick={() => (foldersPanelOpen ? closeFoldersPanel() : openFoldersPanel())}
       >
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
+        <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>
         </svg>
         {m.library_shared_folders()}
       </button>
@@ -4609,52 +5021,134 @@
       <span class="header-divider" aria-hidden="true"></span>
     {/if}
     {#if !isServer}
-    <!-- Files people handed you, kept apart from Downloads and not shared. -->
-    <button
-      type="button"
-      class="ghost folder-btn"
-      title={m.library_chat_files_title()}
-      onclick={() => void openChatFilesFolder().catch((e) => toastError(translateError(e)))}
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
-      </svg>
-      {m.library_chat_files()}
-    </button>
-    <button
-      type="button"
-      class="ghost folder-btn"
-      title={m.library_channel_files_title()}
-      onclick={() => void openChannelFilesFolder().catch((e) => toastError(translateError(e)))}
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
-      </svg>
-      {m.library_channel_files()}
-    </button>
-    <button
-      type="button"
-      class="ghost folder-btn"
-      title={m.library_feed_files_title()}
-      onclick={() => void openFeedFilesFolder().catch((e) => toastError(translateError(e)))}
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/>
-      </svg>
-      {m.library_feed_files()}
-    </button>
-    <span class="header-divider" aria-hidden="true"></span>
+      <!-- Files people handed you, kept apart from Downloads and not shared. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <details class="header-menu" onkeydown={onHeaderMenuKeydown} onfocusout={onHeaderMenuFocusout} ontoggle={onHeaderMenuToggle}>
+        <summary class="header-menu-trigger" aria-haspopup="menu">
+          <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>
+          </svg>
+          {m.library_received_files()}
+          <svg class="header-menu-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 4.5l3 3 3-3"/>
+          </svg>
+        </summary>
+        <div class="header-menu-panel" role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            class="header-menu-item"
+            title={m.library_chat_files_title()}
+            onclick={(e) => runFromHeaderMenu(e, () => void openChatFilesFolder().catch((err) => toastError(translateError(err))))}
+          >
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/>
+            </svg>
+            <span class="header-menu-label">{m.library_chat_files()}</span>
+            <svg class="header-menu-ext" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5h5v5"/><path d="M9.5 2.5L3 9"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="header-menu-item"
+            title={m.library_channel_files_title()}
+            onclick={(e) => runFromHeaderMenu(e, () => void openChannelFilesFolder().catch((err) => toastError(translateError(err))))}
+          >
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="6.2" y1="2.5" x2="4.8" y2="13.5"/><line x1="11.2" y1="2.5" x2="9.8" y2="13.5"/>
+              <line x1="2.5" y1="6" x2="13.5" y2="6"/><line x1="2.5" y1="10" x2="13.5" y2="10"/>
+            </svg>
+            <span class="header-menu-label">{m.library_channel_files()}</span>
+            <svg class="header-menu-ext" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5h5v5"/><path d="M9.5 2.5L3 9"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="header-menu-item"
+            title={m.library_feed_files_title()}
+            onclick={(e) => runFromHeaderMenu(e, () => void openFeedFilesFolder().catch((err) => toastError(translateError(err))))}
+          >
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/>
+              <path d="M3 7.8a5.2 5.2 0 0 1 5.2 5.2"/>
+              <path d="M3 3.5a9.5 9.5 0 0 1 9.5 9.5"/>
+            </svg>
+            <span class="header-menu-label">{m.library_feed_files()}</span>
+            <svg class="header-menu-ext" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5h5v5"/><path d="M9.5 2.5L3 9"/>
+            </svg>
+          </button>
+        </div>
+      </details>
     {/if}
-    <button class="ghost" onclick={handleOpenCollection} disabled={collectionLoading}>
-      {#if collectionLoading}
-        <span class="spinner xs current" aria-hidden="true"></span> {m.library_opening()}
-      {:else}
-        {m.library_open_collection()}
-      {/if}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <details class="header-menu" onkeydown={onHeaderMenuKeydown} onfocusout={onHeaderMenuFocusout} ontoggle={onHeaderMenuToggle}>
+      <summary class="header-menu-trigger" aria-haspopup="menu">
+        {#if collectionLoading}
+          <span class="spinner xs current" aria-hidden="true"></span>
+        {:else}
+          <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.2 2 5.3l6 3.1 6-3.1-6-3.1z"/>
+            <path d="M2 8.2l6 3.1 6-3.1"/>
+            <path d="M2 11.1l6 3.1 6-3.1"/>
+          </svg>
+        {/if}
+        {m.library_collections_button()}
+        <svg class="header-menu-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 4.5l3 3 3-3"/>
+        </svg>
+      </summary>
+      <div class="header-menu-panel" role="menu">
+        <button
+          type="button"
+          role="menuitem"
+          class="header-menu-item"
+          disabled={collectionLoading}
+          onclick={(e) => runFromHeaderMenu(e, () => void handleOpenCollection())}
+        >
+          {#if collectionLoading}
+            <span class="spinner xs current" aria-hidden="true"></span>
+            <span class="header-menu-label">{m.library_opening()}</span>
+          {:else}
+            <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 5a1 1 0 0 1 1-1h3l1.3 1.4H13a1 1 0 0 1 1 1v1.2H2z"/>
+              <path d="M2 7.6h12l-.9 4.6a1 1 0 0 1-1 .8H3.9a1 1 0 0 1-1-.8z"/>
+            </svg>
+            <span class="header-menu-label">{m.library_open_collection()}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="header-menu-item"
+          onclick={(e) => runFromHeaderMenu(e, () => openCreateDialog())}
+        >
+          <svg class="header-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="11" height="11" rx="2"/>
+            <line x1="8" y1="5.2" x2="8" y2="10.8"/>
+            <line x1="5.2" y1="8" x2="10.8" y2="8"/>
+          </svg>
+          <span class="header-menu-label">{m.library_create_collection()}</span>
+        </button>
+      </div>
+    </details>
+    <button type="button" class="ghost header-btn" onclick={() => (categoriesOpen = true)} title={m.transfers_categories_subtitle()}>
+      <svg class="header-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2.5 8.6V3.5a1 1 0 0 1 1-1h5.1a1 1 0 0 1 .7.3l4.2 4.2a1 1 0 0 1 0 1.4l-4.6 4.6a1 1 0 0 1-1.4 0L2.8 9.3a1 1 0 0 1-.3-.7z"/>
+        <circle cx="5.8" cy="5.8" r="0.9" fill="currentColor" stroke="none"/>
+      </svg>
+      {m.library_categories_button()}
     </button>
-    <button class="ghost" onclick={() => openCreateDialog()}>{m.library_create_collection()}</button>
-    <button class="ghost" onclick={() => (categoriesOpen = true)} title={m.transfers_categories_subtitle()}>{m.library_categories_button()}</button>
-    <button class="ghost" onclick={handleReload} disabled={reloading}>{m.library_reload()}</button>
+    <button type="button" class="ghost header-btn" onclick={handleReload} disabled={reloading}>
+      <svg class="header-btn-icon" class:spinning={reloading} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
+      </svg>
+      {m.library_reload()}
+    </button>
   </div>
 </div>
 
@@ -4683,6 +5177,13 @@
     <select class="filter-type" bind:value={typeFilter} aria-label={m.library_type_filter_aria()}>
       {#each typeFilterOptions as opt}
         <option value={opt}>{fileTypeFilterLabel(opt)}</option>
+      {/each}
+    </select>
+    <select class="filter-type" bind:value={categoryFilter} aria-label={m.library_category_filter_aria()}>
+      <option value="">{m.library_category_filter_all()}</option>
+      <option value={UNCATEGORIZED_FILTER}>{m.transfers_category_filter_uncategorized()} ({formatNumber(libraryCategoryCounts.get('') ?? 0)})</option>
+      {#each categoryFilterOptions as category (category)}
+        <option value={category}>{downloadCategoryLabel(category)} ({formatNumber(libraryCategoryCounts.get(category) ?? 0)})</option>
       {/each}
     </select>
     <select class="filter-type" bind:value={sizeFilter} aria-label={m.library_size_filter_aria()}>
@@ -4759,7 +5260,7 @@
       >{m.library_remove_missing()}</button>
     {/if}
     {#if hasActiveLibraryFilters}
-      <button class="ghost clear-library-filters" onclick={clearLibraryFilters}>{m.common_clear_filters()}</button>
+      <button class="secondary clear-library-filters" onclick={clearLibraryFilters}>{m.common_clear_filters()}</button>
     {/if}
     <button
       class="dupes-toggle"
@@ -4852,7 +5353,7 @@
       {/if}
     </div>
     {#if collectionsOpen}
-      <div class="collection-files">
+      <div class="collection-files" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
         {#if collectionLoading}
           <div class="coll-loading"><span class="spinner xs"></span> {m.library_loading_collection()}</div>
         {:else if loadedCollection}
@@ -4924,47 +5425,39 @@
       bind:this={createCollectionModal}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="create-coll-title" class="modal-title">{m.library_create_collection()}</span>
+      <!-- The collection leads, as the other settings windows put their
+           subject in the header: what it will be called, how much it holds,
+           and the format it is written in, updating as the form is filled in. -->
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="layers" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="create-coll-title" class="dlg-title">{m.library_create_collection()}</span>
+          <span class="dlg-subtitle">
+            <bdi class="dlg-subtitle-text" class:coll-untitled={!newCollName.trim()} dir="auto">
+              {newCollName.trim() || m.library_coll_untitled()}{#if newCollAuthor.trim()} · {m.library_coll_by_author({ author: newCollAuthor.trim() })}{/if}
+            </bdi>
+            <span class="dlg-chip" class:muted={selectedFileHashes.size === 0}>
+              {selectedFileHashes.size === 0
+                ? m.library_coll_summary_none()
+                : plural(selectedFileHashes.size, {
+                    one: () => m.library_coll_summary_one({ size: formatSize(selectedCollectionBytes), count: formatNumber(selectedFileHashes.size) }),
+                    oneShowsCount: true,
+                    few: () => m.library_coll_summary_few({ count: formatNumber(selectedFileHashes.size), size: formatSize(selectedCollectionBytes) }),
+                    other: () => m.library_coll_summary_other({ count: formatNumber(selectedFileHashes.size), size: formatSize(selectedCollectionBytes) }),
+                  })}
+            </span>
+            <code class="coll-ext">{newCollFormat === 'binary' ? '.emulecollection' : '.txt'}</code>
+          </span>
+        </div>
         <button type="button" class="icon-close" onclick={closeCreateDialog} disabled={creatingCollection} aria-label={m.common_close()}><IconX size={15} /></button>
       </div>
-      <div class="modal-body">
-        <!-- The collection leads, as the file does in File Details: what it
-             will be called, how much it holds, and the format it is written
-             in — all of it updating as the form below is filled in. -->
-        <div class="coll-hero">
-          <span class="coll-hero-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 3 3 7.5l9 4.5 9-4.5L12 3z" />
-              <path d="m3 12 9 4.5 9-4.5" />
-              <path d="m3 16.5 9 4.5 9-4.5" />
-            </svg>
-          </span>
-          <div class="coll-hero-text">
-            <bdi class="coll-hero-name" class:is-placeholder={!newCollName.trim()} dir="auto">
-              {newCollName.trim() || m.library_coll_untitled()}
-            </bdi>
-            <div class="coll-hero-meta">
-              <span class="coll-pill" class:is-empty={selectedFileHashes.size === 0}>
-                {selectedFileHashes.size === 0
-                  ? m.library_coll_summary_none()
-                  : plural(selectedFileHashes.size, {
-                      one: () => m.library_coll_summary_one({ size: formatSize(selectedCollectionBytes), count: formatNumber(selectedFileHashes.size) }),
-                      oneShowsCount: true,
-                      few: () => m.library_coll_summary_few({ count: formatNumber(selectedFileHashes.size), size: formatSize(selectedCollectionBytes) }),
-                      other: () => m.library_coll_summary_other({ count: formatNumber(selectedFileHashes.size), size: formatSize(selectedCollectionBytes) }),
-                    })}
-              </span>
-              <code class="coll-ext">{newCollFormat === 'binary' ? '.emulecollection' : '.txt'}</code>
-              {#if newCollAuthor.trim()}
-                <bdi class="coll-hero-sub" dir="auto">{m.library_coll_by_author({ author: newCollAuthor.trim() })}</bdi>
-              {/if}
-            </div>
-          </div>
-        </div>
-
+      <!-- Details and format on the left, the files to pick filling the
+           right, so the list gets the window's height instead of a box of
+           its own scrolling inside a body that scrolls too. -->
+      <div class="modal-body coll-body">
+        <div class="coll-col">
         <section class="coll-card" aria-labelledby="coll-sec-details">
-          <h4 id="coll-sec-details" class="coll-card-title">{m.library_coll_section_details()}</h4>
+          <DialogCardTitle icon="note" tag="h4" id="coll-sec-details">{m.library_coll_section_details()}</DialogCardTitle>
           <div class="coll-fields">
             <label class="coll-field">
               <span class="coll-field-label">{m.library_coll_name()}</span>
@@ -4990,7 +5483,7 @@
         </section>
 
         <section class="coll-card" aria-labelledby="coll-sec-format">
-          <h4 id="coll-sec-format" class="coll-card-title">{m.library_coll_format()}</h4>
+          <DialogCardTitle icon="file" tag="h4" id="coll-sec-format">{m.library_coll_format()}</DialogCardTitle>
           <div class="coll-formats" role="radiogroup" aria-labelledby="coll-sec-format">
             <label class="coll-format">
               <input type="radio" name="coll-format" value="binary" bind:group={newCollFormat} />
@@ -5009,10 +5502,11 @@
             <span class="coll-format-desc">{m.library_coll_keep_folders_desc()}</span>
           </label>
         </section>
+        </div>
 
-        <section class="coll-card" aria-labelledby="coll-sec-files">
+        <section class="coll-card coll-files-card" aria-labelledby="coll-sec-files">
           <div class="coll-card-head">
-            <h4 id="coll-sec-files" class="coll-card-title">{m.library_coll_section_files()}</h4>
+            <DialogCardTitle icon="list" tag="h4" id="coll-sec-files">{m.library_coll_section_files()}</DialogCardTitle>
             <span class="coll-count">{m.library_coll_selected_count({ selected: formatNumber(selectedFileHashes.size), total: formatNumber(hashedUniqueCount) })}</span>
             <button type="button" class="ghost coll-select-all" onclick={toggleAllFileSelection} disabled={hashedLibraryFiles.length === 0}>
               {allHashedFilesSelected ? m.common_deselect_all() : m.common_select_all()}
@@ -5095,14 +5589,21 @@
       bind:this={renameModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="lib-rename-title" class="modal-title">{m.library_rename_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="pencil" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="lib-rename-title" class="dlg-title">{m.library_rename_title()}</span>
+          <span class="dlg-subtitle"><bdi class="dlg-subtitle-text" dir="auto" title={renameDialog.oldName}>{renameDialog.oldName}</bdi></span>
+        </div>
         <button type="button" class="icon-close" onclick={closeRename} disabled={renameDialog.busy} aria-label={m.common_close()}><IconX size={15} /></button>
       </div>
       <form onsubmit={(e) => { e.preventDefault(); void submitRename(); }}>
         <div class="modal-body">
         <div class="form-row">
-          <label class="form-label" for="lib-rename-input">{m.library_rename_label()}</label>
+          <div class="dlg-field-head">
+            <label class="form-label" for="lib-rename-input">{m.library_rename_label()}</label>
+            <span class="dlg-count" aria-hidden="true">{[...renameDialog.value].length}/255</span>
+          </div>
           <input
             id="lib-rename-input"
             type="text"
@@ -5121,7 +5622,7 @@
         </div>
         <div class="modal-footer">
           <button type="button" class="ghost" onclick={closeRename} disabled={renameDialog.busy}>{m.common_cancel()}</button>
-          <button type="submit" disabled={renameDialog.busy || !renameDialog.value.trim()}>{m.library_rename_save()}</button>
+          <button type="submit" disabled={renameDialog.busy || !renameDialog.value.trim() || renameDialog.value.trim() === renameDialog.oldName}>{m.library_rename_save()}</button>
         </div>
       </form>
     </div>
@@ -5157,13 +5658,16 @@
       bind:this={webSourcesModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="lib-web-sources-title" class="modal-title">{m.library_web_sources_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="link" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="lib-web-sources-title" class="dlg-title">{m.library_web_sources_title()}</span>
+          <span class="dlg-subtitle"><bdi class="dlg-subtitle-text" dir="auto" title={webSourcesDialog.name}>{webSourcesDialog.name}</bdi></span>
+        </div>
         <button type="button" class="icon-close" onclick={closeWebSources} disabled={webSourcesDialog.busy} aria-label={m.common_close()}><IconX size={15} /></button>
       </div>
       <form onsubmit={(e) => { e.preventDefault(); void submitWebSources(); }}>
         <div class="modal-body">
-          <p class="web-sources-file"><bdi dir="auto">{webSourcesDialog.name}</bdi></p>
           <div class="form-row">
             <label class="form-label" for="lib-web-sources-input">{m.library_web_sources_label()}</label>
             <textarea
@@ -5191,7 +5695,7 @@
         </div>
         <div class="modal-footer">
           <button type="button" class="ghost" onclick={closeWebSources} disabled={webSourcesDialog.busy}>{m.common_cancel()}</button>
-          <button type="submit" disabled={webSourcesDialog.busy || webSourcesDialog.loading}>{m.common_save()}</button>
+          <button type="submit" disabled={webSourcesDialog.busy || webSourcesDialog.loading || webSourcesDialog.value === webSourcesDialog.loaded}>{m.common_save()}</button>
         </div>
       </form>
     </div>
@@ -5206,7 +5710,12 @@
 {/if}
 
 {#if dndActive}
-  <div class="dnd-overlay" class:hover={dndHover} role="presentation">
+  <div
+    class="dnd-overlay"
+    class:hover={dndHover}
+    role="presentation"
+    transition:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+  >
     <div class="dnd-hint">
       <div class="dnd-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="42" height="42">
@@ -5271,7 +5780,11 @@
   <!-- Sidebar: folder filter tree -->
   {#if narrowLayout && foldersPanelOpen}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="sidebar-backdrop" onclick={closeFoldersPanel}></div>
+    <div
+      class="sidebar-backdrop"
+      onclick={closeFoldersPanel}
+      transition:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+    ></div>
   {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -5585,8 +6098,10 @@
     class="sidebar-divider"
     onmousedown={onSidebarDown}
     onkeydown={(e) => {
-      if (e.key === 'ArrowLeft') { e.preventDefault(); sidebarWidth = Math.max(120, sidebarWidth - 10); localStorage.setItem('library-sidebar-w', String(sidebarWidth)); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); sidebarWidth = Math.min(400, sidebarWidth + 10); localStorage.setItem('library-sidebar-w', String(sidebarWidth)); }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      sidebarWidth = e.key === 'ArrowLeft' ? Math.max(120, sidebarWidth - 10) : Math.min(400, sidebarWidth + 10);
+      try { localStorage.setItem('library-sidebar-w', String(sidebarWidth)); } catch { /* kept for this session */ }
     }}
     role="slider"
     tabindex="0"
@@ -5601,8 +6116,8 @@
   <!-- Main: file list -->
   <div class="file-list-area" class:drawer-open={!!selectedFile}>
     {#if stoppingHashing || scanning || hashProgress}
-      <div class="scan-banner">
-        <span class="spinner xs"></span>
+      <div class="scan-banner" role="status">
+        <span class="spinner xs" aria-hidden="true"></span>
         <span class="scan-text">
           {#if stoppingHashing}
             {m.library_stopping_hashing()}
@@ -5742,6 +6257,7 @@
         onOpenFile={openSharedFile}
         onRowContextMenu={onCtx}
         {fileType}
+        categoryLabel={fileCategoryLabel}
         {priorityLabel}
         {formatTransferred}
         {toggleSort}
@@ -5754,12 +6270,13 @@
         onToggleCheck={toggleCheck}
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
-        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing}
+        notSharedTitle={notSharedReason}
+        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing && !hashingUnconfirmed}
       />
     {/if}
 
     {#if checkedCount > 0}
-      <div class="bulk-action-bar" bind:offsetHeight={bulkBarHeight}>
+      <div class="bulk-action-bar" bind:offsetHeight={bulkBarHeight} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
         <span class="bulk-count">{plural(checkedCount, { one: () => m.library_bulk_count_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.library_bulk_count_other({ count: formatNumber(checkedCount) }) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
         {#if checkedHiddenCount > 0}
           <button
@@ -5783,7 +6300,8 @@
         </div>
         <span class="bulk-sep" aria-hidden="true"></span>
         {#if checkedShareCount > 0}
-          <button class="tb-btn" disabled={bulkBusy} onclick={bulkShare} title={m.library_bulk_share_title()}>{m.library_bulk_share()}</button>
+          <button class="tb-btn" disabled={bulkBusy} onclick={() => bulkShare()} title={m.library_bulk_share_title()}>{m.library_bulk_share()}</button>
+          <button class="tb-btn" disabled={bulkBusy} onclick={() => bulkShare(true)} title={m.library_share_friends_title()}>{m.library_share_friends()}</button>
         {/if}
         {#if checkedShareCount === 0 || checkedUnshareCount > 0}
           <button class="tb-btn" disabled={bulkBusy || checkedUnshareCount === 0} onclick={bulkUnshare} title={checkedUnshareCount === 0 ? m.library_bulk_need_hashed() : m.library_bulk_unshare_title()}>{m.library_bulk_unshare()}</button>
@@ -6006,10 +6524,28 @@
         <section class="drawer-block">
           <h3 class="drawer-block-title">{m.library_section_sharing()}</h3>
           <div class="details-meta-grid">
+            <!-- Here rather than with the file's facts: a category is what
+                 decides how a finished download is shared. -->
+            <span class="meta-label">{m.transfers_col_category()}</span>
+            <span class="meta-value">
+              {fileCategoryLabel(selectedFile) || '—'}
+              {#if selectedFile.hash && !fileCategoryLabel(selectedFile) && categorySubdirOfFile(selectedFile) === null}
+                <span class="meta-hint">{m.library_category_outside_downloads()}</span>
+              {/if}
+            </span>
             <span class="meta-label">{m.library_col_published()}</span>
             <span class="meta-value meta-shared-row">
               {#if !selectedFile.shared}
+                {@const reason = notSharedReason(selectedFile)}
                 <span class="shared-status">{m.library_not_shared()}</span>
+                {#if reason !== m.library_not_shared_title()}
+                  <span class="meta-hint not-shared-reason">
+                    {reason}
+                    {#if $appSettings?.share_completed_downloads !== false}
+                      <button type="button" class="link-btn" onclick={() => (categoriesOpen = true)}>{m.library_categories_button()}</button>
+                    {/if}
+                  </span>
+                {/if}
               {:else if selectedFile.hash}
                 <span class="meta-badges">
                   {#if selectedFile.shared_kad}<span class="meta-badge meta-badge-kad" title={m.library_published_kad()}>KAD</span>{/if}
@@ -6474,9 +7010,9 @@
               {multi ? m.library_ctx_copy_links_count({ count: formatNumber(checkedHashedCount) }) : m.library_copy_link_plain()}
             </button>
             {#if ctxMenu.file.aich_hash}
-              <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link', 'aich')}>{m.library_copy_link_aich()}</button>
+              <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link', 'aich')}>{m.library_copy_link_aich()}{multi ? m.library_ctx_this_file_suffix() : ''}</button>
             {/if}
-            <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link', 'sources')}>{m.library_copy_link_sources()}</button>
+            <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link', 'sources')}>{m.library_copy_link_sources()}{multi ? m.library_ctx_this_file_suffix() : ''}</button>
           </div>
         {/if}
       </div>
@@ -6598,6 +7134,9 @@
         <button class="ctx-item" role="menuitem" disabled={bulkLocked} onclick={() => ctxAction('share')}>
           {multi ? m.library_ctx_share_count({ count: formatNumber(checkedShareCount) }) : m.library_bulk_share()}
         </button>
+        <button class="ctx-item" role="menuitem" disabled={bulkLocked} title={m.library_share_friends_title()} onclick={() => ctxAction('share_friends')}>
+          {multi ? m.library_ctx_share_friends_count({ count: formatNumber(checkedShareCount) }) : m.library_share_friends()}
+        </button>
       {/if}
     {:else}
       <button class="ctx-item ctx-disabled" role="menuitem" disabled>{m.library_hashing_in_progress()}</button>
@@ -6668,16 +7207,146 @@
   .page-header h2 { margin: 0; }
   .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-  .folder-btn {
+  .header-btn,
+  .header-menu-trigger {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    padding: 7px 12px;
+    line-height: 1.25;
+    white-space: nowrap;
   }
 
-  .folder-btn svg {
+  .header-btn-icon {
     width: 15px;
     height: 15px;
     flex-shrink: 0;
+    color: var(--text-secondary);
+    transition: color var(--transition-fast);
+  }
+  .header-btn:hover:not(:disabled) .header-btn-icon,
+  .header-menu-trigger:hover .header-btn-icon,
+  .header-menu[open] > .header-menu-trigger .header-btn-icon {
+    color: var(--text-primary);
+  }
+  .header-btn-icon.spinning {
+    animation: header-spin 0.85s linear infinite;
+  }
+  @keyframes header-spin {
+    to { transform: rotate(360deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .header-btn-icon.spinning { animation: none; }
+  }
+
+  .header-menu {
+    position: relative;
+  }
+  .header-menu-trigger {
+    list-style: none;
+    padding-right: 10px;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: 500;
+    color: var(--text-primary);
+    background: var(--btn-bg);
+    border: 1px solid var(--btn-border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--btn-shadow);
+    cursor: pointer;
+    user-select: none;
+    transition:
+      background-color var(--transition-normal) ease,
+      color var(--transition-normal) ease,
+      border-color var(--transition-normal) ease,
+      box-shadow var(--transition-normal) ease;
+  }
+  .header-menu-trigger::-webkit-details-marker {
+    display: none;
+  }
+  .header-menu-trigger:hover,
+  .header-menu[open] > .header-menu-trigger {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
+  }
+  .header-menu-trigger:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .header-menu-chevron {
+    margin-inline-start: 1px;
+    color: var(--text-muted);
+    transition: transform var(--transition-fast), color var(--transition-fast);
+  }
+  .header-menu[open] .header-menu-chevron {
+    transform: rotate(180deg);
+    color: var(--text-primary);
+  }
+  .header-menu-panel {
+    position: fixed;
+    z-index: 9999;
+    min-width: 196px;
+    padding: 4px;
+    background: var(--ctx-surface);
+    border: 1px solid var(--ctx-border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--ctx-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    animation: ctx-menu-in 0.12s ease-out;
+  }
+  .header-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    padding: 7px 10px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-primary);
+    box-shadow: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .header-menu-item:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .header-menu-item:disabled {
+    background: transparent;
+    color: var(--text-disabled);
+    cursor: not-allowed;
+    opacity: 0.7;
+  }
+  .header-menu-icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+  .header-menu-item:hover:not(:disabled) .header-menu-icon {
+    color: var(--text-primary);
+  }
+  .header-menu-label {
+    flex: 1;
+  }
+  .header-menu-ext {
+    width: 11px;
+    height: 11px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+    opacity: 0.65;
+    transition: opacity var(--transition-fast), transform var(--transition-fast);
+  }
+  .header-menu-item:hover:not(:disabled) .header-menu-ext {
+    opacity: 1;
+    transform: translate(1px, -1px);
   }
 
   .header-divider {
@@ -6804,7 +7473,7 @@
     text-transform: none;
     letter-spacing: normal;
   }
-  .folder-tree { flex: 1 1 auto; overflow-y: auto; padding: 8px; min-height: 80px; container-type: inline-size; }
+  .folder-tree { flex: 1 1 auto; overflow-y: auto; padding: 8px; min-height: 80px; container-type: inline-size; background: var(--bg-primary); }
   /* Beside a share's three buttons a narrow sidebar left the name almost no
      room, so below this the buttons take a line of their own under it. */
   @container (max-width: 220px) {
@@ -6972,10 +7641,10 @@
     padding: 7px 10px;
     margin-bottom: 6px;
     margin-left: calc(var(--depth, 0) * 12px);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    box-shadow: inset 3px 0 0 transparent;
+    background: var(--raised-bg);
+    box-shadow: inset 3px 0 0 transparent, var(--raised-shadow);
     font-size: var(--font-size-sm);
     cursor: pointer;
     color: var(--text-secondary);
@@ -7008,13 +7677,19 @@
   }
   .tree-item:hover {
     background: var(--bg-hover);
-    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 45%, transparent), var(--raised-shadow);
   }
   .tree-item.active {
-    background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
-    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
-    box-shadow: inset 3px 0 0 var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--raised-bg));
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--raised-border));
+    box-shadow: inset 3px 0 0 var(--accent), var(--raised-shadow);
     color: var(--text-primary);
+  }
+  .tree-item.child:hover {
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  .tree-item.child.active {
+    box-shadow: inset 3px 0 0 var(--accent);
   }
   .tree-item:has(.tree-select:focus-visible) {
     outline: 2px solid var(--accent);
@@ -7425,6 +8100,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    background: var(--bg-primary);
   }
   /* Each section a card, so File / Sharing / Activity read as groups rather
      than one long list of labels. */
@@ -7433,9 +8109,10 @@
     flex-direction: column;
     gap: 9px;
     padding: 10px 12px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
   .drawer-block-title {
     margin: 0;
@@ -7628,10 +8305,11 @@
   .dupes-toggle {
     padding: 7px 10px;
     font-size: var(--font-size-sm);
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-primary);
-    color: inherit;
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
+    color: var(--text-primary);
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
@@ -7641,12 +8319,18 @@
   }
   .dupes-toggle:hover:not(:disabled) {
     background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
   }
   .dupes-toggle.active {
     background: var(--accent-fill);
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
     color: var(--text-primary);
     font-weight: 600;
+  }
+  .dupes-toggle.active::before {
+    content: '\2713' / '';
+    margin-inline-end: 5px;
+    color: var(--accent);
   }
   .dupes-toggle:disabled {
     opacity: 0.5;
@@ -7758,8 +8442,9 @@
   .bulk-prio-seg {
     display: inline-flex;
     align-items: stretch;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-sm);
+    box-shadow: var(--btn-shadow);
     overflow: hidden;
   }
   /* 22px inside the group's 1px border, level with the 24px `.tb-btn`s. */
@@ -7769,10 +8454,10 @@
     padding: 2px 9px;
     min-height: 22px;
     border: none;
-    border-left: 1px solid var(--border);
+    border-left: 1px solid var(--btn-border);
     border-radius: 0;
-    background: var(--bg-secondary);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    color: var(--text-primary);
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--transition-fast) ease, color var(--transition-fast) ease;
@@ -7902,6 +8587,18 @@
     flex-wrap: wrap;
     gap: 6px;
   }
+  .not-shared-reason {
+    flex-basis: 100%;
+  }
+  .not-shared-reason .link-btn {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+  }
   .shared-status {
     font-size: var(--font-size-xs);
     font-weight: 600;
@@ -7973,10 +8670,11 @@
     padding: 0 10px;
     font-size: var(--font-size-sm);
     font-weight: 500;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
+    color: var(--text-primary);
     cursor: pointer;
     transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
   }
@@ -8003,8 +8701,9 @@
     align-items: center;
     justify-content: center;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-surface);
+    border: 1px solid var(--btn-border);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     cursor: pointer;
     transform: none;
     transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
@@ -8355,91 +9054,62 @@
   /* Create Collection, laid out like the File Details window: the collection
      up front, then details, format and files each on their own card. */
   .coll-modal {
-    width: min(560px, calc(100vw - 2rem));
+    width: min(940px, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
-    max-height: min(720px, calc(100vh - 48px));
+    height: min(680px, calc(100vh - 48px));
+    max-height: calc(100vh - 48px);
   }
-  .coll-modal .modal-body {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .coll-hero {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-  }
-  .coll-hero-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 44px;
-    height: 44px;
-    border-radius: var(--radius-md);
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    color: var(--accent);
-  }
-  .coll-hero-icon svg { width: 24px; height: 24px; }
-  .coll-hero-text {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
+  .coll-modal .coll-body {
     flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 12px;
+    background: var(--bg-primary);
   }
-  .coll-hero-name {
-    font-size: var(--font-size-md);
-    font-weight: 600;
-    line-height: 1.35;
-    overflow-wrap: anywhere;
-  }
-  .coll-hero-name.is-placeholder { color: var(--text-muted); }
-  .coll-hero-meta {
+  .coll-col {
     display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+    overflow-y: auto;
   }
-  .coll-pill {
-    padding: 1px 8px;
-    border-radius: var(--radius-pill);
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    color: var(--badge-accent-text);
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    font-variant-numeric: tabular-nums;
+  .coll-files-card {
+    min-height: 0;
   }
-  .coll-pill.is-empty {
-    color: var(--text-secondary);
-    background: color-mix(in srgb, var(--text-muted) 16%, transparent);
+  .coll-files-card .coll-file-picker {
+    flex: 1;
+    min-height: 0;
+    max-height: none;
   }
+  @media (max-width: 760px) {
+    .coll-modal {
+      height: auto;
+    }
+    .coll-modal .coll-body {
+      grid-template-columns: minmax(0, 1fr);
+      overflow-y: auto;
+    }
+    .coll-files-card .coll-file-picker {
+      max-height: 240px;
+    }
+  }
+  .coll-untitled { color: var(--text-muted); }
   .coll-ext {
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     color: var(--text-muted);
-  }
-  .coll-hero-sub {
-    font-size: var(--font-size-xs);
-    color: var(--text-secondary);
   }
   .coll-card {
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding: 12px 14px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-primary);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     min-width: 0;
-  }
-  .coll-card-title {
-    margin: 0;
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-secondary);
   }
   .coll-card-head {
     display: flex;
@@ -8566,6 +9236,9 @@
     flex-direction: column;
     align-items: stretch;
   }
+  .rename-modal .form-label {
+    width: auto;
+  }
   .rename-modal .form-input {
     width: 100%;
     box-sizing: border-box;
@@ -8574,12 +9247,6 @@
     margin: 8px 0 0;
     color: var(--danger);
     font-size: var(--font-size-sm);
-    overflow-wrap: anywhere;
-  }
-  .web-sources-file {
-    margin: 0 0 10px;
-    font-size: var(--font-size-sm);
-    color: var(--text-secondary);
     overflow-wrap: anywhere;
   }
   .web-sources-input {

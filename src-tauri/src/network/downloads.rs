@@ -793,6 +793,13 @@ pub(crate) fn apply_transfer_completion_write(
         return;
     }
     last.insert(transfer_id.to_string(), seq);
+    const MAX_STATUS_CLOCK_ENTRIES: usize = 2_048;
+    if last.len() > MAX_STATUS_CLOCK_ENTRIES {
+        let mut seqs: Vec<u64> = last.values().copied().collect();
+        seqs.sort_unstable();
+        let cutoff = seqs[seqs.len() / 4];
+        last.retain(|_, &mut s| s > cutoff);
+    }
     let history = history
         .as_ref()
         .map(|(hash, name, size)| (hash.as_str(), name.as_str(), *size));
@@ -1502,6 +1509,8 @@ mod disk_space_probe_tests {
             up_peer_part_status: None,
             ember_verified: false,
             friends_only: false,
+            browsable: None,
+            friend_hash: None,
         }
     }
 

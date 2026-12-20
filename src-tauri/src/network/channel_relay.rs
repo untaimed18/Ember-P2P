@@ -422,7 +422,7 @@ pub(super) async fn apply_channel_neighbor_lookup(
             let noise = state
                 .ember_channel_noise_keys
                 .get(&result.peer_pubkey)
-                .copied();
+                .map(|(k, _)| *k);
             if let Some(noise_pub) = noise {
                 state
                     .ember_noise_keys

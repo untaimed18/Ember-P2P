@@ -1,7 +1,7 @@
 mod api;
 mod bans;
 mod browse;
-mod channel_gossip;
+pub(crate) mod channel_gossip;
 pub(crate) mod channel_membership;
 mod channel_relay;
 mod channel_xfer;
@@ -43,6 +43,7 @@ mod server;
 mod settings;
 mod shares_browsed;
 mod snapshots;
+mod source_browse;
 mod sources;
 mod state;
 mod transfer_events;
@@ -1373,6 +1374,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_dht_pending_finds: HashMap::new(),
         ember_search: ember::dht::search::SearchManager::new(),
         ember_dht_search_requests: HashMap::new(),
+        ember_lookup_rtt: Default::default(),
         ember_dht_pending_lookups: HashMap::new(),
         ember_dht_pending_value_lookups: HashMap::new(),
         ember_dht_value_lookup_responded: HashMap::new(),
@@ -3433,51 +3435,61 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 }
             }
 
-            // Download progress events
-            Some(event) = dl_event_rx.recv() => {
-                on_download_event(
-                    event,
-                    &udp_socket,
-                    &mut state,
-                    &local_index,
-                    &fresh_part_hashes,
-                    &settings,
-                    &dl_event_tx,
-                    &bandwidth_limiter,
-                    &db,
-                    &app_handle,
-                    &transfer_manager,
-                    &source_manager,
-                    &credit_manager,
-                    &mut stats_manager,
-                    &mut known_files,
-                    &server_udp,
-                    &firewall_probe_ips,
-                    &shared_banned_ips,
-                    &shared_banned_hashes,
-                    &shared_friends_only_hashes,
-                    &shared_server_addr,
-                    &shared_ember_payload,
-                    &ember_payload_generation,
-                    &geoip,
-                    &friend_hashes,
-                    &mutual_friend_hashes,
-                    ember_hash,
-                    &ul_event_tx,
-                    ed25519_pubkey,
-                    ed25519_secret_key,
-                    &a4af_shared,
-                    &aich_set_tx,
-                    &mut db_progress_batch,
-                    &completed_digest_result_tx,
-                    &part_hashset_result_tx,
-                    &pending_kad_callbacks,
-                    &shared_files,
-                    &spam_filter,
-                    &transfer_status_writes,
-                    &upload_queue_handle,
-                )
-                .await;
+            // Download progress events (batch-drain up to 16 per turn like `udp_rx`)
+            Some(first_event) = dl_event_rx.recv() => {
+                let mut dl_batch = Vec::with_capacity(16);
+                dl_batch.push(first_event);
+                while dl_batch.len() < 16 {
+                    match dl_event_rx.try_recv() {
+                        Ok(ev) => dl_batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                for event in dl_batch {
+                    on_download_event(
+                        event,
+                        &udp_socket,
+                        &mut state,
+                        &local_index,
+                        &fresh_part_hashes,
+                        &settings,
+                        &dl_event_tx,
+                        &bandwidth_limiter,
+                        &db,
+                        &app_handle,
+                        &transfer_manager,
+                        &source_manager,
+                        &credit_manager,
+                        &mut stats_manager,
+                        &mut known_files,
+                        &server_udp,
+                        &firewall_probe_ips,
+                        &shared_banned_ips,
+                        &shared_banned_hashes,
+                        &shared_friends_only_hashes,
+                        &shared_server_addr,
+                        &shared_ember_payload,
+                        &ember_payload_generation,
+                        &geoip,
+                        &friend_hashes,
+                        &mutual_friend_hashes,
+                        ember_hash,
+                        &ul_event_tx,
+                        ed25519_pubkey,
+                        ed25519_secret_key,
+                        &a4af_shared,
+                        &aich_set_tx,
+                        &mut db_progress_batch,
+                        &completed_digest_result_tx,
+                        &part_hashset_result_tx,
+                        &pending_kad_callbacks,
+                        &shared_files,
+                        &spam_filter,
+                        &transfer_status_writes,
+                        &upload_queue_handle,
+                    )
+                    .await;
+                }
                 if state.known_met_save_soon {
                     start_known_met_save(
                         &mut state,
@@ -3489,47 +3501,57 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 }
             }
 
-            // Upload events from the peer-to-peer upload listener
-            Some(event) = ul_event_rx.recv() => {
-                on_upload_event(
-                    event,
-                    &udp_socket,
-                    &mut state,
-                    &local_index,
-                    &fresh_part_hashes,
-                    &settings,
-                    &dl_event_tx,
-                    &bandwidth_limiter,
-                    &db,
-                    &app_handle,
-                    &transfer_manager,
-                    &source_manager,
-                    &credit_manager,
-                    &mut stats_manager,
-                    &mut known_files,
-                    &server_udp,
-                    &firewall_probe_ips,
-                    &shared_banned_ips,
-                    &shared_banned_hashes,
-                    &shared_friends_only_hashes,
-                    &shared_server_addr,
-                    &shared_ember_payload,
-                    &ember_payload_generation,
-                    &geoip,
-                    &friend_hashes,
-                    &mutual_friend_hashes,
-                    ember_hash,
-                    &ul_event_tx,
-                    ed25519_pubkey,
-                    ed25519_secret_key,
-                    &connect_serve_tx,
-                    &pending_kad_callbacks,
-                    &shared_files,
-                    &transfer_status_writes,
-                    &upload_queue_handle,
-                    &mut upload_raw_progress,
-                )
-                .await;
+            // Upload events from the peer-to-peer upload listener (batch-drain up to 16)
+            Some(first_event) = ul_event_rx.recv() => {
+                let mut ul_batch = Vec::with_capacity(16);
+                ul_batch.push(first_event);
+                while ul_batch.len() < 16 {
+                    match ul_event_rx.try_recv() {
+                        Ok(ev) => ul_batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                for event in ul_batch {
+                    on_upload_event(
+                        event,
+                        &udp_socket,
+                        &mut state,
+                        &local_index,
+                        &fresh_part_hashes,
+                        &settings,
+                        &dl_event_tx,
+                        &bandwidth_limiter,
+                        &db,
+                        &app_handle,
+                        &transfer_manager,
+                        &source_manager,
+                        &credit_manager,
+                        &mut stats_manager,
+                        &mut known_files,
+                        &server_udp,
+                        &firewall_probe_ips,
+                        &shared_banned_ips,
+                        &shared_banned_hashes,
+                        &shared_friends_only_hashes,
+                        &shared_server_addr,
+                        &shared_ember_payload,
+                        &ember_payload_generation,
+                        &geoip,
+                        &friend_hashes,
+                        &mutual_friend_hashes,
+                        ember_hash,
+                        &ul_event_tx,
+                        ed25519_pubkey,
+                        ed25519_secret_key,
+                        &connect_serve_tx,
+                        &pending_kad_callbacks,
+                        &shared_files,
+                        &transfer_status_writes,
+                        &upload_queue_handle,
+                        &mut upload_raw_progress,
+                    )
+                    .await;
+                }
             }
 
             // Periodic search polling

@@ -54,6 +54,11 @@
       listen<Question>('ember:confirm', (event) => ask(event.payload)),
       listen<number>('ember:confirm-closed', (event) => {
         closed.add(event.payload);
+        while (closed.size > 500) {
+          const oldest = closed.values().next().value;
+          if (oldest === undefined) break;
+          closed.delete(oldest);
+        }
         settle(event.payload);
       }),
     ];

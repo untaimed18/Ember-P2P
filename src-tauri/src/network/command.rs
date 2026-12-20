@@ -1319,6 +1319,8 @@ async fn handle_command_inner(
             state.transfer_friend_hint.remove(&transfer_id);
             if deleting {
                 transfer_status_write_clock().forget(&transfer_id);
+                super::event_loop::forget_download_retry_state(&transfer_id);
+                super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);
             }
 
             if removed_pending.is_some() || !search_ids.is_empty() {
@@ -2358,6 +2360,8 @@ async fn handle_command_inner(
                                 up_peer_part_status: None,
                                 ember_verified: false,
                                 friends_only: transfer_friends_only,
+                                browsable: None,
+                                friend_hash: None,
                             };
                             // Not best-effort: this row is what lets the download
                             // resume after a restart, so a swallowed failure here
@@ -3778,6 +3782,8 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::RefreshChannelMembers { channel_id } => {
+            state.channel_roster_cache = None;
+            state.channel_view_cache.remove(&channel_id);
             if !settings.ember_native_enabled || db.chat_locked() {
                 return;
             }
@@ -3794,6 +3800,8 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::ChannelKeysChanged { channel_id } => {
+            state.channel_roster_cache = None;
+            state.channel_view_cache.remove(&channel_id);
             state.channel_epoch_fetch_at.remove(&channel_id);
             let _ = app_handle.emit(
                 "ember:channel-moderation",
@@ -3809,6 +3817,8 @@ async fn handle_command_inner(
             channel_id,
             departed,
         } => {
+            state.channel_roster_cache = None;
+            state.channel_view_cache.remove(&channel_id);
             if !settings.ember_native_enabled || db.chat_locked() {
                 return;
             }
@@ -3817,6 +3827,10 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::SetChannelFocus { channel_id } => {
+            if let Some(cid) = channel_id {
+                state.channel_roster_cache = None;
+                state.channel_view_cache.remove(&cid);
+            }
             if state.channel_focused == channel_id {
                 return;
             }
@@ -3998,6 +4012,9 @@ async fn handle_command_inner(
             // room could be re-STOREd once more, with a 24 h record TTL, inside
             // the cache's TTL. Dropping the snapshot costs one re-read.
             state.channel_roster_cache = None;
+            if member.is_none() {
+                forget_channel_state(state, db, &channel_id);
+            }
             drop_channel_transfers_for(
                 state,
                 app_handle,
@@ -4157,6 +4174,7 @@ async fn handle_command_inner(
             let local_index = local_index.clone();
             let transfer_manager = transfer_manager.clone();
             let friend_hashes = friend_hashes.clone();
+            let mutual_friend_hashes = mutual_friend_hashes.clone();
             let geoip = geoip.clone();
             tokio::spawn(async move {
                 let snap = upload_queue_snapshot(
@@ -4165,6 +4183,7 @@ async fn handle_command_inner(
                     &local_index,
                     &transfer_manager,
                     &friend_hashes,
+                    &mutual_friend_hashes,
                     &geoip,
                 )
                 .await;
@@ -4182,6 +4201,7 @@ async fn handle_command_inner(
             // so the clones are cheap and the task borrows nothing from `state`.
             let credit_manager = credit_manager.clone();
             let friend_hashes = friend_hashes.clone();
+            let mutual_friend_hashes = mutual_friend_hashes.clone();
             let upload_queue = upload_queue.clone();
             let geoip = geoip.clone();
             let db = db.clone();
@@ -4189,6 +4209,7 @@ async fn handle_command_inner(
                 let snap = known_clients_snapshot(
                     &credit_manager,
                     &friend_hashes,
+                    &mutual_friend_hashes,
                     &upload_queue,
                     &geoip,
                     &db,
@@ -6819,6 +6840,36 @@ async fn handle_command_inner(
             }
         }
 
+        NetworkCommand::BrowseSource {
+            transfer_id,
+            ip,
+            port,
+            user_hash,
+            awaiting_callback,
+            request_id,
+            tx,
+        } => {
+            let started = super::source_browse::start_source_browse(
+                state,
+                settings,
+                transfer_manager,
+                source_manager,
+                shared_banned_ips,
+                app_handle,
+                ember_hash,
+                super::source_browse::SourceBrowseArgs {
+                    transfer_id,
+                    ip,
+                    port,
+                    user_hash,
+                    awaiting_callback,
+                    request_id,
+                },
+            )
+            .await;
+            let _ = tx.send(started);
+        }
+
         NetworkCommand::BrowseFriend {
             ember_hash: friend_eh,
             request_id,
@@ -7143,6 +7194,7 @@ async fn handle_command_inner(
                 settings,
                 app_handle,
                 upload_queue,
+                transfer_manager,
                 removed_hash,
                 "Friend was removed",
             )

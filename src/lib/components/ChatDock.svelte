@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { fly } from 'svelte/transition';
+  import { fade, fly } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import { cubicOut } from 'svelte/easing';
   import { prefersReducedMotion } from 'svelte/motion';
   import { goto } from '$app/navigation';
@@ -282,32 +283,33 @@
    * Online first, then by name — the order the old picker used, kept because it
    * answers the question people actually open this to ask.
    */
-  let friendRows = $derived<SwitcherRow[]>(
-    chatDisabled
-      ? []
-      : [...$friendsList]
-          .filter(
-            (f) =>
-              !$chatTabs.some((t) => t.hash === f.user_hash.toLowerCase()) &&
-              chatAllowedWith($appSettings, f.user_hash),
-          )
-          .map((f) => {
-            const hash = f.user_hash.toLowerCase();
-            return {
-              kind: 'friend' as const,
-              hash,
-              name: f.nickname?.trim() || $friendNames.get(hash) || `${hash.slice(0, 8)}\u2026`,
-              label: friendLabel(hash, f.nickname, $friendNames),
-              online: isOnline(f.user_hash),
-              presence: presenceOf(f.user_hash),
-              unread: 0,
-            };
-          })
-          .sort((a, b) => {
-            if (a.online !== b.online) return a.online ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          }),
-  );
+  const friendNameCollator = new Intl.Collator();
+  let friendRows = $derived.by<SwitcherRow[]>(() => {
+    if (chatDisabled || !switcherOpen) return [];
+    const openTabHashes = new Set($chatTabs.map((t) => t.hash));
+    return [...$friendsList]
+      .filter(
+        (f) =>
+          !openTabHashes.has(f.user_hash.toLowerCase()) &&
+          chatAllowedWith($appSettings, f.user_hash),
+      )
+      .map((f) => {
+        const hash = f.user_hash.toLowerCase();
+        return {
+          kind: 'friend' as const,
+          hash,
+          name: f.nickname?.trim() || $friendNames.get(hash) || `${hash.slice(0, 8)}\u2026`,
+          label: friendLabel(hash, f.nickname, $friendNames),
+          online: isOnline(f.user_hash),
+          presence: presenceOf(f.user_hash),
+          unread: 0,
+        };
+      })
+      .sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return friendNameCollator.compare(a.name, b.name);
+      });
+  });
 
   let needle = $derived(searchNeedle(query));
   let shownOpen = $derived(filterSwitcherRows(openRows, needle));
@@ -820,6 +822,8 @@
             <path d="M2.5 4.5h11M6.5 4.5V3a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v1.5M4 4.5l.7 8.6a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.7-8.6"/>
           </svg>
         </button>
+        <!-- Sets Delete apart from New chat beside it, one slip away. -->
+        <span class="dock-sep" aria-hidden="true"></span>
       {/if}
       <button
         type="button"
@@ -1034,7 +1038,12 @@
           <div class="dock-offers-title">{m.chat_dock_offers_title()}</div>
           {#each pendingOffers as offer (`${offer.user_hash}:${offer.file_hash}`)}
             {@const accepting = $acceptingOffer === offerKey(offer.user_hash, offer.file_hash)}
-            <div class="dock-offer">
+            <div
+              class="dock-offer"
+              in:fly={{ y: 6, duration: prefersReducedMotion.current ? 0 : 200 }}
+              out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+              animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
+            >
               <div class="dock-offer-info">
                 <span class="dock-offer-name"><bdi dir="auto">{offer.file_name}</bdi></span>
                 <span class="dock-offer-meta">
@@ -1294,6 +1303,14 @@
     color: var(--danger);
   }
 
+  .dock-sep {
+    flex-shrink: 0;
+    width: 1px;
+    height: 16px;
+    margin-inline: 4px;
+    background: var(--border);
+  }
+
   .dock-elsewhere {
     flex-shrink: 0;
     min-width: 20px;
@@ -1307,6 +1324,13 @@
     font-weight: 700;
     line-height: 1.4;
     cursor: pointer;
+    /* The sidebar badge's pop, so a count arriving reads the same in both. */
+    animation: dock-badge-in 460ms cubic-bezier(0.34, 1.6, 0.5, 1);
+  }
+
+  @keyframes dock-badge-in {
+    0%   { transform: scale(0.7); }
+    100% { transform: scale(1); }
   }
 
   .dock-elsewhere:focus-visible {

@@ -14,6 +14,21 @@
   import IconX from '$lib/components/IconX.svelte';
   import IconGear from '$lib/components/IconGear.svelte';
   import ChannelLanguagePicker from '$lib/components/ChannelLanguagePicker.svelte';
+  import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
+  import DialogIcon, { type DialogIconName } from '$lib/components/DialogIcon.svelte';
+
+  /** Channel settings' card titles, by section. */
+  const RS_TITLE_ICONS: Record<'name' | 'topic' | 'language' | 'invite' | 'announce' | 'slow' | 'key' | 'succession' | 'delete', DialogIconName> = {
+    name: 'pencil',
+    topic: 'chat',
+    language: 'globe',
+    invite: 'link',
+    announce: 'megaphone',
+    slow: 'clock',
+    key: 'key',
+    succession: 'handover',
+    delete: 'trash',
+  };
   import RoomLibrarySettingsDialog from '$lib/components/RoomLibrarySettingsDialog.svelte';
   import RoomLibraryBrowser from '$lib/components/RoomLibraryBrowser.svelte';
   import {
@@ -1089,20 +1104,29 @@
    *  ordering by name alone buried the members who could answer among the
    *  ones last seen days ago. */
   const PRESENCE_RANK = { online: 0, away: 1, offline: 2 } as const;
+  const memberSortCollator = new Intl.Collator();
 
-  let sortedMembers = $derived(
-    members.slice().sort((a, b) => {
+  // Only changes when a member actually crosses an online/away/offline bucket
+  // boundary (typically minutes apart), not on every 1s `presenceNow` tick.
+  let memberPresenceSignature = $derived(
+    members.map((m) => PRESENCE_RANK[presenceOf(m, presenceNow)]).join(''),
+  );
+
+  let sortedMembers = $derived.by(() => {
+    void memberPresenceSignature;
+    const now = untrack(() => presenceNow);
+    return members.slice().sort((a, b) => {
       if (a.is_self !== b.is_self) return a.is_self ? -1 : 1;
       if (a.banned !== b.banned) return a.banned ? 1 : -1;
       const presence =
-        PRESENCE_RANK[presenceOf(a, presenceNow)] - PRESENCE_RANK[presenceOf(b, presenceNow)];
+        PRESENCE_RANK[presenceOf(a, now)] - PRESENCE_RANK[presenceOf(b, now)];
       if (presence !== 0) return presence;
       if (a.moderator !== b.moderator) return a.moderator ? -1 : 1;
       const an = (a.nickname || a.member_pubkey).toLowerCase();
       const bn = (b.nickname || b.member_pubkey).toLowerCase();
-      return an.localeCompare(bn);
-    }),
-  );
+      return memberSortCollator.compare(an, bn);
+    });
+  });
 
   /** From this many members the pane offers a filter: below it, the whole
    *  list is already in view. */
@@ -1846,14 +1870,18 @@
     document.addEventListener('focusout', onCardMenuFocusOut);
     document.addEventListener('keydown', onPageKeydown);
     // Local arithmetic against a clock, not a poll: nothing is fetched here.
-    // A second is the resolution the mesh now works at, so anything coarser
-    // would be the UI reintroducing a delay the protocol no longer has.
-    const presenceTimer = setInterval(() => {
+    // Paused while hidden so minimized windows do no 1 Hz work; snapped back
+    // to current wall time as soon as the window returns.
+    const tickPresenceClock = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       presenceNow = Math.floor(Date.now() / 1000);
-    }, 1_000);
+    };
+    const presenceTimer = setInterval(tickPresenceClock, 1_000);
+    document.addEventListener('visibilitychange', tickPresenceClock);
     return () => {
       cancelled = true;
       clearInterval(presenceTimer);
+      document.removeEventListener('visibilitychange', tickPresenceClock);
       clearInterval(gatherTimer);
       document.removeEventListener('visibilitychange', onGatherVisibilityChange);
       unlistenMembers?.();
@@ -2096,14 +2124,63 @@
     searchOpen = false;
     searchQuery = '';
     searchHits = [];
+    searchedNeedle = '';
     searchRan = false;
     searching = false;
     searchError = null;
     transcriptFocus = null;
   }
 
+  /** Emptying the box puts the room back as it was, rather than leaving the
+   *  last query's hits under a field that no longer asks for them. */
+  function clearSearchResults() {
+    searchGen++;
+    searchHits = [];
+    searchedNeedle = '';
+    searchRan = false;
+    searching = false;
+    searchError = null;
+  }
+
+  function closeSearchOnEscape(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    resetSearch();
+  }
+
   function focusHit(messageId: number) {
     transcriptFocus = { id: messageId };
+  }
+
+  /** How long a banner, the search bar or its results take to slide open;
+   *  none for reduced motion. In only: the room view is not rebuilt per room,
+   *  so an outro would show the last room's banner over the next one. */
+  let revealMs = $derived(prefersReducedMotion.current ? 0 : 180);
+
+  /** The query the hits on screen answer, lowercased the way the backend
+   *  matched it. Not `searchQuery`, which the user may already be retyping. */
+  let searchedNeedle = $state('');
+  /** How much of the line before a match stays visible; the row is one line
+   *  cut at the end, so a match deep in a long message would be cut off. */
+  const HIT_LEAD_CHARS = 40;
+
+  /** A hit's line split around its match, or null to show it plain when the
+   *  match can't be located (case folding that changes the length, say). */
+  function hitParts(text: string): { before: string; match: string; after: string } | null {
+    const needle = searchedNeedle;
+    if (!needle) return null;
+    const lower = text.toLowerCase();
+    if (lower.length !== text.length) return null;
+    const at = lower.indexOf(needle);
+    if (at < 0) return null;
+    let start = at > HIT_LEAD_CHARS ? at - HIT_LEAD_CHARS : 0;
+    if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start++;
+    return {
+      before: (start > 0 ? '…' : '') + text.slice(start, at),
+      match: text.slice(at, at + needle.length),
+      after: text.slice(at + needle.length),
+    };
   }
 
   async function runSearch() {
@@ -2123,6 +2200,7 @@
       // a slower earlier search must not overwrite a later one's hits.
       if (gen === searchGen && id === selectedId) {
         searchHits = hits;
+        searchedNeedle = query.toLowerCase();
         searchRan = true;
       }
     } catch (e) {
@@ -2301,6 +2379,7 @@
     gatherWalk = newGatherWalk();
     if (notifyEmpty || pendingNotifyEmpty) discovering = true;
     let found: GatheredChannelInfo[] | null = null;
+    let newCount = 0;
     let err: unknown = null;
     try {
       if (discovered.length === 0) {
@@ -2312,6 +2391,7 @@
       }
       const result = await gatherChannels(gatherWalk);
       const prior = new Map(discovered.map((item) => [item.channel_id, item]));
+      newCount = result.filter((item) => !item.joined && !prior.has(item.channel_id)).length;
       discovered = result.map((item) =>
         withKnownMemberCount(item, prior.get(item.channel_id)),
       );
@@ -2331,6 +2411,17 @@
       if (shouldNotify) {
         if (err) toastError(translateError(err, m.error_operation_failed()));
         else if (found && found.length === 0) toast(m.channels_none_found());
+        // A click that changed nothing on screen still says it looked.
+        else if (found && newCount === 0) toast(m.channels_discover_up_to_date());
+        else if (found) {
+          toast(
+            plural(newCount, {
+              one: () => m.channels_discover_new_one({ count: newCount }),
+              oneShowsCount: true,
+              other: () => m.channels_discover_new_other({ count: newCount }),
+            }),
+          );
+        }
       }
       if (!gatherInFlight) {
         discovering = false;
@@ -2858,7 +2949,18 @@
   /** Right-click opens the same menu the button does, rather than a second one
    *  that would have to be kept in step with it. Shared by member and room rows. */
   function openCardMenu(e: MouseEvent) {
-    const row = e.currentTarget as HTMLElement;
+    openMenuIn(e, e.currentTarget as HTMLElement);
+  }
+
+  /** A member's name opens their menu, as a right-click on the row does. Not
+   *  while the name is being selected to copy it. */
+  function openMemberMenuFromName(e: MouseEvent) {
+    if (window.getSelection()?.toString()) return;
+    const row = (e.currentTarget as HTMLElement).closest('li');
+    if (row) openMenuIn(e, row);
+  }
+
+  function openMenuIn(e: MouseEvent, row: HTMLElement) {
     const menu = row.querySelector('details.card-more') as HTMLDetailsElement | null;
     if (!menu) return;
     e.preventDefault();
@@ -3084,7 +3186,10 @@
   let roomXferMoving = $derived(roomTransfers.some((t) => t.status === 'active'));
   $effect(() => {
     if (!roomXferMoving) return;
-    const timer = setInterval(() => (xferNow = Date.now()), 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      xferNow = Date.now();
+    }, 1000);
     return () => clearInterval(timer);
   });
 
@@ -3178,6 +3283,10 @@
   );
   const offersSeen = new Set<string>();
   $effect(() => {
+    const allTransferIds = new Set(Object.keys($channelTransfers));
+    for (const id of offersSeen) {
+      if (!allTransferIds.has(id)) offersSeen.delete(id);
+    }
     const fresh = roomTransfers.filter((t) => t.status === 'awaiting' && !offersSeen.has(t.xfer_id));
     if (fresh.length === 0) return;
     for (const t of fresh) offersSeen.add(t.xfer_id);
@@ -3265,16 +3374,21 @@
     {/if}
   </div>
   <div class="header-actions">
+    <!-- Each button holds both of its labels in one cell and shows one, so it
+         is as wide as the longer either way and its neighbours never move. -->
     <button class="ghost refresh-btn" onclick={handleDiscover} disabled={discovering}>
-      {#if discovering}
-        <span class="spinner xs" aria-hidden="true"></span>
-        {m.channels_discovering()}
-      {:else}
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
-        </svg>
-        {m.channels_discover()}
-      {/if}
+      <span class="label-stack">
+        <span class="label-alt" class:shown={discovering}>
+          <span class="spinner xs" aria-hidden="true"></span>
+          {m.channels_discovering()}
+        </span>
+        <span class="label-alt" class:shown={!discovering}>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
+          </svg>
+          {m.channels_discover()}
+        </span>
+      </span>
     </button>
     <button
       class="ghost"
@@ -3283,7 +3397,10 @@
       disabled={needsUsername && composeMode !== 'join'}
       title={needsUsername && composeMode !== 'join' ? m.channels_username_required() : undefined}
     >
-      {composeMode === 'join' ? m.common_cancel() : m.channels_join_title()}
+      <span class="label-stack">
+        <span class="label-alt" class:shown={composeMode === 'join'}>{m.common_cancel()}</span>
+        <span class="label-alt" class:shown={composeMode !== 'join'}>{m.channels_join_title()}</span>
+      </span>
     </button>
     <button
       class="add-btn primary"
@@ -3292,7 +3409,10 @@
       disabled={needsUsername && composeMode !== 'create'}
       title={needsUsername && composeMode !== 'create' ? m.channels_username_required() : undefined}
     >
-      {composeMode === 'create' ? m.common_cancel() : m.channels_create()}
+      <span class="label-stack">
+        <span class="label-alt" class:shown={composeMode === 'create'}>{m.common_cancel()}</span>
+        <span class="label-alt" class:shown={composeMode !== 'create'}>{m.channels_create()}</span>
+      </span>
     </button>
   </div>
 </div>
@@ -3414,7 +3534,7 @@
         handleClaimUsername();
       }}
     >
-      <p class="form-title">{m.channels_username_title()}</p>
+      <DialogCardTitle icon="user">{m.channels_username_title()}</DialogCardTitle>
       <p class="form-hint">{m.channels_username_hint()}</p>
       <div class="add-form-inner">
         <input
@@ -3430,6 +3550,7 @@
             usernameDraft = sanitizeChannelUsernameInput(e.currentTarget.value);
           }}
         />
+        <span class="name-count" aria-hidden="true">{[...usernameDraft].length}/{CHANNEL_USERNAME_MAX}</span>
         <button type="submit" disabled={!isValidChannelUsername(usernameDraft) || claimingUsername}>
           {claimingUsername ? m.channels_saving() : m.channels_username_save()}
         </button>
@@ -3443,7 +3564,7 @@
         handleCreate();
       }}
     >
-      <p class="form-title">{m.channels_create_title()}</p>
+      <DialogCardTitle icon="hash">{m.channels_create_title()}</DialogCardTitle>
       <div class="add-form-inner">
         <input
           bind:value={createName}
@@ -3482,7 +3603,7 @@
         handleJoin();
       }}
     >
-      <p class="form-title">{m.channels_join_title()}</p>
+      <DialogCardTitle icon="link">{m.channels_join_title()}</DialogCardTitle>
       <div class="add-form-inner">
         <input
           class="join-input"
@@ -3570,6 +3691,7 @@
         inert={listCollapsed && !!selected}
       >
         {#if directoryList.length > 0}
+          <div class="list-search-header">
           <div class="search-wrap">
             <span class="search-icon" aria-hidden="true">
               <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
@@ -3597,6 +3719,7 @@
             <!-- The arrow keys move a highlight the search box cannot
                  describe on its own, so the room under it is read out. -->
             <span class="sr-only" aria-live="polite">{highlightedRow?.name ?? ''}</span>
+          </div>
           </div>
         {/if}
         <div class="list-scroll" bind:this={listScrollEl}>
@@ -3884,16 +4007,6 @@
                       </svg>
                     </button>
                   {:else}
-                    <button
-                      type="button"
-                      class="chan-door chan-join"
-                      disabled={joiningIds.includes(ch.channel_id) || needsUsername}
-                      title={needsUsername ? m.channels_username_required() : undefined}
-                      aria-label={joiningIds.includes(ch.channel_id) ? undefined : m.channels_join_room_aria({ name: ch.name })}
-                      onclick={() => joinCard(ch)}
-                    >{joiningIds.includes(ch.channel_id)
-                      ? m.channels_joining()
-                      : m.channels_join()}</button>
                     {#if !ch.is_owner}
                       {@const stored = storedChannelIds.has(ch.channel_id)}
                       <button
@@ -3921,6 +4034,16 @@
                         </svg>
                       </button>
                     {/if}
+                    <button
+                      type="button"
+                      class="chan-door chan-join"
+                      disabled={joiningIds.includes(ch.channel_id) || needsUsername}
+                      title={needsUsername ? m.channels_username_required() : undefined}
+                      aria-label={joiningIds.includes(ch.channel_id) ? undefined : m.channels_join_room_aria({ name: ch.name })}
+                      onclick={() => joinCard(ch)}
+                    >{joiningIds.includes(ch.channel_id)
+                      ? m.channels_joining()
+                      : m.channels_join()}</button>
                   {/if}
                 </div>
               </div>
@@ -4026,7 +4149,7 @@
             {/if}
           </div>
         {:else}
-          <header class="conv-header">
+          <header class="conv-header" data-toast-below>
             <button class="back-btn" onclick={clearSelection} aria-label={m.common_back()}>
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M10 3L5 8l5 5"/>
@@ -4162,13 +4285,15 @@
                   <span class="toggle-badge" aria-hidden="true">{roomOffersWaiting}</span>
                 {/if}
               </button>
-              {#if selectedWelcomeHidden}
-                <!-- The way back to a welcome the reader hid. Only here while
-                     it is hidden, so it costs the header nothing otherwise. -->
+              {#if selected.welcome.trim()}
+                <!-- Present whether the welcome is shown or hidden, so the
+                     icons beside it never shift under the pointer. -->
                 <button
                   class="icon-btn"
+                  class:on={!selectedWelcomeHidden}
                   onclick={() => toggleWelcomeFold(selected.channel_id, selected.welcome)}
-                  title={m.channels_welcome_show()}
+                  title={selectedWelcomeHidden ? m.channels_welcome_show() : m.channels_welcome_hide()}
+                  aria-pressed={!selectedWelcomeHidden}
                   aria-label={m.channels_welcome_show()}
                 >
                   <!-- A note rather than a megaphone: the megaphone beside the
@@ -4245,7 +4370,7 @@
             </div>
           </header>
           {#if selected.welcome.trim() && !selectedWelcomeHidden}
-            <div class="welcome-banner" role="note">
+            <div class="welcome-banner" role="note" in:slide={{ duration: revealMs }}>
               <p><bdi dir="auto">{selected.welcome}</bdi></p>
               <button
                 type="button"
@@ -4261,7 +4386,7 @@
             </div>
           {/if}
           {#if selected.successor_id}
-            <div class="successor-banner" role="status">
+            <div class="successor-banner" role="status" in:slide={{ duration: revealMs }}>
               <span>{m.channels_successor_banner()}</span>
               <button
                 class="ghost"
@@ -4271,12 +4396,12 @@
               >{openingSuccessor ? m.channels_opening_successor() : m.channels_open_successor()}</button>
             </div>
           {:else if transferPendingTo}
-            <div class="successor-banner" role="status">
+            <div class="successor-banner" role="status" in:slide={{ duration: revealMs }}>
               <span>{m.channels_transfer_started()}</span>
             </div>
           {/if}
           {#if selected.newer_key}
-            <div class="key-behind-banner newer-banner" role="status">
+            <div class="key-behind-banner newer-banner" role="status" in:slide={{ duration: revealMs }}>
               <div class="newer-text">
                 <strong>{m.channels_newer_key()}</strong>
                 <span>{m.channels_newer_key_body()}</span>
@@ -4284,13 +4409,13 @@
               <span class="newer-actions">{@render updateAction()}</span>
             </div>
           {:else if selected.key_behind}
-            <div class="key-behind-banner" role="status">
+            <div class="key-behind-banner" role="status" in:slide={{ duration: revealMs }}>
               <strong>{m.channels_key_behind()}</strong>
               <span>{m.channels_key_behind_body()}</span>
             </div>
           {/if}
           {#if selected.newer_lines > 0 || selected.newer_envelope}
-            <div class="successor-banner" role="status">
+            <div class="successor-banner" role="status" in:slide={{ duration: revealMs }}>
               <span>
                 {#if selected.newer_lines > 0}{newerLinesLabel}{/if}
                 {#if selected.newer_envelope}{m.channels_newer_envelope()}{/if}
@@ -4313,13 +4438,13 @@
                arriving offer opens it on wide windows; where it stays shut
                (narrow, or closed by the user) this says a file is waiting. -->
           {#if roomOffersWaiting > 0 && !membersOpen}
-            <div class="offers-banner" role="status">
+            <div class="offers-banner" role="status" in:slide={{ duration: revealMs }}>
               <span>{roomOffersLabel}</span>
               <button type="button" class="ghost" onclick={reviewRoomOffers}>{m.channels_offers_review()}</button>
             </div>
           {/if}
           {#if successorPromptShown}
-            <div class="successor-banner successor-prompt" role="status">
+            <div class="successor-banner successor-prompt" role="status" in:slide={{ duration: revealMs }}>
               <span>{m.channels_successor_prompt()}</span>
               <span class="newer-actions">
                 <button type="button" class="ghost" onclick={() => openRoomSettings('succession')}>
@@ -4332,7 +4457,7 @@
             </div>
           {/if}
           {#if !selected.is_owner && !selected.successor_id && nomineeNotice}
-            <div class="successor-banner" role="status">
+            <div class="successor-banner" role="status" in:slide={{ duration: revealMs }}>
               <span>{nomineeNotice}</span>
               {#if selected.can_claim}
                 <button class="ghost" disabled={claiming} onclick={() => (claimOpen = true)}>
@@ -4346,7 +4471,7 @@
                Owners and moderators are exempt, so it says so rather than
                implying a limit they will never hit. -->
           {#if selected.slow_mode_secs > 0}
-            <p class="room-notice" role="status">
+            <p class="room-notice" role="status" in:slide={{ duration: revealMs }}>
               {selected.is_owner || selected.you_are_moderator
                 ? m.channels_slow_mode_notice_exempt({
                     wait: slowModeLabel(selected.slow_mode_secs),
@@ -4359,6 +4484,7 @@
           {#if searchOpen}
             <form
               class="room-search"
+              in:slide={{ duration: revealMs }}
               onsubmit={(e) => {
                 e.preventDefault();
                 runSearch();
@@ -4370,25 +4496,32 @@
                 placeholder={m.channels_search_placeholder()}
                 aria-label={m.channels_search_room()}
                 use:autoFocus
-                onkeydown={(e) => {
-                  if (e.key !== 'Escape') return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  resetSearch();
+                oninput={() => {
+                  if (!searchQuery.trim()) clearSearchResults();
                 }}
+                onkeydown={closeSearchOnEscape}
               />
               <button type="submit" disabled={!searchQuery.trim() || searching}>
                 {searching ? m.channels_searching() : m.common_search()}
               </button>
+              <button
+                type="button"
+                class="room-search-close"
+                onclick={resetSearch}
+                title={m.common_close()}
+                aria-label={m.common_close()}
+              ><IconX size={14} /></button>
             </form>
             {#if searchRan}
-              <div class="search-results" aria-live="polite">
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="search-results" aria-live="polite" onkeydown={closeSearchOnEscape} in:slide={{ duration: revealMs }}>
                 {#if searchError}
                   <p class="muted list-empty">{searchError}</p>
                 {:else if visibleSearchHits.length === 0}
                   <p class="muted list-empty">{m.channels_search_none()}</p>
                 {:else}
                   {#each visibleSearchHits as hit (hit.id)}
+                    {@const parts = hitParts(hit.message)}
                     <button
                       type="button"
                       class="search-hit"
@@ -4398,7 +4531,7 @@
                       <span class="search-hit-who">
                         <bdi dir="auto">{memberNames[hit.sender_pubkey] || shortId(hit.sender_pubkey)}</bdi>
                       </span>
-                      <span class="search-hit-text"><bdi dir="auto">{hit.message}</bdi></span>
+                      <span class="search-hit-text"><bdi dir="auto">{#if parts}{parts.before}<mark class="search-hit-mark">{parts.match}</mark>{parts.after}{:else}{hit.message}{/if}</bdi></span>
                       <span class="search-hit-when">{formatRelativeTime(hit.timestamp, presenceNow)}</span>
                     </button>
                   {/each}
@@ -4577,7 +4710,13 @@
                   </div>
                   <div class="member-identity">
                     <span class="member-name-row">
-                      <span class="member-name" title={roomMemberLabel(mem)}>
+                      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                      <span
+                        class="member-name"
+                        class:opens-menu={memberHasMenu(mem)}
+                        title={roomMemberLabel(mem)}
+                        onclick={memberHasMenu(mem) ? openMemberMenuFromName : undefined}
+                      >
                         <bdi dir="auto">{roomMemberLabel(mem)}</bdi>
                       </span>
                       {#if isChannelLanguage(mem.language)}
@@ -4691,6 +4830,7 @@
                             : friendRelation === 'incoming'
                               ? m.channels_friend_action_incoming()
                               : m.channels_add_friend()}</button>
+                        <div class="menu-sep" role="separator"></div>
                         <!-- Two scopes, because the same person can be
                              tiresome in one room and worth reading in
                              another. A global ignore hides the per-room
@@ -4720,6 +4860,9 @@
                         >{ignoreScope === 'global'
                           ? m.channels_unignore()
                           : m.channels_ignore_everywhere()}</button>
+                        {#if (canModerate && (mem.banned || !isChannelOwner(mem))) || (selected.is_owner && !mem.banned && !selected.successor_id)}
+                          <div class="menu-sep" role="separator"></div>
+                        {/if}
                         {#if canModerate}
                           {#if mem.banned}
                             <button
@@ -4960,6 +5103,8 @@
 {#if previewRoom}
   {@const ch = previewRoom}
   {@const memberCount = directoryMemberCount(ch)}
+  {@const listing = discoveredById.get(ch.channel_id)}
+  {@const friendsHere = listing?.friends_present ?? 0}
   {@const joining = joiningIds.includes(ch.channel_id)}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
@@ -4983,10 +5128,13 @@
       tabindex="-1"
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <div class="room-settings-heading">
-          <span id="room-preview-title" class="modal-title room-preview-name"><bdi dir="auto">{ch.name}</bdi></span>
-          <span class="room-settings-room">{ch.visibility === 'private' ? m.channels_private_badge() : m.channels_public_badge()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="hash" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="room-preview-title" class="dlg-title room-preview-name"><bdi dir="auto">{ch.name}</bdi></span>
+          <span class="dlg-subtitle">
+            <span class="dlg-chip" class:success={ch.visibility !== 'private'}>{ch.visibility === 'private' ? m.channels_private_badge() : m.channels_public_badge()}</span>
+          </span>
         </div>
         <button type="button" class="icon-close" onclick={() => (previewId = null)} title={m.common_close()} aria-label={m.common_close()}>
           <IconX size={15} />
@@ -5004,6 +5152,18 @@
               few: () => m.channels_members_few({ count: memberCount }),
               other: () => m.channels_members_n({ count: memberCount }),
             })}</li>
+          {:else}
+            <li class="room-preview-unknown">{m.channels_preview_size_unknown()}</li>
+          {/if}
+          {#if friendsHere > 0}
+            <li class="room-preview-friends">{plural(friendsHere, {
+              one: () => m.channels_preview_friends_one({ count: friendsHere }),
+              oneShowsCount: true,
+              other: () => m.channels_preview_friends_other({ count: friendsHere }),
+            })}</li>
+          {/if}
+          {#if listing?.listed_since}
+            <li>{m.channels_preview_first_seen({ when: formatRelativeTime(listing.listed_since, presenceNow) })}</li>
           {/if}
           {#if isChannelLanguage(ch.language)}
             {@const languageName = channelLanguageName(ch.language)}
@@ -5041,6 +5201,10 @@
   </div>
 {/if}
 
+{#snippet rsTitle(icon: 'name' | 'topic' | 'language' | 'invite' | 'announce' | 'slow' | 'key' | 'succession' | 'delete', text: string)}
+  <DialogCardTitle icon={RS_TITLE_ICONS[icon]} danger={icon === 'delete'}>{text}</DialogCardTitle>
+{/snippet}
+
 {#if selected?.is_owner && roomInfoOpen}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
@@ -5063,16 +5227,26 @@
       tabindex="-1"
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <div class="room-settings-heading">
-          <span id="room-settings-title" class="modal-title">{m.channels_room_settings()}</span>
-          <span class="room-settings-room" title={selected.name}><bdi dir="auto">{selected.name}</bdi></span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="hash" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="room-settings-title" class="dlg-title">{m.channels_room_settings()}</span>
+          <span class="dlg-subtitle">
+            <span class="dlg-subtitle-text" title={selected.name}><bdi dir="auto">{selected.name}</bdi></span>
+            <span class="dlg-chip" class:success={selected.visibility !== 'private'}>
+              {selected.visibility === 'private' ? m.channels_private_badge() : m.channels_public_badge()}
+            </span>
+          </span>
         </div>
         <button type="button" class="icon-close" onclick={requestCloseRoomSettings} title={m.common_close()} aria-label={m.common_close()}>
           <IconX size={15} />
         </button>
       </div>
+      <!-- Two columns, the room on the left and its rules on the right, with
+           succession and deleting it across the foot: all of it on screen at
+           once rather than a column long enough to scroll. -->
       <div class="modal-body room-settings-body">
+        <div class="rs-col">
         {#if !selected.successor_id}
           <form
             class="succession-form"
@@ -5081,7 +5255,7 @@
               void handleRename();
             }}
           >
-            <p class="succession-title">{m.channels_rename_title()}</p>
+            {@render rsTitle('name', m.channels_rename_title())}
             <p class="succession-hint">{m.channels_rename_hint()}</p>
             <div class="rename-row">
               <input
@@ -5103,38 +5277,54 @@
           </form>
         {/if}
         <form
-          class="moderation-form"
+          class="moderation-form rs-fill"
           onsubmit={(e) => {
             e.preventDefault();
             handleSaveModeration();
           }}
         >
-          <p class="succession-title">{m.channels_edit_moderation()}</p>
-          <input
-            bind:value={editTopic}
-            maxlength="64"
-            placeholder={m.channels_topic_placeholder()}
-            aria-label={m.channels_topic_placeholder()}
-            oninput={() => (editingModeration = true)}
-          />
+          {@render rsTitle('topic', m.channels_edit_moderation())}
+          <!-- Labelled above, not only by a placeholder that goes once the
+               field has text; counted like the name, against the same caps. -->
+          <label class="succession-field">
+            <span class="field-head">
+              <span>{m.channels_topic_placeholder()}</span>
+              <span class="name-count" aria-hidden="true">{[...editTopic].length}/64</span>
+            </span>
+            <input
+              bind:value={editTopic}
+              maxlength="64"
+              oninput={() => (editingModeration = true)}
+            />
+          </label>
           <!-- Matches CHANNEL_WELCOME_MAX. The backend truncates past it
                rather than refusing, so a larger box silently ate half a
                long welcome. Bytes there, characters here, so non-ASCII
                can still be trimmed — but not by 2x. -->
-          <textarea
-            bind:value={editWelcome}
-            maxlength="256"
-            rows="2"
-            placeholder={m.channels_welcome_placeholder()}
-            aria-label={m.channels_welcome_placeholder()}
-            oninput={() => (editingModeration = true)}
-          ></textarea>
-          <button type="submit" disabled={moderationBusy}>
+          <label class="succession-field rs-grow">
+            <span class="field-head">
+              <span>{m.channels_welcome_placeholder()}</span>
+              <span class="name-count" aria-hidden="true">{[...editWelcome].length}/256</span>
+            </span>
+            <textarea
+              bind:value={editWelcome}
+              maxlength="256"
+              rows="3"
+              oninput={() => (editingModeration = true)}
+            ></textarea>
+          </label>
+          <button
+            type="submit"
+            class="moderation-save"
+            disabled={moderationBusy || (editTopic === selected.topic && editWelcome === selected.welcome)}
+          >
             {savingModeration ? m.channels_saving() : m.channels_save_moderation()}
           </button>
         </form>
+        </div>
+        <div class="rs-col">
         <div class="succession-form">
-          <p class="succession-title">{m.channels_language_label()}</p>
+          {@render rsTitle('language', m.channels_language_label())}
           <p class="succession-hint" id="room-language-hint">{m.channels_language_hint()}</p>
           <ChannelLanguagePicker
             bind:value={roomLanguage}
@@ -5143,8 +5333,10 @@
             onchange={(v) => void handleLanguage(v)}
           />
         </div>
-        <div class="succession-form">
-          <p class="succession-title">{m.channels_invite_policy_title()}</p>
+        <!-- The room's rules, one card of rows rather than a card each. -->
+        <div class="succession-form rs-rules">
+        <div class="rs-rule">
+          {@render rsTitle('invite', m.channels_invite_policy_title())}
           <p class="succession-hint">{m.channels_invite_policy_hint()}</p>
           <ToggleSwitch
             bind:checked={inviteOwnerOnly}
@@ -5153,8 +5345,8 @@
             onchange={(v) => void handleInvitePolicy(v)}
           />
         </div>
-        <div class="succession-form">
-          <p class="succession-title">{m.channels_announce_title()}</p>
+        <div class="rs-rule">
+          {@render rsTitle('announce', m.channels_announce_title())}
           <p class="succession-hint">{m.channels_announce_hint()}</p>
           <ToggleSwitch
             bind:checked={announceOnly}
@@ -5163,10 +5355,11 @@
             onchange={(v) => void handleAnnounceOnly(v)}
           />
         </div>
-        <div class="succession-form">
-          <p class="succession-title">{m.channels_slow_mode_title()}</p>
+        <div class="rs-rule">
+          {@render rsTitle('slow', m.channels_slow_mode_title())}
           <p class="succession-hint">{m.channels_slow_mode_hint()}</p>
           <select
+            class="rs-select"
             aria-label={m.channels_slow_mode_title()}
             disabled={savingSlowMode}
             value={String(selected.slow_mode_secs)}
@@ -5186,8 +5379,8 @@
              room's comes from its address, so there is nothing to
              change it to. -->
         {#if selected.visibility === 'private'}
-          <div class="succession-form">
-            <p class="succession-title">{m.channels_rotate_title()}</p>
+          <div class="rs-rule">
+            {@render rsTitle('key', m.channels_rotate_title())}
             <p class="succession-hint">{m.channels_rotate_hint()}</p>
             <!-- `aria-disabled`, not `disabled`: the confirm hands focus back
                  here while the rotation it started is running, and a
@@ -5204,8 +5397,11 @@
             </button>
           </div>
         {/if}
+        </div>
+        </div>
+        <div class="rs-foot">
         <div class="succession-form" bind:this={successionEl}>
-          <p class="succession-title">{m.channels_succession()}</p>
+          {@render rsTitle('succession', m.channels_succession())}
           <p class="succession-hint">{m.channels_succession_hint()}</p>
           <label class="succession-field">
             <span>{m.channels_succession_who()}</span>
@@ -5253,7 +5449,7 @@
         <!-- Last, and the only irreversible control in the window. In the
              header it was one gap from Leave in the same red text. -->
         <div class="succession-form danger-zone">
-          <p class="succession-title">{m.channels_delete()}</p>
+          {@render rsTitle('delete', m.channels_delete())}
           <p class="succession-hint">{m.channels_delete_confirm_body({ name: selected.name })}</p>
           <button
             type="button"
@@ -5265,6 +5461,7 @@
           >
             {deletingOwned ? m.channels_deleting() : m.channels_delete()}
           </button>
+        </div>
         </div>
       </div>
     </div>
@@ -5431,6 +5628,25 @@
     height: 13px;
   }
 
+  .label-stack {
+    display: inline-grid;
+  }
+
+  /* Hidden by `visibility` so the unshown label still sizes the cell and
+     stays out of the button's accessible name. */
+  .label-alt {
+    grid-area: 1 / 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    visibility: hidden;
+  }
+
+  .label-alt.shown {
+    visibility: visible;
+  }
+
   .header-actions .ghost.active-toggle {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
@@ -5477,9 +5693,10 @@
 
   .how-panel {
     flex-shrink: 0;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     padding: 0 16px;
   }
 
@@ -5540,6 +5757,7 @@
     border: 1px solid var(--ctx-border);
     border-radius: var(--radius-md);
     box-shadow: var(--ctx-shadow);
+    animation: ctx-menu-in 0.12s ease-out;
   }
 
   .how-pop-title {
@@ -5621,19 +5839,15 @@
 
   .add-form {
     flex-shrink: 0;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     padding: 14px 16px;
   }
 
-  .form-title {
-    margin: 0 0 10px;
-    font-size: var(--font-size-sm);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
-    color: var(--text-secondary);
+  .add-form > :global(.dlg-card-title) {
+    margin-bottom: 10px;
   }
 
   .add-form-inner {
@@ -5771,8 +5985,9 @@
   .conversation-pane,
   .members-pane {
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     min-height: 0;
     min-width: 0;
     display: flex;
@@ -5813,7 +6028,35 @@
 
   :global([data-theme="dark"]) .conversation-pane { background: var(--bg-secondary); }
 
-  .list-pane { padding: 8px; }
+  .list-pane { padding: 0; }
+
+  .list-search-header {
+    padding: 10px 10px 9px;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-primary) 55%, var(--bg-secondary));
+    flex-shrink: 0;
+  }
+
+  .list-search-header .search-wrap {
+    margin: 0;
+  }
+
+  .list-search-header .search-input {
+    padding: 7px 28px 7px 31px;
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    box-shadow: var(--shadow-sm);
+  }
+
+  :global([data-theme="dark"]) .list-search-header .search-input {
+    background: var(--bg-input);
+    box-shadow: none;
+  }
+
+  .list-search-header .search-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-halo);
+  }
 
   .search-wrap {
     position: relative;
@@ -5908,7 +6151,14 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+    padding: 6px 8px 10px;
     scroll-padding-top: 40px;
+  }
+
+  .list-scroll [role="list"] {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .list-empty { padding: 16px 10px; text-align: center; font-size: var(--font-size-sm); }
@@ -5923,9 +6173,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    min-height: 22px;
-    margin: 10px 0 2px;
-    padding: 2px 6px 2px 8px;
+    min-height: 24px;
+    margin: 6px 0 4px;
+    padding: 4px 6px 4px 8px;
     position: sticky;
     top: 0;
     z-index: 1;
@@ -5994,17 +6244,17 @@
   .chan-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     width: 100%;
     text-align: left;
-    padding: 4px 6px 4px 4px;
+    padding: 2px 6px 2px 9px;
     border: 0;
     background: transparent;
     color: inherit;
     border-radius: var(--radius-md);
     /* Anchors the joining sweep below. */
     position: relative;
-    transition: background-color var(--transition-fast) ease;
+    transition: background-color var(--transition-fast) ease, box-shadow var(--transition-fast) ease;
   }
 
   .chan-row-main {
@@ -6014,7 +6264,7 @@
     flex: 1;
     min-width: 0;
     text-align: left;
-    padding: 6px 4px;
+    padding: 5px 2px;
     border: 0;
     background: transparent;
     color: inherit;
@@ -6191,25 +6441,27 @@
   }
 
   .chan-door {
-    font-size: var(--font-size-sm);
-    padding: 5px 12px;
-    min-width: 62px;
+    font-size: var(--font-size-xs);
+    padding: 4px 11px;
+    min-width: 54px;
     text-align: center;
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     transition: transform var(--transition-fast) ease;
   }
 
-  /* Tinted at rest so a column of them does not outshout the rooms you are
-     in, and filled once the row is reached, where the click is about to go. */
+  /* Raised crisp button at rest so Discover matches the rest of the app,
+     filling solid accent once the row is reached where the click is headed. */
   .chan-join {
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    background: var(--btn-bg);
     color: var(--text-accent);
-    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--btn-border));
+    box-shadow: var(--btn-shadow);
     font-weight: 600;
     transition:
       background-color var(--transition-fast) ease,
       border-color var(--transition-fast) ease,
       color var(--transition-fast) ease,
+      box-shadow var(--transition-fast) ease,
       transform var(--transition-fast) ease;
   }
 
@@ -6219,6 +6471,7 @@
     background: var(--accent);
     border-color: var(--accent);
     color: var(--on-accent);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 28%, transparent);
   }
 
   .chan-join:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
@@ -6238,12 +6491,20 @@
   .chan-members {
     display: inline-flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 3px;
+    min-width: 24px;
     flex-shrink: 0;
     font-size: var(--font-size-xs);
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     line-height: 1;
+    transition: color var(--transition-fast) ease;
+  }
+
+  .chan-row:hover .chan-members,
+  .chan-row.active .chan-members {
+    color: var(--text-secondary);
   }
 
   .chan-members svg {
@@ -6308,14 +6569,18 @@
 
   .chan-snooze svg { width: 12px; height: 12px; }
 
-  /* Hidden until the row is reached, like Remove on a Discover row, and in
-     the same slot, so joined and unjoined rows line up. */
+  /* Hidden until the row is reached, softly visible on the active row so the
+     options menu is discoverable without cluttering inactive rooms. */
   .row-more > summary {
+    width: 24px;
+    height: 24px;
     opacity: 0;
     transition:
       opacity var(--transition-fast) ease,
       background-color var(--transition-fast) ease;
   }
+
+  .chan-row.active .row-more > summary { opacity: 0.55; }
 
   .chan-row:hover .row-more > summary,
   .chan-row:focus-within .row-more > summary,
@@ -6329,25 +6594,27 @@
   }
 
   .chan-row.active {
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg-hover));
+    background: color-mix(in srgb, var(--accent) 11%, var(--bg-hover));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
   .chan-row.active::before {
     content: '';
     position: absolute;
     inset-block: 7px;
-    inset-inline-start: 0;
-    width: 2px;
+    inset-inline-start: 3px;
+    width: 3px;
     border-radius: var(--radius-pill);
     background: var(--accent);
   }
 
   .chan-row.active .chan-name {
     color: var(--text-accent);
+    font-weight: 600;
   }
 
-  /* Filled accent with a white hash, in the list and the header. A wash
-     disappears against both the room card and the surface bar. */
+  /* Filled accent with a white hash in the conversation header; in the list,
+     three quiet tiers separate the active room, your other rooms, and Discover. */
   .chan-avatar {
     width: var(--avatar-size);
     height: var(--avatar-size);
@@ -6360,28 +6627,52 @@
     align-items: center;
     justify-content: center;
     position: relative;
+    transition:
+      background-color var(--transition-fast) ease,
+      border-color var(--transition-fast) ease,
+      color var(--transition-fast) ease,
+      box-shadow var(--transition-fast) ease;
   }
 
   .chan-avatar svg { width: 14px; height: 15px; }
 
-  /* Not joined yet: the same mark, outlined, so your rooms and the ones on
-     offer read apart before any heading is read. It fills as the row is
-     reached, the way joining would make it. */
-  .chan-row.discover .chan-avatar {
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  .chan-row .chan-avatar {
+    width: var(--avatar-size-compact);
+    height: var(--avatar-size-compact);
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
     color: var(--text-accent);
-    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
-    transition:
-      background-color var(--transition-fast) ease,
-      border-color var(--transition-fast) ease,
-      color var(--transition-fast) ease;
+    border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+
+  .chan-row .chan-avatar svg { width: 13px; height: 14px; }
+
+  .chan-row:not(.discover):hover .chan-avatar {
+    background: color-mix(in srgb, var(--accent) 18%, var(--bg-secondary));
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+
+  .chan-row.active .chan-avatar,
+  .chan-row.active:hover .chan-avatar {
+    background: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 75%, var(--border));
+    color: var(--on-accent);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+
+  /* Not joined yet: a calm neutral mark so your rooms and the ones on offer
+     read apart before any heading is read, warming to accent on hover. */
+  .chan-row.discover .chan-avatar {
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    border-color: var(--border);
   }
 
   .chan-row.discover:hover .chan-avatar,
   .chan-row.discover.highlighted .chan-avatar {
-    background: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 72%, var(--border));
-    color: var(--on-accent);
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg-secondary));
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    color: var(--text-accent);
   }
 
   .chan-avatar.sm { width: var(--avatar-size-compact); height: var(--avatar-size-compact); }
@@ -6639,6 +6930,19 @@
     border-radius: var(--radius-pill);
   }
 
+  button.conv-action:not(.conv-delete) {
+    background: var(--btn-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
+    box-shadow: var(--btn-shadow);
+  }
+
+  button.conv-action:not(.conv-delete):hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
+  }
+
   .conv-action[aria-disabled='true'] {
     opacity: 0.5;
     cursor: not-allowed;
@@ -6647,17 +6951,15 @@
   /* Plain at rest: tinted red beside Copy invite, it was the loudest thing in
      the header for the action least often wanted. Red once the pointer or
      focus is on it, and it still asks before it goes. */
-  .conv-leave {
-    background: transparent;
-    border: 1px solid transparent;
+  button.conv-action.conv-leave {
     color: var(--text-secondary);
     font-weight: 500;
   }
 
-  .conv-leave:hover:not(:disabled),
-  .conv-leave:focus-visible {
-    background: color-mix(in srgb, var(--danger) 10%, transparent);
-    border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  button.conv-action.conv-leave:hover:not(:disabled),
+  button.conv-action.conv-leave:focus-visible {
+    background: color-mix(in srgb, var(--danger) 10%, var(--btn-bg));
+    border-color: color-mix(in srgb, var(--danger) 40%, var(--btn-border));
     color: var(--danger);
   }
 
@@ -6697,8 +6999,8 @@
   }
 
   .room-settings {
-    width: min(620px, calc(100vw - 2rem));
-    height: min(760px, calc(100vh - 3rem));
+    width: min(980px, calc(100vw - 2rem));
+    max-height: calc(100vh - 3rem);
   }
 
   .room-preview {
@@ -6741,6 +7043,8 @@
   }
 
   .room-preview-warn { color: var(--warning); }
+  .room-preview-unknown { color: var(--text-muted); }
+  .room-preview-friends { color: var(--accent); font-weight: 500; }
 
   .room-preview-hint {
     margin: 0;
@@ -6772,41 +7076,90 @@
     border-bottom: 1px solid var(--border);
   }
 
-  .room-settings-heading {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
   .modal-title {
     font-weight: 600;
     font-size: var(--font-size-lg);
   }
 
-  .room-settings-room {
-    font-size: var(--font-size-sm);
-    color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
+  /* Still scrolls in a window too short for it, but a usual one shows it all. */
   .room-settings-body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+    gap: 12px;
+    padding: 16px;
+    background: var(--bg-primary);
+  }
+
+  .rs-col {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 16px;
+    min-width: 0;
+  }
+
+  /* The topic card takes what height the left column has spare, and gives it
+     to the welcome box, so the two columns end level whatever the right one
+     holds (a private room's key row, say). */
+  .room-settings-body .rs-fill {
+    flex: 1 1 auto;
+  }
+
+  .rs-fill .rs-grow {
+    flex: 1 1 auto;
+  }
+
+  .rs-fill .rs-grow textarea {
+    flex: 1 1 auto;
+    min-height: 4.5em;
+  }
+
+  .room-settings-body .rs-rules {
+    gap: 0;
+    padding: 0;
+  }
+
+  .rs-rule {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px 14px;
+  }
+
+  .rs-rule + .rs-rule {
+    border-top: 1px solid var(--border);
+  }
+
+  .rs-select {
+    align-self: flex-start;
+    min-width: 12rem;
+  }
+
+  .rs-foot {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+
+  @media (max-width: 760px) {
+    .room-settings-body,
+    .rs-foot {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   /* Cards rather than the full-width ruled bands these forms draw by default. */
   .room-settings-body :is(.succession-form, .moderation-form) {
     flex-shrink: 0;
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
+    box-shadow: var(--raised-shadow);
   }
 
   .room-settings-body .moderation-form {
@@ -7017,7 +7370,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 0 8px 8px;
+    padding: 8px;
+    background: var(--bg-primary);
   }
 
   /* Same card as a friend chat's file attachment: corners, padding, lift. */
@@ -7026,10 +7380,10 @@
     flex-direction: column;
     gap: 7px;
     padding: 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     flex-shrink: 0;
   }
 
@@ -7279,6 +7633,26 @@
     color: var(--text-primary);
   }
 
+  .field-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .succession-field :is(input, textarea) {
+    font-weight: 400;
+    color: var(--text-primary);
+  }
+
+  .succession-field textarea {
+    resize: vertical;
+  }
+
+  .moderation-save {
+    align-self: flex-start;
+  }
+
   .welcome-banner {
     padding: 8px 14px;
     border-bottom: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
@@ -7366,6 +7740,23 @@
 
   .room-search input { flex: 1; min-width: 0; }
 
+  .room-search-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 30px;
+    padding: 0;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .room-search-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
   /* Capped rather than flexible: the transcript below stays the main event, and
      a long hit list scrolls within its own band. */
   .search-results {
@@ -7417,6 +7808,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .search-hit-mark {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: inherit;
+    border-radius: 2px;
+    padding: 0 1px;
+    font-weight: 600;
   }
 
   .search-hit-when {
@@ -7866,6 +8265,14 @@
     white-space: nowrap;
     font-size: var(--font-size-md);
     font-weight: 500;
+  }
+
+  .member-name.opens-menu {
+    cursor: pointer;
+  }
+
+  .member-name.opens-menu:hover {
+    text-decoration: underline;
   }
 
   /* Matches the room list's flag, so a member's reads as the same kind of

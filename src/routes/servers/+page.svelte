@@ -1186,10 +1186,6 @@
       {/if}
     </div>
     <div class="stat-card">
-      <div class="label">{m.servers_stat_selected()}</div>
-      <div class="value">{formatNumber(selectionCount)}</div>
-    </div>
-    <div class="stat-card">
       <div class="label">{m.servers_stat_high_failure()}</div>
       <div class="value">{formatNumber(failedServerCount)}</div>
     </div>
@@ -1219,7 +1215,7 @@
               <button type="button" class="filter-clear" onclick={() => (serverFilter = '')} title={m.servers_filter_clear()} aria-label={m.servers_filter_clear()}><IconX size={12} /></button>
             {/if}
           </div>
-          <button class="ghost btn-sm" onclick={handleRemoveAll} disabled={servers.length === 0}>{m.servers_remove_all()}</button>
+          <button class="secondary btn-sm" onclick={handleRemoveAll} disabled={servers.length === 0}>{m.servers_remove_all()}</button>
         </div>
       </div>
 
@@ -1500,7 +1496,7 @@
               />
             </div>
           </div>
-          <button class="form-btn" onclick={handleAddServer} disabled={addingServer} aria-busy={addingServer}>{addingServer ? m.friends_adding() : m.servers_add_server()}</button>
+          <button class="form-btn" onclick={handleAddServer} disabled={addingServer || !String(newIp ?? '').trim()} aria-busy={addingServer}>{addingServer ? m.friends_adding() : m.servers_add_server()}</button>
         </div>
       </div>
 
@@ -1519,7 +1515,7 @@
               onkeydown={handleKeydownMet}
             />
           </div>
-          <button class="form-btn secondary" onclick={handleUpdateServerMet} disabled={updatingMet} aria-busy={updatingMet}>
+          <button class="form-btn secondary" onclick={handleUpdateServerMet} disabled={updatingMet || !String(serverMetUrl ?? '').trim()} aria-busy={updatingMet}>
             {#if updatingMet}<span class="spinner xs current" aria-hidden="true"></span>{/if}
             {updatingMet ? m.servers_updating() : m.servers_update()}
           </button>
@@ -1556,7 +1552,7 @@
   >
     <div class="log-toolbar">
       <span class="toolbar-label">{m.servers_log_title()}</span>
-      <button class="ghost btn-sm" onclick={clearLog}>{m.common_clear()}</button>
+      <button class="secondary btn-sm" onclick={clearLog}>{m.common_clear()}</button>
     </div>
     <div class="log-area" bind:this={logArea}>
       {#if $serverLog.length === 0}
@@ -1654,9 +1650,9 @@
     overflow: hidden;
     min-height: 540px;
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
 
   .server-upper {
@@ -1763,15 +1759,26 @@
     width: 22px;
     height: 22px;
     padding: 0;
-    border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--border));
+    border: 1px solid transparent;
     border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-    color: var(--danger);
+    background: transparent;
+    color: var(--text-muted);
     cursor: pointer;
     line-height: 1;
   }
 
-  .server-remove:hover {
+  /* Red only on its own row: a red button on every row turns the list into
+     a column of warnings. */
+  tr:hover .server-remove,
+  tr.selected .server-remove,
+  tr:focus-visible .server-remove,
+  .server-remove:focus-visible {
+    border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+  }
+
+  tbody tr .server-remove:hover {
     color: var(--on-danger);
     border-color: var(--danger);
     background: var(--danger);
@@ -2222,7 +2229,7 @@
 
   .stats-row {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
   }
 
@@ -2230,12 +2237,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  @media (max-width: 1200px) {
-    .stats-row {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
   }
 
   @media (max-width: 980px) {

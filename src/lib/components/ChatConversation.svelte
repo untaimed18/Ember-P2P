@@ -98,6 +98,8 @@
   import { EarlyRoomDeliveries, stepSlowModeAnnouncer, type SlowModeAnnouncer } from '$lib/conversationState';
   import { portal } from '$lib/actions/portal';
   import { rovingToolbar } from '$lib/actions/rovingToolbar';
+  import { ctxMenuPosition } from '$lib/actions/ctxMenu';
+  import { menuKeydown } from '$lib/a11y';
   import { appSettings } from '$lib/stores/settings';
   import { chatAllowedWith, chatOffByFriendSetting, disappearSecsFor, readReceiptsWith } from '$lib/friendSettings';
   import { getDraft, setDraft, clearDraft, registerDraftFlusher } from '$lib/stores/chatTabs';
@@ -1241,8 +1243,16 @@
   // fifteen-minute window is close enough, and the backend refuses anything this
   // clock lets through late.
   $effect(() => {
-    const timer = setInterval(() => (editClockNow = Date.now()), 60_000);
-    return () => clearInterval(timer);
+    const tickClock = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      editClockNow = Date.now();
+    };
+    const timer = setInterval(tickClock, 60_000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tickClock);
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tickClock);
+    };
   });
 
   /** Attachment states the backend keeps a card for whatever happens: the
@@ -1463,9 +1473,9 @@
       scrolledAway = false;
       missedWhileAway = false;
       scrollSpotReady = false;
-      if (scrollSpotFrame) {
-        cancelAnimationFrame(scrollSpotFrame);
-        scrollSpotFrame = 0;
+      if (scrollSpotTimer) {
+        clearTimeout(scrollSpotTimer);
+        scrollSpotTimer = null;
       }
       freshIds.clear();
       unfoldedIds = new Set();
@@ -2124,6 +2134,9 @@
       const el = messagesContainerEl;
       const prevScrollHeight = el?.scrollHeight ?? 0;
       const prevScrollTop = el?.scrollTop ?? 0;
+      // Grow the mounted tail so the newly fetched page is actually rendered
+      // instead of being sliced off by `mountedTailCount`.
+      mountedTailCount = Math.max(mountedTailCount + olderPage.length, RENDER_WINDOW_INITIAL);
       messages = [...olderPage, ...messages];
       // More history exists only if this page was full AND we're still under
       // the in-memory cap; otherwise hide the button.
@@ -2479,6 +2492,7 @@
    * sender is ignored, say.
    */
   function scrollToUnreadMarker() {
+    if (unreadMarkerId !== null) ensureMessageMounted(unreadMarkerId);
     requestAnimationFrame(() => {
       const el = messagesContainerEl?.querySelector<HTMLElement>('.conv-unread-divider');
       if (el) el.scrollIntoView({ block: 'center' });
@@ -2508,6 +2522,12 @@
     if (!box || box.clientHeight === 0) return;
     const divider = box.querySelector<HTMLElement>('.conv-unread-divider');
     if (!divider) {
+      // If `unreadMarkerId` is still in `rows` above the currently mounted
+      // tail window, it sits above the viewport — do not dismiss it.
+      if (rows.length > mountedTailCount && rows.some((r) => r.msg.id === unreadMarkerId)) {
+        unreadDividerAbove = true;
+        return;
+      }
       unreadDividerAbove = false;
       // Its line is not drawn: removed, from somebody since ignored, or
       // trimmed off the top. With nothing to reach, the pill must stop
@@ -2525,7 +2545,11 @@
     }
   }
 
-  function jumpToFirstUnread() {
+  async function jumpToFirstUnread() {
+    if (unreadMarkerId !== null) {
+      ensureMessageMounted(unreadMarkerId);
+      await tick();
+    }
     const divider = messagesContainerEl?.querySelector<HTMLElement>('.conv-unread-divider');
     if (!divider) {
       unreadDividerAbove = false;
@@ -2542,6 +2566,31 @@
     if (!el) return true;
     return el.scrollHeight - (el.scrollTop + el.clientHeight) < 80;
   }
+
+  // A reader at the newest line stays there when the pane gets shorter (a
+  // search bar or banner opening above it); otherwise the lines that were on
+  // screen slide out of view below.
+  $effect(() => {
+    const el = messagesContainerEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let pinned = isPinnedToBottom();
+    let lastHeight = el.clientHeight;
+    const onScroll = () => {
+      if (el.clientHeight > 0) pinned = isPinnedToBottom();
+    };
+    const observer = new ResizeObserver(() => {
+      const height = el.clientHeight;
+      const shrank = height > 0 && height < lastHeight;
+      lastHeight = height;
+      if (shrank && pinned) el.scrollTop = el.scrollHeight;
+    });
+    el.addEventListener('scroll', onScroll, { passive: true });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', onScroll);
+    };
+  });
 
   /**
    * Messages that arrived while the conversation was open, which slide in.
@@ -2625,23 +2674,72 @@
   let scrolledAway = $state(false);
   let missedWhileAway = $state(false);
 
+  // Keep at most RENDER_WINDOW_INITIAL messages mounted at the bottom by
+  // default even when up to MAX_LOADED_MESSAGES (2,000) are in memory.
+  // Scrolling near the top expands upward seamlessly with scroll anchoring,
+  // and returning to the bottom releases the extra DOM nodes.
+  const RENDER_WINDOW_INITIAL = 200;
+  const RENDER_WINDOW_STEP = 120;
+  let mountedTailCount = $state(RENDER_WINDOW_INITIAL);
+  let expandingMounted = false;
+
+  function ensureMessageMounted(id: number) {
+    const idx = rows.findIndex((r) => r.msg.id === id);
+    if (idx < 0) return;
+    const needed = rows.length - idx + 20;
+    if (needed > mountedTailCount) mountedTailCount = needed;
+  }
+
+  $effect(() => {
+    void conversationKey;
+    mountedTailCount = RENDER_WINDOW_INITIAL;
+  });
+
+  function expandMountedTail() {
+    if (expandingMounted || rows.length <= mountedTailCount) return;
+    const box = messagesContainerEl;
+    if (!box) return;
+    expandingMounted = true;
+    const prevHeight = box.scrollHeight;
+    const prevTop = box.scrollTop;
+    mountedTailCount = Math.min(rows.length, mountedTailCount + RENDER_WINDOW_STEP);
+    void tick().then(() => {
+      if (messagesContainerEl) {
+        messagesContainerEl.scrollTop = prevTop + (messagesContainerEl.scrollHeight - prevHeight);
+      }
+      expandingMounted = false;
+    });
+  }
+
   function onMessagesScroll() {
     const pinned = isPinnedToBottom();
     scrolledAway = !pinned;
-    if (pinned) missedWhileAway = false;
+    if (pinned) {
+      missedWhileAway = false;
+      if (mountedTailCount > RENDER_WINDOW_INITIAL + 40) {
+        mountedTailCount = RENDER_WINDOW_INITIAL;
+      }
+    } else if (
+      messagesContainerEl &&
+      messagesContainerEl.scrollTop < 300 &&
+      rows.length > mountedTailCount
+    ) {
+      expandMountedTail();
+    }
     checkUnreadDivider();
-    if (scrollSpotReady && !scrollSpotFrame) {
-      scrollSpotFrame = requestAnimationFrame(() => {
-        scrollSpotFrame = 0;
+    if (scrollSpotReady) {
+      if (scrollSpotTimer) clearTimeout(scrollSpotTimer);
+      scrollSpotTimer = setTimeout(() => {
+        scrollSpotTimer = null;
         if (scrollSpotReady) captureScrollSpot();
-      });
+      }, 150);
     }
   }
 
   /** Off while a conversation is being opened and placed, when the scroll
    *  events are the empty transcript and the landing, not the reader. */
   let scrollSpotReady = false;
-  let scrollSpotFrame = 0;
+  let scrollSpotTimer: ReturnType<typeof setTimeout> | null = null;
   /** Pages walked back to reach a remembered spot before giving up on it. */
   const SCROLL_RESTORE_PAGES = 10;
 
@@ -2682,6 +2780,7 @@
       if (oldestDbId === before) break;
     }
     if (!visibleMessages.some((message) => message.id === spot.id)) return false;
+    ensureMessageMounted(spot.id);
     await tick();
     if (gen !== loadGen) return false;
     // After the anchoring `loadOlderMessages` queues for itself, or it would
@@ -2886,6 +2985,7 @@
         return;
       }
       focusedId = id;
+      ensureMessageMounted(id);
       await tick();
       if (gen !== loadGen) return;
       // After the render, and after the scroll anchoring `loadOlderMessages`
@@ -3300,6 +3400,81 @@
       queued: !isChannel && msg.direction === 'sent' && msg.delivery === 'queued',
     };
     removeAskOpen = true;
+  }
+
+  /** A message's right-click menu: the hover toolbar's actions in a list, and
+   *  in place of the webview's own menu, whose Refresh reloads the app. */
+  let msgMenu = $state<{ msg: ConvMessage; x: number; y: number; selection: string } | null>(null);
+  let msgMenuEl: HTMLDivElement | undefined = $state();
+  let msgMenuReturnFocus: HTMLElement | null = null;
+
+  function openMessageMenu(e: MouseEvent, msg: ConvMessage) {
+    const target = e.target instanceof Element ? e.target : null;
+    // Text fields keep the native menu for paste and spelling.
+    if (target?.closest('textarea, input, [contenteditable="true"]')) return;
+    e.preventDefault();
+    if (editingId === msg.id) return;
+    const bubble = e.currentTarget as HTMLElement;
+    const sel = window.getSelection();
+    const selection =
+      sel && !sel.isCollapsed && sel.anchorNode && bubble.contains(sel.anchorNode) ? sel.toString() : '';
+    // The Menu key reports no pointer position: open from the bubble instead.
+    let x = e.clientX;
+    let y = e.clientY;
+    if (x === 0 && y === 0) {
+      const rect = bubble.getBoundingClientRect();
+      x = rect.left + 12;
+      y = rect.top + 12;
+    }
+    const active = document.activeElement;
+    msgMenuReturnFocus = active instanceof HTMLElement && active !== document.body ? active : null;
+    msgMenu = { msg, x, y, selection };
+    void tick().then(() =>
+      msgMenuEl?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])')?.focus(),
+    );
+  }
+
+  $effect(() => {
+    void conversationKey;
+    untrack(() => closeMessageMenu());
+  });
+
+  function closeMessageMenu(refocus = false) {
+    if (!msgMenu) return;
+    msgMenu = null;
+    const back = msgMenuReturnFocus;
+    msgMenuReturnFocus = null;
+    if (refocus && back?.isConnected) back.focus();
+  }
+
+  /** Close first, then act: an action that opens a dialog or the editor must
+   *  not have the menu's focus return land on top of it. */
+  function fromMessageMenu(action: () => void) {
+    closeMessageMenu();
+    action();
+  }
+
+  function onMessageMenuKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMessageMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      closeMessageMenu(true);
+      return;
+    }
+    menuKeydown(e, msgMenuEl);
+  }
+
+  /** Outside presses and wheel turns close it. Not every scroll: a line
+   *  arriving scrolls the pane on its own, and that must not shut the menu
+   *  while the reader is choosing. */
+  function closeMessageMenuFromOutside(e: Event) {
+    if (!msgMenu) return;
+    if (e.target instanceof Node && msgMenuEl?.contains(e.target)) return;
+    closeMessageMenu();
   }
 
   // The outbox can deliver the message while the question is up, and then the
@@ -3846,6 +4021,10 @@
   }
 
   /** Where each file sits among the messages. See `chatAttachmentPlacement`. */
+  let visibleRows = $derived(
+    rows.length <= mountedTailCount ? rows : rows.slice(rows.length - mountedTailCount),
+  );
+
   let attachmentPlacement = $derived(
     placeAttachments(
       rows.map((r) => ({ id: r.msg.id, timestamp: r.msg.timestamp })),
@@ -3867,6 +4046,10 @@
     }
     stopRoomTyping();
     if (roomTypistsTimer) { clearTimeout(roomTypistsTimer); roomTypistsTimer = null; }
+    if (scrollSpotTimer) { clearTimeout(scrollSpotTimer); scrollSpotTimer = null; }
+    if (scrollSpotReady) captureScrollSpot();
+    if (markReadTimer) { clearTimeout(markReadTimer); markReadTimer = null; }
+    if (roomDraftTimer) { clearTimeout(roomDraftTimer); roomDraftTimer = null; }
     if (focusTimer) { clearTimeout(focusTimer); focusTimer = null; }
     if (reactionPulseTimer) { clearTimeout(reactionPulseTimer); reactionPulseTimer = null; }
     if (copiedCodeTimer) { clearTimeout(copiedCodeTimer); copiedCodeTimer = null; }
@@ -3965,6 +4148,93 @@
           onclick={() => choosePickedReaction(reaction.code)}
         >{reaction.emoji}</button>
       {/each}
+    </div>
+  </div>
+{/if}
+
+<svelte:window
+  onpointerdown={closeMessageMenuFromOutside}
+  onwheel={closeMessageMenuFromOutside}
+  onblur={() => closeMessageMenu()}
+/>
+
+{#if msgMenu}
+  {@const openMenu = msgMenu}
+  {@const menuMsg = messages.find((m) => m.id === openMenu.msg.id) ?? openMenu.msg}
+  <div class="message-menu-host">
+    <div
+      class="ctx-menu"
+      role="menu"
+      tabindex="-1"
+      aria-label={m.chat_message_actions()}
+      bind:this={msgMenuEl}
+      use:portal
+      use:ctxMenuPosition={{ x: msgMenu.x, y: msgMenu.y }}
+      onkeydown={onMessageMenuKeydown}
+    >
+      {#if msgMenu.selection}
+        {@const selection = msgMenu.selection}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => fromMessageMenu(async () => {
+            if (await copyToClipboard(selection)) toastSuccess(m.chat_copied_text());
+            else toastError(m.chat_copy_failed());
+          })}
+        >{m.common_copy()}</button>
+      {/if}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => fromMessageMenu(() => void copyMessageText(menuMsg))}
+      >{m.chat_copy_text()}</button>
+      {#if canReply(menuMsg)}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => fromMessageMenu(() => startReply(menuMsg))}
+        >{m.channels_reply()}</button>
+      {/if}
+      {#if isChannel && canPin && menuMsg.id > 0 && menuMsg.msg_id?.length === 32}
+        {@const pinMsgId = menuMsg.msg_id}
+        {@const action = pinAction(pinMsgId, activePinnedIds, CHANNEL_PIN_MAX)}
+        <button
+          type="button"
+          class="ctx-item"
+          class:ctx-disabled={action === 'full'}
+          role="menuitem"
+          aria-disabled={action === 'full' || pinBusy}
+          onclick={() => {
+            if (action === 'full' || pinBusy) return;
+            fromMessageMenu(() => void setPinned(pinMsgId, action === 'pin'));
+          }}
+        >{action === 'unpin'
+          ? m.channels_unpin_message()
+          : action === 'full'
+            ? m.channels_pin_full({ max: CHANNEL_PIN_MAX })
+            : m.channels_pin_message()}</button>
+      {/if}
+      {#if menuMsg.id > 0 && canEdit(menuMsg)}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => fromMessageMenu(() => startEdit(menuMsg))}
+        >{m.channels_edit_message()}</button>
+      {/if}
+      {#if menuMsg.id > 0}
+        <div class="ctx-sep" role="separator"></div>
+        <button
+          type="button"
+          class="ctx-item ctx-danger"
+          role="menuitem"
+          disabled={removingMessage !== null}
+          onclick={() => fromMessageMenu(() => askRemoveMessage(menuMsg))}
+        >{isChannel ? m.channels_remove_local() : m.chat_delete_message()}</button>
+      {/if}
     </div>
   </div>
 {/if}
@@ -4092,7 +4362,17 @@
         {/if}
       </div>
     {:else}
-      {#if hasMoreHistory}
+      {#if rows.length > mountedTailCount}
+        <div class="conv-load-older">
+          <button
+            class="conv-load-older-btn"
+            type="button"
+            onclick={expandMountedTail}
+          >
+            {m.chat_load_older()}
+          </button>
+        </div>
+      {:else if hasMoreHistory}
         <div class="conv-load-older">
           <button
             class="conv-load-older-btn"
@@ -4111,11 +4391,11 @@
              not the start of what this device has. -->
         <p class="conv-history-start">{historyStartNote}</p>
       {/if}
-      {#each rows as row, i (row.msg.id)}
+      {#each visibleRows as row, i (row.msg.id)}
         <!-- A file card between two lines breaks their run, whoever sent them. -->
         {@const startsRun = row.startsRun || attachmentPlacement.before.has(row.msg.id)}
         {@const endsRun =
-          row.endsRun || (i + 1 < rows.length && attachmentPlacement.before.has(rows[i + 1].msg.id))}
+          row.endsRun || (i + 1 < visibleRows.length && attachmentPlacement.before.has(visibleRows[i + 1].msg.id))}
         {#each attachmentPlacement.before.get(row.msg.id) ?? [] as a (a.xfer_id)}
           {@render attachmentRow(a)}
         {/each}
@@ -4153,6 +4433,7 @@
             {row.msg.direction === 'sent' ? m.chat_msg_from_you() : m.chat_msg_from({ name: shownFriendName })}
           </span>
         {/if}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           class="conv-bubble"
           data-msg-id={row.msg.id}
@@ -4164,6 +4445,8 @@
           class:mentions-me={row.mentionsMe}
           class:editing={editingId === row.msg.id}
           class:just-edited={editedFlashIds.includes(row.msg.id)}
+          class:menu-open={msgMenu?.msg.id === row.msg.id}
+          oncontextmenu={(e) => openMessageMenu(e, row.msg)}
         >
           <!--
             `<bdi>` isolates the message body from the surrounding UI's
@@ -4606,7 +4889,7 @@
   </div>
 
   {#if sendError}
-    <div class="conv-error" role="alert">{sendError}</div>
+    <div class="conv-error" role="alert" in:fade={{ duration: barMs }}>{sendError}</div>
   {/if}
 
   {#if youAreBanned}
@@ -4672,7 +4955,7 @@
       <!-- Before anything is sent, so "Queued" under the first message is not
            the first sign that it will wait. Not a live region: presence
            comes and goes, and reading out every change would be noise. -->
-      <div class="conv-presence-note" id={presenceNoteId}>
+      <div class="conv-presence-note" id={presenceNoteId} in:slide={{ duration: barMs }}>
         <span class="conv-presence-dot" aria-hidden="true"></span>
         <span>{presenceNote}</span>
       </div>
@@ -4681,7 +4964,7 @@
       <!-- Said where the message is written, so nobody sends one without
            knowing it will go. Phrased for what this side controls: our own
            messages, on both computers. -->
-      <div class="conv-disappear-note">
+      <div class="conv-disappear-note" in:slide={{ duration: barMs }}>
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" width="12" height="12" aria-hidden="true">
           <circle cx="8" cy="9" r="5.5"/>
           <path d="M8 6.2V9l1.8 1.2M6.5 1.8h3"/>
@@ -5151,6 +5434,8 @@
     flex-direction: column;
     max-width: min(640px, 80%);
     min-width: 0;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 64px;
   }
 
   .conv-msg.sent { align-self: flex-end; align-items: flex-end; }
@@ -5646,14 +5931,8 @@
     border: 1px solid var(--border);
   }
 
-  /* Match the Channels beta badge: rose identifies this secondary action
-     without giving a local-only delete the weight of a danger-red button. */
-  .conversation.channel .bubble-remove {
-    color: var(--ember-color);
-    background: color-mix(in srgb, var(--ember-color) 14%, var(--bg-primary));
-    border-color: color-mix(in srgb, var(--ember-color) 28%, var(--border));
-  }
-
+  /* Neutral at rest like its neighbours, so a row of tools doesn't lead with
+     the destructive one; rose only once the pointer commits to it. */
   .conversation.channel .bubble-remove:hover {
     color: var(--ember-color);
     background: color-mix(in srgb, var(--ember-color) 22%, var(--bg-primary));
@@ -5663,6 +5942,11 @@
   .conversation.channel .bubble-edit-btn:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  /* Which line the open right-click menu acts on. */
+  .conv-bubble.menu-open {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
   }
 
   .conv-bubble:hover .bubble-tools,
@@ -6228,6 +6512,21 @@
   .conversation.channel .conv-bubble.sent .bubble-reactions:not(.has-any) {
     inset-inline-start: auto;
     inset-inline-end: 0;
+  }
+
+  /* Laid over the footer, the hover-only row needs the footer to be wide
+     enough for it: a bubble as narrow as a one-word message had the buttons
+     on top of its time and text. The room is kept whether shown or not, so
+     revealing them never resizes the bubble. Three quick reactions and the
+     picker, at their minimum width, the gaps between, and the gap before the
+     time. */
+  .conversation.channel .bubble-meta:has(> .bubble-reactions:not(.has-any)) {
+    padding-inline-start: calc(4 * 26px + 3 * 3px + 14px);
+  }
+
+  .conversation.channel .conv-bubble.sent .bubble-meta:has(> .bubble-reactions:not(.has-any)) {
+    padding-inline-start: 0;
+    padding-inline-end: calc(4 * 26px + 3 * 3px + 14px);
   }
 
   .conversation.channel .bubble-reactions.has-any {

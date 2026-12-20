@@ -174,6 +174,70 @@ const WEAK_FAKE_FILENAME_TOKENS: &[&str] =
 /// Suspicious URL-like patterns in filenames (case-insensitive substring match).
 const FAKE_URL_PATTERNS: &[&str] = &["www.", "http:", "https:", ".com/", ".net/", ".org/"];
 
+/// A program named as a film, song or document ("movie.avi.exe"): enough on
+/// its own on Balanced. The classic eD2K malware dressing.
+const SPAM_DISGUISED_EXECUTABLE_HIT: u32 = SEARCH_SPAM_THRESHOLD;
+/// A program whose name carries a video release's tags ("Title 1080p BluRay
+/// exe"). Codec names are not among them: codec packs and players carry those.
+const SPAM_EXECUTABLE_CLAIMS_VIDEO_HIT: u32 = 30;
+/// A video file too small to be one. Short clips exist, so it only corroborates.
+const SPAM_IMPLAUSIBLE_VIDEO_SIZE_HIT: u32 = 20;
+/// Below this, a file with a video extension holds seconds of video at most.
+const IMPLAUSIBLE_VIDEO_MAX_SIZE: u64 = 1024 * 1024;
+
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "scr", "com", "pif", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "hta", "msi",
+    "lnk", "jar", "cpl",
+];
+/// Extensions a program pretends to have in front of its real one.
+const DISGUISE_EXTENSIONS: &[&str] = &[
+    "avi", "mkv", "mp4", "m4v", "mov", "wmv", "mpg", "mpeg", "flv", "webm", "vob", "rmvb", "divx",
+    "mp3", "flac", "wav", "ogg", "m4a", "wma", "aac", "jpg", "jpeg", "png", "gif", "bmp", "pdf",
+    "epub", "mobi", "doc", "docx", "txt", "rtf", "iso", "srt",
+];
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "avi", "mkv", "mp4", "m4v", "mov", "wmv", "mpg", "mpeg", "flv", "webm", "vob", "m2ts", "ogm",
+    "rmvb", "divx",
+];
+/// Release tags only a video release carries. Not "bluray" or "hdtv": ripper
+/// and TV-tuner software is named with those.
+const VIDEO_RELEASE_TOKENS: &[&str] = &[
+    "1080p", "720p", "2160p", "bdrip", "brrip", "webrip", "webdl", "dvdrip", "hdrip", "dvdscr",
+    "telesync", "hdcam",
+];
+/// Words that make "word.to.mp3.exe" a converter's name rather than a disguise.
+const CONVERTER_JOINERS: &[&str] = &["to", "into"];
+
+// Size floods: many differently named archives or programs of one type at all
+// but the same size, the output of one generator with each copy named after a
+// different title. Worth no points of their own, since honest small archives
+// land together by chance often enough; a flood explains the row and is what
+// lets a Mark spam on one copy (SPAM_FINGERPRINT_HIT) hide the rest.
+
+/// Distinct names at that size before it reads as a flood. A count only ever
+/// rises as a search goes on, so a row flagged early stays right: rows on
+/// screen are never un-flagged by a later packet.
+const BATCH_SIZE_FLOOD_MIN_NAMES: usize = 6;
+/// Sizes a flood or a learned fingerprint is looked for in. Generated fakes
+/// are small; above this, honest archives of one kind start sharing sizes.
+const FLOOD_MIN_SIZE: u64 = 4 * 1024;
+const FLOOD_MAX_SIZE: u64 = 32 * 1024 * 1024;
+/// Rows kept for size-flood counting, across every extension.
+const MAX_BATCH_SIZED_ROWS: usize = 4_096;
+/// The types floods and fingerprints are made of. Media and disk images are
+/// left out: a season of episodes or a console's ROM set shares sizes honestly.
+const FLOOD_EXTENSIONS: &[&str] = &[
+    "rar", "zip", "7z", "ace", "arj", "cab", "gz", "tgz", "exe", "scr", "com", "pif", "bat",
+    "cmd", "msi", "vbs", "jar", "lnk",
+];
+
+/// One file the user marked spam stands for the copies a generator made of it:
+/// an archive or program of its type within a few hundred bytes of its size,
+/// in a same-size flood beside it. Enough on its own on Balanced. Outside a
+/// flood it is not counted: beside what the same mark taught about its server
+/// and sources, it would hide honest files of that type and size band.
+const SPAM_FINGERPRINT_HIT: u32 = SEARCH_SPAM_THRESHOLD;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpamFilterProfile {
     Relaxed,
@@ -250,6 +314,13 @@ pub struct BatchSpamContext {
     /// Re-sighted rows waiting for the next [`Self::absorb`]. See
     /// [`Self::note_resighted`].
     pending_resights: Vec<RowNames>,
+    /// extension -> the batch's files a size flood could be made of, sorted by
+    /// size; at most [`MAX_BATCH_SIZED_ROWS`] in all
+    sized_rows: HashMap<String, Vec<SizedRow>>,
+    sized_row_count: usize,
+    /// hash -> the distinct names around its size, for the files in a size
+    /// flood; see [`collect_size_floods`]
+    size_floods: HashMap<String, u32>,
 }
 
 /// The forms of one row's name the batch statistics key on.
@@ -260,6 +331,8 @@ struct RowNames {
     normalized: String,
     /// [`similar_name_signature`] without keywords: many-names compares titles.
     signature: String,
+    /// [`flood_extension`]: the type a size flood of this file is keyed on.
+    flood_ext: Option<String>,
 }
 
 impl RowNames {
@@ -271,11 +344,55 @@ impl RowNames {
             return None;
         }
         let signature = signature_from_canonical(&canonical, &HashSet::new());
+        let flood_ext = flood_extension(&canonical, result.file.size).map(str::to_string);
         Some(Self {
             hash,
             normalized,
             signature,
+            flood_ext,
         })
+    }
+}
+
+/// One file a size flood could count: see [`BatchSpamContext::sized_rows`].
+#[derive(Debug, Clone)]
+struct SizedRow {
+    size: u64,
+    hash: String,
+    /// [`normalize_filename`]: copies under one name count once.
+    name: String,
+}
+
+/// Mark in `out` every row of `rows` (one type, sorted by size) with at least
+/// [`BATCH_SIZE_FLOOD_MIN_NAMES`] distinct names within
+/// [`flood_size_tolerance`] of its size, by that count. The window's edges
+/// only ever move up with the size, so one pass covers it.
+fn collect_size_floods(rows: &[SizedRow], out: &mut HashMap<String, u32>) {
+    if rows.len() < BATCH_SIZE_FLOOD_MIN_NAMES {
+        return;
+    }
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    let (mut lo, mut hi) = (0, 0);
+    for row in rows {
+        let tolerance = flood_size_tolerance(row.size);
+        let (min, max) = (row.size.saturating_sub(tolerance), row.size.saturating_add(tolerance));
+        while hi < rows.len() && rows[hi].size <= max {
+            *names.entry(rows[hi].name.as_str()).or_insert(0) += 1;
+            hi += 1;
+        }
+        while rows[lo].size < min {
+            let name = rows[lo].name.as_str();
+            if let Some(count) = names.get_mut(name) {
+                *count -= 1;
+                if *count == 0 {
+                    names.remove(name);
+                }
+            }
+            lo += 1;
+        }
+        if names.len() >= BATCH_SIZE_FLOOD_MIN_NAMES {
+            out.insert(row.hash.clone(), names.len() as u32);
+        }
     }
 }
 
@@ -328,6 +445,8 @@ struct CarriedBatchSignals {
     /// The distinct-name count its `BatchHashManyNames` reason reported.
     hash_many_names: Option<u32>,
     source_concentration: bool,
+    /// The distinct-name count its `BatchSizeFlood` reason reported.
+    size_flood: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -400,6 +519,7 @@ impl BatchSpamContext {
         let name_code = SpamReasonCode::BatchNameManyHashes.as_code();
         let hash_code = SpamReasonCode::BatchHashManyNames.as_code();
         let source_code = SpamReasonCode::BatchSourceConcentration.as_code();
+        let flood_code = SpamReasonCode::BatchSizeFlood.as_code();
         for r in results {
             let hash = normalize_hash(&r.file.hash);
             if hash.is_empty() {
@@ -423,11 +543,19 @@ impl BatchSpamContext {
                     }
                 } else if reason.code == source_code {
                     signals.source_concentration = true;
+                } else if reason.code == flood_code {
+                    let count = reason.count.unwrap_or(BATCH_SIZE_FLOOD_MIN_NAMES as u32);
+                    if count as usize >= BATCH_SIZE_FLOOD_MIN_NAMES
+                        && flood_extension(&canonical_lower(&r.file.name), r.file.size).is_some()
+                    {
+                        signals.size_flood = Some(count);
+                    }
                 }
             }
             if signals.name_many_hashes.is_some()
                 || signals.hash_many_names.is_some()
                 || signals.source_concentration
+                || signals.size_flood.is_some()
             {
                 self.carried.insert(hash, signals);
             }
@@ -485,6 +613,24 @@ impl BatchSpamContext {
         }
     }
 
+    fn record_size(&mut self, names: &RowNames, size: u64) {
+        let Some(ext) = &names.flood_ext else { return };
+        if self.sized_row_count >= MAX_BATCH_SIZED_ROWS {
+            return;
+        }
+        let rows = self.sized_rows.entry(ext.clone()).or_default();
+        let at = rows.partition_point(|row| row.size <= size);
+        rows.insert(
+            at,
+            SizedRow {
+                size,
+                hash: names.hash.clone(),
+                name: names.normalized.clone(),
+            },
+        );
+        self.sized_row_count += 1;
+    }
+
     /// Fold another packet into this context so same-name/many-hashes can be
     /// seen across the whole search, not only inside one UDP/Kad emit.
     pub fn absorb(&mut self, results: &[SearchResult]) {
@@ -502,6 +648,9 @@ impl BatchSpamContext {
             }
             if let Some(names) = RowNames::of(r) {
                 self.record_names(&names);
+                if !repeat {
+                    self.record_size(&names, r.file.size);
+                }
                 let hash = names.hash;
                 if self.snapshots.contains_key(&hash) || self.snapshots.len() < MAX_BATCH_SNAPSHOTS
                 {
@@ -568,6 +717,7 @@ impl BatchSpamContext {
                 out.insert(hash.clone());
             }
         }
+        out.extend(self.size_floods.keys().cloned());
         out
     }
 
@@ -593,9 +743,13 @@ impl BatchSpamContext {
 
     fn recompute(&mut self) {
         self.enabled = self.result_count >= BATCH_MIN_RESULTS_FOR_STATS;
+        self.size_floods.clear();
         if !self.enabled {
             self.hot_source_ips.clear();
             return;
+        }
+        for rows in self.sized_rows.values() {
+            collect_size_floods(rows, &mut self.size_floods);
         }
         let share_of = |fraction: f64| ((self.addressed_rows as f64) * fraction).ceil() as usize;
         let min_hits = share_of(BATCH_SOURCE_HOT_SHARE)
@@ -943,7 +1097,15 @@ spam_reason_codes! {
     ReorderedName => "reordered_name", "Reordered spam pattern ({percent}% token match, +{weight})";
     LooselySimilarName => "loosely_similar_name", "Loosely similar spam pattern ({percent}% match, +{weight})";
     SizeSignature => "size_signature", "Matches known spam size signature (+{weight})";
+    SpamFingerprint => "spam_fingerprint",
+        "Same type and size as a file marked as spam (+{weight})";
     FakePattern => "fake_pattern", "Contains known fake/suspicious pattern (+{weight})";
+    DisguisedExecutable => "disguised_executable",
+        "Program disguised as a media file or document (+{weight})";
+    ExecutableClaimsVideo => "executable_claims_video",
+        "Program named like a video release (+{weight})";
+    ImplausibleVideoSize => "implausible_video_size",
+        "Too small to be the video it claims to be (+{weight})";
     CommunityFakeMajority => "community_fake_majority",
         "Majority of community ratings are 'fake' ({votes}/{total}, +{weight})";
     CommunityFakeSome => "community_fake_some",
@@ -955,6 +1117,8 @@ spam_reason_codes! {
         "Same file advertised under {count} different names in this search (+{weight})";
     BatchSourceConcentration => "batch_source_concentration",
         "Sources dominated by a result-flooding IP (+{weight})";
+    BatchSizeFlood => "batch_size_flood",
+        "{count} differently named files of this type and size in this search";
     SpamSourceIp => "spam_source_ip", "Source IP seen in spam hits (+{weight})";
     SpamServerAllSources => "spam_server_all_sources",
         "Result from spam-heavy server, all sources spam (+{weight})";
@@ -1307,6 +1471,9 @@ pub struct SpamFilter {
     /// Runtime-only features aligned with `db.spam_similar_names`; avoids
     /// tokenizing every learned name once per search result.
     similar_name_features: Vec<NameFeatures>,
+    /// Runtime-only (extension, size) of each marked file a fingerprint can
+    /// be taken of, sorted; see [`SPAM_FINGERPRINT_HIT`].
+    spam_fingerprints: Vec<(String, u64)>,
     data_path: std::path::PathBuf,
     dirty: bool,
     /// Set when `search_spam.json` exists but could neither be read nor set
@@ -1431,7 +1598,7 @@ impl MarkSpamUndo {
 }
 
 /// Marks [`SpamFilter::mark_undos`] keeps.
-const MARK_UNDOS_KEPT: usize = 32;
+const MARK_UNDOS_KEPT: usize = 512;
 
 /// Search keywords prepared once for scoring many rows of one search.
 pub struct SpamKeywords(HashSet<String>);
@@ -1554,6 +1721,7 @@ impl SpamFilter {
         let mut filter = Self {
             db,
             similar_name_features: Vec::new(),
+            spam_fingerprints: Vec::new(),
             data_path,
             dirty: false,
             persist_blocked,
@@ -1561,7 +1729,7 @@ impl SpamFilter {
             mark_undos: VecDeque::new(),
             gen: 0,
         };
-        filter.rebuild_similar_name_features();
+        filter.rebuild_derived_features();
         filter
     }
 
@@ -1697,13 +1865,33 @@ impl SpamFilter {
         }
     }
 
-    fn rebuild_similar_name_features(&mut self) {
+    /// Rebuild what scoring derives from the learned lists: the similar-name
+    /// features and the marked files' fingerprints.
+    fn rebuild_derived_features(&mut self) {
         self.similar_name_features = self
             .db
             .spam_similar_names
             .iter()
             .map(|name| NameFeatures::new(name))
             .collect();
+        let mut fingerprints: Vec<(String, u64)> =
+            self.db.spam_marks.iter().filter_map(mark_fingerprint).collect();
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        self.spam_fingerprints = fingerprints;
+    }
+
+    /// Whether a marked file of type `ext` lies within
+    /// [`flood_size_tolerance`] of `size`.
+    fn matches_fingerprint(&self, ext: &str, size: u64) -> bool {
+        let tolerance = flood_size_tolerance(size);
+        let low = size.saturating_sub(tolerance);
+        let at = self
+            .spam_fingerprints
+            .partition_point(|(e, s)| (e.as_str(), *s) < (ext, low));
+        self.spam_fingerprints
+            .get(at)
+            .is_some_and(|(e, s)| e == ext && *s <= size.saturating_add(tolerance))
     }
 
     /// The mutation counter: it moves with every change to what scoring
@@ -1898,7 +2086,7 @@ impl SpamFilter {
                     .insert(hash.clone(), AUTO_NOT_SPAM_HASHES_CAP);
             }
         }
-        self.rebuild_similar_name_features();
+        self.rebuild_derived_features();
         // They describe the session's database; replaying the held marks
         // records them again against this one.
         self.mark_undos.clear();
@@ -2050,6 +2238,7 @@ impl SpamFilter {
     fn apply_reset(&mut self) {
         self.db = SpamDatabase::default();
         self.similar_name_features.clear();
+        self.spam_fingerprints.clear();
         self.mark_undos.clear();
         self.mark_dirty();
         info!("Spam filter database reset");
@@ -2209,19 +2398,63 @@ impl SpamFilter {
             _ => {}
         }
 
-        for &spam_size in &self.db.spam_sizes {
-            let diff = size.abs_diff(spam_size);
-            if spam_size > 0
-                && diff < SIZE_TOLERANCE_BYTES
-                && (diff as f64 / spam_size as f64) < SIZE_TOLERANCE_PERCENT
-            {
-                score += SPAM_SIMILARSIZE_HIT;
-                reasons.push(SpamReason::new(
-                    SpamReasonCode::SizeSignature,
-                    &[(SpamParam::Weight, SPAM_SIMILARSIZE_HIT)],
-                ));
-                break;
+        // Read here for the fingerprint, which counts only beside it; scored
+        // with the other batch signals below.
+        let size_flood = if network_signals {
+            batch
+                .enabled
+                .then(|| batch.size_floods.get(&hash).copied())
+                .flatten()
+                .or_else(|| batch.carried.get(&hash).and_then(|c| c.size_flood))
+        } else {
+            None
+        };
+        // One size signal, the stronger: the fingerprint is a size match too.
+        let fingerprint = size_flood.is_some()
+            && flood_extension(&canonical, size).is_some_and(|ext| self.matches_fingerprint(ext, size));
+        if fingerprint {
+            score += SPAM_FINGERPRINT_HIT;
+            reasons.push(SpamReason::new(
+                SpamReasonCode::SpamFingerprint,
+                &[(SpamParam::Weight, SPAM_FINGERPRINT_HIT)],
+            ));
+        } else {
+            for &spam_size in &self.db.spam_sizes {
+                let diff = size.abs_diff(spam_size);
+                if spam_size > 0
+                    && diff < SIZE_TOLERANCE_BYTES
+                    && (diff as f64 / spam_size as f64) < SIZE_TOLERANCE_PERCENT
+                {
+                    score += SPAM_SIMILARSIZE_HIT;
+                    reasons.push(SpamReason::new(
+                        SpamReasonCode::SizeSignature,
+                        &[(SpamParam::Weight, SPAM_SIMILARSIZE_HIT)],
+                    ));
+                    break;
+                }
             }
+        }
+
+        if is_disguised_executable(&canonical) {
+            score += SPAM_DISGUISED_EXECUTABLE_HIT;
+            reasons.push(SpamReason::new(
+                SpamReasonCode::DisguisedExecutable,
+                &[(SpamParam::Weight, SPAM_DISGUISED_EXECUTABLE_HIT)],
+            ));
+            strong_local = true;
+        } else if executable_claims_video(&canonical) {
+            score += SPAM_EXECUTABLE_CLAIMS_VIDEO_HIT;
+            reasons.push(SpamReason::new(
+                SpamReasonCode::ExecutableClaimsVideo,
+                &[(SpamParam::Weight, SPAM_EXECUTABLE_CLAIMS_VIDEO_HIT)],
+            ));
+        }
+        if implausible_video_size(&canonical, size) {
+            score += SPAM_IMPLAUSIBLE_VIDEO_SIZE_HIT;
+            reasons.push(SpamReason::new(
+                SpamReasonCode::ImplausibleVideoSize,
+                &[(SpamParam::Weight, SPAM_IMPLAUSIBLE_VIDEO_SIZE_HIT)],
+            ));
         }
 
         let pattern_score = fake_pattern_score_canonical(&canonical);
@@ -2316,6 +2549,12 @@ impl SpamFilter {
                     ],
                 ));
                 strong_local = true;
+            }
+            if let Some(count) = size_flood {
+                reasons.push(SpamReason::new(
+                    SpamReasonCode::BatchSizeFlood,
+                    &[(SpamParam::Count, count)],
+                ));
             }
             if (batch.enabled && batch.source_concentrated(result)) || carried.source_concentration
             {
@@ -2535,7 +2774,7 @@ impl SpamFilter {
             (None, Some(mark)) => self.drop_mark_learning(&mark),
             (None, None) => {}
         }
-        self.rebuild_similar_name_features();
+        self.rebuild_derived_features();
         match prior {
             PriorSpamVerdict::NotSpam => {
                 self.db.not_spam_hashes.insert(file_hash.clone(), NOT_SPAM_HASHES_CAP);
@@ -2830,7 +3069,7 @@ impl SpamFilter {
             self.mark_undos.push_back(undo);
         }
 
-        self.rebuild_similar_name_features();
+        self.rebuild_derived_features();
         self.mark_dirty();
         info!("Marked as spam: {} ({})", name, result.file.hash);
         prior
@@ -2857,12 +3096,28 @@ impl SpamFilter {
             .insert(file_hash.clone(), NOT_SPAM_HASHES_CAP);
         self.db.auto_not_spam_hashes.remove(&file_hash);
         self.db.spam_hashes.remove(&file_hash);
-        if let Some(pos) = self.db.spam_marks.iter().position(|m| m.hash == file_hash) {
-            let mark = self.db.spam_marks.remove(pos);
-            self.drop_mark_learning(&mark);
-            self.rebuild_similar_name_features();
+        let undo = self
+            .mark_undos
+            .iter()
+            .position(|u| u.hash == file_hash)
+            .and_then(|pos| Some((self.mark_undos.remove(pos)?, pos)));
+        let mark = self
+            .db
+            .spam_marks
+            .iter()
+            .position(|m| m.hash == file_hash)
+            .map(|pos| self.db.spam_marks.remove(pos));
+        match (undo, mark) {
+            (Some((undo, later)), _) => {
+                self.take_back_mark(undo, later);
+                self.rebuild_derived_features();
+            }
+            (None, Some(mark)) => {
+                self.drop_mark_learning(&mark);
+                self.rebuild_derived_features();
+            }
+            (None, None) => {}
         }
-        self.mark_undos.retain(|u| u.hash != file_hash);
         self.mark_dirty();
         info!("Marked as not spam: {file_hash}");
     }
@@ -2904,7 +3159,7 @@ impl SpamFilter {
             (None, Some(mark)) => self.drop_mark_learning(&mark),
             (None, None) => {}
         }
-        self.rebuild_similar_name_features();
+        self.rebuild_derived_features();
         self.mark_dirty();
         info!("Unmarked as spam: {file_hash}");
     }
@@ -3063,6 +3318,105 @@ fn profile_name(profile: SpamFilterProfile) -> String {
 /// keyword-stuffed name can't dominate the overall score by itself.
 pub(crate) fn fake_pattern_score(filename: &str) -> u32 {
     fake_pattern_score_canonical(&canonical_lower(filename))
+}
+
+/// The extension after a canonical name's last dot, when it looks like one.
+fn canonical_extension(canonical: &str) -> Option<&str> {
+    let (_, ext) = canonical.trim_end().rsplit_once('.')?;
+    let ext = ext.trim();
+    (!ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then_some(ext)
+}
+
+/// The (extension, size) a marked file's fingerprint is, for a file of a type
+/// and size floods are made of. A mark made before names were kept has only
+/// the compared form, whose last word is the extension.
+fn mark_fingerprint(mark: &SpamMarkEntry) -> Option<(String, u64)> {
+    let ext = if mark.name.is_empty() {
+        name_tokens(&mark.filename)
+            .last()
+            .filter(|ext| floodable(ext, &mark.filename, mark.size))
+            .map(str::to_string)
+    } else {
+        flood_extension(&canonical_lower(&mark.name), mark.size).map(str::to_string)
+    };
+    ext.map(|ext| (ext, mark.size))
+}
+
+/// A program dressed as a media file or document: "movie.avi.exe", with or
+/// without padding before the real extension.
+fn is_disguised_executable(canonical: &str) -> bool {
+    let mut parts = canonical.trim_end().rsplit('.');
+    let (Some(ext), Some(inner)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let Some(before) = parts.next() else { return false };
+    EXECUTABLE_EXTENSIONS.contains(&ext.trim())
+        && DISGUISE_EXTENSIONS.contains(&inner.trim())
+        && !name_tokens(before).last().is_some_and(|word| CONVERTER_JOINERS.contains(&word))
+}
+
+/// A program whose name carries a video release's tags.
+fn executable_claims_video(canonical: &str) -> bool {
+    canonical_extension(canonical).is_some_and(|ext| EXECUTABLE_EXTENSIONS.contains(&ext))
+        && name_tokens(canonical).any(|t| VIDEO_RELEASE_TOKENS.contains(&t))
+}
+
+/// A video file too small to hold more than a few seconds.
+fn implausible_video_size(canonical: &str, size: u64) -> bool {
+    size > 0
+        && size < IMPLAUSIBLE_VIDEO_MAX_SIZE
+        && canonical_extension(canonical).is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext))
+}
+
+/// The type a size flood or fingerprint is keyed on, for a file whose type and
+/// size floods are made of.
+fn flood_extension(canonical: &str, size: u64) -> Option<&str> {
+    canonical_extension(canonical).filter(|ext| floodable(ext, canonical, size))
+}
+
+/// Whether a file of type `ext` and `size`, named `name` (canonical or
+/// normalized), is what floods and fingerprints are looked for among.
+fn floodable(ext: &str, name: &str, size: u64) -> bool {
+    FLOOD_EXTENSIONS.contains(&ext)
+        && (FLOOD_MIN_SIZE..=FLOOD_MAX_SIZE).contains(&size)
+        && !is_split_volume_size(size)
+        && !is_archive_volume(name)
+}
+
+/// The sizes archives are split at (15 MB, 20 MiB, 5000 KiB, a floppy): the
+/// first volume of an old-style split ("title.rar" before ".r00") is exactly
+/// one, and so is every release's split at that size.
+fn is_split_volume_size(size: u64) -> bool {
+    matches!(size, 1_457_664 | 1_474_560)
+        || (size >= 1_000_000
+            && (size.is_multiple_of(1_000_000)
+                || size.is_multiple_of(1024 * 1024)
+                || size.is_multiple_of(1000 * 1024)))
+}
+
+/// One volume of a split archive ("title.part03.rar", "title vol 2.zip"):
+/// every volume but the last is the same size, and releases split at the
+/// same few sizes, so volumes say nothing about floods.
+fn is_archive_volume(canonical: &str) -> bool {
+    let numbered = |rest: &str| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    let mut tokens = name_tokens(canonical).peekable();
+    while let Some(token) = tokens.next() {
+        for prefix in ["part", "vol", "volume", "disk", "disc", "cd"] {
+            if let Some(rest) = token.strip_prefix(prefix) {
+                if numbered(rest) || (rest.is_empty() && tokens.peek().is_some_and(|next| numbered(next))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How far apart two copies from one generator can be: names of different
+/// lengths move an archive by a few hundred bytes.
+fn flood_size_tolerance(size: u64) -> u64 {
+    (size / 2000).max(128)
 }
 
 fn fake_pattern_score_canonical(lower: &str) -> u32 {
@@ -4060,7 +4414,7 @@ mod tests {
             results.push(sized_result(
                 &hash,
                 "Popular Movie 2026 1080p BluRay.mkv",
-                1000 + i,
+                700_000_000 + i,
                 &[],
             ));
         }
@@ -4337,7 +4691,7 @@ mod tests {
             fake_votes: 3,
             total_votes: 3,
         };
-        let result = sample_result(&"b".repeat(32), "movie.avi");
+        let result = sized_result(&"b".repeat(32), "movie.avi", 700_000_000, &[]);
         let agg = filter.explain_result(
             &result,
             &[],
@@ -4877,7 +5231,7 @@ mod tests {
             "wxndxrful zxbra crxssxng".to_string(),
             "wonderful zebra crossinx".to_string(),
         ];
-        filter.rebuild_similar_name_features();
+        filter.rebuild_derived_features();
         let probe = NameFeatures::new("wonderful zebra crossing");
         let mut rows = LevenshteinRows::default();
         let first = similar_name_match(&probe, &filter.similar_name_features[0], &mut rows).unwrap();
@@ -6384,5 +6738,253 @@ mod tests {
         assert!(!is_globally_routable_ip("::ffff:10.0.0.1"));
         assert!(!is_globally_routable_ip("::ffff:127.0.0.1"));
         assert!(is_globally_routable_ip("::ffff:93.184.216.34"));
+    }
+
+    fn explain_in(filter: &SpamFilter, row: &SearchResult, batch: &BatchSpamContext, profile: SpamFilterProfile) -> SpamExplanation {
+        filter.explain_result(row, &[], None, profile, CommunityRating::default(), batch)
+    }
+
+    #[test]
+    fn a_program_named_as_a_film_is_spam_on_its_own() {
+        let dir = temp_dir("disguised");
+        let filter = SpamFilter::load(&dir);
+        for name in ["Some Film (2010).avi.exe", "track 01.mp3      .scr", "Novel.PDF.EXE"] {
+            let verdict = explain(&filter, &sized_result(&"d1".repeat(16), name, 900_000, &[]), &[]);
+            assert!(codes(&verdict).contains(&"disguised_executable"), "{name}");
+            assert!(verdict.is_spam, "{name}");
+        }
+        for name in ["setup.exe", "avi.exe", "Film (2010).avi", "notes.txt.zip", "player 2.0.exe"] {
+            let verdict = explain(&filter, &sized_result(&"d2".repeat(16), name, 900_000, &[]), &[]);
+            assert!(!codes(&verdict).contains(&"disguised_executable"), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_program_with_video_release_tags_is_suspect_but_codec_tools_are_not() {
+        let dir = temp_dir("claims-video");
+        let filter = SpamFilter::load(&dir);
+        let fake = explain(&filter, &sized_result(&"c1".repeat(16), "Title 2010 1080p BluRay.exe", 900_000, &[]), &[]);
+        assert!(codes(&fake).contains(&"executable_claims_video"));
+        assert!(!fake.is_spam, "corroborates only");
+        for name in ["x264 codec pack setup.exe", "HEVC Video Extension.msi", "DivX Player.exe", "Title 1080p BluRay.mkv"] {
+            let verdict = explain(&filter, &sized_result(&"c2".repeat(16), name, 900_000_000, &[]), &[]);
+            assert!(!codes(&verdict).contains(&"executable_claims_video"), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_video_file_too_small_to_hold_video_is_suspect() {
+        let dir = temp_dir("tiny-video");
+        let filter = SpamFilter::load(&dir);
+        let tiny = explain(&filter, &sized_result(&"b1".repeat(16), "Big Film 2010.mkv", 300_000, &[]), &[]);
+        assert!(codes(&tiny).contains(&"implausible_video_size"));
+        assert!(!tiny.is_spam);
+        for (name, size) in [("Big Film 2010.mkv", 5_000_000), ("Big Film 2010 1080p BluRay.srt", 60_000), ("cover.jpg", 300_000)] {
+            let verdict = explain(&filter, &sized_result(&"b2".repeat(16), name, size, &[]), &[]);
+            assert!(!codes(&verdict).contains(&"implausible_video_size"), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Generated fakes: one archive per title, each a few hundred bytes from
+    /// the next because the names inside differ in length.
+    fn flood_rows(count: usize, ext: &str, base: u64, step: u64) -> Vec<SearchResult> {
+        const FIRST: [&str; 10] =
+            ["Quartz", "Maple", "Harbor", "Violet", "Cobalt", "Saffron", "Glacier", "Tundra", "Meadow", "Lantern"];
+        const SECOND: [&str; 10] =
+            ["Orchard", "Riverstone", "Pilgrim", "Monsoon", "Falconer", "Driftwood", "Kingfisher", "Copperleaf", "Nightjar", "Wayfarer"];
+        (0..count)
+            .map(|i| {
+                sized_result(
+                    &format!("{:032x}", 0xf100 + i),
+                    &format!("{} {}.{ext}", FIRST[i], SECOND[i]),
+                    base + i as u64 * step,
+                    &[],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn differently_named_archives_of_one_size_are_a_flood() {
+        let dir = temp_dir("size-flood");
+        let filter = SpamFilter::load(&dir);
+        let rows = flood_rows(8, "rar", 21_000, 10);
+        let batch = BatchSpamContext::analyze(&rows);
+        let verdict = explain_in(&filter, &rows[0], &batch, SpamFilterProfile::Balanced);
+        let flood = verdict.reason_details.iter().find(|r| r.code == "batch_size_flood").expect("flood");
+        assert_eq!(flood.count, Some(8));
+        assert_eq!(flood.weight, None, "it explains, it does not score");
+        assert_eq!(verdict.score, 0);
+        assert!(batch.colliding_hashes().contains(&normalize_hash(&rows[3].file.hash)));
+        let aggressive = explain_in(&filter, &rows[0], &batch, SpamFilterProfile::Aggressive);
+        assert!(!aggressive.is_spam && !verdict.is_spam, "a flood alone hides nothing");
+        let relaxed = explain_in(&filter, &rows[0], &batch, SpamFilterProfile::Relaxed);
+        assert!(!codes(&relaxed).contains(&"batch_size_flood"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_size_media_spread_sizes_and_repeated_names_are_not_a_flood() {
+        // A season of episodes or a ROM set shares sizes honestly.
+        let media = flood_rows(10, "mkv", 21_000, 10);
+        assert!(BatchSpamContext::analyze(&media).size_floods.is_empty());
+        // Honest archives of one kind are kilobytes apart.
+        let spread = flood_rows(10, "zip", 21_000, 3_000);
+        assert!(BatchSpamContext::analyze(&spread).size_floods.is_empty());
+        // Five names, however many copies, are below the bar.
+        let originals = flood_rows(5, "rar", 21_000, 10);
+        let mut repeated = originals.clone();
+        repeated.extend(originals.iter().enumerate().map(|(i, row)| {
+            let mut copy = row.clone();
+            copy.file.hash = format!("{:032x}", 0xe100 + i);
+            copy
+        }));
+        assert!(BatchSpamContext::analyze(&repeated).size_floods.is_empty());
+        // A split release's volumes, and the first volumes of several releases
+        // split at one size, are all one size by design.
+        let volumes: Vec<SearchResult> = (0..8)
+            .map(|i| sized_result(&format!("{:032x}", 0xd100 + i), &format!("Quartz Orchard.part{:02}.rar", i + 1), 15_000_123, &[]))
+            .collect();
+        assert!(BatchSpamContext::analyze(&volumes).size_floods.is_empty());
+        let disks: Vec<SearchResult> = (0..8)
+            .map(|i| sized_result(&format!("{:032x}", 0xd200 + i), &format!("{} Disk {}.zip", ["Quartz", "Maple", "Harbor", "Violet", "Cobalt", "Saffron", "Glacier", "Tundra"][i], i + 1), 1_200_123, &[]))
+            .collect();
+        assert!(BatchSpamContext::analyze(&disks).size_floods.is_empty());
+        let firsts: Vec<SearchResult> = flood_rows(8, "rar", 15_000_000, 0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut row)| {
+                row.file.name = row.file.name.replace(".rar", if i % 2 == 0 { ".part1.rar" } else { " vol 01.rar" });
+                row
+            })
+            .collect();
+        assert!(BatchSpamContext::analyze(&firsts).size_floods.is_empty());
+        // Too small and too large are outside where floods are looked for.
+        assert!(BatchSpamContext::analyze(&flood_rows(8, "rar", 1_000, 25)).size_floods.is_empty());
+        assert!(BatchSpamContext::analyze(&flood_rows(8, "rar", 40_000_000, 25)).size_floods.is_empty());
+    }
+
+    #[test]
+    fn a_flood_reaches_rows_streamed_before_it_and_survives_a_rescore() {
+        let rows = flood_rows(8, "rar", 21_000, 10);
+        let mut batch = BatchSpamContext::analyze(&rows[..5]);
+        let before = batch.colliding_hashes();
+        batch.absorb(&rows[5..]);
+        let skip: HashSet<String> = rows[5..].iter().map(|r| normalize_hash(&r.file.hash)).collect();
+        let upgraded = batch.upgrade_rows(&before, &skip);
+        assert_eq!(upgraded.len(), 5);
+
+        let dir = temp_dir("flood-carry");
+        let filter = SpamFilter::load(&dir);
+        let mut flagged = rows[0].clone();
+        flagged.spam_reason_details = explain_in(&filter, &rows[0], &batch, SpamFilterProfile::Balanced).reason_details;
+        let mut rescore = BatchSpamContext::default();
+        rescore.carry_batch_signals(std::slice::from_ref(&flagged));
+        let again = explain_in(&filter, &flagged, &rescore, SpamFilterProfile::Balanced);
+        assert!(codes(&again).contains(&"batch_size_flood"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marking_one_fake_flags_its_same_size_copies() {
+        let dir = temp_dir("fingerprint");
+        let mut filter = SpamFilter::load(&dir);
+        let rows = flood_rows(8, "rar", 21_000, 10);
+        filter.mark_spam(&rows[0], &[], None);
+
+        // Beside the flood, one mark hides every copy on Balanced.
+        let batch = BatchSpamContext::analyze(&rows);
+        let copy = explain_in(&filter, &rows[7], &batch, SpamFilterProfile::Balanced);
+        assert!(codes(&copy).contains(&"spam_fingerprint"));
+        assert!(!codes(&copy).contains(&"size_signature"), "one size signal");
+        assert!(rows[1..].iter().all(|r| explain_in(&filter, r, &batch, SpamFilterProfile::Balanced).is_spam));
+
+        // Alone, even on Aggressive and beside the mark's server, it is only
+        // the old size signal.
+        let mut lone = rows[7].clone();
+        lone.result_origin = crate::search::merge::ORIGIN_SERVER_UDP.to_string();
+        lone.origin_server_ip = Some("93.184.216.34".to_string());
+        let mut marked = rows[0].clone();
+        marked.file.hash = "a2".repeat(16);
+        marked.result_origin = lone.result_origin.clone();
+        marked.origin_server_ip = lone.origin_server_ip.clone();
+        filter.mark_spam(&marked, &[], Some("93.184.216.34"));
+        assert!(filter.db.spam_server_ips.contains("93.184.216.34"));
+        let alone = explain_in(&filter, &lone, &BatchSpamContext::default(), SpamFilterProfile::Aggressive);
+        assert!(!codes(&alone).contains(&"spam_fingerprint"));
+        assert!(!alone.is_spam, "score {}", alone.score);
+
+        for other in [
+            sized_result(&"a3".repeat(16), "Something Else.zip", 21_050, &[]),
+            sized_result(&"a4".repeat(16), "Something Else.rar", 30_000, &[]),
+            sized_result(&"a5".repeat(16), "Something Else.mkv", 21_050, &[]),
+        ] {
+            let mut with = rows.clone();
+            with.push(other.clone());
+            let verdict = explain_in(&filter, &other, &BatchSpamContext::analyze(&with), SpamFilterProfile::Balanced);
+            assert!(!codes(&verdict).contains(&"spam_fingerprint"), "{}", other.file.name);
+        }
+
+        filter.unmark_spam(&rows[0].file.hash);
+        filter.unmark_spam(&marked.file.hash);
+        let after = explain_in(&filter, &rows[7], &batch, SpamFilterProfile::Balanced);
+        assert!(!codes(&after).contains(&"spam_fingerprint"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mark_made_before_names_were_kept_still_has_a_fingerprint() {
+        let mark = SpamMarkEntry {
+            hash: "a6".repeat(16),
+            filename: normalize_filename("Old Fake Title.rar"),
+            size: 21_000,
+            ..Default::default()
+        };
+        assert_eq!(mark_fingerprint(&mark), Some(("rar".to_string(), 21_000)));
+        let media = SpamMarkEntry { filename: normalize_filename("Old Fake Title.avi"), ..mark.clone() };
+        assert_eq!(mark_fingerprint(&media), None);
+        let volume = SpamMarkEntry { filename: normalize_filename("Old Fake Title.part01.rar"), ..mark };
+        assert_eq!(mark_fingerprint(&volume), None);
+    }
+
+    #[test]
+    fn converters_named_for_their_formats_are_not_disguised() {
+        for name in ["YouTube.to.MP3.exe", "Image.to.PDF.exe", "Free.Video.to.MP3.exe", "Word.into.DOC.exe"] {
+            assert!(!is_disguised_executable(&canonical_lower(name)), "{name}");
+        }
+        assert!(is_disguised_executable(&canonical_lower("Movie Part 2.avi.exe")));
+        assert!(is_disguised_executable(&canonical_lower("Some Film and.avi.exe")));
+    }
+
+    /// Rows on screen are never un-flagged, so a verdict reached part way
+    /// through a search must be the one the whole search reaches.
+    #[test]
+    fn a_flood_is_the_same_however_the_search_arrives() {
+        let mut rows: Vec<SearchResult> = (0..100)
+            .map(|i| sized_result(&format!("{:032x}", 0xc100 + i), &format!("Subtitle Pack {i}.zip"), 10_000 + i as u64 * 400, &[]))
+            .collect();
+        rows.extend(flood_rows(6, "zip", 70_000, 10));
+        let whole = BatchSpamContext::analyze(&rows);
+        assert_eq!(whole.size_floods.len(), 6);
+        let mut streamed = BatchSpamContext::default();
+        let mut flagged = HashSet::new();
+        for packet in rows.chunks(7).rev() {
+            streamed.absorb(packet);
+            let now: HashSet<String> = streamed.size_floods.keys().cloned().collect();
+            assert!(now.is_superset(&flagged), "a flag was withdrawn");
+            flagged = now;
+        }
+        assert_eq!(streamed.size_floods, whole.size_floods);
+    }
+
+    #[test]
+    fn archives_at_a_split_size_are_not_a_flood() {
+        for size in [15_000_000, 15 * 1024 * 1024, 20_000_000, 5_120_000, 1_474_560, 1_457_664] {
+            assert!(BatchSpamContext::analyze(&flood_rows(8, "rar", size, 0)).size_floods.is_empty(), "{size}");
+        }
+        assert!(!BatchSpamContext::analyze(&flood_rows(8, "rar", 15_000_123, 0)).size_floods.is_empty());
     }
 }

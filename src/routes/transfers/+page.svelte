@@ -7,9 +7,10 @@
   import AddLinksDialog from '$lib/components/AddLinksDialog.svelte';
   import { addLinksRequested, MAX_LINKS_TEXT_BYTES } from '$lib/clipboardWatch';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
+  import BrowseFriendDialog from '$lib/components/BrowseFriendDialog.svelte';
   import { categoryDestinationLabel, categorySubdir } from '$lib/categoryFolders';
   import {
-    addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder,
+    addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder, setCategorySharing,
   } from '$lib/categorySettings';
   import { transfers, transfersLoaded, forgetTransfer, markDownloadRemoved, clearDownloadRemoved, holdDownloadRemoved, setLocalCategory, setLocalFileName, IDLE_STATUSES, effectiveUploadSpeed, resumableFailedDownloads } from '$lib/stores/transfers';
   import { removeToast, setToastMessage, toastsFor } from '$lib/stores/toast';
@@ -24,15 +25,17 @@
     pauseTransfersBatch, resumeTransfersBatch, stopTransfersBatch, cancelTransfersBatch, getTransfers,
     getTransferSources, openFile, openTransferFileLocation, openDownloadsFolder, recoverArchive, startDownload,
     getUploadQueue, getKnownClients, getKnownClientCounts, getDownloadFileDetails,
+    type BrowseSourceTarget,
   } from '$lib/api/transfers';
+  import { applyCategorySharing, batchUnshare, libraryShareStates, shareLibraryFiles } from '$lib/api/sharing';
   import { distinctLinks, findSources, parseEd2kLinks, formatEd2kLink, formatEd2kLinks } from '$lib/api/search';
   import { startRelatedSearch } from '$lib/relatedSearch';
   import { previewFile } from '$lib/api/preview';
   import { isServer } from '$lib/runtime';
   import { binIsRecycleBin } from '$lib/platform';
   import { saveToThisComputer } from '$lib/runtime/web/files';
-  import { addFriend, getFriends } from '$lib/api/friends';
-  import { beginFriendsListFetch, commitFriendsList } from '$lib/stores/friends';
+  import { addFriend, getFriends, type FriendInfo } from '$lib/api/friends';
+  import { beginFriendsListFetch, commitFriendsList, friendsList } from '$lib/stores/friends';
   import { banPeer, getBannedPeers, unbanPeer } from '$lib/api/kad';
   import { getPeerReputationBatch, labelForReputation, type PeerReputationInfo } from '$lib/api/reputation';
   import {
@@ -76,6 +79,8 @@
   import { passiveScroll } from '$lib/actions/passiveScroll';
   import { MQ_MAX_LG } from '$lib/layoutBreakpoints';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
+  import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import { TableWindow } from '$lib/tableWindow.svelte';
   import { isShortcutLetter } from '$lib/shortcutKey';
 
@@ -121,6 +126,7 @@
   }
 
   let sourceUnlisten: UnlistenFn | null = null;
+  let browseDeniedUnlisten: UnlistenFn | null = null;
   let searchUnlisten: UnlistenFn | null = null;
   let showAdvancedDlCols = $state(true);
 
@@ -376,6 +382,7 @@
     try {
       const saved = localStorage.getItem('transfers-split');
       if (saved) { const v = parseFloat(saved); if (Number.isFinite(v)) splitPercent = Math.max(20, Math.min(80, v)); }
+      uploadsCollapsed = localStorage.getItem('transfers-uploads-collapsed') === '1';
     } catch (e) {
       console.warn('transfers: localStorage unavailable for split prefs', e);
     }
@@ -409,7 +416,7 @@
       transfer_id: string; ip: string; port: number; status: string;
       queue_rank?: number; speed: number; transferred: number; client_software: string; peer_name: string;
       available_parts?: number; total_parts?: number; country_code?: string;
-      origin?: SourceInfo['origin'];
+      origin?: SourceInfo['origin']; browsable?: boolean | null; friend_hash?: string | null;
     }>('transfer-source-detail', (event) => {
       if (!mounted) return;
       const d = event.payload;
@@ -439,7 +446,7 @@
           // tier until the next ranked event put it back.
           const queue_rank =
             d.queue_rank ?? (status === 'queued' ? s.queue_rank : undefined);
-          const updated: SourceInfo = { ...s, status, queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software || s.client_software, peer_name: d.peer_name || s.peer_name, available_parts: d.available_parts ?? s.available_parts, total_parts: d.total_parts ?? s.total_parts, country_code: d.country_code ?? s.country_code, origin: d.origin ?? s.origin };
+          const updated: SourceInfo = { ...s, status, queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software || s.client_software, peer_name: d.peer_name || s.peer_name, available_parts: d.available_parts ?? s.available_parts, total_parts: d.total_parts ?? s.total_parts, country_code: d.country_code ?? s.country_code, origin: d.origin ?? s.origin, browsable: d.browsable ?? s.browsable, friend_hash: d.friend_hash ?? s.friend_hash, placeholder: false };
           expandedSources[idx] = updated;
           expandedSources = [...expandedSources];
         }
@@ -465,9 +472,46 @@
           next.splice(victim, 1);
           expandedSources = next;
         }
-        expandedSources = [...expandedSources, { ip: d.ip, port: d.port, status, queue_rank: d.queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software, peer_name: d.peer_name || '', available_parts: d.available_parts, total_parts: d.total_parts, country_code: d.country_code, origin: d.origin } as SourceInfo];
+        expandedSources = [...expandedSources, { ip: d.ip, port: d.port, status, queue_rank: d.queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software, peer_name: d.peer_name || '', available_parts: d.available_parts, total_parts: d.total_parts, country_code: d.country_code, origin: d.origin, browsable: d.browsable ?? undefined, friend_hash: d.friend_hash ?? undefined } as SourceInfo];
       }
     }).then((u) => { if (mounted) sourceUnlisten = u; else u(); }).catch(() => { /* backend may not be up yet; the store also listens for the same event */ });
+
+    listen<{ user_hash?: string | null; ip: string; port: number }>('source-browse:denied', (event) => {
+      if (!mounted) return;
+      const hash = event.payload.user_hash?.toLowerCase() ?? null;
+      const ip = event.payload.ip;
+      const port = event.payload.port;
+      if (hash) {
+        const next = new Set(deniedBrowseHashes).add(hash);
+        if (next.size > 500) {
+          const oldest = next.values().next().value;
+          if (oldest !== undefined) next.delete(oldest);
+        }
+        deniedBrowseHashes = next;
+      }
+      if (ip && ip !== '0.0.0.0') {
+        const key = port > 0 ? `${ip}:${port}` : ip;
+        const next = new Set(deniedBrowseAddrs).add(key);
+        if (next.size > 500) {
+          const oldest = next.values().next().value;
+          if (oldest !== undefined) next.delete(oldest);
+        }
+        deniedBrowseAddrs = next;
+      }
+      expandedSources = expandedSources.map((s) => {
+        const sHash = userHashHex(s.user_hash);
+        const match = (hash && sHash === hash) || (ip && s.ip === ip && (port === 0 || s.port === port));
+        return match ? { ...s, browsable: false } : s;
+      });
+      uploadQueueClients = uploadQueueClients.map((q) => {
+        const match = (hash && q.user_hash.toLowerCase() === hash) || (ip && q.peer_ip === ip && (port === 0 || q.peer_port === port));
+        return match ? { ...q, browsable: false } : q;
+      });
+      knownClients = knownClients.map((kc) => {
+        const match = (hash && kc.user_hash.toLowerCase() === hash) || (ip && kc.last_known_ip === ip);
+        return match ? { ...kc, browsable: false } : kc;
+      });
+    }).then((u) => { if (mounted) browseDeniedUnlisten = u; else u(); }).catch(() => {});
 
     const searchUnsubs: (() => void)[] = [];
     listen<{ transfer_id: string; kind: string; count?: number }>('transfer:source-search', (event) => {
@@ -551,10 +595,15 @@
     viewportCompactCleanup?.();
     viewportCompactCleanup = null;
     sourceUnlisten?.();
+    browseDeniedUnlisten?.();
     searchUnlisten?.();
     infoTimers.forEach(clearTimeout);
     columnDragCleanup?.();
     speedHistory.clear();
+    if (openingTimer) {
+      clearTimeout(openingTimer);
+      openingTimer = null;
+    }
     if (knownCopyTimer !== undefined) {
       clearTimeout(knownCopyTimer);
       knownCopyTimer = undefined;
@@ -591,10 +640,12 @@
   let renameDialog: {
     open: boolean;
     id: string;
+    /** The name it had when the dialog opened, so Save waits for a change. */
+    oldName: string;
     value: string;
     error: string | null;
     busy: boolean;
-  } = $state({ open: false, id: '', value: '', error: null, busy: false });
+  } = $state({ open: false, id: '', oldName: '', value: '', error: null, busy: false });
   let renameInputEl: HTMLInputElement | undefined = $state();
   let renameModalEl: HTMLDivElement | undefined = $state();
   let renameOverlayEl: HTMLDivElement | undefined = $state();
@@ -1217,13 +1268,17 @@
   // carries the queue count, so the poll cannot stop when the tab is hidden —
   // it just slows down to what a count badge is worth.
   const QUEUE_BADGE_POLL_INTERVAL_MS = 15000;
-  let queueTabActive = $derived(bottomView === 'queued');
+  /** The bottom pane folded down to its tab bar, Downloads taking the rest;
+   *  the split is kept for when it opens again. */
+  let uploadsCollapsed = $state(false);
+  // A folded bottom pane shows no tab's rows, only the tabs' counts.
+  let queueTabActive = $derived(bottomView === 'queued' && !uploadsCollapsed);
   const KNOWN_POLL_INTERVAL_MS = 8000;
   // Cadence for the counts-only poll that runs on every other bottom tab.
   // Slower than the queue's badge poll because credit records accrue far more
   // slowly than queue rank changes, and this is a number in a label.
   const KNOWN_BADGE_POLL_INTERVAL_MS = 30000;
-  let knownLedgerActive = $derived(isKnownLedgerView(bottomView));
+  let knownLedgerActive = $derived(isKnownLedgerView(bottomView) && !uploadsCollapsed);
   // Monotonic sequence guards: an overlapping/slow poll response must not apply
   // out of order on top of a newer one (last-started wins, regardless of which
   // request's promise resolves first).
@@ -1443,8 +1498,32 @@
   // Set of friend user-hashes (lowercased hex). Refreshed when the Known
   // Clients tab is opened — friend status doesn't churn at sub-second
   // granularity so we don't need a separate poll.
-  let friendHashSet = $state<Set<string>>(new Set());
-  let friendNickById = $state<Record<string, string>>({});
+  let friendSummary = $derived.by(() => {
+    const hashes = new Set<string>();
+    const nicks: Record<string, string> = {};
+    const mutuals: Record<string, FriendInfo> = {};
+    for (const f of $friendsList) {
+      const lower = f.user_hash.toLowerCase();
+      hashes.add(lower);
+      if (f.nickname) nicks[lower] = f.nickname;
+      if (f.mutual && !f.removed_you) mutuals[lower] = f;
+    }
+    return { hashes, nicks, mutuals };
+  });
+  let friendHashSet = $derived(friendSummary.hashes);
+  let friendNickById = $derived(friendSummary.nicks);
+  /** Mutual friends keyed by lowercase Ember hash; clicking Browse on a peer
+   *  in this map opens Ember's friend-browse protocol instead of eD2K View Files. */
+  let mutualFriendById = $derived(friendSummary.mutuals);
+  /** Peers that refused our eD2K browse this session, so active upload rows
+   *  lose their "B" badge on the spot before the next transfer delta lands. */
+  let deniedBrowseHashes = $state<Set<string>>(new Set());
+  let deniedBrowseAddrs = $state<Set<string>>(new Set());
+
+  function mutualFriendFor(hash: string | null | undefined): FriendInfo | null {
+    if (!hash) return null;
+    return mutualFriendById[hash.toLowerCase()] ?? null;
+  }
   // By `friend_hash`, never `ember_hash`: that can be a friend's public key
   // replayed by someone else (see `KnownClient.friend_hash`).
   function isKnownFriend(kc: KnownClient): boolean {
@@ -1513,15 +1592,6 @@
       // Share the rows rather than keeping them to this page; the ticket stops
       // a slow load here from landing on top of a newer one elsewhere.
       commitFriendsList(ticket, list);
-      const hashes = new Set<string>();
-      const nicks: Record<string, string> = {};
-      for (const f of list) {
-        const lower = f.user_hash.toLowerCase();
-        hashes.add(lower);
-        if (f.nickname) nicks[lower] = f.nickname;
-      }
-      friendHashSet = hashes;
-      friendNickById = nicks;
     } catch (e) {
       // Non-fatal: an unavailable friends list just means we won't
       // mark friend rows. The rest of the table still renders.
@@ -1557,6 +1627,18 @@
   // only those near the viewport are mounted. The whole ledger is reachable;
   // it used to stop at its first 1,000 rows.
   let bottomPaneEl: HTMLDivElement | undefined = $state(undefined);
+
+  // A tab's content eases in like the underline beneath the tab, rather than
+  // the table swapping in a single frame. Not on the first draw.
+  let bottomViewShown: string | null = null;
+  $effect(() => {
+    const view = bottomView;
+    const el = untrack(() => bottomPaneEl);
+    const first = bottomViewShown === null;
+    bottomViewShown = view;
+    if (first || !el || untrack(() => prefersReducedMotion.current) || typeof el.animate !== 'function') return;
+    el.animate([{ opacity: 0.3 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
+  });
   const queueWindow = new TableWindow(() => filteredUploadQueueClients.length, {
     minRows: 150,
     rowHeight: 28,
@@ -1710,7 +1792,7 @@
     if (typeof document !== 'undefined' && knownVisibilityHandler === null) {
       knownVisibilityHandler = () => {
         if (document.visibilityState !== 'visible') return;
-        if (isKnownLedgerView(bottomView)) pollKnownClients();
+        if (isKnownLedgerView(bottomView) && !uploadsCollapsed) pollKnownClients();
         else pollKnownCounts();
       };
       document.addEventListener('visibilitychange', knownVisibilityHandler);
@@ -2143,13 +2225,17 @@
   const SHOWN_SPEED_EASING = 0.5;
   let shownSpeeds = $state<Record<string, number>>({});
   function refreshShownSpeeds() {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     const next: Record<string, number> = {};
+    let count = 0;
     for (const t of $transfers) {
       const live = liveSpeed(t);
       if (live <= 0) continue;
       const prev = shownSpeeds[t.id];
       next[t.id] = prev && prev > 0 ? prev + SHOWN_SPEED_EASING * (live - prev) : live;
+      count++;
     }
+    if (count === 0 && Object.keys(shownSpeeds).length === 0) return;
     shownSpeeds = next;
   }
   $effect(() => {
@@ -2244,7 +2330,7 @@
     // Fixed-direction tie-break, as the upload sort has: the list is re-sorted
     // on every store update, and equal keys otherwise kept whatever order the
     // backend last emitted, so rows sharing a priority or status reshuffled.
-    return compareFileNames(a.file_name, b.file_name) || a.id.localeCompare(b.id);
+    return compareFileNames(a.file_name, b.file_name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
 
   /** What `compareDownloads` reads of a row for the current sort, or `null`
@@ -2277,16 +2363,16 @@
   const BUILTIN_CATEGORIES = BUILTIN_DOWNLOAD_CATEGORIES;
   let userCategories = $derived($appSettings?.download_categories ?? []);
   let categoryCounts = $derived(countDownloadCategories(allDownloads));
-  /** The filter chips: the built-in categories in use, then the user's own
-   *  even while empty, then any other a download still carries (one the user
-   *  has since deleted, say). */
+  /** The filter chips: the built-in categories and the user's own, even while
+   *  empty, then any other a download still carries (one the user has since
+   *  deleted, say). */
   let categoryChips = $derived.by(() => {
     const out: string[] = [];
     const seen = new Set<string>();
     const add = (cat: string) => {
       if (!seen.has(cat)) { seen.add(cat); out.push(cat); }
     };
-    for (const cat of BUILTIN_CATEGORIES) if (categoryCounts[cat]) add(cat);
+    for (const cat of BUILTIN_CATEGORIES) add(cat);
     for (const cat of userCategories) add(cat);
     for (const cat of Object.keys(categoryCounts).sort(sortCollator.compare)) add(cat);
     return out;
@@ -2547,11 +2633,12 @@
     const table = downloadTableEl;
     if (!table) return;
     if (takeRowHeight) {
-      // Averaged over every rendered row, so one unusual row moves it little.
+      // Sample up to 8 rendered rows instead of querying every row in the table.
       const rows = table.querySelectorAll<HTMLTableRowElement>('tr.dl-row:not(.expanded)');
+      const sample = Math.min(rows.length, 8);
       let sum = 0;
-      for (const row of rows) sum += row.getBoundingClientRect().height;
-      if (rows.length > 0) dlRowHeight = adoptRowHeight(dlRowHeight, sum / rows.length);
+      for (let i = 0; i < sample; i++) sum += rows[i].getBoundingClientRect().height;
+      if (sample > 0) dlRowHeight = adoptRowHeight(dlRowHeight, sum / sample);
     }
     if (!expandedTransferId) {
       dlExpandedExtra = 0;
@@ -2561,15 +2648,20 @@
     // last height, which is what its spacer already accounts for.
     const expanded = table.querySelector<HTMLTableRowElement>('tr.dl-row.expanded');
     if (!expanded) return;
-    let extra = 0;
+    let firstChild: HTMLTableRowElement | null = null;
+    let lastChild: HTMLTableRowElement | null = null;
     for (
       let el = expanded.nextElementSibling;
       el instanceof HTMLTableRowElement && el.classList.contains('source-child-row');
       el = el.nextElementSibling
     ) {
-      extra += el.getBoundingClientRect().height;
+      if (!firstChild) firstChild = el;
+      lastChild = el;
     }
-    dlExpandedExtra = extra;
+    dlExpandedExtra =
+      firstChild && lastChild
+        ? Math.max(0, lastChild.getBoundingClientRect().bottom - firstChild.getBoundingClientRect().top)
+        : 0;
   }
 
   let dlScrollRaf = 0;
@@ -2577,18 +2669,20 @@
     if (dlScrollRaf) return;
     dlScrollRaf = requestAnimationFrame(() => {
       dlScrollRaf = 0;
-      measureDownloadWindow();
+      measureDownloadWindow(false);
     });
   }
 
   // Re-measure after anything that moves rows or changes what is rendered.
+  // Track `expandedSources.length` rather than the array reference so per-source
+  // speed/status ticks do not re-measure layout on every event.
   $effect(() => {
     void filteredActiveDownloads.length;
     void filteredCompletedDownloads.length;
     void completedCollapsed;
     void completedFirst;
     void expandedTransferId;
-    void expandedSources;
+    void expandedSources.length;
     void loadingSources;
     untrack(() => measureDownloadWindow());
   });
@@ -2841,14 +2935,14 @@
       let cmp = 0;
       switch (ulSortField) {
         case 'country': cmp = cmpCountry(a.country_code, b.country_code); break;
-        case 'peer_name': cmp = (a.peer_name || a.peer_id).localeCompare(b.peer_name || b.peer_id); break;
+        case 'peer_name': cmp = sortCollator.compare(a.peer_name || a.peer_id, b.peer_name || b.peer_id); break;
         case 'file_name': cmp = compareFileNames(a.file_name, b.file_name); break;
         case 'speed': cmp = displaySpeed(a) - displaySpeed(b); break;
         case 'transferred': cmp = a.transferred - b.transferred; break;
         case 'waited': cmp = (a.wait_time || 0) - (b.wait_time || 0); break;
         case 'upload_time': cmp = (a.upload_time || 0) - (b.upload_time || 0); break;
         case 'status': cmp = (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9); break;
-        case 'client_software': cmp = (a.client_software || '').localeCompare(b.client_software || ''); break;
+        case 'client_software': cmp = sortCollator.compare(a.client_software || '', b.client_software || ''); break;
       }
       if (cmp !== 0) return ulSortAsc ? cmp : -cmp;
       // Tie-break on the row's own identity, in a fixed direction, the way the
@@ -2858,7 +2952,7 @@
       // rows visibly reshuffle several times a second. Country made that
       // obvious — a handful of codes means nearly every pair ties — but Status
       // and Software have always had the same shape.
-      return a.id.localeCompare(b.id);
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
     return sorted;
   });
@@ -3170,6 +3264,7 @@
     renameDialog = {
       open: true,
       id: t.id,
+      oldName: t.file_name,
       value: t.file_name,
       error: null,
       busy: false,
@@ -3178,7 +3273,7 @@
 
   function closeRename() {
     if (renameDialog.busy) return;
-    renameDialog = { open: false, id: '', value: '', error: null, busy: false };
+    renameDialog = { open: false, id: '', oldName: '', value: '', error: null, busy: false };
   }
 
   async function submitRename() {
@@ -3189,7 +3284,7 @@
     renameDialog.error = null;
     try {
       setLocalFileName(id, await renameTransfer(id, value));
-      renameDialog = { open: false, id: '', value: '', error: null, busy: false };
+      renameDialog = { open: false, id: '', oldName: '', value: '', error: null, busy: false };
     } catch (e: unknown) {
       renameDialog.busy = false;
       renameDialog.error = toErrorMsg(e);
@@ -3390,6 +3485,8 @@
     closeKnownCtx();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     ctxSubs.open(null);
     // The selection is left alone: here it is also the checkbox set, so making
     // the row the selection ticked its box, dropped the rows checked before,
@@ -3429,6 +3526,8 @@
     closeColumnMenu();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     knownCtxMenu = { x: e.clientX, y: e.clientY, client };
     knownCtxReturnFocus = null;
   }
@@ -3464,7 +3563,174 @@
     closeKnownCtx();
     closeColumnMenu();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     paneCtxMenu = { x: e.clientX, y: e.clientY };
+  }
+
+  /// Menu for one row of a download's sources drawer or Download Clients tab.
+  let sourceCtxMenu: { x: number; y: number; transfer: Transfer; source: SourceInfo } | null = $state(null);
+  let sourceCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
+  function closeSourceCtx() { sourceCtxMenu = null; }
+
+  /// Menu for one row of the Upload Queue table.
+  let queueCtxMenu: { x: number; y: number; client: UploadQueueClient } | null = $state(null);
+  let queueCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
+  function closeQueueCtx() { queueCtxMenu = null; }
+
+  function sourceRowKey(src: SourceInfo): string {
+    return `${src.ip}:${src.port}`;
+  }
+
+  function queueRowKey(q: UploadQueueClient): string {
+    return `${q.user_hash}:${q.peer_ip}:${q.peer_port}:${q.file_hash}`;
+  }
+
+  function onSourceCtx(e: MouseEvent, t: Transfer, src: SourceInfo) {
+    e.preventDefault();
+    closeCtx();
+    closeKnownCtx();
+    closeQueueCtx();
+    closeColumnMenu();
+    closePaneCtx();
+    closeUploadsPaneCtx();
+    sourceCtxMenu = { x: e.clientX, y: e.clientY, transfer: t, source: src };
+    void tick().then(() => (sourceCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])') ?? sourceCtxMenuEl)?.focus());
+  }
+
+  function onQueueCtx(e: MouseEvent, client: UploadQueueClient) {
+    e.preventDefault();
+    closeCtx();
+    closeKnownCtx();
+    closeSourceCtx();
+    closeColumnMenu();
+    closePaneCtx();
+    closeUploadsPaneCtx();
+    queueCtxMenu = { x: e.clientX, y: e.clientY, client };
+    void tick().then(() => (queueCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])') ?? queueCtxMenuEl)?.focus());
+  }
+
+  function splitHostPort(peerId: string): { ip: string; port: number } {
+    const idx = peerId.lastIndexOf(':');
+    if (idx <= 0) return { ip: peerId, port: 0 };
+    const port = Number(peerId.slice(idx + 1));
+    return { ip: peerId.slice(0, idx), port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0 };
+  }
+
+  function isLocallyDenied(userHashHexStr: string | undefined, ip: string, port: number): boolean {
+    if (userHashHexStr && deniedBrowseHashes.has(userHashHexStr.toLowerCase())) return true;
+    if (ip && (deniedBrowseAddrs.has(ip) || (port > 0 && deniedBrowseAddrs.has(`${ip}:${port}`)))) return true;
+    return false;
+  }
+
+  /** Why a peer cannot be browsed, or null when it can. Mutual Ember friends
+   *  always route through friend browse; other peers require a Hello with
+   *  browsing enabled (the ones showing the blue "B"). */
+  function peerBrowseBlocker(
+    browsable: boolean | undefined,
+    friendHash: string | null | undefined,
+    userHashHexStr?: string,
+    ip = '',
+    port = 0,
+  ): string | null {
+    if (mutualFriendFor(friendHash)) return null;
+    if (isLocallyDenied(userHashHexStr, ip, port) || browsable === false) {
+      return m.transfers_source_browse_disabled_title();
+    }
+    if (browsable === true) return null;
+    return m.transfers_source_browse_unknown_title();
+  }
+
+  function peerIsBrowsable(
+    browsable: boolean | undefined,
+    friendHash: string | null | undefined,
+    userHashHexStr?: string,
+    ip = '',
+    port = 0,
+  ): boolean {
+    return peerBrowseBlocker(browsable, friendHash, userHashHexStr, ip, port) === null;
+  }
+
+  function userHashHex(hash: number[] | undefined): string | undefined {
+    if (!hash || hash.length !== 16) return undefined;
+    return hash.map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  let browseSourceTarget: BrowseSourceTarget | null = $state(null);
+  let browseFriendInfo: FriendInfo | null = $state(null);
+  let browseSourceOpen = $state(false);
+
+  function openFriendBrowse(friend: FriendInfo) {
+    browseSourceTarget = null;
+    browseFriendInfo = friend;
+    browseSourceOpen = true;
+  }
+
+  function openSourceBrowse(target: BrowseSourceTarget) {
+    browseFriendInfo = null;
+    browseSourceTarget = target;
+    browseSourceOpen = true;
+  }
+
+  function browseSourceFiles(t: Transfer, src: SourceInfo) {
+    closeSourceCtx();
+    const friend = mutualFriendFor(src.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    const hash = userHashHex(src.user_hash);
+    if (peerBrowseBlocker(src.browsable, src.friend_hash, hash, src.ip, src.port)) return;
+    openSourceBrowse({
+      transferId: t.id,
+      ip: src.ip,
+      port: src.port,
+      userHash: hash,
+      awaitingCallback: src.status === 'wait_callback',
+      name: src.peer_name || `${src.ip}:${src.port}`,
+    });
+  }
+
+  function browseUploadPeer(t: Transfer) {
+    closeCtx();
+    const friend = mutualFriendFor(t.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    const { ip, port } = splitHostPort(t.peer_id);
+    if (peerBrowseBlocker(t.browsable, t.friend_hash, t.user_hash, ip, port)) return;
+    openSourceBrowse({
+      ip,
+      port,
+      userHash: t.user_hash || undefined,
+      awaitingCallback: false,
+      name: t.peer_name || t.peer_id,
+    });
+  }
+
+  function browseQueuePeer(q: UploadQueueClient) {
+    closeQueueCtx();
+    const friend = mutualFriendFor(q.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    if (peerBrowseBlocker(q.browsable, q.friend_hash, q.user_hash || undefined, q.peer_ip, q.peer_port)) return;
+    openSourceBrowse({
+      ip: q.peer_ip,
+      port: q.peer_port,
+      userHash: q.user_hash || undefined,
+      awaitingCallback: false,
+      name: q.peer_name || q.peer_ip || q.user_hash.slice(0, 8) + '\u2026',
+    });
+  }
+
+  function browseKnownPeer(kc: KnownClient) {
+    closeKnownCtx();
+    const friend = mutualFriendFor(kc.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    const ip = kc.last_known_ip ?? '';
+    const port = kc.listen_port ?? 0;
+    if (peerBrowseBlocker(kc.browsable, kc.friend_hash, kc.user_hash, ip, port)) return;
+    openSourceBrowse({
+      ip,
+      port,
+      userHash: kc.user_hash,
+      awaitingCallback: false,
+      name: kc.peer_name || kc.nickname || ip || kc.user_hash.slice(0, 8) + '\u2026',
+    });
   }
 
   /// Background menu for the uploads pane. Mostly it exists so that the pane
@@ -3481,6 +3747,8 @@
     closeKnownCtx();
     closeColumnMenu();
     closePaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     uploadsPaneCtxMenu = { x: e.clientX, y: e.clientY };
   }
 
@@ -3651,6 +3919,52 @@
   }
 
   function closeCtx() { ctxMenu = null; ctxSubs.open(null); }
+
+  // --- Sharing finished downloads ---
+  /** Whether each finished download the menu acts on is shared, by path, as
+   *  the Library has it; `null` until asked. A file the Library does not hold
+   *  (moved, deleted, or never shared) is absent, and offers neither item. */
+  let ctxShareStates = $state<Record<string, boolean> | null>(null);
+
+  /** The finished downloads of `list` whose file the Library can share. */
+  function shareablePaths(list: Transfer[]): string[] {
+    return list
+      .filter((t) => t.direction === 'download' && t.status === 'completed' && !!t.completed_path)
+      .map((t) => t.completed_path!);
+  }
+
+  // Once per menu opened: the rows behind it are rebuilt on every progress
+  // update, and asking again each time blanked the items under the pointer.
+  $effect(() => {
+    const menu = ctxMenu;
+    ctxShareStates = null;
+    if (!menu || menu.section === 'upload') return;
+    const paths = untrack(() => shareablePaths(ctxTargets.length > 1 ? ctxTargets : [menu.transfer]));
+    if (paths.length === 0) return;
+    let current = true;
+    libraryShareStates(paths)
+      .then((states) => { if (current) ctxShareStates = states; })
+      .catch((e) => console.warn('transfers: could not read share states', e));
+    return () => { current = false; };
+  });
+
+  async function setFinishedShared(paths: string[], share: boolean, names: Map<string, string>) {
+    closeCtx();
+    try {
+      const count = share ? await shareLibraryFiles(paths) : await batchUnshare(paths);
+      if (count === 0) return;
+      const name = paths.length === 1 ? names.get(paths[0]) : undefined;
+      toastSuccess(
+        name !== undefined
+          ? (share ? m.library_shared_named({ name }) : m.library_unshared_named({ name }))
+          : share
+            ? plural(count, { one: () => m.library_shared_one({ count: formatNumber(count) }), oneShowsCount: true, other: () => m.library_shared_other({ count: formatNumber(count) }) })
+            : plural(count, { one: () => m.library_unshared_one({ count: formatNumber(count) }), oneShowsCount: true, other: () => m.library_unshared_other({ count: formatNumber(count) }) }),
+      );
+    } catch (e: unknown) {
+      toastError(translateError(e, m.transfers_operation_failed()));
+    }
+  }
   function closeKnownCtx() { knownCtxMenu = null; }
   function closeColumnMenu() { columnMenu = null; }
   function closePaneCtx() { paneCtxMenu = null; }
@@ -3686,6 +4000,8 @@
     closeColumnMenu();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     // Match ctx/column menus: native <details> stays open on outside click.
     // A click inside is left to it: on its <summary> the native toggle,
     // which runs after this, would reopen one closed here.
@@ -4704,6 +5020,17 @@
     if (moves.includes(e.key) || (e.key.length === 1 && e.key !== ' ')) e.preventDefault();
   }
 
+  function chooseFinishAction(action: FinishAction) {
+    if (action === finishChoice) return;
+    setFinishAction(action).then(() => {
+      // Said once, out loud: otherwise nothing explains why choosing it with
+      // nothing downloading does nothing yet.
+      if ($finishAction?.waitingForDownloads) showInfo(m.transfers_finish_action_waiting());
+    }, (err: unknown) => {
+      transferError = toErrorMsg(err);
+    });
+  }
+
   /** No confirmation: the rows can be had back from the Undo toast, and
    *  clearing only takes them off the list. */
   function clearCompletedWithUndo() {
@@ -4786,7 +5113,20 @@
 
   // --- Splitter ---
   let splitPercent = $state(60);
+  /** Dragged below this share of the height, the bottom pane folds away. */
+  const COLLAPSE_AT_PERCENT = 92;
   let dragging = $state(false);
+
+  function setUploadsCollapsed(collapsed: boolean) {
+    uploadsCollapsed = collapsed;
+    safeSetItem('transfers-uploads-collapsed', collapsed ? '1' : '0');
+  }
+
+  /** A bottom tab picked while the pane is folded opens it on that tab. */
+  function showBottomView(view: typeof bottomView) {
+    bottomView = view;
+    if (uploadsCollapsed) setUploadsCollapsed(false);
+  }
   let containerEl: HTMLDivElement | undefined = $state(undefined);
 
   let dragCleanup: (() => void) | null = $state(null);
@@ -4797,7 +5137,11 @@
     const onMove = (ev: MouseEvent) => {
       if (!containerEl) return;
       const rect = containerEl.getBoundingClientRect();
-      splitPercent = Math.max(20, Math.min(80, ((ev.clientY - rect.top) / rect.height) * 100));
+      const percent = ((ev.clientY - rect.top) / rect.height) * 100;
+      // Pulled to the bottom, the pane folds away; pulled back up, it opens
+      // where the pointer is.
+      uploadsCollapsed = percent >= COLLAPSE_AT_PERCENT;
+      if (!uploadsCollapsed) splitPercent = Math.max(20, Math.min(80, percent));
     };
     const onUp = () => {
       dragging = false;
@@ -4809,6 +5153,7 @@
       dragCleanup = null;
       try {
         localStorage.setItem('transfers-split', String(splitPercent));
+        localStorage.setItem('transfers-uploads-collapsed', uploadsCollapsed ? '1' : '0');
       } catch (e) {
         console.warn('transfers: failed to persist split position', e);
       }
@@ -4831,13 +5176,33 @@
   function onSplitterKeydown(e: KeyboardEvent) {
     let newVal = splitPercent;
     switch (e.key) {
-      case 'ArrowUp': newVal = splitPercent - 5; break;
-      case 'ArrowDown': newVal = splitPercent + 5; break;
+      case 'ArrowUp':
+        // Folded: the first step up opens it where it was.
+        if (uploadsCollapsed) {
+          e.preventDefault();
+          setUploadsCollapsed(false);
+          return;
+        }
+        newVal = splitPercent - 5;
+        break;
+      case 'ArrowDown':
+        // Past the lowest split, the next step down folds it away.
+        if (uploadsCollapsed || splitPercent >= 80) {
+          e.preventDefault();
+          setUploadsCollapsed(true);
+          return;
+        }
+        newVal = splitPercent + 5;
+        break;
       case 'Home': newVal = 20; break;
-      case 'End': newVal = 80; break;
+      case 'End':
+        e.preventDefault();
+        setUploadsCollapsed(true);
+        return;
       default: return;
     }
     e.preventDefault();
+    if (uploadsCollapsed) setUploadsCollapsed(false);
     splitPercent = Math.max(20, Math.min(80, newVal));
     safeSetItem('transfers-split', String(splitPercent));
   }
@@ -5224,6 +5589,8 @@
     closeCtx();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     columnMenu = { table, x: event.clientX, y: event.clientY };
   }
 
@@ -5615,16 +5982,73 @@
     }
   });
 
+  // Primitive keys so the cleanup effects below only fire when download
+  // membership or source counts actually move — not on every rAF byte tick.
+  let downloadIdsSignature = $derived(allDownloads.map((t) => t.id).join('\0'));
+  let downloadSourcesSignature = $derived(
+    allDownloads.map((t) => `${t.id}:${t.sources ?? 0}`).join('\0'),
+  );
+
+  // Memoized source drawer & Clients-tab view so 60 Hz `$transfers` byte
+  // flushes don't re-filter and re-sort up to 200 sources on every frame.
+  let expandedTransferPaused = $derived(
+    expandedTransferId
+      ? allDownloads.find((d) => d.id === expandedTransferId)?.status === 'paused'
+      : false,
+  );
+  let expandedSourceSummary = $derived.by(() => {
+    let failedCount = 0;
+    let xferCount = 0;
+    let queuedCount = 0;
+    let waitCallbackCount = 0;
+    let friendConnectCount = 0;
+    let unreachableCount = 0;
+    let connectCount = 0;
+    let waitingSlotCount = 0;
+    let partsBusyCount = 0;
+    let otherCount = 0;
+    const filtered: SourceInfo[] = [];
+    for (const s of expandedSources) {
+      switch (s.status) {
+        case 'failed': failedCount++; break;
+        case 'transferring': xferCount++; break;
+        case 'queued': queuedCount++; break;
+        case 'wait_callback': waitCallbackCount++; break;
+        case 'friend_connect': friendConnectCount++; break;
+        case 'unreachable': unreachableCount++; break;
+        case 'connecting': connectCount++; break;
+        case 'waiting_for_slot': waitingSlotCount++; break;
+        case 'parts_busy': partsBusyCount++; break;
+        default: break;
+      }
+      if (!SOURCE_CHIP_STATUSES.has(s.status)) otherCount++;
+      if (expandedTransferPaused || s.status !== 'failed') filtered.push(s);
+    }
+    return {
+      failedCount,
+      xferCount,
+      queuedCount,
+      waitCallbackCount,
+      friendConnectCount,
+      unreachableCount,
+      connectCount,
+      waitingSlotCount,
+      partsBusyCount,
+      otherCount,
+      visibleSources: sortSourcesByPriority(filtered),
+      clientSources: sortSources(filtered),
+    };
+  });
+
   // Prune `searchStatus` entries for transfers that have left
   // `allDownloads`. Without this, every transfer the user ever
   // started in this session leaves a row in the map (one
   // `transfer:source-search` event suffices), so a long-lived window
-  // accumulates unbounded UI state. `untrack` shields the effect from
-  // re-running on every progress tick — only the *set of ids*
-  // matters here.
+  // accumulates unbounded UI state.
   $effect(() => {
-    const ids = new Set(allDownloads.map((t) => t.id));
+    void downloadIdsSignature;
     untrack(() => {
+      const ids = new Set(allDownloads.map((t) => t.id));
       let mutated = false;
       for (const key of searchStatus.keys()) {
         if (!ids.has(key)) {
@@ -5643,11 +6067,13 @@
   // away, and would otherwise block every later status for that row.
   const lastSourceCounts = new Map<string, number>();
   $effect(() => {
-    const counts = allDownloads.map((t) => [t.id, t.sources ?? 0] as const);
+    void downloadSourcesSignature;
     untrack(() => {
       let mutated = false;
       const seen = new Set<string>();
-      for (const [id, count] of counts) {
+      for (const t of allDownloads) {
+        const id = t.id;
+        const count = t.sources ?? 0;
         seen.add(id);
         if (count === 0 && (lastSourceCounts.get(id) ?? 0) > 0 && searchFoundIds.delete(id)) {
           mutated = searchStatus.delete(id) || mutated;
@@ -5757,6 +6183,8 @@
       e.stopPropagation();
     }
     else if (paneCtxMenu) { closePaneCtx(); e.preventDefault(); e.stopPropagation(); }
+    else if (sourceCtxMenu) { closeSourceCtx(); e.preventDefault(); e.stopPropagation(); }
+    else if (queueCtxMenu) { closeQueueCtx(); e.preventDefault(); e.stopPropagation(); }
     else if (uploadsPaneCtxMenu) { closeUploadsPaneCtx(); e.preventDefault(); e.stopPropagation(); }
     else if (knownCtxMenu) {
       const returnTo = knownCtxReturnFocus;
@@ -5814,7 +6242,7 @@
     (target instanceof HTMLInputElement && !['checkbox', 'radio', 'button'].includes(target.type))
     || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable
   );
-  if (inEditable || ctxMenu || paneCtxMenu || knownCtxMenu || columnMenu || uploadsPaneCtxMenu || confirmCancel.open || confirmBan.open || confirmBatchCancel.open || confirmRecover.open || renameDialog.open || mirrorDialog.open) return;
+  if (inEditable || ctxMenu || paneCtxMenu || sourceCtxMenu || queueCtxMenu || knownCtxMenu || columnMenu || uploadsPaneCtxMenu || confirmCancel.open || confirmBan.open || confirmBatchCancel.open || confirmRecover.open || renameDialog.open || mirrorDialog.open) return;
   // A dialog owned elsewhere (the shortcut sheet, a settings modal) or the
   // chat dock has the keyboard; File Details is this page's own and keeps F2.
   if (target?.closest('.chat-dock')) return;
@@ -5961,7 +6389,10 @@
 }} />
 
 <div class="page-header">
-  <h2>{m.transfers_title()}</h2>
+  <div>
+    <h2>{m.transfers_title()}</h2>
+    <p class="page-subtitle">{m.transfers_page_subtitle()}</p>
+  </div>
   <div class="header-actions">
     <button
       class="ghost paste-link-btn"
@@ -5995,6 +6426,10 @@
   onadd={addCategory}
   onremove={removeCategory}
   onfolder={setCategoryFolder}
+  sharing={$appSettings?.download_category_sharing ?? {}}
+  shareCompleted={$appSettings?.share_completed_downloads ?? true}
+  onsharing={setCategorySharing}
+  onapplysharing={applyCategorySharing}
 />
 
 {#if transferError}
@@ -6012,7 +6447,7 @@
 
 <div class="transfers-split" bind:this={containerEl}>
   <!-- TOP PANE: Downloads -->
-  <div class="pane downloads-pane" style="flex: 0 0 {splitPercent}%;">
+  <div class="pane downloads-pane" style="flex: {uploadsCollapsed ? '1 1 0' : `0 0 ${splitPercent}%`};">
     <div class="transfer-overview-bar">
       <span class="overview-chip"><span class="overview-label">{m.transfers_overview_label_active()}</span> {transferringDownloads}</span>
       <span class="overview-chip"><span class="overview-label">{m.transfers_overview_label_sources()}</span> {activeConnectedSources}/{totalKnownSources}</span>
@@ -6094,46 +6529,30 @@
         {/if}
       </span>
       <div class="toolbar-actions">
-        {#if !isServer}
-        <label
-          class="finish-action"
-          class:armed={finishChoice !== 'none'}
-          title={$finishAction?.waitingForDownloads ? m.transfers_finish_action_waiting() : m.transfers_finish_action_title()}
-        >
-          <span>{m.transfers_finish_action_label()}</span>
-          <select
-            class="tb-btn tb-select"
-            value={finishChoice}
-            onkeydown={holdClosedSelectKeys}
-            onchange={(e) => {
-              const select = e.currentTarget;
-              setFinishAction(select.value as FinishAction).then(() => {
-                // Said once, out loud: otherwise only the tooltip explains
-                // why choosing it with nothing downloading does nothing yet.
-                if ($finishAction?.waitingForDownloads) showInfo(m.transfers_finish_action_waiting());
-              }, (err: unknown) => {
-                select.value = finishChoice;
-                transferError = toErrorMsg(err);
-              });
-            }}
-          >
-            <option value="none">{m.transfers_finish_action_none()}</option>
-            <option value="exit">{m.transfers_finish_action_exit()}</option>
-            {#if $finishAction?.sleepSupported}
-              <option value="sleep">{m.transfers_finish_action_sleep()}</option>
-            {/if}
-          </select>
-        </label>
-        <span class="toolbar-sep"></span>
-        {/if}
         <div class="tb-segmented" role="group" aria-label={m.transfers_toggle_cols_title()} title={m.transfers_toggle_cols_title()}>
           <button type="button" class="tb-btn" aria-pressed={!showAdvancedDlCols} onclick={() => { if (showAdvancedDlCols) toggleAdvancedDlCols(); }}>{m.transfers_toggle_compact()}</button>
           <button type="button" class="tb-btn" aria-pressed={showAdvancedDlCols} onclick={() => { if (!showAdvancedDlCols) toggleAdvancedDlCols(); }}>{m.transfers_toggle_full()}</button>
         </div>
-        <span class="toolbar-sep"></span>
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <details class="toolbar-more" onkeydown={onMoreKeydown} onfocusout={onMoreFocusout} ontoggle={onMoreToggle}>
-          <summary class="tb-btn" title={m.common_more()} aria-haspopup="menu">{m.common_more()}</summary>
+          <!-- Tinted with a dot while an exit or sleep is armed: the choice
+               lives in this menu now, and must not be out of sight. -->
+          <summary
+            class="tb-btn"
+            class:finish-armed={finishChoice !== 'none'}
+            title={finishChoice === 'exit'
+              ? m.transfers_finish_action_armed({ action: m.transfers_finish_action_exit() })
+              : finishChoice === 'sleep'
+                ? m.transfers_finish_action_armed({ action: m.transfers_finish_action_sleep() })
+                : m.common_more()}
+            aria-haspopup="menu"
+          >
+            {#if finishChoice !== 'none'}<span class="finish-armed-dot" aria-hidden="true"></span>{/if}
+            {m.common_more()}
+            <svg class="toolbar-more-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5l3 3 3-3"/>
+            </svg>
+          </summary>
           <div class="toolbar-more-menu" role="menu">
             <button type="button" role="menuitem" onclick={(e) => runFromMore(e, () => void handlePauseAll())}>{m.transfers_pause_all()}</button>
             <button type="button" role="menuitem" onclick={(e) => runFromMore(e, () => void handleResumeAll())}>{m.transfers_resume_all()}</button>
@@ -6146,6 +6565,16 @@
             {/if}
             <div class="toolbar-more-sep" role="separator"></div>
             <button type="button" role="menuitemcheckbox" aria-checked={completedFirst} onclick={(e) => runFromMore(e, () => completedFirstPref.update((on) => !on))}>{m.transfers_completed_first()}</button>
+            {#if !isServer}
+              <div class="toolbar-more-sep" role="separator"></div>
+              <div class="toolbar-more-label" role="presentation" title={m.transfers_finish_action_title()}>{m.transfers_finish_action_menu_label()}</div>
+              <button type="button" role="menuitemradio" aria-checked={finishChoice === 'none'} onclick={(e) => runFromMore(e, () => chooseFinishAction('none'))}>{m.transfers_finish_action_none()}</button>
+              <button type="button" role="menuitemradio" aria-checked={finishChoice === 'exit'} onclick={(e) => runFromMore(e, () => chooseFinishAction('exit'))}>{m.transfers_finish_action_exit()}</button>
+              {#if $finishAction?.sleepSupported}
+                <button type="button" role="menuitemradio" aria-checked={finishChoice === 'sleep'} onclick={(e) => runFromMore(e, () => chooseFinishAction('sleep'))}>{m.transfers_finish_action_sleep()}</button>
+              {/if}
+              <p class="toolbar-more-note">{m.transfers_finish_action_idle_note()}</p>
+            {/if}
           </div>
         </details>
       </div>
@@ -6332,33 +6761,20 @@
                   </td>
                 </tr>
               {:else}
-                {@const transferPaused = t.status === 'paused'}
-                <!-- The drawer has no column headers, so a sort picked on
-                     the Clients tab must not reorder it: it always lists
-                     transferring, then queued, then everything else. -->
-                {@const visibleSources = sortSourcesByPriority(
-                  expandedSources.filter((s) => transferPaused || s.status !== 'failed'),
-                )}
-                <!--
-                  Every chip counts over `expandedSources`, not the rendered
-                  `visibleSources`, so the breakdown is one bucket per status
-                  and sums to the headline. Deriving Failed from "rows the
-                  filter dropped" did neither: on a paused transfer the filter
-                  drops nothing, so the chip read 0 while its rows were counted
-                  under "other", and everywhere else it counted rows the
-                  headline had already excluded, leaving the chips totalling
-                  more than the number beside them.
-                -->
-                {@const failedCount = expandedSources.filter(s => s.status === 'failed').length}
-                {@const xferCount = expandedSources.filter(s => s.status === 'transferring').length}
-                {@const queuedCount = expandedSources.filter(s => s.status === 'queued').length}
-                {@const waitCallbackCount = expandedSources.filter(s => s.status === 'wait_callback').length}
-                {@const friendConnectCount = expandedSources.filter(s => s.status === 'friend_connect').length}
-                {@const unreachableCount = expandedSources.filter(s => s.status === 'unreachable').length}
-                {@const connectCount = expandedSources.filter(s => s.status === 'connecting').length}
-                {@const waitingSlotCount = expandedSources.filter(s => s.status === 'waiting_for_slot').length}
-                {@const partsBusyCount = expandedSources.filter(s => s.status === 'parts_busy').length}
-                {@const otherCount = expandedSources.filter(s => !SOURCE_CHIP_STATUSES.has(s.status)).length}
+                {@const transferPaused = expandedTransferPaused}
+                {@const {
+                  visibleSources,
+                  failedCount,
+                  xferCount,
+                  queuedCount,
+                  waitCallbackCount,
+                  friendConnectCount,
+                  unreachableCount,
+                  connectCount,
+                  waitingSlotCount,
+                  partsBusyCount,
+                  otherCount,
+                } = expandedSourceSummary}
                 <tr class="source-child-row source-summary-row">
                   <td class="source-child-cell" colspan={dlColCount}>
                     <span class="source-summary">
@@ -6378,7 +6794,11 @@
                   </td>
                 </tr>
                 {#each visibleSources as src (src.ip + ':' + src.port)}
-                  <tr class="source-child-row src-{src.status}">
+                  <tr
+                    class="source-child-row src-{src.status}"
+                    class:source-ctx-target={sourceCtxMenu != null && sourceCtxMenu.transfer.id === t.id && sourceRowKey(sourceCtxMenu.source) === sourceRowKey(src)}
+                    oncontextmenu={(e) => onSourceCtx(e, t, src)}
+                  >
                     <td class="source-child-cell" colspan={dlColCount}>
                       <span class="source-fields">
                         <span class="source-status-dot src-dot-{src.status}" title={sourceStatusLabel(src, transferPaused)}></span>
@@ -6389,6 +6809,9 @@
                              uncontacted the fallback put the name of the
                              network that found it where its nickname goes. -->
                         <span class="source-client" title={src.peer_name || m.transfers_unknown_client()}><bdi dir="auto">{src.peer_name || m.transfers_unknown_client()}</bdi></span>
+                        {#if peerIsBrowsable(src.browsable, src.friend_hash, userHashHex(src.user_hash), src.ip, src.port)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
                         <span class="source-software" title={src.client_software}><bdi dir="auto">{sourceClientLabel(src)}</bdi></span>
                         <span class="source-sep"></span>
                         <span class="source-addr" title="{src.ip}:{src.port}">{src.ip}:{src.port}</span>
@@ -6694,7 +7117,7 @@
        backed by on-demand backend snapshots (`get_upload_queue`,
        `get_known_clients`) polled only while the matching tab is visible
        — see the `$effect`s above. -->
-  <div class="pane uploads-pane" style="flex: 1;">
+  <div class="pane uploads-pane" class:collapsed={uploadsCollapsed} style="flex: {uploadsCollapsed ? '0 0 auto' : '1'};">
     <div class="pane-toolbar tabs-bar">
       <!--
         ARIA tablist semantics: each `<button>` is a `tab` inside a
@@ -6727,7 +7150,7 @@
             return;
           }
           e.preventDefault();
-          bottomView = next;
+          showBottomView(next);
           e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[order.indexOf(next)]?.focus();
         }}
       >
@@ -6738,7 +7161,7 @@
           aria-selected={bottomView === 'uploading'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'uploading' ? 0 : -1}
-          onclick={() => bottomView = 'uploading'}
+          onclick={() => showBottomView('uploading')}
         >{m.transfers_tab_uploading({ count: formatNumber(filteredActiveUploads.length) })}</button>
         <button
           class="tab-btn"
@@ -6747,7 +7170,7 @@
           aria-selected={bottomView === 'queued'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'queued' ? 0 : -1}
-          onclick={() => bottomView = 'queued'}
+          onclick={() => showBottomView('queued')}
           title={m.transfers_tab_queued_title()}
         >{uploadQueueLoaded && !uploadQueueLoadFailed ? m.transfers_tab_queued_count({ count: formatNumber(uploadQueueClients.length) }) : m.transfers_tab_queued()}</button>
         <button
@@ -6757,7 +7180,7 @@
           aria-selected={bottomView === 'known_clients'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'known_clients' ? 0 : -1}
-          onclick={() => bottomView = 'known_clients'}
+          onclick={() => showBottomView('known_clients')}
           title={m.transfers_tab_known_title()}
         >{knownCounts ? m.transfers_tab_known_count({ count: formatNumber(knownCounts.ed2k_total) }) : m.transfers_tab_known()}</button>
         <button
@@ -6767,7 +7190,7 @@
           aria-selected={bottomView === 'known_ember'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'known_ember' ? 0 : -1}
-          onclick={() => bottomView = 'known_ember'}
+          onclick={() => showBottomView('known_ember')}
           title={m.transfers_tab_known_ember_title()}
         >{knownCounts ? m.transfers_tab_known_ember_count({ count: formatNumber(knownCounts.ember_total) }) : m.transfers_tab_known_ember()}</button>
         <button
@@ -6777,10 +7200,29 @@
           aria-selected={bottomView === 'download_clients'}
           aria-controls="bottom-pane-content"
           tabindex={bottomView === 'download_clients' ? 0 : -1}
-          onclick={() => bottomView = 'download_clients'}
+          onclick={() => showBottomView('download_clients')}
         >{m.transfers_tab_download_clients()}</button>
       </div>
-      <button type="button" class="tb-btn tabs-refresh" onclick={refreshBottomPane}>{m.common_refresh()}</button>
+      {#if !uploadsCollapsed}
+        <button type="button" class="tb-btn tabs-refresh" onclick={refreshBottomPane}>{m.common_refresh()}</button>
+      {/if}
+      <button
+        type="button"
+        class="tb-btn tabs-collapse"
+        aria-expanded={!uploadsCollapsed}
+        aria-controls="bottom-pane-content"
+        title={uploadsCollapsed ? m.transfers_bottom_pane_restore() : m.transfers_bottom_pane_minimize()}
+        aria-label={uploadsCollapsed ? m.transfers_bottom_pane_restore() : m.transfers_bottom_pane_minimize()}
+        onclick={() => setUploadsCollapsed(!uploadsCollapsed)}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          {#if uploadsCollapsed}
+            <path d="M4 10l4-4 4 4"/>
+          {:else}
+            <path d="M4 6l4 4 4-4"/>
+          {/if}
+        </svg>
+      </button>
     </div>
     <!-- `tabindex`: answering the pane's own right-click makes this element
          interactive as far as the a11y check is concerned, which then wants it
@@ -6871,7 +7313,15 @@
                   {#if column.key === 'country'}
                     <td class="flag-cell" title={t.country_code ?? ''}>{#if countryFlagSrc(t.country_code)}<img src={countryFlagSrc(t.country_code)} alt={t.country_code ?? ''} class="flag-img" />{/if}</td>
                   {:else if column.key === 'peer_name'}
-                    <td class="client-cell" title={t.peer_name || t.peer_id}><bdi dir="auto">{t.peer_name || t.peer_id || '\u2014'}</bdi></td>
+                    {@const ulAddr = splitHostPort(t.peer_id)}
+                    <td class="client-cell" title={t.peer_name || t.peer_id}>
+                      <span class="peer-cell-wrap">
+                        <bdi dir="auto" class="peer-cell-name">{t.peer_name || t.peer_id || '\u2014'}</bdi>
+                        {#if peerIsBrowsable(t.browsable, t.friend_hash, t.user_hash, ulAddr.ip, ulAddr.port)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
+                      </span>
+                    </td>
                   {:else if column.key === 'file_name'}
                     <td class="name-cell" title={isPartialSeed(t) ? m.transfers_upload_partial_seed_title({ name: t.file_name }) : t.file_name}>
                       <span class="ul-name-text"><bdi dir="auto">{t.file_name}</bdi></span>
@@ -7057,12 +7507,24 @@
               <tr class="vpad-row" aria-hidden="true" style="height: {queueWindow.topPad}px;"><td colspan={queueColCount}></td></tr>
             {/if}
             {#each windowedQueueClients as q, i (q.user_hash + ':' + q.peer_ip + ':' + q.peer_port + ':' + q.file_hash)}
-              <tr class="ul-row queue-row win-row" class:row-alt={((queueWindow.start + i) & 1) === 1}>
+              <tr
+                class="ul-row queue-row win-row"
+                class:row-alt={((queueWindow.start + i) & 1) === 1}
+                class:ctx-target={queueCtxMenu != null && queueRowKey(queueCtxMenu.client) === queueRowKey(q)}
+                oncontextmenu={(e) => onQueueCtx(e, q)}
+              >
                 {#each visibleQueueColumns as column (column.key)}
                   {#if column.key === 'country'}
                     <td class="flag-cell" title={q.country_code ?? ''}>{#if countryFlagSrc(q.country_code ?? undefined)}<img src={countryFlagSrc(q.country_code ?? undefined)} alt={q.country_code ?? ''} class="flag-img" />{/if}</td>
                   {:else if column.key === 'peer_name'}
-                    <td class="client-cell" title={q.peer_name}>{q.is_friend ? '\u2605 ' : ''}<bdi dir="auto">{q.peer_name || '\u2014'}</bdi></td>
+                    <td class="client-cell" title={q.peer_name}>
+                      <span class="peer-cell-wrap">
+                        <bdi dir="auto" class="peer-cell-name">{q.is_friend ? '\u2605 ' : ''}{q.peer_name || '\u2014'}</bdi>
+                        {#if peerIsBrowsable(q.browsable, q.friend_hash, q.user_hash || undefined, q.peer_ip, q.peer_port)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
+                      </span>
+                    </td>
                   {:else if column.key === 'user_name'}
                     {@const label = q.user_hash ? q.user_hash.slice(0, 8) + '\u2026' : (q.peer_ip || '\u2014')}
                     <td class="client-cell" title={q.user_hash || q.peer_ip}>{label}</td>
@@ -7288,6 +7750,9 @@
                         {#if isFriend}
                           <span class="known-friend-dot" role="img" aria-label={m.transfers_known_friend()} title={friendNick ? m.transfers_known_friend_named({ nick: friendNick }) : m.transfers_known_friend()}></span>
                         {/if}
+                        {#if peerIsBrowsable(kc.browsable, kc.friend_hash, kc.user_hash, kc.last_known_ip ?? '', kc.listen_port ?? 0)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
                         {#if friendNick}
                           <span class="known-hash-nick"><bdi dir="auto">{friendNick}</bdi></span>
                         {:else}
@@ -7438,15 +7903,24 @@
           <tbody>
             {#if expandedSources.length > 0 && expandedTransferId}
               {@const clientParent = allDownloads.find((d) => d.id === expandedTransferId)}
-              {@const clientPaused = clientParent?.status === 'paused'}
-              {@const clientSources = sortSources(
-                expandedSources.filter((s) => clientPaused || s.status !== 'failed'),
-              )}
+              {@const clientPaused = expandedTransferPaused}
+              {@const clientSources = expandedSourceSummary.clientSources}
               {#each clientSources as src (src.ip + ':' + src.port)}
-                <tr class="client-row">
+                <tr
+                  class="client-row"
+                  class:ctx-target={sourceCtxMenu != null && clientParent != null && sourceCtxMenu.transfer.id === clientParent.id && sourceRowKey(sourceCtxMenu.source) === sourceRowKey(src)}
+                  oncontextmenu={(e) => { if (clientParent) onSourceCtx(e, clientParent, src); }}
+                >
                   {#each visibleClientColumns as column (column.key)}
                     {#if column.key === 'peer_name'}
-                      <td class="client-cell" title={src.peer_name || src.ip}><bdi dir="auto">{src.peer_name || src.ip}</bdi></td>
+                      <td class="client-cell" title={src.peer_name || src.ip}>
+                        <span class="peer-cell-wrap">
+                          <bdi dir="auto" class="peer-cell-name">{src.peer_name || src.ip}</bdi>
+                          {#if peerIsBrowsable(src.browsable, src.friend_hash, userHashHex(src.user_hash), src.ip, src.port)}
+                            <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                          {/if}
+                        </span>
+                      </td>
                     {:else if column.key === 'country'}
                       <td class="flag-cell" title={src.country_code ?? ''}>{#if countryFlagSrc(src.country_code)}<img src={countryFlagSrc(src.country_code)} alt={src.country_code ?? ''} class="flag-img" />{/if}</td>
                     {:else if column.key === 'client_software'}
@@ -7604,6 +8078,28 @@
 
 <!-- `current` is the category the rows share ('None' for none), or null when
      they differ. The choice goes to every row `categoryTargets(t)` names. -->
+{#snippet shareItems(list: Transfer[])}
+  <!-- Sharing is the Library's, by file; offered here for downloads that just
+       finished, once the Library has said which of them are shared. -->
+  {@const paths = shareablePaths(list)}
+  {#if paths.length > 0 && ctxShareStates}
+    {@const states = ctxShareStates}
+    {@const shared = paths.filter((p) => states[p] === true)}
+    {@const unshared = paths.filter((p) => states[p] === false)}
+    {@const names = new Map(list.filter((t) => t.completed_path).map((t) => [t.completed_path!, t.file_name]))}
+    {#if shared.length > 0}
+      <button class="ctx-item" role="menuitem" onclick={() => void setFinishedShared(shared, false, names)}>
+        {paths.length > 1 ? m.library_ctx_unshare_count({ count: formatNumber(shared.length) }) : m.library_unshare_file_title()}
+      </button>
+    {/if}
+    {#if unshared.length > 0}
+      <button class="ctx-item" role="menuitem" onclick={() => void setFinishedShared(unshared, true, names)}>
+        {paths.length > 1 ? m.library_ctx_share_count({ count: formatNumber(unshared.length) }) : m.library_share_file_title()}
+      </button>
+    {/if}
+  {/if}
+{/snippet}
+
 {#snippet categorySubmenu(t: Transfer, current: string | null)}
   <div
     class="ctx-submenu-wrap"
@@ -7700,6 +8196,83 @@
     <button class="ctx-item ctx-danger" role="menuitem" disabled={filteredActiveDownloads.length === 0} onclick={() => { closePaneCtx(); handleCancelAll(); }}>{m.transfers_cancel_all()}</button>
   </div>
 {/if}
+
+{#if sourceCtxMenu}
+  {@const target = sourceCtxMenu}
+  {@const liveTransfer = allDownloads.find((d) => d.id === target.transfer.id) ?? target.transfer}
+  {@const liveSource = expandedTransferId === liveTransfer.id ? (expandedSources.find((s) => sourceRowKey(s) === sourceRowKey(target.source)) ?? target.source) : target.source}
+  {@const blocker = peerBrowseBlocker(liveSource.browsable, liveSource.friend_hash, userHashHex(liveSource.user_hash), liveSource.ip, liveSource.port)}
+  <!-- One row of a download's sources drawer or Download Clients tab. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div
+    bind:this={sourceCtxMenuEl}
+    class="ctx-menu"
+    role="menu"
+    tabindex="-1"
+    use:ctxMenuPosition={{ x: target.x, y: target.y }}
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => menuKeydown(e, e.currentTarget)}
+  >
+    <div class="ctx-header" role="presentation">
+      <bdi dir="auto">{liveSource.peer_name || `${liveSource.ip}:${liveSource.port}`}</bdi>
+    </div>
+    <button
+      class="ctx-item ctx-item-browse"
+      role="menuitem"
+      disabled={blocker !== null}
+      onclick={() => browseSourceFiles(liveTransfer, liveSource)}
+    >
+      {#if blocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+      {m.transfers_source_browse()}
+    </button>
+    {#if blocker}
+      <span class="ctx-note" role="presentation">{blocker}</span>
+    {/if}
+  </div>
+{/if}
+
+{#if queueCtxMenu}
+  {@const target = queueCtxMenu}
+  {@const liveQueue = uploadQueueClients.find((q) => queueRowKey(q) === queueRowKey(target.client)) ?? target.client}
+  {@const blocker = peerBrowseBlocker(liveQueue.browsable, liveQueue.friend_hash, liveQueue.user_hash || undefined, liveQueue.peer_ip, liveQueue.peer_port)}
+  <!-- One row of the Upload Queue table. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div
+    bind:this={queueCtxMenuEl}
+    class="ctx-menu"
+    role="menu"
+    tabindex="-1"
+    use:ctxMenuPosition={{ x: target.x, y: target.y }}
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => menuKeydown(e, e.currentTarget)}
+  >
+    <div class="ctx-header" role="presentation">
+      <bdi dir="auto">{liveQueue.peer_name || liveQueue.peer_ip || liveQueue.user_hash.slice(0, 12)}</bdi>
+    </div>
+    <button
+      class="ctx-item ctx-item-browse"
+      role="menuitem"
+      disabled={blocker !== null}
+      onclick={() => browseQueuePeer(liveQueue)}
+    >
+      {#if blocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+      {m.transfers_source_browse()}
+    </button>
+    {#if blocker}
+      <span class="ctx-note" role="presentation">{blocker}</span>
+    {/if}
+  </div>
+{/if}
+
+<BrowseFriendDialog
+  bind:open={browseSourceOpen}
+  friendHash={browseFriendInfo?.user_hash ?? ''}
+  friendName={browseFriendInfo?.nickname ?? ''}
+  friendLastIp={browseFriendInfo?.last_ip ?? ''}
+  friendLastPort={browseFriendInfo?.last_port ?? 0}
+  source={browseSourceTarget}
+  onclose={() => (browseSourceOpen = false)}
+/>
 
 {#if uploadsPaneCtxMenu}
   <!-- Uploads pane background menu. Short on purpose: the pane's tables act on
@@ -7798,6 +8371,7 @@
         <div class="ctx-sep" role="separator"></div>
       {/if}
       {@render categorySubmenu(ctxTransfer, sharedValue(ctxTargets, (x) => x.category || 'None') ?? null)}
+      {@render shareItems(ctxTargets)}
       <div class="ctx-sep" role="separator"></div>
       <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link')}>{m.transfers_copy_links_btn()}</button>
       <button
@@ -7937,6 +8511,7 @@
       {#if ctxTransfer.status === 'completed'}
         {@render categorySubmenu(ctxTransfer, ctxTransfer.category || 'None')}
       {/if}
+      {@render shareItems([ctxTransfer])}
       <div class="ctx-sep" role="separator"></div>
       <button class="ctx-item" role="menuitem" onclick={() => ctxAction('copy_link')}>{m.transfers_ctx_copy_link()}</button>
       <button
@@ -7957,7 +8532,22 @@
       {/if}
     {:else}
       {@const uploadFriendHash = emberHashForUpload(ctxTransfer)}
+      {@const uploadAddr = splitHostPort(ctxTransfer.peer_id)}
+      {@const uploadBrowseBlocker = peerBrowseBlocker(ctxTransfer.browsable, ctxTransfer.friend_hash, ctxTransfer.user_hash, uploadAddr.ip, uploadAddr.port)}
       <!-- Upload context menu -->
+      <button
+        class="ctx-item ctx-item-browse"
+        role="menuitem"
+        disabled={uploadBrowseBlocker !== null}
+        onclick={() => browseUploadPeer(ctxTransfer)}
+      >
+        {#if uploadBrowseBlocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+        {m.transfers_source_browse()}
+      </button>
+      {#if uploadBrowseBlocker}
+        <span class="ctx-note" role="presentation">{uploadBrowseBlocker}</span>
+      {/if}
+      <div class="ctx-sep" role="separator"></div>
       {#if uploadFriendHash && ctxTransfer.client_software?.startsWith('Ember') && !friendHashSet.has(uploadFriendHash.toLowerCase())}
         <button class="ctx-item" role="menuitem" onclick={() => ctxAction('add_friend')}>{m.transfers_ctx_add_friend()}</button>
         <div class="ctx-sep" role="separator"></div>
@@ -7983,6 +8573,7 @@
 {/if}
 
 {#if knownCtxMenu}
+  {@const knownBrowseBlocker = peerBrowseBlocker(knownCtxMenu.client.browsable, knownCtxMenu.client.friend_hash, knownCtxMenu.client.user_hash, knownCtxMenu.client.last_known_ip ?? '', knownCtxMenu.client.listen_port ?? 0)}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
     class="ctx-menu"
@@ -8001,6 +8592,19 @@
           || knownCtxMenu.client.user_hash.slice(0, 12)}
       </bdi>
     </div>
+    <button
+      class="ctx-item ctx-item-browse"
+      role="menuitem"
+      disabled={knownBrowseBlocker !== null}
+      onclick={() => browseKnownPeer(knownCtxMenu!.client)}
+    >
+      {#if knownBrowseBlocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+      {m.transfers_source_browse()}
+    </button>
+    {#if knownBrowseBlocker}
+      <span class="ctx-note" role="presentation">{knownBrowseBlocker}</span>
+    {/if}
+    <div class="ctx-sep" role="separator"></div>
     <button class="ctx-item" role="menuitem" onclick={() => knownCtxAction('copy_user_hash')}>
       {m.transfers_ctx_copy_user_hash()}
     </button>
@@ -8152,8 +8756,15 @@
       bind:this={fileDetailsModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="dl-file-details-title" class="modal-title">{m.transfers_file_details_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="file" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="dl-file-details-title" class="dlg-title">{m.transfers_file_details_title()}</span>
+          <span class="dlg-subtitle">
+            <span class="dl-details-status status-{t.status}">{dlStatusLabel(t)}</span>
+            <span>{formatSize(t.total_size)}</span>
+          </span>
+        </div>
         <button
           type="button"
           class="icon-close"
@@ -8165,7 +8776,7 @@
           <IconX size={15} />
         </button>
       </div>
-      <div class="modal-body">
+      <div class="modal-body dl-details-body">
         <!-- The file leads: its type, its full name (release names need the
              width), and where it stands. -->
         <div class="dl-details-hero">
@@ -8183,10 +8794,6 @@
             {:else}
               <bdi class="dl-details-name" dir="auto">{t.file_name}</bdi>
             {/if}
-            <div class="dl-details-meta">
-              <span class="dl-details-status status-{t.status}">{dlStatusLabel(t)}</span>
-              <span class="dl-details-sub">{formatSize(t.total_size)}</span>
-            </div>
           </div>
         </div>
 
@@ -8209,7 +8816,7 @@
             <p class="dl-details-note dl-details-callout">{m.transfers_file_details_untracked()}</p>
           {:else}
             <section class="dl-details-card">
-              <h4 class="dl-details-card-title">{m.transfers_file_details_chunk_map()}</h4>
+              <DialogCardTitle icon="layers" tag="h4">{m.transfers_file_details_chunk_map()}</DialogCardTitle>
               <PartsBar
                 partStatus={d.local_part_status}
                 peerPartStatus={d.swarm_part_status}
@@ -8229,7 +8836,7 @@
           {/if}
 
           <section class="dl-details-card">
-            <h4 class="dl-details-card-title">{m.transfers_file_details_section_progress()}</h4>
+            <DialogCardTitle icon="download" tag="h4">{m.transfers_file_details_section_progress()}</DialogCardTitle>
             <dl class="dl-details-tiles">
               <!-- The tracker's figures where there is one, the transfer row's
                    otherwise: both are gap-derived, and a dialog that shows
@@ -8269,7 +8876,7 @@
           </section>
 
           <section class="dl-details-card">
-            <h4 class="dl-details-card-title">{m.transfers_file_details_section_availability()}</h4>
+            <DialogCardTitle icon="network" tag="h4">{m.transfers_file_details_section_availability()}</DialogCardTitle>
             <dl class="dl-details-tiles">
               <div class="dl-details-tile">
                 <dt>{m.transfers_col_sources()}</dt>
@@ -8358,8 +8965,12 @@
       bind:this={renameModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="dl-rename-title" class="modal-title">{m.transfers_rename_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="pencil" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="dl-rename-title" class="dlg-title">{m.transfers_rename_title()}</span>
+          <span class="dlg-subtitle"><bdi class="dlg-subtitle-text" dir="auto" title={renameDialog.oldName}>{renameDialog.oldName}</bdi></span>
+        </div>
         <button
           type="button"
           class="icon-close"
@@ -8375,13 +8986,17 @@
         class="modal-body"
         onsubmit={(e) => { e.preventDefault(); void submitRename(); }}
       >
-        <label class="rename-label" for="dl-rename-input">{m.transfers_rename_label()}</label>
+        <div class="dlg-field-head">
+          <label class="rename-label" for="dl-rename-input">{m.transfers_rename_label()}</label>
+          <span class="dlg-count" aria-hidden="true">{[...renameDialog.value].length}/255</span>
+        </div>
         <input
           id="dl-rename-input"
           class="rename-input"
           bind:this={renameInputEl}
           bind:value={renameDialog.value}
           disabled={renameDialog.busy}
+          maxlength="255"
           spellcheck="false"
           aria-invalid={renameDialog.error ? 'true' : undefined}
           aria-describedby={renameDialog.error ? 'dl-rename-error' : undefined}
@@ -8391,7 +9006,7 @@
         {/if}
         <div class="modal-footer rename-actions">
           <button type="button" class="ghost" disabled={renameDialog.busy} onclick={closeRename}>{m.common_cancel()}</button>
-          <button type="submit" disabled={renameDialog.busy || !renameDialog.value.trim()}>{renameDialog.busy ? m.transfers_renaming() : m.transfers_rename_save()}</button>
+          <button type="submit" disabled={renameDialog.busy || !renameDialog.value.trim() || renameDialog.value.trim() === renameDialog.oldName}>{renameDialog.busy ? m.transfers_renaming() : m.transfers_rename_save()}</button>
         </div>
       </form>
     </div>
@@ -8425,8 +9040,12 @@
       bind:this={mirrorModalEl}
       transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
-      <div class="modal-header">
-        <span id="dl-mirror-title" class="modal-title">{m.transfers_mirror_title()}</span>
+      <div class="modal-header dlg-header">
+        <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="link" size={18} /></span>
+        <div class="dlg-heading">
+          <span id="dl-mirror-title" class="dlg-title">{m.transfers_mirror_title()}</span>
+          <span class="dlg-subtitle"><bdi class="dlg-subtitle-text" dir="auto" title={mirrorDialog.name}>{mirrorDialog.name}</bdi></span>
+        </div>
         <button
           type="button"
           class="icon-close"
@@ -8442,7 +9061,6 @@
         class="modal-body"
         onsubmit={(e) => { e.preventDefault(); void submitAddMirror(); }}
       >
-        <p class="dl-details-note mirror-file" title={mirrorDialog.name}>{mirrorDialog.name}</p>
         <label class="rename-label" for="dl-mirror-input">{m.transfers_mirror_label()}</label>
         <textarea
           id="dl-mirror-input"
@@ -8555,13 +9173,6 @@
     overflow-wrap: anywhere;
   }
 
-  .dl-details-meta {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
   .dl-details-status {
     padding: 1px 8px;
     border-radius: var(--radius-pill);
@@ -8588,6 +9199,10 @@
     margin-bottom: 16px;
   }
 
+  .dl-details-body {
+    background: var(--bg-primary);
+  }
+
   /* Each group of figures on its own card, so the eye can find "how much is
      left" and "who has it" without reading a single long list. */
   .dl-details-card {
@@ -8596,21 +9211,13 @@
     gap: 8px;
     padding: 12px 14px;
     margin-bottom: 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-primary);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
   .dl-details-card:last-child {
     margin-bottom: 0;
-  }
-
-  .dl-details-card-title {
-    margin: 0;
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-secondary);
   }
 
   .dl-details-tiles {
@@ -8704,13 +9311,6 @@
     font-size: var(--font-size-sm);
   }
 
-  .mirror-file {
-    margin: 0 0 10px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   .rename-actions {
     margin-top: 14px;
     padding: 0;
@@ -8802,10 +9402,11 @@
     align-items: center;
     gap: 5px;
     padding: 2px 9px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-pill);
-    background: var(--bg-primary);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
+    color: var(--text-primary);
     font-size: var(--font-size-xs);
     font-weight: 500;
     white-space: nowrap;
@@ -8881,10 +9482,20 @@
     font-weight: 600;
     color: var(--text-secondary);
   }
+  /* One height, radius and weight for every control in the row, with spacing
+     rather than divider rules between the groups. */
   .toolbar-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
+    --tb-h: 26px;
+  }
+  .toolbar-actions .tb-btn {
+    height: var(--tb-h);
+    min-height: var(--tb-h);
+    border-radius: var(--radius-sm);
+    font-weight: 500;
+    line-height: 1;
   }
   /* Below the shared mid breakpoint the action row wraps under the pane title
      rather than running off the pane; the advanced columns have already gone
@@ -8897,12 +9508,6 @@
     .toolbar-actions {
       flex-wrap: wrap;
     }
-  }
-  .toolbar-sep {
-    width: 1px;
-    height: 14px;
-    background: var(--border);
-    margin: 0 2px;
   }
   .tb-btn-wrap {
     display: inline-flex;
@@ -8917,38 +9522,77 @@
     height: auto;
     cursor: pointer;
   }
-  .finish-action {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--font-size-sm);
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-  .finish-action.armed .tb-select {
+  /* An exit or sleep armed from the menu: the button itself says so. */
+  .toolbar-actions .tb-btn.finish-armed {
     border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-secondary));
     color: var(--accent);
   }
-  /* A view option rather than an action: the column set in use is the pressed
-     half. */
-  .tb-segmented {
-    display: inline-flex;
+  .finish-armed-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
-  .tb-segmented .tb-btn {
+  .toolbar-more-label {
+    padding: 4px 10px 2px;
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: default;
+  }
+  .toolbar-more-note {
+    max-width: 220px;
+    margin: 2px 10px 4px 26px;
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
     color: var(--text-muted);
   }
-  .tb-segmented .tb-btn:first-child {
-    border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  /* A view option rather than an action: a track with the column set in use
+     raised out of it, like a switch, instead of two outlined buttons. */
+  .tb-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: var(--tb-h);
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-tertiary);
   }
-  .tb-segmented .tb-btn:last-child {
-    margin-left: -1px;
-    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  .toolbar-actions .tb-segmented .tb-btn {
+    height: calc(var(--tb-h) - 4px);
+    min-height: 0;
+    padding: 0 12px;
+    border: none;
+    border-radius: calc(var(--radius-sm) - 2px);
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
   }
-  .tb-segmented .tb-btn[aria-pressed="true"] {
-    position: relative;
-    background: var(--bg-hover);
-    border-color: var(--accent);
+  .toolbar-actions .tb-segmented .tb-btn:hover:not([aria-pressed="true"]) {
+    background: transparent;
     color: var(--text-primary);
+  }
+  .toolbar-actions .tb-segmented .tb-btn[aria-pressed="true"] {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-sm), 0 0 0 1px var(--border);
+  }
+  /* Dark surfaces get darker as they recede, so the track sinks to the input
+     tone and the chosen half lifts to the hover tone. */
+  :global([data-theme="dark"]) .tb-segmented {
+    background: var(--bg-input);
+  }
+  :global([data-theme="dark"]) .toolbar-actions .tb-segmented .tb-btn[aria-pressed="true"] {
+    background: var(--bg-hover);
+  }
+  .toolbar-more-chevron {
+    margin-inline-start: 1px;
+    opacity: 0.7;
+    transition: transform var(--transition-fast);
+  }
+  .toolbar-more[open] .toolbar-more-chevron {
+    transform: rotate(180deg);
   }
   .toolbar-more {
     position: relative;
@@ -8971,6 +9615,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    animation: ctx-menu-in 0.12s ease-out;
   }
   .toolbar-more-menu button {
     text-align: left;
@@ -9000,7 +9645,8 @@
   }
   /* A setting rather than a command: its tick, drawn as the context menus
      draw theirs, from `aria-checked` so it cannot disagree with it. */
-  .toolbar-more-menu button[role="menuitemcheckbox"] {
+  .toolbar-more-menu button[role="menuitemcheckbox"],
+  .toolbar-more-menu button[role="menuitemradio"] {
     position: relative;
     padding-left: 26px;
   }
@@ -9021,6 +9667,7 @@
     overflow: auto;
     min-height: 0;
     overflow-anchor: none;
+    container-type: inline-size;
   }
 
   /* --- Bottom pane tabs --- */
@@ -9043,8 +9690,21 @@
   .bottom-tabs::-webkit-scrollbar {
     display: none;
   }
+  .tabs-collapse {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 3px;
+    padding: 3px 7px;
+  }
+  /* Folded to its tab bar: the rows go, the tabs and their counts stay. */
+  .uploads-pane.collapsed .pane-content {
+    display: none;
+  }
   .tabs-refresh {
     flex-shrink: 0;
+    margin-inline-start: auto;
     margin-bottom: 3px;
   }
   .tab-btn {
@@ -9457,6 +10117,15 @@
   }
   .empty-row:hover td.empty-cell {
     background: transparent;
+  }
+  /* The cell spans the table's full scroll width, which outgrows the pane on
+     a narrow window; pinned to the pane's visible width the message stays
+     centred in view instead of running off the right edge. */
+  .empty-row .empty-state {
+    position: sticky;
+    inset-inline-start: 0;
+    width: 100cqi;
+    box-sizing: border-box;
   }
   .selection-footer {
     display: flex;
@@ -10093,6 +10762,51 @@
     height: 12px;
     background: var(--border);
     flex-shrink: 0;
+  }
+  /* The peer said in its Hello that others may view its shared files. Blue
+     whatever the theme's accent, as eMule-family users know it. */
+  .source-browse-badge {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
+    background: #2f7fe0;
+    color: #fff;
+    font-size: 9px;
+    font-weight: 800;
+    line-height: 1;
+    cursor: default;
+  }
+  .ctx-item-browse {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .peer-cell-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .peer-cell-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ctx-note {
+    display: block;
+    max-width: 260px;
+    padding: 0 9px 6px;
+    font-size: var(--font-size-2xs);
+    color: var(--text-muted);
+    line-height: 1.35;
+  }
+  .source-child-row.source-ctx-target td {
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-secondary));
   }
   .source-addr {
     color: var(--text-muted);

@@ -470,6 +470,8 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                                                 // answer from a server.
                                                 origin: Some(crate::types::SourceOrigin::Server),
                                                 placeholder: false,
+                                                browsable: None,
+                                                friend_hash: None,
                                             },
                                         );
                                     }

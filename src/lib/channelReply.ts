@@ -147,12 +147,22 @@ export interface PendingReply {
  * Module scope so it outlives the component when the page remounts it.
  */
 const pendingReplies = new Map<string, PendingReply>();
+const MAX_PENDING_REPLIES = 128;
 
 export function getPendingReply(channelId: string): PendingReply | null {
   return pendingReplies.get(channelId) ?? null;
 }
 
 export function setPendingReply(channelId: string, reply: PendingReply | null): void {
-  if (reply) pendingReplies.set(channelId, reply);
-  else pendingReplies.delete(channelId);
+  if (reply) {
+    pendingReplies.delete(channelId);
+    pendingReplies.set(channelId, reply);
+    while (pendingReplies.size > MAX_PENDING_REPLIES) {
+      const oldest = pendingReplies.keys().next().value;
+      if (oldest === undefined) break;
+      pendingReplies.delete(oldest);
+    }
+  } else {
+    pendingReplies.delete(channelId);
+  }
 }

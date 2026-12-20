@@ -26,6 +26,7 @@
   import { inertBackground, inertDuringOutro, menuKeydown, swallowKeyboardContextMenu } from '$lib/a11y';
   import { copyToClipboard, formatDateTime, formatNumber, formatSize } from '$lib/utils';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
   import NetworkStatusTiles from '$lib/components/NetworkStatusTiles.svelte';
 
   let contacts: KadContact[] = $state([]);
@@ -471,6 +472,12 @@
       case 4: return m.kad_type_dead();
       default: return m.kad_type_unknown({ type: t });
     }
+  }
+
+  /** Publishing and routing upkeep are Ember's own errands, rerun on their
+   *  own timers: cancelling one only delays it, so the row offers no button. */
+  function userCancellable(type: string): boolean {
+    return !(type.startsWith('Store ') || type === 'Node' || type === 'Buddy');
   }
 
   function kadSearchTypeLabel(type: string): string {
@@ -1026,7 +1033,7 @@
       >
         {#if $networkStats.status !== 'connected' && $networkStats.status !== 'connecting'}
           <div class="empty-state compact">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path><line x1="8" y1="12" x2="16" y2="12"></line><line x1="2" y1="2" x2="22" y2="22"></line></svg>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path><line x1="8" y1="12" x2="16" y2="12"></line><line x1="2" y1="2" x2="22" y2="22"></line></svg>
             <p class="empty-title">{m.kad_not_connected()}</p>
             <p class="empty-sub">{m.kad_press_connect()}</p>
             <!-- Same pending chrome as the header button. `handleConnect`
@@ -1051,7 +1058,7 @@
           </div>
         {:else if contacts.length === 0}
           <div class="empty-state compact">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
             <p class="empty-title">{m.kad_empty_no_contacts()}</p>
             <p class="empty-sub">{m.kad_empty_no_contacts_sub()}</p>
             <!-- No "Known Contacts" here: it re-pings the routing table,
@@ -1063,7 +1070,7 @@
           </div>
         {:else if filteredContacts.length === 0}
           <div class="empty-state compact">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
             <p class="empty-title">{m.kad_empty_no_matches()}</p>
             <p class="empty-sub">{m.kad_empty_no_matches_sub()}</p>
             <button class="empty-action ghost" onclick={() => { contactFilterInput = ''; contactFilter = ''; contactTypeFilter = 'all'; }}>{m.common_clear_filters()}</button>
@@ -1278,9 +1285,12 @@
         class="modal-content bootstrap-modal"
         transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
       >
-        <div class="modal-header">
-          <h3 id="kad-bootstrap-title">{m.kad_bootstrap_modal_title()}</h3>
-          <button type="button" class="icon-close" aria-label={m.common_close()} onclick={dismissBootstrap}><IconX size={16} /></button>
+        <div class="modal-header dlg-header">
+          <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="network" size={18} /></span>
+          <div class="dlg-heading">
+            <h3 id="kad-bootstrap-title" class="dlg-title">{m.kad_bootstrap_modal_title()}</h3>
+          </div>
+          <button type="button" class="icon-close" aria-label={m.common_close()} onclick={dismissBootstrap}><IconX size={15} /></button>
         </div>
         <div class="modal-body">
           <!--
@@ -1404,7 +1414,7 @@
     <div class="panel-content scrollable scroll-shadows">
       {#if $networkStats.status !== 'connected' && $networkStats.status !== 'connecting'}
         <div class="empty-state compact">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path><line x1="8" y1="12" x2="16" y2="12"></line><line x1="2" y1="2" x2="22" y2="22"></line></svg>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path><line x1="8" y1="12" x2="16" y2="12"></line><line x1="2" y1="2" x2="22" y2="22"></line></svg>
           <p class="empty-title">{m.kad_not_connected()}</p>
           <p class="empty-sub">{m.kad_searches_empty_disconnected_sub()}</p>
           <button
@@ -1421,7 +1431,7 @@
         </div>
       {:else if searches.length === 0}
         <div class="empty-state compact">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="48" height="48"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
           <p class="empty-title">{m.kad_searches_empty_title()}</p>
           <p class="empty-sub">{m.kad_searches_empty_sub()}</p>
         </div>
@@ -1504,7 +1514,7 @@
                   {/if}
                 {/each}
                 <td>
-                  {#if search.status === 'active'}
+                  {#if search.status === 'active' && userCancellable(search.type)}
                     <button
                       type="button"
                       class="cancel-btn"
@@ -1584,11 +1594,11 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     overflow: hidden;
     background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
 
   .kad-upper-right {
@@ -1684,7 +1694,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 20px;
+    padding: 12px 16px;
     border-bottom: 1px solid var(--border);
   }
   .modal-header h3 { margin: 0; font-size: var(--font-size-lg); font-weight: 600; }
@@ -1800,10 +1810,10 @@
 
   .stats-panel {
     padding: 12px 14px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
 
   /*
@@ -1923,11 +1933,11 @@
     display: flex;
     flex-direction: column;
     min-height: 120px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     overflow: hidden;
     background: var(--bg-secondary);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
   }
 
   .section-header {

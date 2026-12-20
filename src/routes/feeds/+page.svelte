@@ -5,7 +5,8 @@
    */
   import { onMount, tick, untrack } from 'svelte';
   import { on } from 'svelte/events';
-  import { fade, fly } from 'svelte/transition';
+  import { fade, fly, slide } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import { cubicOut } from 'svelte/easing';
   import { prefersReducedMotion } from 'svelte/motion';
   import { page } from '$app/state';
@@ -87,7 +88,7 @@
   import { menuKeydown } from '$lib/a11y';
   import { codedErrorOf, getLocale, transferFailureReasonText, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
-  import { copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed } from '$lib/utils';
+  import { copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed, utf8ByteLength } from '$lib/utils';
   import { pauseTransfer, resumeTransfer } from '$lib/api/transfers';
   import { extensionFromPath, fileTypeFilterLabel, fileTypeKey, type FileTypeKey } from '$lib/fileTypes';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -315,16 +316,51 @@
    *  brings here. */
   const bulkTakes = (i: FollowedItem) =>
     canDownload(i) && i.status !== 'missing' && i.status !== 'cancelled' && i.status !== 'elsewhere';
-  let newItems = $derived(items.filter((i) => i.is_new && bulkTakes(i)));
-  /** Every file that can be downloaded, for a feed just followed, whose first
-   *  list brings nothing marked new. */
-  let downloadableItems = $derived(items.filter(bulkTakes));
-  let downloadableSize = $derived(downloadableItems.reduce((sum, i) => sum + i.size, 0));
-  let newSize = $derived(newItems.reduce((sum, i) => sum + i.size, 0));
-  let listedItems = $derived(items.filter((i) => !i.removed));
-  let listedSize = $derived(listedItems.reduce((sum, i) => sum + i.size, 0));
-  /** Files on their way, so the list keeps up with them. */
-  let itemsInFlight = $derived(items.some((i) => i.status === 'queued' || i.status === 'downloading'));
+  // Single-pass summary over `items` instead of 8 separate `.filter`/`.reduce`
+  // scans on every `transfer-progress` update.
+  let itemSummary = $derived.by(() => {
+    const newList: FollowedItem[] = [];
+    const downloadable: FollowedItem[] = [];
+    const listed: FollowedItem[] = [];
+    let dlSize = 0;
+    let nSize = 0;
+    let lSize = 0;
+    let inFlight = false;
+    let newShown = 0;
+    for (const i of items) {
+      if (i.status === 'queued' || i.status === 'downloading') inFlight = true;
+      if (!i.removed) {
+        listed.push(i);
+        lSize += i.size;
+        if (i.is_new) newShown++;
+      }
+      if (bulkTakes(i)) {
+        downloadable.push(i);
+        dlSize += i.size;
+        if (i.is_new) {
+          newList.push(i);
+          nSize += i.size;
+        }
+      }
+    }
+    return {
+      newItems: newList,
+      downloadableItems: downloadable,
+      downloadableSize: dlSize,
+      newSize: nSize,
+      listedItems: listed,
+      listedSize: lSize,
+      itemsInFlight: inFlight,
+      newShownCount: newShown,
+    };
+  });
+  let newItems = $derived(itemSummary.newItems);
+  let downloadableItems = $derived(itemSummary.downloadableItems);
+  let downloadableSize = $derived(itemSummary.downloadableSize);
+  let newSize = $derived(itemSummary.newSize);
+  let listedItems = $derived(itemSummary.listedItems);
+  let listedSize = $derived(itemSummary.listedSize);
+  let itemsInFlight = $derived(itemSummary.itemsInFlight);
   let shownItems = $derived.by(() => {
     const q = itemQuery.trim().toLowerCase();
     return items.filter(
@@ -343,7 +379,7 @@
         capMib(autoDayMib) !== selected.auto_max_day_mib),
   );
   /** New and still listed, downloaded or not: what the New filter shows. */
-  let newShownCount = $derived(items.filter((i) => i.is_new && !i.removed).length);
+  let newShownCount = $derived(itemSummary.newShownCount);
 
   function feedLabel(f: FollowedFeed): string {
     return f.title.trim() || m.feeds_untitled();
@@ -777,13 +813,15 @@
     return saved.split(',').filter((term) => AUTO_TYPE_CHOICES.some((c) => c.term === term));
   }
 
+  const feedConjunctionList = new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' });
+
   /** The types chosen, said under the switch; empty for every type. */
   function autoTypesSummary(saved: string): string {
     const labels = AUTO_TYPE_CHOICES.filter((c) => typesOf(saved).includes(c.term)).map((c) =>
       fileTypeFilterLabel(c.type),
     );
     if (labels.length === 0) return '';
-    const types = new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(labels);
+    const types = feedConjunctionList.format(labels);
     return m.feeds_auto_summary_types({ types });
   }
 
@@ -1970,10 +2008,9 @@
       const feed = selected;
       if (tab !== 'following' || !feed || document.visibilityState !== 'visible') return;
       polls++;
-      // Files only queued, waiting on sources for hours perhaps, and a fetch
-      // resting after giving up are looked at less often.
-      const moving = items.some((i) => i.status === 'downloading');
-      if (itemsInFlight && itemsFor === keyOf(feed) && (moving || polls % 4 === 0)) void loadItems(feed, true);
+      // Live `transfer-progress` events already stream byte percentages into
+      // `items`, so full `loadItems` reconciliation only needs every 16 s.
+      if (itemsInFlight && itemsFor === keyOf(feed) && polls % 4 === 0) void loadItems(feed, true);
       const waiting = noList(feed) || feed.activity.fetching !== null || feed.state === 'fetching';
       if (waiting && polls % (resting(feed) ? 15 : 3) === 0) void refreshFollowedFeeds();
     }, 4_000);
@@ -2087,8 +2124,9 @@
     <h2>
       {m.nav_feeds()}
     </h2>
-  </div>
-  <div class="header-actions">
+    <!-- Beside the title rather than among the actions: the action on the
+         right changes width with the tab and its state, and would slide the
+         tabs out from under the pointer. -->
     <div class="segmented" role="tablist" aria-label={m.nav_feeds()} {@attach segmentThumb(tab)}>
       <span class="seg-thumb" aria-hidden="true"></span>
       {#each TABS as t (t)}
@@ -2121,6 +2159,8 @@
         </button>
       {/each}
     </div>
+  </div>
+  <div class="header-actions">
     {#if tab === 'following'}
       {#if anyUnread || markingAll}
         <button type="button" class="secondary refresh-btn" disabled={markingAll} bind:this={markAllButton} onclick={() => void markAllRead()}>
@@ -2207,30 +2247,40 @@
       {:else if compose === 'create' && tab === 'mine'}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape from any of its fields) -->
         <form class="compose-card" onsubmit={(e) => { e.preventDefault(); unlessDirty(() => void create()); }} onkeydown={composeKeydown}>
+          <!-- Labelled above, and counted in the bytes the network holds
+               them to, so a field that stops taking text says why. -->
           <div class="compose-row">
-            <input
-              type="text"
-              class="compose-input plain"
-              bind:value={newTitle}
-              oninput={(e) => {
-                if (!composing(e)) newTitle = fitBytes(newTitle, TITLE_MAX);
-              }}
-              oncompositionend={() => (newTitle = fitBytes(newTitle, TITLE_MAX))}
-              placeholder={m.feeds_title_placeholder()}
-              aria-label={m.feeds_title_placeholder()}
-              {@attach (el: HTMLInputElement) => el.focus()}
-            />
-            <input
-              type="text"
-              class="compose-input plain grow"
-              bind:value={newDescription}
-              oninput={(e) => {
-                if (!composing(e)) newDescription = fitBytes(newDescription, DESCRIPTION_MAX);
-              }}
-              oncompositionend={() => (newDescription = fitBytes(newDescription, DESCRIPTION_MAX))}
-              placeholder={m.feeds_description_placeholder()}
-              aria-label={m.feeds_description_placeholder()}
-            />
+            <label class="compose-field">
+              <span class="dlg-field-head">
+                <span class="compose-label">{m.feeds_title_placeholder()}</span>
+                <span class="dlg-count" aria-hidden="true">{utf8ByteLength(newTitle)}/{TITLE_MAX}</span>
+              </span>
+              <input
+                type="text"
+                class="compose-input plain"
+                bind:value={newTitle}
+                oninput={(e) => {
+                  if (!composing(e)) newTitle = fitBytes(newTitle, TITLE_MAX);
+                }}
+                oncompositionend={() => (newTitle = fitBytes(newTitle, TITLE_MAX))}
+                {@attach (el: HTMLInputElement) => el.focus()}
+              />
+            </label>
+            <label class="compose-field grow">
+              <span class="dlg-field-head">
+                <span class="compose-label">{m.feeds_description_placeholder()}</span>
+                <span class="dlg-count" aria-hidden="true">{utf8ByteLength(newDescription)}/{DESCRIPTION_MAX}</span>
+              </span>
+              <input
+                type="text"
+                class="compose-input plain"
+                bind:value={newDescription}
+                oninput={(e) => {
+                  if (!composing(e)) newDescription = fitBytes(newDescription, DESCRIPTION_MAX);
+                }}
+                oncompositionend={() => (newDescription = fitBytes(newDescription, DESCRIPTION_MAX))}
+              />
+            </label>
             <button type="submit" class="primary" disabled={creating || !newTitle.trim()}>{m.feeds_create()}</button>
           </div>
           <fieldset class="visibility">
@@ -2291,6 +2341,8 @@
                 {#each followedShown as feed (keyOf(feed))}
                   {@const active = keyOf(feed) === selectedKey}
                   <button
+                    out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
                     type="button"
                     class="feed-row"
                     class:active
@@ -2461,7 +2513,7 @@
                         />
                       </div>
                       {#if autoOpen}
-                        <div class="auto-body">
+                        <div class="auto-body" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
                           <div class="auto-grid">
                             <label class="field">
                               <span class="field-label">{m.feeds_auto_max_item()}</span>
@@ -3023,6 +3075,8 @@
               {#each mineShown as feed (feed.salt)}
                 {@const active = feed.salt === mineSelected}
                 <button
+                  out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+                  animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
                   type="button"
                   class="feed-row"
                   class:active
@@ -3116,18 +3170,22 @@
                     </button>
                   </div>
                 </header>
-                <textarea
-                  class="desc-input"
-                  rows="2"
-                  bind:value={editDescription}
-                  disabled={busy}
-                  oninput={(e) => {
-                    if (!composing(e)) editDescription = fitBytes(editDescription, DESCRIPTION_MAX);
-                  }}
-                  oncompositionend={() => (editDescription = fitBytes(editDescription, DESCRIPTION_MAX))}
-                  placeholder={m.feeds_description_placeholder()}
-                  aria-label={m.feeds_description_placeholder()}
-                ></textarea>
+                <label class="desc-field">
+                  <span class="dlg-field-head">
+                    <span class="compose-label">{m.feeds_description_placeholder()}</span>
+                    <span class="dlg-count" aria-hidden="true">{utf8ByteLength(editDescription)}/{DESCRIPTION_MAX}</span>
+                  </span>
+                  <textarea
+                    class="desc-input"
+                    rows="2"
+                    bind:value={editDescription}
+                    disabled={busy}
+                    oninput={(e) => {
+                      if (!composing(e)) editDescription = fitBytes(editDescription, DESCRIPTION_MAX);
+                    }}
+                    oncompositionend={() => (editDescription = fitBytes(editDescription, DESCRIPTION_MAX))}
+                  ></textarea>
+                </label>
 
                 <div class="share-row">
                   <span class="share-label">{m.feeds_share_label()}</span>
@@ -3594,17 +3652,46 @@
   .compose-card {
     flex-shrink: 0;
     padding: 12px 14px;
-    background: var(--bg-secondary);
-    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    background: var(--raised-bg);
+    border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--raised-border));
     border-radius: var(--radius-lg);
-    box-shadow: inset 0 1px 0 var(--surface-highlight);
+    box-shadow: var(--raised-shadow);
     animation: feeds-drop-in 0.18s ease;
   }
 
   .compose-row {
     display: flex;
+    align-items: flex-end;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .compose-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 200px;
+  }
+
+  .compose-field.grow {
+    flex: 1;
+  }
+
+  .compose-field .compose-input.plain {
+    width: 100%;
+  }
+
+  .compose-label {
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .desc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0 18px 12px;
   }
 
   .compose-input-wrap {
@@ -3641,10 +3728,6 @@
     padding-left: 12px;
   }
 
-  .compose-input.grow {
-    flex: 1;
-  }
-
   .compose-input:focus,
   .title-input:focus,
   .desc-input:focus,
@@ -3671,30 +3754,31 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
   }
 
   .empty-card .empty-state {
     max-width: 440px;
   }
 
+  /* The app's empty-state icon (`.empty-state .icon` in app.css). */
   .empty-glyph {
     display: grid;
     place-items: center;
-    width: 56px;
-    height: 56px;
-    border-radius: 16px;
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-    margin-bottom: 4px;
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
   }
 
   .empty-glyph :global(svg) {
-    width: 26px;
-    height: 26px;
+    width: 30px;
+    height: 30px;
   }
 
   /* ── Workspace: list beside detail ────────────────────────────────── */
@@ -3712,10 +3796,10 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
-    box-shadow: inset 0 1px 0 var(--surface-highlight);
+    box-shadow: var(--raised-shadow);
   }
 
   .list-pane {
@@ -4528,7 +4612,7 @@
   }
 
   .desc-input {
-    margin: 0 18px 12px;
+    margin: 0;
     resize: none;
     line-height: 1.5;
     color: var(--text-secondary);
@@ -4901,6 +4985,7 @@
     min-height: 0;
     overflow: auto;
     padding: 10px 14px 14px;
+    background: var(--bg-primary);
   }
 
   .discover-grid {
@@ -4916,9 +5001,10 @@
     min-width: 0;
     min-height: 148px;
     padding: 14px 14px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-primary);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
     transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
   }
 

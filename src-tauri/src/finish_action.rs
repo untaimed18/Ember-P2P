@@ -9,7 +9,7 @@
 //! clock: a webview hidden in the tray is throttled and cannot be trusted to
 //! end a countdown on time, or at all.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,7 @@ pub fn pending_download_rows(manager: &TransferManager) -> impl Iterator<Item = 
         .values()
         .chain(manager.queue.iter())
         .filter(|t| t.direction == TransferDirection::Download)
+        .filter(|t| !crate::sharing::feed_files::is_internal_fetch(&t.id))
         .filter(|t| !is_parked(t) && !matches!(t.status, TransferStatus::Insufficient))
         .filter(|t| !matches!(t.status, TransferStatus::Completed | TransferStatus::Failed))
 }
@@ -166,39 +167,169 @@ fn is_parked(t: &Transfer) -> bool {
     matches!(t.status, TransferStatus::Paused | TransferStatus::Stopped)
 }
 
-/// Downloads seen running since the action was armed. One of those paused or
-/// stopped since holds the action back: Pause all in the tray during a call is
-/// not the list finishing, and must not put the machine to sleep. A row parked
-/// all along does not — one paused before the choice was made, one added
-/// paused, one restored paused from the last session — or a single forgotten
-/// file would keep the machine awake all night.
-static RAN_SINCE_ARM: parking_lot::Mutex<Option<HashSet<String>>> = parking_lot::Mutex::new(None);
-
-/// What the action waits on: [`pending_downloads`], plus the downloads parked
-/// after running since it was armed.
-pub fn outstanding_downloads(manager: &TransferManager) -> usize {
-    count_outstanding(manager, RAN_SINCE_ARM.lock().get_or_insert_with(HashSet::new))
+/// What the action has learned about the list since it was armed.
+#[derive(Debug, Default)]
+pub(crate) struct OutstandingTrack {
+    /// Downloads seen running since the action was armed. One of those paused
+    /// or stopped since holds the action back: Pause all in the tray during a
+    /// call is not the list finishing, and must not put the machine to sleep.
+    /// A row parked all along does not — one paused before the choice was
+    /// made, one added paused, one restored paused from the last session — or
+    /// a single forgotten file would keep the machine awake all night.
+    pub ran: HashSet<String>,
+    /// Unix seconds each running download was first seen holding a slot.
+    /// Rows carry no such time of their own (`started_at` is when they were
+    /// added), and a row promoted from the queue has only just begun to look
+    /// for data.
+    pub slot_since: HashMap<String, i64>,
+    /// Unix seconds the action was armed. Rows restored from the last session
+    /// carry old timestamps, and have not had their chance yet either.
+    pub armed_at: i64,
 }
 
+static TRACK: parking_lot::Mutex<Option<OutstandingTrack>> = parking_lot::Mutex::new(None);
+
+/// How long a running download may receive nothing before it stops holding
+/// the action back. On eD2K a rare file can wait for sources for days, and one
+/// of those would otherwise keep the machine up all night, which is the case
+/// the feature exists for. Generous, because a source's upload queue can keep
+/// a download waiting a good while before the first byte.
+pub const IDLE_AFTER_SECS: i64 = 60 * 60;
+
+/// What the action waits on: [`pending_downloads`], less the running ones
+/// that have gone idle, plus the downloads parked after running since it was
+/// armed.
+pub fn outstanding_downloads(manager: &TransferManager) -> usize {
+    let now = chrono::Utc::now().timestamp();
+    let mut track = TRACK.lock();
+    let track = track.get_or_insert_with(|| OutstandingTrack { armed_at: now, ..Default::default() });
+    count_outstanding_at(manager, track, now)
+}
+
+/// [`count_outstanding_at`] as of an action armed this instant, so nothing has
+/// had time to go idle.
+#[cfg(test)]
 pub(crate) fn count_outstanding(manager: &TransferManager, ran_since_arm: &mut HashSet<String>) -> usize {
+    let now = chrono::Utc::now().timestamp();
+    let mut track = OutstandingTrack { ran: std::mem::take(ran_since_arm), slot_since: HashMap::new(), armed_at: now };
+    let outstanding = count_outstanding_at(manager, &mut track, now);
+    *ran_since_arm = track.ran;
+    outstanding
+}
+
+/// Received nothing for [`IDLE_AFTER_SECS`], counted from the last data, the
+/// row's slot, or the arming, whichever is latest.
+fn is_idle(t: &Transfer, now: i64, chance_since: i64) -> bool {
+    if t.speed > 0 {
+        return false;
+    }
+    let since = t.last_received.unwrap_or(t.started_at).max(chance_since);
+    now.saturating_sub(since) >= IDLE_AFTER_SECS
+}
+
+/// Waiting on the network, so silence there means something. Verifying,
+/// hashing and completing are work on the local disk that receives nothing,
+/// and can outlast an hour on a large restored list.
+fn may_go_idle(t: &Transfer) -> bool {
+    matches!(
+        t.status,
+        TransferStatus::Searching | TransferStatus::Queued | TransferStatus::Active | TransferStatus::NoneNeeded
+    )
+}
+
+pub(crate) fn count_outstanding_at(manager: &TransferManager, track: &mut OutstandingTrack, now: i64) -> usize {
     let mut outstanding = 0;
-    for t in manager.active.values().chain(manager.queue.iter()) {
-        if t.direction != TransferDirection::Download {
+    let mut live_in_slot = 0;
+    let mut active_slot_ids: HashSet<&str> = HashSet::new();
+    let mut live_row_ids: HashSet<&str> = HashSet::new();
+    for t in manager.active.values() {
+        if t.direction != TransferDirection::Download
+            || crate::sharing::feed_files::is_internal_fetch(&t.id)
+        {
             continue;
         }
-        if is_parked(t) {
-            if ran_since_arm.contains(&t.id) {
-                outstanding += 1;
-            }
-        } else if !matches!(
-            t.status,
-            TransferStatus::Insufficient | TransferStatus::Completed | TransferStatus::Failed
-        ) {
+        if is_finished(t) {
+            continue;
+        }
+        live_row_ids.insert(t.id.as_str());
+        if counts_as_parked(t, track, &mut outstanding) {
+            continue;
+        }
+        active_slot_ids.insert(t.id.as_str());
+        let in_slot_since = *track.slot_since.entry(t.id.clone()).or_insert(now);
+        if may_go_idle(t) && is_idle(t, now, in_slot_since.max(track.armed_at)) {
+            // Gone quiet, so pausing it later is tidying up, not the list
+            // being interrupted.
+            track.ran.remove(&t.id);
+        } else {
             outstanding += 1;
-            ran_since_arm.insert(t.id.clone());
+            live_in_slot += 1;
+            track.ran.insert(t.id.clone());
         }
     }
+    // A row in the queue cannot receive anything until a slot frees, so it is
+    // still work, unless every slot is held by a download that has gone idle:
+    // nothing frees one then, and the queue would hold the action for good.
+    let active_user_downloads = manager
+        .active
+        .values()
+        .filter(|t| {
+            t.direction == TransferDirection::Download
+                && !crate::sharing::feed_files::is_internal_fetch(&t.id)
+                && !is_finished(t)
+                && !is_parked(t)
+        })
+        .count();
+    let queue_blocked =
+        live_in_slot == 0 && active_user_downloads >= manager.max_concurrent as usize;
+    for t in manager.queue.iter() {
+        if t.direction != TransferDirection::Download
+            || crate::sharing::feed_files::is_internal_fetch(&t.id)
+        {
+            continue;
+        }
+        if is_finished(t) {
+            continue;
+        }
+        live_row_ids.insert(t.id.as_str());
+        if counts_as_parked(t, track, &mut outstanding) {
+            continue;
+        }
+        track.slot_since.remove(&t.id);
+        if queue_blocked {
+            track.ran.remove(&t.id);
+        } else {
+            outstanding += 1;
+            track.ran.insert(t.id.clone());
+        }
+    }
+    track
+        .slot_since
+        .retain(|id, _| active_slot_ids.contains(id.as_str()));
+    track
+        .ran
+        .retain(|id| live_row_ids.contains(id.as_str()));
     outstanding
+}
+
+fn is_finished(t: &Transfer) -> bool {
+    matches!(
+        t.status,
+        TransferStatus::Insufficient | TransferStatus::Completed | TransferStatus::Failed
+    )
+}
+
+/// Handles a paused or stopped row, counting it when it ran since arming.
+/// `true` when the row was one, and is done with.
+fn counts_as_parked(t: &Transfer, track: &mut OutstandingTrack, outstanding: &mut usize) -> bool {
+    if !is_parked(t) {
+        return false;
+    }
+    track.slot_since.remove(&t.id);
+    if track.ran.contains(&t.id) {
+        *outstanding += 1;
+    }
+    true
 }
 
 /// Seconds left on the countdown, for the tray tooltip.
@@ -235,6 +366,7 @@ pub fn tick(app: &AppHandle, pending: usize) {
         Step::Nothing => {}
         Step::Changed => publish(app, &status),
         Step::Run(action) => {
+            *TRACK.lock() = None;
             publish(app, &status);
             run(app, action);
         }
@@ -336,10 +468,18 @@ pub async fn set_finish_action(
             "Sleep is not supported on this platform",
         ));
     }
-    let pending = {
+    let pending = if action == FinishAction::None {
+        *TRACK.lock() = None;
+        0
+    } else {
         let manager = state.transfer_manager.read().await;
-        let mut ran_since_arm = RAN_SINCE_ARM.lock();
-        count_outstanding(&manager, ran_since_arm.insert(HashSet::new()))
+        let now = chrono::Utc::now().timestamp();
+        let mut track = TRACK.lock();
+        count_outstanding_at(
+            &manager,
+            track.insert(OutstandingTrack { armed_at: now, ..Default::default() }),
+            now,
+        )
     };
     let status = {
         let mut machine = MACHINE.lock();
@@ -358,6 +498,7 @@ pub async fn set_finish_action(
 /// "Cancel" in the countdown: the choice goes back to doing nothing.
 #[ember_macros::command(desktop)]
 pub fn cancel_finish_action(app: AppHandle) -> FinishActionStatus {
+    *TRACK.lock() = None;
     let status = {
         let mut machine = MACHINE.lock();
         machine.arm(FinishAction::None);
@@ -382,6 +523,9 @@ pub fn run_finish_action_now(app: AppHandle) -> FinishActionStatus {
         };
         (action, machine.status())
     };
+    if action.is_some() {
+        *TRACK.lock() = None;
+    }
     publish(&app, &status);
     if let Some(action) = action {
         run(&app, action);

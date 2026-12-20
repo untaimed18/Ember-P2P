@@ -2219,6 +2219,7 @@ mod channel_view_cache_tests {
     fn view(fetched_at: Instant) -> CachedChannelView {
         CachedChannelView {
             fetched_at,
+            channels_gen: 1,
             row: crate::storage::database::StoredChannel {
                 channel_id: String::new(),
                 pubkey: String::new(),
@@ -2714,6 +2715,7 @@ fn private_room_key_behind(db: &Database, ch: &crate::storage::database::StoredC
 #[derive(Clone)]
 pub(super) struct CachedChannelView {
     pub(super) fetched_at: std::time::Instant,
+    pub(super) channels_gen: u64,
     pub(super) row: crate::storage::database::StoredChannel,
     pub(super) content_keys: Vec<[u8; 32]>,
     /// Carried across refreshes of `row`: it has its own validity rule (see
@@ -2901,6 +2903,14 @@ pub(super) fn hold_channel_roster(state: &mut NetworkState, channel_id: [u8; 16]
     }
 }
 
+fn flushing_channel_member_touches(
+) -> &'static parking_lot::Mutex<HashMap<([u8; 16], [u8; 32]), i64>> {
+    static FLUSHING: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<([u8; 16], [u8; 32]), i64>>,
+    > = std::sync::OnceLock::new();
+    FLUSHING.get_or_init(Default::default)
+}
+
 /// [`channel_member_pubkeys`] from the room's roster snapshot.
 pub(super) fn channel_member_pubkeys_cached(
     state: &mut NetworkState,
@@ -2912,7 +2922,15 @@ pub(super) fn channel_member_pubkeys_cached(
         .timestamp()
         .saturating_sub(ember::channel::PRESENCE_FRESH_SECS);
     let touches = &state.channel_member_touches;
-    snapshot.fresh_members(cutoff, |pk| touches.get(&(channel_id, *pk)).copied())
+    let flushing = flushing_channel_member_touches().lock();
+    snapshot.fresh_members(cutoff, |pk| {
+        touches
+            .get(&(channel_id, *pk))
+            .copied()
+            .into_iter()
+            .chain(flushing.get(&(channel_id, *pk)).copied())
+            .max()
+    })
 }
 
 /// [`Database::channel_member_status`] from the room's roster snapshot.
@@ -2969,16 +2987,24 @@ pub(super) fn cached_channel_view(
     channel_id: [u8; 16],
 ) -> Option<CachedChannelView> {
     let now = std::time::Instant::now();
+    let channels_gen = db.channels_list_generation();
     if let Some(hit) = state.channel_view_cache.get(&channel_id) {
-        if now.saturating_duration_since(hit.fetched_at) < CHANNEL_VIEW_TTL {
+        if hit.channels_gen == channels_gen
+            && now.saturating_duration_since(hit.fetched_at) < CHANNEL_VIEW_TTL
+        {
             return Some(hit.clone());
         }
     }
     let channel_id_hex = hex::encode(channel_id);
-    // A miss caches nothing: a frame for a room this device has not joined is
-    // exactly what an attacker can send an unbounded number of, and caching
-    // absence would let them size this map.
-    let row = db.get_channel_lite(&channel_id_hex).ok().flatten()?;
+    // Reject unjoined rooms from the in-memory `channels_lite_cached` roster
+    // without touching SQLite: a flood of unknown `channel_id` UDP datagrams
+    // would otherwise hit `db.get_channel_lite` synchronously on the single-
+    // threaded network event loop for every packet.
+    let roster_list = channels_lite_cached(state, db)?;
+    let row = roster_list
+        .iter()
+        .find(|ch| ch.channel_id.eq_ignore_ascii_case(&channel_id_hex))?
+        .clone();
     let content_keys = channel_content_keys(db, &row);
     let roster = state
         .channel_view_cache
@@ -2986,6 +3012,7 @@ pub(super) fn cached_channel_view(
         .and_then(|old| old.roster.clone());
     let view = CachedChannelView {
         fetched_at: now,
+        channels_gen,
         row,
         content_keys,
         roster,
@@ -3213,27 +3240,14 @@ pub(super) fn note_channel_member_alive(
 /// Presence therefore resolves at [`CHANNEL_MEMBER_TOUCH_FLUSH_INTERVAL`]
 /// granularity, not the caller's 1 Hz — which is the point, and is well inside
 /// what a "last seen" column conveys.
-pub(super) fn flush_channel_member_touches(state: &mut NetworkState, db: &Database) {
+pub(super) fn flush_channel_member_touches(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+) {
     if state.channel_member_touches.is_empty() {
         return;
     }
-    // Paced, because the write commits a transaction and the database is
-    // opened `PRAGMA synchronous=FULL` — so each flush forces an fsync, on the
-    // Tokio worker running the network `select!`. At the caller's 1 Hz that is
-    // 86,400 fsyncs a day, each stalling all UDP/TCP servicing for as long as
-    // the disk takes (tens of milliseconds on a spinning or encrypted volume).
-    // `last_seen` is soft state that the member's next datagram re-establishes,
-    // and the buffer coalesces in the meantime, so batching costs only a little
-    // resolution on a presence timestamp.
-    //
-    // The pacing yields to the buffer's own ceiling. `note_channel_member_alive`
-    // refuses a *new* key once the map is full, so a window long enough to
-    // reach `MAX_CHANNEL_MEMBER_TOUCHES` distinct `(room, member)` pairs starts
-    // silently dropping members' presence instead of merely delaying it — and
-    // the cap is roughly sixteen full rosters, which a user in that many busy
-    // rooms can reach in ten seconds where they could not in one. Draining at
-    // the halfway mark keeps the cap from ever being the thing that loses a
-    // touch, while leaving the common case on the slow cadence.
     let near_capacity = state.channel_member_touches.len() >= MAX_CHANNEL_MEMBER_TOUCHES / 2;
     if !near_capacity
         && state
@@ -3242,28 +3256,71 @@ pub(super) fn flush_channel_member_touches(state: &mut NetworkState, db: &Databa
     {
         return;
     }
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
     state.channel_member_touch_flushed_at = Some(std::time::Instant::now());
     let pending: Vec<(([u8; 16], [u8; 32]), i64)> =
         state.channel_member_touches.drain().collect();
-    let rows: Vec<(String, String, i64)> = pending
-        .iter()
-        .map(|((channel_id, member), at)| (hex::encode(channel_id), hex::encode(member), *at))
-        .collect();
-    let updated = match db.touch_channel_members_last_seen(&rows) {
-        Ok(updated) => updated,
-        Err(e) => {
-            // Dropped rather than retried: each of these is "this member was
-            // alive a moment ago", and the next datagram from them re-queues a
-            // fresher one. Holding them would only age the buffer.
-            debug!("Failed to flush channel member presence touches: {e}");
-            return;
+    *flushing_channel_member_touches().lock() = pending.iter().copied().collect();
+    let db = Arc::clone(db);
+    let app = app_handle.clone();
+    // Run the `PRAGMA synchronous=FULL` write transaction off the single-
+    // threaded network event loop so disk fsyncs never stall UDP/TCP servicing.
+    tokio::task::spawn_blocking(move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                flushing_channel_member_touches().lock().clear();
+                IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
-    };
-    for (((channel_id, member), at), moved) in pending.into_iter().zip(updated) {
-        if moved {
-            mark_channel_presence_dirty(state, channel_id, &member, at);
+        let _reset = Reset;
+        let rows: Vec<(String, String, i64)> = pending
+            .iter()
+            .map(|((channel_id, member), at)| (hex::encode(channel_id), hex::encode(member), *at))
+            .collect();
+        let updated = match db.touch_channel_members_last_seen(&rows) {
+            Ok(updated) => updated,
+            Err(e) => {
+                debug!("Failed to flush channel member presence touches: {e}");
+                return;
+            }
+        };
+        let mut dirty: HashMap<[u8; 16], Vec<([u8; 32], i64)>> = HashMap::new();
+        for (((channel_id, member), at), moved) in pending.into_iter().zip(updated) {
+            if moved {
+                dirty.entry(channel_id).or_default().push((member, at));
+            }
         }
-    }
+        for (channel_id, entries) in dirty {
+            let members: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|(member, last_seen)| {
+                    serde_json::json!({
+                        "member_pubkey": hex::encode(member),
+                        "last_seen": last_seen,
+                    })
+                })
+                .collect();
+            let _ = app.emit(
+                "ember:channel-presence",
+                serde_json::json!({
+                    "channel_id": hex::encode(channel_id),
+                    "members": members,
+                }),
+            );
+        }
+    });
 }
 
 /// Push the roster rows whose `last_seen` moved since the last pass.
@@ -3911,13 +3968,14 @@ pub(super) fn channels_lite_cached(
     state: &mut NetworkState,
     db: &Database,
 ) -> Option<Arc<Vec<crate::storage::database::StoredChannel>>> {
-    if let Some((roster, read_at)) = &state.channel_roster_cache {
-        if read_at.elapsed() < CHANNEL_ROSTER_TTL {
+    let gen = db.channels_list_generation();
+    if let Some((roster, read_at, read_gen)) = &state.channel_roster_cache {
+        if *read_gen == gen && read_at.elapsed() < CHANNEL_ROSTER_TTL {
             return Some(roster.clone());
         }
     }
     let roster = Arc::new(db.list_channels_lite().ok()?);
-    state.channel_roster_cache = Some((roster.clone(), std::time::Instant::now()));
+    state.channel_roster_cache = Some((roster.clone(), std::time::Instant::now(), gen));
     Some(roster)
 }
 
@@ -4336,12 +4394,13 @@ pub(super) async fn refresh_channel_owner_records_now(
     let Ok(Ok(Some(ch))) = read else {
         return;
     };
+    // The room has just been entered or updated, which the cached roster/view
+    // may not show yet.
+    state.channel_roster_cache = None;
+    state.channel_view_cache.remove(&channel_id);
     if !channel_settings_fetched_for(&ch) {
         return;
     }
-    // The room has just been entered, which the cached roster may not show
-    // yet, and the settings loop drops a mark for a room it sees as left.
-    state.channel_roster_cache = None;
     let now = chrono::Utc::now().timestamp();
     let _ = start_channel_moderation_fetch(socket, state, &ch, channel_id, now).await;
     state.channel_settings_fetch_owed.insert(channel_id);
@@ -6189,6 +6248,60 @@ pub(crate) async fn wait_for_owner_read(channel_id: &str) {
     }
 }
 
+/// Drop per-room bookkeeping when a room is stepped out of, left, or deleted.
+/// Member-only presence/beacon/view caches always clear; owner-governance and
+/// publishing state is kept while the room is still an active owned room
+/// (`is_owner && !deleted`) so stepping out as owner does not wipe return-
+/// verification state or trigger redundant DHT republishes.
+pub(super) fn forget_channel_state(
+    state: &mut NetworkState,
+    db: &Database,
+    channel_id: &[u8; 16],
+) {
+    state.channel_view_cache.remove(channel_id);
+    state.channel_roster_cache = None;
+    state.channel_beacons.remove(channel_id);
+    state.channel_beacon_beat_at.remove(channel_id);
+    state.channel_beacon_inserts.remove(channel_id);
+    state.channel_history_sync_ingested.remove(channel_id);
+    state.channel_presence_fetch_at.remove(channel_id);
+    state.channel_presence_dirty.remove(channel_id);
+    state.channel_moderation_fetch_at.remove(channel_id);
+    state.channel_handoff_fetch_at.remove(channel_id);
+    state.channel_epoch_fetch_at.remove(channel_id);
+    state.channel_typing_sent_times.remove(channel_id);
+    state.channel_settings_fetch_owed.remove(channel_id);
+    state.ember_channel_presence_buffer.remove(channel_id);
+    state
+        .channel_member_touches
+        .retain(|(cid, _), _| cid != channel_id);
+    flushing_channel_member_touches()
+        .lock()
+        .retain(|(cid, _), _| cid != channel_id);
+    let channel_row = db.get_channel_lite(&hex::encode(channel_id)).ok().flatten();
+    if channel_row.is_none() {
+        super::channel_gossip::forget_catch_up_frontiers(channel_id);
+    }
+    let still_owned = channel_row.is_some_and(|ch| ch.is_owner && !ch.deleted);
+    if !still_owned {
+        state.channel_moderation_publish_at.remove(channel_id);
+        state.channel_moderation_looked_at.remove(channel_id);
+        state.channel_moderation_passes.remove(channel_id);
+        state.channel_settings_published.remove(channel_id);
+        state.channel_return_held_since.remove(channel_id);
+        state.channel_epoch_resealed.remove(channel_id);
+        state.channel_republish_read_asked.remove(channel_id);
+        state.channel_republish_deferred.remove(channel_id);
+        state.channel_handoff_publishes.remove(channel_id);
+        state.channel_handoff_failure_noted.remove(channel_id);
+        state.channel_handoff_absent_at.remove(channel_id);
+        if let Ok(mut rooms) = claims_answered_at().lock() {
+            rooms.remove(channel_id);
+        }
+        moderation_reads().rooms.remove(channel_id);
+    }
+}
+
 /// When a claim lookup for a room last had an answer, by room. Process-wide so
 /// an owner edit from the UI waits on it as the owner pass does.
 fn claims_answered_at() -> &'static std::sync::Mutex<HashMap<[u8; 16], i64>> {
@@ -7834,10 +7947,26 @@ impl ChannelPresenceIngest {
     /// The part of an ingest that lives in [`NetworkState`], which the database
     /// half runs without so it can leave the network loop.
     pub(super) fn apply(&self, state: &mut NetworkState, channel_id: [u8; 16]) {
+        const MAX_CHANNEL_NOISE_KEYS: usize = 4_096;
+        let now = std::time::Instant::now();
         for (publisher, noise_pub) in &self.noise_keys {
             match noise_pub {
                 Some(key) => {
-                    state.ember_channel_noise_keys.insert(*publisher, *key);
+                    if state.ember_channel_noise_keys.len() >= MAX_CHANNEL_NOISE_KEYS
+                        && !state.ember_channel_noise_keys.contains_key(publisher)
+                    {
+                        let drop_n = (state.ember_channel_noise_keys.len() / 4).max(1);
+                        let mut oldest: Vec<(std::time::Instant, [u8; 32])> = state
+                            .ember_channel_noise_keys
+                            .iter()
+                            .map(|(pk, (_, at))| (*at, *pk))
+                            .collect();
+                        oldest.sort_unstable_by_key(|(at, _)| *at);
+                        for (_, pk) in oldest.into_iter().take(drop_n) {
+                            state.ember_channel_noise_keys.remove(&pk);
+                        }
+                    }
+                    state.ember_channel_noise_keys.insert(*publisher, (*key, now));
                 }
                 None => {
                     state.ember_channel_noise_keys.remove(publisher);

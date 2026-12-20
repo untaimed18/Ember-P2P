@@ -451,7 +451,7 @@
         {/each}
       {/if}
       {#if !preview && !isServer}
-        <button type="button" class="ghost" onclick={pickFolder} disabled={reading || staging}>
+        <button type="button" class="action-btn" onclick={pickFolder} disabled={reading || staging}>
           {m.emule_import_choose()}
         </button>
       {:else if !preview}
@@ -836,6 +836,26 @@
   .emule-import.settings {
     gap: 18px;
   }
+
+  /* In a Settings section wide enough for two columns (the page's
+     `settings-section` container), its own groups flow down two as well, so
+     the whole import is on screen rather than one long column. */
+  @container settings-section (min-width: 860px) {
+    .emule-import.settings {
+      display: block;
+      column-count: 2;
+      column-gap: 28px;
+    }
+
+    .emule-import.settings > * {
+      break-inside: avoid;
+      margin-bottom: 18px;
+    }
+
+    .emule-import.settings > .notice {
+      column-span: all;
+    }
+  }
   .hint {
     display: block;
     margin: 0;
@@ -999,10 +1019,10 @@
   }
   .folder-btn {
     border: none;
-    border-left: 1px solid var(--border);
+    border-left: 1px solid var(--btn-border);
     border-radius: 0;
     background: var(--bg-surface);
-    color: var(--text-secondary);
+    color: var(--text-primary);
     padding: 0 14px;
     font-size: var(--font-size-sm);
     font-weight: 600;
@@ -1025,9 +1045,10 @@
     font-size: var(--font-size-sm);
     font-weight: 600;
     padding: 6px 14px;
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
+    box-shadow: var(--btn-shadow);
     border-radius: var(--radius-sm);
     white-space: nowrap;
     transition: background var(--transition-normal), color var(--transition-normal), border-color var(--transition-normal);
@@ -1101,9 +1122,10 @@
     align-items: flex-start;
     gap: 2px;
     padding: 8px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     color: var(--text-primary);
     cursor: pointer;
     text-align: left;
@@ -1181,9 +1203,10 @@
     align-items: flex-start;
     gap: 4px;
     padding: 12px 14px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;

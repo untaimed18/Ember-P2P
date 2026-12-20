@@ -1035,7 +1035,7 @@ export async function initFriendsStore() {
     );
   } catch (e) {
     for (const u of registered) u();
-    initialized = false;
+    if (myEpoch === storeEpoch) initialized = false;
     console.error('Failed to initialize friends store listeners:', e);
     throw e;
   }
@@ -1375,6 +1375,7 @@ export function cleanupFriendsStore() {
   for (const t of searchTimers.values()) clearTimeout(t);
   searchTimers.clear();
   recentChatSigs.clear();
+  announcedAttachments.clear();
   onlineFriends.set(new Set());
   friendStatuses.set(new Map());
   idleAway.set(false);

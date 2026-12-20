@@ -10,7 +10,7 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/stores';
   import { listen } from '@tauri-apps/api/event';
-  import { fade, fly } from 'svelte/transition';
+  import { fade, fly, slide } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { prefersReducedMotion } from 'svelte/motion';
   import { toast, toastError, toastWarning } from '$lib/stores/toast';
@@ -130,6 +130,7 @@
   let editNickname = $state('');
 
   let searchQuery = $state('');
+  let searchInputEl: HTMLInputElement | undefined = $state();
   let copiedHash: string | null = $state(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -214,6 +215,18 @@
   let browseFriendName = $state('');
   let browseFriendIp = $state('');
   let browseFriendPort = $state(0);
+
+  const HOW_COLLAPSED_KEY = 'friends-how-collapsed';
+  let howOpen = $state(readHowOpen());
+  function readHowOpen(): boolean {
+    try { return localStorage.getItem(HOW_COLLAPSED_KEY) !== '1'; } catch { return true; }
+  }
+  function saveHowOpen() {
+    try {
+      if (howOpen) localStorage.removeItem(HOW_COLLAPSED_KEY);
+      else localStorage.setItem(HOW_COLLAPSED_KEY, '1');
+    } catch { /* storage unavailable: it opens again next time */ }
+  }
 
   let isDiscoverable = $derived($isDiscoverableStore);
   let registrationFailed = $derived($discoverabilityFailedStore);
@@ -539,6 +552,11 @@
       // suppress the actionable toast that follows it.
       if (failedSearchToastsShown.has(hash)) return;
       failedSearchToastsShown.add(hash);
+      while (failedSearchToastsShown.size > 500) {
+        const oldest = failedSearchToastsShown.values().next().value;
+        if (oldest === undefined) break;
+        failedSearchToastsShown.delete(oldest);
+      }
       toastWarning(msg);
     }).then(fn => { if (destroyed) fn(); else unlistenFns.push(fn); })
       .catch((e) => console.error('friends: failed to register ember:friend-search-failed listener', e));
@@ -1076,9 +1094,12 @@
 {/if}
 
 <div class="page-header">
-  <h2 class="friends-title">
-    {m.nav_friends()}
-  </h2>
+  <div>
+    <h2 class="friends-title">
+      {m.nav_friends()}
+    </h2>
+    <p class="page-subtitle">{m.friends_page_subtitle()}</p>
+  </div>
   <div class="header-actions">
     {#if anyUnread}
       <button
@@ -1180,9 +1201,8 @@
           <span class="my-id-label">{m.friends_your_id_label()}</span>
           <span class="my-id-hash">{myHash}</span>
           <span class="my-id-hint">{m.friends_id_share_hint()}</span>
-          {#if isFirewalled}
-            <span class="my-id-status firewalled">{m.friends_status_firewalled_short()}</span>
-          {:else if isDiscoverable}
+          <!-- Discoverability only: the banner above already says firewalled. -->
+          {#if isDiscoverable}
             <span class="my-id-status discoverable">{m.friends_status_discoverable()}</span>
           {:else if undiscoverable}
             <span class="my-id-status undiscoverable">{m.friends_status_undiscoverable()}</span>
@@ -1256,15 +1276,15 @@
   {/if}
 
   <!-- How Friends work -->
-  <div class="how-panel" role="region" aria-label={m.friends_how_title()}>
-    <div class="how-title">{m.friends_how_title()}</div>
+  <details class="how-panel" bind:open={howOpen} ontoggle={saveHowOpen}>
+    <summary class="how-title">{m.friends_how_title()}</summary>
     <ul class="how-list">
       <li>{m.friends_how_share()}</li>
       <li>{m.friends_how_mutual()}</li>
       <li>{m.friends_how_priority()}</li>
       <li>{m.friends_how_encrypted()}</li>
     </ul>
-  </div>
+  </details>
 
   <!-- Pending friend requests -->
   {#if pendingOffers.length > 0}
@@ -1392,7 +1412,7 @@
       <button
         class="add-btn"
         class:primary={!showAddForm}
-        class:danger={showAddForm}
+        class:secondary={showAddForm}
         onclick={() => { showAddForm = !showAddForm; addError = null; }}
       >
         {showAddForm ? m.common_cancel() : m.friends_add_friend()}
@@ -1409,6 +1429,7 @@
           <input
             type="text"
             class="search-input"
+            bind:this={searchInputEl}
             bind:value={searchQuery}
             placeholder={m.common_search_placeholder()}
             aria-label={m.common_search()}
@@ -1437,27 +1458,35 @@
 
   {#if showAddForm}
     <div class="add-form">
+      <!-- Labelled above, not only by placeholders that go once there is
+           text; the nickname counted against its cap like other names. -->
       <div class="add-form-inner">
-        <input
-          type="text"
-          bind:value={newHash}
-          placeholder={m.friends_hash_placeholder()}
-          maxlength="192"
-          spellcheck="false"
-          autocomplete="off"
-          class="hash-input"
-          onkeydown={addFormKeydown}
-          aria-label={m.friends_hash_placeholder()}
-        />
-        <input
-          type="text"
-          bind:value={newNickname}
-          placeholder={m.friends_nickname_placeholder()}
-          maxlength="64"
-          class="nick-input"
-          onkeydown={addFormKeydown}
-          aria-label={m.friends_nickname_placeholder()}
-        />
+        <label class="add-field hash-field">
+          <span class="add-field-label">{m.friends_hash_placeholder()}</span>
+          <input
+            type="text"
+            bind:value={newHash}
+            placeholder="ember3:"
+            maxlength="192"
+            spellcheck="false"
+            autocomplete="off"
+            class="hash-input"
+            onkeydown={addFormKeydown}
+          />
+        </label>
+        <label class="add-field nick-field">
+          <span class="dlg-field-head">
+            <span class="add-field-label">{m.friends_nickname_placeholder()}</span>
+            <span class="dlg-count" aria-hidden="true">{[...newNickname].length}/64</span>
+          </span>
+          <input
+            type="text"
+            bind:value={newNickname}
+            maxlength="64"
+            class="nick-input"
+            onkeydown={addFormKeydown}
+          />
+        </label>
         <button onclick={handleAdd} disabled={!newHash.trim() || adding}>{adding ? m.friends_adding() : m.common_add()}</button>
       </div>
       {#if addError}
@@ -1517,9 +1546,14 @@
       <button class="empty-action" onclick={() => { showAddForm = true; addError = null; }}>{m.friends_add_friend()}</button>
     </div>
   {:else if filtered.length === 0}
+    <!-- Like the other pages' no-match states: what happened, and the way out. -->
     <div class="empty-state">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16" y2="16"/></svg>
       <p class="empty-title">{m.friends_no_matches()}</p>
       <p class="empty-sub">{m.friends_no_matches_sub()}</p>
+      <!-- The button goes with the state it ends, so focus moves to the
+           search box rather than falling back to the top of the page. -->
+      <button type="button" class="ghost empty-action" onclick={() => { searchQuery = ''; searchInputEl?.focus(); }}>{m.friends_clear_search()}</button>
     </div>
   {:else}
     <!--
@@ -1794,7 +1828,12 @@
       </div>
       <div class="cards-grid">
         {#each onlineFiltered as f (f.user_hash)}
-          {@render friendCard(f, true)}
+          <div
+            class="card-slot"
+            in:fly={{ y: 6, duration: prefersReducedMotion.current ? 0 : 200 }}
+            out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+            animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
+          >{@render friendCard(f, true)}</div>
         {/each}
       </div>
     {/if}
@@ -1806,7 +1845,12 @@
       </div>
       <div class="cards-grid">
         {#each offlineFiltered as f (f.user_hash)}
-          {@render friendCard(f, false)}
+          <div
+            class="card-slot"
+            in:fly={{ y: 6, duration: prefersReducedMotion.current ? 0 : 200 }}
+            out:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+            animate:flip={{ duration: prefersReducedMotion.current ? 0 : 200 }}
+          >{@render friendCard(f, false)}</div>
         {/each}
       </div>
     {/if}
@@ -1831,7 +1875,7 @@
         <span class="blocked-badge">{blocked.length}</span>
       </button>
       {#if blockedOpen}
-        <div class="blocked-list">
+        <div class="blocked-list" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
           {#each blocked as b (b.user_hash)}
             <div class="blocked-row">
               <div class="blocked-info">
@@ -1905,9 +1949,10 @@
     justify-content: space-between;
     gap: 16px;
     padding: 14px 18px;
-    background: var(--bg-surface);
-    border: 1px solid var(--accent-dim);
+    background: var(--raised-bg);
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--raised-border));
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     margin-bottom: 12px;
   }
 
@@ -1981,11 +2026,6 @@
     color: var(--success);
   }
 
-  .my-id-status.firewalled {
-    background: color-mix(in srgb, var(--warning) 16%, transparent);
-    color: color-mix(in srgb, var(--warning) 85%, var(--text-primary));
-  }
-
   .my-id-status.undiscoverable {
     background: color-mix(in srgb, var(--danger) 14%, transparent);
     color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
@@ -2019,7 +2059,8 @@
     padding: 6px 14px;
     border: 1px solid var(--accent);
     border-radius: var(--radius-md);
-    background: transparent;
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     color: var(--accent);
     font-size: var(--font-size-sm);
     font-weight: 600;
@@ -2068,20 +2109,22 @@
   .how-panel {
     padding: 12px 16px;
     margin-bottom: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
   }
 
   .how-title {
     font-size: var(--font-size-sm);
     font-weight: 600;
     color: var(--text-primary);
-    margin-bottom: 6px;
+    cursor: pointer;
+    width: fit-content;
   }
 
   .how-list {
-    margin: 0;
+    margin: 6px 0 0;
     padding-left: 18px;
     display: flex;
     flex-direction: column;
@@ -2101,9 +2144,10 @@
     align-items: center;
     justify-content: space-between;
     padding: 10px 16px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     margin-bottom: 12px;
     gap: 12px;
   }
@@ -2151,9 +2195,10 @@
 
   /* --- Add form --- */
   .add-form {
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     padding: 14px 16px;
     margin-bottom: 12px;
   }
@@ -2161,8 +2206,31 @@
   .add-form-inner {
     display: flex;
     gap: 10px;
-    align-items: center;
+    align-items: flex-end;
     flex-wrap: wrap;
+  }
+
+  .add-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .hash-field {
+    flex: 2;
+    min-width: 200px;
+  }
+
+  .nick-field {
+    flex: 1;
+    min-width: 140px;
+  }
+
+  .add-field-label {
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
   }
 
   .add-form-inner input {
@@ -2182,15 +2250,8 @@
   }
 
   .hash-input {
-    flex: 2;
-    min-width: 200px;
     font-family: var(--font-mono);
     letter-spacing: 0.3px;
-  }
-
-  .nick-input {
-    flex: 1;
-    min-width: 140px;
   }
 
   .field-error {
@@ -2272,12 +2333,20 @@
     gap: 12px;
   }
 
+  /* Carries the card's arrive/leave/move motion; a grid so the card inside
+     still stretches to its row's height. */
+  .card-slot {
+    display: grid;
+    min-width: 0;
+  }
+
   /* Single row: avatar · identity · controls. No `overflow: hidden` — the
      overflow menu is absolutely positioned and must escape the card. */
   .friend-card {
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
+    background: var(--raised-bg);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     display: flex;
     align-items: center;
     gap: 12px;
@@ -2286,8 +2355,8 @@
   }
 
   .friend-card:hover {
-    border-color: var(--border-light);
-    box-shadow: var(--shadow-sm);
+    border-color: color-mix(in srgb, var(--raised-border) 65%, var(--accent));
+    box-shadow: var(--shadow-md);
   }
 
   .friend-card.editing {
@@ -2464,7 +2533,7 @@
     align-items: center;
     gap: 5px;
     padding: 5px 10px;
-    border: 1px solid transparent;
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
@@ -2472,11 +2541,12 @@
     font-weight: 600;
     font-family: inherit;
     cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
   }
 
   .chat-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 20%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   }
 
   .chat-btn:disabled {
@@ -2825,16 +2895,17 @@
       margin-left: auto;
     }
 
-    .add-form-inner input {
+    .add-field {
       flex: 1 1 100%;
     }
   }
 
   /* --- Friend requests section --- */
   .requests-section {
-    background: var(--bg-surface);
-    border: 1px solid var(--accent-dim);
+    background: var(--raised-bg);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--raised-border));
     border-radius: var(--radius-lg);
+    box-shadow: var(--raised-shadow);
     margin-bottom: 12px;
     overflow: hidden;
   }
@@ -3114,9 +3185,10 @@
     justify-content: space-between;
     gap: 12px;
     padding: 8px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--raised-bg);
+    box-shadow: var(--raised-shadow);
   }
 
   .blocked-info {

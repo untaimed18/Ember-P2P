@@ -1,10 +1,14 @@
 import { writable } from 'svelte/store';
-import { listen } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { describeFeedLink, type FeedLinkInfo } from '$lib/api/feedLinks';
 
 /** `FEEDS_CHANGED_EVENT`, named here too: the popped-out chat draws feed
  *  cards and may not load the module that follows feeds. */
 const FEEDS_CHANGED = 'ember:feeds-changed';
+
+/** Upper bound on cached feed-link descriptions so busy channels with unique
+ *  or spam feed links cannot grow memory without limit. */
+const MAX_DESCRIBED_CACHE = 256;
 
 /** A feed link as Ember writes one, or the website's address for it: the
  *  publisher's key and the salt, 48 bytes in unpadded base32. */
@@ -34,20 +38,55 @@ const described = new Map<string, Promise<FeedLinkInfo>>();
  *  again rather than go on offering to follow one already followed. */
 export const feedDescriptionsVersion = writable(0);
 let listening = false;
+let unlistenFeedsChanged: UnlistenFn | null = null;
+let listenEpoch = 0;
+
+/** Tear down the module-level `FEEDS_CHANGED` listener and drop cached cards. */
+export function cleanupFeedLinks(): void {
+  listenEpoch += 1;
+  listening = false;
+  if (unlistenFeedsChanged) {
+    unlistenFeedsChanged();
+    unlistenFeedsChanged = null;
+  }
+  described.clear();
+}
 
 export function describeFeed(link: string): Promise<FeedLinkInfo> {
   if (!listening) {
     listening = true;
+    const epoch = listenEpoch;
     void listen(FEEDS_CHANGED, () => {
       described.clear();
       feedDescriptionsVersion.update((n) => n + 1);
-    }).catch(() => (listening = false));
+    })
+      .then((fn) => {
+        if (epoch !== listenEpoch) {
+          fn();
+        } else {
+          unlistenFeedsChanged = fn;
+        }
+      })
+      .catch(() => {
+        if (epoch === listenEpoch) listening = false;
+      });
   }
   let pending = described.get(link);
-  if (!pending) {
+  if (pending) {
+    // Refresh LRU order.
+    described.delete(link);
+    described.set(link, pending);
+  } else {
     pending = describeFeedLink(link);
     described.set(link, pending);
-    pending.catch(() => described.delete(link));
+    while (described.size > MAX_DESCRIBED_CACHE) {
+      const oldest = described.keys().next().value;
+      if (oldest === undefined) break;
+      described.delete(oldest);
+    }
+    pending.catch(() => {
+      if (described.get(link) === pending) described.delete(link);
+    });
   }
   return pending;
 }

@@ -755,12 +755,20 @@ fn channel_roster_slot(channel_id: &str) -> &'static std::sync::atomic::AtomicU6
     &CHANNEL_ROSTER_GENERATIONS[(hash % CHANNEL_ROSTER_GENERATIONS.len() as u64) as usize]
 }
 
+static CHANNELS_LIST_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn bump_channels_list_generation() {
+    CHANNELS_LIST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Must run *after* the write has committed. A reader samples the generation
 /// before it reads the rows, so a bump that lands first lets it cache
 /// pre-write rows under the post-write generation, where nothing would ever
 /// notice they are stale.
 fn bump_channel_roster_generation(channel_id: &str) {
     channel_roster_slot(channel_id).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    bump_channels_list_generation();
 }
 
 /// Moved by every write to a room's `channel_key_epochs`: an epoch stored, a
@@ -787,6 +795,7 @@ fn channel_key_slot(channel_id: &str) -> &'static std::sync::atomic::AtomicU64 {
 /// [`bump_channel_roster_generation`] must.
 pub(crate) fn bump_channel_key_generation(channel_id: &str) {
     channel_key_slot(channel_id).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    bump_channels_list_generation();
 }
 
 /// The longest a cached roster may be served before it is read again, whatever
@@ -1011,7 +1020,20 @@ pub struct Database {
     /// (see `ensure_feeds_locked`). Per database, not per process: a test
     /// opens many.
     feeds_ready: std::sync::atomic::AtomicBool,
+    /// Bitmask of lazy auxiliary tables already created in `conn`'s file so
+    /// hot queries (`update_transfer_progress_batch`, chat reads/writes) pay
+    /// one atomic load instead of repeated `CREATE TABLE IF NOT EXISTS` DDL.
+    ensured_tables: std::sync::atomic::AtomicU32,
+    /// Monotonic counter bumped on every mutation to the `peers` table so the
+    /// 5 s cache-refresh tick skips `db.get_peers()` when nothing changed and
+    /// immediately reflects bans/unbans without TTL lag.
+    peers_generation: std::sync::atomic::AtomicU64,
 }
+
+const ENSURED_TRANSFER_PART_FOLDERS: u32 = 1 << 0;
+const ENSURED_CHAT_MAILBOX: u32 = 1 << 1;
+const ENSURED_CHAT_META: u32 = 1 << 2;
+const ENSURED_CHAT_TIMERS: u32 = 1 << 3;
 
 #[derive(Debug)]
 struct CorruptDatabase(String);
@@ -1268,12 +1290,18 @@ impl Database {
             }
         }
 
+        static NEXT_PEERS_GEN_SEED: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1_000_000);
         let db = Self {
             conn: Mutex::new(conn),
             path: db_path.to_path_buf(),
             chat_key,
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(
+                NEXT_PEERS_GEN_SEED.fetch_add(1_000_000, std::sync::atomic::Ordering::Relaxed),
+            ),
         };
         db.run_migrations()?;
         // Every attachment read joins it, so it is made now rather than left
@@ -1293,6 +1321,16 @@ impl Database {
             }
             Self::shape_channel_settings_locked(&conn)?;
             Self::shape_channel_messages_v2_locked(&conn)?;
+            // Covers `WHERE friend_hash = ?1 AND id < ?2 ORDER BY id DESC` in
+            // `get_chat_messages` and the per-insert retention trim in
+            // `insert_chat_row` (avoiding full per-friend scan + temp-sort).
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_chat_messages_friend_id ON chat_messages(friend_hash, id);",
+            )?;
+            db.ensure_transfer_part_folders(&conn)?;
+            db.ensure_chat_mailbox(&conn)?;
+            db.ensure_chat_meta(&conn)?;
+            db.ensure_chat_timers(&conn)?;
             // Members 1.7.x saw read sealed offers, kept only to decide whether
             // to hold a plain one. Not a numbered migration: 1.7.x makes the
             // table again on first use after a downgrade, so the name is never
@@ -2292,7 +2330,8 @@ impl Database {
                     timestamp INTEGER NOT NULL,
                     read INTEGER NOT NULL DEFAULT 0
                 );
-                CREATE INDEX IF NOT EXISTS idx_chat_messages_friend ON chat_messages(friend_hash, timestamp);",
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_friend ON chat_messages(friend_hash, timestamp);
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_friend_id ON chat_messages(friend_hash, id);",
             )?;
             set_version(&tx, 9)?;
             tx.commit()?;
@@ -3703,6 +3742,8 @@ impl Database {
         // Key links for Ember-stream credit, also outside the chain: a table
         // 1.7.5 never names, so its backups and downgrades are untouched.
         Self::ensure_credit_key_links_locked(&conn)?;
+        // Finished files' download categories, for the same reason.
+        Self::ensure_file_categories_locked(&conn)?;
         // Finish a v23 encryption pass that was deferred because chat was
         // locked at the time. The version is already 23 or later, so the
         // migration itself will never run again — without this the history
@@ -4771,6 +4812,7 @@ impl Database {
             )",
             params![MAX_PEERS_ROWS],
         )?;
+        self.bump_peers_generation();
         Ok(())
     }
 
@@ -4841,6 +4883,16 @@ impl Database {
         Ok(peers)
     }
 
+    pub fn peers_generation(&self) -> u64 {
+        self.peers_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump_peers_generation(&self) {
+        self.peers_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn ban_peer(&self, peer_id: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -4848,6 +4900,7 @@ impl Database {
              ON CONFLICT(id) DO UPDATE SET banned = 1",
             params![peer_id],
         )?;
+        self.bump_peers_generation();
         Ok(())
     }
 
@@ -4857,6 +4910,7 @@ impl Database {
             "UPDATE peers SET banned = 0 WHERE id = ?1",
             params![peer_id],
         )?;
+        self.bump_peers_generation();
         Ok(())
     }
 
@@ -4933,6 +4987,7 @@ impl Database {
              ON CONFLICT(id) DO UPDATE SET addresses = excluded.addresses, banned = 1",
             params![peer_id, addresses_json],
         )?;
+        self.bump_peers_generation();
         Ok(())
     }
 
@@ -5048,6 +5103,7 @@ impl Database {
         tx.execute("UPDATE peers SET banned = 0", [])?;
         tx.execute("DELETE FROM banned_ips", [])?;
         tx.commit()?;
+        self.bump_peers_generation();
         Ok(())
     }
 
@@ -5334,6 +5390,8 @@ impl Database {
                         // yet either way.
                         ember_verified: false,
                         friends_only: row.get::<_, i64>(16).unwrap_or(0) != 0,
+                        browsable: None,
+                        friend_hash: None,
                     })
                 },
             )?
@@ -5472,7 +5530,7 @@ impl Database {
         &self,
     ) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let conn = self.conn.lock();
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT t.id, COALESCE(p.folder, '') FROM transfers t
                LEFT JOIN transfer_part_folders p ON p.transfer_id = t.id
@@ -5515,7 +5573,7 @@ impl Database {
     pub fn remove_transfer(&self, transfer_id: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM transfers WHERE id = ?1", params![transfer_id])?;
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         conn.execute(
             "DELETE FROM transfer_part_folders WHERE transfer_id = ?1",
             params![transfer_id],
@@ -5632,7 +5690,7 @@ impl Database {
             return Ok(());
         }
         let mut conn = self.conn.lock();
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         Self::ensure_transfer_feed_folders_locked(&conn)?;
         Self::ensure_transfer_collection_folders_locked(&conn)?;
         let tx = conn.transaction()?;
@@ -5778,7 +5836,7 @@ impl Database {
         }
         let mut conn = self.conn.lock();
         if rows.iter().any(|row| row.part_folder.is_some()) {
-            Self::ensure_transfer_part_folders_locked(&conn)?;
+            self.ensure_transfer_part_folders(&conn)?;
         }
         // One transaction: progress on record without the folder it is in
         // would let a restart start the download over elsewhere.
@@ -5832,7 +5890,7 @@ impl Database {
             return Ok(());
         }
         let mut conn = self.conn.lock();
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         let tx = conn.transaction()?;
         for (transfer_id, folder) in found {
             Self::upsert_part_folder(&tx, transfer_id, folder)?;
@@ -5844,7 +5902,7 @@ impl Database {
     /// Forget the part folders of downloads that finished or are gone.
     pub fn forget_finished_part_folders(&self) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         conn.execute(
             "DELETE FROM transfer_part_folders
               WHERE transfer_id NOT IN (
@@ -5949,7 +6007,7 @@ impl Database {
         &self,
     ) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let conn = self.conn.lock();
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT transfer_id, folder FROM transfer_part_folders WHERE folder != ''",
         )?;
@@ -5975,7 +6033,7 @@ impl Database {
         remove_row: bool,
     ) -> anyhow::Result<()> {
         let mut conn = self.conn.lock();
-        Self::ensure_transfer_part_folders_locked(&conn)?;
+        self.ensure_transfer_part_folders(&conn)?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM transfer_part_folders WHERE transfer_id = ?1",
@@ -6031,6 +6089,66 @@ impl Database {
             params![category, transfer_id],
         )?;
         Ok(())
+    }
+
+    /// The download category each finished file was filed under, by file
+    /// hash, which the Library shows after the transfer list has forgotten
+    /// the download. A table outside the numbered migrations, so older builds
+    /// still open the database and never read it.
+    fn ensure_file_categories_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS file_categories (
+                file_hash TEXT NOT NULL PRIMARY KEY,
+                category TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// File each hash under its category. An empty category, or `None`, is
+    /// kept as `''`: a file the user took out of every category, which the
+    /// Library must not file again by the folder it is still in.
+    pub fn set_file_categories(&self, entries: &[(String, String)]) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        for (hash, category) in entries {
+            let hash = hash.trim().to_ascii_lowercase();
+            if hash.is_empty() {
+                continue;
+            }
+            let category = if category == "None" { "" } else { category.as_str() };
+            tx.execute(
+                "INSERT INTO file_categories (file_hash, category) VALUES (?1, ?2)
+                 ON CONFLICT(file_hash) DO UPDATE SET category = excluded.category",
+                params![hash, category],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every filed file's category, by lowercase file hash.
+    pub fn file_categories(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT file_hash, category FROM file_categories")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Take `category` off every file filed under it, as a deleted category
+    /// is taken off the downloads in the transfer list.
+    pub fn forget_file_category(&self, category: &str) -> anyhow::Result<usize> {
+        if category.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE file_categories SET category = '' WHERE category = ?1",
+            params![category],
+        )?)
     }
 
     pub fn update_transfer_file_name(
@@ -6329,10 +6447,17 @@ impl Database {
                 MAX_COMMENT_BYTES
             ));
         }
+        const MAX_FILE_COMMENTS: i64 = 5_000;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO file_comments (file_hash, rating, comment) VALUES (?1, ?2, ?3)",
             params![file_hash, rating as i32, comment],
+        )?;
+        conn.execute(
+            "DELETE FROM file_comments WHERE rowid IN (
+                 SELECT rowid FROM file_comments ORDER BY rowid DESC LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_FILE_COMMENTS],
         )?;
         Ok(())
     }
@@ -6403,6 +6528,13 @@ impl Database {
                 file_name,
                 file_size.map(|v| v.min(i64::MAX as u64) as i64)
             ],
+        )?;
+        const MAX_PUBLISHED_NOTES: i64 = 5_000;
+        conn.execute(
+            "DELETE FROM published_notes WHERE file_hash IN (
+                 SELECT file_hash FROM published_notes ORDER BY last_publish DESC LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_PUBLISHED_NOTES],
         )?;
         Ok(())
     }
@@ -7417,7 +7549,7 @@ impl Database {
     pub fn mark_removed_by_friend(&self, user_hash: &str) -> anyhow::Result<Option<Vec<i64>>> {
         let conn = self.conn.lock();
         Self::ensure_friend_removal_locked(&conn)?;
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let updated = tx.execute(
             "UPDATE friends SET mutual = 0 WHERE user_hash = ?1 AND mutual = 1",
@@ -8367,7 +8499,7 @@ impl Database {
             })
         });
         if let Some(msg_id) = msg_id {
-            Self::ensure_chat_meta_locked(tx)?;
+            self.ensure_chat_meta(tx)?;
             tx.execute(
                 "INSERT OR REPLACE INTO chat_message_meta (message_id, friend_hash, msg_id, reply_to) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -8375,7 +8507,7 @@ impl Database {
             )?;
         }
         if ttl_secs > 0 {
-            Self::ensure_chat_timers_locked(tx)?;
+            self.ensure_chat_timers(tx)?;
             let expires_at = (direction == "sent" && delivery == CHAT_DELIVERED)
                 .then(|| now.saturating_add(i64::from(ttl_secs)));
             tx.execute(
@@ -8396,11 +8528,9 @@ impl Database {
             "UPDATE chat_messages SET message = ?1 WHERE id = ?2",
             params![encrypted, new_id],
         )?;
-        // Trim oldest messages above the cap. SQLite's `LIMIT -1 OFFSET ?`
-        // means "everything past the first ? newest rows"; we delete
-        // those. Friend hash is already validated upstream so we can
-        // pass it directly into the parameterised SQL.
-        tx.execute(
+        // Trim oldest messages above the cap and cascade deletes to satellite
+        // tables so trimmed messages never leave orphaned metadata/reactions.
+        let trimmed = tx.execute(
             "DELETE FROM chat_messages WHERE id IN (
                  SELECT id FROM chat_messages
                  WHERE friend_hash = ?1
@@ -8409,6 +8539,29 @@ impl Database {
              )",
             params![friend_hash, MAX_MESSAGES_PER_FRIEND],
         )?;
+        if trimmed > 0 {
+            self.ensure_chat_meta(tx)?;
+            self.ensure_chat_timers(tx)?;
+            tx.execute(
+                "DELETE FROM chat_message_meta WHERE friend_hash = ?1 \
+                 AND message_id NOT IN (SELECT id FROM chat_messages WHERE friend_hash = ?1)",
+                params![friend_hash],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_message_reactions WHERE message_id NOT IN (SELECT id FROM chat_messages)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_signal_outbox WHERE friend_hash = ?1 \
+                 AND message_id NOT IN (SELECT id FROM chat_messages WHERE friend_hash = ?1)",
+                params![friend_hash],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_message_timers WHERE friend_hash = ?1 \
+                 AND message_id NOT IN (SELECT id FROM chat_messages WHERE friend_hash = ?1)",
+                params![friend_hash],
+            )?;
+        }
         Ok(new_id)
     }
 
@@ -8432,8 +8585,8 @@ impl Database {
         reply_to: Option<[u8; 16]>,
     ) -> anyhow::Result<Option<(i64, Option<(i64, i64)>)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let fresh = tx.execute(
             "INSERT OR IGNORE INTO chat_mailbox_seen (friend_hash, msg_id, seen_at) VALUES (?1, ?2, ?3)",
@@ -8510,7 +8663,7 @@ impl Database {
     /// Record that `friend_hash` collects chat left in the mailbox.
     pub fn set_friend_chat_mailbox(&self, friend_hash: &str, collects: bool) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         conn.execute(
             "INSERT INTO friend_chat_caps (friend_hash, mailbox) VALUES (?1, ?2) \
              ON CONFLICT(friend_hash) DO UPDATE SET mailbox = excluded.mailbox",
@@ -8522,7 +8675,7 @@ impl Database {
     /// The friends known to collect chat left in the mailbox.
     pub fn chat_mailbox_friends(&self) -> anyhow::Result<std::collections::HashSet<String>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let mut stmt = conn.prepare("SELECT friend_hash FROM friend_chat_caps WHERE mailbox = 1")?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -8538,7 +8691,7 @@ impl Database {
         ids: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, ([u8; 16], bool)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT msg_id, deposited_at FROM chat_mailbox_sent \
              WHERE message_id = ?1 AND friend_hash = ?2",
@@ -8572,14 +8725,14 @@ impl Database {
     ) -> anyhow::Result<std::collections::HashMap<i64, ([u8; 16], bool)>> {
         {
             let conn = self.conn.lock();
-            Self::ensure_chat_mailbox_locked(&conn)?;
+            self.ensure_chat_mailbox(&conn)?;
             let collects: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM friend_chat_caps WHERE friend_hash = ?1 AND mailbox = 1)",
                 params![friend_hash],
                 |row| row.get(0),
             )?;
             if collects && !ids.is_empty() {
-                Self::ensure_chat_meta_locked(&conn)?;
+                self.ensure_chat_meta(&conn)?;
                 let tx = conn.unchecked_transaction()?;
                 {
                     // The row's own message id where it has one, so the
@@ -8611,8 +8764,8 @@ impl Database {
         msg_id: &[u8; 16],
     ) -> anyhow::Result<[u8; 16]> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO chat_mailbox_sent (message_id, friend_hash, msg_id, deposited_at) \
              VALUES (?1, ?2, COALESCE((SELECT msg_id FROM chat_message_meta WHERE message_id = ?1), ?3), 0)",
@@ -8680,7 +8833,7 @@ impl Database {
         ids: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, ([u8; 16], Option<[u8; 16]>)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT msg_id, reply_to FROM chat_message_meta WHERE message_id = ?1 AND friend_hash = ?2",
         )?;
@@ -8711,7 +8864,7 @@ impl Database {
         direction: &str,
     ) -> anyhow::Result<Option<(i64, i64)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         Ok(conn
             .query_row(
                 "SELECT m.id, m.timestamp FROM chat_message_meta x \
@@ -8753,7 +8906,7 @@ impl Database {
     ) -> anyhow::Result<bool> {
         let text = Self::capped_chat_text(text);
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         let Some((direction, timestamp)) = conn
             .query_row(
                 "SELECT direction, timestamp FROM chat_messages WHERE id = ?1 AND friend_hash = ?2",
@@ -8783,7 +8936,7 @@ impl Database {
     /// the one before; 0 withdraws it.
     pub fn set_chat_reaction(&self, id: i64, from_me: bool, reaction: u8, at: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         if reaction == 0 {
             conn.execute(
                 "DELETE FROM chat_message_reactions WHERE message_id = ?1 AND from_me = ?2",
@@ -8805,7 +8958,7 @@ impl Database {
         ids: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, (Option<u8>, Option<u8>)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         let mut stmt =
             conn.prepare("SELECT from_me, reaction FROM chat_message_reactions WHERE message_id = ?1")?;
         let mut out: std::collections::HashMap<i64, (Option<u8>, Option<u8>)> = std::collections::HashMap::new();
@@ -8828,7 +8981,7 @@ impl Database {
     /// `message_id`: an edit, or our reaction as it stands when sent.
     pub fn owe_chat_signal(&self, friend_hash: &str, kind: u8, message_id: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         conn.execute(
             "INSERT OR REPLACE INTO chat_signal_outbox (friend_hash, kind, message_id, queued_at) \
              VALUES (?1, ?2, ?3, ?4)",
@@ -8843,7 +8996,7 @@ impl Database {
     /// [`Self::settle_chat_signal`].
     pub fn owed_chat_signals(&self, friend_hash: &str) -> anyhow::Result<Vec<(u8, i64, i64)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         conn.execute(
             "DELETE FROM chat_signal_outbox WHERE friend_hash = ?1 \
                AND (queued_at < ?2 OR message_id NOT IN (SELECT id FROM chat_messages))",
@@ -8871,7 +9024,7 @@ impl Database {
     /// [`Self::owed_chat_signals`]): forget it, unless owed again since.
     pub fn settle_chat_signal(&self, friend_hash: &str, kind: u8, message_id: i64, version: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         conn.execute(
             "DELETE FROM chat_signal_outbox WHERE friend_hash = ?1 AND kind = ?2 AND message_id = ?3 AND rowid = ?4",
             params![friend_hash, kind, message_id, version],
@@ -8883,7 +9036,7 @@ impl Database {
     /// and reactions, from the feature word its session announced.
     pub fn set_friend_chat_v2(&self, friend_hash: &str, reads: bool) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         conn.execute(
             "INSERT INTO friend_chat_caps (friend_hash, chat_v2) VALUES (?1, ?2) \
              ON CONFLICT(friend_hash) DO UPDATE SET chat_v2 = excluded.chat_v2",
@@ -8895,7 +9048,7 @@ impl Database {
     /// The friends whose Ember last said it reads message ids.
     pub fn chat_v2_friends(&self) -> anyhow::Result<std::collections::HashSet<String>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let mut stmt = conn.prepare("SELECT friend_hash FROM friend_chat_caps WHERE chat_v2 = 1")?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -8907,7 +9060,7 @@ impl Database {
     /// when it has one, for a read receipt a friend's Ember reads by id.
     pub fn latest_read_received_msg_id(&self, friend_hash: &str) -> anyhow::Result<Option<[u8; 16]>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         let hex_id: Option<Option<String>> = conn
             .query_row(
                 "SELECT x.msg_id FROM chat_messages m LEFT JOIN chat_message_meta x ON x.message_id = m.id \
@@ -8924,7 +9077,7 @@ impl Database {
     /// by its id, which no other message shares.
     pub fn mark_sent_seen_by_msg_id(&self, friend_hash: &str, msg_id: &[u8; 16]) -> anyhow::Result<Option<i64>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         let Some(id) = conn
             .query_row(
                 "SELECT m.id FROM chat_message_meta x JOIN chat_messages m ON m.id = x.message_id \
@@ -8955,7 +9108,7 @@ impl Database {
         item_id: &[u8; 16],
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         conn.execute(
             "UPDATE chat_mailbox_sent SET deposited_at = ?2, box_id = ?3, item_id = ?4 \
              WHERE message_id = ?1",
@@ -8972,7 +9125,7 @@ impl Database {
     /// delivered.
     pub fn chat_mailbox_stale_deposits(&self) -> anyhow::Result<Vec<(i64, [u8; 32], [u8; 16])>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT message_id, box_id, item_id FROM chat_mailbox_sent \
              WHERE deposited_at > 0 AND message_id NOT IN \
@@ -8999,7 +9152,7 @@ impl Database {
     /// The server no longer holds these messages' mailbox copies.
     pub fn forget_chat_mailbox_sent(&self, message_ids: &[i64]) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let mut stmt = conn.prepare("DELETE FROM chat_mailbox_sent WHERE message_id = ?1")?;
         for id in message_ids {
             stmt.execute(params![id])?;
@@ -9027,7 +9180,7 @@ impl Database {
         msg_ids: &[[u8; 16]],
     ) -> anyhow::Result<Vec<i64>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT s.message_id FROM chat_mailbox_sent s \
              JOIN chat_messages m ON m.id = s.message_id \
@@ -9053,7 +9206,7 @@ impl Database {
     /// gone or no longer queued.
     pub fn prune_chat_mailbox(&self, now: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
-        Self::ensure_chat_mailbox_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         conn.execute(
             "DELETE FROM chat_mailbox_seen WHERE seen_at < ?1",
             params![now - CHAT_MAILBOX_SEEN_RETAIN_SECS],
@@ -9184,7 +9337,7 @@ impl Database {
         ids: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, u32>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT ttl_secs FROM chat_message_timers \
              WHERE message_id = ?1 AND friend_hash = ?2 AND ttl_secs > 0",
@@ -9205,7 +9358,7 @@ impl Database {
     /// started. For telling an open conversation after the timer moved.
     pub fn chat_expiries(&self, friend_hash: &str, ids: &[i64]) -> anyhow::Result<Vec<(i64, i64)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT expires_at FROM chat_message_timers \
              WHERE message_id = ?1 AND friend_hash = ?2 AND expires_at IS NOT NULL",
@@ -9335,8 +9488,8 @@ impl Database {
         before_id: Option<i64>,
     ) -> anyhow::Result<Vec<FriendChatRow>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
-        Self::ensure_chat_meta_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         type Raw = (i64, String, String, i64, bool, i64, bool, Option<i64>, Option<String>, Option<String>, Option<i64>);
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Raw> {
             Ok((
@@ -9418,7 +9571,7 @@ impl Database {
     /// for every timer this started, so an open conversation can show it.
     pub fn mark_messages_read(&self, friend_hash: &str) -> anyhow::Result<Vec<(i64, i64)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let now = chrono::Utc::now().timestamp();
         let started: Vec<(i64, i64)> = tx
@@ -9458,7 +9611,7 @@ impl Database {
             return Ok(None);
         }
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let applied = Self::apply_peer_chat_ttl_in(&tx, friend_hash, body_hash, ttl_secs)?;
         tx.commit()?;
@@ -9553,7 +9706,7 @@ impl Database {
             return Ok(false);
         }
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let offered_since = if received_only {
             chrono::Utc::now().timestamp() - crate::types::CHAT_DISAPPEAR_PEER_WINDOW_SECS
         } else {
@@ -9590,7 +9743,7 @@ impl Database {
         now: i64,
     ) -> anyhow::Result<Vec<(String, Vec<i64>, Vec<String>)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let messages: Vec<(String, i64)> = tx
             .prepare(
@@ -9676,10 +9829,28 @@ impl Database {
     /// how many messages went.
     pub fn delete_chat_history(&self, friend_hash: &str) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
+        self.ensure_chat_meta(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let deleted = tx.execute(
             "DELETE FROM chat_messages WHERE friend_hash = ?1",
+            params![friend_hash],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_message_reactions WHERE message_id IN \
+             (SELECT message_id FROM chat_message_meta WHERE friend_hash = ?1)",
+            params![friend_hash],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_message_meta WHERE friend_hash = ?1",
+            params![friend_hash],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_signal_outbox WHERE friend_hash = ?1",
+            params![friend_hash],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_message_timers WHERE friend_hash = ?1",
             params![friend_hash],
         )?;
         tx.execute(
@@ -9704,10 +9875,21 @@ impl Database {
     /// sent. Whether a row matched.
     pub fn delete_chat_message(&self, friend_hash: &str, id: i64) -> anyhow::Result<bool> {
         let conn = self.conn.lock();
-        Ok(conn.execute(
+        self.ensure_chat_meta(&conn)?;
+        self.ensure_chat_timers(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        let deleted = tx.execute(
             "DELETE FROM chat_messages WHERE id = ?1 AND friend_hash = ?2",
             params![id, friend_hash],
-        )? > 0)
+        )? > 0;
+        if deleted {
+            tx.execute("DELETE FROM chat_message_meta WHERE message_id = ?1", params![id])?;
+            tx.execute("DELETE FROM chat_message_reactions WHERE message_id = ?1", params![id])?;
+            tx.execute("DELETE FROM chat_signal_outbox WHERE message_id = ?1", params![id])?;
+            tx.execute("DELETE FROM chat_message_timers WHERE message_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Body hash of the newest received message this device has already read,
@@ -9793,7 +9975,7 @@ impl Database {
     /// does.
     pub fn mark_all_chats_read(&self) -> anyhow::Result<Vec<(String, i64, i64)>> {
         let conn = self.conn.lock();
-        Self::ensure_chat_timers_locked(&conn)?;
+        self.ensure_chat_timers(&conn)?;
         conn.execute(
             "UPDATE chat_messages SET read = 1 \
              WHERE read = 0 AND direction = 'received' \
@@ -10085,6 +10267,12 @@ impl Database {
         })
     }
 
+    /// Monotonic counter bumped whenever the `channels` roster/membership/key
+    /// state changes so `channels_lite_cached` never serves a stale room row.
+    pub fn channels_list_generation(&self) -> u64 {
+        CHANNELS_LIST_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn insert_channel(
         &self,
         channel_id: &str,
@@ -10105,7 +10293,10 @@ impl Database {
             is_owner,
             owner_seed,
             join_secret,
-        )
+        )?;
+        drop(conn);
+        bump_channels_list_generation();
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10183,6 +10374,10 @@ impl Database {
              WHERE channel_id = ?1 AND deleted = 0",
             params![channel_id, if in_room { 1 } else { 0 }],
         )?;
+        drop(conn);
+        if n > 0 {
+            bump_channels_list_generation();
+        }
         Ok(n > 0)
     }
 
@@ -13885,6 +14080,40 @@ impl Database {
         Ok(())
     }
 
+    fn ensure_table_once(
+        &self,
+        bit: u32,
+        init: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if (self.ensured_tables.load(std::sync::atomic::Ordering::Acquire) & bit) != 0 {
+            return Ok(());
+        }
+        init()?;
+        self.ensured_tables
+            .fetch_or(bit, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn ensure_transfer_part_folders(&self, conn: &Connection) -> anyhow::Result<()> {
+        self.ensure_table_once(ENSURED_TRANSFER_PART_FOLDERS, || {
+            Self::ensure_transfer_part_folders_locked(conn)
+        })
+    }
+
+    fn ensure_chat_mailbox(&self, conn: &Connection) -> anyhow::Result<()> {
+        self.ensure_table_once(ENSURED_CHAT_MAILBOX, || {
+            Self::ensure_chat_mailbox_locked(conn)
+        })
+    }
+
+    fn ensure_chat_meta(&self, conn: &Connection) -> anyhow::Result<()> {
+        self.ensure_table_once(ENSURED_CHAT_META, || Self::ensure_chat_meta_locked(conn))
+    }
+
+    fn ensure_chat_timers(&self, conn: &Connection) -> anyhow::Result<()> {
+        self.ensure_table_once(ENSURED_CHAT_TIMERS, || Self::ensure_chat_timers_locked(conn))
+    }
+
     /// The download folder each download's `.part` was last recorded in, kept
     /// beside `transfers` rather than as a column of it: a numbered migration
     /// would stop 1.7.0 from opening the database after a downgrade.
@@ -15604,6 +15833,8 @@ impl Database {
             params![channel_id, language],
         )?;
         tx.commit()?;
+        drop(conn);
+        bump_channels_list_generation();
         Ok(())
     }
 
@@ -18154,6 +18385,8 @@ mod tests {
             chat_key: Some(Zeroizing::new([0xA5; 32])),
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -18244,6 +18477,8 @@ mod tests {
             chat_key: Some(Zeroizing::new([0xA5; 32])),
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -18360,6 +18595,8 @@ mod tests {
             chat_key: None,
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         };
         assert!(locked.chat_locked());
 
@@ -19970,6 +20207,8 @@ mod tests {
             chat_key: Some(Zeroizing::new([0xA5; 32])),
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -20418,6 +20657,42 @@ mod tests {
     /// A database from before key links (1.7.5's) gets `credit_key_links` at
     /// open, with the schema version left where 1.7.5 can still open it, and
     /// its rows follow the flushed credit rows as the display links do.
+    #[test]
+    fn file_categories_are_kept_by_hash_and_added_without_a_schema_bump() {
+        let path = temp_db_path("file-categories");
+        let db = Database::open_at(&path).expect("open");
+        assert_eq!(db.schema_version(), MAX_SUPPORTED_SCHEMA_VERSION);
+        let a = "AB".repeat(16);
+        let b = "cd".repeat(16);
+        db.set_file_categories(&[(a.clone(), "Video".into()), (b.clone(), "Linux ISOs".into())])
+            .unwrap();
+        let read = db.file_categories().unwrap();
+        assert_eq!(read.get(&a.to_ascii_lowercase()).map(String::as_str), Some("Video"), "keyed lowercase");
+        assert_eq!(read.get(&b).map(String::as_str), Some("Linux ISOs"));
+
+        db.set_file_categories(&[(a.clone(), "Audio".into())]).unwrap();
+        assert_eq!(db.file_categories().unwrap()[&a.to_ascii_lowercase()], "Audio", "a later filing replaces");
+        db.set_file_categories(&[(a.clone(), "None".into())]).unwrap();
+        assert_eq!(
+            db.file_categories().unwrap()[&a.to_ascii_lowercase()],
+            "",
+            "None is kept, so the folder the file is in cannot file it again"
+        );
+
+        assert_eq!(db.forget_file_category("Linux ISOs").unwrap(), 1);
+        assert_eq!(db.file_categories().unwrap()[&b], "");
+        assert!(db.file_categories().unwrap().values().all(String::is_empty));
+
+        // An older build's database, without the table, gets it at open.
+        db.conn.lock().execute_batch("DROP TABLE file_categories;").unwrap();
+        drop(db);
+        let db = Database::open_at(&path).expect("reopen");
+        assert!(db.file_categories().unwrap().is_empty());
+        assert_eq!(db.schema_version(), MAX_SUPPORTED_SCHEMA_VERSION);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn credit_key_links_are_added_at_open_without_a_schema_bump() {
         let path = temp_db_path("key-links");
@@ -21481,6 +21756,8 @@ mod tests {
             chat_key: Some(Zeroizing::new([0x5A; 32])),
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         };
         let row = wrong_key.chat_attachment(&received).unwrap();
         assert_eq!(row.file_name, CHAT_ATTACH_UNAVAILABLE_NAME);
@@ -30536,6 +30813,8 @@ mod tests {
             chat_key: Some(Zeroizing::new([0x5A; 32])),
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         };
         let unavailable = wrong_key_db.get_chat_messages(&friend, 10, None).unwrap();
         assert_eq!(unavailable.len(), 1);
@@ -30559,6 +30838,8 @@ mod tests {
             chat_key: Some(Zeroizing::new(correct_key)),
             corrupt_backup: None,
             feeds_ready: Default::default(),
+            ensured_tables: Default::default(),
+            peers_generation: std::sync::atomic::AtomicU64::new(1),
         };
         let recovered = recovered_db.get_chat_messages(&friend, 10, None).unwrap();
         assert_eq!(recovered.len(), 1);

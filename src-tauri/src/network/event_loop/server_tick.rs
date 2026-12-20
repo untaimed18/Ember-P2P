@@ -637,6 +637,8 @@ pub(in crate::network) async fn on_server_tick(
                                                 // server's answer.
                                                 origin: Some(crate::types::SourceOrigin::Server),
                                                 placeholder: false,
+                                                browsable: None,
+                                                friend_hash: None,
                                             },
                                         );
                                     }

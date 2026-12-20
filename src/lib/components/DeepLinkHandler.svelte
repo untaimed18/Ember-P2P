@@ -19,6 +19,8 @@
   // completed action *or* an explicit user rejection — never after an
   // accidental Escape/overlay dismiss, so OS-delivered actions are not lost.
   import { onMount } from 'svelte';
+  import { fly } from 'svelte/transition';
+  import { prefersReducedMotion } from 'svelte/motion';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { deepLinkGoto } from '$lib/deepLinkNavigation';
   import { page } from '$app/stores';
@@ -601,7 +603,12 @@
 />
 
 {#if deferredCount > 0 && deferredCount > noticeDismissedAt}
-  <div class="deferred-link-notice" role="status" aria-live="polite">
+  <div
+    class="deferred-link-notice"
+    role="status"
+    aria-live="polite"
+    transition:fly={{ y: prefersReducedMotion.current ? 0 : 16, duration: prefersReducedMotion.current ? 0 : 220 }}
+  >
     <span>
       {plural(deferredCount, {
         one: () => m.deeplink_pending_one({ count: deferredCount }),

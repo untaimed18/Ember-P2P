@@ -872,6 +872,8 @@ pub struct DownloadHandover {
     pub hello_caps: PeerCapabilities,
     /// Keeps the peer marked busy until the upload session registers itself.
     pub session: Option<PeerSession>,
+    /// Live browse tap carried over from the download socket, if any.
+    pub tap: Option<Arc<super::source_browse::Tap>>,
 }
 
 fn handover_sender() -> MutexGuard<'static, Option<mpsc::Sender<DownloadHandover>>> {
@@ -888,11 +890,14 @@ pub fn accept_download_handovers() -> mpsc::Receiver<DownloadHandover> {
 }
 
 /// Gives the upload server a connection the download side is finished with.
-/// When no upload server is taking them the connection is simply dropped,
-/// which is what would have happened to it anyway.
-pub fn hand_over(handover: DownloadHandover) -> bool {
+/// Returns `Err(handover)` when no upload server is taking them or the queue
+/// is full so the caller can still linger an active browse tap.
+pub fn hand_over(handover: DownloadHandover) -> Result<(), Box<DownloadHandover>> {
     let sender = handover_sender().clone();
-    sender.is_some_and(|tx| tx.try_send(handover).is_ok())
+    match sender {
+        Some(tx) => tx.try_send(handover).map_err(|e| Box::new(e.into_inner())),
+        None => Err(Box::new(handover)),
+    }
 }
 
 #[cfg(test)]

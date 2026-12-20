@@ -9,7 +9,7 @@
 <meta charset="utf-8">
 <title>EmberDHT Protocol Specification — Wire Version 4</title>
 <meta name="author" content="Ember">
-<meta name="description" content="Protocol specification for EmberDHT, Ember's native encrypted Kademlia overlay. Wire version 4, as implemented in Ember 1.6.3.">
+<meta name="description" content="Protocol specification for EmberDHT, Ember's native encrypted Kademlia overlay. Wire version 4, as implemented in Ember 1.8.7.">
 <meta name="keywords" content="EmberDHT, Kademlia, Noise, DHT, eMule, P2P">
 <style>
 @font-face { font-family: Inter; src: url("fonts/Inter-Regular.ttf"); font-weight: 400; }
@@ -66,7 +66,7 @@ body {
     text-transform: uppercase;
   }
   @top-right {
-    content: "Wire version 4  ·  Ember 1.6.3";
+    content: "Wire version 4  ·  Ember 1.8.7";
     font-family: Inter, sans-serif;
     font-size: 8pt;
     color: #a8a29e;
@@ -588,9 +588,9 @@ footer.doc-end {
     <p class="subtitle">Protocol Specification</p>
     <div class="cover-meta">
       <div><strong>Wire version</strong>4  (min 4)</div>
-      <div><strong>Software</strong>Ember 1.6.3</div>
+      <div><strong>Software</strong>Ember 1.8.7</div>
       <div><strong>Transport</strong>Noise_IK / Noise_XX</div>
-      <div><strong>Date</strong>September 2026</div>
+      <div><strong>Date</strong>December 2026</div>
     </div>
     <div class="cover-abstract">
       EmberDHT is Ember’s native Kademlia overlay: a signed, encrypted, server-less
@@ -598,7 +598,7 @@ footer.doc-end {
       the eMule KAD network and eD2K servers. This document specifies the identity
       model, Noise transport, wire frames, routing table, record formats, lookup
       and publish algorithms, bootstrap paths, and abuse limits as implemented in
-      Ember 1.6.3. It is written from the code, not from comments.
+      Ember 1.8.7. It is written from the code, not from comments.
     </div>
     <div class="cover-foot">
       <div>Canonical implementation: <span class="mono">src-tauri/src/network/ember/</span></div>
@@ -635,14 +635,15 @@ footer.doc-end {
     <tr><td class="num">B</td><td class="title"><a href="#sec-b">Code map</a></td><td class="page"><a href="#sec-b"></a></td></tr>
   </table>
   <p style="margin-top:8mm;font-size:9pt;color:#57534e;">
-    This specification describes the protocol as implemented in Ember 1.6.3
+    This specification describes the protocol as implemented in Ember 1.8.7
     (<code>EMBER_DHT_VERSION = 4</code>, <code>EMBER_DHT_MIN_VERSION = 4</code>).
     Two breaking changes have landed since wire version 2: v3 reshaped contact
     lists and <code>FOUND_VALUE</code>, and v4 bound a frame signature to the
     session it arrives on. Both are marked in place. Everything added since
     without a bump — query constraints, record media, the callback and
-    endorsement pair, channel records, the advertised version range, and from
-    1.7.7 the UDP reachability claim and the store refusal reasons — is
+    endorsement pair, channel records, the advertised version range, from
+    1.7.7 the UDP reachability claim and the store refusal reasons, and from
+    1.8.3 the advertised STORE budget and the <code>STORE_OFFER</code> pair — is
     marked <span class="badge">additive</span>, meaning a peer that does not
     speak it parses the frame correctly and ignores the addition. Remaining
     work, including the dormant native transfer path, is called out where it
@@ -1170,8 +1171,8 @@ footer.doc-end {
 <table class="data">
   <thead><tr><th>ID</th><th>Name</th><th>Direction</th><th>Payload</th></tr></thead>
   <tbody>
-    <tr><td>0x01</td><td>PING</td><td>→</td><td>optional advertised version range and UDP reachability claim</td></tr>
-    <tr><td>0x02</td><td>PONG</td><td>←</td><td>optional observed SocketAddr, then optional advertised version range and UDP reachability claim</td></tr>
+    <tr><td>0x01</td><td>PING</td><td>→</td><td>optional trailing block: advertised version range, UDP reachability claim, STORE budget, <code>STORE_OFFER</code> capability</td></tr>
+    <tr><td>0x02</td><td>PONG</td><td>←</td><td>optional observed SocketAddr, then the same optional trailing block</td></tr>
     <tr><td>0x03</td><td>FIND_NODE</td><td>→</td><td>target node ID (16)</td></tr>
     <tr><td>0x04</td><td>FOUND_NODE</td><td>←</td><td>contact list</td></tr>
     <tr><td>0x05</td><td>STORE_RECORD</td><td>→</td><td>key + record + record signature</td></tr>
@@ -1183,13 +1184,15 @@ footer.doc-end {
     <tr><td>0x0B</td><td>PROXY_STORE</td><td>→</td><td>same body as STORE_RECORD</td></tr>
     <tr><td>0x0C</td><td>PROXY_STORE_ACK</td><td>←</td><td>key (16) — buddy accepted, not a DHT STORE_ACK</td></tr>
     <tr><td>0x0D</td><td>STORE_BATCH</td><td>→</td><td>up to 64 records for one destination</td></tr>
-    <tr><td>0x0E</td><td>STORE_BATCH_ACK</td><td>←</td><td>u64 bitmap of accepted positions, then optional per-record refusal reasons</td></tr>
+    <tr><td>0x0E</td><td>STORE_BATCH_ACK</td><td>←</td><td>u64 bitmap of accepted positions, then optional per-record refusal reasons and STORE budget</td></tr>
     <tr><td>0x0F</td><td>CALLBACK_REQ</td><td>→</td><td>publisher id (16) + file hash (16) + searcher TCP port (2 LE) + crypt options (1) + searcher user hash (16) + callback token (16). Searcher → HighID buddy. The searcher's IP is the UDP source, not in the payload.</td></tr>
     <tr><td>0x10</td><td>CALLBACK</td><td>→</td><td>file hash (16) + searcher IPv4 (4) + TCP port (2 LE) + crypt options (1) + searcher user hash (16) + callback token (16). Buddy → firewalled publisher: connect-and-serve this searcher.</td></tr>
     <tr><td>0x11</td><td>CHANNEL_MSG</td><td>→</td><td>AEAD channel gossip body for overlay rooms. <span class="badge">additive</span></td></tr>
     <tr><td>0x12</td><td>CHANNEL_RELAY</td><td>→</td><td>opaque CHANNEL_MSG envelope for a HighID hop to forward to a LowID target. <span class="badge">additive</span></td></tr>
     <tr><td>0x13</td><td>BUDDY_ENDORSE_REQ</td><td>→</td><td>empty — the requester is the authenticated frame <code>sender_id</code>, and that is what the endorsement binds to. <span class="badge">additive</span></td></tr>
     <tr><td>0x14</td><td>BUDDY_ENDORSE</td><td>←</td><td>buddy IPv4 (4) + UDP port (2) + noise_pub (32) + expiry (8) + signature (64). <span class="badge">additive</span></td></tr>
+    <tr><td>0x15</td><td>STORE_OFFER</td><td>→</td><td>count (1) + per entry: key (16) + first 8 bytes of the record signature. Replicating storer → storer, only to a peer that advertised the capability (§6.10). <span class="badge">additive</span></td></tr>
+    <tr><td>0x16</td><td>STORE_OFFER_ACK</td><td>←</td><td>u64 bitmap of the entries wanted, then optional STORE budget (§6.10). <span class="badge">additive</span></td></tr>
   </tbody>
 </table>
 <p>
@@ -1322,6 +1325,47 @@ footer.doc-end {
   filled first with contacts that have answered us, then the rest; within each
   group, those claiming open come before those that say nothing, nearest first.
 </p>
+<p>
+  After the claim, the block may carry the sender’s STORE budget: how many
+  records it accepts from one sender per minute. <span class="badge">additive</span>
+</p>
+<div class="wire">
+  <div class="cap">STORE budget (trailing block, after the claim)</div>
+  tag       u8     0x03 = STORE budget<br>
+  len       u8     2<br>
+  value     u16 LE records per sender per minute
+</div>
+<p>
+  A storer charges every record a sender stores to one per-minute allowance and
+  refuses frames past it without an ack (§12.2), so a publisher that overshoots
+  republishes the refused records for ever. Before the budget was advertised a
+  publisher could not see which tier of NetworkScale (§12.1) a storer enforced,
+  and paced every storer to the strictest. A storer advertises the tier it would
+  be in with a third more verified contacts, never the bootstrap tier, so a
+  budget that tightens as the table grows is seen before it is enforced. A
+  publisher sends a peer four-fifths of what it advertises, at most 240 a
+  minute whatever it claims, and a peer that advertises nothing (an older build,
+  or one whose batch went unanswered) 96, four-fifths of the strictest tier’s
+  120. The margin is there because the two sides’ windows start at different
+  moments, and one record over costs a whole unacked frame. Absent, a length
+  other than 2, or zero all read as no budget, and an absent budget replaces a
+  held one, as for the claim.
+</p>
+<p>
+  Last, a tag with no value says the sender answers <code>STORE_OFFER</code>
+  (§6.10). <span class="badge">additive</span>
+</p>
+<div class="wire">
+  <div class="cap">STORE_OFFER capability (trailing block, last)</div>
+  tag       u8     0x04 = answers STORE_OFFER<br>
+  len       u8     0
+</div>
+<p>
+  Each tag follows the ones before it for the reason the claim follows the
+  range: a reader stops at the last tag it knows, so whatever follows is
+  invisible to it however it is shaped. A peer is offered to only once it has
+  stated the tag on a frame, and a frame without it withdraws it.
+</p>
 
 <h3>6.6 FIND_NODE / FOUND_NODE</h3>
 <div class="wire">
@@ -1378,8 +1422,18 @@ footer.doc-end {
   <span class="c-muted">then, optionally:</span><br>
   tag       u8     0x01 = refusal reasons<br>
   len       u8     ≤ 64, one code per record of the batch<br>
-  codes     len B  code i is record i’s outcome
+  codes     len B  code i is record i’s outcome<br>
+  <span class="c-muted">then, optionally:</span><br>
+  tag       u8     0x02 = STORE budget<br>
+  len       u8     2<br>
+  value     u16 LE records per sender per minute, as in §6.5
 </div>
+<p>
+  The budget rides the ack as well as the <code>PING</code>/<code>PONG</code>
+  block <span class="badge">additive</span>, so a publisher learns a storer’s
+  current figure from the very exchange it paces, without waiting for the next
+  ping.
+</p>
 <p>
   Acceptance is per record: the storer re-evaluates proximity and capacity.
   A count alone forced the publisher to treat “some landed” as “all landed”
@@ -1517,6 +1571,63 @@ footer.doc-end {
   record carries none, and the number a search page shows counts distinct
   publishers across the network, which no single responder can see. A constraint
   no responder could evaluate honestly is worse than none.
+</p>
+
+<h3>6.10 STORE_OFFER / STORE_OFFER_ACK</h3>
+<p>
+  <span class="badge">additive</span> On a stable overlay a storer already holds
+  nearly every record replication (§9.2) re-sends it, so sending them whole
+  spends the bytes and the storer’s two signature checks per record on copies it
+  has. A replicating storer may instead name the records first, and send only
+  the ones the storer lacks.
+</p>
+<div class="wire">
+  <div class="cap">STORE_OFFER payload</div>
+  count     u8     1 … MAX_STORE_OFFER_ENTRIES (52), then for each entry:<br>
+  key       16 B<br>
+  sig_pfx   8 B    first 8 bytes of the record’s publisher signature<br>
+  <span class="c-muted">exact framing: a length other than 1 + 24 × count refuses the frame</span>
+</div>
+<div class="wire">
+  <div class="cap">STORE_OFFER_ACK payload</div>
+  wanted    u64 LE   bit i set ⇒ send entry i<br>
+  <span class="c-muted">then, optionally:</span><br>
+  tag       u8     0x01 = STORE budget<br>
+  len       u8     2<br>
+  value     u16 LE records per sender per minute, as in §6.5
+</div>
+<p>
+  An entry is 24 bytes against the 250 to 300 a record and its signature take.
+  52 entries are what fit one unfragmented payload after the count byte (§4.5),
+  inside the 64 positions the ack’s bitmap covers. The signature prefix names
+  one copy among those a key holds, and the storer compares it against what it
+  has without hashing anything.
+</p>
+<p>
+  The storer wants an entry unless it already holds that exact copy, or is not
+  among the nodes closest to the key, in which case it would refuse the record
+  anyway. A copy it declines because it holds it is stamped as replicated, just
+  as the same copy sent whole is when it replaces the storer’s: that is what
+  keeps one holder’s round of replication from being repeated by every other
+  holder in the same interval. What the storer asks for follows in an ordinary
+  <code>STORE_BATCH</code>, paced and acked as any batch. An offer costs the
+  storer a lookup per entry and one frame signature, so it is charged to the
+  lookup budget (§12.2), not the STORE budget.
+</p>
+<p>
+  An unanswered offer sends nothing and leaves the records due, so a lost offer
+  costs one cycle, never a record. A storer that leaves offers unanswered while
+  still being heard from is sent records whole until its next
+  <code>PING</code> or <code>PONG</code> restates the capability. A signature
+  prefix cannot say which of two copies is newer, so a replicator holding an
+  older copy still sends it, and a storer holding the newer one refuses it as
+  before. Only replication is offered; a node’s republishes of its own records
+  are sent whole.
+</p>
+<p>
+  Additive and not a version bump: both types decode as <code>Unknown</code> on
+  a build that predates them, but only a peer that advertised the capability
+  tag (§6.5) is ever sent one, so no older storer is left owing a reply.
 </p>
 
 <!-- ══════════════════════════════════════════════ 7 ══════════════════════════════════════════════ -->
@@ -1851,10 +1962,24 @@ footer.doc-end {
     <tr><td>MAX_LOCAL_SEED_RESULTS</td><td>150 (half the budget)</td></tr>
     <tr><td>MAX_RESULTS_PER_NODE</td><td>75 (quarter of the budget)</td></tr>
     <tr><td>MAX_QUERY_ATTEMPTS</td><td>2</td></tr>
+    <tr><td>Query timeout (live session)</td><td>5 s</td></tr>
+    <tr><td>Stall after (per node, from its round trips)</td><td>1.5 … 5 s</td></tr>
     <tr><td>Queued-query timeout (cold handshake)</td><td>12 s</td></tr>
     <tr><td>Handshake deadline within it</td><td>6 s</td></tr>
   </tbody>
 </table>
+<p>
+  From 1.8.7 a query on a live session is also given a stall point from its
+  node’s own round trips: the smoothed mean plus four mean deviations, as TCP’s
+  retransmit timer (RFC 6298), once the node has answered three times, between
+  1.5 and 5 seconds. Past it the query gives up its concurrency slot, at most α
+  of them per search, so the walk asks another node meanwhile. It stays pending
+  until the 5-second timeout, so a late answer is still taken and measured, and
+  only that timeout fails it, spends an attempt or holds it against the node.
+  Each stall doubles the node’s stall point toward 5 seconds (Karn’s backoff)
+  and an answer resets it. This is searcher behaviour only; nothing on the wire
+  changes.
+</p>
 <p>
   The 12-second queued-query timeout covers a Noise_XX 2-RTT setup plus the
   query round trip. Charging a first-contact hop the ordinary budget failed
@@ -2051,6 +2176,13 @@ footer.doc-end {
   library is not slammed in one tick after a restart.
 </p>
 <p>
+  Records then leave in <code>STORE_BATCH</code>es per destination, drained
+  every 6 seconds and paced to each storer’s advertised STORE budget (§6.5):
+  four-fifths of it, or 96 a minute for a storer that advertises none. What a
+  destination’s pace cannot carry is held over for later drains rather than
+  sent to be refused.
+</p>
+<p>
   A keyword round that placed some of a file’s keys but lost one on every
   replica counts as published and comes back after 30 minutes, up to three
   times. After that the file waits out the 12-hour cycle, and gets no further
@@ -2097,9 +2229,17 @@ footer.doc-end {
   as <em>just</em> republished.
 </p>
 <p>
-  Each maintenance cycle logs an <code>Ember publish cycle</code> heartbeat
-  and an <code>Ember replication cycle</code> heartbeat (due, selected, queued,
-  re-armed, leftover backlog).
+  To a storer that advertised the capability, replication offers the records
+  before sending them (§6.10), and sends only what it asks for. The rest go
+  whole, as before.
+</p>
+<p>
+  The log carries three heartbeats a minute: <code>Ember DHT cycle</code> (the
+  republish schedule: records due, selected, queued, re-armed and the backlog),
+  <code>Ember publish cycle</code> (our own publishing, with replication offers
+  made and entries wanted, and unanswered batches split by kind) and
+  <code>Ember store cycle</code> (what the store holds for others, records
+  accepted and refused by reason, lookups answered and records republished).
 </p>
 
 <!-- ══════════════════════════════════════════════ 10 ══════════════════════════════════════════════ -->
@@ -2357,15 +2497,27 @@ footer.doc-end {
   <thead><tr><th>Budget</th><th>Window</th><th>Named cap</th><th>Keyed on</th></tr></thead>
   <tbody>
     <tr><td>All DHT frames</td><td>1 s</td><td>40</td><td>IP</td></tr>
-    <tr><td>FIND_NODE / FIND_VALUE / CALLBACK_REQ</td><td>10 s</td><td>60</td><td>IP (shared behind NAT)</td></tr>
-    <tr><td>STORE records</td><td>60 s</td><td>NetworkScale</td><td>Verified node ID when known</td></tr>
+    <tr><td>Lookups: FIND_NODE / FIND_VALUE / CALLBACK_REQ / BUDDY_ENDORSE_REQ / ANNOUNCE_PEER / STORE_OFFER</td><td>10 s</td><td>60</td><td>Verified node ID when known, else IP</td></tr>
+    <tr><td>STORE records</td><td>60 s</td><td>NetworkScale</td><td>Verified node ID when known, else IP</td></tr>
+    <tr><td>STORE records, all identities on one address</td><td>60 s</td><td>8 × NetworkScale (<code>MAX_STORE_IDENTITIES_PER_ADDR</code>)</td><td>IP, for verified senders</td></tr>
   </tbody>
 </table>
 <p>
-  Lookup budgets stay on the address because resolving identity for every
-  datagram would put a routing-table scan in front of the gate that exists to
-  make junk cheap to reject. STORE budgets use the verified node ID so peers
-  sharing a NAT do not throttle each other.
+  The all-frames budget stays on the address, because resolving identity for
+  every datagram would put a routing-table scan in front of the gate that exists
+  to make junk cheap to reject. The lookup and STORE budgets are keyed on the
+  frame’s verified sender id when the frame carries one, so a few peers sharing
+  a NAT do not throttle each other, and on the address otherwise. A verified
+  sender’s records are also charged to its address, whose ceiling is eight
+  identities’ worth: node ids are free, so without it one host minting
+  identities could multiply its STORE allowance without limit. Both checks must
+  pass before either is charged; a refusal by the address ceiling is counted on
+  its own (<code>ember_dht_store_addr_ceiling</code>). The lookup budget
+  covers every frame that costs a lookup’s work rather than a STORE’s:
+  <code>BUDDY_ENDORSE_REQ</code> costs a signature, <code>ANNOUNCE_PEER</code>
+  is answered with the same signed contact list as <code>FIND_NODE</code>, and
+  <code>STORE_OFFER</code> costs a store lookup per entry and a signed reply
+  with no record verified.
 </p>
 
 <h3>12.3 Anti-reflection</h3>
@@ -2560,9 +2712,10 @@ footer.doc-end {
   Everything else added since needed no bump, because each went where an
   existing decoder does not look — after the fields a payload’s parser reads at
   fixed offsets, or after a record’s length-prefixed name: query constraints and
-  keyword media, the callback and endorsement message pair, channel records, and
-  the advertised version range. A change that must alter an <em>existing</em>
-  field still has no path but a bump.
+  keyword media, the callback and endorsement message pair, channel records, the
+  advertised version range, the UDP reachability claim and store refusal reasons
+  (1.7.7), and the STORE budget and <code>STORE_OFFER</code> pair (1.8.3). A
+  change that must alter an <em>existing</em> field still has no path but a bump.
 </p>
 
 <h3>16.3 Future, non-blocking</h3>
@@ -2596,7 +2749,7 @@ footer.doc-end {
 
 <!-- ══════════════════════════════════════════════ A ══════════════════════════════════════════════ -->
 <h2 id="sec-a">Appendix A. Constant tables</h2>
-<p class="sec-lead" style="margin-top:-2mm;">Values as compiled in Ember 1.6.3. Source files in parentheses.</p>
+<p class="sec-lead" style="margin-top:-2mm;">Values as compiled in Ember 1.8.7. Source files in parentheses.</p>
 
 <h3>A.1 Overlay</h3>
 <table class="data">
@@ -2632,6 +2785,10 @@ footer.doc-end {
     <tr><td>CONTACT_WIRE_LEN_IPV4</td><td>71</td><td>dht/messages.rs</td></tr>
     <tr><td>MAX_STORE_BATCH_RECORDS</td><td>64</td><td>dht/messages.rs</td></tr>
     <tr><td>MAX_FOUND_VALUE_RECORDS</td><td>300</td><td>dht/messages.rs</td></tr>
+    <tr><td>OFFER_ENTRY_LEN</td><td>24</td><td>dht/messages.rs — key + 8-byte signature prefix</td></tr>
+    <tr><td>MAX_STORE_OFFER_ENTRIES</td><td>52</td><td>dht/messages.rs — (1253 − 1) / 24, under the 64-bit ack bitmap</td></tr>
+    <tr><td>EMBER_STORE_RECORDS_PER_PEER_PER_MIN</td><td>96</td><td>ember_publish.rs — pace for a storer advertising no budget</td></tr>
+    <tr><td>EMBER_STORE_RECORDS_PER_PEER_PER_MIN_MAX</td><td>240</td><td>ember_publish.rs — most paced to any storer, whatever it advertises</td></tr>
   </tbody>
 </table>
 
@@ -2713,7 +2870,7 @@ footer.doc-end {
 
 <footer class="doc-end">
   <p>
-    EmberDHT Protocol Specification · Wire version 4 · Ember 1.6.3 · September 2026.
+    EmberDHT Protocol Specification · Wire version 4 · Ember 1.8.7 · December 2026.
     Derived from the canonical implementation in the ember-p2p repository.
     Licensed under the GNU General Public License, version 3.
   </p>

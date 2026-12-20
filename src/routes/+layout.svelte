@@ -27,6 +27,7 @@
   import { initFriendsStore, cleanupFriendsStore } from '$lib/stores/friends';
   import { initRoomDmStore, cleanupRoomDmStore } from '$lib/stores/roomDm';
   import { initFeedsStore, cleanupFeedsStore } from '$lib/stores/feeds';
+  import { cleanupFeedLinks } from '$lib/feedLinks';
   import { chatDockOpen, closeDock, retainChatTabs } from '$lib/stores/chatTabs';
   import { initChannelsStore, cleanupChannelsStore, refreshChannels } from '$lib/stores/channels';
   import { CHANNELS_RECOVERED_EVENT } from '$lib/api/channels';
@@ -233,6 +234,7 @@
    * itself. Only where they can run, and only on screen; nothing is recorded
    * otherwise, so the offer waits for a launch where it can be seen.
    */
+  let silentUpdateOfferOnVisible: (() => void) | null = null;
   function offerSilentUpdates(): number | undefined {
     const settings = get(appSettings);
     const status = get(silentUpdate);
@@ -243,7 +245,17 @@
       return undefined;
     }
     if (document.visibilityState !== 'visible') {
-      return window.setTimeout(() => { silentUpdateOfferTimer = offerSilentUpdates(); }, SILENT_UPDATE_OFFER_DELAY_MS);
+      if (!silentUpdateOfferOnVisible) {
+        const handler = () => {
+          if (document.visibilityState !== 'visible') return;
+          document.removeEventListener('visibilitychange', handler);
+          silentUpdateOfferOnVisible = null;
+          silentUpdateOfferTimer = offerSilentUpdates();
+        };
+        silentUpdateOfferOnVisible = handler;
+        document.addEventListener('visibilitychange', handler);
+      }
+      return undefined;
     }
     addActionToast(
       'info',
@@ -953,6 +965,10 @@
       if (handoffCheckTimer !== undefined) window.clearTimeout(handoffCheckTimer);
       if (backupReminderTimer !== undefined) window.clearTimeout(backupReminderTimer);
       if (silentUpdateOfferTimer !== undefined) window.clearTimeout(silentUpdateOfferTimer);
+      if (silentUpdateOfferOnVisible) {
+        document.removeEventListener('visibilitychange', silentUpdateOfferOnVisible);
+        silentUpdateOfferOnVisible = null;
+      }
       if (unlistenUpdateCheck) unlistenUpdateCheck();
       if (unlistenUpdateResume) unlistenUpdateResume();
       if (unlistenSettingsChanged) unlistenSettingsChanged();
@@ -974,6 +990,7 @@
       cleanupChannelsStore();
       cleanupRoomDmStore();
       cleanupFeedsStore();
+      cleanupFeedLinks();
       clearAllToasts();
       clearAppSettings();
       stopToastAreaSync();

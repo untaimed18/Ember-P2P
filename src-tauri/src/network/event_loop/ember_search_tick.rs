@@ -18,6 +18,12 @@ fn search_query_expired(
                 .is_some_and(|(addr, key)| !has_live_session(&addr, &key)))
 }
 
+/// Whether `request` has outlived its node's own round-trip budget and is not
+/// yet stalled. It still has until its fixed deadline to be answered.
+fn lookup_query_due_to_stall(request: &EmberSearchRequest, now: std::time::Instant) -> bool {
+    !request.stalled && request.stall_at.is_some_and(|due| now >= due) && now < request.deadline
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn on_ember_search_tick(
     udp_socket: &Arc<UdpSocket>,
@@ -169,6 +175,33 @@ pub(in crate::network) async fn on_ember_search_tick(
         .collect();
 
     let mut touched: HashSet<u32> = HashSet::new();
+
+    // 0) Stall queries past their node's own round trips: the search asks
+    //    someone else now, and still takes this answer until the fixed
+    //    deadline, so a slow node loses nothing it would have had before. Each
+    //    stall backs the node's budget off; an answer in time resets it.
+    let stalling: Vec<u32> = state
+        .ember_dht_search_requests
+        .iter()
+        .filter(|(_, r)| lookup_query_due_to_stall(r, now))
+        .map(|(wire_id, _)| *wire_id)
+        .collect();
+    for wire_id in stalling {
+        let Some(req) = state.ember_dht_search_requests.get_mut(&wire_id) else {
+            continue;
+        };
+        req.stalled = true;
+        let (search_id, per_search_req_id, addr) = (req.search_id, req.per_search_req_id, req.sent_to);
+        state.ember_lookup_rtt.note_cut_short(addr);
+        if state
+            .ember_search
+            .get_mut(search_id)
+            .is_some_and(|search| search.mark_stalled(per_search_req_id))
+        {
+            touched.insert(search_id);
+        }
+    }
+
     for wire_id in stale {
         if let Some(req) = state.ember_dht_search_requests.remove(&wire_id) {
             let failure = match req.handshake_to {
@@ -188,13 +221,9 @@ pub(in crate::network) async fn on_ember_search_tick(
                     if verified || is_page {
                         // A retry is coming, and would otherwise queue behind the
                         // same handshake until the transport's own sweep.
-                        let waited_since = req
-                            .deadline
-                            .checked_sub(EMBER_SEARCH_QUEUED_QUERY_TIMEOUT)
-                            .unwrap_or(now);
                         state
                             .ember_transport
-                            .abandon_stalled_handshake(&addr, &key, waited_since);
+                            .abandon_stalled_handshake(&addr, &key, req.sent_at);
                     }
                     if verified {
                         ember::dht::search::QueryFailure::TimedOut
@@ -708,6 +737,8 @@ pub(in crate::network) async fn on_ember_search_tick(
                                     user_hash: src.user_hash,
                                     origin: Some(crate::types::SourceOrigin::Ember),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                         }
@@ -1224,6 +1255,9 @@ mod tests {
                 } else {
                     EMBER_SEARCH_QUERY_TIMEOUT
                 },
+            sent_at: sent,
+            stall_at: None,
+            stalled: false,
             sent_unix: 0,
             handshake_to: behind_handshake.then_some((addr, [7u8; 32])),
             handshake_deadline: behind_handshake.then(|| sent + EMBER_SEARCH_HANDSHAKE_TIMEOUT),
@@ -1258,5 +1292,28 @@ mod tests {
         let no_session = |_: &std::net::SocketAddr, _: &[u8; 32]| false;
         assert!(!search_query_expired(&live, sent + EMBER_SEARCH_QUERY_TIMEOUT - std::time::Duration::from_millis(1), no_session));
         assert!(search_query_expired(&live, sent + EMBER_SEARCH_QUERY_TIMEOUT, no_session));
+    }
+
+    /// A query past its node's own round trips is stalled once, and is not
+    /// expired by it: it keeps the fixed deadline every query used to have.
+    #[test]
+    fn a_query_past_its_nodes_round_trips_stalls_but_keeps_its_deadline() {
+        let sent = std::time::Instant::now();
+        let mut live = request(sent, false);
+        live.stall_at = Some(sent + EMBER_LOOKUP_MIN_TIMEOUT);
+        let no_session = |_: &std::net::SocketAddr, _: &[u8; 32]| false;
+
+        assert!(!lookup_query_due_to_stall(&live, sent));
+        assert!(lookup_query_due_to_stall(&live, sent + EMBER_LOOKUP_MIN_TIMEOUT));
+        assert!(
+            !search_query_expired(&live, sent + EMBER_LOOKUP_MIN_TIMEOUT, no_session),
+            "stalled, not failed"
+        );
+        live.stalled = true;
+        assert!(!lookup_query_due_to_stall(&live, sent + EMBER_LOOKUP_MIN_TIMEOUT), "only once");
+        assert!(search_query_expired(&live, sent + EMBER_SEARCH_QUERY_TIMEOUT, no_session));
+
+        let unknown_node = request(sent, false);
+        assert!(!lookup_query_due_to_stall(&unknown_node, sent + EMBER_SEARCH_HANDSHAKE_TIMEOUT));
     }
 }

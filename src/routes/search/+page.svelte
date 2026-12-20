@@ -36,6 +36,8 @@
     rescoreTabsAfterSpamUnmark,
     continuedSearchRequests,
     stoppingSearchRequests,
+    SEARCH_PREFS_KEY,
+    searchPageView,
     searchRowPatchEpoch,
     searchTabs,
     setActiveSearchTab,
@@ -72,6 +74,8 @@
   import { openWebService } from '$lib/api/settings';
   import { serviceAvailableFor } from '$lib/webServices';
   import IconX from '$lib/components/IconX.svelte';
+  import DialogIcon from '$lib/components/DialogIcon.svelte';
+  import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import { extensionFromPath, fileTypeKey } from '$lib/fileTypes';
   import { splitHighlights } from '$lib/highlight';
@@ -275,30 +279,39 @@
   let historyFetchedHashes = new Set<string>();
   let historyPendingHashes = new Set<string>();
   let historyFetchTimer: ReturnType<typeof setTimeout> | null = null;
-  // Per-hash sequence for optimistic mark/unmark so out-of-order IPC
-  // completions cannot desync the UI from the latest user action.
+  // Per-hash latest generation for optimistic mark/unmark so out-of-order IPC
+  // completions cannot desync the UI from the latest user action. Generations
+  // come from one counter for every hash, so a number is never reused: a hash
+  // evicted below and marked again cannot be handed a generation an older
+  // request still holds.
   const spamToggleGen = new Map<string, number>();
-  /** Ceiling on that sequence table. Nothing pruned it — a hash entered on the
-   *  first mark and stayed for the session — so it gets the same bound as
-   *  `SPAM_CACHE_MAX` below. Eviction is only safe because it is far above the
-   *  number of marks that can be in flight at once: the handlers read the entry
-   *  back to decide whether their IPC was superseded, and an evicted entry reads
-   *  as superseded, which would skip the revert on a failed mark. */
+  let spamGenSeq = 0;
+  /** Ceiling on that table. Nothing pruned it — a hash entered on the first
+   *  mark and stayed for the session — so it gets the same bound as
+   *  `SPAM_CACHE_MAX` below. An evicted hash was not marked since its
+   *  eviction (a mark re-inserts it), which `spamMarkStillCurrent` relies on. */
   const SPAM_TOGGLE_MAX = 500;
+
+  /** Where each bulk mark still running, or still offering its Undo, began.
+   *  Entries claimed since then are kept past the ceiling: evicting one would
+   *  forget that a row was changed by hand, and the batch would override it. */
+  const spamGenProtected = new Set<{ from: number }>();
 
   /** Claim the next generation for a hash, evicting the least-recently-marked
    *  hashes once the table is over budget. */
   function nextSpamToggleGen(hash: string): number {
-    const gen = (spamToggleGen.get(hash) ?? 0) + 1;
+    const gen = ++spamGenSeq;
     // Re-inserted rather than overwritten so the hash moves to the back of the
     // insertion order eviction reads from, which keeps the entry a request is
-    // waiting on out of reach of it.
+    // waiting on out of reach of it. Insertion order is generation order.
     spamToggleGen.delete(hash);
     spamToggleGen.set(hash, gen);
+    let floor = Infinity;
+    for (const p of spamGenProtected) floor = Math.min(floor, p.from);
     while (spamToggleGen.size > SPAM_TOGGLE_MAX) {
-      const oldest = spamToggleGen.keys().next().value;
-      if (oldest === undefined) break;
-      spamToggleGen.delete(oldest);
+      const oldest = spamToggleGen.entries().next().value;
+      if (oldest === undefined || oldest[1] > floor) break;
+      spamToggleGen.delete(oldest[0]);
     }
     return gen;
   }
@@ -1051,7 +1064,17 @@
 
   onDestroy(() => {
     destroyed = true;
-    if (filterDebounceTimer) { clearTimeout(filterDebounceTimer); filterDebounceTimer = null; }
+    if (filterDebounceTimer) {
+      clearTimeout(filterDebounceTimer);
+      filterDebounceTimer = null;
+      filterText = filterTextInput;
+      if (prefsRestored) persistPrefs();
+    }
+    // For coming back; see `searchPageView`.
+    searchPageView.tabId = get(activeSearchTabId);
+    searchPageView.barQuery = barQuery;
+    searchPageView.filterText = filterText;
+    searchPageView.checked = [...checkedKeys];
     if (historyFetchTimer) { clearTimeout(historyFetchTimer); historyFetchTimer = null; }
     if (resultsSyncTimer !== null) { clearTimeout(resultsSyncTimer); resultsSyncTimer = null; }
     // Leave searchTimeouts alone: tabs/`isSearching` persist in the layout-
@@ -1072,6 +1095,7 @@
   function onFilterTextInput() {
     if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
     filterDebounceTimer = setTimeout(() => {
+      filterDebounceTimer = null;
       if (destroyed) return;
       filterText = filterTextInput;
     }, 400);
@@ -1080,7 +1104,10 @@
   function clearFilterText() {
     filterTextInput = '';
     filterText = '';
-    if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
+    if (filterDebounceTimer) {
+      clearTimeout(filterDebounceTimer);
+      filterDebounceTimer = null;
+    }
   }
 
   /** Format a media length (seconds) as H:MM:SS or M:SS, eMule-style. */
@@ -1256,7 +1283,7 @@
   // ---- Persistence: filters, sort, advanced open state, search method/type ----
   // Stored under a versioned key so a future shape change can be migrated or
   // discarded safely by bumping the suffix.
-  const PREFS_KEY = 'search-prefs-v1';
+  const PREFS_KEY = SEARCH_PREFS_KEY;
   const VALID_FILTER_COLUMNS = new Set<FilterColumn>([
     'name', 'size', 'type', 'sources', 'origin', 'hash', 'all',
   ]);
@@ -1266,6 +1293,8 @@
   ]);
   const VALID_SIZE_UNITS = new Set<number>(SIZE_UNITS.map((u) => u.value));
   const VALID_FILE_TYPES = new Set<string>(FILE_TYPES.map((t) => t.value));
+  /** The longest text filter kept across a restart. */
+  const MAX_SEARCH_FILTER_TEXT = 500;
   // Must be reactive: the persistence $effect below early-returns on this, and
   // a plain `let` would leave that run with zero tracked dependencies, so the
   // effect would never fire again and preferences would never be written.
@@ -1327,6 +1356,14 @@
         }
         columnVis = next;
       }
+      if (
+        typeof p.filterText === 'string'
+        && p.filterText.length <= MAX_SEARCH_FILTER_TEXT
+        && get(appSettings)?.save_search_history !== false
+      ) {
+        filterTextInput = p.filterText;
+        filterText = p.filterText;
+      }
       if (typeof p.hideSpam === 'boolean') hideSpam = p.hideSpam;
       if (typeof p.hideOwned === 'boolean') hideOwned = p.hideOwned;
       if (typeof p.showAdvancedFilters === 'boolean') showAdvancedFilters = p.showAdvancedFilters;
@@ -1355,6 +1392,9 @@
         filterMaxUnit,
         filterMinSources,
         filterMinComplete,
+        // What was being looked for, so kept on disk (and in backups) only
+        // while search history is.
+        filterText: ($appSettings?.save_search_history ?? true) ? filterText.slice(0, MAX_SEARCH_FILTER_TEXT) : '',
         columnVis,
         columnVisRev: COLUMN_VIS_REV,
         hideSpam,
@@ -1373,7 +1413,7 @@
     void chosenSearchMethod; void searchFileType;
     void filterType; void filterColumn; void filterExtension;
     void filterMinSize; void filterMaxSize; void filterMinUnit; void filterMaxUnit;
-    void filterMinSources; void filterMinComplete; void columnVis;
+    void filterMinSources; void filterMinComplete; void filterText; void $appSettings?.save_search_history; void columnVis;
     void hideSpam; void hideOwned; void showAdvancedFilters;
     void sortField; void sortDir;
     persistPrefs();
@@ -1615,8 +1655,22 @@
   // search parameters over them threw away every filter edited since.
   loadPersistedPrefs();
   {
-    const restoredTab = get(searchTabs).find((t) => t.id === get(activeSearchTabId));
+    const activeId = get(activeSearchTabId);
+    const restoredTab = get(searchTabs).find((t) => t.id === activeId);
     if (restoredTab) barQuery = restoredTab.query;
+    // Back from another page: the view as it was left. The text filter is a
+    // lens over every tab; the rest belongs to the tab it was left on.
+    const view = searchPageView;
+    if (view.filterText !== null) {
+      filterTextInput = view.filterText;
+      filterText = view.filterText;
+    }
+    // Not the open details dialog: it loads its notes as it opens, and put
+    // back without them it would claim the file has none.
+    if (restoredTab && view.tabId === activeId) {
+      if (view.barQuery !== null) barQuery = view.barQuery;
+      checkedKeys = new Set(view.checked);
+    }
   }
   prefsRestored = true;
 
@@ -1630,7 +1684,8 @@
     // an element that is about to move. `focusInput` selects as well as
     // focuses, so a query restored from a previous session is replaced by
     // typing rather than appended to.
-    const focusFrame = requestAnimationFrame(() => searchBar?.focusInput());
+    const focusFrame = requestAnimationFrame(() => searchBar?.focusInput({ showRecent: false }));
+    restoreTabScroll(get(activeSearchTabId));
     getSettings()
       .then((s) => {
         searchTimeoutSecs = s.search_timeout_secs;
@@ -1691,8 +1746,15 @@
       document.addEventListener('visibilitychange', emberDiagOnVisible);
     }
     refreshEmber();
-    emberPoll = setInterval(refreshEmber, 3000);
-    joinPoll = setInterval(() => recomputeEmberJoinState(), 1000);
+    // Already mirrored in `$networkStats` every 3 s; keep a lighter fallback
+    // cadence here for `emberDiagnosticsStale`, and run `joinPoll` only while
+    // visible and still waiting to join.
+    emberPoll = setInterval(refreshEmber, 10_000);
+    joinPoll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (emberContacts > 0 || emberJoinTimedOut) return;
+      recomputeEmberJoinState();
+    }, 1000);
 
     let unlistenHistory: (() => void) | undefined;
     let unlistenHistoryRemoved: (() => void) | undefined;
@@ -1848,23 +1910,47 @@
   let dlMapTimer: ReturnType<typeof setTimeout> | null = null;
   const DL_MAP_MIN_INTERVAL_MS = 400;
 
+  function downloadsByHashChanged(
+    prev: Map<string, Transfer>,
+    next: Map<string, Transfer>,
+  ): boolean {
+    if (prev.size !== next.size) return true;
+    for (const [k, b] of next) {
+      const a = prev.get(k);
+      if (!a || a.id !== b.id || a.status !== b.status || Math.floor(a.progress) !== Math.floor(b.progress)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   $effect(() => {
     void $transfers; // track the store
     const now = Date.now();
     const elapsed = now - dlMapLastBuilt;
     if (elapsed >= DL_MAP_MIN_INTERVAL_MS) {
       dlMapLastBuilt = now;
-      downloadsByHash = buildDownloadsByHash($transfers);
+      const next = buildDownloadsByHash($transfers);
+      if (downloadsByHashChanged(untrack(() => downloadsByHash), next)) {
+        downloadsByHash = next;
+      }
     } else if (dlMapTimer === null) {
       dlMapTimer = setTimeout(() => {
         dlMapTimer = null;
         dlMapLastBuilt = Date.now();
-        downloadsByHash = buildDownloadsByHash(get(transfers));
+        const next = buildDownloadsByHash(get(transfers));
+        if (downloadsByHashChanged(downloadsByHash, next)) {
+          downloadsByHash = next;
+        }
       }, DL_MAP_MIN_INTERVAL_MS - elapsed);
     }
   });
 
   onDestroy(() => {
+    if (firstSeenTimer !== null) {
+      clearTimeout(firstSeenTimer);
+      firstSeenTimer = null;
+    }
     if (dlMapTimer !== null) {
       clearTimeout(dlMapTimer);
       dlMapTimer = null;
@@ -2649,8 +2735,9 @@
     setActiveSearchTab(tabId);
     stagedExtension = '';
     // The scroller is shared by every tab; left where it was, a long tab
-    // opened at the previous one's offset, thousands of rows in.
-    if (resultsScrollEl) resultsScrollEl.scrollTop = 0;
+    // opened at the previous one's offset, thousands of rows in. Each tab
+    // opens where it was last scrolled to instead.
+    restoreTabScroll(tabId);
     const t = get(searchTabs).find((x) => x.id === tabId);
     if (t) {
       barQuery = t.query;
@@ -2778,6 +2865,7 @@
     clearSearchTimeoutForRequest(tab.requestId);
     const wasActive = get(activeSearchTabId) === tab.id;
     closeSearchTab(tab.id);
+    searchPageView.scrollByTab.delete(tab.id);
     // Its × went with it.
     refocusIfLost(() => {
       const id = get(activeSearchTabId);
@@ -2797,7 +2885,7 @@
     spamExplainError = null;
     clearChecked();
     closeContextMenu();
-    if (resultsScrollEl) resultsScrollEl.scrollTop = 0;
+    restoreTabScroll(get(activeSearchTabId));
     const next = get(activeSearchTabId);
     if (next) {
       const nt = get(searchTabs).find((x) => x.id === next);
@@ -3507,6 +3595,29 @@
     // Fixed to the viewport, the tooltip would stay put while its row moved.
     if (spamTooltipKey !== null) closeSpamTooltip();
     scheduleRowWindowUpdate();
+    const tabId = get(activeSearchTabId);
+    if (tabId && resultsScrollEl) searchPageView.scrollByTab.set(tabId, resultsScrollEl.scrollTop);
+  }
+
+  /**
+   * Put the results back where `tabId` was scrolled to, or at the top. The
+   * rows arrive a frame or two after the tab does, so a position past the end
+   * of what is laid out so far is tried again until it fits or the list has
+   * settled.
+   */
+  function restoreTabScroll(tabId: string | null) {
+    if (!resultsScrollEl) return;
+    const target = tabId ? (searchPageView.scrollByTab.get(tabId) ?? 0) : 0;
+    resultsScrollEl.scrollTop = target;
+    if (target === 0) return;
+    let tries = 0;
+    const retry = () => {
+      if (destroyed || !resultsScrollEl || get(activeSearchTabId) !== tabId) return;
+      if (Math.abs(resultsScrollEl.scrollTop - target) <= 1 || tries++ >= 20) return;
+      resultsScrollEl.scrollTop = target;
+      requestAnimationFrame(retry);
+    };
+    requestAnimationFrame(retry);
   }
 
   let publishingNote = $state(false);
@@ -3869,6 +3980,23 @@
     return undefined;
   }
 
+  /** Tell the backend `result` is spam, with everything the row can teach it. */
+  function sendSpamMark(result: SearchResult, query = currentSearchQuery()): Promise<PriorSpamVerdict> {
+    return markSpam(
+      result.file.hash,
+      // Raw wire name: the stored spam entry is matched against names peers
+      // send, which never arrive pre-cleaned.
+      result.file.name,
+      result.file.size,
+      result.source_addresses,
+      query,
+      // Only a UDP reply names the server that chose to return this row;
+      // a TCP one carries the connected server whatever it sent.
+      (result.result_origin ?? '').includes('UDP') ? result.origin_server_ip : null,
+      result.result_origin,
+    );
+  }
+
   async function handleMarkSpam(result: SearchResult) {
     const hash = result.file.hash;
     // The menu items are disabled for these; this is the guard behind them.
@@ -3878,6 +4006,7 @@
     // `pSpamFile->GetSearchID()`, not whatever search is on screen when the
     // call comes back.
     const markedTabId = activeTab?.id ?? null;
+    const markedQuery = currentSearchQuery();
     // Close the menu first so the dismiss paints before filter/sort work.
     // Persist in the background; waiting on IPC (incl. disk) used to freeze the UI.
     contextMenu = null;
@@ -3891,19 +4020,7 @@
     const undoPatch = patchSpamFlagByHash(hash, true, spamThreshold, [m.search_spam_reason_manual_spam()]);
     clearSpamExplainForResult(result);
     try {
-      const prior = await markSpam(
-        hash,
-        // Raw wire name: the stored spam entry is matched against names peers
-        // send, which never arrive pre-cleaned.
-        result.file.name,
-        result.file.size,
-        result.source_addresses,
-        currentSearchQuery(),
-        // Only a UDP reply names the server that chose to return this row;
-        // a TCP one carries the connected server whatever it sent.
-        (result.result_origin ?? '').includes('UDP') ? result.origin_server_ip : null,
-        result.result_origin,
-      );
+      const prior = await sendSpamMark(result, markedQuery);
       // A newer mark/unmark superseded this request — leave its optimistic state.
       if (spamToggleGen.get(hash) !== gen) return;
       // What the mark was *for*: the backend has just learned this filename,
@@ -3955,7 +4072,7 @@
         run: () => {
           stopWatching();
           // Marked or unmarked again since: that choice stands.
-          if (spamToggleGen.get(hash) !== gen) return;
+          if (!spamMarkStillCurrent(hash, gen)) return;
           void undoSpamMark(hash, prior, undoPatch);
         },
       },
@@ -3986,6 +4103,179 @@
         addToast('error', m.search_failed_undo_spam());
       }
     }
+  }
+
+  /** Bulk marks and bulk undos still running; the bulk action waits for all. */
+  let bulkSpamRuns = $state(0);
+  let bulkSpamPending = $derived(bulkSpamRuns > 0);
+
+  /** Whether `gen` is still the latest mark or unmark of `hash`. An entry the
+   *  table evicted was not touched since (a newer choice re-inserts it, and
+   *  `spamGenProtected` keeps it while a batch could act on the row), so a
+   *  batch longer than the table still owns the rows it marked first. */
+  function spamMarkStillCurrent(hash: string, gen: number): boolean {
+    return (spamToggleGen.get(hash) ?? gen) === gen;
+  }
+
+  /**
+   * Mark every ticked row as spam: eMule's MP_MARKASSPAM works on the whole
+   * selection. Each file once, learned in list order, then one re-score and
+   * one toast whose Undo takes back the lot.
+   */
+  async function markCheckedSpam() {
+    if (bulkSpamPending || checkedKeys.size === 0) return;
+    const tabId = activeTab?.id ?? null;
+    const batchQuery = currentSearchQuery();
+    const targets = filteredResults.filter((r) => checkedKeys.has(resultKey(r)) && !spamMarkBlockedReason(r));
+    const byHash = new Map<string, SearchResult>();
+    for (const r of targets) if (!byHash.has(r.file.hash)) byHash.set(r.file.hash, r);
+    contextMenu = null;
+    if (byHash.size === 0) {
+      addToast('warning', m.search_spam_requires_hash());
+      return;
+    }
+    // Generations past this were claimed after the batch started.
+    const batchStart = spamGenSeq;
+    const guard = { from: batchStart };
+    spamGenProtected.add(guard);
+    bulkSpamRuns++;
+    const done: { hash: string; gen: number; prior: PriorSpamVerdict; undoPatch: () => void }[] = [];
+    let failed = 0;
+    let cleanBefore = new Set<string>();
+    try {
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      cleanBefore = new Set(
+        ($searchTabs.find((t) => t.id === tabId)?.results ?? [])
+          .filter((r) => !r.is_spam && !byHash.has(r.file.hash))
+          .map(resultKey),
+      );
+      // One at a time: each mark learns from the ones before it, and the
+      // backend takes them one by one under its lock anyway. Each row is
+      // claimed only as its turn comes, so a selection larger than the
+      // generation table does not evict its own claims before they are used.
+      for (const result of byHash.values()) {
+        const hash = result.file.hash;
+        // Marked or unmarked by hand while the batch ran: that choice stands.
+        if ((spamToggleGen.get(hash) ?? 0) > batchStart) continue;
+        const gen = nextSpamToggleGen(hash);
+        const undoPatch = patchSpamFlagByHash(hash, true, spamThreshold, [m.search_spam_reason_manual_spam()]);
+        clearSpamExplainForResult(result);
+        try {
+          const prior = await sendSpamMark(result, batchQuery);
+          if (spamMarkStillCurrent(hash, gen)) done.push({ hash, gen, prior, undoPatch });
+        } catch (e) {
+          console.error('Failed to mark spam:', e);
+          if (spamMarkStillCurrent(hash, gen)) {
+            undoPatch();
+            failed++;
+          }
+        }
+      }
+    } finally {
+      bulkSpamRuns--;
+    }
+    if (done.length > 0) {
+      if (tabId) rescoreTabAfterSpamMark(tabId, 'spam');
+      // From the rows as they were ticked: once marked, hidden ones are gone
+      // from the filtered list.
+      const marked = new Set(done.map((d) => d.hash));
+      const markedKeys = new Set(targets.filter((r) => marked.has(r.file.hash)).map(resultKey));
+      checkedKeys = new Set([...checkedKeys].filter((key) => !markedKeys.has(key)));
+      if (destroyed && searchPageView.tabId === tabId) {
+        searchPageView.checked = searchPageView.checked.filter((key) => !markedKeys.has(key));
+      }
+      announceBulkSpamMark(done, tabId, cleanBefore, guard);
+    } else {
+      spamGenProtected.delete(guard);
+    }
+    if (failed > 0) addToast('error', m.search_failed_mark_spam_some({ count: formatNumber(failed) }));
+  }
+
+  /** `undoSpamMark` for a batch: one at a time, as the marks went, then one
+   *  re-score and at most one error. */
+  async function undoBulkSpamMarks(
+    marks: { hash: string; gen: number; prior: PriorSpamVerdict; undoPatch: () => void }[],
+    guard: { from: number },
+  ) {
+    bulkSpamRuns++;
+    let failed = 0;
+    try {
+      for (const mark of [...marks].reverse()) {
+        // Marked or unmarked again before the undo reached it: that choice stands.
+        if (!spamMarkStillCurrent(mark.hash, mark.gen)) continue;
+        const gen = nextSpamToggleGen(mark.hash);
+        mark.undoPatch();
+        try {
+          await undoMarkSpam(mark.hash, mark.prior);
+        } catch (e) {
+          console.error('Failed to undo spam mark:', e);
+          if (spamMarkStillCurrent(mark.hash, gen)) {
+            patchSpamFlagByHash(mark.hash, true, spamThreshold, [m.search_spam_reason_manual_spam()]);
+            failed++;
+          }
+        }
+      }
+    } finally {
+      bulkSpamRuns--;
+      spamGenProtected.delete(guard);
+    }
+    rescoreTabsAfterSpamUnmark();
+    if (failed > 0) addToast('error', m.search_failed_undo_spam());
+  }
+
+  /** The bulk counterpart of `announceSpamMark`: one toast for the batch. */
+  function announceBulkSpamMark(
+    done: { hash: string; gen: number; prior: PriorSpamVerdict; undoPatch: () => void }[],
+    tabId: string | null,
+    cleanBefore: Set<string>,
+    guard: { from: number },
+  ) {
+    const count = done.length;
+    const markedText = plural(count, {
+      one: () => m.search_marked_spam_bulk_one({ count: formatNumber(count) }),
+      oneShowsCount: true,
+      other: () => m.search_marked_spam_bulk_other({ count: formatNumber(count) }),
+    });
+    const message = (hidden: number) => hidden === 0 || !hidingSpam
+      ? markedText
+      : `${markedText} · ${plural(hidden, {
+        one: () => m.search_spam_more_hidden_one({ count: formatNumber(hidden) }),
+        oneShowsCount: true,
+        other: () => m.search_spam_more_hidden_other({ count: formatNumber(hidden) }),
+      })}`;
+    const undoable = done.filter((d) => d.prior !== 'spam');
+    if (undoable.length === 0) {
+      spamGenProtected.delete(guard);
+      addToast('info', message(0));
+      return;
+    }
+    let shown = 0;
+    let stopWatching = () => {};
+    const id = addActionToast(
+      'info',
+      message(0),
+      {
+        label: m.common_undo(),
+        undo: true,
+        run: () => {
+          stopWatching();
+          void undoBulkSpamMarks(undoable, guard);
+        },
+      },
+      () => {
+        stopWatching();
+        spamGenProtected.delete(guard);
+      },
+    );
+    stopWatching = searchTabs.subscribe((tabs) => {
+      const tab = tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+      let hidden = 0;
+      for (const r of tab.results) if (r.is_spam && cleanBefore.has(resultKey(r))) hidden++;
+      if (hidden === shown) return;
+      shown = hidden;
+      setToastMessage(id, message(hidden));
+    });
   }
 
   async function handleMarkNotSpam(result: SearchResult) {
@@ -4616,7 +4906,12 @@
       // What failed stays ticked, ready for another go. A row ticked while
       // the batch ran was not part of it and keeps its tick.
       const handled = new Set(toDownload.map(resultKey).filter((k) => !failedKeys.has(k)));
-      if (handled.size > 0) checkedKeys = new Set([...checkedKeys].filter((k) => !handled.has(k)));
+      if (handled.size > 0) {
+        checkedKeys = new Set([...checkedKeys].filter((k) => !handled.has(k)));
+        if (destroyed) {
+          searchPageView.checked = searchPageView.checked.filter((k) => !handled.has(k));
+        }
+      }
     }
 
     const parts: string[] = [];
@@ -4850,7 +5145,10 @@
 }} />
 
 <div class="page-header">
-  <h2>{m.search_title()}</h2>
+  <div>
+    <h2>{m.search_title()}</h2>
+    <p class="page-subtitle">{m.search_page_subtitle()}</p>
+  </div>
 </div>
 
 <div class="search-area">
@@ -4931,7 +5229,7 @@
            with somewhere left to ask; see `can_search_more`. -->
       <button
         type="button"
-        class="ghost search-more-btn"
+        class="secondary search-more-btn"
         onclick={() => void continueSearch()}
         disabled={searchMoreBusy}
         title={m.search_more_title()}
@@ -5058,6 +5356,10 @@
           </button>
         {/if}
       </div>
+      <!-- Floats over what is below rather than taking a line: shown on focus
+           and gone on blur, a line in the flow moved the results under the
+           pointer as it went to click one. -->
+      <p id="filter-text-help" class="filter-help" hidden={!filterTextFocused}>{filterHelpParts[0]}<code>-</code>{filterHelpParts[1]}</p>
     </div>
 
     <div class="filter-group">
@@ -5070,67 +5372,76 @@
       <span id="filter-type-hint" class="sr-only">{m.search_filter_by_filetype()}</span>
     </div>
 
-    <button class="ghost advanced-toggle" aria-expanded={showAdvancedFilters} aria-controls={showAdvancedFilters ? 'search-advanced-filters' : undefined} onclick={() => (showAdvancedFilters = !showAdvancedFilters)}>
+    <button class="secondary advanced-toggle" aria-expanded={showAdvancedFilters} aria-controls={showAdvancedFilters ? 'search-advanced-filters' : undefined} onclick={() => (showAdvancedFilters = !showAdvancedFilters)}>
       {showAdvancedFilters ? m.search_hide_advanced() : (advancedFilterCount > 0 ? m.search_advanced_filters_count({ count: formatNumber(advancedFilterCount) }) : m.search_advanced_filters())}
     </button>
 
     {#if hasActiveFilters}
-      <button class="ghost clear-filters" onclick={clearFilters}>{m.common_clear_filters()}</button>
+      <button class="secondary clear-filters" onclick={clearFilters}>{m.common_clear_filters()}</button>
     {/if}
+
+    <div class="spam-controls">
+      <label class="filter-toggle">
+        <input
+          type="checkbox"
+          checked={hidingSpam}
+          onchange={(e) => {
+            hideSpam = e.currentTarget.checked;
+            spamRevealedTabId = null;
+          }}
+        />
+        <span>{m.search_hide_spam()}</span>
+        {#if spamHiddenCount > 0}
+          <span class="filter-count">({formatNumber(spamHiddenCount)})</span>
+        {/if}
+        <span class="filter-help-wrap">
+          <button
+            type="button"
+            class="filter-help-icon"
+            aria-label={m.search_explain_spam_hiding()}
+            aria-describedby="spam-hiding-help"
+            onmouseenter={() => (showSpamHelp = true)}
+            onmouseleave={() => (showSpamHelp = false)}
+            onfocus={() => (showSpamHelp = true)}
+            onblur={() => (showSpamHelp = false)}
+            onclick={() => (showSpamHelp = true)}
+          >
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.25"/>
+              <path d="M6.25 6.25c0-1 .75-1.75 1.75-1.75s1.75.75 1.75 1.75c0 1-1.75 1.25-1.75 2.75"/>
+              <circle cx="8" cy="11.5" r="0.55" fill="currentColor" stroke="none"/>
+            </svg>
+          </button>
+          <!-- Kept in the page while hidden so the button's description
+               is there before it is opened. -->
+          <div id="spam-hiding-help" class="filter-help-popover" role="tooltip" hidden={!showSpamHelp}>
+            {#if hidingSpam && spamHiddenCount > 0}
+              {plural(spamHiddenCount, {
+                one: () => m.search_spam_hidden_count_one({ count: formatNumber(spamHiddenCount) }),
+                oneShowsCount: true,
+                other: () => m.search_spam_hidden_count({ count: formatNumber(spamHiddenCount) }),
+              })}
+            {:else}
+              {m.search_spam_hidden_none()}
+            {/if}
+            <br />
+            {#each spamHelpParts as part, partIdx (partIdx)}{#if part.mark}<strong>{part.text}</strong>{:else}{part.text}{/if}{/each}
+          </div>
+        </span>
+      </label>
+      <button type="button" class="secondary spam-data-btn" title={m.settings_spam_db_label()} onclick={() => (spamDataOpen = true)}>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4Z"/>
+          <path d="M5.75 8.25 7.25 9.75l3-3.25"/>
+        </svg>
+        {m.settings_spam_data_view()}
+      </button>
+    </div>
   </div>
 
   {#if showAdvancedFilters}
     <div class="filter-advanced-row" id="search-advanced-filters" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
       <div class="filter-toggles" role="group" aria-label={m.search_visibility_filters_aria()}>
-        <label class="filter-toggle">
-          <input
-            type="checkbox"
-            checked={hidingSpam}
-            onchange={(e) => {
-              hideSpam = e.currentTarget.checked;
-              spamRevealedTabId = null;
-            }}
-          />
-          <span>{m.search_hide_spam()}</span>
-          {#if spamHiddenCount > 0}
-            <span class="filter-count">({formatNumber(spamHiddenCount)})</span>
-          {/if}
-          <span class="filter-help-wrap">
-            <button
-              type="button"
-              class="filter-help-icon"
-              aria-label={m.search_explain_spam_hiding()}
-              aria-describedby="spam-hiding-help"
-              onmouseenter={() => (showSpamHelp = true)}
-              onmouseleave={() => (showSpamHelp = false)}
-              onfocus={() => (showSpamHelp = true)}
-              onblur={() => (showSpamHelp = false)}
-              onclick={() => (showSpamHelp = true)}
-            >
-              <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="8" cy="8" r="6.25"/>
-                <path d="M6.25 6.25c0-1 .75-1.75 1.75-1.75s1.75.75 1.75 1.75c0 1-1.75 1.25-1.75 2.75"/>
-                <circle cx="8" cy="11.5" r="0.55" fill="currentColor" stroke="none"/>
-              </svg>
-            </button>
-            <!-- Kept in the page while hidden so the button's description
-                 is there before it is opened. -->
-            <div id="spam-hiding-help" class="filter-help-popover" role="tooltip" hidden={!showSpamHelp}>
-              {#if hidingSpam && spamHiddenCount > 0}
-                {plural(spamHiddenCount, {
-                  one: () => m.search_spam_hidden_count_one({ count: formatNumber(spamHiddenCount) }),
-                  oneShowsCount: true,
-                  other: () => m.search_spam_hidden_count({ count: formatNumber(spamHiddenCount) }),
-                })}
-              {:else}
-                {m.search_spam_hidden_none()}
-              {/if}
-              <br />
-              {#each spamHelpParts as part, partIdx (partIdx)}{#if part.mark}<strong>{part.text}</strong>{:else}{part.text}{/if}{/each}
-            </div>
-          </span>
-        </label>
-        <button type="button" class="filter-link" onclick={() => (spamDataOpen = true)}>{m.settings_spam_data_view()}</button>
         <label class="filter-toggle" title={m.search_hide_owned_title()}>
           <input type="checkbox" bind:checked={hideOwned} />
           <span>{m.search_hide_owned()}</span>
@@ -5241,7 +5552,6 @@
     {/if}
   {/if}
 
-  <p id="filter-text-help" class="filter-help" hidden={!filterTextFocused}>{filterHelpParts[0]}<code>-</code>{filterHelpParts[1]}</p>
 </div>
 
 <div class="page-content results-scroll" bind:this={resultsScrollEl} use:passiveScroll={onResultsScroll}>
@@ -5435,25 +5745,26 @@
           </div>
         </details>
         <button
-          class="ghost copy-links-btn"
+          class="secondary copy-links-btn"
           disabled={copyingLinks !== null || filteredResults.length === 0}
           aria-busy={copyingLinks === 'all'}
           title={m.search_copy_all_links_title()}
           onclick={requestCopyAllLinks}
         >{copyingLinks === 'all' ? m.library_copying() : m.search_copy_all_links()}</button>
-        <button class="ghost clear-results-btn" onclick={requestClearResults}>{m.search_clear_results()}</button>
+        <button class="secondary clear-results-btn" onclick={requestClearResults}>{m.search_clear_results()}</button>
       </div>
     </div>
     {#if checkedCount > 0}
-      <div class="bulk-actions" role="toolbar" aria-label={m.search_bulk_actions_aria()}>
+      <div class="bulk-actions" role="toolbar" aria-label={m.search_bulk_actions_aria()} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
         <span class="bulk-count">{m.search_bulk_selected({ count: formatNumber(checkedCount) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
         <button class="bulk-download-btn" onclick={() => downloadChecked()} disabled={bulkDownloadPending}>
           {bulkDownloadPending ? m.search_downloading_ellipsis() : plural(checkedCount, { one: () => m.search_bulk_download_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_download_other({ count: formatNumber(checkedCount) }) })}
         </button>
-        <button class="ghost bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
+        <button class="secondary bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
           {copyingLinks === 'checked' ? m.library_copying() : plural(checkedCount, { one: m.search_bulk_copy_link_one, other: () => m.search_bulk_copy_links_other({ count: formatNumber(checkedCount) }) })}
         </button>
-        <button class="ghost bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
+        <button class="secondary bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
+        <button class="secondary bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
         {#if bulkDownloadMessage}
           <span class={bulkDownloadHasFailures ? 'error-msg' : 'success-msg'}>{bulkDownloadMessage}</span>
         {/if}
@@ -6008,6 +6319,14 @@
             onclick={() => { if (contextMenu) handleMarkSpam(contextMenu.result); }}
           >{m.search_mark_spam()}</button>
         {/if}
+        {#if checkedCount > 1}
+          <button
+            class="ctx-item"
+            role="menuitem"
+            disabled={bulkSpamPending}
+            onclick={() => void markCheckedSpam()}
+          >{m.search_ctx_mark_selected_spam({ count: formatNumber(checkedCount) })}</button>
+        {/if}
         {#if downloadHistoryMap[contextMenu.result.file.hash]}
           <div class="ctx-sep" role="separator"></div>
           <button
@@ -6045,8 +6364,17 @@
           bind:this={detailsModalEl}
           transition:scale={{ start: 0.96, opacity: 0, duration: prefersReducedMotion.current ? 0 : 200 }}
         >
-        <div class="modal-header">
-          <span id="file-details-title" class="modal-title">{m.search_file_details()}</span>
+        <div class="modal-header dlg-header">
+          <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="file" size={18} /></span>
+          <div class="dlg-heading">
+            <span id="file-details-title" class="dlg-title">{m.search_file_details()}</span>
+            <span class="dlg-subtitle">
+              <span>{formatSize(selectedResult.file.size)}</span>
+              {#if selectedSpam?.is_spam}
+                <span class="dlg-chip danger">{m.search_spam_flagged({ profile: spamProfileText(selectedSpam.profile) })}</span>
+              {/if}
+            </span>
+          </div>
           <button type="button" class="icon-close" bind:this={detailsCloseBtn} title={m.search_close_details_aria()} aria-label={m.search_close_details_aria()} onclick={closeFileDetails}>
             <IconX size={15} />
           </button>
@@ -6149,7 +6477,7 @@
           </div>
           {#if selectedDlTransfer}
             <div class="detail-section">
-              <h4>{m.search_download_status()}</h4>
+              <DialogCardTitle icon="download" tag="h4">{m.search_download_status()}</DialogCardTitle>
               <dl class="detail-grid">
                 <dt>{m.search_status_label()}</dt>
                 <dd><span class="badge {dlBadgeClass(selectedDlTransfer)}">{dlBadgeLabel(selectedDlTransfer)}</span></dd>
@@ -6178,7 +6506,7 @@
             </div>
           {/if}
 
-          <h4>{m.search_notes_comments()}</h4>
+          <DialogCardTitle icon="chat" tag="h4">{m.search_notes_comments()}</DialogCardTitle>
           {#if loadingNotes}
             <p class="hint">{m.search_loading_notes()}</p>
           {:else if notesError}
@@ -6203,7 +6531,7 @@
           {/if}
           
           <div class="publish-note">
-            <h4>{m.search_add_note()}</h4>
+            <DialogCardTitle icon="note" tag="h4">{m.search_add_note()}</DialogCardTitle>
             <div class="note-form">
               <label for="note-rating">{m.search_rating_label()}</label>
               <select id="note-rating" bind:value={noteRating}>
@@ -6213,7 +6541,10 @@
                 {/each}
               </select>
               <label for="note-comment">{m.search_comment_label()}</label>
-              <input id="note-comment" type="text" maxlength="128" bind:value={noteComment} placeholder={m.search_comment_placeholder()} />
+              <span class="note-comment-field">
+                <input id="note-comment" type="text" maxlength="128" bind:value={noteComment} placeholder={m.search_comment_placeholder()} />
+                <span class="dlg-count" aria-hidden="true">{[...noteComment].length}/128</span>
+              </span>
               <button onclick={handlePublishNote} disabled={publishingNote || !selectedResult.file.hash}>{publishingNote ? m.search_publishing() : m.search_publish_note()}</button>
               {#if publishMessage}
                 <span class={publishSuccess ? 'success-msg' : 'error-msg'}>{publishMessage}</span>
@@ -6371,12 +6702,12 @@
     display: flex;
     align-items: stretch;
     max-width: min(240px, 100%);
-    border: 1px solid var(--border);
+    border: 1px solid var(--raised-border);
     border-radius: var(--radius-lg);
     background: var(--bg-surface);
     overflow: hidden;
     flex-shrink: 0;
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--raised-shadow);
     transition: transform var(--transition-fast) ease, box-shadow var(--transition-normal) ease, border-color var(--transition-normal) ease, background-color var(--transition-normal) ease;
   }
 
@@ -6550,6 +6881,7 @@
   }
 
   .filter-text-group {
+    position: relative;
     min-width: 260px;
     max-width: 620px;
     flex: 1 1 360px;
@@ -6672,10 +7004,36 @@
     padding: 6px 12px;
   }
 
+  .spam-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-inline-start: auto;
+  }
+
+  .spam-data-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--font-size-sm);
+    padding: 6px 12px;
+  }
+
   .filter-help {
-    margin-top: 4px;
+    position: absolute;
+    top: calc(100% + 4px);
+    inset-inline-start: 0;
+    z-index: 20;
+    max-width: 100%;
+    margin: 0;
+    padding: 5px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-md);
     font-size: var(--font-size-xs);
     color: var(--text-muted);
+    pointer-events: none;
   }
 
   .filter-error {
@@ -6709,10 +7067,11 @@
     justify-content: center;
     font-size: var(--font-size-base);
     font-weight: 700;
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     cursor: pointer;
   }
 
@@ -6857,10 +7216,11 @@
     gap: 6px;
     font-size: var(--font-size-sm);
     padding: 4px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
+    color: var(--text-primary);
     cursor: pointer;
     list-style: none;
     user-select: none;
@@ -6966,7 +7326,8 @@
   }
 
   .bulk-clear-btn,
-  .bulk-copy-btn {
+  .bulk-copy-btn,
+  .bulk-spam-btn {
     font-size: var(--font-size-sm);
     padding: 5px 10px;
   }
@@ -6977,7 +7338,8 @@
   }
 
   .copy-links-btn:disabled,
-  .bulk-copy-btn:disabled {
+  .bulk-copy-btn:disabled,
+  .bulk-spam-btn:disabled {
     opacity: 0.55;
     cursor: not-allowed;
   }
@@ -7501,8 +7863,25 @@
     border-top: 1px solid var(--border);
   }
 
-  .detail-section h4 {
-    margin: 0 0 8px;
+  .file-details-modal :global(.dlg-card-title) {
+    margin: 16px 0 8px;
+  }
+
+  .detail-section :global(.dlg-card-title) {
+    margin-top: 0;
+  }
+
+  .note-comment-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 12em;
+  }
+
+  .note-comment-field input {
+    flex: 1;
+    min-width: 0;
   }
 
   .spam-chip,
@@ -7548,11 +7927,6 @@
 
   .publish-note {
     margin-top: 12px;
-  }
-
-  .publish-note h4 {
-    font-size: var(--font-size-md);
-    margin-bottom: 8px;
   }
 
   .note-form {
@@ -7632,6 +8006,7 @@
     color: var(--text-secondary);
     font-size: var(--font-size-xs);
     line-height: 1.35;
+    animation: ctx-menu-in 0.12s ease-out;
   }
 
   .spam-tooltip-title {
@@ -7666,10 +8041,11 @@
     align-items: center;
     gap: 6px;
     font-size: var(--font-size-sm);
-    color: var(--text-secondary);
-    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border: 1px solid var(--btn-border);
     border-radius: var(--radius-pill);
-    background: var(--bg-surface);
+    background: var(--btn-bg);
+    box-shadow: var(--btn-shadow);
     padding: 5px 10px;
     cursor: pointer;
     user-select: none;
@@ -7677,7 +8053,7 @@
   }
 
   .filter-toggle:hover {
-    border-color: var(--border-light);
+    border-color: color-mix(in srgb, var(--btn-border) 72%, var(--text-muted));
     background: var(--bg-hover);
     color: var(--text-primary);
   }
@@ -7698,19 +8074,6 @@
   }
 
   /* Beside Hide spam: what the filter has learned from your marks. */
-  .filter-link {
-    padding: 5px 4px;
-    border: none;
-    background: none;
-    color: var(--text-accent);
-    font-size: var(--font-size-sm);
-    cursor: pointer;
-  }
-
-  .filter-link:hover {
-    text-decoration: underline;
-  }
-
   .filter-help-wrap {
     position: relative;
     display: inline-flex;
@@ -7741,7 +8104,7 @@
   .filter-help-popover {
     position: absolute;
     top: calc(100% + 8px);
-    right: 0;
+    inset-inline-end: 0;
     width: min(320px, 72vw);
     z-index: 9999;
     padding: 8px 10px;

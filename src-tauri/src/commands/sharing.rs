@@ -1380,6 +1380,11 @@ pub async fn move_files_to_category(
         recategorized +=
             crate::commands::transfers::follow_moved_finished_downloads(&state, &stayed, &category).await;
     }
+    crate::commands::transfers::save_file_categories(
+        &state,
+        moves.iter().chain(&stayed).map(|mv| (mv.hash.clone(), category.clone())).collect(),
+    )
+    .await;
     Ok(CategoryMoveReport {
         moved: u32::try_from(moves.len()).unwrap_or(u32::MAX),
         unchanged: u32::try_from(stayed.len()).unwrap_or(u32::MAX),
@@ -1387,6 +1392,209 @@ pub async fn move_files_to_category(
         failed,
         warnings,
     })
+}
+
+/// The paths of the Library files that `category` holds only by being in its
+/// folder: finished before categories were kept, so never filed, and in a
+/// folder below `Downloads` that is `category`'s and no other category's. The
+/// Library counts these under the category, so applying it must reach them.
+fn folder_filed_paths(
+    files: &[FileInfo],
+    filed: &HashMap<String, String>,
+    download_folder: &str,
+    category: &str,
+    folders: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    use crate::storage::category_folders::folder_segments;
+    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    let same = |a: &[String], b: &[String]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fold(x) == fold(y))
+    };
+    if download_folder.is_empty() {
+        return Vec::new();
+    }
+    let Some(segments) = folders.get(category).map(|folder| folder_segments(folder)) else {
+        return Vec::new();
+    };
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let owners = folders.values().filter(|folder| same(&folder_segments(folder), &segments)).count();
+    if owners != 1 {
+        return Vec::new();
+    }
+    // The index's own path key: on Windows it drops the `\\?\` prefix that
+    // finished downloads are recorded with, and ignores case.
+    let normalize = |p: &std::path::Path| {
+        crate::search::index::normalize_path_key(&p.to_string_lossy())
+            .trim_end_matches(['\\', '/'])
+            .to_string()
+    };
+    let mut folder = std::path::PathBuf::from(download_folder).join("Downloads");
+    for segment in &segments {
+        folder.push(segment);
+    }
+    let folder = normalize(&folder);
+    files
+        .iter()
+        .filter(|f| !f.hash.is_empty() && !filed.contains_key(&f.hash.to_ascii_lowercase()))
+        .filter(|f| std::path::Path::new(&f.path).parent().is_some_and(|parent| normalize(parent) == folder))
+        .map(|f| f.path.clone())
+        .collect()
+}
+
+/// Share the Library files filed under `category` as a download of it
+/// finishing now would be: not at all, with friends only, or with everyone. Each through the command the Library itself uses, so a file
+/// the user unshared or restricted one by one is changed too: that is what
+/// applying the choice means. Returns how many files changed.
+#[ember_macros::command]
+pub async fn apply_category_sharing(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    category: String,
+) -> Result<u32, String> {
+    use crate::types::{CATEGORY_SHARING_FRIENDS, CATEGORY_SHARING_OFF};
+    if category.is_empty() || category.len() > 256 {
+        return Err(coded("transfers_category_too_long", "Category name too long (max 256 bytes)"));
+    }
+    // As a download of the category finishing now would be shared: with
+    // "Share completed downloads" off, not at all, whatever the category says.
+    let (choice, download_folder, category_folders) = {
+        let config = state.config.read().await;
+        let choice = if config.settings.share_completed_downloads {
+            config.settings.download_category_sharing.get(&category).cloned()
+        } else {
+            Some(CATEGORY_SHARING_OFF.to_string())
+        };
+        (
+            choice,
+            config.settings.download_folder.clone(),
+            config.settings.download_category_folders.clone(),
+        )
+    };
+    let db = state.db.clone();
+    let filed = tokio::task::spawn_blocking(move || db.file_categories())
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("sharing_file_categories_failed", "Could not read the files' categories", e))?;
+    let paths: Vec<String> = {
+        let index = state.local_index.read().await;
+        let mut paths: Vec<String> = filed
+            .iter()
+            .filter(|(_, filed_under)| **filed_under == category)
+            .flat_map(|(hash, _)| {
+                let lower = index.paths_for_hash(hash);
+                if lower.is_empty() { index.paths_for_hash(&hash.to_ascii_uppercase()) } else { lower }
+            })
+            .collect();
+        paths.extend(folder_filed_paths(
+            index.all_files(),
+            &filed,
+            &download_folder,
+            &category,
+            &category_folders,
+        ));
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    let mut changed = 0u32;
+    for batch in paths.chunks(MAX_BATCH_IDS) {
+        let batch = batch.to_vec();
+        let before: HashMap<String, (bool, bool)> = {
+            let index = state.local_index.read().await;
+            batch
+                .iter()
+                .filter_map(|p| {
+                    index
+                        .get_by_path(p)
+                        .map(|f| (p.clone(), (f.shared, f.friends_only)))
+                })
+                .collect()
+        };
+        match choice.as_deref() {
+            Some(CATEGORY_SHARING_OFF) => {
+                batch_unshare(app.clone(), state.clone(), batch.clone()).await?;
+            }
+            // Restricted before shared, so no file is offered to everyone
+            // between the two, or left so if the restriction fails.
+            Some(CATEGORY_SHARING_FRIENDS) => {
+                set_files_friends_only(app.clone(), state.clone(), batch.clone(), true).await?;
+                share_library_files(app.clone(), state.clone(), batch.clone()).await?;
+            }
+            _ => {
+                set_files_friends_only(app.clone(), state.clone(), batch.clone(), false).await?;
+                share_library_files(app.clone(), state.clone(), batch.clone()).await?;
+            }
+        }
+        let index = state.local_index.read().await;
+        for (p, prev) in before {
+            if index
+                .get_by_path(&p)
+                .is_some_and(|f| (f.shared, f.friends_only) != prev)
+            {
+                changed = changed.saturating_add(1);
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether each of `paths` is shared, for those the Library holds; the rest
+/// are left out. For the Transfers page, which offers to share or stop sharing
+/// finished downloads without reading the whole Library.
+#[ember_macros::command]
+pub async fn library_shared_states(
+    state: crate::host::State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<HashMap<String, bool>, String> {
+    check_path_batch(&paths, MAX_BATCH_IDS)?;
+    let index = state.local_index.read().await;
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| index.get_by_path(&path).map(|file| file.shared).map(|shared| (path, shared)))
+        .collect())
+}
+
+/// The download category each finished file was filed under, by lowercase
+/// file hash: set when a download finishes, when a finished download's
+/// category changes, and by [`move_files_to_category`].
+#[ember_macros::command]
+pub async fn get_file_categories(
+    state: crate::host::State<'_, AppState>,
+) -> Result<HashMap<String, String>, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.file_categories())
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("sharing_file_categories_failed", "Could not read the files' categories", e))
+}
+
+/// Take a deleted category off every file filed under it, as it is taken off
+/// the downloads in the transfer list.
+#[ember_macros::command]
+pub async fn forget_file_category(
+    state: crate::host::State<'_, AppState>,
+    category: String,
+) -> Result<(), String> {
+    if category.len() > 256 {
+        return Err(coded(
+            "transfers_category_too_long",
+            "Category name too long (max 256 bytes)",
+        ));
+    }
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.forget_file_category(&category))
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?
+        .map_err(|e| {
+            coded_ctx(
+                "sharing_file_category_forget_failed",
+                "Could not take the category off the Library's files",
+                e,
+            )
+        })?;
+    Ok(())
 }
 
 /// `name` if it is already a valid file name. One that would have to be
@@ -2465,6 +2673,32 @@ pub(crate) fn file_snapshot_ticket() -> u64 {
     FILE_SNAPSHOT_TICKETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
 }
 
+static FILE_CACHE_GENERATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn file_cache_generations() -> &'static parking_lot::Mutex<std::collections::HashMap<usize, u64>> {
+    static GENS: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<usize, u64>>> =
+        std::sync::OnceLock::new();
+    GENS.get_or_init(Default::default)
+}
+
+/// Record that `cache`'s contents changed so `get_shared_files_if_changed`
+/// detects updates in O(1) without JSON-serializing every `FileInfo`.
+pub(crate) fn bump_file_cache_generation(cache: &RwLock<Vec<FileInfo>>) {
+    let gen = FILE_CACHE_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    file_cache_generations()
+        .lock()
+        .insert(cache as *const RwLock<Vec<FileInfo>> as usize, gen);
+}
+
+fn file_cache_generation(cache: &RwLock<Vec<FileInfo>>) -> u64 {
+    file_cache_generations()
+        .lock()
+        .get(&(cache as *const RwLock<Vec<FileInfo>> as usize))
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Put `snap`, numbered `ticket`, in the Library cache and return the list it
 /// replaced, unless the cache already holds a later snapshot: then `snap`
 /// comes back as the error. Writers take their snapshot, then do other work
@@ -2484,7 +2718,9 @@ pub(crate) async fn store_file_snapshot(
         }
         *held = ticket;
     }
-    Ok(std::mem::replace(&mut *cached, snap))
+    let replaced = std::mem::replace(&mut *cached, snap);
+    bump_file_cache_generation(cache);
+    Ok(replaced)
 }
 
 pub(crate) async fn refresh_file_cache(
@@ -6721,8 +6957,8 @@ pub struct SharedFilesSnapshot {
     pub files: Option<Vec<FileInfo>>,
 }
 
-/// Hashing the cached rows costs a fraction of cloning, serializing and
-/// shipping them, so a Library refresh with nothing new skips all three.
+/// Checks a monotonic cache generation in O(1) so a Library refresh with
+/// nothing new skips cloning, serializing, and shipping the entire file list.
 #[ember_macros::command]
 pub async fn get_shared_files_if_changed(
     state: crate::host::State<'_, AppState>,
@@ -6730,8 +6966,9 @@ pub async fn get_shared_files_if_changed(
 ) -> Result<SharedFilesSnapshot, String> {
     let cached = state.cached_shared_files.read().await;
     let current = format!(
-        "{:016x}",
-        crate::sharing::manager::serde_fingerprint_rows(cached.iter())
+        "{:016x}:{:x}",
+        file_cache_generation(&state.cached_shared_files),
+        cached.len()
     );
     let files = (etag.as_deref() != Some(current.as_str())).then(|| cached.clone());
     Ok(SharedFilesSnapshot {
@@ -7980,12 +8217,19 @@ pub async fn share_library_files(
     file_paths: Vec<String>,
 ) -> Result<u32, String> {
     check_path_batch(&file_paths, MAX_BATCH_IDS)?;
-    let indexed: Vec<String> = {
+    let (indexed, unshared_keys): (Vec<String>, Vec<String>) = {
         let index = state.local_index.read().await;
-        file_paths
-            .iter()
-            .filter_map(|path| index.get_by_path(path).map(|file| file.path.clone()))
-            .collect()
+        let mut indexed = Vec::new();
+        let mut unshared = Vec::new();
+        for path in &file_paths {
+            if let Some(file) = index.get_by_path(path) {
+                indexed.push(file.path.clone());
+                if !file.shared {
+                    unshared.push(crate::search::index::normalize_path_key(&file.path));
+                }
+            }
+        }
+        (indexed, unshared)
     };
     if indexed.is_empty() {
         return Ok(0);
@@ -7997,6 +8241,25 @@ pub async fn share_library_files(
     let mut readmitted = Vec::new();
     edit_folder_lists(&state, |allowlists, withheld| {
         readmitted = readmit_keys(allowlists, withheld, &keys);
+        for key in &unshared_keys {
+            let Some(folder) = allowlists
+                .keys()
+                .filter(|folder| crate::security::path_within_dir(key, folder))
+                .max_by_key(|folder| folder.len())
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(list) = allowlists.get_mut(&folder) else {
+                continue;
+            };
+            let allowed: HashSet<String> = list.iter().cloned().collect();
+            if allowlist_permits(&allowed, key) {
+                continue;
+            }
+            list.push(key.clone());
+            readmitted.push(key.clone());
+        }
         !readmitted.is_empty()
     })
     .await?;
@@ -10536,6 +10799,45 @@ mod tests {
             shared_kad: false,
             shared_ed2k: false,
             shared_ember: false,
+        }
+    }
+
+    #[test]
+    fn applying_a_category_reaches_the_unfiled_files_in_its_own_folder_only() {
+        let files = vec![
+            indexed_file("/dl/Downloads/Films/old.mkv", "AA"),
+            indexed_file("/dl/Downloads/Films/filed.mkv", "BB"),
+            indexed_file("/dl/Downloads/Films/Extras/deeper.mkv", "CC"),
+            indexed_file("/dl/Downloads/loose.mkv", "DD"),
+            indexed_file("/dl/Downloads/Films/hashing.mkv", ""),
+        ];
+        let filed = HashMap::from([("bb".to_string(), "Music".to_string())]);
+        let mut folders = std::collections::BTreeMap::new();
+        folders.insert("Video".to_string(), "Films".to_string());
+        folders.insert("Music".to_string(), "Music".to_string());
+
+        assert_eq!(
+            folder_filed_paths(&files, &filed, "/dl", "Video", &folders),
+            vec!["/dl/Downloads/Films/old.mkv".to_string()],
+            "a file filed elsewhere, one deeper, one loose in Downloads and one unhashed are left alone"
+        );
+        assert!(folder_filed_paths(&files, &filed, "/dl", "Archives", &folders).is_empty(), "no folder of its own");
+
+        if cfg!(windows) {
+            let verbatim = vec![indexed_file(r"\\?\C:\dl\Downloads\Films\old.mkv", "EE")];
+            assert_eq!(
+                folder_filed_paths(&verbatim, &filed, r"C:\dl", "Video", &folders),
+                vec![r"\\?\C:\dl\Downloads\Films\old.mkv".to_string()],
+                "a finished download recorded with the extended-length prefix is the same place"
+            );
+        }
+
+        folders.insert("Movies".to_string(), "films".to_string());
+        if cfg!(windows) {
+            assert!(
+                folder_filed_paths(&files, &filed, "/dl", "Video", &folders).is_empty(),
+                "a folder two categories share says nothing about which one a file is"
+            );
         }
     }
 

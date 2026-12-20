@@ -24,6 +24,7 @@ mod cache_refresh_tick;
 mod chat_mailbox_tick;
 mod cleanup_tick;
 mod download_event;
+pub(in crate::network) use download_event::forget_download_retry_state;
 mod ember_maintenance_tick;
 mod ember_refresh_tick;
 mod ember_search_tick;

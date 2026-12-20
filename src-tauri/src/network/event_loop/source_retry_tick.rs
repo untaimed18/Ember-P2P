@@ -765,54 +765,78 @@ pub(in crate::network) async fn on_source_retry_tick(
     // eMule-style: check persistent per-file source lists for sources
     // whose reask timer has expired. These are sources we already know
     // about from previous connection attempts -- much cheaper than a
-    // new KAD search.
+    // new KAD search. Capture `live` and `ready_origins` in this single pass
+    // (canonical lock order: `source_manager` before `a4af_shared`) so the
+    // launch loop below does not re-run the sort/filter pass a second time.
     let mut started_from_persistent: Vec<String> = Vec::new();
-    let a4af_snap = a4af_shared.read().await;
-    for (tid, _) in &to_retry {
-        if let Some(pfs) = state.per_file_sources.get_mut(tid) {
-            pfs.purge_dead_sources();
-            if !may_start.contains(tid) {
-                continue;
-            }
-            let sm_guard = source_manager.read().await;
-            let ready = pfs.sources_ready_for_reask_with_reputation(
-                |ip, port| {
-                    sm_guard.find_user_hash_by_addr(ip, port)
-                        .is_some_and(|uh| state.reputation.is_banned(&uh))
-                },
-                |ip, port| {
-                    sm_guard.find_user_hash_by_addr(ip, port)
-                        .map_or(0, |uh| state.reputation.score(&uh))
-                },
-            );
-            let file_hash = pfs.file_hash;
-            let live: Vec<(String, u16)> = ready
-                .into_iter()
-                .filter_map(|(ip, port)| sm_guard.remap_dial_target(&file_hash, ip, port))
-                .filter(|(ip, port)| {
-                    !state.dead_sources.is_dead_source_for_file(
-                        &file_hash,
-                        u32::from(*ip),
-                        *port,
-                    )
-                })
-                .filter(|(ip, port)| {
-                    let addr = SocketAddr::new((*ip).into(), *port);
-                    !a4af_snap.is_swap_candidate(addr, &file_hash)
-                })
-                .map(|(ip, port)| (ip.to_string(), port))
-                .collect();
-            drop(sm_guard);
-            if !live.is_empty() {
-                debug!(
-                    "Persistent source list has {} sources ready for reask for {}",
-                    live.len(), tid
+    let mut persistent_ready: std::collections::HashMap<
+        String,
+        (
+            Vec<(String, u16)>,
+            std::collections::HashMap<(String, u16), crate::types::SourceOrigin>,
+        ),
+    > = std::collections::HashMap::new();
+    {
+        let sm_guard = source_manager.read().await;
+        let a4af_snap = a4af_shared.read().await;
+        for (tid, _) in &to_retry {
+            if let Some(pfs) = state.per_file_sources.get_mut(tid) {
+                pfs.purge_dead_sources();
+                if !may_start.contains(tid) {
+                    continue;
+                }
+                let ready = pfs.sources_ready_for_reask_with_reputation(
+                    |ip, port| {
+                        sm_guard
+                            .find_user_hash_by_addr(ip, port)
+                            .is_some_and(|uh| state.reputation.is_banned(&uh))
+                    },
+                    |ip, port| {
+                        sm_guard
+                            .find_user_hash_by_addr(ip, port)
+                            .map_or(0, |uh| state.reputation.score(&uh))
+                    },
                 );
-                started_from_persistent.push(tid.clone());
+                let file_hash = pfs.file_hash;
+                let live: Vec<(String, u16)> = ready
+                    .into_iter()
+                    .filter_map(|(ip, port)| sm_guard.remap_dial_target(&file_hash, ip, port))
+                    .filter(|(ip, port)| {
+                        !state.dead_sources.is_dead_source_for_file(
+                            &file_hash,
+                            u32::from(*ip),
+                            *port,
+                        )
+                    })
+                    .filter(|(ip, port)| {
+                        let addr = SocketAddr::new((*ip).into(), *port);
+                        !a4af_snap.is_swap_candidate(addr, &file_hash)
+                    })
+                    .map(|(ip, port)| (ip.to_string(), port))
+                    .collect();
+                if !live.is_empty() {
+                    let ready_origins: std::collections::HashMap<
+                        (String, u16),
+                        crate::types::SourceOrigin,
+                    > = live
+                        .iter()
+                        .filter_map(|(ip, port)| {
+                            let v4 = ip.parse::<Ipv4Addr>().ok()?;
+                            let origin = sm_guard.get_source_origin(&file_hash, v4, *port)?;
+                            Some(((ip.clone(), *port), origin))
+                        })
+                        .collect();
+                    debug!(
+                        "Persistent source list has {} sources ready for reask for {}",
+                        live.len(),
+                        tid
+                    );
+                    started_from_persistent.push(tid.clone());
+                    persistent_ready.insert(tid.clone(), (live, ready_origins));
+                }
             }
         }
     }
-    drop(a4af_snap);
     let persistent_set: HashSet<&String> = started_from_persistent.iter().collect();
 
     // First pass: check if SourceManager has accumulated sources for
@@ -855,49 +879,8 @@ pub(in crate::network) async fn on_source_retry_tick(
                     continue;
                 }
             };
-            let sm_guard2 = source_manager.read().await;
-            let a4af_snap = a4af_shared.read().await;
-            let ready_sources: Vec<(String, u16)> = state.per_file_sources
-                .get(tid)
-                .map(|pfs| pfs.sources_ready_for_reask_with_reputation(
-                    |ip, port| {
-                        sm_guard2.find_user_hash_by_addr(ip, port)
-                            .is_some_and(|uh| state.reputation.is_banned(&uh))
-                    },
-                    |ip, port| {
-                        sm_guard2.find_user_hash_by_addr(ip, port)
-                            .map_or(0, |uh| state.reputation.score(&uh))
-                    },
-                ).into_iter()
-                    .filter_map(|(ip, port)| {
-                        sm_guard2.remap_dial_target(&hash_bytes, ip, port)
-                    })
-                    .filter(|(ip, port)| !state.dead_sources.is_dead_source_for_file(&hash_bytes, u32::from(*ip), *port))
-                    .filter(|(ip, port)| {
-                        let addr = SocketAddr::new((*ip).into(), *port);
-                        !a4af_snap.is_swap_candidate(addr, &hash_bytes)
-                    })
-                    .map(|(ip, port)| (ip.to_string(), port))
-                    .collect())
-                .unwrap_or_default();
-            // Captured while the source lock is still held. The row
-            // writes below happen under the transfer lock, and the
-            // canonical order (transfer before source, see the
-            // comment there) forbids reaching back for this then.
-            // These sources come from the accumulated per-file pool,
-            // so they are a mix of everything that ever found this
-            // file — there is no single origin to stamp them with.
-            let ready_origins: std::collections::HashMap<(String, u16), crate::types::SourceOrigin> =
-                ready_sources
-                    .iter()
-                    .filter_map(|(ip, port)| {
-                        let v4 = ip.parse::<Ipv4Addr>().ok()?;
-                        let origin = sm_guard2.get_source_origin(&hash_bytes, v4, *port)?;
-                        Some(((ip.clone(), *port), origin))
-                    })
-                    .collect();
-            drop(a4af_snap);
-            drop(sm_guard2);
+            let (ready_sources, ready_origins) =
+                persistent_ready.remove(tid).unwrap_or_default();
             if ready_sources.is_empty() {
                 insert_pending_download_bounded(&mut state.pending_downloads, tid.clone(), pending);
                 continue;
@@ -976,6 +959,8 @@ pub(in crate::network) async fn on_source_retry_tick(
                             user_hash: None,
                             origin: ready_origins.get(&(ip_s.clone(), *port)).copied(),
                             placeholder: false,
+                            browsable: None,
+                            friend_hash: None,
                         },
                     );
                 }
@@ -1186,6 +1171,8 @@ pub(in crate::network) async fn on_source_retry_tick(
                             user_hash: None,
                             origin: sm_origins.get(&(ip_s.clone(), *port)).copied(),
                             placeholder: false,
+                            browsable: None,
+                            friend_hash: None,
                         },
                     );
                 }
@@ -1798,9 +1785,19 @@ pub(in crate::network) async fn on_source_retry_tick(
         if let Some((srv_ip, srv_port)) = current_server {
             let active_hashes: Vec<[u8; 16]> = {
                 let mgr = transfer_manager.read().await;
+                let startable_pending = state
+                    .pending_downloads
+                    .iter()
+                    .filter(|(tid, pd)| {
+                        !pd.control.is_paused()
+                            && !pd.control.is_cancelled()
+                            && may_start_download_worker(&mgr, tid)
+                    })
+                    .map(|(tid, _)| tid);
                 state
                     .active_source_senders
                     .keys()
+                    .chain(startable_pending)
                     .filter_map(|tid| {
                         mgr.get_transfer(tid).and_then(|t| {
                             let raw = hex::decode(&t.file_hash).ok()?;

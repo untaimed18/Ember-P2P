@@ -60,7 +60,7 @@ export async function initFeedsStore(): Promise<void> {
       }
     });
   } catch (e) {
-    initialized = false;
+    if (mine === epoch) initialized = false;
     throw e;
   }
   // Cleaned up while `listen` was pending.
