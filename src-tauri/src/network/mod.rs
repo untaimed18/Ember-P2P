@@ -43,6 +43,7 @@ mod server;
 mod settings;
 mod shares_browsed;
 mod snapshots;
+mod source_browse;
 mod sources;
 mod state;
 mod transfer_events;

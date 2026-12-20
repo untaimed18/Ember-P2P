@@ -9816,7 +9816,32 @@ impl UploadHandler {
                 &hello_caps.peer_name,
                 &ul_client_software,
             );
+            if !relayed {
+                super::source_browse::note_peer(peer_user_hash, peer_addr, &hello_caps);
+            }
         }
+
+        // Let a user browse this peer over its active upload connection rather
+        // than opening a second socket eMule would treat as a duplicate. Skip
+        // secure-v2 friend sessions (friends browse over Ember's own protocol),
+        // relayed sessions (synthetic `0.0.0.x` stand-in address), and
+        // handed-over download connections (already tapped by `multi_source`).
+        let _ul_browse_tap =
+            if !secure_v2_authenticated && !handed_over && !relayed && peer_user_hash != [0u8; 16] {
+                let (tr, tw, tap) = super::source_browse::tap_connection(
+                    Box::new(reader),
+                    Box::new(writer),
+                    peer_addr,
+                    peer_user_hash,
+                    &hello_caps,
+                    false,
+                );
+                reader = StreamReader::Boxed(tr);
+                writer = StreamWriter::Boxed(tw);
+                Some(tap)
+            } else {
+                None
+            };
 
         // Proactively challenge the peer's identity — fire this AFTER the
         // Hello+EmuleInfo exchange regardless of which branch ran above.

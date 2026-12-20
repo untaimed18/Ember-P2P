@@ -7,6 +7,7 @@
   import AddLinksDialog from '$lib/components/AddLinksDialog.svelte';
   import { addLinksRequested, MAX_LINKS_TEXT_BYTES } from '$lib/clipboardWatch';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
+  import BrowseFriendDialog from '$lib/components/BrowseFriendDialog.svelte';
   import { categoryDestinationLabel, categorySubdir } from '$lib/categoryFolders';
   import {
     addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder, setCategorySharing,
@@ -24,6 +25,7 @@
     pauseTransfersBatch, resumeTransfersBatch, stopTransfersBatch, cancelTransfersBatch, getTransfers,
     getTransferSources, openFile, openTransferFileLocation, openDownloadsFolder, recoverArchive, startDownload,
     getUploadQueue, getKnownClients, getKnownClientCounts, getDownloadFileDetails,
+    type BrowseSourceTarget,
   } from '$lib/api/transfers';
   import { applyCategorySharing, batchUnshare, libraryShareStates, shareLibraryFiles } from '$lib/api/sharing';
   import { distinctLinks, findSources, parseEd2kLinks, formatEd2kLink, formatEd2kLinks } from '$lib/api/search';
@@ -32,7 +34,7 @@
   import { isServer } from '$lib/runtime';
   import { binIsRecycleBin } from '$lib/platform';
   import { saveToThisComputer } from '$lib/runtime/web/files';
-  import { addFriend, getFriends } from '$lib/api/friends';
+  import { addFriend, getFriends, type FriendInfo } from '$lib/api/friends';
   import { beginFriendsListFetch, commitFriendsList } from '$lib/stores/friends';
   import { banPeer, getBannedPeers, unbanPeer } from '$lib/api/kad';
   import { getPeerReputationBatch, labelForReputation, type PeerReputationInfo } from '$lib/api/reputation';
@@ -124,6 +126,7 @@
   }
 
   let sourceUnlisten: UnlistenFn | null = null;
+  let browseDeniedUnlisten: UnlistenFn | null = null;
   let searchUnlisten: UnlistenFn | null = null;
   let showAdvancedDlCols = $state(true);
 
@@ -413,7 +416,7 @@
       transfer_id: string; ip: string; port: number; status: string;
       queue_rank?: number; speed: number; transferred: number; client_software: string; peer_name: string;
       available_parts?: number; total_parts?: number; country_code?: string;
-      origin?: SourceInfo['origin'];
+      origin?: SourceInfo['origin']; browsable?: boolean | null; friend_hash?: string | null;
     }>('transfer-source-detail', (event) => {
       if (!mounted) return;
       const d = event.payload;
@@ -443,7 +446,7 @@
           // tier until the next ranked event put it back.
           const queue_rank =
             d.queue_rank ?? (status === 'queued' ? s.queue_rank : undefined);
-          const updated: SourceInfo = { ...s, status, queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software || s.client_software, peer_name: d.peer_name || s.peer_name, available_parts: d.available_parts ?? s.available_parts, total_parts: d.total_parts ?? s.total_parts, country_code: d.country_code ?? s.country_code, origin: d.origin ?? s.origin };
+          const updated: SourceInfo = { ...s, status, queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software || s.client_software, peer_name: d.peer_name || s.peer_name, available_parts: d.available_parts ?? s.available_parts, total_parts: d.total_parts ?? s.total_parts, country_code: d.country_code ?? s.country_code, origin: d.origin ?? s.origin, browsable: d.browsable ?? s.browsable, friend_hash: d.friend_hash ?? s.friend_hash, placeholder: false };
           expandedSources[idx] = updated;
           expandedSources = [...expandedSources];
         }
@@ -469,9 +472,31 @@
           next.splice(victim, 1);
           expandedSources = next;
         }
-        expandedSources = [...expandedSources, { ip: d.ip, port: d.port, status, queue_rank: d.queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software, peer_name: d.peer_name || '', available_parts: d.available_parts, total_parts: d.total_parts, country_code: d.country_code, origin: d.origin } as SourceInfo];
+        expandedSources = [...expandedSources, { ip: d.ip, port: d.port, status, queue_rank: d.queue_rank, speed: d.speed, transferred: d.transferred, client_software: d.client_software, peer_name: d.peer_name || '', available_parts: d.available_parts, total_parts: d.total_parts, country_code: d.country_code, origin: d.origin, browsable: d.browsable ?? undefined, friend_hash: d.friend_hash ?? undefined } as SourceInfo];
       }
     }).then((u) => { if (mounted) sourceUnlisten = u; else u(); }).catch(() => { /* backend may not be up yet; the store also listens for the same event */ });
+
+    listen<{ user_hash?: string | null; ip: string; port: number }>('source-browse:denied', (event) => {
+      if (!mounted) return;
+      const hash = event.payload.user_hash?.toLowerCase() ?? null;
+      const ip = event.payload.ip;
+      const port = event.payload.port;
+      if (hash) deniedBrowseHashes = new Set(deniedBrowseHashes).add(hash);
+      if (ip && ip !== '0.0.0.0') deniedBrowseAddrs = new Set(deniedBrowseAddrs).add(port > 0 ? `${ip}:${port}` : ip);
+      expandedSources = expandedSources.map((s) => {
+        const sHash = userHashHex(s.user_hash);
+        const match = (hash && sHash === hash) || (ip && s.ip === ip && (port === 0 || s.port === port));
+        return match ? { ...s, browsable: false } : s;
+      });
+      uploadQueueClients = uploadQueueClients.map((q) => {
+        const match = (hash && q.user_hash.toLowerCase() === hash) || (ip && q.peer_ip === ip && (port === 0 || q.peer_port === port));
+        return match ? { ...q, browsable: false } : q;
+      });
+      knownClients = knownClients.map((kc) => {
+        const match = (hash && kc.user_hash.toLowerCase() === hash) || (ip && kc.last_known_ip === ip);
+        return match ? { ...kc, browsable: false } : kc;
+      });
+    }).then((u) => { if (mounted) browseDeniedUnlisten = u; else u(); }).catch(() => {});
 
     const searchUnsubs: (() => void)[] = [];
     listen<{ transfer_id: string; kind: string; count?: number }>('transfer:source-search', (event) => {
@@ -555,6 +580,7 @@
     viewportCompactCleanup?.();
     viewportCompactCleanup = null;
     sourceUnlisten?.();
+    browseDeniedUnlisten?.();
     searchUnlisten?.();
     infoTimers.forEach(clearTimeout);
     columnDragCleanup?.();
@@ -1455,6 +1481,18 @@
   // granularity so we don't need a separate poll.
   let friendHashSet = $state<Set<string>>(new Set());
   let friendNickById = $state<Record<string, string>>({});
+  /** Mutual friends keyed by lowercase Ember hash; clicking Browse on a peer
+   *  in this map opens Ember's friend-browse protocol instead of eD2K View Files. */
+  let mutualFriendById = $state<Record<string, FriendInfo>>({});
+  /** Peers that refused our eD2K browse this session, so active upload rows
+   *  lose their "B" badge on the spot before the next transfer delta lands. */
+  let deniedBrowseHashes = $state<Set<string>>(new Set());
+  let deniedBrowseAddrs = $state<Set<string>>(new Set());
+
+  function mutualFriendFor(hash: string | null | undefined): FriendInfo | null {
+    if (!hash) return null;
+    return mutualFriendById[hash.toLowerCase()] ?? null;
+  }
   // By `friend_hash`, never `ember_hash`: that can be a friend's public key
   // replayed by someone else (see `KnownClient.friend_hash`).
   function isKnownFriend(kc: KnownClient): boolean {
@@ -1525,13 +1563,16 @@
       commitFriendsList(ticket, list);
       const hashes = new Set<string>();
       const nicks: Record<string, string> = {};
+      const mutuals: Record<string, FriendInfo> = {};
       for (const f of list) {
         const lower = f.user_hash.toLowerCase();
         hashes.add(lower);
         if (f.nickname) nicks[lower] = f.nickname;
+        if (f.mutual && !f.removed_you) mutuals[lower] = f;
       }
       friendHashSet = hashes;
       friendNickById = nicks;
+      mutualFriendById = mutuals;
     } catch (e) {
       // Non-fatal: an unavailable friends list just means we won't
       // mark friend rows. The rest of the table still renders.
@@ -3413,6 +3454,8 @@
     closeKnownCtx();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     ctxSubs.open(null);
     // The selection is left alone: here it is also the checkbox set, so making
     // the row the selection ticked its box, dropped the rows checked before,
@@ -3452,6 +3495,8 @@
     closeColumnMenu();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     knownCtxMenu = { x: e.clientX, y: e.clientY, client };
     knownCtxReturnFocus = null;
   }
@@ -3487,7 +3532,162 @@
     closeKnownCtx();
     closeColumnMenu();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     paneCtxMenu = { x: e.clientX, y: e.clientY };
+  }
+
+  /// Menu for one row of a download's sources drawer.
+  let sourceCtxMenu: { x: number; y: number; transfer: Transfer; source: SourceInfo } | null = $state(null);
+  function closeSourceCtx() { sourceCtxMenu = null; }
+
+  /// Menu for one row of the Upload Queue table.
+  let queueCtxMenu: { x: number; y: number; client: UploadQueueClient } | null = $state(null);
+  function closeQueueCtx() { queueCtxMenu = null; }
+
+  function onSourceCtx(e: MouseEvent, t: Transfer, src: SourceInfo) {
+    e.preventDefault();
+    closeCtx();
+    closeKnownCtx();
+    closeQueueCtx();
+    closeColumnMenu();
+    closePaneCtx();
+    closeUploadsPaneCtx();
+    sourceCtxMenu = { x: e.clientX, y: e.clientY, transfer: t, source: src };
+  }
+
+  function onQueueCtx(e: MouseEvent, client: UploadQueueClient) {
+    e.preventDefault();
+    closeCtx();
+    closeKnownCtx();
+    closeSourceCtx();
+    closeColumnMenu();
+    closePaneCtx();
+    closeUploadsPaneCtx();
+    queueCtxMenu = { x: e.clientX, y: e.clientY, client };
+  }
+
+  function splitHostPort(peerId: string): { ip: string; port: number } {
+    const idx = peerId.lastIndexOf(':');
+    if (idx <= 0) return { ip: peerId, port: 0 };
+    const port = Number(peerId.slice(idx + 1));
+    return { ip: peerId.slice(0, idx), port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0 };
+  }
+
+  function isLocallyDenied(userHashHexStr: string | undefined, ip: string, port: number): boolean {
+    if (userHashHexStr && deniedBrowseHashes.has(userHashHexStr.toLowerCase())) return true;
+    if (ip && (deniedBrowseAddrs.has(ip) || (port > 0 && deniedBrowseAddrs.has(`${ip}:${port}`)))) return true;
+    return false;
+  }
+
+  /** Why a peer cannot be browsed, or null when it can. Mutual Ember friends
+   *  always route through friend browse; other peers require a Hello with
+   *  browsing enabled (the ones showing the blue "B"). */
+  function peerBrowseBlocker(
+    browsable: boolean | undefined,
+    friendHash: string | null | undefined,
+    userHashHexStr?: string,
+    ip = '',
+    port = 0,
+  ): string | null {
+    if (mutualFriendFor(friendHash)) return null;
+    if (isLocallyDenied(userHashHexStr, ip, port) || browsable === false) {
+      return m.transfers_source_browse_disabled_title();
+    }
+    if (browsable === true) return null;
+    return m.transfers_source_browse_unknown_title();
+  }
+
+  function peerIsBrowsable(
+    browsable: boolean | undefined,
+    friendHash: string | null | undefined,
+    userHashHexStr?: string,
+    ip = '',
+    port = 0,
+  ): boolean {
+    return peerBrowseBlocker(browsable, friendHash, userHashHexStr, ip, port) === null;
+  }
+
+  function userHashHex(hash: number[] | undefined): string | undefined {
+    if (!hash || hash.length !== 16) return undefined;
+    return hash.map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  let browseSourceTarget: BrowseSourceTarget | null = $state(null);
+  let browseFriendInfo: FriendInfo | null = $state(null);
+  let browseSourceOpen = $state(false);
+
+  function openFriendBrowse(friend: FriendInfo) {
+    browseSourceTarget = null;
+    browseFriendInfo = friend;
+    browseSourceOpen = true;
+  }
+
+  function openSourceBrowse(target: BrowseSourceTarget) {
+    browseFriendInfo = null;
+    browseSourceTarget = target;
+    browseSourceOpen = true;
+  }
+
+  function browseSourceFiles(t: Transfer, src: SourceInfo) {
+    closeSourceCtx();
+    const friend = mutualFriendFor(src.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    const hash = userHashHex(src.user_hash);
+    if (peerBrowseBlocker(src.browsable, src.friend_hash, hash, src.ip, src.port)) return;
+    openSourceBrowse({
+      transferId: t.id,
+      ip: src.ip,
+      port: src.port,
+      userHash: hash,
+      awaitingCallback: src.status === 'wait_callback',
+      name: src.peer_name || `${src.ip}:${src.port}`,
+    });
+  }
+
+  function browseUploadPeer(t: Transfer) {
+    closeCtx();
+    const friend = mutualFriendFor(t.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    const { ip, port } = splitHostPort(t.peer_id);
+    if (peerBrowseBlocker(t.browsable, t.friend_hash, t.user_hash, ip, port)) return;
+    openSourceBrowse({
+      ip,
+      port,
+      userHash: t.user_hash || undefined,
+      awaitingCallback: false,
+      name: t.peer_name || t.peer_id,
+    });
+  }
+
+  function browseQueuePeer(q: UploadQueueClient) {
+    closeQueueCtx();
+    const friend = mutualFriendFor(q.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    if (peerBrowseBlocker(q.browsable, q.friend_hash, q.user_hash || undefined, q.peer_ip, q.peer_port)) return;
+    openSourceBrowse({
+      ip: q.peer_ip,
+      port: q.peer_port,
+      userHash: q.user_hash || undefined,
+      awaitingCallback: false,
+      name: q.peer_name || q.peer_ip || q.user_hash.slice(0, 8) + '\u2026',
+    });
+  }
+
+  function browseKnownPeer(kc: KnownClient) {
+    closeKnownCtx();
+    const friend = mutualFriendFor(kc.friend_hash);
+    if (friend) { openFriendBrowse(friend); return; }
+    const ip = kc.last_known_ip ?? '';
+    const port = kc.listen_port ?? 0;
+    if (peerBrowseBlocker(kc.browsable, kc.friend_hash, kc.user_hash, ip, port)) return;
+    openSourceBrowse({
+      ip,
+      port,
+      userHash: kc.user_hash,
+      awaitingCallback: false,
+      name: kc.peer_name || kc.nickname || ip || kc.user_hash.slice(0, 8) + '\u2026',
+    });
   }
 
   /// Background menu for the uploads pane. Mostly it exists so that the pane
@@ -3504,6 +3704,8 @@
     closeKnownCtx();
     closeColumnMenu();
     closePaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     uploadsPaneCtxMenu = { x: e.clientX, y: e.clientY };
   }
 
@@ -3755,6 +3957,8 @@
     closeColumnMenu();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     // Match ctx/column menus: native <details> stays open on outside click.
     // A click inside is left to it: on its <summary> the native toggle,
     // which runs after this, would reopen one closed here.
@@ -5342,6 +5546,8 @@
     closeCtx();
     closePaneCtx();
     closeUploadsPaneCtx();
+    closeSourceCtx();
+    closeQueueCtx();
     columnMenu = { table, x: event.clientX, y: event.clientY };
   }
 
@@ -5875,6 +6081,8 @@
       e.stopPropagation();
     }
     else if (paneCtxMenu) { closePaneCtx(); e.preventDefault(); e.stopPropagation(); }
+    else if (sourceCtxMenu) { closeSourceCtx(); e.preventDefault(); e.stopPropagation(); }
+    else if (queueCtxMenu) { closeQueueCtx(); e.preventDefault(); e.stopPropagation(); }
     else if (uploadsPaneCtxMenu) { closeUploadsPaneCtx(); e.preventDefault(); e.stopPropagation(); }
     else if (knownCtxMenu) {
       const returnTo = knownCtxReturnFocus;
@@ -5932,7 +6140,7 @@
     (target instanceof HTMLInputElement && !['checkbox', 'radio', 'button'].includes(target.type))
     || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable
   );
-  if (inEditable || ctxMenu || paneCtxMenu || knownCtxMenu || columnMenu || uploadsPaneCtxMenu || confirmCancel.open || confirmBan.open || confirmBatchCancel.open || confirmRecover.open || renameDialog.open || mirrorDialog.open) return;
+  if (inEditable || ctxMenu || paneCtxMenu || sourceCtxMenu || queueCtxMenu || knownCtxMenu || columnMenu || uploadsPaneCtxMenu || confirmCancel.open || confirmBan.open || confirmBatchCancel.open || confirmRecover.open || renameDialog.open || mirrorDialog.open) return;
   // A dialog owned elsewhere (the shortcut sheet, a settings modal) or the
   // chat dock has the keyboard; File Details is this page's own and keeps F2.
   if (target?.closest('.chat-dock')) return;
@@ -6497,7 +6705,11 @@
                   </td>
                 </tr>
                 {#each visibleSources as src (src.ip + ':' + src.port)}
-                  <tr class="source-child-row src-{src.status}">
+                  <tr
+                    class="source-child-row src-{src.status}"
+                    class:source-ctx-target={sourceCtxMenu?.source === src}
+                    oncontextmenu={(e) => onSourceCtx(e, t, src)}
+                  >
                     <td class="source-child-cell" colspan={dlColCount}>
                       <span class="source-fields">
                         <span class="source-status-dot src-dot-{src.status}" title={sourceStatusLabel(src, transferPaused)}></span>
@@ -6508,6 +6720,9 @@
                              uncontacted the fallback put the name of the
                              network that found it where its nickname goes. -->
                         <span class="source-client" title={src.peer_name || m.transfers_unknown_client()}><bdi dir="auto">{src.peer_name || m.transfers_unknown_client()}</bdi></span>
+                        {#if peerIsBrowsable(src.browsable, src.friend_hash, userHashHex(src.user_hash), src.ip, src.port)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
                         <span class="source-software" title={src.client_software}><bdi dir="auto">{sourceClientLabel(src)}</bdi></span>
                         <span class="source-sep"></span>
                         <span class="source-addr" title="{src.ip}:{src.port}">{src.ip}:{src.port}</span>
@@ -7009,7 +7224,15 @@
                   {#if column.key === 'country'}
                     <td class="flag-cell" title={t.country_code ?? ''}>{#if countryFlagSrc(t.country_code)}<img src={countryFlagSrc(t.country_code)} alt={t.country_code ?? ''} class="flag-img" />{/if}</td>
                   {:else if column.key === 'peer_name'}
-                    <td class="client-cell" title={t.peer_name || t.peer_id}><bdi dir="auto">{t.peer_name || t.peer_id || '\u2014'}</bdi></td>
+                    {@const ulAddr = splitHostPort(t.peer_id)}
+                    <td class="client-cell" title={t.peer_name || t.peer_id}>
+                      <span class="peer-cell-wrap">
+                        <bdi dir="auto" class="peer-cell-name">{t.peer_name || t.peer_id || '\u2014'}</bdi>
+                        {#if peerIsBrowsable(t.browsable, t.friend_hash, t.user_hash, ulAddr.ip, ulAddr.port)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
+                      </span>
+                    </td>
                   {:else if column.key === 'file_name'}
                     <td class="name-cell" title={isPartialSeed(t) ? m.transfers_upload_partial_seed_title({ name: t.file_name }) : t.file_name}>
                       <span class="ul-name-text"><bdi dir="auto">{t.file_name}</bdi></span>
@@ -7195,12 +7418,24 @@
               <tr class="vpad-row" aria-hidden="true" style="height: {queueWindow.topPad}px;"><td colspan={queueColCount}></td></tr>
             {/if}
             {#each windowedQueueClients as q, i (q.user_hash + ':' + q.peer_ip + ':' + q.peer_port + ':' + q.file_hash)}
-              <tr class="ul-row queue-row win-row" class:row-alt={((queueWindow.start + i) & 1) === 1}>
+              <tr
+                class="ul-row queue-row win-row"
+                class:row-alt={((queueWindow.start + i) & 1) === 1}
+                class:ctx-target={queueCtxMenu?.client === q}
+                oncontextmenu={(e) => onQueueCtx(e, q)}
+              >
                 {#each visibleQueueColumns as column (column.key)}
                   {#if column.key === 'country'}
                     <td class="flag-cell" title={q.country_code ?? ''}>{#if countryFlagSrc(q.country_code ?? undefined)}<img src={countryFlagSrc(q.country_code ?? undefined)} alt={q.country_code ?? ''} class="flag-img" />{/if}</td>
                   {:else if column.key === 'peer_name'}
-                    <td class="client-cell" title={q.peer_name}>{q.is_friend ? '\u2605 ' : ''}<bdi dir="auto">{q.peer_name || '\u2014'}</bdi></td>
+                    <td class="client-cell" title={q.peer_name}>
+                      <span class="peer-cell-wrap">
+                        <bdi dir="auto" class="peer-cell-name">{q.is_friend ? '\u2605 ' : ''}{q.peer_name || '\u2014'}</bdi>
+                        {#if peerIsBrowsable(q.browsable, q.friend_hash, q.user_hash || undefined, q.peer_ip, q.peer_port)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                        {/if}
+                      </span>
+                    </td>
                   {:else if column.key === 'user_name'}
                     {@const label = q.user_hash ? q.user_hash.slice(0, 8) + '\u2026' : (q.peer_ip || '\u2014')}
                     <td class="client-cell" title={q.user_hash || q.peer_ip}>{label}</td>
@@ -7425,6 +7660,9 @@
                       >
                         {#if isFriend}
                           <span class="known-friend-dot" role="img" aria-label={m.transfers_known_friend()} title={friendNick ? m.transfers_known_friend_named({ nick: friendNick }) : m.transfers_known_friend()}></span>
+                        {/if}
+                        {#if peerIsBrowsable(kc.browsable, kc.friend_hash, kc.user_hash, kc.last_known_ip ?? '', kc.listen_port ?? 0)}
+                          <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
                         {/if}
                         {#if friendNick}
                           <span class="known-hash-nick"><bdi dir="auto">{friendNick}</bdi></span>
@@ -7861,6 +8099,78 @@
   </div>
 {/if}
 
+{#if sourceCtxMenu}
+  {@const target = sourceCtxMenu}
+  {@const blocker = peerBrowseBlocker(target.source.browsable, target.source.friend_hash, userHashHex(target.source.user_hash), target.source.ip, target.source.port)}
+  <!-- One row of a download's sources drawer. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div
+    class="ctx-menu"
+    role="menu"
+    tabindex="-1"
+    use:ctxMenuPosition={{ x: target.x, y: target.y }}
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => menuKeydown(e, e.currentTarget)}
+  >
+    <div class="ctx-header" role="presentation">
+      <bdi dir="auto">{target.source.peer_name || `${target.source.ip}:${target.source.port}`}</bdi>
+    </div>
+    <button
+      class="ctx-item ctx-item-browse"
+      role="menuitem"
+      disabled={blocker !== null}
+      onclick={() => browseSourceFiles(target.transfer, target.source)}
+    >
+      {#if blocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+      {m.transfers_source_browse()}
+    </button>
+    {#if blocker}
+      <span class="ctx-note" role="presentation">{blocker}</span>
+    {/if}
+  </div>
+{/if}
+
+{#if queueCtxMenu}
+  {@const target = queueCtxMenu}
+  {@const blocker = peerBrowseBlocker(target.client.browsable, target.client.friend_hash, target.client.user_hash || undefined, target.client.peer_ip, target.client.peer_port)}
+  <!-- One row of the Upload Queue table. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div
+    class="ctx-menu"
+    role="menu"
+    tabindex="-1"
+    use:ctxMenuPosition={{ x: target.x, y: target.y }}
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => menuKeydown(e, e.currentTarget)}
+  >
+    <div class="ctx-header" role="presentation">
+      <bdi dir="auto">{target.client.peer_name || target.client.peer_ip || target.client.user_hash.slice(0, 12)}</bdi>
+    </div>
+    <button
+      class="ctx-item ctx-item-browse"
+      role="menuitem"
+      disabled={blocker !== null}
+      onclick={() => browseQueuePeer(target.client)}
+    >
+      {#if blocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+      {m.transfers_source_browse()}
+    </button>
+    {#if blocker}
+      <span class="ctx-note" role="presentation">{blocker}</span>
+    {/if}
+  </div>
+{/if}
+
+<BrowseFriendDialog
+  bind:open={browseSourceOpen}
+  friendHash={browseFriendInfo?.user_hash ?? ''}
+  friendName={browseFriendInfo?.nickname ?? ''}
+  friendLastIp={browseFriendInfo?.last_ip ?? ''}
+  friendLastPort={browseFriendInfo?.last_port ?? 0}
+  source={browseSourceTarget}
+  onclose={() => (browseSourceOpen = false)}
+/>
+
 {#if uploadsPaneCtxMenu}
   <!-- Uploads pane background menu. Short on purpose: the pane's tables act on
        rows, and what this needs to do is answer the right-click at all. -->
@@ -8119,7 +8429,22 @@
       {/if}
     {:else}
       {@const uploadFriendHash = emberHashForUpload(ctxTransfer)}
+      {@const uploadAddr = splitHostPort(ctxTransfer.peer_id)}
+      {@const uploadBrowseBlocker = peerBrowseBlocker(ctxTransfer.browsable, ctxTransfer.friend_hash, ctxTransfer.user_hash, uploadAddr.ip, uploadAddr.port)}
       <!-- Upload context menu -->
+      <button
+        class="ctx-item ctx-item-browse"
+        role="menuitem"
+        disabled={uploadBrowseBlocker !== null}
+        onclick={() => browseUploadPeer(ctxTransfer)}
+      >
+        {#if uploadBrowseBlocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+        {m.transfers_source_browse()}
+      </button>
+      {#if uploadBrowseBlocker}
+        <span class="ctx-note" role="presentation">{uploadBrowseBlocker}</span>
+      {/if}
+      <div class="ctx-sep" role="separator"></div>
       {#if uploadFriendHash && ctxTransfer.client_software?.startsWith('Ember') && !friendHashSet.has(uploadFriendHash.toLowerCase())}
         <button class="ctx-item" role="menuitem" onclick={() => ctxAction('add_friend')}>{m.transfers_ctx_add_friend()}</button>
         <div class="ctx-sep" role="separator"></div>
@@ -8145,6 +8470,7 @@
 {/if}
 
 {#if knownCtxMenu}
+  {@const knownBrowseBlocker = peerBrowseBlocker(knownCtxMenu.client.browsable, knownCtxMenu.client.friend_hash, knownCtxMenu.client.user_hash, knownCtxMenu.client.last_known_ip ?? '', knownCtxMenu.client.listen_port ?? 0)}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
     class="ctx-menu"
@@ -8163,6 +8489,19 @@
           || knownCtxMenu.client.user_hash.slice(0, 12)}
       </bdi>
     </div>
+    <button
+      class="ctx-item ctx-item-browse"
+      role="menuitem"
+      disabled={knownBrowseBlocker !== null}
+      onclick={() => browseKnownPeer(knownCtxMenu!.client)}
+    >
+      {#if knownBrowseBlocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
+      {m.transfers_source_browse()}
+    </button>
+    {#if knownBrowseBlocker}
+      <span class="ctx-note" role="presentation">{knownBrowseBlocker}</span>
+    {/if}
+    <div class="ctx-sep" role="separator"></div>
     <button class="ctx-item" role="menuitem" onclick={() => knownCtxAction('copy_user_hash')}>
       {m.transfers_ctx_copy_user_hash()}
     </button>
@@ -10320,6 +10659,51 @@
     height: 12px;
     background: var(--border);
     flex-shrink: 0;
+  }
+  /* The peer said in its Hello that others may view its shared files. Blue
+     whatever the theme's accent, as eMule-family users know it. */
+  .source-browse-badge {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
+    background: #2f7fe0;
+    color: #fff;
+    font-size: 9px;
+    font-weight: 800;
+    line-height: 1;
+    cursor: default;
+  }
+  .ctx-item-browse {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .peer-cell-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .peer-cell-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ctx-note {
+    display: block;
+    max-width: 260px;
+    padding: 0 9px 6px;
+    font-size: var(--font-size-2xs);
+    color: var(--text-muted);
+    line-height: 1.35;
+  }
+  .source-child-row.source-ctx-target td {
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-secondary));
   }
   .source-addr {
     color: var(--text-muted);

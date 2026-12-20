@@ -174,6 +174,10 @@ export interface Transfer {
    *  had at request time — eMule's `m_abyUpPartStatus`. Shaded dark beneath the
    *  green served-this-session fill. */
   up_peer_part_status?: string;
+  /** Upload-direction only: whether the peer lets others view its shared files. */
+  browsable?: boolean;
+  /** Upload-direction only: verified mutual friend Ember hash (32-char hex). */
+  friend_hash?: string;
 }
 
 export interface SourceInfo {
@@ -200,6 +204,15 @@ export interface SourceInfo {
    *  and persisted in `sources.met`. Absent only when we genuinely never
    *  recorded one. */
   origin?: SourceOrigin;
+  /** Seeded from discovery and not contacted yet. */
+  placeholder?: boolean;
+  /** Whether the peer lets others view its shared files, from its Hello.
+   *  Absent until we have spoken to it or when its client does not say;
+   *  `true` is still only a maybe, as eMule cannot say "friends only" here. */
+  browsable?: boolean;
+  /** Verified mutual friend's Ember hash (32-char hex) when this source is
+   *  already a mutual friend, so Browse routes through Ember's friend browse. */
+  friend_hash?: string;
 }
 
 /** The networks a download source can be discovered through. Mirrors the Rust
@@ -819,6 +832,10 @@ export interface UploadQueueClient {
   ident_state: string;
   country_code: string | null;
   is_friend: boolean;
+  /** Verified friend Ember hash (32-char hex) for routing mutual friends to friend browse. */
+  friend_hash?: string | null;
+  /** Whether the peer's Hello lets others view its shared files. */
+  browsable?: boolean;
   emule_version: number;
 }
 
@@ -883,6 +900,10 @@ export interface KnownClient {
   is_friend: boolean;
   /** Friend nickname from the friends DB when this row is a friend. */
   nickname?: string;
+  /** Whether the peer's Hello this session lets others view its shared files. */
+  browsable?: boolean;
+  /** Listening port this peer advertised in its Hello this session. */
+  listen_port?: number;
 }
 
 /** Row counts for the two known-peer tabs, split the same way `KnownClient`

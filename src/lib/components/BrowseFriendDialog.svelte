@@ -9,6 +9,10 @@
     received: number;
     /** Unix seconds. */
     fetchedAt: number;
+    /** Dialable address of a source browse, when known. */
+    dialAddress?: { ip: string; port: number } | null;
+    /** Whether a source browse stopped before every folder answered. */
+    partial?: boolean;
   }
 
   /** Each friend's last listing for this app session, most recently used
@@ -40,7 +44,12 @@
     type BrowseFileEntry,
     type BrowseFilterRequest,
   } from '$lib/api/friends';
-  import { startDownload } from '$lib/api/transfers';
+  import {
+    browseSource,
+    cancelBrowseSource,
+    startDownload,
+    type BrowseSourceTarget,
+  } from '$lib/api/transfers';
   import { openTransfersAfterDownload } from '$lib/openTransfers';
   import { formatEd2kLinks, getDownloadHistory } from '$lib/api/search';
   import { libraryHasHashes } from '$lib/api/sharing';
@@ -55,6 +64,7 @@
   } from '$lib/fileTypes';
   import { compareFileNames, copyToClipboard, formatClockTime, formatMediaLength, formatNumber, formatSize } from '$lib/utils';
   import { browseFolderOptions, inBrowseFolder } from '$lib/browseFolders';
+  import { TableWindow } from '$lib/tableWindow.svelte';
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
@@ -64,14 +74,74 @@
 
   interface Props {
     open: boolean;
-    friendHash: string;
-    friendName: string;
-    friendLastIp: string;
-    friendLastPort: number;
+    friendHash?: string;
+    friendName?: string;
+    friendLastIp?: string;
+    friendLastPort?: number;
+    /** Browse this download source, over eMule's own "View Files", instead
+     *  of a friend. */
+    source?: BrowseSourceTarget | null;
     onclose: () => void;
   }
 
-  let { open = $bindable(), friendHash, friendName, friendLastIp, friendLastPort, onclose }: Props = $props();
+  let {
+    open = $bindable(),
+    friendHash = '',
+    friendName = '',
+    friendLastIp = '',
+    friendLastPort = 0,
+    source = null,
+    onclose,
+  }: Props = $props();
+
+  /** What the listeners, the cache and every request key on. */
+  let browseKey = $derived(
+    source ? `source:${source.userHash ?? `${source.ip}:${source.port}`}` : friendHash,
+  );
+  let peerName = $derived(
+    source ? source.name : friendName || (friendHash ? friendHash.slice(0, 8) + '\u2026' : ''),
+  );
+  /** A source can take a while: a firewalled one has to call back first. */
+  const BROWSE_TIMEOUT_MS = 30_000;
+  const SOURCE_BROWSE_TIMEOUT_MS = 150_000;
+  /** How far a source browse has got, for the loading line. */
+  let sourceStage = $state<'connecting' | 'waiting_callback' | 'receiving' | null>(null);
+  /** The source stopped answering before it had listed every folder. */
+  let partialList = $state(false);
+  /** Where the source listens, when the backend knows it can be dialed. A
+   *  row's own port can be the passing one of a callback connection. */
+  let sourceDialAddress = $state<{ ip: string; port: number } | null>(null);
+
+  function sendBrowse(key: string, requestId: string, filter?: BrowseFilterRequest): Promise<void> {
+    return source ? browseSource(source, requestId) : browseFriend(key, requestId, filter);
+  }
+
+  function sendCancel(key: string, requestId: string): Promise<void> {
+    return source ? cancelBrowseSource(requestId) : cancelBrowseFriend(key, requestId);
+  }
+
+  /** eMule's own names for the folders that are not shared folders. */
+  function folderLabel(folder: string): string {
+    if (!source) return folder;
+    if (folder === '!Incomplete Files') return m.browse_folder_incomplete();
+    if (folder === '!Other') return m.browse_folder_other();
+    return folder;
+  }
+
+  function parseDialAddress(text: string | null | undefined): { ip: string; port: number } | null {
+    const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(text ?? '');
+    const port = match ? Number(match[2]) : 0;
+    return match && port > 0 && port <= 65_535 ? { ip: match[1], port } : null;
+  }
+
+  function loadingLabel(): string {
+    switch (sourceStage) {
+      case 'connecting': return m.browse_source_connecting();
+      case 'waiting_callback': return m.browse_source_waiting_callback();
+      case 'receiving': return m.browse_source_receiving();
+      default: return m.browse_requesting();
+    }
+  }
 
   let files: BrowseFileEntry[] = $state([]);
   let filterQuery = $state('');
@@ -81,6 +151,10 @@
   let listenerGen = 0;
   let browseTimeout: ReturnType<typeof setTimeout> | undefined;
   const MAX_BROWSE_FILES = 1_000;
+  /** Matches `MAX_LISTED_FILES` in `ed2k::source_browse`. The table is
+   *  windowed by `TableWindow`, so large eMule shares stay smooth. */
+  const MAX_SOURCE_BROWSE_FILES = 25_000;
+  let maxListedFiles = $derived(source ? MAX_SOURCE_BROWSE_FILES : MAX_BROWSE_FILES);
   const instanceId = Math.random().toString(36).slice(2, 10);
   // M4: per-request gen used to disambiguate result/error events
   // from successive browses. Without it, a late error from request
@@ -223,6 +297,12 @@
 
   let filteredTotalSize = $derived(filteredFiles.reduce((sum, f) => sum + f.size, 0));
   let isFiltered = $derived(Boolean(filterQuery.trim()) || typeFilter !== 'All' || hidingOwned || activeFolder !== '');
+  const fileWindow = new TableWindow(() => filteredFiles.length, {
+    minRows: 120,
+    rowHeight: 42,
+    rowSelector: 'tr.browse-row',
+  });
+  let visibleFiles = $derived(fileWindow.slice(filteredFiles));
 
   /** A file's length, bitrate and codec as one line, when its friend sent any. */
   function mediaLine(file: BrowseFileEntry): string {
@@ -240,7 +320,7 @@
    *  more. An older friend's answer cut short by its byte budget is invisible. */
   let truncation = $derived.by((): 'known' | 'maybe' | null => {
     if (total !== null) return total > files.length ? 'known' : null;
-    return received >= MAX_BROWSE_FILES ? 'maybe' : null;
+    return received >= maxListedFiles ? 'maybe' : null;
   });
 
   /** The filter in the box and the type bar, as the friend would be asked it. */
@@ -251,7 +331,8 @@
   /** Searching all their files would find more than the list on screen holds:
    *  it was cut short, or narrowed by a different search. */
   let canSearchAll = $derived(
-    !searchUnsupported &&
+    !source &&
+      !searchUnsupported &&
       (currentFilter.text !== '' || currentFilter.fileType !== null) &&
       (listedFilter
         ? listedFilter.text !== currentFilter.text || listedFilter.fileType !== currentFilter.fileType
@@ -259,13 +340,13 @@
   );
 
   function searchAll() {
-    if (!friendHash || !canSearchAll) return;
-    void requestBrowse(friendHash, true, { ...currentFilter });
+    if (!browseKey || !canSearchAll) return;
+    void requestBrowse(browseKey, true, { ...currentFilter });
   }
 
   function showAllFiles() {
-    if (!friendHash) return;
-    void requestBrowse(friendHash, true);
+    if (!browseKey) return;
+    void requestBrowse(browseKey, true);
   }
 
   function isInLibrary(file: BrowseFileEntry): boolean {
@@ -410,6 +491,8 @@
    *  opening the dialog resets the category separately. */
   function resetResultViewState() {
     total = null;
+    partialList = false;
+    sourceDialAddress = null;
     listedFilter = null;
     searchUnsupported = false;
     received = 0;
@@ -430,6 +513,8 @@
     total = listing.total;
     received = listing.received;
     listFetchedAt = listing.fetchedAt;
+    if (listing.dialAddress !== undefined) sourceDialAddress = listing.dialAddress;
+    if (listing.partial !== undefined) partialList = listing.partial;
   }
 
   /** A failure keeps a list already on screen (cached, or the one a refresh
@@ -457,7 +542,7 @@
     // Capture outside the `if` so cleanup can cancel the in-flight
     // request even after `open` has already gone false (the previous
     // `hash` lived inside the branch and was out of scope on close).
-    const hash = friendHash;
+    const hash = browseKey;
     if (open && hash) {
       // Capture the generation BEFORE awaiting so we can detect a
       // close/re-open race: if the user closes the dialog (or
@@ -512,8 +597,8 @@
     }
     return () => {
       if (expectedRequestId && hash) {
-        void cancelBrowseFriend(hash, expectedRequestId).catch((e) =>
-          console.error('Failed to cancel friend browse:', e),
+        void sendCancel(hash, expectedRequestId).catch((e) =>
+          console.error('Failed to cancel browse:', e),
         );
       }
       listenerGen++;
@@ -534,12 +619,15 @@
       downloadedHashes = new Set();
       downloadingHashes = new Set();
       clearTimeout(browseTimeout);
+      sourceStage = null;
       if (unlisten) { unlisten(); unlisten = null; }
       if (unlistenError) { unlistenError(); unlistenError = null; }
+      if (unlistenStatus) { unlistenStatus(); unlistenStatus = null; }
     };
   });
 
   let unlistenError: UnlistenFn | null = null;
+  let unlistenStatus: UnlistenFn | null = null;
 
   /**
    * Retry the whole browse, listeners included.
@@ -554,7 +642,7 @@
    * swapped when the answer lands, or kept (marked stale) if none does.
    */
   async function retryBrowse() {
-    const hash = friendHash;
+    const hash = browseKey;
     if (!hash) return;
     const keepList = files.length > 0;
     const gen = ++listenerGen;
@@ -597,16 +685,21 @@
   async function setupListener(gen: number, hash: string): Promise<boolean> {
     if (unlisten) { unlisten(); unlisten = null; }
     if (unlistenError) { unlistenError(); unlistenError = null; }
+    if (unlistenStatus) { unlistenStatus(); unlistenStatus = null; }
+    // A source's events carry no peer hash: the request id alone is theirs.
+    const forThisPeer = (userHash: string | undefined) => Boolean(source) || userHash === hash;
     let fn: UnlistenFn;
     try {
       fn = await listen<{
-        user_hash: string;
+        user_hash?: string;
         request_id: string;
         files: BrowseFileEntry[];
         total?: number | null;
         filtered?: boolean;
-      }>('ember:browse-result', (event) => {
-        if (event.payload.user_hash !== hash) return;
+        partial?: boolean;
+        dial_address?: string | null;
+      }>(source ? 'source-browse:result' : 'ember:browse-result', (event) => {
+        if (!forThisPeer(event.payload.user_hash)) return;
         // Only accept results for the in-flight browse generation.
         // `currentBrowseGen === 0` means dismissed; mismatch vs
         // `expectedBrowseGen` means a stale result from a prior open.
@@ -625,14 +718,18 @@
         const raw = Array.isArray(event.payload.files) ? event.payload.files : [];
         const unique = [...new Map(raw.map((f) => [f.hash, f])).values()];
         const reported = event.payload.total;
+        const dialAddress = parseDialAddress(event.payload.dial_address);
+        const partial = event.payload.partial === true;
         const listing: CachedListing = {
-          files: unique.slice(0, MAX_BROWSE_FILES),
+          files: unique.slice(0, maxListedFiles),
           total:
             typeof reported === 'number' && Number.isSafeInteger(reported) && reported >= 0
               ? reported
               : null,
           received: raw.length,
           fetchedAt: Math.floor(Date.now() / 1000),
+          dialAddress,
+          partial,
         };
         // A search's answer is not their listing: the cache keeps the full one.
         const narrowed = event.payload.filtered === true ? pendingFilter : null;
@@ -643,6 +740,7 @@
         applyListing(listing);
         listedFilter = narrowed;
         searchUnsupported = pendingFilter !== null && !narrowed;
+        sourceStage = null;
         loading = false;
         refreshing = false;
         refreshError = null;
@@ -666,8 +764,8 @@
 
     let errFn: UnlistenFn;
     try {
-      errFn = await listen<{ user_hash: string; request_id: string; reason: string }>('ember:browse-error', (event) => {
-        if (event.payload.user_hash !== hash) return;
+      errFn = await listen<{ user_hash?: string; request_id: string; reason: string }>(source ? 'source-browse:error' : 'ember:browse-error', (event) => {
+        if (!forThisPeer(event.payload.user_hash)) return;
         // M4: key on browse generation so a late error after a
         // successful result (gen cleared) is discarded, and a stale
         // error from a prior open can't land after reopen.
@@ -680,11 +778,9 @@
         // Run the backend reason through `translateError` so a coded error is
         // localized; a plain string falls through unchanged, and an empty
         // reason uses the friendly offline fallback.
-        failBrowse(
-          event.payload.reason
-            ? translateError(event.payload.reason, m.browse_failed_offline())
-            : m.browse_failed_offline(),
-        );
+        const fallback = source ? m.browse_source_failed() : m.browse_failed_offline();
+        sourceStage = null;
+        failBrowse(event.payload.reason ? translateError(event.payload.reason, fallback) : fallback);
         currentBrowseGen = 0;
       });
     } catch (e) {
@@ -699,6 +795,23 @@
     }
     if (gen !== listenerGen) { errFn(); return false; }
     unlistenError = errFn;
+
+    if (source) {
+      try {
+        const statusFn = await listen<{ request_id: string; stage: string }>('source-browse:status', (event) => {
+          if (currentBrowseGen === 0 || event.payload.request_id !== expectedRequestId) return;
+          const stage = event.payload.stage;
+          if (stage === 'connecting' || stage === 'waiting_callback' || stage === 'receiving') {
+            sourceStage = stage;
+          }
+        });
+        if (gen !== listenerGen) { statusFn(); return false; }
+        unlistenStatus = statusFn;
+      } catch (e) {
+        // Only the progress line is lost; the result still arrives.
+        console.warn('BrowseFriendDialog: failed to register browse-status listener', e);
+      }
+    }
     return true;
   }
 
@@ -733,8 +846,9 @@
     const myRequestId = expectedRequestId;
     // Generations restart at zero on every close, so only the request id says
     // whether this is still the request on screen once the call returns.
+    sourceStage = null;
     try {
-      await browseFriend(hash, myRequestId, filter);
+      await sendBrowse(hash, myRequestId, filter);
       if (expectedRequestId !== myRequestId) return;
       browseTimeout = setTimeout(() => {
         if (
@@ -742,19 +856,22 @@
           expectedRequestId === myRequestId &&
           (loading || refreshing)
         ) {
-          failBrowse(m.browse_request_timed_out());
-          void cancelBrowseFriend(hash, myRequestId).catch((e) =>
-            console.error('Failed to cancel friend browse:', e),
+          sourceStage = null;
+          failBrowse(source ? m.browse_source_timed_out() : m.browse_request_timed_out());
+          void sendCancel(hash, myRequestId).catch((e) =>
+            console.error('Failed to cancel browse:', e),
           );
           currentBrowseGen = 0;
           // Already cancelled: closing the dialog must not cancel it again.
           expectedRequestId = '';
         }
-      }, 30_000);
+      }, source ? SOURCE_BROWSE_TIMEOUT_MS : BROWSE_TIMEOUT_MS);
     } catch (e: unknown) {
       if (expectedRequestId !== myRequestId) return;
       failBrowse(translateError(e, m.browse_failed_to_browse()));
       currentBrowseGen = 0;
+      // Refused before it started, so there is nothing to cancel on close.
+      if (source) expectedRequestId = '';
     }
   }
 
@@ -776,8 +893,10 @@
     if (downloadedHashes.has(file.hash) || downloadingHashes.has(file.hash)) return false;
     if (!quiet) downloadError = null;
     downloadingHashes = new Set(downloadingHashes).add(file.hash);
-    const peerIp = hasUsableFriendAddress ? friendLastIp.trim() : '';
-    const peerPort = hasUsableFriendAddress ? friendLastPort : 0;
+    // A source that can be dialed is this file's first source too; one that
+    // has to call back is found again by the download's own search.
+    const peerIp = source ? (sourceDialAddress?.ip ?? '') : hasUsableFriendAddress ? friendLastIp.trim() : '';
+    const peerPort = source ? (sourceDialAddress?.port ?? 0) : hasUsableFriendAddress ? friendLastPort : 0;
     try {
       await startDownload(
         file.hash,
@@ -788,11 +907,11 @@
         undefined,
         file.ember_file_hash,
         file.aich_hash,
-        friendHash,
+        source ? undefined : friendHash,
       );
       downloadedHashes = new Set(downloadedHashes).add(file.hash);
       queuedCount++;
-      if (!hasUsableFriendAddress) {
+      if (!source && !hasUsableFriendAddress) {
         downloadNote = m.browse_download_discovery_note();
       }
       return true;
@@ -986,6 +1105,7 @@
     clearTimeout(copyResetTimer);
     if (unlisten) { unlisten(); unlisten = null; }
     if (unlistenError) { unlistenError(); unlistenError = null; }
+    if (unlistenStatus) { unlistenStatus(); unlistenStatus = null; }
   });
 </script>
 
@@ -1016,8 +1136,8 @@
         <span class="dlg-avatar" aria-hidden="true"><DialogIcon name="folder" size={18} /></span>
         <div class="browse-header-text">
           <h3 id="browse-title-{instanceId}">{m.browse_title_prefix()}</h3>
-          <p id="browse-subtitle-{instanceId}" class="browse-subtitle" title={friendName || friendHash}>
-            <bdi dir="auto">{friendName || friendHash.slice(0, 8) + '\u2026'}</bdi>
+          <p id="browse-subtitle-{instanceId}" class="browse-subtitle" title={source ? source.name : friendName || friendHash}>
+            <bdi dir="auto">{peerName}</bdi>
           </p>
         </div>
         <div class="browse-header-actions">
@@ -1043,7 +1163,7 @@
 
       <div class="browse-body">
         {#if loading}
-          <div class="browse-status" role="status">{m.browse_requesting()}</div>
+          <div class="browse-status" role="status">{loadingLabel()}</div>
         {:else if error}
           <div class="browse-error">
             <p role="alert">{error}</p>
@@ -1119,7 +1239,7 @@
                 >
                   <option value="">{m.browse_all_folders()}</option>
                   {#each folderOptions as option (option.path)}
-                    <option value={option.path}>{'\u00a0\u00a0'.repeat(option.depth)}{option.name} ({formatNumber(option.count)})</option>
+                    <option value={option.path}>{'\u00a0\u00a0'.repeat(option.depth)}{folderLabel(option.name)} ({formatNumber(option.count)})</option>
                   {/each}
                 </select>
               {/if}
@@ -1270,7 +1390,9 @@
             </div>
           {:else if truncation === 'known'}
             <div class="browse-banner browse-banner-note" role="status">
-              <span>{m.browse_showing_of_total({ shown: formatNumber(files.length), total: formatNumber(total ?? 0) })}</span>
+              <span>{source
+                ? m.browse_source_showing_of_total({ shown: formatNumber(files.length), total: formatNumber(total ?? 0) })
+                : m.browse_showing_of_total({ shown: formatNumber(files.length), total: formatNumber(total ?? 0) })}</span>
               {#if canSearchAll}
                 <button type="button" class="browse-link-btn" disabled={refreshing} onclick={searchAll}>
                   {m.browse_search_all({ total: formatNumber(total ?? 0) })}
@@ -1282,6 +1404,9 @@
           {/if}
           {#if searchUnsupported}
             <div class="browse-banner browse-banner-note" role="status">{m.browse_search_unsupported()}</div>
+          {/if}
+          {#if partialList}
+            <div class="browse-banner browse-banner-note" role="status">{m.browse_source_partial()}</div>
           {/if}
           {#if queuedCount > 0}
             <div class="browse-banner browse-banner-success" role="status">
@@ -1306,7 +1431,7 @@
           {#if filteredFiles.length === 0}
             <div class="browse-status browse-status-compact">{m.browse_no_match()}</div>
           {:else}
-            <div class="browse-table-wrap">
+            <div class="browse-table-wrap" bind:this={fileWindow.scroller}>
               <table class="browse-table">
                 <thead>
                   <tr>
@@ -1338,11 +1463,14 @@
                     <th class="col-action">{m.browse_col_action()}</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {#each filteredFiles as file (file.hash)}
+                <tbody bind:this={fileWindow.body}>
+                  {#if fileWindow.topPad > 0}
+                    <tr class="vpad-row" aria-hidden="true" style="height: {fileWindow.topPad}px;"><td colspan="4"></td></tr>
+                  {/if}
+                  {#each visibleFiles as file (file.hash)}
                     {@const selectable = isSelectable(file)}
                     {@const media = mediaLine(file)}
-                    <tr class:selected={selectable && selectedHashes.has(file.hash)}>
+                    <tr class="browse-row" class:selected={selectable && selectedHashes.has(file.hash)}>
                       <td class="col-select">
                         <input
                           type="checkbox"
@@ -1381,7 +1509,7 @@
                         </div>
                         {#if (file.folder && !activeFolder) || media}
                           <div class="name-meta">
-                            {#if file.folder && !activeFolder}<bdi dir="auto" class="name-folder">{file.folder}</bdi>{/if}
+                            {#if file.folder && !activeFolder}<bdi dir="auto" class="name-folder">{folderLabel(file.folder)}</bdi>{/if}
                             {#if media}<span class="name-media">{media}</span>{/if}
                           </div>
                         {/if}
@@ -1420,6 +1548,9 @@
                       </td>
                     </tr>
                   {/each}
+                  {#if fileWindow.bottomPad > 0}
+                    <tr class="vpad-row" aria-hidden="true" style="height: {fileWindow.bottomPad}px;"><td colspan="4"></td></tr>
+                  {/if}
                 </tbody>
               </table>
             </div>
@@ -1886,6 +2017,12 @@
 
   .browse-table tbody tr.selected td {
     background: var(--table-row-selected);
+  }
+
+  .browse-table tbody tr.vpad-row td {
+    padding: 0;
+    border: none;
+    background: transparent !important;
   }
 
   .sort-btn {

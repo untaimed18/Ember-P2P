@@ -172,6 +172,8 @@ ember_macros::command_table! {
     commands::peers::reject_friend_request,
     commands::peers::browse_friend,
     commands::peers::cancel_browse_friend,
+    commands::peers::browse_source,
+    commands::peers::cancel_browse_source,
     commands::peers::retry_friend_search,
     commands::peers::is_friend_discoverable,
     commands::peers::is_identity_online_elsewhere,

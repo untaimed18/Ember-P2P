@@ -1397,6 +1397,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: cb_src.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             // Fresh row → fresh timestamp, always.
@@ -1432,6 +1434,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: dc_src.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             state.callback_row_pending_since.insert(
@@ -1466,6 +1470,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                         // our callback to it.
                                         origin: Some(crate::types::SourceOrigin::Server),
                                         placeholder: true,
+                                        browsable: None,
+                                        friend_hash: None,
                                     },
                                 );
                                 state.callback_row_pending_since.insert(
@@ -1547,6 +1553,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     // search's own answer list.
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: false,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                         }
@@ -1616,6 +1624,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: cb_src.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             // Fresh row → fresh timestamp, always.
@@ -1654,6 +1664,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: dc_src.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             state.callback_row_pending_since.insert(
@@ -1702,6 +1714,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: ls.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Server),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             state.callback_row_pending_since.insert(
@@ -2001,6 +2015,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: cb_src.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             // Fresh row → fresh timestamp, always.
@@ -2039,6 +2055,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                                     user_hash: dc_src.source_user_hash,
                                     origin: Some(crate::types::SourceOrigin::Kad),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                             state.callback_row_pending_since.insert(

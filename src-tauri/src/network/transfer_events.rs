@@ -309,6 +309,24 @@ fn remove_leftover_partial(path: &std::path::Path, root: &str) -> std::io::Resul
     }
 }
 
+/// Verified mutual friend's Ember hash for an eD2K peer, from the
+/// friend-proven link on its credit record (`ember_hash`, never the
+/// SecIdent-vouched `proven_ember_hash`, which only proves a key was shown).
+async fn verified_mutual_friend(
+    user_hash: Option<[u8; 16]>,
+    credit_manager: &Arc<RwLock<CreditManager>>,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
+) -> Option<String> {
+    let uh = user_hash.filter(|h| *h != [0u8; 16])?;
+    let eh = credit_manager.read().await.get_record(&uh)?.ember_hash?;
+    mutual_friend_hashes
+        .read()
+        .await
+        .contains(&eh)
+        .then(|| hex::encode(eh))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_download_event(
     event: DownloadEvent,
     app_handle: &crate::host::AppHandle,
@@ -320,6 +338,7 @@ pub(super) async fn handle_download_event(
     remove_finished: bool,
     a4af: &Arc<RwLock<ed2k::a4af::A4AFManager>>,
     credit_manager: &Arc<RwLock<CreditManager>>,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
     download_roots: &[String],
     db_progress_batch: &mut DbProgressBatch,
     // Pending-since tracking for KAD callback placeholder rows. When
@@ -655,6 +674,10 @@ pub(super) async fn handle_download_event(
             } else {
                 (None, None)
             };
+            let browsable =
+                crate::network::ed2k::source_browse::peer_browsable(live_hash, &ip, port);
+            let friend_hash =
+                verified_mutual_friend(live_hash, credit_manager, mutual_friend_hashes).await;
             let (placeholder_removed, source_payload, detail_origin, seen_complete) = {
                 let mut mgr = transfer_manager.write().await;
                 let counts_before = mgr.source_counts(&transfer_id);
@@ -686,6 +709,8 @@ pub(super) async fn handle_download_event(
                         // We are in contact with this peer, so whatever row is
                         // here stops being a not-yet-contacted placeholder.
                         placeholder: false,
+                        browsable,
+                        friend_hash: friend_hash.clone(),
                     },
                 );
                 // Report what the row now holds, not only what this lookup
@@ -787,6 +812,8 @@ pub(super) async fn handle_download_event(
                     // discovery placeholder was seeded for) shows its Origin
                     // straight away, rather than blank until the next snapshot.
                     "origin": detail_origin,
+                    "browsable": browsable,
+                    "friend_hash": friend_hash,
                 }),
             );
             if let Some(payload) = source_payload {
@@ -1099,10 +1126,13 @@ pub(super) async fn handle_download_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_upload_event(
     event: UploadEvent,
     app_handle: &crate::host::AppHandle,
     transfer_manager: &Arc<RwLock<TransferManager>>,
+    credit_manager: &Arc<RwLock<CreditManager>>,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
     promoted_out: &mut Vec<Transfer>,
     stats_manager: &mut StatsManager,
     upload_speed_limit: u64,
@@ -1120,6 +1150,16 @@ pub(super) async fn handle_upload_event(
             wait_seconds,
             ember_hash,
         } => {
+            let uh_bytes = user_hash.as_deref().and_then(parse_ed2k_hash16);
+            let (peer_ip, peer_port) = peer_addr
+                .parse::<std::net::SocketAddr>()
+                .map(|a| (a.ip().to_string(), a.port()))
+                .unwrap_or_else(|_| (peer_addr.clone(), 0));
+            let browsable = crate::network::ed2k::source_browse::peer_browsable(
+                uh_bytes, &peer_ip, peer_port,
+            );
+            let friend_hash =
+                verified_mutual_friend(uh_bytes, credit_manager, mutual_friend_hashes).await;
             let transfer = Transfer {
                 id: event.transfer_id.clone(),
                 file_name,
@@ -1170,6 +1210,8 @@ pub(super) async fn handle_upload_event(
                 up_peer_part_status: None,
                 ember_verified: false,
                 friends_only: false,
+                browsable,
+                friend_hash,
             };
             {
                 let mut mgr = transfer_manager.write().await;

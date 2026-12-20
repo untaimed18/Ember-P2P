@@ -2131,7 +2131,7 @@ pub(in crate::network) async fn on_upload_event(
     }
 
     let mut promoted = Vec::new();
-    if let Err(p) = std::panic::AssertUnwindSafe(handle_upload_event(event, app_handle, transfer_manager, &mut promoted, stats_manager, bandwidth_limiter.effective_upload_rate())).catch_unwind().await {
+    if let Err(p) = std::panic::AssertUnwindSafe(handle_upload_event(event, app_handle, transfer_manager, credit_manager, mutual_friend_hashes, &mut promoted, stats_manager, bandwidth_limiter.effective_upload_rate())).catch_unwind().await {
         error!("handle_upload_event panicked, dropping event: {}", describe_panic(&*p));
     }
     for t in promoted {

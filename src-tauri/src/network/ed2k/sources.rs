@@ -287,6 +287,10 @@ pub struct DownloadSourceEntry {
     pub sending_at_pause: bool,
     /// When a resume last used that allowance on this source.
     pub last_pause_redial: Option<Instant>,
+    /// One-shot callback requested by the user clicking Browse on a
+    /// firewalled source — even when the row is already `OnQueue` rather than
+    /// `WaitCallbackKad`. Cleared as soon as the sweep sends the callback.
+    pub browse_callback_requested: bool,
 }
 
 /// How often one source may be asked early because a resume found it was
@@ -322,6 +326,7 @@ impl DownloadSourceEntry {
             available_parts: Vec::new(),
             sending_at_pause: false,
             last_pause_redial: None,
+            browse_callback_requested: false,
         }
     }
 
@@ -385,11 +390,17 @@ impl DownloadSourceEntry {
     /// other states, so a lost callback is retried promptly. Gated on having
     /// buddy info so we never spin on a source we can't actually call back.
     pub fn kad_callback_reask_due(&self) -> bool {
+        let has_kad_buddy = self.callback_buddy_ip.is_some()
+            && self.callback_buddy_hash.is_some()
+            && self.callback_ember_buddy_noise.is_none();
+        if !has_kad_buddy {
+            return false;
+        }
+        if self.browse_callback_requested {
+            return true;
+        }
         matches!(self.state, DownloadSourceState::WaitCallbackKad)
             && !self.callback_route_exhausted()
-            && self.callback_buddy_ip.is_some()
-            && self.callback_buddy_hash.is_some()
-            && self.callback_ember_buddy_noise.is_none()
             && self.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
     }
 
@@ -400,16 +411,22 @@ impl DownloadSourceEntry {
     /// the initial dial checked. A row whose trailer has lapsed stops reasking
     /// rather than spending the rest of its budget on consent that has expired.
     pub fn ember_callback_reask_due(&self, now: i64) -> bool {
-        matches!(self.state, DownloadSourceState::WaitCallbackKad)
-            && !self.callback_route_exhausted()
-            && self.callback_buddy_ip.is_some()
+        let has_ember_buddy = self.callback_buddy_ip.is_some()
             && self.callback_ember_buddy_noise.is_some()
             && self.callback_ember_buddy_id.is_some()
             && self.callback_ember_publisher.is_some()
             && self.callback_ember_token.is_some()
             && self
                 .callback_ember_endorsed_until
-                .is_some_and(|until| until > now)
+                .is_some_and(|until| until > now);
+        if !has_ember_buddy {
+            return false;
+        }
+        if self.browse_callback_requested {
+            return true;
+        }
+        matches!(self.state, DownloadSourceState::WaitCallbackKad)
+            && !self.callback_route_exhausted()
             && self.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
     }
 
@@ -1282,6 +1299,48 @@ impl PerFileSourceList {
         })
     }
 
+    /// Make a firewalled row's next callback request due now, for a browse
+    /// the user just asked for, as eMule's "View Files" calls a LowID client
+    /// back at once (`CUpDownClient::RequestSharedFileList`). Works even when
+    /// the peer already queued us (`OnQueue`) and disconnected — the buddy is
+    /// still on the row and the sweep sends one callback without disturbing
+    /// the queue state, under the same per-buddy rate limit as any other.
+    /// `false` when the row has no callback buddy to ask.
+    pub fn hurry_callback(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: Option<[u8; 16]>,
+    ) -> bool {
+        let idx = self.resolve_idx(ip, port, user_hash).or_else(|| {
+            user_hash.and_then(|h| self.sources.iter().position(|s| s.source_user_hash == Some(h)))
+        });
+        let Some(s) = idx.map(|i| &mut self.sources[i]) else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let has_kad_buddy = s.callback_buddy_ip.is_some()
+            && s.callback_buddy_hash.is_some()
+            && s.callback_ember_buddy_noise.is_none();
+        let has_ember_buddy = s.callback_buddy_ip.is_some()
+            && s.callback_ember_buddy_noise.is_some()
+            && s.callback_ember_buddy_id.is_some()
+            && s.callback_ember_publisher.is_some()
+            && s.callback_ember_token.is_some()
+            && s.callback_ember_endorsed_until.is_some_and(|until| until > now);
+        if !(has_kad_buddy || has_ember_buddy) {
+            return false;
+        }
+        s.browse_callback_requested = true;
+        if matches!(s.state, DownloadSourceState::WaitCallbackKad) {
+            let due = Duration::from_secs(KAD_CALLBACK_REASK_SECS as u64);
+            if s.last_asked.elapsed() < due {
+                s.last_asked = Instant::now().checked_sub(due).unwrap_or(s.last_asked);
+            }
+        }
+        true
+    }
+
     /// Callback requests already sent for this row, so the caller can vary
     /// which candidate buddy port the next one targets.
     pub fn callback_attempts(&self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) -> u32 {
@@ -1298,8 +1357,13 @@ impl PerFileSourceList {
         user_hash: Option<[u8; 16]>,
     ) {
         if let Some(s) = self.find_mut(ip, port, user_hash) {
-            s.last_asked = Instant::now();
-            s.callback_reasks_sent = s.callback_reasks_sent.saturating_add(1);
+            let was_browse_only =
+                s.browse_callback_requested && !matches!(s.state, DownloadSourceState::WaitCallbackKad);
+            s.browse_callback_requested = false;
+            if !was_browse_only {
+                s.last_asked = Instant::now();
+                s.callback_reasks_sent = s.callback_reasks_sent.saturating_add(1);
+            }
         }
     }
 
@@ -3496,6 +3560,61 @@ impl SourceManager {
         }
     }
 
+    /// Make the LowID source with `user_hash` due an `OP_CALLBACKREQUEST` on
+    /// the next sweep, for a browse the user just asked for. Only a live
+    /// (non-expired) row on the currently connected server whose identity an
+    /// earlier answer confirmed — matching `get_lowid_sources_needing_callback`.
+    pub fn hurry_lowid_callback(
+        &mut self,
+        file_hash: &[u8; 16],
+        user_hash: [u8; 16],
+        server_ip: u32,
+        server_port: u16,
+    ) -> bool {
+        if user_hash == [0u8; 16] {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let Some(entries) = self.sources.get_mut(file_hash) else {
+            return false;
+        };
+        let mut hurried = false;
+        for entry in entries.iter_mut().filter(|e| {
+            e.client_id > 0
+                && e.user_hash == user_hash
+                && e.callback_answered_at.is_some()
+                && e.server_ip == server_ip
+                && e.server_port == server_port
+                && now.saturating_sub(e.last_seen) < SOURCE_EXPIRY_SECS
+        }) {
+            entry.last_callback_at = None;
+            hurried = true;
+        }
+        hurried
+    }
+
+    /// Same as [`Self::hurry_lowid_callback`] across the active/pending
+    /// download files `active_files`, for a browse started outside a specific
+    /// download (Uploads, Queue, Clients).
+    pub fn hurry_lowid_callback_any(
+        &mut self,
+        active_files: &[[u8; 16]],
+        user_hash: [u8; 16],
+        server_ip: u32,
+        server_port: u16,
+    ) -> bool {
+        if user_hash == [0u8; 16] {
+            return false;
+        }
+        let mut hurried = false;
+        for file_hash in active_files {
+            if self.hurry_lowid_callback(file_hash, user_hash, server_ip, server_port) {
+                hurried = true;
+            }
+        }
+        hurried
+    }
+
     /// Link a just-connected server-LowID callback to the LowID source row we
     /// already track for it, stamping the peer's now-known user hash so the
     /// swarm isn't double-counted.
@@ -3891,6 +4010,85 @@ mod tests {
         assert!(pfs.callback_reask_due(ip, 4662, None));
         pfs.mark_callback_requested(ip, 4662, None);
         assert!(!pfs.callback_reask_due(ip, 4662, None));
+    }
+
+    /// A browse asked for a firewalled source makes its buddy callback due at
+    /// once, without spending an attempt; a row with no callback route is
+    /// left alone.
+    #[test]
+    fn a_browse_hurries_only_a_row_waiting_on_a_callback() {
+        let hash = [0x45; 16];
+        let ip = Ipv4Addr::new(5, 5, 5, 6);
+        let user = [0xBC; 16];
+        let mut pfs = PerFileSourceList::new(hash, MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(ip, 4662, 0));
+        assert!(!pfs.hurry_callback(ip, 4662, None), "no buddy, nothing to hurry");
+
+        pfs.set_kad_callback_buddy(ip, 4662, Ipv4Addr::new(6, 6, 6, 7), 4672, [0xAA; 16], Some(user), true);
+        pfs.mark_callback_requested(ip, 4662, None);
+        assert!(!pfs.callback_reask_due(ip, 4662, None));
+        let attempts = pfs.callback_attempts(ip, 4662, None);
+
+        assert!(pfs.hurry_callback(Ipv4Addr::new(9, 9, 9, 9), 1, Some(user)), "found by user hash");
+        assert!(pfs.callback_reask_due(ip, 4662, None));
+        assert_eq!(pfs.callback_attempts(ip, 4662, None), attempts);
+
+        // Once the source has called back and queued us, Browse can still send
+        // one callback without disturbing the OnQueue state or spending attempts.
+        pfs.mark_callback_requested(ip, 4662, None);
+        pfs.set_on_queue(ip, 4662, Some(17), None);
+        assert!(!pfs.callback_reask_due(ip, 4662, None));
+        let queued_attempts = pfs.callback_attempts(ip, 4662, None);
+        assert!(pfs.hurry_callback(ip, 4662, Some(user)));
+        assert!(pfs.callback_reask_due(ip, 4662, None));
+        pfs.mark_callback_requested(ip, 4662, None);
+        assert!(!pfs.callback_reask_due(ip, 4662, None), "one-shot flag clears after send");
+        assert_eq!(pfs.callback_attempts(ip, 4662, None), queued_attempts);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { rank: Some(17) }));
+    }
+
+    /// Only a LowID row whose identity a callback confirmed is hurried, and
+    /// clearing its stamp puts it back among those needing a callback.
+    #[test]
+    fn a_browse_hurries_a_confirmed_lowid_callback() {
+        let file = [0x46; 16];
+        let inactive_file = [0x47; 16];
+        let user = [0xCD; 16];
+        let (server_ip, server_port) = (0x0102_0304, 4661);
+        let (other_ip, other_port) = (0x0506_0708, 4661);
+        let mut sm = SourceManager::new();
+        sm.register_lowid_source(file, 1234, 4662, server_ip, server_port, user, 0, None);
+        assert!(
+            !sm.hurry_lowid_callback(&file, user, server_ip, server_port),
+            "the hash was never confirmed"
+        );
+
+        sm.mark_callback_sent(&file, 1234);
+        sm.link_lowid_callback_identity(server_ip, server_port, 4662, user);
+        assert!(sm
+            .get_lowid_sources_needing_callback(&file, server_ip, server_port, FILEREASKTIME_SECS)
+            .is_empty());
+        assert!(
+            !sm.hurry_lowid_callback(&file, user, other_ip, other_port),
+            "wrong server must not match"
+        );
+        assert!(
+            !sm.hurry_lowid_callback_any(&[inactive_file], user, server_ip, server_port),
+            "inactive download must not match"
+        );
+        assert!(sm.hurry_lowid_callback_any(&[inactive_file, file], user, server_ip, server_port));
+        assert_eq!(
+            sm.get_lowid_sources_needing_callback(&file, server_ip, server_port, FILEREASKTIME_SECS),
+            vec![1234]
+        );
+        assert!(!sm.hurry_lowid_callback(&file, [0xEE; 16], server_ip, server_port));
+
+        // Expired rows must not be hurried.
+        sm.mark_callback_sent(&file, 1234);
+        for e in sm.sources.get_mut(&file).unwrap().iter_mut() {
+            e.last_seen -= SOURCE_EXPIRY_SECS + 60;
+        }
+        assert!(!sm.hurry_lowid_callback(&file, user, server_ip, server_port));
     }
 
     /// The active-download source search re-reports a firewalled peer every

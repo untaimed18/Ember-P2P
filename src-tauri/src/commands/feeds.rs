@@ -4015,6 +4015,8 @@ fn list_transfer(id: &str, feed: &FollowedFeed, list_hash: &[u8; 16]) -> Transfe
         up_peer_part_status: None,
         ember_verified: false,
         friends_only: false,
+        browsable: None,
+        friend_hash: None,
     }
 }
 

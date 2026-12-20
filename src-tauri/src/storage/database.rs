@@ -5336,6 +5336,8 @@ impl Database {
                         // yet either way.
                         ember_verified: false,
                         friends_only: row.get::<_, i64>(16).unwrap_or(0) != 0,
+                        browsable: None,
+                        friend_hash: None,
                     })
                 },
             )?

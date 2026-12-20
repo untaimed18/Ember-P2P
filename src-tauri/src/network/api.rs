@@ -510,6 +510,21 @@ pub enum NetworkCommand {
         ember_hash: [u8; 16],
         request_id: String,
     },
+    /// Browse a download source's shared files, as eMule's "View Files"
+    /// does. Replies once started; the files arrive as `source-browse:*`
+    /// events.
+    BrowseSource {
+        /// The download the source came from, or `None` when browsing from the
+        /// Uploads, Upload Queue, or Known Clients tables.
+        transfer_id: Option<String>,
+        ip: String,
+        port: u16,
+        user_hash: Option<[u8; 16]>,
+        /// The row is waiting for the peer to call back, so it is never dialed.
+        awaiting_callback: bool,
+        request_id: String,
+        tx: oneshot::Sender<Result<(), String>>,
+    },
     FriendRemoved {
         ember_hash: [u8; 16],
         tx: oneshot::Sender<()>,

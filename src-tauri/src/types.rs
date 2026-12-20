@@ -322,6 +322,14 @@ pub struct Transfer {
     /// friends-only once complete. Only ever set, never cleared.
     #[serde(default)]
     pub friends_only: bool,
+    /// Uploads only: whether the peer's Hello lets others view its shared
+    /// files (or `Some(false)` after a refusal). `None` for downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
+    /// Uploads only: verified mutual friend's Ember hash (32-char hex), so
+    /// clicking Browse routes through Ember's friend-browse protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_hash: Option<String>,
 }
 
 fn default_priority() -> String {
@@ -414,6 +422,16 @@ pub struct SourceInfo {
     /// `client_software` free to mean only what the peer's Hello said.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placeholder: bool,
+    /// Whether the peer lets others view its shared files (eMule's "View
+    /// Files"), from the MISCOPTIONS1 tag of its Hello. `None` until we have
+    /// handshaken with it, or when its client sends no such tag. `Some(true)`
+    /// is still only a maybe: eMule cannot say "friends only" in this flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
+    /// Verified mutual friend's Ember hash (32-char hex) when this source is
+    /// already a mutual friend, so Browse routes through Ember's friend browse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_hash: Option<String>,
 }
 
 /// Where a source was first learned from — eMule's `CUpDownClient::m_nSourceFrom`
@@ -2557,6 +2575,13 @@ pub struct UploadQueueClient {
     /// ISO 3166-1 alpha-2 country code, geoip-resolved from `peer_ip`.
     pub country_code: Option<String>,
     pub is_friend: bool,
+    /// Verified Ember hash of a friend row (32-char hex), so Browse can route
+    /// mutual friends through Ember's friend-browse protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend_hash: Option<String>,
+    /// Whether this peer's Hello lets others view its shared files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
     /// Raw eMule version byte (Hello CT_EMULE_VERSION). Surfaces in the UI
     /// as a tooltip / column for diagnosing legacy-client penalties.
     pub emule_version: u8,
@@ -2698,6 +2723,13 @@ pub struct KnownClient {
     /// Clients can show a readable name even with no transfer history.
     #[serde(default)]
     pub nickname: String,
+    /// Whether this peer's Hello this session lets others view its shared files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsable: Option<bool>,
+    /// Listening TCP port this peer advertised in its Hello this session, when
+    /// known (`clients.met` only stores the IP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
 }
 
 /// Auto: as many upload slots as the upload rate can feed, by eMule's rule.

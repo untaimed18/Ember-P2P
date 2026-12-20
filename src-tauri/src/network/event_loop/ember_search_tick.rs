@@ -737,6 +737,8 @@ pub(in crate::network) async fn on_ember_search_tick(
                                     user_hash: src.user_hash,
                                     origin: Some(crate::types::SourceOrigin::Ember),
                                     placeholder: true,
+                                    browsable: None,
+                                    friend_hash: None,
                                 },
                             );
                         }

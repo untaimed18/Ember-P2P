@@ -1831,6 +1831,12 @@ impl TransferManager {
             // a worker event means we are in contact, which is precisely what
             // stops the row being a placeholder.
             existing.placeholder = source.placeholder;
+            if source.browsable.is_some() {
+                existing.browsable = source.browsable;
+            }
+            if source.friend_hash.is_some() {
+                existing.friend_hash = source.friend_hash;
+            }
         } else {
             const MAX_SOURCES_PER_TRANSFER: usize = 500;
             if sources.len() >= MAX_SOURCES_PER_TRANSFER {
@@ -1863,6 +1869,48 @@ impl TransferManager {
         );
         if seen_complete {
             self.note_seen_complete(transfer_id, chrono::Utc::now().timestamp());
+        }
+    }
+
+    /// Clear the "B" badge on every download source row and active upload row
+    /// belonging to a peer that just refused our browse (`OP_ASKSHAREDDENIEDANS`).
+    pub fn mark_peer_not_browsable(
+        &mut self,
+        user_hash: Option<[u8; 16]>,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+    ) {
+        let ip_str = (!ip.is_unspecified()).then(|| ip.to_string());
+        let hash_hex = user_hash.filter(|h| *h != [0u8; 16]).map(hex::encode);
+        for sources in self.source_details.values_mut() {
+            for s in sources.iter_mut() {
+                let same_hash = matches!((user_hash, s.user_hash), (Some(a), Some(b)) if a == b);
+                let same_addr = ip_str
+                    .as_deref()
+                    .is_some_and(|addr| s.ip == addr && (port == 0 || s.port == port));
+                if same_hash || same_addr {
+                    s.browsable = Some(false);
+                }
+            }
+        }
+        for transfer in self.active.values_mut() {
+            if transfer.direction != TransferDirection::Upload {
+                continue;
+            }
+            let same_hash = matches!(
+                (hash_hex.as_deref(), transfer.user_hash.as_deref()),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+            );
+            let same_ip = ip_str.as_deref().is_some_and(|addr| {
+                transfer.peer_id == addr
+                    || transfer
+                        .peer_id
+                        .strip_prefix(addr)
+                        .is_some_and(|rest| rest.starts_with(':'))
+            });
+            if same_hash || same_ip {
+                transfer.browsable = Some(false);
+            }
         }
     }
 
@@ -3166,6 +3214,8 @@ mod tests {
             up_peer_part_status: None,
             ember_verified: false,
             friends_only: false,
+            browsable: None,
+            friend_hash: None,
         }
     }
 
@@ -3198,6 +3248,8 @@ mod tests {
             user_hash: None,
             origin: None,
             placeholder: false,
+            browsable: None,
+            friend_hash: None,
         }
     }
 
@@ -4001,6 +4053,8 @@ mod tests {
                 user_hash: None,
                 origin: None,
                 placeholder: false,
+                browsable: None,
+                friend_hash: None,
             },
         );
         assert!(

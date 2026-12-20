@@ -384,16 +384,29 @@ pub(super) async fn upload_queue_snapshot(
         } else {
             hex::encode(entry.user_hash)
         };
-        let is_friend = entry
+        let verified_ember_id = entry
             .ember_pubkey
             .filter(|_| entry.ember_verified)
             .map(|pk| {
                 let hash = blake3::hash(&pk);
                 let mut ember_id = [0u8; 16];
                 ember_id.copy_from_slice(&hash.as_bytes()[..16]);
-                friends.contains(&ember_id)
+                ember_id
             })
-            .unwrap_or(false);
+            .or_else(|| {
+                (entry.user_hash != [0u8; 16])
+                    .then(|| cm.get_record(&entry.user_hash).and_then(|r| r.ember_hash))
+                    .flatten()
+            });
+        let friend_hash = verified_ember_id
+            .filter(|id| friends.contains(id))
+            .map(hex::encode);
+        let is_friend = friend_hash.is_some();
+        let browsable = super::ed2k::source_browse::peer_browsable(
+            (entry.user_hash != [0u8; 16]).then_some(entry.user_hash),
+            &peer_ip_str,
+            peer_port,
+        );
 
         out.push(crate::types::UploadQueueClient {
             user_hash: user_hash_hex,
@@ -412,6 +425,8 @@ pub(super) async fn upload_queue_snapshot(
             ident_state,
             country_code,
             is_friend,
+            friend_hash,
+            browsable,
             emule_version: entry.emule_version,
         });
     }
@@ -695,6 +710,11 @@ pub(super) async fn known_clients_snapshot(
                     .and_then(|ip| crate::geoip::lookup_country(geoip, ip))
             });
 
+            let uh_opt = (record.user_hash != [0u8; 16]).then_some(record.user_hash);
+            let ip_str = last_known_ip.as_deref().unwrap_or("");
+            let browsable = super::ed2k::source_browse::peer_browsable(uh_opt, ip_str, 0);
+            let listen_port = super::ed2k::source_browse::peer_listen_port(uh_opt, ip_str);
+
             crate::types::KnownClient {
                 user_hash: hex::encode(record.user_hash),
                 peer_name: record.peer_name.clone(),
@@ -711,6 +731,8 @@ pub(super) async fn known_clients_snapshot(
                 friend_hash: friend.map(hex::encode),
                 is_friend,
                 nickname: meta.map(|m| m.nickname.clone()).unwrap_or_default(),
+                browsable,
+                listen_port,
             }
         })
         .collect();

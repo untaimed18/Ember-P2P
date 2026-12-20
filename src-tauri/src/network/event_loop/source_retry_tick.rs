@@ -976,6 +976,8 @@ pub(in crate::network) async fn on_source_retry_tick(
                             user_hash: None,
                             origin: ready_origins.get(&(ip_s.clone(), *port)).copied(),
                             placeholder: false,
+                            browsable: None,
+                            friend_hash: None,
                         },
                     );
                 }
@@ -1186,6 +1188,8 @@ pub(in crate::network) async fn on_source_retry_tick(
                             user_hash: None,
                             origin: sm_origins.get(&(ip_s.clone(), *port)).copied(),
                             placeholder: false,
+                            browsable: None,
+                            friend_hash: None,
                         },
                     );
                 }

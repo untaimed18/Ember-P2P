@@ -871,6 +871,12 @@ pub struct PeerCapabilities {
     pub supports_secure_ident: bool,
     pub secure_ident_level: u8,
     pub supports_preview: bool,
+    /// `CT_EMULE_MISCOPTIONS1` bit 2 inverted: `Some(false)` when the peer
+    /// lets nobody view its shared files, `Some(true)` otherwise, `None` when
+    /// its Hello carried no MISCOPTIONS1. eMule's flag cannot tell
+    /// "Everybody" from "Friends", so `Some(true)` is only a maybe
+    /// (`UpdownClient.h:622`).
+    pub view_shared_files: Option<bool>,
     pub supports_multi_packet: bool,
     pub compatible_client: u8,
     pub version_major: u8,
@@ -2136,6 +2142,7 @@ pub fn parse_hello_answer(payload: &[u8]) -> io::Result<([u8; 16], PeerCapabilit
                 caps.comments_ver = ((int_val >> 4) & 0x0F) as u8;
                 caps.supports_multi_packet = ((int_val >> 1) & 0x01) != 0;
                 caps.supports_preview = (int_val & 0x01) != 0;
+                caps.view_shared_files = Some((int_val >> MO1_NO_VIEW_SHARED_FILES) & 0x01 == 0);
             }
             0xFE => {
                 // `is_ember` (and the old unused `epx_version` field) used
@@ -2686,6 +2693,9 @@ pub fn merge_caps(base: &mut PeerCapabilities, update: PeerCapabilities) {
     base.supports_secure_ident |= update.supports_secure_ident;
     base.secure_ident_level = base.secure_ident_level.max(update.secure_ident_level);
     base.supports_preview |= update.supports_preview;
+    if update.view_shared_files.is_some() {
+        base.view_shared_files = update.view_shared_files;
+    }
     base.supports_multi_packet |= update.supports_multi_packet;
     // Latches on, like eMule's flag: Hello and EmuleInfo arrive in either
     // order and each is sufficient on its own.

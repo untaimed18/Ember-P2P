@@ -1978,6 +1978,8 @@ pub(crate) async fn start_download_to(
         up_peer_part_status: None,
         ember_verified: false,
         friends_only: from_restricting_friend,
+        browsable: None,
+        friend_hash: None,
     };
 
     // A Failed download of this file whose progress is kept is resumed rather

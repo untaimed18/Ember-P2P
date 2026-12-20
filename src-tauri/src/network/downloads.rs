@@ -1502,6 +1502,8 @@ mod disk_space_probe_tests {
             up_peer_part_status: None,
             ember_verified: false,
             friends_only: false,
+            browsable: None,
+            friend_hash: None,
         }
     }
 

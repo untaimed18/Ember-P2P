@@ -2358,6 +2358,8 @@ async fn handle_command_inner(
                                 up_peer_part_status: None,
                                 ember_verified: false,
                                 friends_only: transfer_friends_only,
+                                browsable: None,
+                                friend_hash: None,
                             };
                             // Not best-effort: this row is what lets the download
                             // resume after a restart, so a swallowed failure here
@@ -6817,6 +6819,36 @@ async fn handle_command_inner(
             if cancel_browse_request(&mut state.pending_browse_requests, friend_eh, &request_id) {
                 dispatch_browse_head(state, app_handle, friend_eh).await;
             }
+        }
+
+        NetworkCommand::BrowseSource {
+            transfer_id,
+            ip,
+            port,
+            user_hash,
+            awaiting_callback,
+            request_id,
+            tx,
+        } => {
+            let started = super::source_browse::start_source_browse(
+                state,
+                settings,
+                transfer_manager,
+                source_manager,
+                shared_banned_ips,
+                app_handle,
+                ember_hash,
+                super::source_browse::SourceBrowseArgs {
+                    transfer_id,
+                    ip,
+                    port,
+                    user_hash,
+                    awaiting_callback,
+                    request_id,
+                },
+            )
+            .await;
+            let _ = tx.send(started);
         }
 
         NetworkCommand::BrowseFriend {

@@ -442,6 +442,8 @@ pub async fn download_collection_files(
             up_peer_part_status: None,
             ember_verified: false,
             friends_only: false,
+            browsable: None,
+            friend_hash: None,
         };
 
         let (active_now, persisted_transfer) = {

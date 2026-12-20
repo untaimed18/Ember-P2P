@@ -1554,6 +1554,7 @@ struct PeerConnection {
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
     held: Arc<peer_sessions::HeldRequests>,
+    tap: Arc<super::source_browse::Tap>,
     peer_addr: SocketAddr,
     peer_user_hash: [u8; 16],
     hello_caps: super::messages::PeerCapabilities,
@@ -1570,6 +1571,14 @@ impl PeerConnection {
         session: Option<peer_sessions::PeerSession>,
     ) -> Self {
         let held = Arc::new(peer_sessions::HeldRequests::default());
+        let (reader, writer, tap) = super::source_browse::tap_connection(
+            reader,
+            writer,
+            peer_addr,
+            peer_user_hash,
+            &hello_caps,
+            true,
+        );
         Self {
             reader: Box::new(peer_sessions::HoldingReader::new(reader, held.clone())),
             writer: Box::new(peer_sessions::FrameTrackingWriter::new(
@@ -1577,6 +1586,7 @@ impl PeerConnection {
                 held.clone(),
             )),
             held,
+            tap,
             peer_addr,
             peer_user_hash,
             hello_caps,
@@ -1588,6 +1598,14 @@ impl PeerConnection {
 impl Drop for PeerConnection {
     fn drop(&mut self) {
         if !self.held.ready_for_handover() {
+            if self.tap.capturing() {
+                super::source_browse::linger(
+                    self.tap.clone(),
+                    std::mem::replace(&mut self.reader, Box::new(tokio::io::empty())),
+                    std::mem::replace(&mut self.writer, Box::new(tokio::io::sink())),
+                    self.session.take(),
+                );
+            }
             return;
         }
         self.held.release();
@@ -1623,7 +1641,7 @@ pub(super) const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 20;
 /// this window is treated as dead for this attempt and re-asked later. The OS
 /// SYN-retransmit timeout on Windows is ~21s, so this mostly just trims the
 /// tail for half-reachable hosts and bounds the obf→plain retry cost.
-const PEER_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub(super) const PEER_CONNECT_TIMEOUT_SECS: u64 = 15;
 
 /// Why `CreditManager::set_public_key` refused a source's key, for its log
 /// line: a peer that sent no user hash names no one to bind a key to.
@@ -1713,7 +1731,7 @@ pub(crate) fn tune_peer_stream(stream: &tokio::net::TcpStream) {
 /// decide whether a cleartext handshake is worth retrying with obfuscation:
 /// many modern eMule clients silently RST a plain connection (`os error
 /// 10054` on Windows) when they want obfuscation, or FIN it (unexpected EOF).
-fn is_connection_reset(err: &anyhow::Error) -> bool {
+pub(super) fn is_connection_reset(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             match io_err.kind() {
@@ -13810,7 +13828,7 @@ async fn read_packet_timeout_ms<R: AsyncReadExt + Unpin + ?Sized>(
 /// that byte or nothing, so `Ok(None)` leaves the stream on a packet boundary.
 /// Once a packet has begun, abandoning it would strand the reader mid-frame,
 /// so that expiry is an error carrying [`PacketStreamDesynced`].
-async fn read_packet_within_ms<R: AsyncReadExt + Unpin + ?Sized>(
+pub(super) async fn read_packet_within_ms<R: AsyncReadExt + Unpin + ?Sized>(
     reader: &mut R,
     start_within: std::time::Duration,
     finish_within: std::time::Duration,
@@ -13909,7 +13927,7 @@ async fn read_packet_body_ms<R: AsyncReadExt + Unpin + ?Sized>(
     Ok((protocol, opcode, payload))
 }
 
-async fn write_packet_async_ms<W: AsyncWriteExt + Unpin + ?Sized>(
+pub(super) async fn write_packet_async_ms<W: AsyncWriteExt + Unpin + ?Sized>(
     writer: &mut W,
     protocol: u8,
     opcode: u8,
