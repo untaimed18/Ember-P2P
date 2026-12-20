@@ -3283,9 +3283,9 @@
   );
   const offersSeen = new Set<string>();
   $effect(() => {
-    const liveIds = new Set(roomTransfers.map((t) => t.xfer_id));
+    const allTransferIds = new Set(Object.keys($channelTransfers));
     for (const id of offersSeen) {
-      if (!liveIds.has(id)) offersSeen.delete(id);
+      if (!allTransferIds.has(id)) offersSeen.delete(id);
     }
     const fresh = roomTransfers.filter((t) => t.status === 'awaiting' && !offersSeen.has(t.xfer_id));
     if (fresh.length === 0) return;

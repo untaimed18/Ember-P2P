@@ -520,8 +520,14 @@ pub(super) async fn fanout_channel_gossip_retry(
     let Some(gossip) = ember::channel::ChannelGossip::decode(&body) else {
         return;
     };
-    let in_room = cached_channel_view(state, db, gossip.channel_id)
+    let mut in_room = cached_channel_view(state, db, gossip.channel_id)
         .is_some_and(|view| view.row.in_room_now());
+    if !in_room && local_origin {
+        state.channel_roster_cache = None;
+        state.channel_view_cache.remove(&gossip.channel_id);
+        in_room = cached_channel_view(state, db, gossip.channel_id)
+            .is_some_and(|view| view.row.in_room_now());
+    }
     if !in_room {
         // Dropped with no retry entry, so nothing downstream will ever settle
         // it — a line written queued and then abandoned here would read as
@@ -4183,6 +4189,10 @@ fn catch_up_frontiers() -> &'static parking_lot::Mutex<CatchUpFrontierMap> {
     static FRONTIERS: std::sync::OnceLock<parking_lot::Mutex<CatchUpFrontierMap>> =
         std::sync::OnceLock::new();
     FRONTIERS.get_or_init(Default::default)
+}
+
+pub(crate) fn forget_catch_up_frontiers(channel_id: &[u8; 16]) {
+    catch_up_frontiers().lock().remove(channel_id);
 }
 
 /// Where to ask `peer` for catch-up from: its own frontier, or else the room's

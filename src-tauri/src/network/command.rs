@@ -3782,6 +3782,8 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::RefreshChannelMembers { channel_id } => {
+            state.channel_roster_cache = None;
+            state.channel_view_cache.remove(&channel_id);
             if !settings.ember_native_enabled || db.chat_locked() {
                 return;
             }
@@ -3798,6 +3800,8 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::ChannelKeysChanged { channel_id } => {
+            state.channel_roster_cache = None;
+            state.channel_view_cache.remove(&channel_id);
             state.channel_epoch_fetch_at.remove(&channel_id);
             let _ = app_handle.emit(
                 "ember:channel-moderation",
@@ -3813,6 +3817,8 @@ async fn handle_command_inner(
             channel_id,
             departed,
         } => {
+            state.channel_roster_cache = None;
+            state.channel_view_cache.remove(&channel_id);
             if !settings.ember_native_enabled || db.chat_locked() {
                 return;
             }
@@ -3821,6 +3827,10 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::SetChannelFocus { channel_id } => {
+            if let Some(cid) = channel_id {
+                state.channel_roster_cache = None;
+                state.channel_view_cache.remove(&cid);
+            }
             if state.channel_focused == channel_id {
                 return;
             }
@@ -4164,6 +4174,7 @@ async fn handle_command_inner(
             let local_index = local_index.clone();
             let transfer_manager = transfer_manager.clone();
             let friend_hashes = friend_hashes.clone();
+            let mutual_friend_hashes = mutual_friend_hashes.clone();
             let geoip = geoip.clone();
             tokio::spawn(async move {
                 let snap = upload_queue_snapshot(
@@ -4172,6 +4183,7 @@ async fn handle_command_inner(
                     &local_index,
                     &transfer_manager,
                     &friend_hashes,
+                    &mutual_friend_hashes,
                     &geoip,
                 )
                 .await;
@@ -4189,6 +4201,7 @@ async fn handle_command_inner(
             // so the clones are cheap and the task borrows nothing from `state`.
             let credit_manager = credit_manager.clone();
             let friend_hashes = friend_hashes.clone();
+            let mutual_friend_hashes = mutual_friend_hashes.clone();
             let upload_queue = upload_queue.clone();
             let geoip = geoip.clone();
             let db = db.clone();
@@ -4196,6 +4209,7 @@ async fn handle_command_inner(
                 let snap = known_clients_snapshot(
                     &credit_manager,
                     &friend_hashes,
+                    &mutual_friend_hashes,
                     &upload_queue,
                     &geoip,
                     &db,
@@ -7180,6 +7194,7 @@ async fn handle_command_inner(
                 settings,
                 app_handle,
                 upload_queue,
+                transfer_manager,
                 removed_hash,
                 "Friend was removed",
             )

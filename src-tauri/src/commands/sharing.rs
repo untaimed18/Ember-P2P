@@ -1501,21 +1501,41 @@ pub async fn apply_category_sharing(
     let mut changed = 0u32;
     for batch in paths.chunks(MAX_BATCH_IDS) {
         let batch = batch.to_vec();
-        changed += match choice.as_deref() {
-            Some(CATEGORY_SHARING_OFF) => batch_unshare(app.clone(), state.clone(), batch).await?,
+        let before: HashMap<String, (bool, bool)> = {
+            let index = state.local_index.read().await;
+            batch
+                .iter()
+                .filter_map(|p| {
+                    index
+                        .get_by_path(p)
+                        .map(|f| (p.clone(), (f.shared, f.friends_only)))
+                })
+                .collect()
+        };
+        match choice.as_deref() {
+            Some(CATEGORY_SHARING_OFF) => {
+                batch_unshare(app.clone(), state.clone(), batch.clone()).await?;
+            }
             // Restricted before shared, so no file is offered to everyone
             // between the two, or left so if the restriction fails.
             Some(CATEGORY_SHARING_FRIENDS) => {
-                let scoped = set_files_friends_only(app.clone(), state.clone(), batch.clone(), true).await?;
-                let shared = share_library_files(app.clone(), state.clone(), batch).await?;
-                shared.max(scoped)
+                set_files_friends_only(app.clone(), state.clone(), batch.clone(), true).await?;
+                share_library_files(app.clone(), state.clone(), batch.clone()).await?;
             }
             _ => {
-                let scoped = set_files_friends_only(app.clone(), state.clone(), batch.clone(), false).await?;
-                let shared = share_library_files(app.clone(), state.clone(), batch).await?;
-                shared.max(scoped)
+                set_files_friends_only(app.clone(), state.clone(), batch.clone(), false).await?;
+                share_library_files(app.clone(), state.clone(), batch.clone()).await?;
             }
-        };
+        }
+        let index = state.local_index.read().await;
+        for (p, prev) in before {
+            if index
+                .get_by_path(&p)
+                .is_some_and(|f| (f.shared, f.friends_only) != prev)
+            {
+                changed = changed.saturating_add(1);
+            }
+        }
     }
     Ok(changed)
 }
@@ -8197,12 +8217,19 @@ pub async fn share_library_files(
     file_paths: Vec<String>,
 ) -> Result<u32, String> {
     check_path_batch(&file_paths, MAX_BATCH_IDS)?;
-    let indexed: Vec<String> = {
+    let (indexed, unshared_keys): (Vec<String>, Vec<String>) = {
         let index = state.local_index.read().await;
-        file_paths
-            .iter()
-            .filter_map(|path| index.get_by_path(path).map(|file| file.path.clone()))
-            .collect()
+        let mut indexed = Vec::new();
+        let mut unshared = Vec::new();
+        for path in &file_paths {
+            if let Some(file) = index.get_by_path(path) {
+                indexed.push(file.path.clone());
+                if !file.shared {
+                    unshared.push(crate::search::index::normalize_path_key(&file.path));
+                }
+            }
+        }
+        (indexed, unshared)
     };
     if indexed.is_empty() {
         return Ok(0);
@@ -8214,6 +8241,25 @@ pub async fn share_library_files(
     let mut readmitted = Vec::new();
     edit_folder_lists(&state, |allowlists, withheld| {
         readmitted = readmit_keys(allowlists, withheld, &keys);
+        for key in &unshared_keys {
+            let Some(folder) = allowlists
+                .keys()
+                .filter(|folder| crate::security::path_within_dir(key, folder))
+                .max_by_key(|folder| folder.len())
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(list) = allowlists.get_mut(&folder) else {
+                continue;
+            };
+            let allowed: HashSet<String> = list.iter().cloned().collect();
+            if allowlist_permits(&allowed, key) {
+                continue;
+            }
+            list.push(key.clone());
+            readmitted.push(key.clone());
+        }
         !readmitted.is_empty()
     })
     .await?;

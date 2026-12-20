@@ -1920,13 +1920,18 @@ impl TransferManager {
         port: u16,
     ) {
         let ip_str = (!ip.is_unspecified()).then(|| ip.to_string());
-        let hash_hex = user_hash.filter(|h| *h != [0u8; 16]).map(hex::encode);
+        let clean_hash = user_hash.filter(|h| *h != [0u8; 16]);
+        let hash_hex = clean_hash.map(hex::encode);
         for sources in self.source_details.values_mut() {
             for s in sources.iter_mut() {
-                let same_hash = matches!((user_hash, s.user_hash), (Some(a), Some(b)) if a == b);
-                let same_addr = ip_str
-                    .as_deref()
-                    .is_some_and(|addr| s.ip == addr && (port == 0 || s.port == port));
+                let row_hash = s.user_hash.filter(|h| *h != [0u8; 16]);
+                let same_hash = matches!((clean_hash, row_hash), (Some(a), Some(b)) if a == b);
+                let conflicting_hash =
+                    matches!((clean_hash, row_hash), (Some(a), Some(b)) if a != b);
+                let same_addr = !conflicting_hash
+                    && ip_str
+                        .as_deref()
+                        .is_some_and(|addr| s.ip == addr && (port == 0 || s.port == port));
                 if same_hash || same_addr {
                     s.browsable = Some(false);
                 }
@@ -1936,17 +1941,23 @@ impl TransferManager {
             if transfer.direction != TransferDirection::Upload {
                 continue;
             }
+            let row_hash = transfer.user_hash.as_deref().filter(|h| !h.is_empty());
             let same_hash = matches!(
-                (hash_hex.as_deref(), transfer.user_hash.as_deref()),
+                (hash_hex.as_deref(), row_hash),
                 (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
             );
-            let same_ip = ip_str.as_deref().is_some_and(|addr| {
-                transfer.peer_id == addr
-                    || transfer
-                        .peer_id
-                        .strip_prefix(addr)
-                        .is_some_and(|rest| rest.starts_with(':'))
-            });
+            let conflicting_hash = matches!(
+                (hash_hex.as_deref(), row_hash),
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+            );
+            let same_ip = !conflicting_hash
+                && ip_str.as_deref().is_some_and(|addr| {
+                    transfer.peer_id == addr
+                        || transfer
+                            .peer_id
+                            .strip_prefix(addr)
+                            .is_some_and(|rest| rest.starts_with(':'))
+                });
             if same_hash || same_ip {
                 transfer.browsable = Some(false);
             }
@@ -2874,6 +2885,21 @@ impl TransferManager {
                     && !crate::sharing::feed_downloads::is_feed_download(&t.id)
             })
             .map(|t| (t, t.preview_ready))
+    }
+
+    pub fn clear_friend_hash_on_sources(&mut self, ember_hash: [u8; 16]) {
+        let friend_hex = hex::encode(ember_hash);
+        for sources in self.source_details.values_mut() {
+            for source in sources {
+                if source
+                    .friend_hash
+                    .as_deref()
+                    .is_some_and(|fh| fh.eq_ignore_ascii_case(&friend_hex))
+                {
+                    source.friend_hash = None;
+                }
+            }
+        }
     }
 
     pub fn get_transfer(&self, id: &str) -> Option<&Transfer> {

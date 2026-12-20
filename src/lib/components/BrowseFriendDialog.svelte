@@ -127,11 +127,15 @@
   let sourceDialAddress = $state<{ ip: string; port: number } | null>(null);
 
   function sendBrowse(key: string, requestId: string, filter?: BrowseFilterRequest): Promise<void> {
-    return source ? browseSource(source, requestId) : browseFriend(key, requestId, filter);
+    return key.startsWith('source:') && source
+      ? browseSource(source, requestId)
+      : browseFriend(key, requestId, filter);
   }
 
   function sendCancel(key: string, requestId: string): Promise<void> {
-    return source ? cancelBrowseSource(requestId) : cancelBrowseFriend(key, requestId);
+    return key.startsWith('source:')
+      ? cancelBrowseSource(requestId)
+      : cancelBrowseFriend(key, requestId);
   }
 
   /** eMule's own names for the folders that are not shared folders. */
@@ -313,10 +317,37 @@
   let isFiltered = $derived(Boolean(filterQuery.trim()) || typeFilter !== 'All' || hidingOwned || activeFolder !== '');
   const fileWindow = new TableWindow(() => filteredFiles.length, {
     minRows: 120,
-    rowHeight: 42,
+    rowHeight: 50,
     rowSelector: 'tr.browse-row',
   });
   let visibleFiles = $derived(fileWindow.slice(filteredFiles));
+
+  // Reset scroll offset when filters/folder change so switching to a shorter
+  // slice never leaves `scrollTop` marooned past the new list.
+  $effect(() => {
+    void filterQuery;
+    void typeFilter;
+    void activeFolder;
+    void hidingOwned;
+    untrack(() => {
+      if (fileWindow.scroller) fileWindow.scroller.scrollTop = 0;
+    });
+  });
+
+  // Park focus on the modal container before `TableWindow` unmounts a focused
+  // row during scroll or filter updates, preventing focus escape to `<body>`.
+  $effect.pre(() => {
+    void visibleFiles;
+    const body = fileWindow.body;
+    if (!open || !body || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !body.contains(active)) return;
+    const row = active.closest<HTMLTableRowElement>('tr.browse-row');
+    const hash = row?.dataset.hash;
+    if (hash && !visibleFiles.some((f) => f.hash === hash)) {
+      modalEl?.focus({ preventScroll: true });
+    }
+  });
 
   /** A file's length, bitrate and codec as one line, when its friend sent any. */
   function mediaLine(file: BrowseFileEntry): string {
@@ -475,30 +506,48 @@
     });
   });
 
+  const OWNERSHIP_BATCH_MAX = 5_000;
+
   /** Marks which listed files the user already has. Either lookup failing only
-   *  loses its badges; the list itself stays usable. */
+   *  loses its badges; the list itself stays usable. Chunked to respect the
+   *  backend's 5,000-hash batch cap on 25,000-file source listings. */
   async function loadOwnership(list: BrowseFileEntry[], gen: number) {
     if (list.length === 0) return;
     const hashes = list.map((f) => f.hash);
-    const [history, library] = await Promise.allSettled([
-      getDownloadHistory(hashes),
-      libraryHasHashes(hashes),
+    const chunks: string[][] = [];
+    for (let i = 0; i < hashes.length; i += OWNERSHIP_BATCH_MAX) {
+      chunks.push(hashes.slice(i, i + OWNERSHIP_BATCH_MAX));
+    }
+    const [historyParts, libraryParts] = await Promise.all([
+      Promise.allSettled(chunks.map((c) => getDownloadHistory(c))),
+      Promise.allSettled(chunks.map((c) => libraryHasHashes(c))),
     ]);
     if (gen !== listenerGen || !open) return;
-    if (history.status === 'fulfilled') {
-      const done = new Set<string>();
-      for (const [h, status] of Object.entries(history.value)) {
-        if (status === 'completed') done.add(h.toLowerCase());
+    const done = new Set<string>();
+    let historyAnyOk = false;
+    for (const part of historyParts) {
+      if (part.status === 'fulfilled') {
+        historyAnyOk = true;
+        for (const [h, status] of Object.entries(part.value)) {
+          if (status === 'completed') done.add(h.toLowerCase());
+        }
+      } else {
+        console.warn('BrowseFriendDialog: failed to load download history', part.reason);
       }
-      historyDoneHashes = done;
-    } else {
-      console.warn('BrowseFriendDialog: failed to load download history', history.reason);
     }
-    if (library.status === 'fulfilled') {
-      libraryHashes = new Set(library.value.map((h) => h.toLowerCase()));
-    } else {
-      console.warn('BrowseFriendDialog: failed to check library', library.reason);
+    if (historyAnyOk) historyDoneHashes = done;
+
+    const lib = new Set<string>();
+    let libraryAnyOk = false;
+    for (const part of libraryParts) {
+      if (part.status === 'fulfilled') {
+        libraryAnyOk = true;
+        for (const h of part.value) lib.add(h.toLowerCase());
+      } else {
+        console.warn('BrowseFriendDialog: failed to check library', part.reason);
+      }
     }
+    if (libraryAnyOk) libraryHashes = lib;
   }
 
   /** Per-result view state. Sort order and the category survive a refresh;
@@ -1484,7 +1533,7 @@
                   {#each visibleFiles as file (file.hash)}
                     {@const selectable = isSelectable(file)}
                     {@const media = mediaLine(file)}
-                    <tr class="browse-row" class:selected={selectable && selectedHashes.has(file.hash)}>
+                    <tr class="browse-row" data-hash={file.hash} class:selected={selectable && selectedHashes.has(file.hash)}>
                       <td class="col-select">
                         <input
                           type="checkbox"
@@ -2018,8 +2067,14 @@
     background: var(--bg-secondary);
   }
 
+  .browse-table tbody tr.browse-row {
+    height: 50px;
+  }
+
   .browse-table td {
-    padding: 8px 10px;
+    height: 50px;
+    box-sizing: border-box;
+    padding: 6px 10px;
     border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
     color: var(--text-primary);
     vertical-align: middle;

@@ -158,6 +158,7 @@ pub fn pending_download_rows(manager: &TransferManager) -> impl Iterator<Item = 
         .values()
         .chain(manager.queue.iter())
         .filter(|t| t.direction == TransferDirection::Download)
+        .filter(|t| !crate::sharing::feed_files::is_internal_fetch(&t.id))
         .filter(|t| !is_parked(t) && !matches!(t.status, TransferStatus::Insufficient))
         .filter(|t| !matches!(t.status, TransferStatus::Completed | TransferStatus::Failed))
 }
@@ -239,13 +240,22 @@ fn may_go_idle(t: &Transfer) -> bool {
 pub(crate) fn count_outstanding_at(manager: &TransferManager, track: &mut OutstandingTrack, now: i64) -> usize {
     let mut outstanding = 0;
     let mut live_in_slot = 0;
+    let mut active_slot_ids: HashSet<&str> = HashSet::new();
+    let mut live_row_ids: HashSet<&str> = HashSet::new();
     for t in manager.active.values() {
-        if t.direction != TransferDirection::Download || counts_as_parked(t, track, &mut outstanding) {
+        if t.direction != TransferDirection::Download
+            || crate::sharing::feed_files::is_internal_fetch(&t.id)
+        {
             continue;
         }
         if is_finished(t) {
             continue;
         }
+        live_row_ids.insert(t.id.as_str());
+        if counts_as_parked(t, track, &mut outstanding) {
+            continue;
+        }
+        active_slot_ids.insert(t.id.as_str());
         let in_slot_since = *track.slot_since.entry(t.id.clone()).or_insert(now);
         if may_go_idle(t) && is_idle(t, now, in_slot_since.max(track.armed_at)) {
             // Gone quiet, so pausing it later is tidying up, not the list
@@ -260,13 +270,29 @@ pub(crate) fn count_outstanding_at(manager: &TransferManager, track: &mut Outsta
     // A row in the queue cannot receive anything until a slot frees, so it is
     // still work, unless every slot is held by a download that has gone idle:
     // nothing frees one then, and the queue would hold the action for good.
+    let active_user_downloads = manager
+        .active
+        .values()
+        .filter(|t| {
+            t.direction == TransferDirection::Download
+                && !crate::sharing::feed_files::is_internal_fetch(&t.id)
+                && !is_finished(t)
+                && !is_parked(t)
+        })
+        .count();
     let queue_blocked =
-        live_in_slot == 0 && manager.active_download_count() >= manager.max_concurrent as usize;
+        live_in_slot == 0 && active_user_downloads >= manager.max_concurrent as usize;
     for t in manager.queue.iter() {
-        if t.direction != TransferDirection::Download || counts_as_parked(t, track, &mut outstanding) {
+        if t.direction != TransferDirection::Download
+            || crate::sharing::feed_files::is_internal_fetch(&t.id)
+        {
             continue;
         }
         if is_finished(t) {
+            continue;
+        }
+        live_row_ids.insert(t.id.as_str());
+        if counts_as_parked(t, track, &mut outstanding) {
             continue;
         }
         track.slot_since.remove(&t.id);
@@ -277,6 +303,12 @@ pub(crate) fn count_outstanding_at(manager: &TransferManager, track: &mut Outsta
             track.ran.insert(t.id.clone());
         }
     }
+    track
+        .slot_since
+        .retain(|id, _| active_slot_ids.contains(id.as_str()));
+    track
+        .ran
+        .retain(|id| live_row_ids.contains(id.as_str()));
     outstanding
 }
 
@@ -334,6 +366,7 @@ pub fn tick(app: &AppHandle, pending: usize) {
         Step::Nothing => {}
         Step::Changed => publish(app, &status),
         Step::Run(action) => {
+            *TRACK.lock() = None;
             publish(app, &status);
             run(app, action);
         }
@@ -435,7 +468,10 @@ pub async fn set_finish_action(
             "Sleep is not supported on this platform",
         ));
     }
-    let pending = {
+    let pending = if action == FinishAction::None {
+        *TRACK.lock() = None;
+        0
+    } else {
         let manager = state.transfer_manager.read().await;
         let now = chrono::Utc::now().timestamp();
         let mut track = TRACK.lock();
@@ -462,6 +498,7 @@ pub async fn set_finish_action(
 /// "Cancel" in the countdown: the choice goes back to doing nothing.
 #[ember_macros::command(desktop)]
 pub fn cancel_finish_action(app: AppHandle) -> FinishActionStatus {
+    *TRACK.lock() = None;
     let status = {
         let mut machine = MACHINE.lock();
         machine.arm(FinishAction::None);
@@ -486,6 +523,9 @@ pub fn run_finish_action_now(app: AppHandle) -> FinishActionStatus {
         };
         (action, machine.status())
     };
+    if action.is_some() {
+        *TRACK.lock() = None;
+    }
     publish(&app, &status);
     if let Some(action) = action {
         run(&app, action);

@@ -1598,7 +1598,7 @@ impl MarkSpamUndo {
 }
 
 /// Marks [`SpamFilter::mark_undos`] keeps.
-const MARK_UNDOS_KEPT: usize = 32;
+const MARK_UNDOS_KEPT: usize = 512;
 
 /// Search keywords prepared once for scoring many rows of one search.
 pub struct SpamKeywords(HashSet<String>);
@@ -3096,12 +3096,28 @@ impl SpamFilter {
             .insert(file_hash.clone(), NOT_SPAM_HASHES_CAP);
         self.db.auto_not_spam_hashes.remove(&file_hash);
         self.db.spam_hashes.remove(&file_hash);
-        if let Some(pos) = self.db.spam_marks.iter().position(|m| m.hash == file_hash) {
-            let mark = self.db.spam_marks.remove(pos);
-            self.drop_mark_learning(&mark);
-            self.rebuild_derived_features();
+        let undo = self
+            .mark_undos
+            .iter()
+            .position(|u| u.hash == file_hash)
+            .and_then(|pos| Some((self.mark_undos.remove(pos)?, pos)));
+        let mark = self
+            .db
+            .spam_marks
+            .iter()
+            .position(|m| m.hash == file_hash)
+            .map(|pos| self.db.spam_marks.remove(pos));
+        match (undo, mark) {
+            (Some((undo, later)), _) => {
+                self.take_back_mark(undo, later);
+                self.rebuild_derived_features();
+            }
+            (None, Some(mark)) => {
+                self.drop_mark_learning(&mark);
+                self.rebuild_derived_features();
+            }
+            (None, None) => {}
         }
-        self.mark_undos.retain(|u| u.hash != file_hash);
         self.mark_dirty();
         info!("Marked as not spam: {file_hash}");
     }

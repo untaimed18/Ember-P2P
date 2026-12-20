@@ -2219,6 +2219,7 @@ mod channel_view_cache_tests {
     fn view(fetched_at: Instant) -> CachedChannelView {
         CachedChannelView {
             fetched_at,
+            channels_gen: 1,
             row: crate::storage::database::StoredChannel {
                 channel_id: String::new(),
                 pubkey: String::new(),
@@ -2714,6 +2715,7 @@ fn private_room_key_behind(db: &Database, ch: &crate::storage::database::StoredC
 #[derive(Clone)]
 pub(super) struct CachedChannelView {
     pub(super) fetched_at: std::time::Instant,
+    pub(super) channels_gen: u64,
     pub(super) row: crate::storage::database::StoredChannel,
     pub(super) content_keys: Vec<[u8; 32]>,
     /// Carried across refreshes of `row`: it has its own validity rule (see
@@ -2901,6 +2903,14 @@ pub(super) fn hold_channel_roster(state: &mut NetworkState, channel_id: [u8; 16]
     }
 }
 
+fn flushing_channel_member_touches(
+) -> &'static parking_lot::Mutex<HashMap<([u8; 16], [u8; 32]), i64>> {
+    static FLUSHING: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<([u8; 16], [u8; 32]), i64>>,
+    > = std::sync::OnceLock::new();
+    FLUSHING.get_or_init(Default::default)
+}
+
 /// [`channel_member_pubkeys`] from the room's roster snapshot.
 pub(super) fn channel_member_pubkeys_cached(
     state: &mut NetworkState,
@@ -2912,7 +2922,15 @@ pub(super) fn channel_member_pubkeys_cached(
         .timestamp()
         .saturating_sub(ember::channel::PRESENCE_FRESH_SECS);
     let touches = &state.channel_member_touches;
-    snapshot.fresh_members(cutoff, |pk| touches.get(&(channel_id, *pk)).copied())
+    let flushing = flushing_channel_member_touches().lock();
+    snapshot.fresh_members(cutoff, |pk| {
+        touches
+            .get(&(channel_id, *pk))
+            .copied()
+            .into_iter()
+            .chain(flushing.get(&(channel_id, *pk)).copied())
+            .max()
+    })
 }
 
 /// [`Database::channel_member_status`] from the room's roster snapshot.
@@ -2969,8 +2987,11 @@ pub(super) fn cached_channel_view(
     channel_id: [u8; 16],
 ) -> Option<CachedChannelView> {
     let now = std::time::Instant::now();
+    let channels_gen = db.channels_list_generation();
     if let Some(hit) = state.channel_view_cache.get(&channel_id) {
-        if now.saturating_duration_since(hit.fetched_at) < CHANNEL_VIEW_TTL {
+        if hit.channels_gen == channels_gen
+            && now.saturating_duration_since(hit.fetched_at) < CHANNEL_VIEW_TTL
+        {
             return Some(hit.clone());
         }
     }
@@ -2991,6 +3012,7 @@ pub(super) fn cached_channel_view(
         .and_then(|old| old.roster.clone());
     let view = CachedChannelView {
         fetched_at: now,
+        channels_gen,
         row,
         content_keys,
         roster,
@@ -3249,6 +3271,7 @@ pub(super) fn flush_channel_member_touches(
     state.channel_member_touch_flushed_at = Some(std::time::Instant::now());
     let pending: Vec<(([u8; 16], [u8; 32]), i64)> =
         state.channel_member_touches.drain().collect();
+    *flushing_channel_member_touches().lock() = pending.iter().copied().collect();
     let db = Arc::clone(db);
     let app = app_handle.clone();
     // Run the `PRAGMA synchronous=FULL` write transaction off the single-
@@ -3257,6 +3280,7 @@ pub(super) fn flush_channel_member_touches(
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
+                flushing_channel_member_touches().lock().clear();
                 IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
             }
         }
@@ -3944,13 +3968,14 @@ pub(super) fn channels_lite_cached(
     state: &mut NetworkState,
     db: &Database,
 ) -> Option<Arc<Vec<crate::storage::database::StoredChannel>>> {
-    if let Some((roster, read_at)) = &state.channel_roster_cache {
-        if read_at.elapsed() < CHANNEL_ROSTER_TTL {
+    let gen = db.channels_list_generation();
+    if let Some((roster, read_at, read_gen)) = &state.channel_roster_cache {
+        if *read_gen == gen && read_at.elapsed() < CHANNEL_ROSTER_TTL {
             return Some(roster.clone());
         }
     }
     let roster = Arc::new(db.list_channels_lite().ok()?);
-    state.channel_roster_cache = Some((roster.clone(), std::time::Instant::now()));
+    state.channel_roster_cache = Some((roster.clone(), std::time::Instant::now(), gen));
     Some(roster)
 }
 
@@ -4369,12 +4394,13 @@ pub(super) async fn refresh_channel_owner_records_now(
     let Ok(Ok(Some(ch))) = read else {
         return;
     };
+    // The room has just been entered or updated, which the cached roster/view
+    // may not show yet.
+    state.channel_roster_cache = None;
+    state.channel_view_cache.remove(&channel_id);
     if !channel_settings_fetched_for(&ch) {
         return;
     }
-    // The room has just been entered, which the cached roster may not show
-    // yet, and the settings loop drops a mark for a room it sees as left.
-    state.channel_roster_cache = None;
     let now = chrono::Utc::now().timestamp();
     let _ = start_channel_moderation_fetch(socket, state, &ch, channel_id, now).await;
     state.channel_settings_fetch_owed.insert(channel_id);
@@ -6233,6 +6259,7 @@ pub(super) fn forget_channel_state(
     channel_id: &[u8; 16],
 ) {
     state.channel_view_cache.remove(channel_id);
+    state.channel_roster_cache = None;
     state.channel_beacons.remove(channel_id);
     state.channel_beacon_beat_at.remove(channel_id);
     state.channel_beacon_inserts.remove(channel_id);
@@ -6242,11 +6269,20 @@ pub(super) fn forget_channel_state(
     state.channel_moderation_fetch_at.remove(channel_id);
     state.channel_handoff_fetch_at.remove(channel_id);
     state.channel_epoch_fetch_at.remove(channel_id);
-    let still_owned = db
-        .get_channel_lite(&hex::encode(channel_id))
-        .ok()
-        .flatten()
-        .is_some_and(|ch| ch.is_owner && !ch.deleted);
+    state.channel_typing_sent_times.remove(channel_id);
+    state.channel_settings_fetch_owed.remove(channel_id);
+    state.ember_channel_presence_buffer.remove(channel_id);
+    state
+        .channel_member_touches
+        .retain(|(cid, _), _| cid != channel_id);
+    flushing_channel_member_touches()
+        .lock()
+        .retain(|(cid, _), _| cid != channel_id);
+    let channel_row = db.get_channel_lite(&hex::encode(channel_id)).ok().flatten();
+    if channel_row.is_none() {
+        super::channel_gossip::forget_catch_up_frontiers(channel_id);
+    }
+    let still_owned = channel_row.is_some_and(|ch| ch.is_owner && !ch.deleted);
     if !still_owned {
         state.channel_moderation_publish_at.remove(channel_id);
         state.channel_moderation_looked_at.remove(channel_id);
@@ -6254,6 +6290,11 @@ pub(super) fn forget_channel_state(
         state.channel_settings_published.remove(channel_id);
         state.channel_return_held_since.remove(channel_id);
         state.channel_epoch_resealed.remove(channel_id);
+        state.channel_republish_read_asked.remove(channel_id);
+        state.channel_republish_deferred.remove(channel_id);
+        state.channel_handoff_publishes.remove(channel_id);
+        state.channel_handoff_failure_noted.remove(channel_id);
+        state.channel_handoff_absent_at.remove(channel_id);
         if let Ok(mut rooms) = claims_answered_at().lock() {
             rooms.remove(channel_id);
         }
@@ -7914,14 +7955,16 @@ impl ChannelPresenceIngest {
                     if state.ember_channel_noise_keys.len() >= MAX_CHANNEL_NOISE_KEYS
                         && !state.ember_channel_noise_keys.contains_key(publisher)
                     {
-                        let mut ages: Vec<std::time::Instant> = state
+                        let drop_n = (state.ember_channel_noise_keys.len() / 4).max(1);
+                        let mut oldest: Vec<(std::time::Instant, [u8; 32])> = state
                             .ember_channel_noise_keys
-                            .values()
-                            .map(|(_, at)| *at)
+                            .iter()
+                            .map(|(pk, (_, at))| (*at, *pk))
                             .collect();
-                        ages.sort_unstable();
-                        let cutoff = ages[ages.len() / 4];
-                        state.ember_channel_noise_keys.retain(|_, (_, at)| *at > cutoff);
+                        oldest.sort_unstable_by_key(|(at, _)| *at);
+                        for (_, pk) in oldest.into_iter().take(drop_n) {
+                            state.ember_channel_noise_keys.remove(&pk);
+                        }
                     }
                     state.ember_channel_noise_keys.insert(*publisher, (*key, now));
                 }

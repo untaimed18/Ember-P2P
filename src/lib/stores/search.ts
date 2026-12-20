@@ -334,6 +334,24 @@ if (typeof window !== 'undefined') {
  *  open while the setting is changed. */
 function forgetSearchFilterText() {
   searchPageView.filterText = null;
+  searchPageView.barQuery = null;
+  try {
+    localStorage.removeItem('search-recent-queries-v1');
+  } catch {
+    /* ignore */
+  }
+  try {
+    const libRaw = localStorage.getItem('library-filters-v1');
+    if (libRaw) {
+      const libPrefs = JSON.parse(libRaw);
+      if (libPrefs && typeof libPrefs === 'object' && libPrefs.searchQuery) {
+        libPrefs.searchQuery = '';
+        localStorage.setItem('library-filters-v1', JSON.stringify(libPrefs));
+      }
+    }
+  } catch {
+    /* ignore */
+  }
   try {
     const raw = localStorage.getItem(SEARCH_PREFS_KEY);
     if (!raw) return;
@@ -1678,5 +1696,9 @@ export function cleanupSearchStore() {
   }
   persistDirty = false;
   restartCopyDirty = false;
+  searchPageView.tabId = null;
+  searchPageView.barQuery = null;
+  searchPageView.filterText = null;
+  searchPageView.checked = [];
   searchPageView.scrollByTab.clear();
 }

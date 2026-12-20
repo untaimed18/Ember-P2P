@@ -965,6 +965,7 @@ pub(in crate::network) async fn on_upload_event(
                     settings,
                     app_handle,
                     upload_queue_handle,
+                    transfer_manager,
                     decline_hash,
                     "Friend request was declined",
                 )
@@ -1260,6 +1261,7 @@ pub(in crate::network) async fn on_upload_event(
                     settings,
                     app_handle,
                     upload_queue_handle,
+                    transfer_manager,
                     removed_eh,
                     "Friend removed you",
                 )

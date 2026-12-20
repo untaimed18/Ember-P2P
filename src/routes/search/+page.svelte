@@ -1064,11 +1064,16 @@
 
   onDestroy(() => {
     destroyed = true;
-    if (filterDebounceTimer) { clearTimeout(filterDebounceTimer); filterDebounceTimer = null; }
+    if (filterDebounceTimer) {
+      clearTimeout(filterDebounceTimer);
+      filterDebounceTimer = null;
+      filterText = filterTextInput;
+      if (prefsRestored) persistPrefs();
+    }
     // For coming back; see `searchPageView`.
     searchPageView.tabId = get(activeSearchTabId);
     searchPageView.barQuery = barQuery;
-    searchPageView.filterText = filterTextInput;
+    searchPageView.filterText = filterText;
     searchPageView.checked = [...checkedKeys];
     if (historyFetchTimer) { clearTimeout(historyFetchTimer); historyFetchTimer = null; }
     if (resultsSyncTimer !== null) { clearTimeout(resultsSyncTimer); resultsSyncTimer = null; }
@@ -1090,6 +1095,7 @@
   function onFilterTextInput() {
     if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
     filterDebounceTimer = setTimeout(() => {
+      filterDebounceTimer = null;
       if (destroyed) return;
       filterText = filterTextInput;
     }, 400);
@@ -1098,7 +1104,10 @@
   function clearFilterText() {
     filterTextInput = '';
     filterText = '';
-    if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
+    if (filterDebounceTimer) {
+      clearTimeout(filterDebounceTimer);
+      filterDebounceTimer = null;
+    }
   }
 
   /** Format a media length (seconds) as H:MM:SS or M:SS, eMule-style. */
@@ -3972,7 +3981,7 @@
   }
 
   /** Tell the backend `result` is spam, with everything the row can teach it. */
-  function sendSpamMark(result: SearchResult): Promise<PriorSpamVerdict> {
+  function sendSpamMark(result: SearchResult, query = currentSearchQuery()): Promise<PriorSpamVerdict> {
     return markSpam(
       result.file.hash,
       // Raw wire name: the stored spam entry is matched against names peers
@@ -3980,7 +3989,7 @@
       result.file.name,
       result.file.size,
       result.source_addresses,
-      currentSearchQuery(),
+      query,
       // Only a UDP reply names the server that chose to return this row;
       // a TCP one carries the connected server whatever it sent.
       (result.result_origin ?? '').includes('UDP') ? result.origin_server_ip : null,
@@ -3997,6 +4006,7 @@
     // `pSpamFile->GetSearchID()`, not whatever search is on screen when the
     // call comes back.
     const markedTabId = activeTab?.id ?? null;
+    const markedQuery = currentSearchQuery();
     // Close the menu first so the dismiss paints before filter/sort work.
     // Persist in the background; waiting on IPC (incl. disk) used to freeze the UI.
     contextMenu = null;
@@ -4010,7 +4020,7 @@
     const undoPatch = patchSpamFlagByHash(hash, true, spamThreshold, [m.search_spam_reason_manual_spam()]);
     clearSpamExplainForResult(result);
     try {
-      const prior = await sendSpamMark(result);
+      const prior = await sendSpamMark(result, markedQuery);
       // A newer mark/unmark superseded this request — leave its optimistic state.
       if (spamToggleGen.get(hash) !== gen) return;
       // What the mark was *for*: the backend has just learned this filename,
@@ -4115,6 +4125,7 @@
   async function markCheckedSpam() {
     if (bulkSpamPending || checkedKeys.size === 0) return;
     const tabId = activeTab?.id ?? null;
+    const batchQuery = currentSearchQuery();
     const targets = filteredResults.filter((r) => checkedKeys.has(resultKey(r)) && !spamMarkBlockedReason(r));
     const byHash = new Map<string, SearchResult>();
     for (const r of targets) if (!byHash.has(r.file.hash)) byHash.set(r.file.hash, r);
@@ -4150,7 +4161,7 @@
         const undoPatch = patchSpamFlagByHash(hash, true, spamThreshold, [m.search_spam_reason_manual_spam()]);
         clearSpamExplainForResult(result);
         try {
-          const prior = await sendSpamMark(result);
+          const prior = await sendSpamMark(result, batchQuery);
           if (spamMarkStillCurrent(hash, gen)) done.push({ hash, gen, prior, undoPatch });
         } catch (e) {
           console.error('Failed to mark spam:', e);
@@ -4170,6 +4181,9 @@
       const marked = new Set(done.map((d) => d.hash));
       const markedKeys = new Set(targets.filter((r) => marked.has(r.file.hash)).map(resultKey));
       checkedKeys = new Set([...checkedKeys].filter((key) => !markedKeys.has(key)));
+      if (destroyed && searchPageView.tabId === tabId) {
+        searchPageView.checked = searchPageView.checked.filter((key) => !markedKeys.has(key));
+      }
       announceBulkSpamMark(done, tabId, cleanBefore, guard);
     } else {
       spamGenProtected.delete(guard);
@@ -4186,7 +4200,7 @@
     bulkSpamRuns++;
     let failed = 0;
     try {
-      for (const mark of marks) {
+      for (const mark of [...marks].reverse()) {
         // Marked or unmarked again before the undo reached it: that choice stands.
         if (!spamMarkStillCurrent(mark.hash, mark.gen)) continue;
         const gen = nextSpamToggleGen(mark.hash);
@@ -4892,7 +4906,12 @@
       // What failed stays ticked, ready for another go. A row ticked while
       // the batch ran was not part of it and keeps its tick.
       const handled = new Set(toDownload.map(resultKey).filter((k) => !failedKeys.has(k)));
-      if (handled.size > 0) checkedKeys = new Set([...checkedKeys].filter((k) => !handled.has(k)));
+      if (handled.size > 0) {
+        checkedKeys = new Set([...checkedKeys].filter((k) => !handled.has(k)));
+        if (destroyed) {
+          searchPageView.checked = searchPageView.checked.filter((k) => !handled.has(k));
+        }
+      }
     }
 
     const parts: string[] = [];

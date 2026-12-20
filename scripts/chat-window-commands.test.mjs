@@ -418,6 +418,16 @@ const MAIN_WINDOW_ONLY = [
     rust: "commands/comments.rs",
     callers: [["setFileComment", ["src/lib/api/comments.ts"]]],
   },
+  {
+    command: "browse_source",
+    rust: "commands/peers.rs",
+    callers: [["browseSource", ["src/lib/api/transfers.ts"]]],
+  },
+  {
+    command: "cancel_browse_source",
+    rust: "commands/peers.rs",
+    callers: [["cancelBrowseSource", ["src/lib/api/transfers.ts"]]],
+  },
 ];
 
 /** The body of `fn name(` in a Rust file under `src-tauri/src`, from after

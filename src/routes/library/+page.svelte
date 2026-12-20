@@ -2541,7 +2541,10 @@
             await setFilesFriendsOnly(paths, true);
             return shareLibraryFiles(paths);
           }
-        : shareLibraryFiles);
+        : async (paths) => {
+            await setFilesFriendsOnly(paths, false);
+            return shareLibraryFiles(paths);
+          });
       toastSuccess(friendsOnly
         ? plural(count, {
             one: () => m.library_shared_friends_one({ count: formatNumber(count) }),
@@ -4108,6 +4111,7 @@
   }
 
   async function shareOneFile(f: FileInfo) {
+    if (f.friends_only) await setFilesFriendsOnly([f.path], false);
     await shareLibraryFiles([f.path]);
     await refresh();
     toastSuccess(m.library_shared_named({ name: f.name }));
@@ -6525,7 +6529,7 @@
             <span class="meta-label">{m.transfers_col_category()}</span>
             <span class="meta-value">
               {fileCategoryLabel(selectedFile) || '—'}
-              {#if selectedFile.hash && categorySubdirOfFile(selectedFile) === null}
+              {#if selectedFile.hash && !fileCategoryLabel(selectedFile) && categorySubdirOfFile(selectedFile) === null}
                 <span class="meta-hint">{m.library_category_outside_downloads()}</span>
               {/if}
             </span>

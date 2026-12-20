@@ -755,12 +755,20 @@ fn channel_roster_slot(channel_id: &str) -> &'static std::sync::atomic::AtomicU6
     &CHANNEL_ROSTER_GENERATIONS[(hash % CHANNEL_ROSTER_GENERATIONS.len() as u64) as usize]
 }
 
+static CHANNELS_LIST_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn bump_channels_list_generation() {
+    CHANNELS_LIST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Must run *after* the write has committed. A reader samples the generation
 /// before it reads the rows, so a bump that lands first lets it cache
 /// pre-write rows under the post-write generation, where nothing would ever
 /// notice they are stale.
 fn bump_channel_roster_generation(channel_id: &str) {
     channel_roster_slot(channel_id).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    bump_channels_list_generation();
 }
 
 /// Moved by every write to a room's `channel_key_epochs`: an epoch stored, a
@@ -787,6 +795,7 @@ fn channel_key_slot(channel_id: &str) -> &'static std::sync::atomic::AtomicU64 {
 /// [`bump_channel_roster_generation`] must.
 pub(crate) fn bump_channel_key_generation(channel_id: &str) {
     channel_key_slot(channel_id).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    bump_channels_list_generation();
 }
 
 /// The longest a cached roster may be served before it is read again, whatever
@@ -1281,6 +1290,8 @@ impl Database {
             }
         }
 
+        static NEXT_PEERS_GEN_SEED: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1_000_000);
         let db = Self {
             conn: Mutex::new(conn),
             path: db_path.to_path_buf(),
@@ -1288,7 +1299,9 @@ impl Database {
             corrupt_backup: None,
             feeds_ready: Default::default(),
             ensured_tables: Default::default(),
-            peers_generation: std::sync::atomic::AtomicU64::new(1),
+            peers_generation: std::sync::atomic::AtomicU64::new(
+                NEXT_PEERS_GEN_SEED.fetch_add(1_000_000, std::sync::atomic::Ordering::Relaxed),
+            ),
         };
         db.run_migrations()?;
         // Every attachment read joins it, so it is made now rather than left
@@ -10254,6 +10267,12 @@ impl Database {
         })
     }
 
+    /// Monotonic counter bumped whenever the `channels` roster/membership/key
+    /// state changes so `channels_lite_cached` never serves a stale room row.
+    pub fn channels_list_generation(&self) -> u64 {
+        CHANNELS_LIST_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn insert_channel(
         &self,
         channel_id: &str,
@@ -10274,7 +10293,10 @@ impl Database {
             is_owner,
             owner_seed,
             join_secret,
-        )
+        )?;
+        drop(conn);
+        bump_channels_list_generation();
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10352,6 +10374,10 @@ impl Database {
              WHERE channel_id = ?1 AND deleted = 0",
             params![channel_id, if in_room { 1 } else { 0 }],
         )?;
+        drop(conn);
+        if n > 0 {
+            bump_channels_list_generation();
+        }
         Ok(n > 0)
     }
 
@@ -15807,6 +15833,8 @@ impl Database {
             params![channel_id, language],
         )?;
         tx.commit()?;
+        drop(conn);
+        bump_channels_list_generation();
         Ok(())
     }
 

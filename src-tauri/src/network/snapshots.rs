@@ -251,6 +251,7 @@ pub(super) async fn upload_queue_snapshot(
     local_index: &Arc<RwLock<LocalIndex>>,
     transfer_manager: &Arc<RwLock<TransferManager>>,
     friend_hashes: &crate::app_state::SharedFriendHashes,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
     geoip: &crate::geoip::GeoIpReader,
 ) -> Vec<crate::types::UploadQueueClient> {
     // Snapshot the queue under a short-lived lock so we don't hold the
@@ -289,6 +290,7 @@ pub(super) async fn upload_queue_snapshot(
     let cm = credit_manager.read().await;
     let idx = local_index.read().await;
     let friends = friend_hashes.read().await;
+    let mutual_friends = mutual_friend_hashes.read().await;
 
     let ranks = ed2k::upload::compute_queue_ranks(&cm, &idx, &queue_snapshot);
     let mut out = Vec::with_capacity(queue_snapshot.len());
@@ -398,10 +400,10 @@ pub(super) async fn upload_queue_snapshot(
                     .then(|| cm.get_record(&entry.user_hash).and_then(|r| r.ember_hash))
                     .flatten()
             });
+        let is_friend = verified_ember_id.is_some_and(|id| friends.contains(&id));
         let friend_hash = verified_ember_id
-            .filter(|id| friends.contains(id))
+            .filter(|id| mutual_friends.contains(id))
             .map(hex::encode);
-        let is_friend = friend_hash.is_some();
         let browsable = super::ed2k::source_browse::peer_browsable(
             (entry.user_hash != [0u8; 16]).then_some(entry.user_hash),
             &peer_ip_str,
@@ -559,6 +561,7 @@ fn record_friend_identity(
 pub(super) async fn known_clients_snapshot(
     credit_manager: &Arc<RwLock<ed2k::credits::CreditManager>>,
     friend_hashes: &crate::app_state::SharedFriendHashes,
+    mutual_friend_hashes: &crate::app_state::SharedFriendHashes,
     upload_queue: &ed2k::upload::UploadQueueRef,
     geoip: &crate::geoip::GeoIpReader,
     db: &Arc<Database>,
@@ -634,6 +637,7 @@ pub(super) async fn known_clients_snapshot(
 
     let cm = credit_manager.read().await;
     let friends = friend_hashes.read().await;
+    let mutual_friends = mutual_friend_hashes.read().await;
     let records = cm.all_records();
 
     // Rank before enriching. Every record used to pay an ident-state lookup, a
@@ -728,7 +732,7 @@ pub(super) async fn known_clients_snapshot(
                 country_code,
                 has_public_key: !record.public_key.is_empty(),
                 ember_hash: ember.map(hex::encode),
-                friend_hash: friend.map(hex::encode),
+                friend_hash: friend.filter(|eh| mutual_friends.contains(eh)).map(hex::encode),
                 is_friend,
                 nickname: meta.map(|m| m.nickname.clone()).unwrap_or_default(),
                 browsable,

@@ -12,24 +12,34 @@ import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel, isUncategorized } f
 import { normalizeCategoryFolder } from '$lib/categoryFolders';
 import type { CategorySharing, Transfer } from '$lib/types';
 
+let settingsWriteQueue: Promise<void> = Promise.resolve();
+
+function runSerializedSettingsWrite<T>(task: () => Promise<T>): Promise<T> {
+  const next = settingsWriteQueue.then(task, task);
+  settingsWriteQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 /** Edits the categories and their folders as the backend holds them now,
  *  not as the calling page last saw them. */
-async function saveCategorySettings(
+function saveCategorySettings(
   edit: (categories: string[], folders: Record<string, string>) => {
     categories: string[];
     folders: Record<string, string>;
   },
 ): Promise<{ before: string[]; saved: string[] }> {
-  const current = await getSettings();
-  const before = current.download_categories ?? [];
-  const next = edit(before, current.download_category_folders ?? {});
-  const result = await updateSettings({
-    ...current,
-    download_categories: next.categories,
-    download_category_folders: next.folders,
+  return runSerializedSettingsWrite(async () => {
+    const current = await getSettings();
+    const before = current.download_categories ?? [];
+    const next = edit(before, current.download_category_folders ?? {});
+    const result = await updateSettings({
+      ...current,
+      download_categories: next.categories,
+      download_category_folders: next.folders,
+    });
+    setAppSettings(result.settings);
+    return { before, saved: result.settings.download_categories ?? [] };
   });
-  setAppSettings(result.settings);
-  return { before, saved: result.settings.download_categories ?? [] };
 }
 
 function saveUserCategories(edit: (current: string[]) => string[]) {
@@ -49,12 +59,14 @@ export async function setCategoryFolder(category: string, folder: string | null)
 /** How `category`'s downloads are shared once they finish; `null` shares
  *  them like any other download. */
 export async function setCategorySharing(category: string, choice: CategorySharing | null): Promise<void> {
-  const current = await getSettings();
-  const sharing = { ...(current.download_category_sharing ?? {}) };
-  if (choice) sharing[category] = choice;
-  else delete sharing[category];
-  const result = await updateSettings({ ...current, download_category_sharing: sharing });
-  setAppSettings(result.settings);
+  await runSerializedSettingsWrite(async () => {
+    const current = await getSettings();
+    const sharing = { ...(current.download_category_sharing ?? {}) };
+    if (choice) sharing[category] = choice;
+    else delete sharing[category];
+    const result = await updateSettings({ ...current, download_category_sharing: sharing });
+    setAppSettings(result.settings);
+  });
 }
 
 /** Make a user category, with a folder named after it when `ownFolder`.

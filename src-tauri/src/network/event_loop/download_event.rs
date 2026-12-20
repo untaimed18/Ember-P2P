@@ -612,10 +612,39 @@ pub(in crate::network) async fn on_download_event(
                     fh.copy_from_slice(&hash_bytes);
                     use crate::storage::known_files::KnownFileRecord;
                     let existing = known_files.find_by_hash(&fh).cloned();
-                    // Only for content not already known: how the user shares a
-                    // file they already have, from wherever it is, stands, and a
-                    // category must not take back or narrow it by hash.
-                    let (share_completed, category_friends_only) = if existing.is_none() {
+                    // Only for content still held elsewhere in the live Library:
+                    // how the user shares a file they currently have, from
+                    // wherever it is, stands, and a category must not take back
+                    // or narrow it by hash. A deleted historical `known.met`
+                    // record must not bypass the category's sharing rule when
+                    // the file is re-downloaded later.
+                    let held_elsewhere = {
+                        let completed_key = crate::search::index::normalize_path_key(
+                            &completed_path.to_string_lossy(),
+                        );
+                        let stale_default_key = (!default_completed_path.exists()).then(|| {
+                            crate::search::index::normalize_path_key(
+                                &default_completed_path.to_string_lossy(),
+                            )
+                        });
+                        let index = local_index.read().await;
+                        let mut other = false;
+                        for p in index
+                            .paths_for_hash(&file_hash)
+                            .into_iter()
+                            .chain(index.paths_for_hash(&file_hash.to_ascii_uppercase()))
+                        {
+                            let key = crate::search::index::normalize_path_key(&p);
+                            if key != completed_key
+                                && stale_default_key.as_deref() != Some(key.as_str())
+                            {
+                                other = true;
+                                break;
+                            }
+                        }
+                        other
+                    };
+                    let (share_completed, category_friends_only) = if !held_elsewhere {
                         completed_download_sharing(settings, &category)
                     } else {
                         (true, false)
@@ -646,7 +675,11 @@ pub(in crate::network) async fn on_download_event(
                     let completed_shared = share_completed
                         && crate::storage::share_intent::effective_shared(
                             &fh,
-                            existing.as_ref().map(|record| record.is_shared).unwrap_or(true),
+                            existing
+                                .as_ref()
+                                .filter(|_| held_elsewhere)
+                                .map(|record| record.is_shared)
+                                .unwrap_or(true),
                         );
                     // What the completion arrived without, recomputed
                     // below in one read of the finished file.

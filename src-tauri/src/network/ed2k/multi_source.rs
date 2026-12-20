@@ -1632,12 +1632,26 @@ impl Drop for PeerConnection {
             peer_user_hash: self.peer_user_hash,
             hello_caps: std::mem::take(&mut self.hello_caps),
             session: self.session.take(),
+            tap: Some(self.tap.clone()),
         };
-        if peer_sessions::hand_over(handover) {
-            debug!(
-                "Passing connection to {} to the upload server: the peer asked us for files on it",
-                self.peer_addr
-            );
+        match peer_sessions::hand_over(handover) {
+            Ok(()) => {
+                debug!(
+                    "Passing connection to {} to the upload server: the peer asked us for files on it",
+                    self.peer_addr
+                );
+            }
+            Err(rejected) => {
+                if self.tap.capturing() {
+                    let rejected = *rejected;
+                    super::source_browse::linger(
+                        self.tap.clone(),
+                        rejected.reader,
+                        rejected.writer,
+                        rejected.session,
+                    );
+                }
+            }
         }
     }
 }
@@ -5125,14 +5139,18 @@ impl MultiSourceDownload {
                 const MAX_DIAL_HISTORY: usize = 8_192;
                 if source_dial_history.len() > MAX_DIAL_HISTORY {
                     source_dial_history.retain(|_, (at, kind)| {
-                        now.duration_since(*at) < kind.cooldown()
+                        now.saturating_duration_since(*at) < kind.cooldown()
                     });
                     if source_dial_history.len() > MAX_DIAL_HISTORY {
-                        let mut ages: Vec<std::time::Instant> =
-                            source_dial_history.values().map(|(at, _)| *at).collect();
-                        ages.sort_unstable();
-                        let cutoff = ages[ages.len() / 4];
-                        source_dial_history.retain(|_, (at, _)| *at > cutoff);
+                        let drop_n = (source_dial_history.len() / 4).max(1);
+                        let mut oldest: Vec<_> = source_dial_history
+                            .iter()
+                            .map(|(k, (at, _))| (*at, k.clone()))
+                            .collect();
+                        oldest.sort_unstable_by_key(|(at, _)| *at);
+                        for (_, k) in oldest.into_iter().take(drop_n) {
+                            source_dial_history.remove(&k);
+                        }
                     }
                 }
                 outcomes.no_file.clone()
@@ -7451,6 +7469,26 @@ async fn download_parts_from_source(
         }
     }
 
+    // Now that the handshake has converged (dialed or adopted) we know the
+    // peer's authoritative user hash. Claim it BEFORE registering a browse
+    // `Tap` via `PeerConnection::new` so a duplicate connection never wakes a
+    // browse `Waiter` onto a socket that immediately drops.
+    let live_id = live_peer_id(&peer_user_hash, &source.peer_ip);
+    if !claim_live_peer(&transfer_id, live_id.clone()) {
+        debug!(
+            "Source {} ({}) dropping duplicate connection: peer already live via another source",
+            _src_idx, addr,
+        );
+        // Clear the Connecting SourceDetail without a fail_count penalty —
+        // another live route owns this peer.
+        emit_source!("duplicate", None, 0u64);
+        return Ok(SessionEnd::Finished);
+    }
+    let _live_guard = LivePeerGuard {
+        transfer_id: transfer_id.clone(),
+        id: live_id,
+    };
+
     if let Some(session) = &peer_session {
         session.identify(peer_user_hash);
         if hello_caps.is_ember {
@@ -7467,30 +7505,6 @@ async fn download_parts_from_source(
     );
     let reader = &mut peer_conn.reader;
     let writer = &mut peer_conn.writer;
-
-    // Now that the handshake has converged (dialed or adopted) we know the
-    // peer's authoritative user hash. Claim it as the live identity for this
-    // transfer so any other source task for the same peer — typically a stale
-    // direct list entry duplicating a callback-adopted LowID source — skips its
-    // own dial. If another source is already connected to this peer we are the
-    // duplicate (e.g. we dialed just before the callback was adopted): drop this
-    // connection cleanly. We never claimed the slot, so there is nothing to
-    // release, and the `_global_conn_permit` (if any) frees as we return.
-    let live_id = live_peer_id(&peer_user_hash, &source.peer_ip);
-    if !claim_live_peer(&transfer_id, live_id.clone()) {
-        debug!(
-            "Source {} ({}) dropping duplicate connection: peer already live via another source",
-            _src_idx, addr,
-        );
-        // Clear the Connecting SourceDetail without a fail_count penalty —
-        // another live route owns this peer.
-        emit_source!("duplicate", None, 0u64);
-        return Ok(SessionEnd::Finished);
-    }
-    let _live_guard = LivePeerGuard {
-        transfer_id: transfer_id.clone(),
-        id: live_id,
-    };
 
     // Proactive SecIdent kick-off for paths that didn't already fire one.
     // Covers the modern-eMule fast path where the peer's HelloAnswer

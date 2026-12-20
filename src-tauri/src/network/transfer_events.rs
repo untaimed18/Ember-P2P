@@ -836,17 +836,37 @@ pub(super) async fn handle_download_event(
                 mgr.remove(&transfer_id);
             }
             db_progress_batch.forget(&transfer_id);
-            let outcome = match final_path {
-                Some(path) if ember_verified => crate::sharing::feed_files::FetchOutcome::Done(path.into()),
+            super::event_loop::forget_download_retry_state(&transfer_id);
+            super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);
+            match final_path {
+                Some(path) if ember_verified => {
+                    let id = transfer_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::sharing::feed_files::report_fetch(
+                            &id,
+                            crate::sharing::feed_files::FetchOutcome::Done(path.into()),
+                        );
+                    });
+                }
                 Some(path) => {
+                    let id = transfer_id.clone();
                     tokio::task::spawn_blocking(move || {
                         let _ = std::fs::remove_file(path);
+                        crate::sharing::feed_files::report_fetch(
+                            &id,
+                            crate::sharing::feed_files::FetchOutcome::Failed(
+                                "not checked against its digest".into(),
+                            ),
+                        );
                     });
-                    crate::sharing::feed_files::FetchOutcome::Failed("not checked against its digest".into())
                 }
-                None => crate::sharing::feed_files::FetchOutcome::Failed("no file".into()),
-            };
-            crate::sharing::feed_files::report_fetch(&transfer_id, outcome);
+                None => {
+                    crate::sharing::feed_files::report_fetch(
+                        &transfer_id,
+                        crate::sharing::feed_files::FetchOutcome::Failed("no file".into()),
+                    );
+                }
+            }
         }
         DownloadEvent::Failed { transfer_id, error, .. }
             if crate::sharing::feed_files::is_internal_fetch(&transfer_id) =>
@@ -861,6 +881,8 @@ pub(super) async fn handle_download_event(
                 mgr.remove(&transfer_id);
             }
             db_progress_batch.forget(&transfer_id);
+            super::event_loop::forget_download_retry_state(&transfer_id);
+            super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);
             crate::sharing::feed_files::report_fetch(
                 &transfer_id,
                 crate::sharing::feed_files::FetchOutcome::failed(error),
@@ -931,14 +953,17 @@ pub(super) async fn handle_download_event(
                 return;
             }
 
+            let is_private_feed = crate::sharing::feed_downloads::is_private(&transfer_id);
             let (history_row, filed) = {
                 let mgr = transfer_manager.read().await;
                 let t = mgr.get_transfer(&transfer_id);
                 (
                     t.map(|t| (t.file_hash.clone(), t.file_name.clone(), t.total_size)),
                     // The category the file was filed under, for the Library
-                    // once the transfer list forgets the download.
-                    t.map(|t| (t.file_hash.clone(), t.category.clone())),
+                    // once the transfer list forgets the download (never for
+                    // private feed downloads or uncategorized rows).
+                    t.filter(|t| !is_private_feed && !t.category.is_empty())
+                        .map(|t| (t.file_hash.clone(), t.category.clone())),
                 )
             };
             // For the notification of a download the Transfers page does not

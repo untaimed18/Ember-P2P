@@ -2806,9 +2806,11 @@
     };
     read();
     const timer = setInterval(read, 5000);
+    document.addEventListener('visibilitychange', read);
     return () => {
       stopped = true;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', read);
     };
   });
 

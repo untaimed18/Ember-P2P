@@ -1764,9 +1764,10 @@ pub(super) struct NetworkState {
     /// When `channel_member_touches` was last written through to SQLite. See
     /// [`flush_channel_member_touches`].
     pub(super) channel_member_touch_flushed_at: Option<std::time::Instant>,
-    /// Channel roster as last read from SQLite, and when. See
-    /// [`channels_lite_cached`].
-    pub(super) channel_roster_cache: Option<(Arc<Vec<crate::storage::database::StoredChannel>>, std::time::Instant)>,
+    /// Channel roster as last read from SQLite, when, and at which generation.
+    /// See [`channels_lite_cached`].
+    pub(super) channel_roster_cache:
+        Option<(Arc<Vec<crate::storage::database::StoredChannel>>, std::time::Instant, u64)>,
     /// Last rendezvous lookup attempt per neighbor Ed25519 pubkey.
     pub(super) channel_neighbor_lookup_at: HashMap<[u8; 32], std::time::Instant>,
     pub(super) channel_neighbor_lookup_inflight: HashSet<[u8; 32]>,

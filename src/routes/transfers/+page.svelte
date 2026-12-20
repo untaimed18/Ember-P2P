@@ -35,7 +35,7 @@
   import { binIsRecycleBin } from '$lib/platform';
   import { saveToThisComputer } from '$lib/runtime/web/files';
   import { addFriend, getFriends, type FriendInfo } from '$lib/api/friends';
-  import { beginFriendsListFetch, commitFriendsList } from '$lib/stores/friends';
+  import { beginFriendsListFetch, commitFriendsList, friendsList } from '$lib/stores/friends';
   import { banPeer, getBannedPeers, unbanPeer } from '$lib/api/kad';
   import { getPeerReputationBatch, labelForReputation, type PeerReputationInfo } from '$lib/api/reputation';
   import {
@@ -1498,11 +1498,23 @@
   // Set of friend user-hashes (lowercased hex). Refreshed when the Known
   // Clients tab is opened — friend status doesn't churn at sub-second
   // granularity so we don't need a separate poll.
-  let friendHashSet = $state<Set<string>>(new Set());
-  let friendNickById = $state<Record<string, string>>({});
+  let friendSummary = $derived.by(() => {
+    const hashes = new Set<string>();
+    const nicks: Record<string, string> = {};
+    const mutuals: Record<string, FriendInfo> = {};
+    for (const f of $friendsList) {
+      const lower = f.user_hash.toLowerCase();
+      hashes.add(lower);
+      if (f.nickname) nicks[lower] = f.nickname;
+      if (f.mutual && !f.removed_you) mutuals[lower] = f;
+    }
+    return { hashes, nicks, mutuals };
+  });
+  let friendHashSet = $derived(friendSummary.hashes);
+  let friendNickById = $derived(friendSummary.nicks);
   /** Mutual friends keyed by lowercase Ember hash; clicking Browse on a peer
    *  in this map opens Ember's friend-browse protocol instead of eD2K View Files. */
-  let mutualFriendById = $state<Record<string, FriendInfo>>({});
+  let mutualFriendById = $derived(friendSummary.mutuals);
   /** Peers that refused our eD2K browse this session, so active upload rows
    *  lose their "B" badge on the spot before the next transfer delta lands. */
   let deniedBrowseHashes = $state<Set<string>>(new Set());
@@ -1580,18 +1592,6 @@
       // Share the rows rather than keeping them to this page; the ticket stops
       // a slow load here from landing on top of a newer one elsewhere.
       commitFriendsList(ticket, list);
-      const hashes = new Set<string>();
-      const nicks: Record<string, string> = {};
-      const mutuals: Record<string, FriendInfo> = {};
-      for (const f of list) {
-        const lower = f.user_hash.toLowerCase();
-        hashes.add(lower);
-        if (f.nickname) nicks[lower] = f.nickname;
-        if (f.mutual && !f.removed_you) mutuals[lower] = f;
-      }
-      friendHashSet = hashes;
-      friendNickById = nicks;
-      mutualFriendById = mutuals;
     } catch (e) {
       // Non-fatal: an unavailable friends list just means we won't
       // mark friend rows. The rest of the table still renders.
@@ -3568,13 +3568,23 @@
     paneCtxMenu = { x: e.clientX, y: e.clientY };
   }
 
-  /// Menu for one row of a download's sources drawer.
+  /// Menu for one row of a download's sources drawer or Download Clients tab.
   let sourceCtxMenu: { x: number; y: number; transfer: Transfer; source: SourceInfo } | null = $state(null);
+  let sourceCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
   function closeSourceCtx() { sourceCtxMenu = null; }
 
   /// Menu for one row of the Upload Queue table.
   let queueCtxMenu: { x: number; y: number; client: UploadQueueClient } | null = $state(null);
+  let queueCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
   function closeQueueCtx() { queueCtxMenu = null; }
+
+  function sourceRowKey(src: SourceInfo): string {
+    return `${src.ip}:${src.port}`;
+  }
+
+  function queueRowKey(q: UploadQueueClient): string {
+    return `${q.user_hash}:${q.peer_ip}:${q.peer_port}:${q.file_hash}`;
+  }
 
   function onSourceCtx(e: MouseEvent, t: Transfer, src: SourceInfo) {
     e.preventDefault();
@@ -3585,6 +3595,7 @@
     closePaneCtx();
     closeUploadsPaneCtx();
     sourceCtxMenu = { x: e.clientX, y: e.clientY, transfer: t, source: src };
+    void tick().then(() => (sourceCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])') ?? sourceCtxMenuEl)?.focus());
   }
 
   function onQueueCtx(e: MouseEvent, client: UploadQueueClient) {
@@ -3596,6 +3607,7 @@
     closePaneCtx();
     closeUploadsPaneCtx();
     queueCtxMenu = { x: e.clientX, y: e.clientY, client };
+    void tick().then(() => (queueCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])') ?? queueCtxMenuEl)?.focus());
   }
 
   function splitHostPort(peerId: string): { ip: string; port: number } {
@@ -6784,7 +6796,7 @@
                 {#each visibleSources as src (src.ip + ':' + src.port)}
                   <tr
                     class="source-child-row src-{src.status}"
-                    class:source-ctx-target={sourceCtxMenu?.source === src}
+                    class:source-ctx-target={sourceCtxMenu != null && sourceCtxMenu.transfer.id === t.id && sourceRowKey(sourceCtxMenu.source) === sourceRowKey(src)}
                     oncontextmenu={(e) => onSourceCtx(e, t, src)}
                   >
                     <td class="source-child-cell" colspan={dlColCount}>
@@ -7498,7 +7510,7 @@
               <tr
                 class="ul-row queue-row win-row"
                 class:row-alt={((queueWindow.start + i) & 1) === 1}
-                class:ctx-target={queueCtxMenu?.client === q}
+                class:ctx-target={queueCtxMenu != null && queueRowKey(queueCtxMenu.client) === queueRowKey(q)}
                 oncontextmenu={(e) => onQueueCtx(e, q)}
               >
                 {#each visibleQueueColumns as column (column.key)}
@@ -7894,10 +7906,21 @@
               {@const clientPaused = expandedTransferPaused}
               {@const clientSources = expandedSourceSummary.clientSources}
               {#each clientSources as src (src.ip + ':' + src.port)}
-                <tr class="client-row">
+                <tr
+                  class="client-row"
+                  class:ctx-target={sourceCtxMenu != null && clientParent != null && sourceCtxMenu.transfer.id === clientParent.id && sourceRowKey(sourceCtxMenu.source) === sourceRowKey(src)}
+                  oncontextmenu={(e) => { if (clientParent) onSourceCtx(e, clientParent, src); }}
+                >
                   {#each visibleClientColumns as column (column.key)}
                     {#if column.key === 'peer_name'}
-                      <td class="client-cell" title={src.peer_name || src.ip}><bdi dir="auto">{src.peer_name || src.ip}</bdi></td>
+                      <td class="client-cell" title={src.peer_name || src.ip}>
+                        <span class="peer-cell-wrap">
+                          <bdi dir="auto" class="peer-cell-name">{src.peer_name || src.ip}</bdi>
+                          {#if peerIsBrowsable(src.browsable, src.friend_hash, userHashHex(src.user_hash), src.ip, src.port)}
+                            <span class="source-browse-badge" role="img" title={m.transfers_source_browsable_title()} aria-label={m.transfers_source_browsable_title()}>B</span>
+                          {/if}
+                        </span>
+                      </td>
                     {:else if column.key === 'country'}
                       <td class="flag-cell" title={src.country_code ?? ''}>{#if countryFlagSrc(src.country_code)}<img src={countryFlagSrc(src.country_code)} alt={src.country_code ?? ''} class="flag-img" />{/if}</td>
                     {:else if column.key === 'client_software'}
@@ -8176,10 +8199,13 @@
 
 {#if sourceCtxMenu}
   {@const target = sourceCtxMenu}
-  {@const blocker = peerBrowseBlocker(target.source.browsable, target.source.friend_hash, userHashHex(target.source.user_hash), target.source.ip, target.source.port)}
-  <!-- One row of a download's sources drawer. -->
+  {@const liveTransfer = allDownloads.find((d) => d.id === target.transfer.id) ?? target.transfer}
+  {@const liveSource = expandedTransferId === liveTransfer.id ? (expandedSources.find((s) => sourceRowKey(s) === sourceRowKey(target.source)) ?? target.source) : target.source}
+  {@const blocker = peerBrowseBlocker(liveSource.browsable, liveSource.friend_hash, userHashHex(liveSource.user_hash), liveSource.ip, liveSource.port)}
+  <!-- One row of a download's sources drawer or Download Clients tab. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    bind:this={sourceCtxMenuEl}
     class="ctx-menu"
     role="menu"
     tabindex="-1"
@@ -8188,13 +8214,13 @@
     onkeydown={(e) => menuKeydown(e, e.currentTarget)}
   >
     <div class="ctx-header" role="presentation">
-      <bdi dir="auto">{target.source.peer_name || `${target.source.ip}:${target.source.port}`}</bdi>
+      <bdi dir="auto">{liveSource.peer_name || `${liveSource.ip}:${liveSource.port}`}</bdi>
     </div>
     <button
       class="ctx-item ctx-item-browse"
       role="menuitem"
       disabled={blocker !== null}
-      onclick={() => browseSourceFiles(target.transfer, target.source)}
+      onclick={() => browseSourceFiles(liveTransfer, liveSource)}
     >
       {#if blocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
       {m.transfers_source_browse()}
@@ -8207,10 +8233,12 @@
 
 {#if queueCtxMenu}
   {@const target = queueCtxMenu}
-  {@const blocker = peerBrowseBlocker(target.client.browsable, target.client.friend_hash, target.client.user_hash || undefined, target.client.peer_ip, target.client.peer_port)}
+  {@const liveQueue = uploadQueueClients.find((q) => queueRowKey(q) === queueRowKey(target.client)) ?? target.client}
+  {@const blocker = peerBrowseBlocker(liveQueue.browsable, liveQueue.friend_hash, liveQueue.user_hash || undefined, liveQueue.peer_ip, liveQueue.peer_port)}
   <!-- One row of the Upload Queue table. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    bind:this={queueCtxMenuEl}
     class="ctx-menu"
     role="menu"
     tabindex="-1"
@@ -8219,13 +8247,13 @@
     onkeydown={(e) => menuKeydown(e, e.currentTarget)}
   >
     <div class="ctx-header" role="presentation">
-      <bdi dir="auto">{target.client.peer_name || target.client.peer_ip || target.client.user_hash.slice(0, 12)}</bdi>
+      <bdi dir="auto">{liveQueue.peer_name || liveQueue.peer_ip || liveQueue.user_hash.slice(0, 12)}</bdi>
     </div>
     <button
       class="ctx-item ctx-item-browse"
       role="menuitem"
       disabled={blocker !== null}
-      onclick={() => browseQueuePeer(target.client)}
+      onclick={() => browseQueuePeer(liveQueue)}
     >
       {#if blocker === null}<span class="source-browse-badge" aria-hidden="true">B</span>{/if}
       {m.transfers_source_browse()}

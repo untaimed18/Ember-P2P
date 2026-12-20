@@ -860,6 +860,8 @@ struct OutboundServeState {
     /// (see [`super::peer_sessions::DownloadHandover`]). It already carried
     /// our `OP_EMBER_HELLO`, so the serve loop does not send another.
     handed_over: bool,
+    handed_over_tap: Option<Arc<super::source_browse::Tap>>,
+    handed_over_session: Option<super::peer_sessions::PeerSession>,
 }
 
 /// Request from the network task asking the upload listener to dial `peer_addr`
@@ -8324,6 +8326,8 @@ impl UploadHandler {
                 push_grant_accepted,
                 secure_peer,
                 handed_over: false,
+                handed_over_tap: None,
+                handed_over_session: None,
             };
             self.run_session(peer_addr, ConnInit::OutboundServe(Box::new(state)), None)
                 .await
@@ -8344,7 +8348,8 @@ impl UploadHandler {
             writer,
             peer_user_hash,
             hello_caps,
-            session: _session,
+            session,
+            tap,
         } = handover;
         let state = OutboundServeState {
             reader: StreamReader::Boxed(reader),
@@ -8357,6 +8362,8 @@ impl UploadHandler {
             push_grant_accepted: None,
             secure_peer: None,
             handed_over: true,
+            handed_over_tap: tap,
+            handed_over_session: session,
         };
         self.run_session(peer_addr, ConnInit::OutboundServe(Box::new(state)), None)
             .await
@@ -8463,6 +8470,8 @@ impl UploadHandler {
         let mut push_grant_accepted: Option<Arc<PushGrantSignal>> = None;
         let mut secure_v2_peer: Option<super::secure_stream::SecurePeerIdentity> = None;
         let mut handed_over = false;
+        let mut handed_over_tap: Option<Arc<super::source_browse::Tap>> = None;
+        let mut handed_over_session: Option<super::peer_sessions::PeerSession> = None;
         let (mut reader, mut writer, hello_data, peer_user_hash, mut hello_caps) = match init {
             ConnInit::OutboundServe(state) => {
                 let OutboundServeState {
@@ -8476,9 +8485,13 @@ impl UploadHandler {
                     push_grant_accepted: pga,
                     secure_peer,
                     handed_over: ho,
+                    handed_over_tap: ho_tap,
+                    handed_over_session: ho_sess,
                 } = *state;
                 secure_v2_peer = secure_peer;
                 handed_over = ho;
+                handed_over_tap = ho_tap;
+                handed_over_session = ho_sess;
                 outbound_first_packet = first_packet;
                 push_grant_file_hash = pg;
                 push_grant_accepted = pga;
@@ -9085,13 +9098,17 @@ impl UploadHandler {
         // A connection the peer opened occupies its one eMule socket to us,
         // so our download side must not dial it until this ends. Outbound
         // serves hold their own reservation.
-        let peer_session = match (outbound, attach_addr.map(|a| a.ip())) {
-            (false, Some(std::net::IpAddr::V4(v4))) => Some(super::peer_sessions::register(
-                Some(peer_user_hash),
-                v4,
-                hello_caps.tcp_port,
-            )),
-            _ => None,
+        let mut peer_session = if handed_over_session.is_some() {
+            handed_over_session
+        } else {
+            match (outbound, attach_addr.map(|a| a.ip())) {
+                (false, Some(std::net::IpAddr::V4(v4))) => Some(super::peer_sessions::register(
+                    Some(peer_user_hash),
+                    v4,
+                    hello_caps.tcp_port,
+                )),
+                _ => None,
+            }
         };
 
         let secure_v2_authenticated = secure_v2_peer.is_some();
@@ -9879,22 +9896,24 @@ impl UploadHandler {
         // secure-v2 friend sessions (friends browse over Ember's own protocol),
         // relayed sessions (synthetic `0.0.0.x` stand-in address), and
         // handed-over download connections (already tapped by `multi_source`).
-        let _ul_browse_tap =
-            if !secure_v2_authenticated && !handed_over && !relayed && peer_user_hash != [0u8; 16] {
-                let (tr, tw, tap) = super::source_browse::tap_connection(
-                    Box::new(reader),
-                    Box::new(writer),
-                    peer_addr,
-                    peer_user_hash,
-                    &hello_caps,
-                    false,
-                );
-                reader = StreamReader::Boxed(tr);
-                writer = StreamWriter::Boxed(tw);
-                Some(tap)
-            } else {
-                None
-            };
+        let _ul_browse_tap = if let Some(tap) = handed_over_tap {
+            Some(tap)
+        } else if !secure_v2_authenticated && !handed_over && !relayed && peer_user_hash != [0u8; 16]
+        {
+            let (tr, tw, tap) = super::source_browse::tap_connection(
+                Box::new(reader),
+                Box::new(writer),
+                peer_addr,
+                peer_user_hash,
+                &hello_caps,
+                false,
+            );
+            reader = StreamReader::Boxed(tr);
+            writer = StreamWriter::Boxed(tw);
+            Some(tap)
+        } else {
+            None
+        };
 
         // Proactively challenge the peer's identity — fire this AFTER the
         // Hello+EmuleInfo exchange regardless of which branch ran above.
@@ -10477,9 +10496,15 @@ impl UploadHandler {
         // look at, multiplied by `AppSettings::max_connections`. One in flight plus one
         // buffered is all the decoupling this needs: the reason the task exists
         // is frame-state isolation from `select!` cancellation, not throughput.
-        let (pkt_tx, mut pkt_rx) =
-            tokio::sync::mpsc::channel::<std::io::Result<(u8, u8, Vec<u8>)>>(1);
-        struct AbortReaderOnDrop(tokio::task::JoinHandle<()>);
+        const MAX_BUFFERED_PKT_BYTES: usize = 512 * 1024;
+        let pkt_budget = Arc::new(tokio::sync::Semaphore::new(MAX_BUFFERED_PKT_BYTES));
+        let pkt_budget_reader = pkt_budget.clone();
+        let (stop_reader_tx, mut stop_reader_rx) = tokio::sync::watch::channel(false);
+        let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(
+            std::io::Result<(u8, u8, Vec<u8>)>,
+            tokio::sync::OwnedSemaphorePermit,
+        )>(8);
+        struct AbortReaderOnDrop(tokio::task::JoinHandle<StreamReader>);
         impl Drop for AbortReaderOnDrop {
             fn drop(&mut self) {
                 self.0.abort();
@@ -10487,15 +10512,29 @@ impl UploadHandler {
         }
         let mut reader_task = AbortReaderOnDrop(tokio::spawn(async move {
             loop {
-                let res = read_packet_async_inner(&mut reader).await;
+                let res = tokio::select! {
+                    biased;
+                    _ = stop_reader_rx.changed() => break,
+                    res = read_packet_async_inner(&mut reader) => res,
+                };
                 let was_err = res.is_err();
-                if pkt_tx.send(res).await.is_err() {
+                let cost = match &res {
+                    Ok((_, _, payload)) => payload.len().clamp(1, MAX_BUFFERED_PKT_BYTES) as u32,
+                    Err(_) => 1,
+                };
+                let Ok(permit) = pkt_budget_reader.clone().acquire_many_owned(cost).await else {
                     break;
-                }
-                if was_err {
+                };
+                let sent = tokio::select! {
+                    biased;
+                    _ = stop_reader_rx.changed() => false,
+                    r = pkt_tx.send((res, permit)) => r.is_ok(),
+                };
+                if !sent || was_err {
                     break;
                 }
             }
+            reader
         }));
 
         // Periodic EPX resend cadence inside the upload session. eMule peers
@@ -10813,7 +10852,9 @@ impl UploadHandler {
                         info!("Closing retired Ember friend session from {peer_addr}");
                         break;
                     }
-                    r = tokio::time::timeout(timeout_dur, pkt_rx.recv()) => r,
+                    r = tokio::time::timeout(timeout_dur, pkt_rx.recv()) => {
+                        r.map(|opt| opt.map(|(res, _permit)| res))
+                    }
                     Some(outbound_data) = outbound_rx.recv() => {
                         let wrote = tokio::time::timeout(WRITE_PACKET_TIMEOUT, async {
                             writer.write_all(&outbound_data).await?;
@@ -15866,8 +15907,23 @@ impl UploadHandler {
         Ok::<(), anyhow::Error>(())
         }.await;
 
-        reader_task.0.abort();
-        let _ = (&mut reader_task.0).await;
+        let linger_tap = session_result
+            .is_ok()
+            .then(|| _ul_browse_tap.as_ref().filter(|t| t.capturing()).cloned())
+            .flatten();
+        if let Some(tap) = linger_tap {
+            let _ = stop_reader_tx.send(true);
+            drop(pkt_rx);
+            pkt_budget.close();
+            if let (Ok(StreamReader::Boxed(dyn_reader)), StreamWriter::Boxed(dyn_writer)) =
+                ((&mut reader_task.0).await, writer)
+            {
+                super::source_browse::linger(tap, dyn_reader, dyn_writer, peer_session.take());
+            }
+        } else {
+            reader_task.0.abort();
+            let _ = (&mut reader_task.0).await;
+        }
 
         if let (true, Some(eh), Some(session)) = (
             owns_ember_slot,

@@ -1,7 +1,7 @@
 mod api;
 mod bans;
 mod browse;
-mod channel_gossip;
+pub(crate) mod channel_gossip;
 pub(crate) mod channel_membership;
 mod channel_relay;
 mod channel_xfer;

@@ -1785,9 +1785,19 @@ pub(in crate::network) async fn on_source_retry_tick(
         if let Some((srv_ip, srv_port)) = current_server {
             let active_hashes: Vec<[u8; 16]> = {
                 let mgr = transfer_manager.read().await;
+                let startable_pending = state
+                    .pending_downloads
+                    .iter()
+                    .filter(|(tid, pd)| {
+                        !pd.control.is_paused()
+                            && !pd.control.is_cancelled()
+                            && may_start_download_worker(&mgr, tid)
+                    })
+                    .map(|(tid, _)| tid);
                 state
                     .active_source_senders
                     .keys()
+                    .chain(startable_pending)
                     .filter_map(|tid| {
                         mgr.get_transfer(tid).and_then(|t| {
                             let raw = hex::decode(&t.file_hash).ok()?;

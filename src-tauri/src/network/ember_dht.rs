@@ -918,7 +918,9 @@ impl LookupRttTable {
         if entry.samples < LOOKUP_RTT_MIN_SAMPLES {
             return EMBER_SEARCH_QUERY_TIMEOUT;
         }
-        let ms = (entry.srtt_ms + 4.0 * entry.rttvar_ms) * f64::from(entry.backoff);
+        let base_ms = (entry.srtt_ms + 4.0 * entry.rttvar_ms)
+            .max(EMBER_LOOKUP_MIN_TIMEOUT.as_secs_f64() * 1000.0);
+        let ms = base_ms * f64::from(entry.backoff);
         std::time::Duration::from_secs_f64((ms / 1000.0).max(0.0))
             .clamp(EMBER_LOOKUP_MIN_TIMEOUT, EMBER_SEARCH_QUERY_TIMEOUT)
     }

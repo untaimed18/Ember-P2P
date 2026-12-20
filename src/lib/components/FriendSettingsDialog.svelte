@@ -98,20 +98,10 @@
   let disappearDefault = $derived($appSettings?.chat_disappear_secs ?? 0);
   let disappearOn = $derived((disappear === 'default' ? disappearDefault : Number(disappear)) > 0);
 
-  /** The form as the user has it, to tell whether closing would lose edits. */
+  /** The effective form state (matching what `save()` persists), to tell
+   *  whether closing would lose real edits. */
   function formState(): string {
-    return JSON.stringify([
-      name.trim(),
-      chat,
-      files,
-      browse,
-      readReceipts,
-      notifyOnline,
-      notifyMessages,
-      autoChoice,
-      autoChoice === 'up_to' ? autoMb : null,
-      disappear,
-    ]);
+    return JSON.stringify([name.trim(), overridesNow()]);
   }
   const formAtOpen = untrack(formState);
   let edited = $derived(formState() !== formAtOpen);

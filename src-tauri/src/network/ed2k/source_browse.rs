@@ -54,10 +54,10 @@ const MAX_FOLDERS: usize = 256;
 /// Longest folder name echoed back in `OP_ASKSHAREDFILESDIR`. Caps the total
 /// bytes written back to a peer from a single `OP_ASKSHAREDDIRSANS` reply.
 const MAX_FOLDER_NAME_BYTES: usize = 512;
-/// How long an abandoned tap keeps swallowing late `OP_ASKSHARED*` answers so
-/// frames above `upload.rs`'s 512 KiB limit cannot reach the upload reader
-/// after the user cancels or times out a browse.
-const ABANDONED_DRAIN: Duration = Duration::from_secs(30);
+/// How long a pre-start `cancel(request_id)` stays remembered so an in-flight
+/// `NetworkCommand::BrowseSource` arriving right behind it does not start.
+const CANCEL_MEMORY: Duration = Duration::from_secs(60);
+const MAX_CANCELLED_IDS: usize = 256;
 /// Largest answer frame taken off a connection; the download side's own
 /// limit, so anything bigger fails there exactly as it did before.
 const MAX_ANSWER_FRAME: usize = 2 * 1024 * 1024;
@@ -96,6 +96,7 @@ pub(crate) struct PeerRecord {
     pub listen_port: u16,
     remote_port: u16,
     pub high_id: bool,
+    pub connect_options: u8,
     pub view_shared_files: Option<bool>,
     /// The peer refused a browse with `OP_ASKSHAREDDENIEDANS` this session
     /// (typically "Friends only" in eMule, whose Hello still advertises
@@ -125,12 +126,17 @@ pub(crate) fn note_peer(user_hash: [u8; 16], addr: SocketAddr, caps: &PeerCapabi
     let key = (ip, user_hash);
     let mut peers = directory();
     if peers.len() >= MAX_DIRECTORY && !peers.contains_key(&key) {
-        let mut ages: Vec<Instant> = peers.values().map(|p| p.seen).collect();
-        ages.sort_unstable();
-        let cutoff = ages[ages.len() / 8];
-        peers.retain(|_, p| p.seen > cutoff);
+        let drop_n = (peers.len() / 8).max(1);
+        let mut oldest: Vec<(Instant, (Ipv4Addr, [u8; 16]))> =
+            peers.iter().map(|(k, p)| (p.seen, *k)).collect();
+        oldest.sort_unstable_by_key(|(seen, _)| *seen);
+        for (_, k) in oldest.into_iter().take(drop_n) {
+            peers.remove(&k);
+        }
     }
-    let denied = peers.get(&key).is_some_and(|p| p.denied);
+    let existing = peers.get(&key).copied();
+    let denied = existing.is_some_and(|p| p.denied);
+    let prev_opts = existing.map(|p| p.connect_options).unwrap_or(0);
     peers.insert(
         key,
         PeerRecord {
@@ -138,6 +144,7 @@ pub(crate) fn note_peer(user_hash: [u8; 16], addr: SocketAddr, caps: &PeerCapabi
             listen_port: caps.tcp_port,
             remote_port: addr.port(),
             high_id: reachable(caps),
+            connect_options: prev_opts | caps.crypt_options_byte(),
             view_shared_files: if denied { Some(false) } else { caps.view_shared_files },
             denied,
             seen: Instant::now(),
@@ -243,10 +250,10 @@ pub fn peer_listen_port(user_hash: Option<[u8; 16]>, ip: &str) -> Option<u16> {
 
 /// Whether to ask a peer folder by folder, as eMule decides
 /// (`BaseClient.cpp:540`, `:671`, `:768`): any client whose Hello names its
-/// eMule version, or whose EmuleInfo is from 0.28 on, unless it is MLDonkey.
+/// eMule version (`0x99 >= 0x28`), or whose EmuleInfo is from 0.28 on, unless
+/// it is MLDonkey (`SO_MLDONKEY` clears `m_fSharedDirectories` in `BaseClient.cpp:671`).
 fn asks_by_folder(caps: &PeerCapabilities) -> bool {
-    caps.emule_version_byte == 0x99
-        || (caps.emule_version_byte >= 0x28 && caps.compatible_client != SO_MLDONKEY)
+    caps.emule_version_byte >= 0x28 && caps.compatible_client != SO_MLDONKEY
 }
 
 // ---------------------------------------------------------------------------
@@ -308,11 +315,11 @@ impl Listing {
                 self.unread = self.unread.saturating_add(parsed - idx);
                 break;
             }
-            if !self.seen.insert(record.file_hash) {
-                continue;
-            }
             let name = crate::security::sanitize_remote_text(&record.file_name, 255);
             if name.is_empty() {
+                continue;
+            }
+            if !self.seen.insert(record.file_hash) {
                 continue;
             }
             self.files.push(ListedFile {
@@ -358,12 +365,16 @@ fn parse_folder_list(payload: &[u8]) -> Vec<Vec<u8>> {
     let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
     let mut rest = &payload[4..];
     let mut folders = Vec::new();
+    let mut seen = HashSet::new();
     for _ in 0..count.min(MAX_FOLDERS) {
         let Some((folder, tail)) = read_string(rest) else {
             break;
         };
         rest = tail;
-        if !folder.is_empty() && folder.len() <= MAX_FOLDER_NAME_BYTES {
+        if !folder.is_empty()
+            && folder.len() <= MAX_FOLDER_NAME_BYTES
+            && seen.insert(folder.to_vec())
+        {
             folders.push(folder.to_vec());
         }
     }
@@ -493,10 +504,12 @@ impl TapSession {
 #[derive(Default)]
 struct TapSessionState {
     active: Option<TapSession>,
-    /// Swallow late `OP_ASKSHARED*` frames until this instant after a cancel
-    /// or timeout so replies larger than `upload.rs`'s 512 KiB packet cap
-    /// cannot leak into the upload reader and drop an active upload.
-    drain_until: Option<Instant>,
+    /// True once a browse on this connection was cancelled or timed out while
+    /// waiting for peer replies; keeps swallowing late `OP_ASKSHARED*` frames
+    /// until the next `begin()` so replies larger than `upload.rs`'s 512 KiB
+    /// packet cap can never leak into the upload reader even if the socket was
+    /// backpressured longer than a fixed wall-clock window.
+    abandoned: bool,
 }
 
 /// The writer half: the connection owner's writer, our frames waiting for a
@@ -621,19 +634,10 @@ impl Tap {
     }
 
     /// Whether `TapReader` should swallow browse answers (active browse or
-    /// post-cancel drain window).
+    /// post-cancel drain).
     fn should_capture(&self) -> bool {
-        let mut session = lock(&self.session);
-        if session.active.is_some() {
-            return true;
-        }
-        if let Some(until) = session.drain_until {
-            if Instant::now() < until {
-                return true;
-            }
-            session.drain_until = None;
-        }
-        false
+        let session = lock(&self.session);
+        session.active.is_some() || session.abandoned
     }
 
     fn enqueue(&self, frames: Vec<Vec<u8>>) {
@@ -686,7 +690,7 @@ impl Tap {
             if session.active.is_some() {
                 return None;
             }
-            session.drain_until = None;
+            session.abandoned = false;
             session.active = Some(TapSession { state, done });
         }
         self.enqueue(vec![request]);
@@ -700,7 +704,7 @@ impl Tap {
         let mut session = lock(&self.session);
         let taken = session.active.take().map(|s| s.state.listing);
         if taken.is_some() {
-            session.drain_until = Some(Instant::now() + ABANDONED_DRAIN);
+            session.abandoned = true;
         }
         taken
     }
@@ -1099,6 +1103,70 @@ pub(crate) fn linger(
     });
 }
 
+/// If a browse is currently waiting on a callback from this peer, attach a
+/// [`Tap`] and keep the stream alive long enough for the browse to finish,
+/// even when the download itself cannot start right now (paused or slot-full).
+pub(crate) fn serve_callback_for_waiter(
+    reader: DynRead,
+    writer: DynWrite,
+    addr: SocketAddr,
+    user_hash: [u8; 16],
+    caps: &PeerCapabilities,
+) {
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+    };
+    let matches_waiter = {
+        let reg = lock(registry());
+        reg.waiters.iter().any(|w| {
+            let t = &w.target;
+            if t.ip.octets()[0] != 0 {
+                if ip == t.ip {
+                    if let Some(hash) = t.user_hash {
+                        return hash == user_hash;
+                    }
+                    return t.port != 0 && (t.port == caps.tcp_port || t.port == addr.port());
+                }
+                return t.allow_nat_change && t.user_hash.is_some_and(|hash| hash == user_hash);
+            }
+            t.user_hash.is_some_and(|hash| hash == user_hash)
+        })
+    };
+    if !matches_waiter {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (mut reader, writer, tap) = tap_connection(reader, writer, addr, user_hash, caps, true);
+    let tap = Arc::downgrade(&tap);
+    runtime.spawn(async move {
+        let _keep = writer;
+        let grace = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + LINGER;
+        let mut buf = vec![0u8; 8 * 1024];
+        loop {
+            let Some(live) = tap.upgrade() else {
+                break;
+            };
+            let now = tokio::time::Instant::now();
+            if now >= deadline || (!live.capturing() && now >= grace) {
+                break;
+            }
+            drop(live);
+            let tick = tokio::time::sleep(Duration::from_millis(200));
+            tokio::select! {
+                read = reader.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                },
+                _ = tick => {}
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Connections waited for
 
@@ -1217,6 +1285,7 @@ struct Running {
 struct Inflight {
     running: HashMap<String, Running>,
     started: HashMap<PeerId, Instant>,
+    cancelled: HashMap<String, Instant>,
 }
 
 fn inflight() -> MutexGuard<'static, Inflight> {
@@ -1242,6 +1311,13 @@ pub(crate) fn start(
     let peer = PeerId::of(&request.target);
     {
         let mut state = inflight();
+        let now = Instant::now();
+        state
+            .cancelled
+            .retain(|_, at| now.saturating_duration_since(*at) < CANCEL_MEMORY);
+        if state.cancelled.remove(&request.request_id).is_some() {
+            return Ok(());
+        }
         if state.running.contains_key(&request.request_id) {
             return Err(coded("source_browse_duplicate", "This browse is already running"));
         }
@@ -1257,7 +1333,6 @@ pub(crate) fn start(
                 "Too many browses are running. Wait for one to finish.",
             ));
         }
-        let now = Instant::now();
         state
             .started
             .retain(|_, at| now.saturating_duration_since(*at) < MIN_BROWSE_GAP);
@@ -1274,16 +1349,45 @@ pub(crate) fn start(
     }
     let request_id = request.request_id.clone();
     let task = tokio::spawn(run(request, app, transfer_manager));
-    if let Some(running) = inflight().running.get_mut(&request_id) {
-        running.abort = Some(task.abort_handle());
+    match inflight().running.get_mut(&request_id) {
+        Some(running) => running.abort = Some(task.abort_handle()),
+        None => task.abort(),
     }
     Ok(())
 }
 
 /// Stop a browse; nothing more is emitted for it.
 pub(crate) fn cancel(request_id: &str) {
-    let running = inflight().running.remove(request_id);
-    if let Some(abort) = running.and_then(|r| r.abort) {
+    if request_id.is_empty() || request_id.len() > 128 {
+        return;
+    }
+    let abort = {
+        let mut state = inflight();
+        let now = Instant::now();
+        state
+            .cancelled
+            .retain(|_, at| now.saturating_duration_since(*at) < CANCEL_MEMORY);
+        match state.running.remove(request_id) {
+            Some(running) => running.abort,
+            None => {
+                if state.cancelled.len() >= MAX_CANCELLED_IDS
+                    && !state.cancelled.contains_key(request_id)
+                {
+                    if let Some(oldest) = state
+                        .cancelled
+                        .iter()
+                        .min_by_key(|(_, at)| *at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        state.cancelled.remove(&oldest);
+                    }
+                }
+                state.cancelled.insert(request_id.to_owned(), now);
+                None
+            }
+        }
+    };
+    if let Some(abort) = abort {
         abort.abort();
     }
 }
@@ -1671,8 +1775,15 @@ async fn dial(
     else {
         return Err(Failure::Unreachable);
     };
-    session.identify(peer_hash);
     note_peer(peer_hash, SocketAddr::V4(addr), &caps);
+    if request
+        .target
+        .user_hash
+        .is_some_and(|expected| peer_hash != expected)
+    {
+        return Err(Failure::Unreachable);
+    }
+    session.identify(peer_hash);
     if caps.view_shared_files == Some(false) {
         mark_denied(Some(peer_hash), *addr.ip(), addr.port());
         return Err(Failure::Disabled);

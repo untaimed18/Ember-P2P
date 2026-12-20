@@ -92,7 +92,14 @@ pub(in crate::network) async fn on_kad_callback_conn(
         .await;
         if !started {
             debug!(
-                "Dropping LowID callback from {cb_peer_ip}:{cb_peer_port} for {tid}: the download may not start now",
+                "LowID callback from {cb_peer_ip}:{cb_peer_port} for {tid}: download may not start now; checking browse waiters",
+            );
+            ed2k::source_browse::serve_callback_for_waiter(
+                parts.reader,
+                parts.writer,
+                std::net::SocketAddr::new(std::net::IpAddr::V4(cb_peer_ip), cb_peer_port),
+                cb_peer_user_hash,
+                &cb_peer_caps,
             );
             return;
         }
@@ -273,9 +280,18 @@ pub(in crate::network) async fn on_kad_callback_conn(
         state.active_established_senders.remove(tid);
         state.active_source_senders.remove(tid);
     }
-    // If nothing took the stream it's dropped here
-    // (`pending_stream` goes out of scope).
-    drop(pending_stream);
+    // If no active download adopted the stream (e.g., paused/completed after
+    // hurrying a callback, or channel full/closed), still give a waiting
+    // source browse a chance to use the callback connection before dropping.
+    if let Some(stream) = pending_stream {
+        ed2k::source_browse::serve_callback_for_waiter(
+            stream.reader,
+            stream.writer,
+            std::net::SocketAddr::new(std::net::IpAddr::V4(cb_peer_ip), cb_peer_port),
+            stream.peer_user_hash,
+            &stream.peer_caps,
+        );
+    }
 
     // Clean up the placeholder row for this peer on the transfer that took
     // the stream, however it took it. The placeholder was keyed by the

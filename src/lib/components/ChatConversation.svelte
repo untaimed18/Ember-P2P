@@ -1243,11 +1243,16 @@
   // fifteen-minute window is close enough, and the backend refuses anything this
   // clock lets through late.
   $effect(() => {
-    const timer = setInterval(() => {
+    const tickClock = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       editClockNow = Date.now();
-    }, 60_000);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(tickClock, 60_000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tickClock);
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tickClock);
+    };
   });
 
   /** Attachment states the backend keeps a card for whatever happens: the
@@ -4154,7 +4159,8 @@
 />
 
 {#if msgMenu}
-  {@const menuMsg = msgMenu.msg}
+  {@const openMenu = msgMenu}
+  {@const menuMsg = messages.find((m) => m.id === openMenu.msg.id) ?? openMenu.msg}
   <div class="message-menu-host">
     <div
       class="ctx-menu"

@@ -215,6 +215,7 @@
     }
     busy = true;
     error = null;
+    await folderSaves;
     const before = [...categories];
     try {
       await onadd(cleaned, ownFolder && newFolder !== null);
@@ -263,6 +264,7 @@
     const index = categories.indexOf(category);
     busy = true;
     error = null;
+    await folderSaves;
     let removed = false;
     try {
       await onremove(category);
@@ -327,6 +329,7 @@
     if (choice === before) return;
     error = null;
     busy = true;
+    await folderSaves;
     try {
       await onsharing(category, choice);
     } catch (e: unknown) {
@@ -341,6 +344,8 @@
     if (!onapplysharing || busy) return;
     error = null;
     busy = true;
+    for (const cat of Object.keys(drafts)) void saveFolder(cat);
+    await folderSaves;
     delete applied[category];
     try {
       const count = await onapplysharing(category);

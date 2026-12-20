@@ -128,6 +128,12 @@
     loadStats();
     // Skip while hidden, matching the shared stats poll and the KAD page: two
     // IPC round-trips every 2s is pure waste behind a minimized window.
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadStats();
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     refreshInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       loadStats();
@@ -138,6 +144,7 @@
     }, 1000);
     return () => {
       unmounted = true;
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
       if (refreshInterval) { clearInterval(refreshInterval); refreshInterval = null; }
       if (tickInterval) { clearInterval(tickInterval); tickInterval = null; }
     };

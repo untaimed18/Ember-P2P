@@ -71,6 +71,7 @@
     'too_large',
   ]);
   let loadSeq = 0;
+  let sessionSeq = 0;
   let queryTimer: ReturnType<typeof setTimeout> | null = null;
   let unmounted = false;
 
@@ -99,18 +100,20 @@
       missing = false;
       loadError = null;
     }
+    const seen = new Set(more ? entries.map((e) => e.id) : []);
+    const added: RoomLibraryEntry[] = [];
+    let offset = more ? fetched : 0;
     try {
-      const goal = fetched + BATCH;
-      const seen = new Set(entries.map((e) => e.id));
-      const added: RoomLibraryEntry[] = [];
+      const goal = offset + BATCH;
       let page: RoomLibraryPage;
       do {
-        page = await browseRoomLibrary(channelId, memberPubkey, at.folder, at.query, fetched);
+        page = await browseRoomLibrary(channelId, memberPubkey, at.folder, at.query, offset);
         if (unmounted || seq !== loadSeq) return;
         if (page.closed || page.missing) {
           closed = page.closed;
           missing = page.missing;
           entries = [];
+          fetched = 0;
           added.length = 0;
           total = 0;
           break;
@@ -122,13 +125,20 @@
             added.push(item);
           }
         }
-        fetched += page.entries.length;
-      } while (page.entries.length > 0 && fetched < total && fetched < goal);
+        offset += page.entries.length;
+      } while (page.entries.length > 0 && offset < total && offset < goal);
       if (added.length > 0) entries = [...entries, ...added];
+      if (!closed && !missing) fetched = offset;
       loadError = null;
     } catch (e: unknown) {
       if (unmounted || seq !== loadSeq) return;
-      if (!more) entries = [];
+      if (more) {
+        if (added.length > 0) entries = [...entries, ...added];
+        fetched = offset;
+      } else {
+        entries = [];
+        fetched = 0;
+      }
       loadError = translateError(e, m.channels_library_load_failed());
     } finally {
       if (!unmounted && seq === loadSeq) {
@@ -196,17 +206,18 @@
 
   async function download(entry: RoomLibraryEntry) {
     if (entry.is_folder || unavailable(entry)) return;
+    const seq = sessionSeq;
     asking = new Set(asking).add(entry.id);
     error = null;
     try {
       const xferId = await fetchRoomLibraryFile(channelId, memberPubkey, entry);
-      if (unmounted) return;
+      if (unmounted || seq !== sessionSeq) return;
       requested = { ...requested, [entry.id]: xferId };
       toastSuccess(m.channels_library_download_queued({ name: entry.name }));
     } catch (e: unknown) {
-      if (!unmounted) error = translateError(e, m.browse_download_failed());
+      if (!unmounted && seq === sessionSeq) error = translateError(e, m.browse_download_failed());
     } finally {
-      if (!unmounted) {
+      if (!unmounted && seq === sessionSeq) {
         const next = new Set(asking);
         next.delete(entry.id);
         asking = next;
@@ -216,6 +227,7 @@
 
   $effect(() => {
     if (!open) return;
+    sessionSeq++;
     untrack(() => {
       trail = [];
       query = '';
@@ -230,6 +242,7 @@
     requestAnimationFrame(() => (searchEl ?? panelEl)?.focus());
     return () => {
       loadSeq++;
+      sessionSeq++;
       if (queryTimer) clearTimeout(queryTimer);
       queryTimer = null;
       const el = returnFocusEl;

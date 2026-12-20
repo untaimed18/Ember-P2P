@@ -1754,6 +1754,11 @@ pub async fn forget_channel(
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("channels_forget_failed", "Failed to remove the room", e))?;
+    if let Ok(bytes) = hex::decode(&channel_id) {
+        if let Ok(cid) = <[u8; 16]>::try_from(bytes.as_slice()) {
+            crate::network::channel_gossip::forget_catch_up_frontiers(&cid);
+        }
+    }
     Ok(())
 }
 

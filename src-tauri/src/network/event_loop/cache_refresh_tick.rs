@@ -253,14 +253,14 @@ pub(in crate::network) async fn on_cache_refresh_tick(
             match cached {
                 Some(rows) => rows,
                 None => {
-                    let fresh = tokio::task::spawn_blocking(move || {
-                        db_ref.get_peers().unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    *SAVED_PEERS_CACHE.get_or_init(Default::default).lock() =
-                        Some((db_key, peers_gen, fresh.clone()));
-                    fresh
+                    match tokio::task::spawn_blocking(move || db_ref.get_peers().ok()).await {
+                        Ok(Some(fresh)) => {
+                            *SAVED_PEERS_CACHE.get_or_init(Default::default).lock() =
+                                Some((db_key, peers_gen, fresh.clone()));
+                            fresh
+                        }
+                        _ => Vec::new(),
+                    }
                 }
             }
         };

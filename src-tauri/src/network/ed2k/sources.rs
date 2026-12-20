@@ -2023,40 +2023,46 @@ impl SourceManager {
             self.addr_opts_index.remove(&key);
             return;
         }
+        let need_hash = self.addr_hash_index.contains_key(&key);
+        let need_opts = self.addr_opts_index.contains_key(&key);
+        if !need_hash && !need_opts {
+            return;
+        }
         let mut hash: Option<[u8; 16]> = None;
         let mut opts: Option<u8> = None;
-        for entries in self.sources.values() {
+        'scan: for entries in self.sources.values() {
             for e in entries {
                 if e.ip == ip && e.tcp_port == port {
-                    if hash.is_none() && e.user_hash != [0u8; 16] {
+                    if need_hash && hash.is_none() && e.user_hash != [0u8; 16] {
                         hash = Some(e.user_hash);
                     }
-                    if opts.is_none() && e.connect_options != 0 {
+                    if need_opts && opts.is_none() && e.connect_options != 0 {
                         opts = Some(e.connect_options);
                     }
-                    if hash.is_some() && opts.is_some() {
-                        break;
+                    if (!need_hash || hash.is_some()) && (!need_opts || opts.is_some()) {
+                        break 'scan;
                     }
                 }
             }
-            if hash.is_some() && opts.is_some() {
-                break;
+        }
+        if need_hash {
+            match hash {
+                Some(h) => {
+                    self.addr_hash_index.insert(key, h);
+                }
+                None => {
+                    self.addr_hash_index.remove(&key);
+                }
             }
         }
-        match hash {
-            Some(h) => {
-                self.addr_hash_index.insert(key, h);
-            }
-            None => {
-                self.addr_hash_index.remove(&key);
-            }
-        }
-        match opts {
-            Some(o) => {
-                self.addr_opts_index.insert(key, o);
-            }
-            None => {
-                self.addr_opts_index.remove(&key);
+        if need_opts {
+            match opts {
+                Some(o) => {
+                    self.addr_opts_index.insert(key, o);
+                }
+                None => {
+                    self.addr_opts_index.remove(&key);
+                }
             }
         }
     }

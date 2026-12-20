@@ -1978,6 +1978,7 @@ pub async fn cancel_browse_friend(
 /// `source-browse:error`.
 #[ember_macros::command]
 pub async fn browse_source(
+    window: crate::host::WebviewWindow,
     state: crate::host::State<'_, AppState>,
     transfer_id: Option<String>,
     ip: String,
@@ -1986,6 +1987,7 @@ pub async fn browse_source(
     awaiting_callback: bool,
     request_id: String,
 ) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
     let transfer_id = transfer_id.filter(|id| !id.is_empty());
     if request_id.is_empty()
         || request_id.len() > 128
@@ -2016,7 +2018,11 @@ pub async fn browse_source(
 }
 
 #[ember_macros::command]
-pub async fn cancel_browse_source(request_id: String) -> Result<(), String> {
+pub async fn cancel_browse_source(
+    window: crate::host::WebviewWindow,
+    request_id: String,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
     crate::network::ed2k::source_browse::cancel(&request_id);
     Ok(())
 }

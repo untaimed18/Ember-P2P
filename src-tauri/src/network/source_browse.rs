@@ -50,7 +50,13 @@ pub(super) async fn start_source_browse(
         ),
         None => None,
     };
-    let row_ip = args.ip.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let row_ip = if args.ip.is_empty() {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        args.ip
+            .parse::<Ipv4Addr>()
+            .map_err(|_| coded("source_browse_invalid", "Invalid browse request"))?
+    };
 
     let user_hash = match args.user_hash.filter(|h| *h != [0u8; 16]) {
         Some(hash) => Some(hash),
@@ -72,6 +78,9 @@ pub(super) async fn start_source_browse(
     } else {
         known.map(|peer| peer.ip).unwrap_or(Ipv4Addr::UNSPECIFIED)
     };
+    if ip.octets()[0] == 0 && user_hash.is_none() {
+        return Err(coded("source_browse_invalid", "Invalid browse request"));
+    }
     if ip.octets()[0] != 0 {
         let filtered = state
             .shared_ip_filter
@@ -109,23 +118,36 @@ pub(super) async fn start_source_browse(
     };
 
     let route = if !firewalled && ip.octets()[0] != 0 && target.port != 0 {
-        let connect_options = source_manager
+        let sm_opts = source_manager
             .read()
             .await
             .get_connect_options_by_addr(ip, target.port)
             .unwrap_or(0);
+        let connect_options = sm_opts | known.map(|p| p.connect_options).unwrap_or(0);
         Route::Direct {
             addr: SocketAddrV4::new(ip, target.port),
             connect_options,
         }
     } else {
         let connected = source_browse::connected(&target);
+        let startable_pending: std::collections::HashSet<String> = {
+            let mgr = transfer_manager.read().await;
+            state
+                .pending_downloads
+                .iter()
+                .filter(|(tid, pd)| {
+                    !pd.control.is_paused()
+                        && !pd.control.is_cancelled()
+                        && super::downloads::may_start_download_worker(&mgr, tid)
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        };
         let active_tids = &state.active_source_senders;
-        let pending_tids = &state.pending_downloads;
         let hurried_buddy = if connected {
             false
         } else if let Some(tid) = args.transfer_id.as_deref() {
-            (active_tids.contains_key(tid) || pending_tids.contains_key(tid))
+            (active_tids.contains_key(tid) || startable_pending.contains(tid))
                 && state
                     .per_file_sources
                     .get_mut(tid)
@@ -134,7 +156,9 @@ pub(super) async fn start_source_browse(
             state
                 .per_file_sources
                 .iter_mut()
-                .filter(|(tid, _)| active_tids.contains_key(*tid) || pending_tids.contains_key(*tid))
+                .filter(|(tid, _)| {
+                    active_tids.contains_key(*tid) || startable_pending.contains(*tid)
+                })
                 .any(|(_, pfs)| pfs.hurry_callback(row_ip, args.port, user_hash))
         };
         let current_server = state
@@ -150,7 +174,7 @@ pub(super) async fn start_source_browse(
             match file_hash {
                 Some(fh) => {
                     let is_live = args.transfer_id.as_deref().is_some_and(|tid| {
-                        active_tids.contains_key(tid) || pending_tids.contains_key(tid)
+                        active_tids.contains_key(tid) || startable_pending.contains(tid)
                     });
                     is_live
                         && source_manager
@@ -163,7 +187,7 @@ pub(super) async fn start_source_browse(
                         let mgr = transfer_manager.read().await;
                         active_tids
                             .keys()
-                            .chain(pending_tids.keys())
+                            .chain(startable_pending.iter())
                             .filter_map(|tid| {
                                 mgr.get_transfer(tid)
                                     .and_then(|t| super::publishing::parse_ed2k_hash16(&t.file_hash))
@@ -179,7 +203,8 @@ pub(super) async fn start_source_browse(
         } else {
             false
         };
-        if !(connected || hurried_buddy || hurried_server || args.awaiting_callback) {
+        let awaiting_live = args.awaiting_callback && !state.low_id;
+        if !(connected || hurried_buddy || hurried_server || awaiting_live) {
             return Err(if state.low_id {
                 coded(
                     "source_browse_both_firewalled",

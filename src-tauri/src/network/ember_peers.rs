@@ -577,6 +577,7 @@ pub(super) fn note_rendezvous_adverts(
 ) {
     let session = ember_verified_session_addrs(state);
     let mut tally = RendezvousTally::default();
+    let mut dialable_listed = HashSet::new();
     for advert in peers {
         let status = rendezvous_advert_status(
             advert,
@@ -585,6 +586,9 @@ pub(super) fn note_rendezvous_adverts(
             &state.ember_noise_keys,
             &state.ember_kad_bridge_attempted,
         );
+        if matches!(status, RendezvousAdvert::Dialable { .. }) {
+            dialable_listed.insert((advert.ip, advert.udp_port));
+        }
         tally.add(status);
         debug!(
             "Ember rendezvous advert {}:{} (TCP {}): {status}",
@@ -599,11 +603,7 @@ pub(super) fn note_rendezvous_adverts(
     if !peers.is_empty() {
         info!("Ember rendezvous lookup listed {} peer(s): {tally}", peers.len());
     }
-    state.ember_rendezvous_listed = peers
-        .iter()
-        .filter(|s| s.udp_port != 0)
-        .map(|s| (s.ip, s.udp_port))
-        .collect();
+    state.ember_rendezvous_listed = dialable_listed;
 }
 
 pub(super) fn rendezvous_advert_status(
