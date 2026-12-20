@@ -2653,6 +2653,32 @@ pub(crate) fn file_snapshot_ticket() -> u64 {
     FILE_SNAPSHOT_TICKETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
 }
 
+static FILE_CACHE_GENERATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn file_cache_generations() -> &'static parking_lot::Mutex<std::collections::HashMap<usize, u64>> {
+    static GENS: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<usize, u64>>> =
+        std::sync::OnceLock::new();
+    GENS.get_or_init(Default::default)
+}
+
+/// Record that `cache`'s contents changed so `get_shared_files_if_changed`
+/// detects updates in O(1) without JSON-serializing every `FileInfo`.
+pub(crate) fn bump_file_cache_generation(cache: &RwLock<Vec<FileInfo>>) {
+    let gen = FILE_CACHE_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    file_cache_generations()
+        .lock()
+        .insert(cache as *const RwLock<Vec<FileInfo>> as usize, gen);
+}
+
+fn file_cache_generation(cache: &RwLock<Vec<FileInfo>>) -> u64 {
+    file_cache_generations()
+        .lock()
+        .get(&(cache as *const RwLock<Vec<FileInfo>> as usize))
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Put `snap`, numbered `ticket`, in the Library cache and return the list it
 /// replaced, unless the cache already holds a later snapshot: then `snap`
 /// comes back as the error. Writers take their snapshot, then do other work
@@ -2672,7 +2698,9 @@ pub(crate) async fn store_file_snapshot(
         }
         *held = ticket;
     }
-    Ok(std::mem::replace(&mut *cached, snap))
+    let replaced = std::mem::replace(&mut *cached, snap);
+    bump_file_cache_generation(cache);
+    Ok(replaced)
 }
 
 pub(crate) async fn refresh_file_cache(
@@ -6909,8 +6937,8 @@ pub struct SharedFilesSnapshot {
     pub files: Option<Vec<FileInfo>>,
 }
 
-/// Hashing the cached rows costs a fraction of cloning, serializing and
-/// shipping them, so a Library refresh with nothing new skips all three.
+/// Checks a monotonic cache generation in O(1) so a Library refresh with
+/// nothing new skips cloning, serializing, and shipping the entire file list.
 #[ember_macros::command]
 pub async fn get_shared_files_if_changed(
     state: crate::host::State<'_, AppState>,
@@ -6918,8 +6946,9 @@ pub async fn get_shared_files_if_changed(
 ) -> Result<SharedFilesSnapshot, String> {
     let cached = state.cached_shared_files.read().await;
     let current = format!(
-        "{:016x}",
-        crate::sharing::manager::serde_fingerprint_rows(cached.iter())
+        "{:016x}:{:x}",
+        file_cache_generation(&state.cached_shared_files),
+        cached.len()
     );
     let files = (etag.as_deref() != Some(current.as_str())).then(|| cached.clone());
     Ok(SharedFilesSnapshot {

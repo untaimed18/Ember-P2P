@@ -2975,10 +2975,15 @@ pub(super) fn cached_channel_view(
         }
     }
     let channel_id_hex = hex::encode(channel_id);
-    // A miss caches nothing: a frame for a room this device has not joined is
-    // exactly what an attacker can send an unbounded number of, and caching
-    // absence would let them size this map.
-    let row = db.get_channel_lite(&channel_id_hex).ok().flatten()?;
+    // Reject unjoined rooms from the in-memory `channels_lite_cached` roster
+    // without touching SQLite: a flood of unknown `channel_id` UDP datagrams
+    // would otherwise hit `db.get_channel_lite` synchronously on the single-
+    // threaded network event loop for every packet.
+    let roster_list = channels_lite_cached(state, db)?;
+    let row = roster_list
+        .iter()
+        .find(|ch| ch.channel_id.eq_ignore_ascii_case(&channel_id_hex))?
+        .clone();
     let content_keys = channel_content_keys(db, &row);
     let roster = state
         .channel_view_cache
@@ -3213,27 +3218,14 @@ pub(super) fn note_channel_member_alive(
 /// Presence therefore resolves at [`CHANNEL_MEMBER_TOUCH_FLUSH_INTERVAL`]
 /// granularity, not the caller's 1 Hz — which is the point, and is well inside
 /// what a "last seen" column conveys.
-pub(super) fn flush_channel_member_touches(state: &mut NetworkState, db: &Database) {
+pub(super) fn flush_channel_member_touches(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+) {
     if state.channel_member_touches.is_empty() {
         return;
     }
-    // Paced, because the write commits a transaction and the database is
-    // opened `PRAGMA synchronous=FULL` — so each flush forces an fsync, on the
-    // Tokio worker running the network `select!`. At the caller's 1 Hz that is
-    // 86,400 fsyncs a day, each stalling all UDP/TCP servicing for as long as
-    // the disk takes (tens of milliseconds on a spinning or encrypted volume).
-    // `last_seen` is soft state that the member's next datagram re-establishes,
-    // and the buffer coalesces in the meantime, so batching costs only a little
-    // resolution on a presence timestamp.
-    //
-    // The pacing yields to the buffer's own ceiling. `note_channel_member_alive`
-    // refuses a *new* key once the map is full, so a window long enough to
-    // reach `MAX_CHANNEL_MEMBER_TOUCHES` distinct `(room, member)` pairs starts
-    // silently dropping members' presence instead of merely delaying it — and
-    // the cap is roughly sixteen full rosters, which a user in that many busy
-    // rooms can reach in ten seconds where they could not in one. Draining at
-    // the halfway mark keeps the cap from ever being the thing that loses a
-    // touch, while leaving the common case on the slow cadence.
     let near_capacity = state.channel_member_touches.len() >= MAX_CHANNEL_MEMBER_TOUCHES / 2;
     if !near_capacity
         && state
@@ -3242,28 +3234,69 @@ pub(super) fn flush_channel_member_touches(state: &mut NetworkState, db: &Databa
     {
         return;
     }
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
     state.channel_member_touch_flushed_at = Some(std::time::Instant::now());
     let pending: Vec<(([u8; 16], [u8; 32]), i64)> =
         state.channel_member_touches.drain().collect();
-    let rows: Vec<(String, String, i64)> = pending
-        .iter()
-        .map(|((channel_id, member), at)| (hex::encode(channel_id), hex::encode(member), *at))
-        .collect();
-    let updated = match db.touch_channel_members_last_seen(&rows) {
-        Ok(updated) => updated,
-        Err(e) => {
-            // Dropped rather than retried: each of these is "this member was
-            // alive a moment ago", and the next datagram from them re-queues a
-            // fresher one. Holding them would only age the buffer.
-            debug!("Failed to flush channel member presence touches: {e}");
-            return;
+    let db = Arc::clone(db);
+    let app = app_handle.clone();
+    // Run the `PRAGMA synchronous=FULL` write transaction off the single-
+    // threaded network event loop so disk fsyncs never stall UDP/TCP servicing.
+    tokio::task::spawn_blocking(move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
-    };
-    for (((channel_id, member), at), moved) in pending.into_iter().zip(updated) {
-        if moved {
-            mark_channel_presence_dirty(state, channel_id, &member, at);
+        let _reset = Reset;
+        let rows: Vec<(String, String, i64)> = pending
+            .iter()
+            .map(|((channel_id, member), at)| (hex::encode(channel_id), hex::encode(member), *at))
+            .collect();
+        let updated = match db.touch_channel_members_last_seen(&rows) {
+            Ok(updated) => updated,
+            Err(e) => {
+                debug!("Failed to flush channel member presence touches: {e}");
+                return;
+            }
+        };
+        let mut dirty: HashMap<[u8; 16], Vec<([u8; 32], i64)>> = HashMap::new();
+        for (((channel_id, member), at), moved) in pending.into_iter().zip(updated) {
+            if moved {
+                dirty.entry(channel_id).or_default().push((member, at));
+            }
         }
-    }
+        for (channel_id, entries) in dirty {
+            let members: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|(member, last_seen)| {
+                    serde_json::json!({
+                        "member_pubkey": hex::encode(member),
+                        "last_seen": last_seen,
+                    })
+                })
+                .collect();
+            let _ = app.emit(
+                "ember:channel-presence",
+                serde_json::json!({
+                    "channel_id": hex::encode(channel_id),
+                    "members": members,
+                }),
+            );
+        }
+    });
 }
 
 /// Push the roster rows whose `last_seen` moved since the last pass.

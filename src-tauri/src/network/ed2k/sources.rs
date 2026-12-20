@@ -1565,7 +1565,9 @@ impl PerFileSourceList {
     where
         F: Fn(Ipv4Addr, u16) -> bool,
     {
-        let mut ready: Vec<&DownloadSourceEntry> = self
+        // Precompute `(rank, fail_count, score)` once per ready source rather
+        // than invoking `score_fn` inside `sort_by` (up to O(S log S) calls).
+        let mut ready: Vec<(u32, u32, i32, Ipv4Addr, u16)> = self
             .sources
             .iter()
             .filter(|s| {
@@ -1574,26 +1576,16 @@ impl PerFileSourceList {
                     && !s.blocks_outbound_tcp()
                     && !is_banned(s.ip, s.tcp_port)
             })
+            .map(|s| {
+                let rank = match &s.state {
+                    DownloadSourceState::OnQueue { rank } => rank.unwrap_or(u32::MAX),
+                    _ => u32::MAX,
+                };
+                (rank, s.fail_count, score_fn(s.ip, s.tcp_port), s.ip, s.tcp_port)
+            })
             .collect();
-        ready.sort_by(|a, b| {
-            let rank_a = match &a.state {
-                DownloadSourceState::OnQueue { rank } => rank.unwrap_or(u32::MAX),
-                _ => u32::MAX,
-            };
-            let rank_b = match &b.state {
-                DownloadSourceState::OnQueue { rank } => rank.unwrap_or(u32::MAX),
-                _ => u32::MAX,
-            };
-            rank_a
-                .cmp(&rank_b)
-                .then_with(|| a.fail_count.cmp(&b.fail_count))
-                .then_with(|| {
-                    let rep_a = score_fn(a.ip, a.tcp_port);
-                    let rep_b = score_fn(b.ip, b.tcp_port);
-                    rep_b.cmp(&rep_a)
-                })
-        });
-        ready.into_iter().map(|s| (s.ip, s.tcp_port)).collect()
+        ready.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)));
+        ready.into_iter().map(|(_, _, _, ip, port)| (ip, port)).collect()
     }
 
     /// Sources that need a UDP reask ping (~27 min after last ask).
@@ -1936,6 +1928,16 @@ fn origin_from_persist_byte(tag: u8) -> Option<crate::types::SourceOrigin> {
 pub struct SourceManager {
     sources: HashMap<[u8; 16], Vec<SourceEntry>>,
     max_per_file: usize,
+    /// Secondary O(1) indexes over `(ip, tcp_port)` for `find_user_hash_by_addr`,
+    /// `get_user_hash_by_addr`, and `get_connect_options_by_addr`. Maintained on
+    /// insert and rebuilt on removal/eviction/load so hot retry ticks never
+    /// linearly scan all tracked files.
+    addr_hash_index: HashMap<(Ipv4Addr, u16), [u8; 16]>,
+    addr_opts_index: HashMap<(Ipv4Addr, u16), u8>,
+    /// Number of entries in `sources` at each `(ip, tcp_port)` so single-file
+    /// evictions and removals drop from `addr_hash_index` / `addr_opts_index`
+    /// in O(1) without scanning every tracked file.
+    addr_ref_counts: HashMap<(Ipv4Addr, u16), u32>,
     /// `last_sx_sent` for a `(file, ip, port)` we asked for sources but hold no
     /// row for, so [`Self::can_request_sources_for`] can apply its intervals to
     /// it too. Runtime only, bounded by [`MAX_UNREGISTERED_SX_STAMPS`].
@@ -1953,8 +1955,161 @@ impl SourceManager {
         Self {
             sources: HashMap::new(),
             max_per_file: MAX_SOURCES_PER_FILE,
+            addr_hash_index: HashMap::new(),
+            addr_opts_index: HashMap::new(),
+            addr_ref_counts: HashMap::new(),
             unregistered_sx_sent: HashMap::new(),
         }
+    }
+
+    fn index_addr_new(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: [u8; 16],
+        connect_options: u8,
+    ) {
+        if ip.is_unspecified() || port == 0 {
+            return;
+        }
+        *self.addr_ref_counts.entry((ip, port)).or_insert(0) += 1;
+        if user_hash != [0u8; 16] {
+            self.addr_hash_index.entry((ip, port)).or_insert(user_hash);
+        }
+        if connect_options != 0 {
+            self.addr_opts_index.entry((ip, port)).or_insert(connect_options);
+        }
+    }
+
+    fn index_addr_merge(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: [u8; 16],
+        connect_options: u8,
+    ) {
+        if ip.is_unspecified() || port == 0 {
+            return;
+        }
+        if user_hash != [0u8; 16] {
+            self.addr_hash_index.entry((ip, port)).or_insert(user_hash);
+        }
+        if connect_options != 0 {
+            self.addr_opts_index.entry((ip, port)).or_insert(connect_options);
+        }
+    }
+
+    /// Reconcile the secondary indexes after removing `removed_count` row(s)
+    /// at `(ip, port)` from `self.sources`. O(1) when this was the last file
+    /// tracking `(ip, port)`; only falls back to rescanning `(ip, port)` when
+    /// another file still holds a row at the same address.
+    fn unindex_addr(&mut self, ip: Ipv4Addr, port: u16, removed_count: u32) {
+        if ip.is_unspecified() || port == 0 || removed_count == 0 {
+            return;
+        }
+        let key = (ip, port);
+        let remaining = match self.addr_ref_counts.get_mut(&key) {
+            Some(c) if *c > removed_count => {
+                *c -= removed_count;
+                *c
+            }
+            _ => {
+                self.addr_ref_counts.remove(&key);
+                0
+            }
+        };
+        if remaining == 0 {
+            self.addr_hash_index.remove(&key);
+            self.addr_opts_index.remove(&key);
+            return;
+        }
+        let mut hash: Option<[u8; 16]> = None;
+        let mut opts: Option<u8> = None;
+        for entries in self.sources.values() {
+            for e in entries {
+                if e.ip == ip && e.tcp_port == port {
+                    if hash.is_none() && e.user_hash != [0u8; 16] {
+                        hash = Some(e.user_hash);
+                    }
+                    if opts.is_none() && e.connect_options != 0 {
+                        opts = Some(e.connect_options);
+                    }
+                    if hash.is_some() && opts.is_some() {
+                        break;
+                    }
+                }
+            }
+            if hash.is_some() && opts.is_some() {
+                break;
+            }
+        }
+        match hash {
+            Some(h) => {
+                self.addr_hash_index.insert(key, h);
+            }
+            None => {
+                self.addr_hash_index.remove(&key);
+            }
+        }
+        match opts {
+            Some(o) => {
+                self.addr_opts_index.insert(key, o);
+            }
+            None => {
+                self.addr_opts_index.remove(&key);
+            }
+        }
+    }
+
+    fn rebuild_addr_index(&mut self) {
+        self.addr_hash_index.clear();
+        self.addr_opts_index.clear();
+        self.addr_ref_counts.clear();
+        for entries in self.sources.values() {
+            for e in entries {
+                if e.ip.is_unspecified() || e.tcp_port == 0 {
+                    continue;
+                }
+                let key = (e.ip, e.tcp_port);
+                *self.addr_ref_counts.entry(key).or_insert(0) += 1;
+                if e.user_hash != [0u8; 16] {
+                    self.addr_hash_index.entry(key).or_insert(e.user_hash);
+                }
+                if e.connect_options != 0 {
+                    self.addr_opts_index.entry(key).or_insert(e.connect_options);
+                }
+            }
+        }
+    }
+
+    /// Enforce `MAX_TRACKED_FILES`: first purge expired entries, then evict a
+    /// 10% batch of least-recently-seen files if live files still exceed the
+    /// cap — preventing both unbounded growth and an O(F*M) scan on every
+    /// subsequent insert.
+    fn enforce_file_cap(&mut self) {
+        if self.sources.len() <= MAX_TRACKED_FILES {
+            return;
+        }
+        self.cleanup_expired();
+        if self.sources.len() <= MAX_TRACKED_FILES {
+            return;
+        }
+        let target = MAX_TRACKED_FILES * 9 / 10;
+        let drop_count = self.sources.len().saturating_sub(target);
+        let mut by_age: Vec<([u8; 16], i64)> = self
+            .sources
+            .iter()
+            .map(|(fh, entries)| {
+                let newest = entries.iter().map(|e| e.last_seen).max().unwrap_or(0);
+                (*fh, newest)
+            })
+            .collect();
+        by_age.sort_unstable_by_key(|(_, newest)| *newest);
+        for (fh, _) in by_age.into_iter().take(drop_count) {
+            self.sources.remove(&fh);
+            self.unregistered_sx_sent.retain(|(f, _, _), _| *f != fh);
+        }
+        self.rebuild_addr_index();
     }
 
     pub fn set_max_per_file(&mut self, max: u32) {
@@ -1962,6 +2117,7 @@ impl SourceManager {
         for entries in self.sources.values_mut() {
             trim_sources(entries, self.max_per_file);
         }
+        self.rebuild_addr_index();
     }
 
     /// eMule `GetMaxSourcePerFileUDP()`: keep discovering (server UDP and TCP
@@ -1983,7 +2139,9 @@ impl SourceManager {
 
     /// Drop every remembered source for `file_hash` (friends-only retract).
     pub fn remove_file(&mut self, file_hash: &[u8; 16]) {
-        self.sources.remove(file_hash);
+        if self.sources.remove(file_hash).is_some() {
+            self.rebuild_addr_index();
+        }
         self.unregistered_sx_sent.retain(|(fh, _, _), _| fh != file_hash);
     }
 
@@ -2281,13 +2439,19 @@ impl SourceManager {
             if not_for_reconnect {
                 existing.not_for_reconnect = true;
             }
+            let merged_hash = existing.user_hash;
+            let merged_opts = existing.connect_options;
+            self.index_addr_merge(ip, tcp_port, merged_hash, merged_opts);
             return;
         }
 
-        if entries.len() >= self.max_per_file {
+        let evicted = if entries.len() >= self.max_per_file {
             let evict_idx = source_eviction_index(entries);
-            entries.remove(evict_idx);
-        }
+            let row = entries.remove(evict_idx);
+            Some((row.ip, row.tcp_port))
+        } else {
+            None
+        };
 
         entries.push(SourceEntry {
             ip,
@@ -2306,22 +2470,16 @@ impl SourceManager {
             not_for_reconnect,
             origin,
         });
-
-        if self.sources.len() > MAX_TRACKED_FILES {
-            self.cleanup_expired();
+        if let Some((ev_ip, ev_port)) = evicted {
+            self.unindex_addr(ev_ip, ev_port, 1);
         }
+        self.index_addr_new(ip, tcp_port, user_hash, connect_options);
+        self.enforce_file_cap();
     }
 
     /// Look up the user_hash for a source by IP:port across all tracked files.
     pub fn find_user_hash_by_addr(&self, ip: Ipv4Addr, port: u16) -> Option<[u8; 16]> {
-        for entries in self.sources.values() {
-            for e in entries {
-                if e.ip == ip && e.tcp_port == port && e.user_hash != [0u8; 16] {
-                    return Some(e.user_hash);
-                }
-            }
-        }
-        None
+        self.addr_hash_index.get(&(ip, port)).copied()
     }
 
     /// Return the single eD2k user hash associated with `ip` across all tracked
@@ -2471,6 +2629,9 @@ impl SourceManager {
                 }
             }
         }
+        if !relocated.is_empty() {
+            self.rebuild_addr_index();
+        }
         relocated
     }
 
@@ -2553,8 +2714,15 @@ impl SourceManager {
     }
 
     pub fn remove_source(&mut self, file_hash: &[u8; 16], ip: &Ipv4Addr, port: u16) {
-        if let Some(entries) = self.sources.get_mut(file_hash) {
+        let removed = if let Some(entries) = self.sources.get_mut(file_hash) {
+            let before = entries.len();
             entries.retain(|e| !(e.ip == *ip && e.tcp_port == port));
+            before.saturating_sub(entries.len()) as u32
+        } else {
+            0
+        };
+        if removed > 0 {
+            self.unindex_addr(*ip, port, removed);
         }
     }
 
@@ -2576,6 +2744,7 @@ impl SourceManager {
             });
         }
         self.sources.retain(|_, v| !v.is_empty());
+        self.rebuild_addr_index();
     }
 
     /// Number of **currently-known** sources for a file: entries whose
@@ -2945,15 +3114,7 @@ impl SourceManager {
     /// source. Without this, crypt-required server HighID sources stay
     /// plaintext and get reset (`os error 10054`).
     pub fn get_user_hash_by_addr(&self, ip: Ipv4Addr, port: u16) -> Option<[u8; 16]> {
-        for entries in self.sources.values() {
-            if let Some(e) = entries
-                .iter()
-                .find(|e| e.ip == ip && e.tcp_port == port && e.user_hash != [0u8; 16])
-            {
-                return Some(e.user_hash);
-            }
-        }
-        None
+        self.addr_hash_index.get(&(ip, port)).copied()
     }
 
     /// Which network first told us about the peer at `ip:port`, for the UI's
@@ -3063,15 +3224,7 @@ impl SourceManager {
     /// Look up stored connect/crypt options for a peer by IP:port across ALL
     /// tracked files (see [`get_user_hash_by_addr`]).
     pub fn get_connect_options_by_addr(&self, ip: Ipv4Addr, port: u16) -> Option<u8> {
-        for entries in self.sources.values() {
-            if let Some(e) = entries
-                .iter()
-                .find(|e| e.ip == ip && e.tcp_port == port && e.connect_options != 0)
-            {
-                return Some(e.connect_options);
-            }
-        }
-        None
+        self.addr_opts_index.get(&(ip, port)).copied()
     }
 
     /// Persist the source cache to disk (eMule keeps source identities in its
@@ -3329,6 +3482,7 @@ impl SourceManager {
         // preferred dialable endpoint; mark the rest session-only so they
         // age out and never re-seed resume.
         self.collapse_legacy_reconnect_duplicates();
+        self.rebuild_addr_index();
         Ok(loaded)
     }
 
@@ -3470,6 +3624,7 @@ impl SourceManager {
             not_for_reconnect: false,
             origin,
         });
+        self.enforce_file_cap();
     }
 
     /// Return non-expired LowID sources that haven't had a callback requested
@@ -4089,6 +4244,51 @@ mod tests {
             e.last_seen -= SOURCE_EXPIRY_SECS + 60;
         }
         assert!(!sm.hurry_lowid_callback(&file, user, server_ip, server_port));
+    }
+
+    #[test]
+    fn addr_indexes_stay_bounded_and_synchronized_across_eviction_removal_and_relocation() {
+        let file = [0x91; 16];
+        let mut sm = SourceManager::new();
+        sm.set_max_per_file(50);
+
+        // Flood 200 distinct peers into one file capped at 50: secondary
+        // indexes must stay bounded by live entries and evicted rows must vanish.
+        for i in 0..200u32 {
+            let ip = Ipv4Addr::new(198, 51, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8);
+            let mut hash = [0x10u8; 16];
+            hash[0..4].copy_from_slice(&i.to_le_bytes());
+            sm.register_source_full_opts(file, ip, 4662, 0, hash, 0x03, None);
+        }
+        assert!(
+            sm.addr_hash_index.len() <= 50 && sm.addr_opts_index.len() <= 50,
+            "secondary indexes must not grow past live entries on per-file eviction"
+        );
+        let evicted_ip = Ipv4Addr::new(198, 51, 0, 0);
+        assert_eq!(sm.find_user_hash_by_addr(evicted_ip, 4662), None);
+        assert_eq!(sm.get_connect_options_by_addr(evicted_ip, 4662), None);
+
+        // Direct removal clears the secondary index too.
+        let kept_ip = Ipv4Addr::new(198, 51, 0, 199);
+        assert!(sm.find_user_hash_by_addr(kept_ip, 4662).is_some());
+        sm.remove_source(&file, &kept_ip, 4662);
+        assert_eq!(sm.find_user_hash_by_addr(kept_ip, 4662), None);
+        assert_eq!(sm.get_connect_options_by_addr(kept_ip, 4662), None);
+
+        // Relocation (including onto an existing hashless row) drops the old
+        // endpoint and indexes the new one.
+        let old_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let new_ip = Ipv4Addr::new(203, 0, 113, 20);
+        let peer_hash = [0xAB; 16];
+        sm.register_source_full_opts(file, old_ip, 4662, 0, peer_hash, 0x05, None);
+        sm.register_source_full_opts(file, new_ip, 5662, 0, [0u8; 16], 0, None);
+        assert_eq!(sm.find_user_hash_by_addr(new_ip, 5662), None);
+        let moved = sm.relocate_user_hash(peer_hash, new_ip, 5662);
+        assert!(!moved.is_empty());
+        assert_eq!(sm.find_user_hash_by_addr(old_ip, 4662), None);
+        assert_eq!(sm.get_connect_options_by_addr(old_ip, 4662), None);
+        assert_eq!(sm.find_user_hash_by_addr(new_ip, 5662), Some(peer_hash));
+        assert_eq!(sm.get_connect_options_by_addr(new_ip, 5662), Some(0x05));
     }
 
     /// The active-download source search re-reports a firewalled peer every

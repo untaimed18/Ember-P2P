@@ -27,6 +27,7 @@
   import { initFriendsStore, cleanupFriendsStore } from '$lib/stores/friends';
   import { initRoomDmStore, cleanupRoomDmStore } from '$lib/stores/roomDm';
   import { initFeedsStore, cleanupFeedsStore } from '$lib/stores/feeds';
+  import { cleanupFeedLinks } from '$lib/feedLinks';
   import { chatDockOpen, closeDock, retainChatTabs } from '$lib/stores/chatTabs';
   import { initChannelsStore, cleanupChannelsStore, refreshChannels } from '$lib/stores/channels';
   import { CHANNELS_RECOVERED_EVENT } from '$lib/api/channels';
@@ -974,6 +975,7 @@
       cleanupChannelsStore();
       cleanupRoomDmStore();
       cleanupFeedsStore();
+      cleanupFeedLinks();
       clearAllToasts();
       clearAppSettings();
       stopToastAreaSync();

@@ -610,8 +610,11 @@
     const timer = setTimeout(() => (collectionQuery = q), 150);
     return () => clearTimeout(timer);
   });
-  let collectionNamesLower = $derived(hashedLibraryFiles.map((f) => f.name.toLowerCase()));
+  let collectionNamesLower = $derived(
+    createCollectionOpen ? hashedLibraryFiles.map((f) => f.name.toLowerCase()) : [],
+  );
   let collectionFilteredFiles = $derived.by(() => {
+    if (!createCollectionOpen) return [];
     const q = collectionQuery.trim().toLowerCase();
     if (!q) return hashedLibraryFiles;
     return hashedLibraryFiles.filter((_, i) => collectionNamesLower[i].includes(q));
@@ -1159,13 +1162,35 @@
     else refreshDebounce.schedule(IDLE_REFRESH_DEBOUNCE_MS, IDLE_REFRESH_MAX_WAIT_MS);
   }
 
+  /** Bumped only when an upload counter tick transitions a file from
+   *  "never requested" to requested, so `neverRequestedCount` does not rescan
+   *  every file on ordinary byte-progress ticks. */
+  let neverRequestedBump = $state(0);
+
   /** Upload counters arrive on their own event so they can be patched into the
    *  affected rows without the full re-read `refresh()` does. The header total
    *  is advanced by the same growth until the next refresh re-reads it. */
   function applyUploadStats(stats: SharedFileStats[]) {
+    let anyLeftNeverRequested = false;
+    if (stats.length > 0 && files.length > 0) {
+      const byHash = new Set(
+        stats
+          .filter((s) => s.requests > 0 || s.alltime_requests > 0)
+          .map((s) => s.hash.toLowerCase()),
+      );
+      if (byHash.size > 0) {
+        for (const f of files) {
+          if (f.hash && byHash.has(f.hash.toLowerCase()) && neverRequested(f)) {
+            anyLeftNeverRequested = true;
+            break;
+          }
+        }
+      }
+    }
     const applied = applySharedFileStats(files, stats);
     if (!applied.changed) return;
     files = applied.rows;
+    if (anyLeftNeverRequested) neverRequestedBump += 1;
     if (applied.uploadedDelta > 0 && aggregateStats) {
       aggregateStats = {
         ...aggregateStats,
@@ -2107,13 +2132,10 @@
     }
   }
 
-  // --- Filtering ---
-  // Combine all five predicates into a single pass. The previous chain
-  // allocated a new intermediate array for each active filter (so up to 5
-  // mid-sized copies on every keystroke-triggered re-derive with ~50k
-  // files in the library). Collapsing to one `.filter` also lets the JIT
-  // fuse the hot path and cuts one dependency read per skipped row.
-  let filteredFiles = $derived.by(() => {
+  // Structural filter indices computed over `treeFiles` (not `files`), so
+  // `shared-file-stats` upload counter ticks never re-run string/path/scope
+  // predicates over tens of thousands of rows when `!showNeverRequestedOnly`.
+  let structuralFilteredIndices = $derived.by((): number[] | null => {
     const q = debouncedQuery.trim().toLowerCase();
     const hasFolder = !!filterFolder;
     const folder = filterFolder;
@@ -2123,27 +2145,45 @@
     const missOnly = showMissingOnly;
     const scope = shareScopeFilter;
     const hasScope = scope !== 'all';
-    const neverOnly = showNeverRequestedOnly;
     const hasSize = sizeFilter !== 'any';
     const [minSize, maxSize] = SIZE_FILTERS[sizeFilter];
     const category = activeCategoryFilter;
     const hasCategory = category !== '';
-    if (!hasFolder && !hasQuery && !hasType && !dupOnly && !missOnly && !hasScope && !neverOnly && !hasSize && !hasCategory) return files;
-    // Normalized once per pass rather than once per row: `isPathInFolder`
-    // re-derived it from `folder` on every call.
+    if (!hasFolder && !hasQuery && !hasType && !dupOnly && !missOnly && !hasScope && !hasSize && !hasCategory) {
+      return null;
+    }
     const normalizedFolder = hasFolder ? normalizePathForMatch(folder!) : '';
-    return files.filter((f) => {
-      if (hasFolder && !rowInFolder(f, normalizedFolder)) return false;
-      if (hasQuery && !f.matchName.includes(q)) return false;
-      if (hasType && f.matchType !== typeFilter) return false;
-      if (hasSize && (f.size < minSize || f.size >= maxSize)) return false;
-      if (dupOnly && (!f.hash || !duplicateHashes.has(f.hash))) return false;
-      if (missOnly && !missingPathSet.has(f.path)) return false;
-      if (hasScope && shareScopeOf(f) !== scope) return false;
-      if (neverOnly && !neverRequested(f)) return false;
-      if (hasCategory && !inCategoryFilter(fileCategoryOf(f), category)) return false;
-      return true;
-    });
+    const out: number[] = [];
+    for (let i = 0; i < treeFiles.length; i++) {
+      const f = treeFiles[i];
+      if (hasFolder && !rowInFolder(f, normalizedFolder)) continue;
+      if (hasQuery && !f.matchName.includes(q)) continue;
+      if (hasType && f.matchType !== typeFilter) continue;
+      if (hasSize && (f.size < minSize || f.size >= maxSize)) continue;
+      if (dupOnly && (!f.hash || !duplicateHashes.has(f.hash))) continue;
+      if (missOnly && !missingPathSet.has(f.path)) continue;
+      if (hasScope && shareScopeOf(f) !== scope) continue;
+      if (hasCategory && !inCategoryFilter(fileCategoryOf(f), category)) continue;
+      out.push(i);
+    }
+    return out;
+  });
+
+  let filteredFiles = $derived.by(() => {
+    const indices = structuralFilteredIndices;
+    if (!showNeverRequestedOnly) {
+      if (indices === null) return files;
+      const out: LibraryRow[] = new Array(indices.length);
+      for (let i = 0; i < indices.length; i++) out[i] = files[indices[i]];
+      return out;
+    }
+    if (indices === null) return files.filter(neverRequested);
+    const out: LibraryRow[] = [];
+    for (const idx of indices) {
+      const row = files[idx];
+      if (row && neverRequested(row)) out.push(row);
+    }
+    return out;
   });
 
   let libraryTotalSize = $derived.by(() => {
@@ -2169,8 +2209,11 @@
   }
 
   let neverRequestedCount = $derived.by(() => {
+    void treeFiles;
+    void neverRequestedBump;
+    const rows = untrack(() => files);
     let n = 0;
-    for (const f of files) if (neverRequested(f)) n++;
+    for (const f of rows) if (neverRequested(f)) n++;
     return n;
   });
 
@@ -3072,6 +3115,7 @@
   }
 
   let topFiles = $derived.by(() => {
+    if (!topPanelOpen) return [];
     const bestByHash = new Map<string, FileInfo>();
     for (const file of files) {
       if (topValueFor(file) <= 0) continue;

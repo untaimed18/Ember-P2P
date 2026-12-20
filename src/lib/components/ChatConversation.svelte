@@ -1465,9 +1465,9 @@
       scrolledAway = false;
       missedWhileAway = false;
       scrollSpotReady = false;
-      if (scrollSpotFrame) {
-        cancelAnimationFrame(scrollSpotFrame);
-        scrollSpotFrame = 0;
+      if (scrollSpotTimer) {
+        clearTimeout(scrollSpotTimer);
+        scrollSpotTimer = null;
       }
       freshIds.clear();
       unfoldedIds = new Set();
@@ -2126,6 +2126,9 @@
       const el = messagesContainerEl;
       const prevScrollHeight = el?.scrollHeight ?? 0;
       const prevScrollTop = el?.scrollTop ?? 0;
+      // Grow the mounted tail so the newly fetched page is actually rendered
+      // instead of being sliced off by `mountedTailCount`.
+      mountedTailCount = Math.max(mountedTailCount + olderPage.length, RENDER_WINDOW_INITIAL);
       messages = [...olderPage, ...messages];
       // More history exists only if this page was full AND we're still under
       // the in-memory cap; otherwise hide the button.
@@ -2481,6 +2484,7 @@
    * sender is ignored, say.
    */
   function scrollToUnreadMarker() {
+    if (unreadMarkerId !== null) ensureMessageMounted(unreadMarkerId);
     requestAnimationFrame(() => {
       const el = messagesContainerEl?.querySelector<HTMLElement>('.conv-unread-divider');
       if (el) el.scrollIntoView({ block: 'center' });
@@ -2510,6 +2514,12 @@
     if (!box || box.clientHeight === 0) return;
     const divider = box.querySelector<HTMLElement>('.conv-unread-divider');
     if (!divider) {
+      // If `unreadMarkerId` is still in `rows` above the currently mounted
+      // tail window, it sits above the viewport — do not dismiss it.
+      if (rows.length > mountedTailCount && rows.some((r) => r.msg.id === unreadMarkerId)) {
+        unreadDividerAbove = true;
+        return;
+      }
       unreadDividerAbove = false;
       // Its line is not drawn: removed, from somebody since ignored, or
       // trimmed off the top. With nothing to reach, the pill must stop
@@ -2527,7 +2537,11 @@
     }
   }
 
-  function jumpToFirstUnread() {
+  async function jumpToFirstUnread() {
+    if (unreadMarkerId !== null) {
+      ensureMessageMounted(unreadMarkerId);
+      await tick();
+    }
     const divider = messagesContainerEl?.querySelector<HTMLElement>('.conv-unread-divider');
     if (!divider) {
       unreadDividerAbove = false;
@@ -2652,23 +2666,72 @@
   let scrolledAway = $state(false);
   let missedWhileAway = $state(false);
 
+  // Keep at most RENDER_WINDOW_INITIAL messages mounted at the bottom by
+  // default even when up to MAX_LOADED_MESSAGES (2,000) are in memory.
+  // Scrolling near the top expands upward seamlessly with scroll anchoring,
+  // and returning to the bottom releases the extra DOM nodes.
+  const RENDER_WINDOW_INITIAL = 200;
+  const RENDER_WINDOW_STEP = 120;
+  let mountedTailCount = $state(RENDER_WINDOW_INITIAL);
+  let expandingMounted = false;
+
+  function ensureMessageMounted(id: number) {
+    const idx = rows.findIndex((r) => r.msg.id === id);
+    if (idx < 0) return;
+    const needed = rows.length - idx + 20;
+    if (needed > mountedTailCount) mountedTailCount = needed;
+  }
+
+  $effect(() => {
+    void conversationKey;
+    mountedTailCount = RENDER_WINDOW_INITIAL;
+  });
+
+  function expandMountedTail() {
+    if (expandingMounted || rows.length <= mountedTailCount) return;
+    const box = messagesContainerEl;
+    if (!box) return;
+    expandingMounted = true;
+    const prevHeight = box.scrollHeight;
+    const prevTop = box.scrollTop;
+    mountedTailCount = Math.min(rows.length, mountedTailCount + RENDER_WINDOW_STEP);
+    void tick().then(() => {
+      if (messagesContainerEl) {
+        messagesContainerEl.scrollTop = prevTop + (messagesContainerEl.scrollHeight - prevHeight);
+      }
+      expandingMounted = false;
+    });
+  }
+
   function onMessagesScroll() {
     const pinned = isPinnedToBottom();
     scrolledAway = !pinned;
-    if (pinned) missedWhileAway = false;
+    if (pinned) {
+      missedWhileAway = false;
+      if (mountedTailCount > RENDER_WINDOW_INITIAL + 40) {
+        mountedTailCount = RENDER_WINDOW_INITIAL;
+      }
+    } else if (
+      messagesContainerEl &&
+      messagesContainerEl.scrollTop < 300 &&
+      rows.length > mountedTailCount
+    ) {
+      expandMountedTail();
+    }
     checkUnreadDivider();
-    if (scrollSpotReady && !scrollSpotFrame) {
-      scrollSpotFrame = requestAnimationFrame(() => {
-        scrollSpotFrame = 0;
+    if (scrollSpotReady) {
+      if (scrollSpotTimer) clearTimeout(scrollSpotTimer);
+      scrollSpotTimer = setTimeout(() => {
+        scrollSpotTimer = null;
         if (scrollSpotReady) captureScrollSpot();
-      });
+      }, 150);
     }
   }
 
   /** Off while a conversation is being opened and placed, when the scroll
    *  events are the empty transcript and the landing, not the reader. */
   let scrollSpotReady = false;
-  let scrollSpotFrame = 0;
+  let scrollSpotTimer: ReturnType<typeof setTimeout> | null = null;
   /** Pages walked back to reach a remembered spot before giving up on it. */
   const SCROLL_RESTORE_PAGES = 10;
 
@@ -2709,6 +2772,7 @@
       if (oldestDbId === before) break;
     }
     if (!visibleMessages.some((message) => message.id === spot.id)) return false;
+    ensureMessageMounted(spot.id);
     await tick();
     if (gen !== loadGen) return false;
     // After the anchoring `loadOlderMessages` queues for itself, or it would
@@ -2913,6 +2977,7 @@
         return;
       }
       focusedId = id;
+      ensureMessageMounted(id);
       await tick();
       if (gen !== loadGen) return;
       // After the render, and after the scroll anchoring `loadOlderMessages`
@@ -3948,6 +4013,10 @@
   }
 
   /** Where each file sits among the messages. See `chatAttachmentPlacement`. */
+  let visibleRows = $derived(
+    rows.length <= mountedTailCount ? rows : rows.slice(rows.length - mountedTailCount),
+  );
+
   let attachmentPlacement = $derived(
     placeAttachments(
       rows.map((r) => ({ id: r.msg.id, timestamp: r.msg.timestamp })),
@@ -3969,6 +4038,10 @@
     }
     stopRoomTyping();
     if (roomTypistsTimer) { clearTimeout(roomTypistsTimer); roomTypistsTimer = null; }
+    if (scrollSpotTimer) { clearTimeout(scrollSpotTimer); scrollSpotTimer = null; }
+    if (scrollSpotReady) captureScrollSpot();
+    if (markReadTimer) { clearTimeout(markReadTimer); markReadTimer = null; }
+    if (roomDraftTimer) { clearTimeout(roomDraftTimer); roomDraftTimer = null; }
     if (focusTimer) { clearTimeout(focusTimer); focusTimer = null; }
     if (reactionPulseTimer) { clearTimeout(reactionPulseTimer); reactionPulseTimer = null; }
     if (copiedCodeTimer) { clearTimeout(copiedCodeTimer); copiedCodeTimer = null; }
@@ -4280,7 +4353,17 @@
         {/if}
       </div>
     {:else}
-      {#if hasMoreHistory}
+      {#if rows.length > mountedTailCount}
+        <div class="conv-load-older">
+          <button
+            class="conv-load-older-btn"
+            type="button"
+            onclick={expandMountedTail}
+          >
+            {m.chat_load_older()}
+          </button>
+        </div>
+      {:else if hasMoreHistory}
         <div class="conv-load-older">
           <button
             class="conv-load-older-btn"
@@ -4299,11 +4382,11 @@
              not the start of what this device has. -->
         <p class="conv-history-start">{historyStartNote}</p>
       {/if}
-      {#each rows as row, i (row.msg.id)}
+      {#each visibleRows as row, i (row.msg.id)}
         <!-- A file card between two lines breaks their run, whoever sent them. -->
         {@const startsRun = row.startsRun || attachmentPlacement.before.has(row.msg.id)}
         {@const endsRun =
-          row.endsRun || (i + 1 < rows.length && attachmentPlacement.before.has(rows[i + 1].msg.id))}
+          row.endsRun || (i + 1 < visibleRows.length && attachmentPlacement.before.has(visibleRows[i + 1].msg.id))}
         {#each attachmentPlacement.before.get(row.msg.id) ?? [] as a (a.xfer_id)}
           {@render attachmentRow(a)}
         {/each}
@@ -5342,6 +5425,8 @@
     flex-direction: column;
     max-width: min(640px, 80%);
     min-width: 0;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 64px;
   }
 
   .conv-msg.sent { align-self: flex-end; align-items: flex-end; }

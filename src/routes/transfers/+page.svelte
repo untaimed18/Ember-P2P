@@ -2307,7 +2307,7 @@
     // Fixed-direction tie-break, as the upload sort has: the list is re-sorted
     // on every store update, and equal keys otherwise kept whatever order the
     // backend last emitted, so rows sharing a priority or status reshuffled.
-    return compareFileNames(a.file_name, b.file_name) || a.id.localeCompare(b.id);
+    return compareFileNames(a.file_name, b.file_name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
 
   /** What `compareDownloads` reads of a row for the current sort, or `null`
@@ -2610,11 +2610,12 @@
     const table = downloadTableEl;
     if (!table) return;
     if (takeRowHeight) {
-      // Averaged over every rendered row, so one unusual row moves it little.
+      // Sample up to 8 rendered rows instead of querying every row in the table.
       const rows = table.querySelectorAll<HTMLTableRowElement>('tr.dl-row:not(.expanded)');
+      const sample = Math.min(rows.length, 8);
       let sum = 0;
-      for (const row of rows) sum += row.getBoundingClientRect().height;
-      if (rows.length > 0) dlRowHeight = adoptRowHeight(dlRowHeight, sum / rows.length);
+      for (let i = 0; i < sample; i++) sum += rows[i].getBoundingClientRect().height;
+      if (sample > 0) dlRowHeight = adoptRowHeight(dlRowHeight, sum / sample);
     }
     if (!expandedTransferId) {
       dlExpandedExtra = 0;
@@ -2624,15 +2625,20 @@
     // last height, which is what its spacer already accounts for.
     const expanded = table.querySelector<HTMLTableRowElement>('tr.dl-row.expanded');
     if (!expanded) return;
-    let extra = 0;
+    let firstChild: HTMLTableRowElement | null = null;
+    let lastChild: HTMLTableRowElement | null = null;
     for (
       let el = expanded.nextElementSibling;
       el instanceof HTMLTableRowElement && el.classList.contains('source-child-row');
       el = el.nextElementSibling
     ) {
-      extra += el.getBoundingClientRect().height;
+      if (!firstChild) firstChild = el;
+      lastChild = el;
     }
-    dlExpandedExtra = extra;
+    dlExpandedExtra =
+      firstChild && lastChild
+        ? Math.max(0, lastChild.getBoundingClientRect().bottom - firstChild.getBoundingClientRect().top)
+        : 0;
   }
 
   let dlScrollRaf = 0;
@@ -2640,18 +2646,20 @@
     if (dlScrollRaf) return;
     dlScrollRaf = requestAnimationFrame(() => {
       dlScrollRaf = 0;
-      measureDownloadWindow();
+      measureDownloadWindow(false);
     });
   }
 
   // Re-measure after anything that moves rows or changes what is rendered.
+  // Track `expandedSources.length` rather than the array reference so per-source
+  // speed/status ticks do not re-measure layout on every event.
   $effect(() => {
     void filteredActiveDownloads.length;
     void filteredCompletedDownloads.length;
     void completedCollapsed;
     void completedFirst;
     void expandedTransferId;
-    void expandedSources;
+    void expandedSources.length;
     void loadingSources;
     untrack(() => measureDownloadWindow());
   });
@@ -2904,14 +2912,14 @@
       let cmp = 0;
       switch (ulSortField) {
         case 'country': cmp = cmpCountry(a.country_code, b.country_code); break;
-        case 'peer_name': cmp = (a.peer_name || a.peer_id).localeCompare(b.peer_name || b.peer_id); break;
+        case 'peer_name': cmp = sortCollator.compare(a.peer_name || a.peer_id, b.peer_name || b.peer_id); break;
         case 'file_name': cmp = compareFileNames(a.file_name, b.file_name); break;
         case 'speed': cmp = displaySpeed(a) - displaySpeed(b); break;
         case 'transferred': cmp = a.transferred - b.transferred; break;
         case 'waited': cmp = (a.wait_time || 0) - (b.wait_time || 0); break;
         case 'upload_time': cmp = (a.upload_time || 0) - (b.upload_time || 0); break;
         case 'status': cmp = (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9); break;
-        case 'client_software': cmp = (a.client_software || '').localeCompare(b.client_software || ''); break;
+        case 'client_software': cmp = sortCollator.compare(a.client_software || '', b.client_software || ''); break;
       }
       if (cmp !== 0) return ulSortAsc ? cmp : -cmp;
       // Tie-break on the row's own identity, in a fixed direction, the way the
@@ -2921,7 +2929,7 @@
       // rows visibly reshuffle several times a second. Country made that
       // obvious — a handful of codes means nearly every pair ties — but Status
       // and Software have always had the same shape.
-      return a.id.localeCompare(b.id);
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
     return sorted;
   });
@@ -5939,16 +5947,73 @@
     }
   });
 
+  // Primitive keys so the cleanup effects below only fire when download
+  // membership or source counts actually move — not on every rAF byte tick.
+  let downloadIdsSignature = $derived(allDownloads.map((t) => t.id).join('\0'));
+  let downloadSourcesSignature = $derived(
+    allDownloads.map((t) => `${t.id}:${t.sources ?? 0}`).join('\0'),
+  );
+
+  // Memoized source drawer & Clients-tab view so 60 Hz `$transfers` byte
+  // flushes don't re-filter and re-sort up to 200 sources on every frame.
+  let expandedTransferPaused = $derived(
+    expandedTransferId
+      ? allDownloads.find((d) => d.id === expandedTransferId)?.status === 'paused'
+      : false,
+  );
+  let expandedSourceSummary = $derived.by(() => {
+    let failedCount = 0;
+    let xferCount = 0;
+    let queuedCount = 0;
+    let waitCallbackCount = 0;
+    let friendConnectCount = 0;
+    let unreachableCount = 0;
+    let connectCount = 0;
+    let waitingSlotCount = 0;
+    let partsBusyCount = 0;
+    let otherCount = 0;
+    const filtered: SourceInfo[] = [];
+    for (const s of expandedSources) {
+      switch (s.status) {
+        case 'failed': failedCount++; break;
+        case 'transferring': xferCount++; break;
+        case 'queued': queuedCount++; break;
+        case 'wait_callback': waitCallbackCount++; break;
+        case 'friend_connect': friendConnectCount++; break;
+        case 'unreachable': unreachableCount++; break;
+        case 'connecting': connectCount++; break;
+        case 'waiting_for_slot': waitingSlotCount++; break;
+        case 'parts_busy': partsBusyCount++; break;
+        default: break;
+      }
+      if (!SOURCE_CHIP_STATUSES.has(s.status)) otherCount++;
+      if (expandedTransferPaused || s.status !== 'failed') filtered.push(s);
+    }
+    return {
+      failedCount,
+      xferCount,
+      queuedCount,
+      waitCallbackCount,
+      friendConnectCount,
+      unreachableCount,
+      connectCount,
+      waitingSlotCount,
+      partsBusyCount,
+      otherCount,
+      visibleSources: sortSourcesByPriority(filtered),
+      clientSources: sortSources(filtered),
+    };
+  });
+
   // Prune `searchStatus` entries for transfers that have left
   // `allDownloads`. Without this, every transfer the user ever
   // started in this session leaves a row in the map (one
   // `transfer:source-search` event suffices), so a long-lived window
-  // accumulates unbounded UI state. `untrack` shields the effect from
-  // re-running on every progress tick — only the *set of ids*
-  // matters here.
+  // accumulates unbounded UI state.
   $effect(() => {
-    const ids = new Set(allDownloads.map((t) => t.id));
+    void downloadIdsSignature;
     untrack(() => {
+      const ids = new Set(allDownloads.map((t) => t.id));
       let mutated = false;
       for (const key of searchStatus.keys()) {
         if (!ids.has(key)) {
@@ -5967,11 +6032,13 @@
   // away, and would otherwise block every later status for that row.
   const lastSourceCounts = new Map<string, number>();
   $effect(() => {
-    const counts = allDownloads.map((t) => [t.id, t.sources ?? 0] as const);
+    void downloadSourcesSignature;
     untrack(() => {
       let mutated = false;
       const seen = new Set<string>();
-      for (const [id, count] of counts) {
+      for (const t of allDownloads) {
+        const id = t.id;
+        const count = t.sources ?? 0;
         seen.add(id);
         if (count === 0 && (lastSourceCounts.get(id) ?? 0) > 0 && searchFoundIds.delete(id)) {
           mutated = searchStatus.delete(id) || mutated;
@@ -6659,33 +6726,20 @@
                   </td>
                 </tr>
               {:else}
-                {@const transferPaused = t.status === 'paused'}
-                <!-- The drawer has no column headers, so a sort picked on
-                     the Clients tab must not reorder it: it always lists
-                     transferring, then queued, then everything else. -->
-                {@const visibleSources = sortSourcesByPriority(
-                  expandedSources.filter((s) => transferPaused || s.status !== 'failed'),
-                )}
-                <!--
-                  Every chip counts over `expandedSources`, not the rendered
-                  `visibleSources`, so the breakdown is one bucket per status
-                  and sums to the headline. Deriving Failed from "rows the
-                  filter dropped" did neither: on a paused transfer the filter
-                  drops nothing, so the chip read 0 while its rows were counted
-                  under "other", and everywhere else it counted rows the
-                  headline had already excluded, leaving the chips totalling
-                  more than the number beside them.
-                -->
-                {@const failedCount = expandedSources.filter(s => s.status === 'failed').length}
-                {@const xferCount = expandedSources.filter(s => s.status === 'transferring').length}
-                {@const queuedCount = expandedSources.filter(s => s.status === 'queued').length}
-                {@const waitCallbackCount = expandedSources.filter(s => s.status === 'wait_callback').length}
-                {@const friendConnectCount = expandedSources.filter(s => s.status === 'friend_connect').length}
-                {@const unreachableCount = expandedSources.filter(s => s.status === 'unreachable').length}
-                {@const connectCount = expandedSources.filter(s => s.status === 'connecting').length}
-                {@const waitingSlotCount = expandedSources.filter(s => s.status === 'waiting_for_slot').length}
-                {@const partsBusyCount = expandedSources.filter(s => s.status === 'parts_busy').length}
-                {@const otherCount = expandedSources.filter(s => !SOURCE_CHIP_STATUSES.has(s.status)).length}
+                {@const transferPaused = expandedTransferPaused}
+                {@const {
+                  visibleSources,
+                  failedCount,
+                  xferCount,
+                  queuedCount,
+                  waitCallbackCount,
+                  friendConnectCount,
+                  unreachableCount,
+                  connectCount,
+                  waitingSlotCount,
+                  partsBusyCount,
+                  otherCount,
+                } = expandedSourceSummary}
                 <tr class="source-child-row source-summary-row">
                   <td class="source-child-cell" colspan={dlColCount}>
                     <span class="source-summary">
@@ -7814,10 +7868,8 @@
           <tbody>
             {#if expandedSources.length > 0 && expandedTransferId}
               {@const clientParent = allDownloads.find((d) => d.id === expandedTransferId)}
-              {@const clientPaused = clientParent?.status === 'paused'}
-              {@const clientSources = sortSources(
-                expandedSources.filter((s) => clientPaused || s.status !== 'failed'),
-              )}
+              {@const clientPaused = expandedTransferPaused}
+              {@const clientSources = expandedSourceSummary.clientSources}
               {#each clientSources as src (src.ip + ':' + src.port)}
                 <tr class="client-row">
                   {#each visibleClientColumns as column (column.key)}

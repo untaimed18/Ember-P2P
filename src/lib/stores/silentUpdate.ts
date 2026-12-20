@@ -90,20 +90,31 @@ function apply(next: SilentUpdateStatus) {
   }
 }
 
+const pendingVisibleHandlers = new Set<() => void>();
+
 /** Load the current state and follow the backend's changes to it. */
 export async function initSilentUpdate(): Promise<UnlistenFn> {
-  const [unlistenStatus, unlistenBusy] = await Promise.all([
-    listen<SilentUpdateStatus>(STATUS_EVENT, (event) => apply(event.payload)),
-    listen(BUSY_EVENT, () => toast(m.silent_update_aborted())),
-  ]);
+  const registered: UnlistenFn[] = [];
+  try {
+    registered.push(
+      await listen<SilentUpdateStatus>(STATUS_EVENT, (event) => apply(event.payload)),
+    );
+    registered.push(await listen(BUSY_EVENT, () => toast(m.silent_update_aborted())));
+  } catch (e) {
+    registered.forEach((fn) => fn());
+    throw e;
+  }
   try {
     apply(await invoke<SilentUpdateStatus>('get_silent_update_status'));
   } catch (e) {
     console.warn('silent update: could not load the status', e);
   }
   return () => {
-    unlistenStatus();
-    unlistenBusy();
+    registered.forEach((fn) => fn());
+    for (const onVisible of pendingVisibleHandlers) {
+      document.removeEventListener('visibilitychange', onVisible);
+    }
+    pendingVisibleHandlers.clear();
   };
 }
 
@@ -133,8 +144,10 @@ function whenVisible(show: () => void) {
   const onVisible = () => {
     if (document.visibilityState !== 'visible') return;
     document.removeEventListener('visibilitychange', onVisible);
+    pendingVisibleHandlers.delete(onVisible);
     show();
   };
+  pendingVisibleHandlers.add(onVisible);
   document.addEventListener('visibilitychange', onVisible);
 }
 

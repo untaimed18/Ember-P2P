@@ -350,46 +350,66 @@
     window.addEventListener('focus', onSeen);
     const unlisten: UnlistenFn[] = [];
     let alive = true;
+    const register = async (setup: Promise<UnlistenFn>) => {
+      const fn = await setup;
+      if (!alive) {
+        fn();
+        return false;
+      }
+      unlisten.push(fn);
+      return true;
+    };
     void (async () => {
-      const fns = await Promise.all([
-        listen<RoomDmMessageEvent>(ROOM_DM_MESSAGE_EVENT, (event) => {
-          const msg = event.payload;
-          if (msg.member_pubkey !== who) return;
-          const row: RoomDmMessage = {
-            message_id: msg.message_id,
-            member_pubkey: msg.member_pubkey,
-            direction: 'in',
-            text: msg.text,
-            timestamp: msg.timestamp,
-            status: 'received',
-            seq: 0,
-            ttl_secs: 0,
-            expires_at: 0,
-            mailboxed: false,
-          };
-          shownLive += 1;
-          messages = merged(messages, [row]);
-          void scrollToEnd();
-        }),
-        listen<RoomDmStatusEvent>(ROOM_DM_STATUS_EVENT, (event) => {
-          const update = event.payload;
-          if (update.member_pubkey !== who) return;
-          messages = messages.map((row) =>
-            row.direction === 'out' && row.message_id === update.message_id
-              ? { ...row, status: update.status, mailboxed: update.mailboxed ?? row.mailboxed }
-              : row,
-          );
-          if (update.status === 'failed') void announceFailed();
-          // Delivery starts the timer of one of ours.
-          if (update.status === 'delivered') void refreshShown();
-        }),
+      try {
+        if (
+          !(await register(
+            listen<RoomDmMessageEvent>(ROOM_DM_MESSAGE_EVENT, (event) => {
+              const msg = event.payload;
+              if (msg.member_pubkey !== who) return;
+              const row: RoomDmMessage = {
+                message_id: msg.message_id,
+                member_pubkey: msg.member_pubkey,
+                direction: 'in',
+                text: msg.text,
+                timestamp: msg.timestamp,
+                status: 'received',
+                seq: 0,
+                ttl_secs: 0,
+                expires_at: 0,
+                mailboxed: false,
+              };
+              shownLive += 1;
+              messages = merged(messages, [row]);
+              void scrollToEnd();
+            }),
+          ))
+        ) return;
+        if (
+          !(await register(
+            listen<RoomDmStatusEvent>(ROOM_DM_STATUS_EVENT, (event) => {
+              const update = event.payload;
+              if (update.member_pubkey !== who) return;
+              messages = messages.map((row) =>
+                row.direction === 'out' && row.message_id === update.message_id
+                  ? { ...row, status: update.status, mailboxed: update.mailboxed ?? row.mailboxed }
+                  : row,
+              );
+              if (update.status === 'failed') void announceFailed();
+              // Delivery starts the timer of one of ours.
+              if (update.status === 'delivered') void refreshShown();
+            }),
+          ))
+        ) return;
         // A timer deleted messages, or the conversation changed.
-        listen<{ member_pubkey: string }>(ROOM_DM_THREAD_EVENT, (event) => {
-          if (event.payload.member_pubkey === who) void refreshShown();
-        }),
-      ]);
-      if (alive) unlisten.push(...fns);
-      else fns.forEach((fn) => fn());
+        await register(
+          listen<{ member_pubkey: string }>(ROOM_DM_THREAD_EVENT, (event) => {
+            if (event.payload.member_pubkey === who) void refreshShown();
+          }),
+        );
+      } catch (e) {
+        console.warn('RoomDmConversation: failed to register event listeners:', e);
+        unlisten.splice(0).forEach((fn) => fn());
+      }
     })();
     return () => {
       alive = false;

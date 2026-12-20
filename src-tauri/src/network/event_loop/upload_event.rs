@@ -245,11 +245,14 @@ pub(in crate::network) async fn on_upload_event(
                     );
                     index_counters(&index, &hash_hex)
                 };
-                let updated = copy_counters_to_cache(
-                    &mut shared_files.write().await,
-                    &hash_hex,
-                    &counters,
-                );
+                let updated = {
+                    let mut cache = shared_files.write().await;
+                    let u = copy_counters_to_cache(&mut cache, &hash_hex, &counters);
+                    if u.is_some() {
+                        crate::commands::sharing::bump_file_cache_generation(shared_files);
+                    }
+                    u
+                };
                 if let Some(stats) = updated {
                     queue_shared_file_stats(app_handle, stats);
                 }
@@ -316,11 +319,14 @@ pub(in crate::network) async fn on_upload_event(
                     // of entries with strings) for every peer file
                     // request; counters on the one file that
                     // changed are all the UI needs.
-                    let updated = copy_counters_to_cache(
-                        &mut shared_files.write().await,
-                        file_hash,
-                        &counters,
-                    );
+                    let updated = {
+                        let mut cache = shared_files.write().await;
+                        let u = copy_counters_to_cache(&mut cache, file_hash, &counters);
+                        if u.is_some() {
+                            crate::commands::sharing::bump_file_cache_generation(shared_files);
+                        }
+                        u
+                    };
                     if let Some(stats) = updated {
                         queue_shared_file_stats(app_handle, stats);
                     }

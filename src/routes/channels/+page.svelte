@@ -1104,20 +1104,29 @@
    *  ordering by name alone buried the members who could answer among the
    *  ones last seen days ago. */
   const PRESENCE_RANK = { online: 0, away: 1, offline: 2 } as const;
+  const memberSortCollator = new Intl.Collator();
 
-  let sortedMembers = $derived(
-    members.slice().sort((a, b) => {
+  // Only changes when a member actually crosses an online/away/offline bucket
+  // boundary (typically minutes apart), not on every 1s `presenceNow` tick.
+  let memberPresenceSignature = $derived(
+    members.map((m) => PRESENCE_RANK[presenceOf(m, presenceNow)]).join(''),
+  );
+
+  let sortedMembers = $derived.by(() => {
+    void memberPresenceSignature;
+    const now = untrack(() => presenceNow);
+    return members.slice().sort((a, b) => {
       if (a.is_self !== b.is_self) return a.is_self ? -1 : 1;
       if (a.banned !== b.banned) return a.banned ? 1 : -1;
       const presence =
-        PRESENCE_RANK[presenceOf(a, presenceNow)] - PRESENCE_RANK[presenceOf(b, presenceNow)];
+        PRESENCE_RANK[presenceOf(a, now)] - PRESENCE_RANK[presenceOf(b, now)];
       if (presence !== 0) return presence;
       if (a.moderator !== b.moderator) return a.moderator ? -1 : 1;
       const an = (a.nickname || a.member_pubkey).toLowerCase();
       const bn = (b.nickname || b.member_pubkey).toLowerCase();
-      return an.localeCompare(bn);
-    }),
-  );
+      return memberSortCollator.compare(an, bn);
+    });
+  });
 
   /** From this many members the pane offers a filter: below it, the whole
    *  list is already in view. */
@@ -1861,14 +1870,18 @@
     document.addEventListener('focusout', onCardMenuFocusOut);
     document.addEventListener('keydown', onPageKeydown);
     // Local arithmetic against a clock, not a poll: nothing is fetched here.
-    // A second is the resolution the mesh now works at, so anything coarser
-    // would be the UI reintroducing a delay the protocol no longer has.
-    const presenceTimer = setInterval(() => {
+    // Paused while hidden so minimized windows do no 1 Hz work; snapped back
+    // to current wall time as soon as the window returns.
+    const tickPresenceClock = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       presenceNow = Math.floor(Date.now() / 1000);
-    }, 1_000);
+    };
+    const presenceTimer = setInterval(tickPresenceClock, 1_000);
+    document.addEventListener('visibilitychange', tickPresenceClock);
     return () => {
       cancelled = true;
       clearInterval(presenceTimer);
+      document.removeEventListener('visibilitychange', tickPresenceClock);
       clearInterval(gatherTimer);
       document.removeEventListener('visibilitychange', onGatherVisibilityChange);
       unlistenMembers?.();

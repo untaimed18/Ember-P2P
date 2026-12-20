@@ -4337,6 +4337,9 @@ pub async fn clear_completed(
             true
         }
     });
+    if !ids.is_empty() {
+        manager.completed_changed();
+    }
     let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
     // What `TransferManager::remove` forgets with a row: its collection
     // folder, kept past completion on purpose, and its feed folder.

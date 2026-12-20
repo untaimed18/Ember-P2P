@@ -1361,6 +1361,7 @@ pub(super) async fn handle_upload_event(
                 let mut mgr = transfer_manager.write().await;
                 let promoted = mgr.complete(&event.transfer_id);
                 mgr.completed.retain(|t| t.id != event.transfer_id);
+                mgr.completed_changed();
                 promoted
             };
             let Some(promoted) = completed else {
@@ -1407,6 +1408,7 @@ pub(super) async fn handle_upload_event(
                 let mut mgr = transfer_manager.write().await;
                 let promoted = mgr.fail(&event.transfer_id, upload_failure, None, None);
                 mgr.completed.retain(|t| t.id != event.transfer_id);
+                mgr.completed_changed();
                 promoted
             };
             let Some(promoted) = failed else {

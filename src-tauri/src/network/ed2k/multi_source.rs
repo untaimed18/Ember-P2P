@@ -44,6 +44,22 @@ pub type SharedTrackerRegistry = Arc<parking_lot::Mutex<HashMap<String, Arc<RwLo
 /// StartDownload can insert a replacement Arc under the same transfer id
 /// while a timed-out predecessor is still unwinding; a bare `remove(id)`
 /// would delete the live worker's tracker.
+/// RAII guard that removes this worker's `PartTracker` from
+/// `SharedTrackerRegistry` on every exit path — normal return, `?`/`bail!`,
+/// or `JoinHandle::abort()` on Stop/Pause — without touching a newer worker's
+/// replacement tracker.
+struct TrackerRegistryGuard {
+    registry: SharedTrackerRegistry,
+    transfer_id: String,
+    tracker: Arc<RwLock<PartTracker>>,
+}
+
+impl Drop for TrackerRegistryGuard {
+    fn drop(&mut self) {
+        unregister_own_tracker(&self.registry, &self.transfer_id, &self.tracker);
+    }
+}
+
 fn unregister_own_tracker(
     registry: &SharedTrackerRegistry,
     transfer_id: &str,
@@ -2962,11 +2978,16 @@ impl MultiSourceDownload {
         super::transfer::apply_control_rename(&self.control, &mut pt);
         let tracker = Arc::new(RwLock::new(pt));
 
-        if let Some(ref registry) = self.tracker_registry {
+        let _tracker_registry_guard = self.tracker_registry.as_ref().map(|registry| {
             registry
                 .lock()
                 .insert(self.transfer_id.clone(), tracker.clone());
-        }
+            TrackerRegistryGuard {
+                registry: registry.clone(),
+                transfer_id: self.transfer_id.clone(),
+                tracker: tracker.clone(),
+            }
+        });
 
         // If .part.met shows progress but the .part file is missing, the tracker
         // is stale (e.g. user deleted the file manually).  Reset so we don't get
