@@ -1319,6 +1319,8 @@ async fn handle_command_inner(
             state.transfer_friend_hint.remove(&transfer_id);
             if deleting {
                 transfer_status_write_clock().forget(&transfer_id);
+                super::event_loop::forget_download_retry_state(&transfer_id);
+                super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);
             }
 
             if removed_pending.is_some() || !search_ids.is_empty() {
@@ -4000,6 +4002,9 @@ async fn handle_command_inner(
             // room could be re-STOREd once more, with a 24 h record TTL, inside
             // the cache's TTL. Dropping the snapshot costs one re-read.
             state.channel_roster_cache = None;
+            if member.is_none() {
+                forget_channel_state(state, db, &channel_id);
+            }
             drop_channel_transfers_for(
                 state,
                 app_handle,

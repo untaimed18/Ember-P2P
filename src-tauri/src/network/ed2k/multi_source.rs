@@ -247,7 +247,7 @@ fn note_inconclusive_final_verify(transfer_id: &str) -> u32 {
     *n
 }
 
-pub(super) fn clear_inconclusive_final_verifies(transfer_id: &str) {
+pub(crate) fn clear_inconclusive_final_verifies(transfer_id: &str) {
     if let Ok(mut runs) = final_verify_inconclusive_runs().lock() {
         runs.remove(transfer_id);
     }

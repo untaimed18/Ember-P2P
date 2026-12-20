@@ -283,32 +283,33 @@
    * Online first, then by name — the order the old picker used, kept because it
    * answers the question people actually open this to ask.
    */
-  let friendRows = $derived<SwitcherRow[]>(
-    chatDisabled
-      ? []
-      : [...$friendsList]
-          .filter(
-            (f) =>
-              !$chatTabs.some((t) => t.hash === f.user_hash.toLowerCase()) &&
-              chatAllowedWith($appSettings, f.user_hash),
-          )
-          .map((f) => {
-            const hash = f.user_hash.toLowerCase();
-            return {
-              kind: 'friend' as const,
-              hash,
-              name: f.nickname?.trim() || $friendNames.get(hash) || `${hash.slice(0, 8)}\u2026`,
-              label: friendLabel(hash, f.nickname, $friendNames),
-              online: isOnline(f.user_hash),
-              presence: presenceOf(f.user_hash),
-              unread: 0,
-            };
-          })
-          .sort((a, b) => {
-            if (a.online !== b.online) return a.online ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          }),
-  );
+  const friendNameCollator = new Intl.Collator();
+  let friendRows = $derived.by<SwitcherRow[]>(() => {
+    if (chatDisabled || !switcherOpen) return [];
+    const openTabHashes = new Set($chatTabs.map((t) => t.hash));
+    return [...$friendsList]
+      .filter(
+        (f) =>
+          !openTabHashes.has(f.user_hash.toLowerCase()) &&
+          chatAllowedWith($appSettings, f.user_hash),
+      )
+      .map((f) => {
+        const hash = f.user_hash.toLowerCase();
+        return {
+          kind: 'friend' as const,
+          hash,
+          name: f.nickname?.trim() || $friendNames.get(hash) || `${hash.slice(0, 8)}\u2026`,
+          label: friendLabel(hash, f.nickname, $friendNames),
+          online: isOnline(f.user_hash),
+          presence: presenceOf(f.user_hash),
+          unread: 0,
+        };
+      })
+      .sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return friendNameCollator.compare(a.name, b.name);
+      });
+  });
 
   let needle = $derived(searchNeedle(query));
   let shownOpen = $derived(filterSwitcherRows(openRows, needle));

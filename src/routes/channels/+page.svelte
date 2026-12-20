@@ -3186,7 +3186,10 @@
   let roomXferMoving = $derived(roomTransfers.some((t) => t.status === 'active'));
   $effect(() => {
     if (!roomXferMoving) return;
-    const timer = setInterval(() => (xferNow = Date.now()), 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      xferNow = Date.now();
+    }, 1000);
     return () => clearInterval(timer);
   });
 
@@ -3280,6 +3283,10 @@
   );
   const offersSeen = new Set<string>();
   $effect(() => {
+    const liveIds = new Set(roomTransfers.map((t) => t.xfer_id));
+    for (const id of offersSeen) {
+      if (!liveIds.has(id)) offersSeen.delete(id);
+    }
     const fresh = roomTransfers.filter((t) => t.status === 'awaiting' && !offersSeen.has(t.xfer_id));
     if (fresh.length === 0) return;
     for (const t of fresh) offersSeen.add(t.xfer_id);

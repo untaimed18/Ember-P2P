@@ -409,7 +409,10 @@
   // --- Download categories ---
   let categoriesOpen = $state(false);
   let userCategories = $derived($appSettings?.download_categories ?? []);
-  let categoryCounts = $derived(countDownloadCategories($transfers));
+  const settingsConjunctionList = new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' });
+  let categoryCounts = $derived(
+    categoriesOpen ? countDownloadCategories($transfers) : {},
+  );
 
   /** The dialog saves the categories itself, so take what it saved into the
    *  form and its baseline: they are not a change waiting to be applied. */
@@ -2030,9 +2033,7 @@
   });
 
   let restartReason = $derived(
-    new Intl.ListFormat(getLocale(), { type: 'conjunction' }).format(
-      pendingRestart.map((p) => p.reason),
-    ),
+    settingsConjunctionList.format(pendingRestart.map((p) => p.reason)),
   );
 
   function restartPending(field: RestartField): boolean {
@@ -2491,7 +2492,7 @@
     return sections.filter((section) => dirty.has(section));
   });
   let pendingSectionNames = $derived(
-    new Intl.ListFormat(getLocale(), { type: 'conjunction' }).format(pendingSections.map(sectionLabel)),
+    settingsConjunctionList.format(pendingSections.map(sectionLabel)),
   );
 
   // Changing the language reloads the page and a restart ends it, either of
@@ -3919,9 +3920,7 @@
               <div class="muted-notices">
                 <p class="hint" id="muted-notices-hint">
                   {m.settings_muted_notices({
-                    list: new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(
-                      hiddenNotices.map(noticeLabel),
-                    ),
+                    list: settingsConjunctionList.format(hiddenNotices.map(noticeLabel)),
                   })}
                 </p>
                 <button

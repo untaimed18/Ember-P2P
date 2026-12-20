@@ -1243,7 +1243,10 @@
   // fifteen-minute window is close enough, and the backend refuses anything this
   // clock lets through late.
   $effect(() => {
-    const timer = setInterval(() => (editClockNow = Date.now()), 60_000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      editClockNow = Date.now();
+    }, 60_000);
     return () => clearInterval(timer);
   });
 

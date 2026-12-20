@@ -185,6 +185,13 @@ fn forget_completion_move_failures(transfer_id: &str) {
     }
 }
 
+/// Drop per-transfer retry/move failure history when a download is cancelled
+/// or deleted so cancelled IDs do not accumulate in process-wide statics.
+pub(in crate::network) fn forget_download_retry_state(transfer_id: &str) {
+    forget_requeue_history(transfer_id);
+    forget_completion_move_failures(transfer_id);
+}
+
 /// Drop the Ember digest a download failed its completion check on when only
 /// remote say-so stood behind it, and return whether it did: the download is
 /// then re-queued to finish on its ed2k hash and any AICH pin, which that check

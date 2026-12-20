@@ -839,7 +839,9 @@ pub(super) async fn handle_download_event(
             let outcome = match final_path {
                 Some(path) if ember_verified => crate::sharing::feed_files::FetchOutcome::Done(path.into()),
                 Some(path) => {
-                    let _ = std::fs::remove_file(path);
+                    tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_file(path);
+                    });
                     crate::sharing::feed_files::FetchOutcome::Failed("not checked against its digest".into())
                 }
                 None => crate::sharing::feed_files::FetchOutcome::Failed("no file".into()),

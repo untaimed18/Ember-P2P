@@ -552,6 +552,11 @@
       // suppress the actionable toast that follows it.
       if (failedSearchToastsShown.has(hash)) return;
       failedSearchToastsShown.add(hash);
+      while (failedSearchToastsShown.size > 500) {
+        const oldest = failedSearchToastsShown.values().next().value;
+        if (oldest === undefined) break;
+        failedSearchToastsShown.delete(oldest);
+      }
       toastWarning(msg);
     }).then(fn => { if (destroyed) fn(); else unlistenFns.push(fn); })
       .catch((e) => console.error('friends: failed to register ember:friend-search-failed listener', e));

@@ -1938,6 +1938,10 @@
   });
 
   onDestroy(() => {
+    if (firstSeenTimer !== null) {
+      clearTimeout(firstSeenTimer);
+      firstSeenTimer = null;
+    }
     if (dlMapTimer !== null) {
       clearTimeout(dlMapTimer);
       dlMapTimer = null;

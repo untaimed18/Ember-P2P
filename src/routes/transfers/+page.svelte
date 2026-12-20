@@ -481,8 +481,23 @@
       const hash = event.payload.user_hash?.toLowerCase() ?? null;
       const ip = event.payload.ip;
       const port = event.payload.port;
-      if (hash) deniedBrowseHashes = new Set(deniedBrowseHashes).add(hash);
-      if (ip && ip !== '0.0.0.0') deniedBrowseAddrs = new Set(deniedBrowseAddrs).add(port > 0 ? `${ip}:${port}` : ip);
+      if (hash) {
+        const next = new Set(deniedBrowseHashes).add(hash);
+        if (next.size > 500) {
+          const oldest = next.values().next().value;
+          if (oldest !== undefined) next.delete(oldest);
+        }
+        deniedBrowseHashes = next;
+      }
+      if (ip && ip !== '0.0.0.0') {
+        const key = port > 0 ? `${ip}:${port}` : ip;
+        const next = new Set(deniedBrowseAddrs).add(key);
+        if (next.size > 500) {
+          const oldest = next.values().next().value;
+          if (oldest !== undefined) next.delete(oldest);
+        }
+        deniedBrowseAddrs = next;
+      }
       expandedSources = expandedSources.map((s) => {
         const sHash = userHashHex(s.user_hash);
         const match = (hash && sHash === hash) || (ip && s.ip === ip && (port === 0 || s.port === port));
@@ -585,6 +600,10 @@
     infoTimers.forEach(clearTimeout);
     columnDragCleanup?.();
     speedHistory.clear();
+    if (openingTimer) {
+      clearTimeout(openingTimer);
+      openingTimer = null;
+    }
     if (knownCopyTimer !== undefined) {
       clearTimeout(knownCopyTimer);
       knownCopyTimer = undefined;

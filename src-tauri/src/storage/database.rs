@@ -6434,10 +6434,17 @@ impl Database {
                 MAX_COMMENT_BYTES
             ));
         }
+        const MAX_FILE_COMMENTS: i64 = 5_000;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO file_comments (file_hash, rating, comment) VALUES (?1, ?2, ?3)",
             params![file_hash, rating as i32, comment],
+        )?;
+        conn.execute(
+            "DELETE FROM file_comments WHERE rowid IN (
+                 SELECT rowid FROM file_comments ORDER BY rowid DESC LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_FILE_COMMENTS],
         )?;
         Ok(())
     }
@@ -6508,6 +6515,13 @@ impl Database {
                 file_name,
                 file_size.map(|v| v.min(i64::MAX as u64) as i64)
             ],
+        )?;
+        const MAX_PUBLISHED_NOTES: i64 = 5_000;
+        conn.execute(
+            "DELETE FROM published_notes WHERE file_hash IN (
+                 SELECT file_hash FROM published_notes ORDER BY last_publish DESC LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_PUBLISHED_NOTES],
         )?;
         Ok(())
     }

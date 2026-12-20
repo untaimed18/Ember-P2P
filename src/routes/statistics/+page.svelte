@@ -132,7 +132,10 @@
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       loadStats();
     }, 2000);
-    tickInterval = setInterval(() => tickCounter++, 1000);
+    tickInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      tickCounter++;
+    }, 1000);
     return () => {
       unmounted = true;
       if (refreshInterval) { clearInterval(refreshInterval); refreshInterval = null; }

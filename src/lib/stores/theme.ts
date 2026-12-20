@@ -168,6 +168,20 @@ export function initTheme() {
   }
 }
 
+/** Re-apply the theme stored in localStorage without tearing down OS theme
+ *  listeners — used when a secondary window regains focus after the main
+ *  window changed theme. */
+export function syncThemeFromStorage() {
+  if (!browser) return;
+  const stored = readStoredTheme();
+  const explicit = stored === 'light' || stored === 'dark' ? stored : null;
+  sessionChoice = explicit;
+  const next: Theme = explicit ?? (prefersDark() ? 'dark' : 'light');
+  applyThemeToDOM(next);
+  theme.set(next);
+  themeFollowsSystem.set(explicit === null);
+}
+
 export function cleanupTheme() {
   if (themeCleanup) {
     themeCleanup();

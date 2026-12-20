@@ -24,7 +24,7 @@
   const sleeping = $derived($finishAction?.action === 'sleep');
 
   $effect(() => {
-    if (endsAt === null) return;
+    if (endsAt === null || !visible) return;
     now = Date.now();
     const timer = window.setInterval(() => (now = Date.now()), 250);
     return () => window.clearInterval(timer);

@@ -1648,7 +1648,7 @@ export async function initChannelsStore() {
         /* ignore */
       }
     }
-    initialized = false;
+    if (myEpoch === storeEpoch) initialized = false;
     throw err;
   }
 }

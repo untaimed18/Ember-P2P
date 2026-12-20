@@ -813,13 +813,15 @@
     return saved.split(',').filter((term) => AUTO_TYPE_CHOICES.some((c) => c.term === term));
   }
 
+  const feedConjunctionList = new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' });
+
   /** The types chosen, said under the switch; empty for every type. */
   function autoTypesSummary(saved: string): string {
     const labels = AUTO_TYPE_CHOICES.filter((c) => typesOf(saved).includes(c.term)).map((c) =>
       fileTypeFilterLabel(c.type),
     );
     if (labels.length === 0) return '';
-    const types = new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(labels);
+    const types = feedConjunctionList.format(labels);
     return m.feeds_auto_summary_types({ types });
   }
 

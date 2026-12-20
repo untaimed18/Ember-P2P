@@ -6222,6 +6222,45 @@ pub(crate) async fn wait_for_owner_read(channel_id: &str) {
     }
 }
 
+/// Drop per-room bookkeeping when a room is stepped out of, left, or deleted.
+/// Member-only presence/beacon/view caches always clear; owner-governance and
+/// publishing state is kept while the room is still an active owned room
+/// (`is_owner && !deleted`) so stepping out as owner does not wipe return-
+/// verification state or trigger redundant DHT republishes.
+pub(super) fn forget_channel_state(
+    state: &mut NetworkState,
+    db: &Database,
+    channel_id: &[u8; 16],
+) {
+    state.channel_view_cache.remove(channel_id);
+    state.channel_beacons.remove(channel_id);
+    state.channel_beacon_beat_at.remove(channel_id);
+    state.channel_beacon_inserts.remove(channel_id);
+    state.channel_history_sync_ingested.remove(channel_id);
+    state.channel_presence_fetch_at.remove(channel_id);
+    state.channel_presence_dirty.remove(channel_id);
+    state.channel_moderation_fetch_at.remove(channel_id);
+    state.channel_handoff_fetch_at.remove(channel_id);
+    state.channel_epoch_fetch_at.remove(channel_id);
+    let still_owned = db
+        .get_channel_lite(&hex::encode(channel_id))
+        .ok()
+        .flatten()
+        .is_some_and(|ch| ch.is_owner && !ch.deleted);
+    if !still_owned {
+        state.channel_moderation_publish_at.remove(channel_id);
+        state.channel_moderation_looked_at.remove(channel_id);
+        state.channel_moderation_passes.remove(channel_id);
+        state.channel_settings_published.remove(channel_id);
+        state.channel_return_held_since.remove(channel_id);
+        state.channel_epoch_resealed.remove(channel_id);
+        if let Ok(mut rooms) = claims_answered_at().lock() {
+            rooms.remove(channel_id);
+        }
+        moderation_reads().rooms.remove(channel_id);
+    }
+}
+
 /// When a claim lookup for a room last had an answer, by room. Process-wide so
 /// an owner edit from the UI waits on it as the owner pass does.
 fn claims_answered_at() -> &'static std::sync::Mutex<HashMap<[u8; 16], i64>> {

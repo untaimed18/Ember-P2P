@@ -1612,7 +1612,7 @@ export async function initSearchStore() {
     }));
   } catch (e) {
     for (const u of registered) u();
-    initialized = false;
+    if (myEpoch === storeEpoch) initialized = false;
     console.error('Failed to initialize search store listeners:', e);
     throw e;
   }
