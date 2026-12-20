@@ -234,11 +234,44 @@ pub(in crate::network) async fn on_cache_refresh_tick(
             });
         }
 
-        let saved_peers = tokio::task::spawn_blocking(move || {
-            db_ref.get_peers().unwrap_or_default()
-        }).await.unwrap_or_default();
+        // Cache `db.get_peers()` keyed by `(db_ptr, peers_generation)` so the
+        // 5 s refresh tick skips SQLite completely when `peers` hasn't changed,
+        // reflects ban/unban immediately with zero TTL lag, and never bleeds
+        // across Database instances. Merge in O(N) via a HashMap index.
+        static SAVED_PEERS_CACHE: std::sync::OnceLock<
+            parking_lot::Mutex<Option<(usize, u64, Vec<PeerInfo>)>>,
+        > = std::sync::OnceLock::new();
+        let db_key = std::sync::Arc::as_ptr(&db_ref) as usize;
+        let peers_gen = db_ref.peers_generation();
+        let saved_peers = {
+            let cached = SAVED_PEERS_CACHE
+                .get_or_init(Default::default)
+                .lock()
+                .as_ref()
+                .filter(|(ptr, g, _)| *ptr == db_key && *g == peers_gen)
+                .map(|(_, _, rows)| rows.clone());
+            match cached {
+                Some(rows) => rows,
+                None => {
+                    let fresh = tokio::task::spawn_blocking(move || {
+                        db_ref.get_peers().unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    *SAVED_PEERS_CACHE.get_or_init(Default::default).lock() =
+                        Some((db_key, peers_gen, fresh.clone()));
+                    fresh
+                }
+            }
+        };
+        let mut peer_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(peers.len());
+        for (i, p) in peers.iter().enumerate() {
+            peer_idx.insert(p.id.clone(), i);
+        }
         for saved in saved_peers {
-            if let Some(existing) = peers.iter_mut().find(|peer| peer.id == saved.id) {
+            if let Some(&idx) = peer_idx.get(&saved.id) {
+                let existing = &mut peers[idx];
                 if !saved.nickname.is_empty() {
                     existing.nickname = saved.nickname;
                 }
@@ -249,6 +282,8 @@ pub(in crate::network) async fn on_cache_refresh_tick(
                 existing.files_shared = existing.files_shared.max(saved.files_shared);
                 existing.banned = saved.banned;
             } else if saved.banned {
+                let idx = peers.len();
+                peer_idx.insert(saved.id.clone(), idx);
                 peers.push(saved);
             }
         }

@@ -281,6 +281,8 @@ export function restoreSearchFromResume(raw: string): void {
   activeSearchTabId.set(restored.activeId);
 }
 
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
+
 if (typeof window !== 'undefined') {
   // `pagehide` covers the reload and the window going away; the hidden branch
   // of `visibilitychange` is the backstop for paths that do not fire it.
@@ -293,7 +295,6 @@ if (typeof window !== 'undefined') {
   // wasted write, and the safe direction to be wrong in.
   // Quitting from the tray can end the window without either event, so the
   // tabs are also written once they have been still for a few seconds.
-  let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let subscribed = false;
   const markDirty = () => {
     persistDirty = true;
@@ -1147,7 +1148,10 @@ export function openSearchTab(
     });
     const replaceAt = replaceTabId === undefined ? -1 : next.findIndex((t) => t.id === replaceTabId);
     if (replaceAt !== -1) {
-      pendingByRequest.delete(next[replaceAt].requestId);
+      const replaced = next[replaceAt];
+      pendingByRequest.delete(replaced.requestId);
+      continuedSearchRequests.delete(replaced.requestId);
+      searchPageView.scrollByTab.delete(replaced.id);
       next[replaceAt] = tab;
     } else {
       next.push(tab);
@@ -1157,6 +1161,8 @@ export function openSearchTab(
       if (at === -1) break;
       const [gone] = next.splice(at, 1);
       pendingByRequest.delete(gone.requestId);
+      continuedSearchRequests.delete(gone.requestId);
+      searchPageView.scrollByTab.delete(gone.id);
       evicted.push(gone);
     }
     for (const rid of searchingIds) {
@@ -1663,5 +1669,14 @@ export function cleanupSearchStore() {
   persistSearch();
   searchTabs.set([]);
   activeSearchTabId.set(null);
+  // The `.set()` calls above synchronously fire `markDirty()`, which arms
+  // `settleTimer` and flips `restartCopyDirty`. Cancel both so a 3 s timer
+  // doesn't persist the empty store and wipe localStorage after teardown.
+  if (settleTimer !== null) {
+    clearTimeout(settleTimer);
+    settleTimer = null;
+  }
   persistDirty = false;
+  restartCopyDirty = false;
+  searchPageView.scrollByTab.clear();
 }

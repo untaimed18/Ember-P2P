@@ -117,10 +117,13 @@
     notSharedTitle?: (file: FileInfo) => string;
   } = $props();
 
+  let kadConnected = $derived($networkStats.status === 'connected');
+  let serverConnected = $derived($serverStatus === 'connected');
+  let emberReady = $derived(($networkStats.ember_dht_verified_contacts ?? 0) > 0);
   let publishNetworks = $derived({
-    kad: $networkStats.status === 'connected',
-    server: $serverStatus === 'connected',
-    ember: ($networkStats.ember_dht_verified_contacts ?? 0) > 0,
+    kad: kadConnected,
+    server: serverConnected,
+    ember: emberReady,
   });
 
   // --- Virtualization ---

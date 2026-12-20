@@ -1760,7 +1760,7 @@ pub(super) struct NetworkState {
     /// holds `AppSettings`.
     pub(super) rendezvous_url: String,
     /// Member Ed25519 → Noise static key from presence extra (no IP).
-    pub(super) ember_channel_noise_keys: HashMap<[u8; 32], [u8; 32]>,
+    pub(super) ember_channel_noise_keys: HashMap<[u8; 32], ([u8; 32], std::time::Instant)>,
     /// When `channel_member_touches` was last written through to SQLite. See
     /// [`flush_channel_member_touches`].
     pub(super) channel_member_touch_flushed_at: Option<std::time::Instant>,

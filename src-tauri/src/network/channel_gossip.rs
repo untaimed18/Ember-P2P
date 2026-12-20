@@ -4171,9 +4171,16 @@ fn catch_up_progress(
     })
 }
 
-/// How far catch-up has carried us with each neighbor, this run.
-fn catch_up_frontiers() -> &'static parking_lot::Mutex<HashMap<([u8; 16], [u8; 32]), i64>> {
-    static FRONTIERS: std::sync::OnceLock<parking_lot::Mutex<HashMap<([u8; 16], [u8; 32]), i64>>> =
+const MAX_CATCH_UP_ROOMS: usize = 256;
+const MAX_CATCH_UP_NEIGHBORS_PER_ROOM: usize = 128;
+
+type CatchUpFrontierMap =
+    HashMap<[u8; 16], HashMap<[u8; 32], (i64, std::time::Instant)>>;
+
+/// How far catch-up has carried us with each neighbor, this run, keyed by room
+/// so per-message updates stay O(room_neighbors) and bounded in memory.
+fn catch_up_frontiers() -> &'static parking_lot::Mutex<CatchUpFrontierMap> {
+    static FRONTIERS: std::sync::OnceLock<parking_lot::Mutex<CatchUpFrontierMap>> =
         std::sync::OnceLock::new();
     FRONTIERS.get_or_init(Default::default)
 }
@@ -4181,7 +4188,12 @@ fn catch_up_frontiers() -> &'static parking_lot::Mutex<HashMap<([u8; 16], [u8; 3
 /// Where to ask `peer` for catch-up from: its own frontier, or else the room's
 /// stored mark, or else `fallback`.
 fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], fallback: i64) -> i64 {
-    if let Some(frontier) = catch_up_frontiers().lock().get(&(channel_id, *peer)).copied() {
+    if let Some((frontier, _)) = catch_up_frontiers()
+        .lock()
+        .get(&channel_id)
+        .and_then(|room| room.get(peer))
+        .copied()
+    {
         return frontier;
     }
     db.channel_history_synced_through(&hex::encode(channel_id))
@@ -4196,13 +4208,30 @@ fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], fallback
 async fn note_catch_up_progress(db: &Arc<Database>, progress: CatchUpProgress) {
     let lowest = {
         let mut frontiers = catch_up_frontiers().lock();
-        let entry = frontiers.entry((progress.channel_id, progress.peer)).or_insert(progress.through);
-        *entry = (*entry).max(progress.through);
-        frontiers
-            .iter()
-            .filter(|((room, _), _)| *room == progress.channel_id)
-            .map(|(_, through)| *through)
-            .min()
+        let now = std::time::Instant::now();
+        if frontiers.len() >= MAX_CATCH_UP_ROOMS && !frontiers.contains_key(&progress.channel_id) {
+            if let Some(oldest_room) = frontiers
+                .iter()
+                .min_by_key(|(_, peers)| peers.values().map(|(_, at)| *at).max())
+                .map(|(id, _)| *id)
+            {
+                frontiers.remove(&oldest_room);
+            }
+        }
+        let room = frontiers.entry(progress.channel_id).or_default();
+        if room.len() >= MAX_CATCH_UP_NEIGHBORS_PER_ROOM && !room.contains_key(&progress.peer) {
+            if let Some(oldest_peer) = room
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(pk, _)| *pk)
+            {
+                room.remove(&oldest_peer);
+            }
+        }
+        let entry = room.entry(progress.peer).or_insert((progress.through, now));
+        entry.0 = entry.0.max(progress.through);
+        entry.1 = now;
+        room.values().map(|(through, _)| *through).min()
     };
     if let Some(lowest) = lowest {
         let db = db.clone();

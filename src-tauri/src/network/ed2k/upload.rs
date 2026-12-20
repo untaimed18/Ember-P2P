@@ -2608,16 +2608,18 @@ fn best_waiter<'q>(
     competes: impl Fn(&QueueEntry) -> bool,
 ) -> Option<(&'q QueueEntry, f64)> {
     let mut best: Option<(&QueueEntry, f64)> = None;
+    let mut prio_cache: HashMap<[u8; 16], f64> = HashMap::new();
     for e in queue {
         if slot_holders.contains(&e.identity) || !competes(e) {
             continue;
         }
-        let score = score_queue_entry(
+        let file_prio = *prio_cache
+            .entry(e.file_hash)
+            .or_insert_with(|| file_priority_weight(idx, queued, e.file_hash));
+        let score = score_queue_entry_with_prio(
             cm,
-            idx,
-            queued,
+            file_prio,
             &e.user_hash,
-            e.file_hash,
             e.join_time.elapsed().as_secs(),
             e.credit_ip_now(),
             e.emule_version,
@@ -4779,6 +4781,38 @@ impl AbuseTracker {
         ip: std::net::IpAddr,
         now: std::time::Instant,
     ) -> &mut AbuseEntry {
+        const MAX_ABUSE_TRACKER_ENTRIES: usize = 50_000;
+        if entries.len() >= MAX_ABUSE_TRACKER_ENTRIES && !entries.contains_key(&ip) {
+            // First drop expired entries; if still over cap, evict oldest
+            // non-banned entries (or oldest overall) so an IP-rotation flood
+            // cannot grow memory without bound between 10-minute sweeps.
+            entries.retain(|_, e| match e.banned_until {
+                Some(u) if now >= u => false,
+                Some(_) => true,
+                None => {
+                    now.duration_since(e.window_start.max(e.hash_window_start)).as_secs()
+                        < ABUSE_WINDOW_SECS * 2
+                }
+            });
+            if entries.len() >= MAX_ABUSE_TRACKER_ENTRIES {
+                let mut non_banned: Vec<(std::net::IpAddr, std::time::Instant)> = entries
+                    .iter()
+                    .filter(|(_, e)| e.banned_until.is_none())
+                    .map(|(&k, e)| (k, e.window_start.max(e.hash_window_start)))
+                    .collect();
+                if non_banned.is_empty() {
+                    non_banned = entries
+                        .iter()
+                        .map(|(&k, e)| (k, e.window_start.max(e.hash_window_start)))
+                        .collect();
+                }
+                non_banned.sort_unstable_by_key(|(_, at)| *at);
+                let drop_n = (non_banned.len() / 4).max(1);
+                for (k, _) in non_banned.into_iter().take(drop_n) {
+                    entries.remove(&k);
+                }
+            }
+        }
         let entry = entries.entry(ip).or_insert_with(|| AbuseEntry::new(now));
         if entry.banned_until.is_some_and(|until| now >= until) {
             *entry = AbuseEntry::new(now);
@@ -5107,6 +5141,41 @@ pub(crate) fn combined_file_prio_and_credit(
         return 0.0;
     }
     10.0 * cm.get_score_ratio(user_hash, peer_ip) * prio_num
+}
+
+/// Average `combined_file_prio_and_credit` across `queue`, memoizing
+/// `file_prio_as_number` per distinct file hash instead of calling
+/// `hex::encode` + `LocalIndex::get_by_hash` per row under three locks.
+fn average_combined_prio_and_credit(
+    cm: &CreditManager,
+    idx: &LocalIndex,
+    queued: &QueuedPerFile<'_>,
+    queue: &[QueueEntry],
+) -> f64 {
+    if queue.is_empty() {
+        return 0.0;
+    }
+    let mut prio_cache: HashMap<[u8; 16], f64> = HashMap::new();
+    let total: f64 = queue
+        .iter()
+        .map(|e| {
+            let prio_num = *prio_cache.entry(e.file_hash).or_insert_with(|| {
+                idx.get_by_hash(&hex::encode(e.file_hash))
+                    .map(|f| file_prio_as_number(queued.resolve(&f.priority, &e.file_hash)))
+                    .unwrap_or(7) as f64
+            });
+            let peer_ip = e.credit_ip_now();
+            if matches!(
+                cm.get_current_ident_state(&e.user_hash, peer_ip),
+                crate::network::ed2k::credits::IdentState::BadGuy
+            ) {
+                0.0
+            } else {
+                10.0 * cm.get_score_ratio(&e.user_hash, peer_ip) * prio_num
+            }
+        })
+        .sum();
+    total / queue.len() as f64
 }
 
 /// Soft-zone admit decision matching eMule `AddClientToQueue` soft→hard gate.
@@ -6703,24 +6772,8 @@ impl UploadHandler {
                 new_fh,
                 peer_ip,
             );
-            let avg_combined = if queue.is_empty() {
-                0.0
-            } else {
-                let total: f64 = queue
-                    .iter()
-                    .map(|e| {
-                        combined_file_prio_and_credit(
-                            &cm,
-                            &idx_snap,
-                            &queued,
-                            &e.user_hash,
-                            e.file_hash,
-                            e.credit_ip_now(),
-                        )
-                    })
-                    .sum();
-                total / queue.len() as f64
-            };
+            let avg_combined =
+                average_combined_prio_and_credit(&cm, &idx_snap, &queued, &queue);
             if soft_zone_should_admit(is_verified_friend, new_combined, avg_combined) {
                 queue.push(queue_entry_from_hello(
                     queue_identity.clone(),
@@ -10426,7 +10479,13 @@ impl UploadHandler {
         // is frame-state isolation from `select!` cancellation, not throughput.
         let (pkt_tx, mut pkt_rx) =
             tokio::sync::mpsc::channel::<std::io::Result<(u8, u8, Vec<u8>)>>(1);
-        let reader_task = tokio::spawn(async move {
+        struct AbortReaderOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortReaderOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut reader_task = AbortReaderOnDrop(tokio::spawn(async move {
             loop {
                 let res = read_packet_async_inner(&mut reader).await;
                 let was_err = res.is_err();
@@ -10437,7 +10496,7 @@ impl UploadHandler {
                     break;
                 }
             }
-        });
+        }));
 
         // Periodic EPX resend cadence inside the upload session. eMule peers
         // that download from us may stay connected for hours seeding/queueing,
@@ -12046,24 +12105,8 @@ impl UploadHandler {
                                 new_fh,
                                 peer_ip,
                             );
-                            let avg_combined = if queue.is_empty() {
-                                0.0
-                            } else {
-                                let total: f64 = queue
-                                    .iter()
-                                    .map(|e| {
-                                        combined_file_prio_and_credit(
-                                            &cm,
-                                            &idx_snap,
-                                            &queued,
-                                            &e.user_hash,
-                                            e.file_hash,
-                                            e.credit_ip_now(),
-                                        )
-                                    })
-                                    .sum();
-                                total / queue.len() as f64
-                            };
+                            let avg_combined =
+                                average_combined_prio_and_credit(&cm, &idx_snap, &queued, &queue);
                             if soft_zone_should_admit(is_verified_friend, new_combined, avg_combined)
                             {
                                 if !std::mem::take(&mut queue_join_inherited) {
@@ -12087,28 +12130,14 @@ impl UploadHandler {
                                     hello_caps.emule_version_byte,
                                     friend_slot_priority,
                                 );
-                                let mut rank_val: u16 = 1;
-                                for e in queue.iter() {
-                                    if e.identity == queue_identity {
-                                        continue;
-                                    }
-                                    let es = score_queue_entry(
-                                        &cm,
-                                        &idx_snap,
-                                        &queued,
-                                        &e.user_hash,
-                                        e.file_hash,
-                                        e.join_time.elapsed().as_secs(),
-                                        e.credit_ip_now(),
-                                        e.emule_version,
-                                        e.is_friend_slot,
-                                    );
-                                    if es > new_score
-                                        || (es == new_score && e.join_time < join_time)
-                                    {
-                                        rank_val = rank_val.saturating_add(1);
-                                    }
-                                }
+                                let rank_val = compute_queue_rank(
+                                    &cm,
+                                    &idx_snap,
+                                    &queue,
+                                    &queue_identity,
+                                    new_score,
+                                    join_time,
+                                );
                                 queue.push(queue_entry_from_hello(
                                     queue_identity.clone(),
                                     peer_addr,
@@ -15837,8 +15866,8 @@ impl UploadHandler {
         Ok::<(), anyhow::Error>(())
         }.await;
 
-        reader_task.abort();
-        let _ = reader_task.await;
+        reader_task.0.abort();
+        let _ = (&mut reader_task.0).await;
 
         if let (true, Some(eh), Some(session)) = (
             owns_ember_slot,

@@ -981,11 +981,18 @@ function dropChannelTransfer(xferId: string): void {
 /** Received files dismissed here or in another tab, which a snapshot asked
  *  for before the dismissal must not bring back. */
 const dismissedXfers = new Set<string>();
+const MAX_DISMISSED_XFERS = 500;
 
 /** A received file was dismissed (`dismiss_channel_transfer`): off the list,
  *  and kept off it. */
 export function channelTransferDismissed(xferId: string): void {
+  dismissedXfers.delete(xferId);
   dismissedXfers.add(xferId);
+  while (dismissedXfers.size > MAX_DISMISSED_XFERS) {
+    const oldest = dismissedXfers.values().next().value;
+    if (oldest === undefined) break;
+    dismissedXfers.delete(oldest);
+  }
   dropChannelTransfer(xferId);
 }
 
@@ -1366,10 +1373,20 @@ export function claimChannelToastSlot(
     const fromKey = `${channelId}:${(senderPubkey ?? '').toLowerCase()}`;
     if (now - (lastMentionToastAt.get(channelId) ?? -Infinity) < MENTION_TOAST_GAP_MS) return false;
     if (now - (lastMentionToastFrom.get(fromKey) ?? -Infinity) < TOAST_GAP_MS) return false;
+    if (lastMentionToastFrom.size >= 256) {
+      for (const [k, at] of lastMentionToastFrom) {
+        if (now - at >= TOAST_GAP_MS) lastMentionToastFrom.delete(k);
+      }
+    }
     lastMentionToastAt.set(channelId, now);
     lastMentionToastFrom.set(fromKey, now);
   } else if (now - (lastToastAt.get(channelId) ?? -Infinity) < TOAST_GAP_MS) {
     return false;
+  }
+  if (lastToastAt.size >= 256) {
+    for (const [k, at] of lastToastAt) {
+      if (now - at >= TOAST_GAP_MS) lastToastAt.delete(k);
+    }
   }
   lastToastAt.set(channelId, now);
   return true;
@@ -1654,6 +1671,7 @@ export function cleanupChannelsStore() {
   lastToastAt.clear();
   lastMentionToastAt.clear();
   lastMentionToastFrom.clear();
+  dismissedXfers.clear();
   lastOpenedChannelId = null;
   // Cleared with the room it refers to. Left standing, the next visit read as
   // "the user had something open, leave their selection alone" while the room

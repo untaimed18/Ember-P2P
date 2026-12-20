@@ -1737,8 +1737,15 @@
       document.addEventListener('visibilitychange', emberDiagOnVisible);
     }
     refreshEmber();
-    emberPoll = setInterval(refreshEmber, 3000);
-    joinPoll = setInterval(() => recomputeEmberJoinState(), 1000);
+    // Already mirrored in `$networkStats` every 3 s; keep a lighter fallback
+    // cadence here for `emberDiagnosticsStale`, and run `joinPoll` only while
+    // visible and still waiting to join.
+    emberPoll = setInterval(refreshEmber, 10_000);
+    joinPoll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (emberContacts > 0 || emberJoinTimedOut) return;
+      recomputeEmberJoinState();
+    }, 1000);
 
     let unlistenHistory: (() => void) | undefined;
     let unlistenHistoryRemoved: (() => void) | undefined;
@@ -1894,18 +1901,38 @@
   let dlMapTimer: ReturnType<typeof setTimeout> | null = null;
   const DL_MAP_MIN_INTERVAL_MS = 400;
 
+  function downloadsByHashChanged(
+    prev: Map<string, Transfer>,
+    next: Map<string, Transfer>,
+  ): boolean {
+    if (prev.size !== next.size) return true;
+    for (const [k, b] of next) {
+      const a = prev.get(k);
+      if (!a || a.id !== b.id || a.status !== b.status || Math.floor(a.progress) !== Math.floor(b.progress)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   $effect(() => {
     void $transfers; // track the store
     const now = Date.now();
     const elapsed = now - dlMapLastBuilt;
     if (elapsed >= DL_MAP_MIN_INTERVAL_MS) {
       dlMapLastBuilt = now;
-      downloadsByHash = buildDownloadsByHash($transfers);
+      const next = buildDownloadsByHash($transfers);
+      if (downloadsByHashChanged(untrack(() => downloadsByHash), next)) {
+        downloadsByHash = next;
+      }
     } else if (dlMapTimer === null) {
       dlMapTimer = setTimeout(() => {
         dlMapTimer = null;
         dlMapLastBuilt = Date.now();
-        downloadsByHash = buildDownloadsByHash(get(transfers));
+        const next = buildDownloadsByHash(get(transfers));
+        if (downloadsByHashChanged(downloadsByHash, next)) {
+          downloadsByHash = next;
+        }
       }, DL_MAP_MIN_INTERVAL_MS - elapsed);
     }
   });

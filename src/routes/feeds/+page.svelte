@@ -316,16 +316,51 @@
    *  brings here. */
   const bulkTakes = (i: FollowedItem) =>
     canDownload(i) && i.status !== 'missing' && i.status !== 'cancelled' && i.status !== 'elsewhere';
-  let newItems = $derived(items.filter((i) => i.is_new && bulkTakes(i)));
-  /** Every file that can be downloaded, for a feed just followed, whose first
-   *  list brings nothing marked new. */
-  let downloadableItems = $derived(items.filter(bulkTakes));
-  let downloadableSize = $derived(downloadableItems.reduce((sum, i) => sum + i.size, 0));
-  let newSize = $derived(newItems.reduce((sum, i) => sum + i.size, 0));
-  let listedItems = $derived(items.filter((i) => !i.removed));
-  let listedSize = $derived(listedItems.reduce((sum, i) => sum + i.size, 0));
-  /** Files on their way, so the list keeps up with them. */
-  let itemsInFlight = $derived(items.some((i) => i.status === 'queued' || i.status === 'downloading'));
+  // Single-pass summary over `items` instead of 8 separate `.filter`/`.reduce`
+  // scans on every `transfer-progress` update.
+  let itemSummary = $derived.by(() => {
+    const newList: FollowedItem[] = [];
+    const downloadable: FollowedItem[] = [];
+    const listed: FollowedItem[] = [];
+    let dlSize = 0;
+    let nSize = 0;
+    let lSize = 0;
+    let inFlight = false;
+    let newShown = 0;
+    for (const i of items) {
+      if (i.status === 'queued' || i.status === 'downloading') inFlight = true;
+      if (!i.removed) {
+        listed.push(i);
+        lSize += i.size;
+        if (i.is_new) newShown++;
+      }
+      if (bulkTakes(i)) {
+        downloadable.push(i);
+        dlSize += i.size;
+        if (i.is_new) {
+          newList.push(i);
+          nSize += i.size;
+        }
+      }
+    }
+    return {
+      newItems: newList,
+      downloadableItems: downloadable,
+      downloadableSize: dlSize,
+      newSize: nSize,
+      listedItems: listed,
+      listedSize: lSize,
+      itemsInFlight: inFlight,
+      newShownCount: newShown,
+    };
+  });
+  let newItems = $derived(itemSummary.newItems);
+  let downloadableItems = $derived(itemSummary.downloadableItems);
+  let downloadableSize = $derived(itemSummary.downloadableSize);
+  let newSize = $derived(itemSummary.newSize);
+  let listedItems = $derived(itemSummary.listedItems);
+  let listedSize = $derived(itemSummary.listedSize);
+  let itemsInFlight = $derived(itemSummary.itemsInFlight);
   let shownItems = $derived.by(() => {
     const q = itemQuery.trim().toLowerCase();
     return items.filter(
@@ -344,7 +379,7 @@
         capMib(autoDayMib) !== selected.auto_max_day_mib),
   );
   /** New and still listed, downloaded or not: what the New filter shows. */
-  let newShownCount = $derived(items.filter((i) => i.is_new && !i.removed).length);
+  let newShownCount = $derived(itemSummary.newShownCount);
 
   function feedLabel(f: FollowedFeed): string {
     return f.title.trim() || m.feeds_untitled();
@@ -1971,10 +2006,9 @@
       const feed = selected;
       if (tab !== 'following' || !feed || document.visibilityState !== 'visible') return;
       polls++;
-      // Files only queued, waiting on sources for hours perhaps, and a fetch
-      // resting after giving up are looked at less often.
-      const moving = items.some((i) => i.status === 'downloading');
-      if (itemsInFlight && itemsFor === keyOf(feed) && (moving || polls % 4 === 0)) void loadItems(feed, true);
+      // Live `transfer-progress` events already stream byte percentages into
+      // `items`, so full `loadItems` reconciliation only needs every 16 s.
+      if (itemsInFlight && itemsFor === keyOf(feed) && polls % 4 === 0) void loadItems(feed, true);
       const waiting = noList(feed) || feed.activity.fetching !== null || feed.state === 'fetching';
       if (waiting && polls % (resting(feed) ? 15 : 3) === 0) void refreshFollowedFeeds();
     }, 4_000);

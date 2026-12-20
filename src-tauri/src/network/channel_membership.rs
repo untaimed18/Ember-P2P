@@ -7867,10 +7867,24 @@ impl ChannelPresenceIngest {
     /// The part of an ingest that lives in [`NetworkState`], which the database
     /// half runs without so it can leave the network loop.
     pub(super) fn apply(&self, state: &mut NetworkState, channel_id: [u8; 16]) {
+        const MAX_CHANNEL_NOISE_KEYS: usize = 4_096;
+        let now = std::time::Instant::now();
         for (publisher, noise_pub) in &self.noise_keys {
             match noise_pub {
                 Some(key) => {
-                    state.ember_channel_noise_keys.insert(*publisher, *key);
+                    if state.ember_channel_noise_keys.len() >= MAX_CHANNEL_NOISE_KEYS
+                        && !state.ember_channel_noise_keys.contains_key(publisher)
+                    {
+                        let mut ages: Vec<std::time::Instant> = state
+                            .ember_channel_noise_keys
+                            .values()
+                            .map(|(_, at)| *at)
+                            .collect();
+                        ages.sort_unstable();
+                        let cutoff = ages[ages.len() / 4];
+                        state.ember_channel_noise_keys.retain(|_, (_, at)| *at > cutoff);
+                    }
+                    state.ember_channel_noise_keys.insert(*publisher, (*key, now));
                 }
                 None => {
                     state.ember_channel_noise_keys.remove(publisher);

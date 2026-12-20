@@ -2206,13 +2206,17 @@
   const SHOWN_SPEED_EASING = 0.5;
   let shownSpeeds = $state<Record<string, number>>({});
   function refreshShownSpeeds() {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     const next: Record<string, number> = {};
+    let count = 0;
     for (const t of $transfers) {
       const live = liveSpeed(t);
       if (live <= 0) continue;
       const prev = shownSpeeds[t.id];
       next[t.id] = prev && prev > 0 ? prev + SHOWN_SPEED_EASING * (live - prev) : live;
+      count++;
     }
+    if (count === 0 && Object.keys(shownSpeeds).length === 0) return;
     shownSpeeds = next;
   }
   $effect(() => {

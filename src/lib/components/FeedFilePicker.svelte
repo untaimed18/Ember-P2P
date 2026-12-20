@@ -164,7 +164,12 @@
   // Each opening starts fresh: the Library may have changed, and a choice
   // left from the last time would be added by mistake.
   $effect(() => {
-    if (!open) return;
+    if (!open) {
+      // Release the full-library FileInfo[] snapshot once the picker closes.
+      library = [];
+      selectedHashes = new Set();
+      return;
+    }
     filterQuery = '';
     typeFilter = 'All';
     selectedHashes = new Set();

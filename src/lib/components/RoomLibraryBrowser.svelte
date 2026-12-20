@@ -54,9 +54,9 @@
   let error = $state<string | null>(null);
   /** Files whose fetch is being asked for; those on their way, by the room
    *  transfer each arrives as; and those that arrived. */
-  let asking = $state<string[]>([]);
+  let asking = $state<Set<string>>(new Set());
   let requested = $state<Record<string, string>>({});
-  let arrived = $state<string[]>([]);
+  let arrived = $state<Set<string>>(new Set());
   /** Where a fetch ends without the file, which can then be asked for again. */
   const ENDED_WITHOUT_FILE = new Set([
     'unavailable',
@@ -101,6 +101,8 @@
     }
     try {
       const goal = fetched + BATCH;
+      const seen = new Set(entries.map((e) => e.id));
+      const added: RoomLibraryEntry[] = [];
       let page: RoomLibraryPage;
       do {
         page = await browseRoomLibrary(channelId, memberPubkey, at.folder, at.query, fetched);
@@ -109,14 +111,20 @@
           closed = page.closed;
           missing = page.missing;
           entries = [];
+          added.length = 0;
           total = 0;
           break;
         }
         total = page.total;
-        const seen = new Set(entries.map((e) => e.id));
-        entries = [...entries, ...page.entries.filter((e) => !seen.has(e.id))];
+        for (const item of page.entries) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            added.push(item);
+          }
+        }
         fetched += page.entries.length;
       } while (page.entries.length > 0 && fetched < total && fetched < goal);
+      if (added.length > 0) entries = [...entries, ...added];
       loadError = null;
     } catch (e: unknown) {
       if (unmounted || seq !== loadSeq) return;
@@ -157,32 +165,38 @@
   }
 
   function unavailable(entry: RoomLibraryEntry): boolean {
-    return asking.includes(entry.id) || entry.id in requested || arrived.includes(entry.id);
+    return asking.has(entry.id) || entry.id in requested || arrived.has(entry.id);
   }
 
   // A fetch is followed through its room transfer: one that arrives stays
   // marked, one that ends without the file can be asked for again.
   $effect(() => {
     const rows = $channelTransfers;
+    const pending = Object.entries(requested);
     untrack(() => {
       let next: Record<string, string> | null = null;
-      for (const [entryId, xferId] of Object.entries(requested)) {
+      let nextArrived: Set<string> | null = null;
+      for (const [entryId, xferId] of pending) {
         const status = rows[xferId]?.status;
         if (status === 'complete') {
-          if (!arrived.includes(entryId)) arrived = [...arrived, entryId];
+          if (!arrived.has(entryId)) {
+            nextArrived ??= new Set(arrived);
+            nextArrived.add(entryId);
+          }
         } else if (!status || !ENDED_WITHOUT_FILE.has(status)) {
           continue;
         }
         next ??= { ...requested };
         delete next[entryId];
       }
+      if (nextArrived) arrived = nextArrived;
       if (next) requested = next;
     });
   });
 
   async function download(entry: RoomLibraryEntry) {
     if (entry.is_folder || unavailable(entry)) return;
-    asking = [...asking, entry.id];
+    asking = new Set(asking).add(entry.id);
     error = null;
     try {
       const xferId = await fetchRoomLibraryFile(channelId, memberPubkey, entry);
@@ -192,7 +206,11 @@
     } catch (e: unknown) {
       if (!unmounted) error = translateError(e, m.browse_download_failed());
     } finally {
-      if (!unmounted) asking = asking.filter((id) => id !== entry.id);
+      if (!unmounted) {
+        const next = new Set(asking);
+        next.delete(entry.id);
+        asking = next;
+      }
     }
   }
 
@@ -201,9 +219,9 @@
     untrack(() => {
       trail = [];
       query = '';
-      asking = [];
+      asking = new Set();
       requested = {};
-      arrived = [];
+      arrived = new Set();
       error = null;
       void load();
     });
@@ -390,10 +408,10 @@
                     aria-disabled={unavailable(entry)}
                     aria-label={m.channels_library_download_aria({ name: entry.name })}
                   >
-                    {#if asking.includes(entry.id)}
+                    {#if asking.has(entry.id)}
                       <span class="spinner xs current" aria-hidden="true"></span>
                     {/if}
-                    {arrived.includes(entry.id)
+                    {arrived.has(entry.id)
                       ? m.search_history_downloaded()
                       : entry.id in requested
                         ? m.channels_library_requested()

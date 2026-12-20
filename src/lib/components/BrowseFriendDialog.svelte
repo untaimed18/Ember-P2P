@@ -20,13 +20,27 @@
    *  runs, and it is gone on restart. */
   const listingCache = new Map<string, CachedListing>();
   const LISTING_CACHE_MAX = 20;
+  /** Cap total cached rows across all entries so 20 large 25k-file source
+   *  browses cannot retain 500k objects in memory for the whole session. */
+  const LISTING_CACHE_MAX_ROWS = 40_000;
+  let listingCacheRows = 0;
 
   function rememberListing(friend: string, listing: CachedListing) {
-    listingCache.delete(friend);
+    const prev = listingCache.get(friend);
+    if (prev) {
+      listingCacheRows -= prev.files.length;
+      listingCache.delete(friend);
+    }
     listingCache.set(friend, listing);
-    while (listingCache.size > LISTING_CACHE_MAX) {
+    listingCacheRows += listing.files.length;
+    while (
+      listingCache.size > LISTING_CACHE_MAX ||
+      (listingCache.size > 1 && listingCacheRows > LISTING_CACHE_MAX_ROWS)
+    ) {
       const oldest = listingCache.keys().next().value;
       if (oldest === undefined) break;
+      const dropped = listingCache.get(oldest);
+      if (dropped) listingCacheRows -= dropped.files.length;
       listingCache.delete(oldest);
     }
   }

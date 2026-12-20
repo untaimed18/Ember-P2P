@@ -3599,13 +3599,16 @@ impl SourceManager {
             return;
         }
 
-        if entries.len() >= self.max_per_file {
+        let evicted = if entries.len() >= self.max_per_file {
             // Same policy as the HighID path: dropping the plain oldest row
             // let a server hand us `max_per_file` distinct LowID ids and
             // evict a real, already-contacted source on every insert.
             let evict_idx = source_eviction_index(entries);
-            entries.remove(evict_idx);
-        }
+            let row = entries.remove(evict_idx);
+            Some((row.ip, row.tcp_port))
+        } else {
+            None
+        };
 
         entries.push(SourceEntry {
             ip: Ipv4Addr::UNSPECIFIED,
@@ -3624,6 +3627,9 @@ impl SourceManager {
             not_for_reconnect: false,
             origin,
         });
+        if let Some((ev_ip, ev_port)) = evicted {
+            self.unindex_addr(ev_ip, ev_port, 1);
+        }
         self.enforce_file_cap();
     }
 

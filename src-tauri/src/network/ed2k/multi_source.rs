@@ -2658,7 +2658,10 @@ fn note_session_end(
     let key = (ip.to_string(), port);
     if let Err(e) = result {
         if super::transfer::is_no_file_error(&e.to_string()) {
-            outcomes.no_file.insert(key.clone());
+            const MAX_NO_FILE_PEERS: usize = 8_192;
+            if outcomes.no_file.len() < MAX_NO_FILE_PEERS {
+                outcomes.no_file.insert(key.clone());
+            }
         }
     }
     if let Some(kind) = cooldown_for_session_end(result) {
@@ -5118,6 +5121,19 @@ impl MultiSourceDownload {
                         .entry(key)
                         .and_modify(|entry| entry.1 = kind)
                         .or_insert((now, kind));
+                }
+                const MAX_DIAL_HISTORY: usize = 8_192;
+                if source_dial_history.len() > MAX_DIAL_HISTORY {
+                    source_dial_history.retain(|_, (at, kind)| {
+                        now.duration_since(*at) < kind.cooldown()
+                    });
+                    if source_dial_history.len() > MAX_DIAL_HISTORY {
+                        let mut ages: Vec<std::time::Instant> =
+                            source_dial_history.values().map(|(at, _)| *at).collect();
+                        ages.sort_unstable();
+                        let cutoff = ages[ages.len() / 4];
+                        source_dial_history.retain(|_, (at, _)| *at > cutoff);
+                    }
                 }
                 outcomes.no_file.clone()
             };
@@ -12976,7 +12992,10 @@ fn commit_known_source(
     ip: &str,
     port: u16,
 ) -> u32 {
-    known.insert((ip.to_string(), port));
+    const MAX_KNOWN_SOURCES: usize = 8_192;
+    if known.len() < MAX_KNOWN_SOURCES {
+        known.insert((ip.to_string(), port));
+    }
     let distinct = known.len() as u32;
     total.store(distinct, Ordering::Relaxed);
     distinct
