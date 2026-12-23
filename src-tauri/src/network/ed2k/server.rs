@@ -881,7 +881,7 @@ async fn run_server_reader(mut half: ServerReadHalf, inbound: mpsc::Sender<Serve
                 return;
             }
         };
-        info!(
+        debug!(
             "Server packet: opcode=0x{opcode:02X}, {} bytes",
             payload.len()
         );

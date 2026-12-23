@@ -307,6 +307,7 @@ ember_macros::command_table! {
     commands::emule_import::preview_emule_import,
     commands::emule_import::stage_emule_import,
     commands::emule_import::discard_emule_import,
+    commands::emule_import::forget_emule_return,
     commands::emule_import::pending_emule_import,
     commands::emule_import::get_emule_import_report,
     commands::settings::download_nodes_dat,

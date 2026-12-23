@@ -891,7 +891,7 @@
         return;
       }
       const edit = messagesContainerEl?.querySelector<HTMLElement>(
-        `[data-msg-id="${id}"] .bubble-edit-btn`,
+        `[data-msg-id="${id}"] :is(.bubble-edit-btn, .bubble-more-btn)`,
       );
       if (edit) edit.focus();
       else focusComposer();
@@ -1025,10 +1025,11 @@
   }
 
   /**
-   * The chips under one line. On someone else's line the quick three are always
+   * The chips under one line. On a friend's line the quick three are always
    * there to press (zero counts included, shown on hover until anyone reacts),
-   * followed by whatever else has been picked; on our own line, which we cannot
-   * react to, only reactions somebody holds.
+   * followed by whatever else has been picked. On our own line, which we cannot
+   * react to, and in a room, whose lines carry an always visible react button
+   * instead, only reactions somebody holds.
    */
   function reactionChips(tally: ChannelReactionInfo | undefined, ownMessage: boolean): ReactionChip[] {
     const held = new Map<number, ChannelReactionTally>(
@@ -1044,7 +1045,7 @@
       .filter((t) => !QUICK_REACTIONS.includes(t.reaction) && curatedReaction(t.reaction))
       .map((t) => chip(t.reaction));
     const all = [...quick, ...rest];
-    return ownMessage ? all.filter((c) => c.count > 0) : all;
+    return ownMessage || isChannel ? all.filter((c) => c.count > 0) : all;
   }
 
   /** "Heart: Ada, Bo and 3 others", or just "Heart" while nobody holds it.
@@ -3416,7 +3417,7 @@
 
   /** A message's right-click menu: the hover toolbar's actions in a list, and
    *  in place of the webview's own menu, whose Refresh reloads the app. */
-  let msgMenu = $state<{ msg: ConvMessage; x: number; y: number; selection: string } | null>(null);
+  let msgMenu = $state<{ msg: ConvMessage; x: number; y: number; selection: string; trigger?: HTMLElement } | null>(null);
   let msgMenuEl: HTMLDivElement | undefined = $state();
   let msgMenuReturnFocus: HTMLElement | null = null;
 
@@ -3441,6 +3442,22 @@
     const active = document.activeElement;
     msgMenuReturnFocus = active instanceof HTMLElement && active !== document.body ? active : null;
     msgMenu = { msg, x, y, selection };
+    focusMessageMenu();
+  }
+
+  /** The same menu from a room line's "more" button, which also closes it. */
+  function toggleMessageMenu(msg: ConvMessage, trigger: HTMLElement) {
+    if (msgMenu?.trigger === trigger) {
+      closeMessageMenu(true);
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
+    msgMenuReturnFocus = trigger;
+    msgMenu = { msg, x: rect.left, y: rect.bottom + 4, selection: '', trigger };
+    focusMessageMenu();
+  }
+
+  function focusMessageMenu() {
     void tick().then(() =>
       msgMenuEl?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])')?.focus(),
     );
@@ -3486,6 +3503,9 @@
   function closeMessageMenuFromOutside(e: Event) {
     if (!msgMenu) return;
     if (e.target instanceof Node && msgMenuEl?.contains(e.target)) return;
+    // Its own button closes it on the click that follows; closed here, that
+    // click would open it again.
+    if (e.type === 'pointerdown' && e.target instanceof Node && msgMenu.trigger?.contains(e.target)) return;
     closeMessageMenu();
   }
 
@@ -4597,10 +4617,10 @@
           {#if !isChannel && (endsRun || pending || failed || (row.msg.edited_at ?? 0) > 0 || row.msg.expires_at)}
             {@render messageTimestamp(row.msg)}
           {/if}
-          <!-- Copy is offered on every line. Edit and remove are channels
-               only, and only for rows the DB can actually address: live
-               bubbles carry negative synthetic ids. -->
-          {#if editingId !== row.msg.id || (isChannel && row.msg.id > 0)}
+          <!-- A room line's controls are in its footer, below. Edit and
+               remove only for rows the DB can actually address: live bubbles
+               carry negative synthetic ids. -->
+          {#if !isChannel && editingId !== row.msg.id}
             <!-- One tab stop per line, arrows along it: five stops a message
                  made the transcript a slog to tab through. -->
             <div class="bubble-tools" role="toolbar" aria-label={m.chat_message_actions()} use:rovingToolbar>
@@ -4632,36 +4652,6 @@
                   </svg>
                 </button>
               {/if}
-              {#if isChannel && canPin && row.msg.id > 0 && row.msg.msg_id?.length === 32 && editingId !== row.msg.id}
-                {@const action = pinAction(row.msg.msg_id, activePinnedIds, CHANNEL_PIN_MAX)}
-                {@const pinLabel =
-                  action === 'unpin'
-                    ? m.channels_unpin_message()
-                    : action === 'full'
-                      ? m.channels_pin_full({ max: CHANNEL_PIN_MAX })
-                      : m.channels_pin_message()}
-                <!-- At the cap it stays visible and says why, rather than
-                     vanishing or quietly replacing the oldest pin. Not
-                     `disabled`, so the tooltip still shows on hover. -->
-                <button
-                  type="button"
-                  class="bubble-pin-btn"
-                  class:active={action === 'unpin'}
-                  class:unavailable={action === 'full'}
-                  aria-disabled={action === 'full' || pinBusy}
-                  aria-pressed={action === 'unpin'}
-                  onclick={() => {
-                    if (action === 'full') toast(pinLabel);
-                    else if (row.msg.msg_id) void setPinned(row.msg.msg_id, action === 'pin');
-                  }}
-                  title={pinLabel}
-                  aria-label={pinLabel}
-                >
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" width="11" height="11" aria-hidden="true">
-                    <path d="M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5"/>
-                  </svg>
-                </button>
-              {/if}
               {#if row.msg.id > 0 && canEdit(row.msg) && editingId !== row.msg.id}
                 <button
                   type="button"
@@ -4676,7 +4666,7 @@
                 </button>
               {/if}
               {#if row.msg.id > 0}
-                {@const removeLabel = isChannel ? m.channels_remove_local() : m.chat_delete_message()}
+                {@const removeLabel = m.chat_delete_message()}
                 <button
                   type="button"
                   class="bubble-remove"
@@ -4703,7 +4693,7 @@
                 {@const hasAny = (tally?.reactions.length ?? 0) > 0}
                 {@const ownMessage = row.msg.direction === 'sent'}
                 {@const pickerHere = picker?.msg.msg_id === row.msg.msg_id}
-                {#if !ownMessage || hasAny}
+                {#if hasAny || (!ownMessage && editingId !== row.msg.id)}
                 <div class="bubble-reactions" class:has-any={hasAny} class:readonly={ownMessage} class:picker-open={pickerHere}>
                   {#each reactionChips(tally, ownMessage) as chip (chip.code)}
                     {@const label = reactionChipLabel(chip)}
@@ -4769,7 +4759,43 @@
                 {/if}
               {/if}
               <!-- A friend line's time is drawn above, with its delivery. -->
-              {#if isChannel}{@render messageTimestamp(row.msg)}{/if}
+              {#if isChannel}
+                {#if editingId !== row.msg.id}
+                  <!-- One tab stop per line, as in the friend pane. Everything
+                       but Reply is in the menu, which right-click opens too. -->
+                  <div class="bubble-tools" role="toolbar" aria-label={m.chat_message_actions()} use:rovingToolbar>
+                    {#if canReply(row.msg)}
+                      <button
+                        type="button"
+                        class="bubble-foot-btn"
+                        onclick={() => startReply(row.msg)}
+                        title={m.channels_reply()}
+                        aria-label={m.channels_reply()}
+                      >
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+                          <path d="M6.5 4 2.5 8l4 4"/>
+                          <path d="M2.5 8h7a4 4 0 0 1 4 4v1"/>
+                        </svg>
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="bubble-foot-btn bubble-more-btn"
+                      class:active={msgMenu?.msg.id === row.msg.id}
+                      onclick={(e) => toggleMessageMenu(row.msg, e.currentTarget)}
+                      title={m.chat_message_actions()}
+                      aria-label={m.chat_message_actions()}
+                      aria-haspopup="menu"
+                      aria-expanded={msgMenu?.msg.id === row.msg.id}
+                    >
+                      <svg viewBox="0 0 16 16" fill="currentColor" width="14" height="14" aria-hidden="true">
+                        <circle cx="3.2" cy="8" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="12.8" cy="8" r="1.35"/>
+                      </svg>
+                    </button>
+                  </div>
+                {/if}
+                {@render messageTimestamp(row.msg)}
+              {/if}
             </div>
           {/if}
         </div>
@@ -5448,6 +5474,9 @@
     min-width: 0;
     content-visibility: auto;
     contain-intrinsic-size: auto 64px;
+    /* That clips to the row, which cut off the friend pane's tools on the
+       bubble's top edge and the ring around a line jumped to. */
+    overflow-clip-margin: 14px;
   }
 
   .conv-msg.sent { align-self: flex-end; align-items: flex-end; }
@@ -5483,7 +5512,7 @@
   .conversation.channel .conv-msg {
     position: relative;
     max-width: min(640px, 72%);
-    min-width: min(156px, 72%);
+    min-width: min(190px, 72%);
   }
 
   .conversation.channel .conv-bubble {
@@ -5855,9 +5884,73 @@
     position: relative;
   }
 
-  /* Internal footer: reactions stay by the near edge and time sits opposite. */
+  /* A room line's footer: reactions and controls by the near edge, the time
+     opposite. All of it in flow and always shown, so nothing covers the text,
+     hangs off the bubble or moves on hover. */
+  .conversation.channel .bubble-meta {
+    gap: 2px;
+    margin-top: 6px;
+    min-height: 24px;
+  }
+
+  /* The first icon, not the edge of its button, lines up with the text. */
+  .conversation.channel .bubble-meta:not(:has(> .has-any)) {
+    width: calc(100% + 6px);
+    margin-inline-start: -6px;
+  }
+
   .conversation.channel .bubble-time {
     margin-inline-start: auto;
+    padding-inline-start: 10px;
+  }
+
+  .conversation.channel .bubble-tools {
+    position: static;
+    gap: 2px;
+    opacity: 1;
+  }
+
+  /* Quiet at rest, so a full transcript is still about its messages. */
+  .bubble-foot-btn,
+  .conversation.channel .reaction-btn.reaction-more {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 26px;
+    min-width: 26px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .conv-bubble.sent .bubble-foot-btn {
+    color: color-mix(in srgb, var(--on-accent) 82%, transparent);
+  }
+
+  .bubble-foot-btn:hover,
+  .bubble-foot-btn.active,
+  .conversation.channel .reaction-btn.reaction-more:hover:not([aria-disabled='true']),
+  .conversation.channel .reaction-btn.reaction-more.active {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    box-shadow: none;
+    color: var(--text-primary);
+  }
+
+  .conv-bubble.sent .bubble-foot-btn:hover,
+  .conv-bubble.sent .bubble-foot-btn.active {
+    color: var(--on-accent);
+  }
+
+  .bubble-foot-btn:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
   }
 
   /* Delivery captions (queued / sent / seen) share one slot under the
@@ -5913,49 +6006,6 @@
     transition: opacity var(--transition-fast);
   }
 
-  /* Channel rooms park the cluster on the top edge, half outside the fill,
-     so it doesn't eat into a compact bubble. Hover still works: the buttons
-     are descendants of the bubble even when they paint outside it. */
-  .conversation.channel .bubble-tools {
-    top: -8px;
-    inset-inline-end: 2px;
-    transform: none;
-    z-index: 3;
-    gap: 3px;
-  }
-
-  /* In the cluster rather than floating; relative, not static, so its
-     enlarged hit area (below) has something to hang from. */
-  .conversation.channel .bubble-remove {
-    position: relative;
-    top: auto;
-    inset-inline-end: auto;
-  }
-
-  .conversation.channel .bubble-edit-btn,
-  .conversation.channel .bubble-remove {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: var(--bg-primary);
-    color: var(--text-muted);
-    box-shadow: none;
-    border: 1px solid var(--border);
-  }
-
-  /* Neutral at rest like its neighbours, so a row of tools doesn't lead with
-     the destructive one; rose only once the pointer commits to it. */
-  .conversation.channel .bubble-remove:hover {
-    color: var(--ember-color);
-    background: color-mix(in srgb, var(--ember-color) 22%, var(--bg-primary));
-    border-color: color-mix(in srgb, var(--ember-color) 45%, var(--border));
-  }
-
-  .conversation.channel .bubble-edit-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
   /* Which line the open right-click menu acts on. */
   .conv-bubble.menu-open {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
@@ -5964,12 +6014,6 @@
   .conv-bubble:hover .bubble-tools,
   .bubble-tools:focus-within {
     opacity: 1;
-  }
-
-  /* The editor has its own Cancel and Save; a remove button floating over its
-     header is one wrong click from discarding the line being revised. */
-  .conv-bubble.editing > .bubble-tools {
-    display: none;
   }
 
   .bubble-edit-btn {
@@ -5991,14 +6035,14 @@
   }
 
   /* Friend bubbles have no header strip to park the cluster in, so it rides
-     the top edge the way a room's does rather than covering the text. */
+     the top edge rather than covering the text. */
   .conversation:not(.channel) .bubble-tools {
     top: -8px;
     z-index: 3;
   }
 
-  /* Styled like a room's edit control in both panes: it floats over the
-     bubble's edge, so it needs its own fill to read on either bubble colour. */
+  /* Floats over the bubble's edge, so it needs its own fill to read on either
+     bubble colour. */
   .bubble-copy-btn,
   .bubble-reply-btn {
     display: inline-flex;
@@ -6026,14 +6070,12 @@
      where either is a fair reading of the click. */
   .bubble-copy-btn,
   .bubble-reply-btn,
-  .bubble-pin-btn,
   .bubble-edit-btn {
     position: relative;
   }
 
   .bubble-copy-btn::after,
   .bubble-reply-btn::after,
-  .bubble-pin-btn::after,
   .bubble-edit-btn::after,
   .bubble-remove::after {
     content: '';
@@ -6305,35 +6347,6 @@
     flex-shrink: 0;
   }
 
-  .bubble-pin-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 18px;
-    height: 18px;
-    padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 50%;
-    background: var(--bg-primary);
-    color: var(--text-muted);
-    cursor: pointer;
-  }
-
-  .bubble-pin-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .bubble-pin-btn.active {
-    color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  }
-
-  .bubble-pin-btn.unavailable {
-    opacity: 0.5;
-    cursor: default;
-  }
-
   /* An edit marker belongs with the timestamp, not the text: it is metadata about
      when the line was last touched, which is exactly what the rest of that row
      already says. */
@@ -6504,47 +6517,11 @@
     transition: opacity var(--transition-fast);
   }
 
-  /* Reactions live in the internal footer. Keeping them in flow guarantees
-     clear space from both the message and the timestamp. */
   .conversation.channel .bubble-reactions {
+    flex-wrap: wrap;
+    min-width: 0;
     margin: 0;
-    flex-shrink: 0;
-    pointer-events: none;
-  }
-
-  /* Hover-only controls do not make every untouched bubble taller. They use
-     the footer's reserved near edge; a real tally returns to normal flow. */
-  .conversation.channel .bubble-reactions:not(.has-any) {
-    position: absolute;
-    inset-inline-start: 0;
-    top: 50%;
-    transform: translateY(-50%);
-  }
-
-  .conversation.channel .conv-bubble.sent .bubble-reactions:not(.has-any) {
-    inset-inline-start: auto;
-    inset-inline-end: 0;
-  }
-
-  /* Laid over the footer, the hover-only row needs the footer to be wide
-     enough for it: a bubble as narrow as a one-word message had the buttons
-     on top of its time and text. The room is kept whether shown or not, so
-     revealing them never resizes the bubble. Three quick reactions and the
-     picker, at their minimum width, the gaps between, and the gap before the
-     time. */
-  .conversation.channel .bubble-meta:has(> .bubble-reactions:not(.has-any)) {
-    padding-inline-start: calc(4 * 26px + 3 * 3px + 14px);
-  }
-
-  .conversation.channel .conv-bubble.sent .bubble-meta:has(> .bubble-reactions:not(.has-any)) {
-    padding-inline-start: 0;
-    padding-inline-end: calc(4 * 26px + 3 * 3px + 14px);
-  }
-
-  .conversation.channel .bubble-reactions.has-any {
-    position: static;
-    transform: none;
-    pointer-events: auto;
+    opacity: 1;
   }
 
   .bubble-reactions.has-any,
@@ -6554,23 +6531,16 @@
     opacity: 1;
   }
 
-  .conversation.channel .bubble-reactions.has-any,
-  .conversation.channel .conv-msg:hover .bubble-reactions,
-  .conversation.channel .bubble-reactions:focus-within,
-  .conversation.channel .bubble-reactions.picker-open {
-    pointer-events: auto;
-  }
-
   /* Once a tally makes the row permanent, the picker trigger is still a hover
      control: it holds its place so revealing it does not shift the chips. */
-  .bubble-reactions.has-any .reaction-more {
+  .conversation:not(.channel) .bubble-reactions.has-any .reaction-more {
     opacity: 0;
     transition: opacity var(--transition-fast);
   }
 
-  .conv-msg:hover .bubble-reactions .reaction-more,
-  .bubble-reactions:focus-within .reaction-more,
-  .bubble-reactions.picker-open .reaction-more {
+  .conversation:not(.channel) .conv-msg:hover .bubble-reactions .reaction-more,
+  .conversation:not(.channel) .bubble-reactions:focus-within .reaction-more,
+  .conversation:not(.channel) .bubble-reactions.picker-open .reaction-more {
     opacity: 1;
   }
 
@@ -6581,9 +6551,8 @@
     .bubble-remove,
     .bubble-tools,
     .bubble-reactions,
-    .bubble-reactions.has-any .reaction-more {
+    .conversation:not(.channel) .bubble-reactions.has-any .reaction-more {
       opacity: 1;
-      pointer-events: auto;
     }
   }
 
@@ -6774,20 +6743,10 @@
 
   /* The trigger is an outline icon: the gold fill the reaction icons take would
      turn it into a solid blob. */
-  .conversation.channel .reaction-btn.reaction-more {
-    color: var(--text-secondary);
-    border-color: color-mix(in srgb, var(--text-secondary) 22%, transparent);
-  }
-
   .conversation.channel .reaction-btn.reaction-more svg {
     fill: none;
     stroke: currentColor;
     filter: none;
-  }
-
-  .conversation.channel .reaction-btn.reaction-more:hover:not([aria-disabled='true']),
-  .conversation.channel .reaction-btn.reaction-more.active {
-    color: var(--text-primary);
   }
 
   .reaction-picker-host {

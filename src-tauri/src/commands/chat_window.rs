@@ -230,6 +230,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "export_backup",
     "fetch_room_library_file",
     "follow_feed",
+    "forget_emule_return",
     "forget_file_category",
     "forget_not_spam",
     "get_download_history_entries",

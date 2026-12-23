@@ -127,6 +127,17 @@ export interface EmuleImportReport {
   source_dir: string;
   items: EmuleImportReportItem[];
   seen: boolean;
+  /** Downloads of an undone import that could not go back to eMule yet. */
+  waiting?: EmuleWaitingReturn[];
+}
+
+export interface EmuleWaitingReturn {
+  id: string;
+  file_name: string;
+  staged_in: string;
+  /** Its data, which stays there when it is taken off the list. */
+  staged_file: string;
+  returns_to: string;
 }
 
 export async function detectEmuleInstalls(): Promise<EmuleInstall[]> {
@@ -156,6 +167,11 @@ export async function stageEmuleImport(selection: EmuleImportSelection): Promise
 
 export async function discardEmuleImport(): Promise<void> {
   return invoke('discard_emule_import');
+}
+
+/** Stop trying to hand a waiting download back. Its files stay. */
+export async function forgetEmuleReturn(id: string): Promise<void> {
+  return invoke('forget_emule_return', { id });
 }
 
 export async function pendingEmuleImport(): Promise<boolean> {

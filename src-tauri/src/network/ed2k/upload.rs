@@ -14468,6 +14468,9 @@ impl UploadHandler {
                                 warn!("Failed to compute hashset: {e}");
                             }
                         }
+                    } else {
+                        // Silence tells the asker as much as a refusal does.
+                        self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, req_hash).await;
                     }
                 }
 
@@ -14489,6 +14492,7 @@ impl UploadHandler {
                                     &file_ident.md4_hash,
                                 )
                                 .await?;
+                                self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, file_ident.md4_hash).await;
                                 continue;
                             }
                             let request_md4 = (options & 0x01) != 0;
@@ -14672,6 +14676,8 @@ impl UploadHandler {
                                 )
                                 .await?;
                             }
+                        } else {
+                            self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, file_ident.md4_hash).await;
                         }
                     }
                 }
@@ -15124,6 +15130,7 @@ impl UploadHandler {
                             // disconnects.
                             write_packet_async(&mut writer, OP_EMULEPROT, OP_AICHANSWER, &req_hash)
                                 .await?;
+                            self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, req_hash).await;
                         }
                     }
                 }
@@ -15144,6 +15151,8 @@ impl UploadHandler {
                             )
                             .await?;
                         }
+                    } else {
+                        self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, req_hash).await;
                     }
                 }
 

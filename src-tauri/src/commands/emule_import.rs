@@ -195,6 +195,16 @@ pub async fn discard_emule_import() -> Result<(), String> {
         .map_err(|e| coded_ctx("emule_import_discard_failed", "Could not undo the staged import", e))
 }
 
+/// Take a download waiting to go back to eMule off the list, leaving its files.
+#[ember_macros::command]
+pub async fn forget_emule_return(id: String) -> Result<(), String> {
+    let data_dir = crate::storage::paths::resolve_data_dir();
+    tokio::task::spawn_blocking(move || emule_import::forget_return(&data_dir, &id))
+        .await
+        .map_err(task_failed)?
+        .map_err(|e| coded_ctx("emule_import_forget_failed", "Could not remove the download from the list", e))
+}
+
 /// Whether an import is staged and waiting for a restart.
 #[ember_macros::command]
 pub async fn pending_emule_import() -> Result<bool, String> {

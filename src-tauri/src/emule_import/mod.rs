@@ -1822,12 +1822,47 @@ fn retry_returns(data_dir: &Path, db: Option<&Database>) -> anyhow::Result<usize
     Ok(waiting.iter().filter(|download| !download.settled).count())
 }
 
+/// Stop trying to hand back the waiting download `id`, for a drive that is
+/// never coming back. Only its record goes: a file of it stays where it is.
+pub fn forget_return(data_dir: &Path, id: &str) -> anyhow::Result<()> {
+    let _one_at_a_time = working();
+    // Still staged as well, its import is being undone, and being on the list
+    // is what tells the next launch not to apply it.
+    let manifest = pending_dir(data_dir).join(MANIFEST_FILE);
+    if is_there(&manifest)?
+        && read_manifest(data_dir).is_none_or(|manifest| manifest.downloads.iter().any(|d| d.id == id))
+    {
+        anyhow::bail!("its import is still being canceled; restart Ember first");
+    }
+    let mut waiting = read_returns(data_dir)?;
+    let Some(at) = waiting.iter().position(|download| download.id == id) else {
+        return Ok(());
+    };
+    // Already under its own name among Ember's downloads, which the next
+    // launch makes it one of. Unlisted, it could be swept up as an orphan.
+    if is_there(&Path::new(&waiting[at].temp_dir).join(format!("{id}.part")))? {
+        anyhow::bail!("Ember finishes this download at its next start");
+    }
+    let forgotten = waiting.remove(at);
+    write_returns(data_dir, &waiting)?;
+    tracing::warn!(
+        "eMule import: no longer waiting to return {} to {}; its data, if any, stays at {}",
+        forgotten.file_name,
+        forgotten.source_part,
+        staged_part(&forgotten).display()
+    );
+    Ok(())
+}
+
 /// A download that could not go back to eMule yet, for the user to see which
 /// drive it needs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitingReturn {
+    pub id: String,
     pub file_name: String,
     pub staged_in: String,
+    /// Its data, which stays there when the user has it taken off the list.
+    pub staged_file: String,
     pub returns_to: String,
 }
 
@@ -1843,8 +1878,10 @@ fn waiting_returns(data_dir: &Path) -> Vec<WaitingReturn> {
         .iter()
         .filter(|download| !download.settled)
         .map(|download| WaitingReturn {
+            id: download.id.clone(),
             file_name: download.file_name.clone(),
             staged_in: shown(Path::new(&download.temp_dir)),
+            staged_file: shown(&staged_part(download)),
             returns_to: shown(Path::new(&download.source_part).parent().unwrap_or(Path::new(""))),
         })
         .collect()
@@ -2264,6 +2301,34 @@ mod tests {
         assert_eq!(retry_returns(data, None).unwrap(), 0);
         assert_eq!((blocked.hash("001"), blocked.files()), (Some(OURS), 2));
         assert!(!data.join(RETURNS_FILE).exists());
+    }
+
+    #[test]
+    fn a_return_the_user_gives_up_on_leaves_its_files() {
+        let s = Staged::new(Some(true));
+        let mut other = s.download.clone();
+        other.id = "other".into();
+        add_returns(&s.root, vec![s.download.clone(), other.clone()]).unwrap();
+
+        // Finished by the next launch, so not to be forgotten.
+        let placed = Path::new(&s.download.temp_dir).join(format!("{}.part", s.download.id));
+        std::fs::write(&placed, b"x").unwrap();
+        assert!(forget_return(&s.root, &s.download.id).is_err());
+        std::fs::remove_file(&placed).unwrap();
+
+        // An import being undone is known by its downloads being on the list.
+        std::fs::create_dir_all(pending_dir(&s.root)).unwrap();
+        std::fs::write(pending_dir(&s.root).join(MANIFEST_FILE), b"{ not json").unwrap();
+        assert!(forget_return(&s.root, &s.download.id).is_err());
+        assert_eq!(read_returns(&s.root).unwrap().len(), 2);
+        std::fs::remove_dir_all(pending_dir(&s.root)).unwrap();
+
+        forget_return(&s.root, &s.download.id).unwrap();
+        assert_eq!(read_returns(&s.root).unwrap(), vec![other]);
+        assert!(staged_part(&s.download).exists() && staged_met(&s.download).exists());
+        forget_return(&s.root, "unknown").unwrap();
+        forget_return(&s.root, "other").unwrap();
+        assert!(!s.root.join(RETURNS_FILE).exists());
     }
 
     #[test]

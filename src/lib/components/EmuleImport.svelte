@@ -6,10 +6,12 @@
   import { isServer } from '$lib/runtime';
   import { plural } from '$lib/plural';
   import { formatDateTime, formatSize } from '$lib/utils';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import ToggleSwitch from './ToggleSwitch.svelte';
   import {
     detectEmuleInstalls,
     discardEmuleImport,
+    forgetEmuleReturn,
     getEmuleImportReport,
     pendingEmuleImport,
     pickEmuleFolder,
@@ -22,6 +24,7 @@
     type EmuleInstall,
     type EmulePreview,
     type EmuleStageProgress,
+    type EmuleWaitingReturn,
   } from '$lib/api/emuleImport';
   import { carryChoices, defaultChoices, type EmuleListChoices } from './emuleImportChoices';
 
@@ -79,12 +82,11 @@
   let progress: EmuleStageProgress | null = $state(null);
   let staged = $state(false);
   let pending = $state(false);
-  /** Downloads of an undone import that could not go back to eMule yet, their
-   *  drive being away. */
-  type WaitingReturn = { file_name: string; staged_in: string; returns_to: string };
-  let report = $state<(EmuleImportReport & { waiting?: WaitingReturn[] }) | null>(null);
+  let report = $state<EmuleImportReport | null>(null);
   let waiting = $derived(report?.waiting ?? []);
   let returning = $state(false);
+  let forgetOpen = $state(false);
+  let forgetting = $state<EmuleWaitingReturn | null>(null);
   let unlistenProgress: UnlistenFn | null = null;
 
   const importableFolder = (status: string) => status === 'ready' || status === 'drive_root';
@@ -305,6 +307,21 @@
     }
   }
 
+  async function forgetReturn() {
+    const download = forgetting;
+    if (!download || returning || staging) return;
+    returning = true;
+    error = '';
+    try {
+      await forgetEmuleReturn(download.id);
+    } catch (e) {
+      error = translateError(e);
+    } finally {
+      await loadReport();
+      returning = false;
+    }
+  }
+
   let progressText = $derived.by(() => {
     if (!progress || progress.total === 0) return m.emule_import_staging();
     const percent = Math.min(100, Math.round((progress.done / progress.total) * 100));
@@ -391,6 +408,18 @@
   });
 </script>
 
+<ConfirmDialog
+  bind:open={forgetOpen}
+  title={m.emule_import_return_forget_title()}
+  message={m.emule_import_return_forget_message({
+    name: forgetting?.file_name ?? '',
+    file: forgetting?.staged_file ?? '',
+  })}
+  confirmLabel={m.emule_import_return_forget()}
+  danger={true}
+  onconfirm={forgetReturn}
+/>
+
 <div class="emule-import" class:settings={mode === 'settings'}>
   {#if mode === 'settings' && pending}
     <div class="notice" role="status">
@@ -407,10 +436,21 @@
       <span class="notice-title">{m.emule_import_downloads_title()}</span>
       <span class="hint">{m.emule_import_returns_waiting()}</span>
       <ul class="item-list">
-        {#each waiting as download, i (i)}
+        {#each waiting as download (download.id)}
           <li class="report-row">
             <span class="item-name">{download.file_name}</span>
             <span class="item-meta mono">{download.staged_in} → {download.returns_to}</span>
+            {#if !pending}
+              <button
+                type="button"
+                class="action-btn"
+                aria-label={m.emule_import_return_forget_aria({ name: download.file_name })}
+                disabled={returning || staging}
+                onclick={() => { forgetting = download; forgetOpen = true; }}
+              >
+                {m.emule_import_return_forget()}
+              </button>
+            {/if}
           </li>
         {/each}
       </ul>
