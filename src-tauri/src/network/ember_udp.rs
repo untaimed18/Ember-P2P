@@ -92,17 +92,11 @@ pub(super) fn ember_udp_recv_allowed(state: &mut NetworkState, from: SocketAddr)
     // socket, and while the two shared one counter an ordinary KAD exchange
     // with a dual-stack peer could spend the budget Ember needed to finish a
     // Noise handshake with that same peer, so it never became a DHT contact.
-    // A contact already in the Ember or KAD table — or one we've recently
-    // exchanged UDP with — is treated as "known" so the limiter gives it the
-    // higher steady-state budget instead of the stricter stranger cap.
-    let known_peer = match from.ip() {
-        std::net::IpAddr::V4(v4) => {
-            state.routing_table.has_contact_ip(v4)
-                || state.flood_protection.has_recent_ip(from.ip())
-                || ember_udp_is_known_peer(state, from)
-        }
-        _ => state.flood_protection.has_recent_ip(from.ip()) || ember_udp_is_known_peer(state, from),
-    };
+    // A peer either protocol has proven, or that we sent a request lately, is
+    // "known" and gets the higher steady-state budget. One we only answered is
+    // not: a forged KAD HELLO_REQ draws an answer too.
+    let known_peer = kad_flood_known_peer(&state.routing_table, &state.flood_protection, from.ip())
+        || ember_udp_is_known_peer(state, from);
     if state
         .flood_protection
         .check_ember_rate_limit(from.ip(), known_peer)

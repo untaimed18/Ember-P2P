@@ -1208,6 +1208,10 @@ pub type SharedBannedHashes = Arc<std::sync::RwLock<std::collections::HashSet<[u
 pub struct FriendsOnlySnapshot {
     ready: bool,
     hashes: std::collections::HashSet<[u8; 16]>,
+    /// What the user has unshared. Apart from `hashes`, since it says nothing
+    /// about a partial: downloading a file unshared once still shares it as it
+    /// comes in. And nobody gets the complete file, friends included.
+    unshared: Arc<crate::storage::share_intent::DeniedHashes>,
 }
 
 pub type SharedFriendsOnlyHashes = Arc<std::sync::RwLock<FriendsOnlySnapshot>>;
@@ -1223,10 +1227,39 @@ pub fn replace_friends_only_hashes(
     }
 }
 
-pub fn mark_friends_only_snapshot_ready(dest: &SharedFriendsOnlyHashes) {
+pub fn replace_unshared_hashes(
+    dest: &SharedFriendsOnlyHashes,
+    unshared: Arc<crate::storage::share_intent::DeniedHashes>,
+) {
+    dest.write().unwrap_or_else(|poisoned| poisoned.into_inner()).unshared = unshared;
+}
+
+pub(crate) fn unshared_snapshot_contains(set: &SharedFriendsOnlyHashes, hash: &[u8; 16]) -> bool {
+    set.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unshared
+        .contains(hash)
+}
+
+/// Whether the snapshot can tell the unshared files from the shared ones.
+pub(crate) fn unshared_snapshot_is_settled(set: &SharedFriendsOnlyHashes) -> bool {
+    !set.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unshared
+        .is_everything()
+}
+
+/// Whether the Library offers the complete file of `row` to anyone. The row
+/// alone does not say: it is changed before the unshare or share it shows has
+/// been recorded, and put back if that is reported as failed.
+fn row_is_offered(row: &crate::types::FileInfo, hash: &[u8; 16], set: &SharedFriendsOnlyHashes) -> bool {
+    row.shared && !unshared_snapshot_contains(set, hash)
+}
+
+pub fn set_friends_only_snapshot_ready(dest: &SharedFriendsOnlyHashes, ready: bool) {
     match dest.write() {
-        Ok(mut snap) => snap.ready = true,
-        Err(poisoned) => poisoned.into_inner().ready = true,
+        Ok(mut snap) => snap.ready = ready,
+        Err(poisoned) => poisoned.into_inner().ready = ready,
     }
 }
 
@@ -1238,10 +1271,17 @@ pub(crate) fn friends_only_snapshot_contains(set: &SharedFriendsOnlyHashes, hash
 }
 
 pub(crate) fn friends_only_snapshot_ready(set: &SharedFriendsOnlyHashes) -> bool {
-    match set.read() {
+    let ready = match set.read() {
         Ok(s) => s.ready,
         Err(poisoned) => poisoned.into_inner().ready,
-    }
+    };
+    snapshot_is_usable(ready, crate::storage::known_files::unread_at_startup())
+}
+
+/// The startup scan can find known.met unreadable after the network has read
+/// it. Its rows then carry no restrictions, so what was ready no longer is.
+fn snapshot_is_usable(ready: bool, unread_at_startup: bool) -> bool {
+    ready && !unread_at_startup
 }
 
 /// known.met's records, snapshotted for the upload listener, which cannot read
@@ -6900,7 +6940,7 @@ impl UploadHandler {
                 // Break out (instead of returning) so an in-progress download of
                 // the same hash can still fall through to the transfer-manager
                 // branch below — `shared` only governs completed, indexed files.
-                if !file.shared {
+                if !row_is_offered(&file, file_hash, &self.friends_only_hashes) {
                     tracing::debug!("Rejecting resolve for unshared file: {}", hash_hex);
                     break 'shared;
                 }
@@ -7152,7 +7192,9 @@ impl UploadHandler {
             let index = self.local_index.read().await;
             index
                 .get_by_hash(&hash_hex)
-                .is_some_and(|f| f.is_public_listable())
+                .is_some_and(|f| {
+                    f.is_public_listable() && row_is_offered(f, file_hash, &self.friends_only_hashes)
+                })
         };
         if self.hash_is_friends_only(file_hash).await {
             return mutual_friend_access(
@@ -7239,6 +7281,7 @@ impl UploadHandler {
                     }
                     let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash).is_some_and(|h| {
                         friends_only_snapshot_contains(&self.friends_only_hashes, &h)
+                            || unshared_snapshot_contains(&self.friends_only_hashes, &h)
                     });
                     !friends_only_from_sources(snapshot_hit, snapshot_ready, Some(f.friends_only))
                 })
@@ -7270,8 +7313,10 @@ impl UploadHandler {
                 if !f.is_friend_visible() {
                     return false;
                 }
-                let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash)
-                    .is_some_and(|h| friends_only_snapshot_contains(&self.friends_only_hashes, &h));
+                let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash).is_some_and(|h| {
+                    friends_only_snapshot_contains(&self.friends_only_hashes, &h)
+                        || unshared_snapshot_contains(&self.friends_only_hashes, &h)
+                });
                 !friends_only_from_sources(snapshot_hit, snapshot_ready, Some(f.friends_only))
             })
             .take(MAX_BROWSE_ANSWER_FILES)
@@ -14788,15 +14833,11 @@ impl UploadHandler {
 
                 // eMule Public IP exchange: respond with the peer's IP
                 (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
-                    let ip_bytes = match peer_addr.ip() {
-                        IpAddr::V4(v4) => u32::from_be_bytes(v4.octets()),
-                        _ => 0,
-                    };
                     write_packet_async(
                         &mut writer,
                         OP_EMULEPROT,
                         OP_PUBLICIP_ANSWER,
-                        &ip_bytes.to_le_bytes(),
+                        &public_ip_answer(peer_addr.ip()),
                     ).await?;
                     debug!("Sent OP_PUBLICIP_ANSWER ({}) to {peer_addr}", peer_addr.ip());
                 }
@@ -16207,6 +16248,15 @@ fn parse_request_parts_i64(payload: &[u8]) -> anyhow::Result<Vec<(u64, u64)>> {
     Ok(offsets)
 }
 
+/// `OP_PUBLICIP_ANSWER`'s payload: the octets in order, as eMule writes its
+/// network-order address. Zero for a peer with no IPv4 address.
+fn public_ip_answer(ip: IpAddr) -> [u8; 4] {
+    match ip {
+        IpAddr::V4(v4) => v4.octets(),
+        IpAddr::V6(_) => [0; 4],
+    }
+}
+
 fn parse_aich_root_hash(hex_str: &str) -> Option<[u8; 20]> {
     let bytes = hex::decode(hex_str).ok()?;
     if bytes.len() != 20 {
@@ -16638,6 +16688,17 @@ fn is_connection_closed(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
+mod public_ip_answer_tests {
+    use super::*;
+
+    #[test]
+    fn the_public_ip_answer_keeps_the_octets_in_order() {
+        assert_eq!(public_ip_answer(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))), [203, 0, 113, 7]);
+        assert_eq!(public_ip_answer(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)), [0; 4]);
+    }
+}
+
+#[cfg(test)]
 mod unique_served_tests {
     use super::*;
 
@@ -16935,7 +16996,7 @@ mod friends_only_snapshot_tests {
             !friends_only_snapshot_contains(&set, &[0xCD; 16]),
             "unrelated hashes stay unrestricted"
         );
-        mark_friends_only_snapshot_ready(&set);
+        set_friends_only_snapshot_ready(&set, true);
         assert!(friends_only_snapshot_ready(&set));
         replace_friends_only_hashes(&set, std::iter::empty());
         assert!(
@@ -16946,6 +17007,33 @@ mod friends_only_snapshot_tests {
             friends_only_snapshot_ready(&set),
             "clearing hashes must not un-ready the snapshot"
         );
+    }
+
+    #[test]
+    fn a_catalog_found_unreadable_at_startup_unreadies_the_snapshot() {
+        assert!(snapshot_is_usable(true, false));
+        assert!(!snapshot_is_usable(true, true));
+        assert!(!snapshot_is_usable(false, false));
+    }
+
+    #[test]
+    fn an_unshared_file_is_offered_to_nobody_and_its_partial_is_not_restricted() {
+        let set: SharedFriendsOnlyHashes = Arc::new(std::sync::RwLock::new(Default::default()));
+        set_friends_only_snapshot_ready(&set, true);
+        let hash = [0xB1u8; 16];
+        let row: crate::types::FileInfo = serde_json::from_value(serde_json::json!({
+            "id": "row", "name": "a.bin", "path": "/a.bin", "size": 1,
+            "hash": hex::encode(hash), "extension": "bin", "modified_at": 0,
+        }))
+        .unwrap();
+        assert!(row.shared && row_is_offered(&row, &hash, &set));
+
+        replace_unshared_hashes(&set, crate::storage::share_intent::DeniedHashes::of(&[hash]));
+        assert!(!row_is_offered(&row, &hash, &set), "the row still says shared");
+        assert!(!friends_only_snapshot_contains(&set, &hash), "or a new download would be held back");
+
+        replace_unshared_hashes(&set, Default::default());
+        assert!(row_is_offered(&row, &hash, &set), "shared again");
     }
 
     #[test]

@@ -2790,6 +2790,20 @@ async fn revert_share_mutation(
     refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
 }
 
+/// Settle what is published after a share or friends-only change that failed,
+/// once its rows are back: the network took a restricted file down when it
+/// accepted the change, and may have announced a shared one since.
+async fn settle_failed_share_change(
+    network_tx: &tokio::sync::mpsc::Sender<NetworkCommand>,
+    hashes: &[String],
+    made_public: bool,
+) {
+    if made_public {
+        unpublish_ember_files(network_tx, hashes.to_vec()).await;
+    }
+    reconcile_shared_files_best_effort(network_tx).await;
+}
+
 async fn persist_share_mutation(
     state: &AppState,
     mutation: &crate::search::index::ShareMutation,
@@ -2799,6 +2813,7 @@ async fn persist_share_mutation(
         persist_shared_states(&state.network_tx, &mutation.hashes, shared, UnshareOrigin::User).await
     {
         revert_share_mutation(state, mutation, shared).await;
+        settle_failed_share_change(&state.network_tx, &mutation.hashes, shared).await;
         return Err(e);
     }
     let pending_updates = mutation
@@ -2822,6 +2837,7 @@ async fn persist_share_mutation(
         )
         .await;
         revert_share_mutation(state, mutation, shared).await;
+        settle_failed_share_change(&state.network_tx, &mutation.hashes, shared).await;
         return match persistence_rollback {
             Ok(()) => Err(e),
             Err(rollback_error) => Err(coded_ctx(
@@ -2907,8 +2923,7 @@ async fn load_known_files_for_scan() -> (KnownFileList, bool) {
 /// ([`hold_back_unrecorded_files`]): its known.met read failed, or read only
 /// in part (up to a damaged record, or with bytes past its records), so the
 /// record at a file's path may be among what was not read. Not while sharing
-/// fails closed, which offers no new content anyway; that is also where a
-/// catalog that cannot be read for the whole session leaves it.
+/// fails closed, which offers no new content anyway.
 fn unread_catalog_holds_back(catalog_read: bool, known: &KnownFileList) -> bool {
     catalog_holds_back(
         catalog_read,
@@ -2918,7 +2933,7 @@ fn unread_catalog_holds_back(catalog_read: bool, known: &KnownFileList) -> bool 
 }
 
 fn catalog_holds_back(catalog_read: bool, known: &KnownFileList, fail_closed: bool) -> bool {
-    (!catalog_read || !known.is_authoritative()) && !fail_closed
+    (!catalog_read || !known.was_read_in_full()) && !fail_closed
 }
 
 /// For a scan whose known.met read failed: take out of `discovered` and
@@ -7826,6 +7841,7 @@ pub async fn set_files_friends_only(
                         {
                             warn!("Could not undo pending friends-only intents: {undo_error}");
                         }
+                        settle_failed_share_change(&state.network_tx, &mutation.hashes, false).await;
                         return Err(e);
                     }
                 };
@@ -7855,6 +7871,7 @@ pub async fn set_files_friends_only(
                 persist_friends_only_states(&state.network_tx, &mutation.hashes, false).await
             {
                 rollback_index_mutation(&state, undo).await;
+                settle_failed_share_change(&state.network_tx, &mutation.hashes, true).await;
                 return Err(e);
             }
             let mut lift = mutation.pending_paths.clone();
@@ -7868,6 +7885,7 @@ pub async fn set_files_friends_only(
                 {
                     warn!("Could not restore the friends-only restriction: {undo_error}");
                 }
+                settle_failed_share_change(&state.network_tx, &mutation.hashes, true).await;
                 return Err(e);
             }
         }

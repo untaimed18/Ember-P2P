@@ -25,8 +25,14 @@ const CLOSE_LOGGED_OUT = 4001;
  *  server nothing, so the page is back soon after emberd is. */
 const MAX_RETRY_MS = 5_000;
 
-/** Whether the event stream is up. False only once it has been up and dropped:
- *  the layout says so while it is reconnecting. */
+/** A page whose first try at the stream failed reloads once it opens, but not
+ *  again this soon: a first try that fails on every load would never let the
+ *  page settle. */
+const FIRST_RELOAD_EVERY_MS = 60_000;
+const FIRST_RELOAD_KEY = 'emberd-events-reloaded';
+
+/** Whether the event stream is up. False only once it has dropped or failed
+ *  to open: the layout says so while it is reconnecting. */
 export const eventsConnected = writable(true);
 
 const handlers = new Map<string, Set<EventCallback<unknown>>>();
@@ -49,6 +55,19 @@ function dispatch(event: string, payload: unknown) {
   }
 }
 
+/** Whether a page that never had the stream may reload now, noting that it
+ *  does. Without storage to note it in, it may not. */
+function mayReloadFirst(): boolean {
+  try {
+    const last = Number(sessionStorage.getItem(FIRST_RELOAD_KEY));
+    if (last && Math.abs(Date.now() - last) < FIRST_RELOAD_EVERY_MS) return false;
+    sessionStorage.setItem(FIRST_RELOAD_KEY, String(Date.now()));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function connect() {
   if (socket || typeof window === 'undefined') return;
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -56,12 +75,13 @@ function connect() {
   socket = ws;
   ws.onopen = () => {
     retryMs = 1_000;
-    if (lost) {
+    if (lost && (opened || mayReloadFirst())) {
       // Events sent while the stream was down are gone; the page reads its
       // state afresh rather than show what it missed.
       location.reload();
       return;
     }
+    lost = false;
     opened = true;
     eventsConnected.set(true);
   };
@@ -79,10 +99,12 @@ function connect() {
       loggedOut();
       return;
     }
-    if (opened || close.code === CLOSE_BEHIND) {
-      lost = true;
-      eventsConnected.set(false);
-    }
+    // A first try that failed counts too: what the page read before the
+    // stream opens may be out of date by then. A page that fell behind had
+    // the stream, so it always reloads.
+    if (close.code === CLOSE_BEHIND) opened = true;
+    lost = true;
+    eventsConnected.set(false);
     setTimeout(retry, retryMs);
     retryMs = Math.min(retryMs * 2, MAX_RETRY_MS);
   };

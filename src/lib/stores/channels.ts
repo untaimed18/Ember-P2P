@@ -858,6 +858,17 @@ export interface UnreadChange {
   rev: number;
   cleared: boolean;
 }
+/** The lines that raised each room's badge since it was last cleared, so a
+ *  read can tell the ones it covered from later ones. */
+const bumpedLines = new Map<string, { id: number; mentionsMe: boolean }[]>();
+/** Newest per room; far more than can arrive while a read is on its way. */
+const MAX_BUMPED_LINES = 1000;
+/** How far each room's last read reached, and when it was announced. */
+const markedRead = new Map<string, { upTo: number; at: number }>();
+/** A line is stored before it is announced, so a read can cover it first and
+ *  its own event come just after, when it must not raise the badge again. */
+const MARKED_READ_OVERTAKE_MS = 10_000;
+
 /** Bumped at the start of every `refreshChannels`. A later start invalidates
  *  an earlier snapshot so two overlapping fetches cannot apply out of order:
  *  the older one would see a dirty flag the newer one already consumed and
@@ -1256,19 +1267,61 @@ export function clearChannelUnread(channelId: string): void {
   // the mark-read was saved can still land with the old count, and the clear
   // has to outlast it. A plain map, so this feeds no effect.
   touchUnread(channelId, true);
+  bumpedLines.delete(channelId);
+  setChannelUnread(channelId, 0);
+}
+
+function setChannelUnread(channelId: string, unread: number): void {
   channels.update((list) => {
-    // Hand back the same array when there is nothing to clear. Allocating a
-    // fresh one regardless re-invalidated every `$channels` reader, and
-    // `ChatConversation` calls this from the same effect that reads the channel
-    // it is displaying — so an unconditional copy fed that effect its own
+    // Hand back the same array when there is nothing to change. Allocating a
+    // fresh one regardless re-invalidated every `$channels` reader, and an
+    // effect that both reads the room it shows and clears it was fed its own
     // output and spun forever. `bumpChannelUnread` already bails this way.
-    if (!list.some((channel) => channel.channel_id === channelId && channel.unread !== 0)) {
+    if (!list.some((channel) => channel.channel_id === channelId && channel.unread !== unread)) {
       return list;
     }
     return list.map((channel) =>
-      channel.channel_id === channelId ? { ...channel, unread: 0 } : channel,
+      channel.channel_id === channelId ? { ...channel, unread } : channel,
     );
   });
+}
+
+function noteBumpedLine(channelId: string, id: unknown, mentionsMe: boolean): void {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return;
+  const lines = bumpedLines.get(channelId) ?? [];
+  lines.push({ id, mentionsMe });
+  if (lines.length > MAX_BUMPED_LINES) lines.shift();
+  bumpedLines.set(channelId, lines);
+}
+
+/** Whether a read already announced covered this line. */
+function lineAlreadyRead(channelId: string, id: unknown): boolean {
+  const mark = markedRead.get(channelId);
+  return (
+    !!mark && typeof id === 'number' && id <= mark.upTo && Date.now() - mark.at < MARKED_READ_OVERTAKE_MS
+  );
+}
+
+/**
+ * The backend marked a room read up to row `upTo`, for this window or another.
+ * A line past it arrived while that was being done and keeps its badge, and
+ * its mention flag if it names the user.
+ */
+function applyChannelMarkedRead(channelId: string, upTo: unknown): void {
+  if (typeof upTo !== 'number' || !Number.isSafeInteger(upTo) || upTo < 0) return;
+  // Two reads of one room can be announced out of order: the furthest stands.
+  const covered = Math.max(upTo, markedRead.get(channelId)?.upTo ?? 0);
+  const later = (bumpedLines.get(channelId) ?? []).filter((line) => line.id > covered);
+  if (later.length > 0) bumpedLines.set(channelId, later);
+  else bumpedLines.delete(channelId);
+  markedRead.set(channelId, { upTo: covered, at: Date.now() });
+  if (get(channelUnreadMentions).includes(channelId) && !later.some((line) => line.mentionsMe)) {
+    channelUnreadMentions.update((ids) => ids.filter((id) => id !== channelId));
+  }
+  // Not a clear in `touchUnread`'s sense: the write has landed, so only a
+  // snapshot already on its way can predate it.
+  touchUnread(channelId, false);
+  setChannelUnread(channelId, later.length);
 }
 
 /**
@@ -1302,7 +1355,9 @@ function channelIsOnScreen(channelId: string): boolean {
   return visibleChannels.has(channelId.toLowerCase());
 }
 
-export function bumpChannelUnread(channelId: string, mentionsMe = false): void {
+/** `lineId` is the line's row id, by which a read tells whether it covered it. */
+export function bumpChannelUnread(channelId: string, mentionsMe = false, lineId?: number): void {
+  if (lineAlreadyRead(channelId, lineId)) return;
   // Focused, not merely visible: a room drawn behind another app keeps its
   // badge, and the open conversation clears it once the window has focus.
   if (isAppFocused() && channelIsOnScreen(channelId)) return;
@@ -1313,6 +1368,7 @@ export function bumpChannelUnread(channelId: string, mentionsMe = false): void {
       return list;
     }
     bumped = true;
+    noteBumpedLine(channelId, lineId, mentionsMe);
     touchUnread(channelId, false);
     return list.map((channel) =>
       channel.channel_id === channelId
@@ -1505,6 +1561,7 @@ export async function initChannelsStore() {
   try {
     registered.push(
       await listen<{
+        id?: number;
         channel_id: string;
         direction?: string;
         message?: string;
@@ -1532,6 +1589,11 @@ export async function initChannelsStore() {
           const message = event.payload.message ?? '';
           const sender = event.payload.sender_pubkey;
           const replyToMe = event.payload.reply_to_me === true;
+          noteBumpedLine(
+            channelId,
+            event.payload.id,
+            receivedMentionsMe(channelId, message, sender, replyToMe),
+          );
           refreshChannels()
             .catch(() => {})
             .then(() => {
@@ -1554,8 +1616,17 @@ export async function initChannelsStore() {
           sender,
           event.payload.reply_to_me === true,
         );
-        bumpChannelUnread(channelId, mentionsMe);
+        bumpChannelUnread(channelId, mentionsMe, event.payload.id);
         maybeToastChannelMessage(channelId, message, sender, mentionsMe, sentAt);
+      }),
+    );
+    // From the backend, so it reaches every window and browser tab, the one
+    // that read the room included.
+    registered.push(
+      await listen<{ channel_id: string; up_to: number }>('ember:channel-marked-read', (event) => {
+        if (myEpoch !== storeEpoch) return;
+        const channelId = validChannelId(event.payload?.channel_id);
+        if (channelId) applyChannelMarkedRead(channelId, event.payload.up_to);
       }),
     );
     // Rooms this device left, or removed, because their owners deleted them.
@@ -1667,6 +1738,8 @@ export function cleanupChannelsStore() {
   unreadRevision = 0;
   refreshGen = 0;
   unreadDirty.clear();
+  bumpedLines.clear();
+  markedRead.clear();
   visibleChannels.clear();
   lastToastAt.clear();
   lastMentionToastAt.clear();

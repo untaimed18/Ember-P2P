@@ -150,7 +150,7 @@ pub(super) fn apply_network_settings(
         let mut load_ready = true;
         if new_settings.ip_filter_enabled && !state.ip_filter.has_loaded_ranges() {
             let default_path = state.data_dir.join("ipfilter.dat");
-            if default_path.exists() {
+            if !ipfilter_dat_is_absent(&default_path) {
                 // Realistic lists take 150ms–2s; parse on the blocking pool.
                 needs_ipfilter_load = true;
                 load_ready = false;

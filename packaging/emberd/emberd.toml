@@ -30,6 +30,15 @@ data_dir = "/var/lib/emberd/data"
 # tls_cert = "/etc/emberd/cert.pem"
 # tls_key = "/etc/emberd/key.pem"
 
+# The public names the web interface is reached by, such as a reverse proxy's
+# domain (EMBERD_HOSTS). A request for any other public name is refused, which
+# keeps a website from reaching emberd through a name it points here. Left out,
+# emberd learns the names you sign in by, and `emberd ctl allow-host NAME` adds
+# one; set, this list is all there is. From a proxy on this machine, the names
+# in X-Forwarded-Host have to be listed too. IP addresses and local names always
+# work.
+# hosts = ["ember.example.com"]
+
 [folders]
 # Where downloads are saved (EMBERD_DOWNLOAD_DIR). Without it, Ember's default
 # in the home folder of the user emberd runs as.

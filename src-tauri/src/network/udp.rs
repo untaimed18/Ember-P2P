@@ -296,6 +296,20 @@ where
     Ok(())
 }
 
+/// Whether the flood limits treat a datagram from `ip` as a known peer's: a
+/// live KAD contact there has proven the address, or we sent it a request of
+/// our own lately. A contact that has proven nothing, or an address we only
+/// answered, does not count, since one forged HELLO_REQ makes either.
+pub(super) fn kad_flood_known_peer(routing: &RoutingTable, flood: &FloodProtection, ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    // Requests are tracked by the plain IPv4 address.
+    flood.has_recent_request(v4.map_or(ip, IpAddr::V4))
+        || v4.is_some_and(|v4| routing.has_verified_contact_ip(v4))
+}
+
 /// Panic-isolating wrapper around [`handle_udp_packet_inner`]. Untrusted
 /// network packets are the prime adversarial surface, so a panic here must be
 /// contained rather than allowed to kill the network event loop.
@@ -481,8 +495,8 @@ pub(super) async fn handle_udp_packet_inner(
         if data.len() >= 2 {
             let opcode = data[1];
             let payload = &data[2..];
-            let known_peer = state.routing_table.has_contact_ip(from_ipv4)
-                || state.flood_protection.has_recent_ip(from.ip());
+            let known_peer =
+                kad_flood_known_peer(&state.routing_table, &state.flood_protection, from.ip());
             if state
                 .flood_protection
                 .check_rate_limit_with_opcode(from.ip(), known_peer, opcode)
@@ -548,6 +562,7 @@ pub(super) async fn handle_udp_packet_inner(
                         || known_files
                             .find_by_hash(&file_hash)
                             .is_some_and(|r| r.friends_only)
+                        || known_files.is_withheld(&file_hash)
                 };
                 let local_file = {
                     let idx = local_index.read().await;
@@ -562,7 +577,9 @@ pub(super) async fn handle_udp_packet_inner(
                         None
                     } else {
                         idx.get_by_hash(&hash_hex)
-                            .filter(|file| file.is_public_listable())
+                            .filter(|file| {
+                                file.is_public_listable() && !known_files.is_denied(&file_hash)
+                            })
                             .map(|file| (file.size, Vec::new()))
                             // A feed's list is served to anyone, unlisted.
                             .or_else(|| {
@@ -1029,13 +1046,7 @@ pub(super) async fn handle_udp_packet_inner(
         }
     }
     // last_kad_contact updated after successful decode, not here on raw receipt
-    let known_peer = match from.ip() {
-        std::net::IpAddr::V4(v4) => {
-            state.routing_table.has_contact_ip(v4)
-                || state.flood_protection.has_recent_ip(from.ip())
-        }
-        _ => state.flood_protection.has_recent_ip(from.ip()),
-    };
+    let known_peer = kad_flood_known_peer(&state.routing_table, &state.flood_protection, from.ip());
     let header = data.first().copied().unwrap_or(0);
     let opcode_hint = if header == 0xE4 || header == 0xE5 {
         data.get(1).copied().unwrap_or(0xFF)
@@ -1312,15 +1323,20 @@ pub(super) async fn handle_udp_packet_inner(
             // handshake / UDP-key (or legacy challenge) path can promote
             // them. Remaining contacts wait to be verified lazily.
             let mut hello_addrs: Vec<(SocketAddr, KadId, u8)> = Vec::new();
-            for (i, c) in contacts
-                .into_iter()
-                .filter(|c| c.udp_port != 0)
-                .enumerate()
-            {
+            for c in contacts.into_iter().filter(|c| c.udp_port != 0) {
+                // The same address policy as the KadRes path below. The table
+                // applies the IP filter on its own, but not the ban list, and
+                // the hello goes out whatever the table decides.
+                if state.ip_filter.is_blocked_readonly_for_kad(c.ip)
+                    || state.banned_ips.contains(&c.ip)
+                {
+                    debug!("BootstrapRes from {from}: skipping blocked contact {}", c.ip);
+                    continue;
+                }
                 let addr = SocketAddr::new(c.ip.into(), c.udp_port);
                 let id = c.id;
                 let ver = c.version;
-                if i < 8 {
+                if hello_addrs.len() < 8 {
                     hello_addrs.push((addr, id, ver));
                 }
                 state.routing_table.insert_if_new(c);
@@ -1540,7 +1556,11 @@ pub(super) async fn handle_udp_packet_inner(
                 tags: res_tags,
             };
             if let Ok(packet) = messages::encode_packet(&res) {
-                state.flood_protection.track_request(from, 0x19);
+                if valid_receiver_key {
+                    state.flood_protection.track_request(from, 0x19);
+                } else {
+                    state.flood_protection.track_unproven_reply(from, 0x19);
+                }
                 let _ = send_kad_response(
                     socket,
                     &packet,
@@ -2512,6 +2532,7 @@ pub(super) async fn handle_udp_packet_inner(
                     target,
                     &page,
                     packet_sender_udp_key,
+                    packet_valid_receiver_key,
                 )
                 .await;
             }
@@ -2540,6 +2561,7 @@ pub(super) async fn handle_udp_packet_inner(
                     target,
                     &page,
                     packet_sender_udp_key,
+                    packet_valid_receiver_key,
                 )
                 .await;
             }
@@ -2854,6 +2876,7 @@ pub(super) async fn handle_udp_packet_inner(
                     target,
                     &results,
                     packet_sender_udp_key,
+                    packet_valid_receiver_key,
                 )
                 .await;
             }
@@ -3464,6 +3487,55 @@ mod udp_reask_cache_tests {
             assert!(std::time::Instant::now() < deadline, "in-flight marker never cleared");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod flood_known_peer_tests {
+    use super::*;
+
+    /// What a forged HELLO_REQ leaves behind, an unverified contact and an
+    /// answer we sent, earns its address nothing; proof or a request of ours
+    /// does. The answer still counts as a NAT mapping we may have opened.
+    #[test]
+    fn a_forged_hello_does_not_make_its_source_a_known_peer() {
+        let now = chrono::Utc::now().timestamp();
+        let ip = Ipv4Addr::new(81, 2, 69, 7);
+        let from = SocketAddr::new(ip.into(), 4672);
+        let mapped = IpAddr::V6(ip.to_ipv6_mapped());
+        let id = KadId([0x11; 16]);
+        let mut routing = RoutingTable::new(KadId([0xFF; 16]), false);
+        let mut flood = FloodProtection::new();
+        assert!(routing.insert(KadContact {
+            id,
+            ip,
+            udp_port: 4672,
+            tcp_port: 4662,
+            version: KADEMLIA_VERSION,
+            last_seen: now,
+            verified: false,
+            contact_type: CONTACT_TYPE_OPEN,
+            udp_key: None,
+            kad_options: 0,
+            created_at: now,
+            expires_at: 0,
+            last_type_set: 0,
+            received_hello: true,
+        }));
+        flood.track_unproven_reply(from, 0x19);
+        assert!(!kad_flood_known_peer(&routing, &flood, from.ip()));
+        assert!(!kad_flood_known_peer(&routing, &flood, mapped));
+        assert!(flood.has_recent_ip(from.ip()), "the port-open inference still sees it");
+
+        assert!(routing.mark_verified_from(&id, ip));
+        assert!(kad_flood_known_peer(&routing, &flood, from.ip()));
+        assert!(kad_flood_known_peer(&routing, &flood, mapped));
+
+        routing.remove(&id);
+        assert!(!kad_flood_known_peer(&routing, &flood, from.ip()));
+        flood.track_request(from, 0x21);
+        assert!(kad_flood_known_peer(&routing, &flood, from.ip()));
+        assert!(kad_flood_known_peer(&routing, &flood, mapped));
     }
 }
 

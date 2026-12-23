@@ -3990,7 +3990,7 @@ pub(super) async fn maybe_publish_ember_sources(
         let mut candidates: Vec<EmberKeepCandidate> = Vec::new();
         for (i, f) in files.iter().enumerate() {
             if !is_ember_publishable(f)
-                || !kad_may_advertise_partial(known_files, &restricted, &f.hash)
+                || !kad_may_advertise_complete(f, known_files, &restricted)
             {
                 continue;
             }
@@ -4682,7 +4682,7 @@ pub(super) async fn maybe_publish_ember_keywords(
         let mut candidates: Vec<EmberKeepCandidate> = Vec::new();
         for (i, f) in files.iter().enumerate() {
             if !is_ember_publishable(f)
-                || !kad_may_advertise_partial(known_files, &restricted, &f.hash)
+                || !kad_may_advertise_complete(f, known_files, &restricted)
             {
                 continue;
             }

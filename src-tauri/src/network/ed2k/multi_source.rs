@@ -1311,12 +1311,47 @@ fn receive_deadline(
     data_loop_start: std::time::Instant,
     now: std::time::Instant,
 ) -> std::time::Instant {
-    let deadline = if got_any_data {
+    data_deadline(got_any_data, last_data_at, data_loop_start)
+        .max(now + std::time::Duration::from_secs(1))
+}
+
+/// [`receive_deadline`] without the second it always leaves for data that is
+/// already buffered.
+fn data_deadline(
+    got_any_data: bool,
+    last_data_at: std::time::Instant,
+    data_loop_start: std::time::Instant,
+) -> std::time::Instant {
+    if got_any_data {
         last_data_at + DOWNLOAD_TIMEOUT
     } else {
         data_loop_start + INITIAL_DATA_TIMEOUT
+    }
+}
+
+/// Whether the time for data is up with no further read owed: the deadline
+/// has passed and the last packet handled was not file data. Otherwise each
+/// such packet earned another second, and a peer sending nothing else held
+/// the slot for good.
+fn receive_time_is_up(
+    last_packet_was_data: bool,
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    !last_packet_was_data && now >= deadline
+}
+
+/// A packet carrying file data, packed or not.
+fn is_file_data(proto: u8, opcode: u8) -> bool {
+    use super::messages::{
+        OP_COMPRESSEDPART, OP_COMPRESSEDPART_I64, OP_EDONKEYHEADER, OP_EMULEPROT, OP_SENDINGPART,
+        OP_SENDINGPART_I64,
     };
-    deadline.max(now + std::time::Duration::from_secs(1))
+    matches!(
+        (proto, opcode),
+        (OP_EDONKEYHEADER, OP_SENDINGPART)
+            | (OP_EMULEPROT, OP_SENDINGPART_I64 | OP_COMPRESSEDPART | OP_COMPRESSEDPART_I64)
+    )
 }
 
 /// Whether a source on one of our dial slots should give it up for a fresh
@@ -6574,7 +6609,7 @@ async fn forward_progress(
 struct SharedAichPin {
     master: Arc<RwLock<Option<[u8; 20]>>>,
     expected: Option<[u8; 20]>,
-    votes: Arc<RwLock<HashMap<[u8; 20], HashSet<String>>>>,
+    votes: Arc<RwLock<super::transfer::AichVotes>>,
 }
 
 impl SharedAichPin {
@@ -6582,7 +6617,7 @@ impl SharedAichPin {
         Self {
             master: Arc::new(RwLock::new(trusted)),
             expected,
-            votes: Arc::new(RwLock::new(HashMap::new())),
+            votes: Arc::default(),
         }
     }
 }
@@ -9238,6 +9273,10 @@ async fn download_parts_from_source(
     // time. Held until it is answered here or in a later loop, the wait for
     // it times out, or this session ends.
     let mut hashset_request: Option<HashsetRequest> = None;
+    // Whether this peer still owes an answer to that request. Outlives the
+    // claim above, which a timed-out wait gives up while a late answer is
+    // still welcome; an answer nobody asked for is not read.
+    let mut hashset_answer_due = false;
     {
         let existing = shared_part_hashes.read().await;
         // A file of one part has its file hash as that part's MD4. eMule never
@@ -9275,6 +9314,7 @@ async fn download_parts_from_source(
                     .await?;
                 file_req_overhead.record_upload((6 + hashset_req.len()) as u64);
             }
+            hashset_answer_due = true;
             // Read up to 5 packets waiting for the hashset answer.
             // The peer may interleave SecIdent or other control packets.
             for _hs_attempt in 0..5u32 {
@@ -9300,6 +9340,7 @@ async fn download_parts_from_source(
                             _src_idx,
                         )
                         .await;
+                        hashset_answer_due = false;
                         drop(hashset_request.take());
                         break;
                     }
@@ -9736,22 +9777,27 @@ async fn download_parts_from_source(
                 set_queued_at_peer(false);
                 anyhow::bail!("peer does not have the file any more (FileNotFound while queued)");
             }
-            if take_hashset_answer(
-                proto,
-                opcode,
-                &payload,
-                file_hash,
-                file_size,
-                &shared_part_hashes,
-                &tracker,
-                &shared_aich_master,
-                &source.peer_ip,
-                &file_req_overhead,
-                _src_idx,
-            )
-            .await
-            {
-                drop(hashset_request.take());
+            if is_hashset_answer(proto, opcode) {
+                if std::mem::take(&mut hashset_answer_due) {
+                    take_hashset_answer(
+                        proto,
+                        opcode,
+                        &payload,
+                        file_hash,
+                        file_size,
+                        &shared_part_hashes,
+                        &tracker,
+                        &shared_aich_master,
+                        &source.peer_ip,
+                        &file_req_overhead,
+                        _src_idx,
+                    )
+                    .await;
+                    drop(hashset_request.take());
+                } else {
+                    file_req_overhead.record_download((6 + payload.len()) as u64);
+                    debug!("Ignoring a hashset source {_src_idx} was not asked for");
+                }
                 continue;
             }
             if is_source_answer(proto, opcode, &payload) {
@@ -10197,6 +10243,8 @@ async fn download_parts_from_source(
             // When the last data block of this part's requests arrived; the
             // receive deadline runs from it once there has been one.
             let mut last_data_at = std::time::Instant::now();
+            // Starts true: the first read always gets its grace.
+            let mut last_packet_was_data = true;
             // When a peer grants the upload slot but then sends no data, eMule
             // keeps the connection and re-issues its block requests
             // (SendBlockRequests) rather than abandoning the slot — the uploader
@@ -10408,6 +10456,14 @@ async fn download_parts_from_source(
                     read_ahead.pop_front()
                 {
                     Ok(Ok(packet))
+                } else if receive_time_is_up(
+                    last_packet_was_data,
+                    data_deadline(got_any_data, last_data_at, data_loop_start),
+                    std::time::Instant::now(),
+                ) {
+                    // Handled as silence is. Checked before the read, which
+                    // would win over a passed deadline with anything buffered.
+                    Err(())
                 } else {
                     let mut read_fut = std::pin::pin!(read_packet_marking_start_ms(
                         &mut *reader,
@@ -10618,6 +10674,7 @@ async fn download_parts_from_source(
                             debug!("Source {} ({}) data loop received packet BEFORE first data: proto=0x{:02X} op=0x{:02X} ({} bytes)",
                             _src_idx, addr, pkt.0, pkt.1, pkt.2.len());
                         }
+                        last_packet_was_data = is_file_data(pkt.0, pkt.1);
                         pkt
                     }
                     Ok(Err(e)) => {
@@ -11434,21 +11491,26 @@ async fn download_parts_from_source(
                         anyhow::bail!("peer put us back in queue at rank {} during transfer", rank);
                     }
                     (OP_EDONKEYHEADER, OP_HASHSETANSWER) | (OP_EMULEPROT, OP_HASHSETANSWER2) => {
-                        take_hashset_answer(
-                            proto,
-                            opcode,
-                            &payload,
-                            file_hash,
-                            file_size,
-                            &shared_part_hashes,
-                            &tracker,
-                            &shared_aich_master,
-                            &source.peer_ip,
-                            &file_req_overhead,
-                            _src_idx,
-                        )
-                        .await;
-                        drop(hashset_request.take());
+                        if std::mem::take(&mut hashset_answer_due) {
+                            take_hashset_answer(
+                                proto,
+                                opcode,
+                                &payload,
+                                file_hash,
+                                file_size,
+                                &shared_part_hashes,
+                                &tracker,
+                                &shared_aich_master,
+                                &source.peer_ip,
+                                &file_req_overhead,
+                                _src_idx,
+                            )
+                            .await;
+                            drop(hashset_request.take());
+                        } else {
+                            file_req_overhead.record_download((6 + payload.len()) as u64);
+                            debug!("Ignoring a hashset source {_src_idx} was not asked for");
+                        }
                     }
                     (OP_EDONKEYHEADER, OP_FILEREQANSNOFIL) => {
                         anyhow::bail!("peer does not have the file any more (FileNotFound during transfer)");
@@ -13491,6 +13553,14 @@ fn parse_sending_part_32(payload: &[u8]) -> std::io::Result<([u8; 16], u64, u64,
         ));
     }
     Ok((hash, start, end, &payload[24..]))
+}
+
+fn is_hashset_answer(proto: u8, opcode: u8) -> bool {
+    use super::messages::{OP_EDONKEYHEADER, OP_EMULEPROT, OP_HASHSETANSWER, OP_HASHSETANSWER2};
+    matches!(
+        (proto, opcode),
+        (OP_EDONKEYHEADER, OP_HASHSETANSWER) | (OP_EMULEPROT, OP_HASHSETANSWER2)
+    )
 }
 
 /// Install an `OP_HASHSETANSWER` / `OP_HASHSETANSWER2` for this file once it
@@ -15786,6 +15856,32 @@ mod session_policy_tests {
             late + Duration::from_secs(1),
             "never in the past"
         );
+    }
+
+    #[test]
+    fn packets_that_are_not_data_earn_no_time_past_the_deadline() {
+        let start = Instant::now();
+        let data_at = start + Duration::from_secs(30);
+        let deadline = data_deadline(true, data_at, start);
+        assert_eq!(deadline, data_at + DOWNLOAD_TIMEOUT);
+        assert_eq!(data_deadline(false, data_at, start), start + INITIAL_DATA_TIMEOUT);
+
+        let before = deadline - Duration::from_secs(1);
+        assert!(!receive_time_is_up(false, deadline, before), "time left");
+        assert!(receive_time_is_up(false, deadline, deadline));
+        assert!(!receive_time_is_up(true, deadline, deadline), "more data may be buffered");
+    }
+
+    #[test]
+    fn only_part_packets_count_as_file_data() {
+        use crate::network::ed2k::messages::*;
+        assert!(is_file_data(OP_EDONKEYHEADER, OP_SENDINGPART));
+        assert!(is_file_data(OP_EMULEPROT, OP_SENDINGPART_I64));
+        assert!(is_file_data(OP_EMULEPROT, OP_COMPRESSEDPART));
+        assert!(is_file_data(OP_EMULEPROT, OP_COMPRESSEDPART_I64));
+        assert!(!is_file_data(OP_EMULEPROT, OP_SENDINGPART), "the protocol byte counts");
+        assert!(!is_file_data(OP_EMULEPROT, OP_FILEDESC));
+        assert!(!is_file_data(OP_EMULEPROT, OP_HASHSETANSWER2));
     }
 
     #[test]

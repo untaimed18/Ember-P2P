@@ -50,8 +50,235 @@ const SEARCH_BURST_PER_REQUEST: u32 = SEARCH_RES_BUDGET_PER_REQUEST;
 const MAX_IP_ENTRIES: usize = 10_000;
 const MAX_OPCODE_ENTRIES: usize = 50_000;
 
+/// Requests of our own awaiting an answer, by (peer, opcode), and the peers
+/// they went to. Both live for `TRACKER_EXPIRY_SECS` and are filled only by
+/// what we chose to send, so these sit far above a busy publish cycle.
+const MAX_TRACKED_REQUESTS: usize = 20_000;
+const MAX_RECENT_IPS: usize = 20_000;
+/// The same for what we send a source that has not proven its address (see
+/// [`FloodProtection::track_unproven_reply`]). Spoofing fills these, so they
+/// are tables of their own: a flood pushes out only its own kind. The oldest
+/// goes first, and an honest peer answers within a round trip, so even
+/// thousands of forged HELLOs a second leave its entry in place long enough.
+const MAX_UNPROVEN_REPLIES: usize = 8_192;
+const MAX_REPLIED_IPS: usize = 16_384;
+
 /// How many keys one eviction attempt inspects before giving up.
 const EVICTION_PROBES: usize = 8;
+
+/// A token bucket on the monotonic clock: `per_sec` a second, at most
+/// `capacity` held.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RefillBucket {
+    tokens: f64,
+    capacity: f64,
+    per_sec: f64,
+    refilled_at: Instant,
+}
+
+impl RefillBucket {
+    pub(super) fn full(capacity: f64, per_sec: f64, now: Instant) -> Self {
+        RefillBucket {
+            tokens: capacity,
+            capacity,
+            per_sec,
+            refilled_at: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let earned = now.saturating_duration_since(self.refilled_at).as_secs_f64() * self.per_sec;
+        self.tokens = (self.tokens + earned).min(self.capacity);
+        // Never backwards, or the same stretch of time would be earned twice.
+        self.refilled_at = self.refilled_at.max(now);
+    }
+
+    pub(super) fn has(&mut self, amount: f64, now: Instant) -> bool {
+        self.refill(now);
+        self.tokens >= amount
+    }
+
+    /// Spend `amount` if it is there; spends nothing otherwise.
+    pub(super) fn try_take(&mut self, amount: f64, now: Instant) -> bool {
+        if !self.has(amount, now) {
+            return false;
+        }
+        self.tokens -= amount;
+        true
+    }
+
+    /// Earn what `by` would have, without waiting for it.
+    #[cfg(test)]
+    pub(super) fn advance_for_test(&mut self, by: Duration) {
+        self.tokens = (self.tokens + by.as_secs_f64() * self.per_sec).min(self.capacity);
+    }
+}
+
+/// What vouches for the source address of a search request, weakest first.
+///
+/// A UDP source address is whatever the sender wrote down, and one small
+/// Search*Req draws up to 300 results, so how much we send back depends on it.
+/// The UDP key a packet *carries* is no evidence: the sender picks it, for us
+/// to echo. The key that is evidence is our own coming back, since it is
+/// derived from a secret of ours and the address, and is only ever sent there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchRequester {
+    /// Nothing does.
+    Unproven,
+    /// A live contact at this address answered a challenge or echoed our key
+    /// before, but this packet did not, so it may still be forged in its name.
+    VerifiedContact,
+    /// This packet echoed the key we gave out at this address.
+    Keyed,
+}
+
+impl SearchRequester {
+    /// Datagrams one request may draw.
+    ///
+    /// An ordinary page is about 18 and a keyword page with long tags up to 60,
+    /// so a proven requester is held only by the byte budgets. An unproven one
+    /// gets the first four, some 80 results: stock eMule often searches a node
+    /// it has just learned of with no key to echo, and asks several nodes, so
+    /// a short answer from each still serves it.
+    pub fn max_datagrams(self) -> usize {
+        match self {
+            SearchRequester::Unproven => 4,
+            SearchRequester::VerifiedContact | SearchRequester::Keyed => usize::MAX,
+        }
+    }
+
+    /// Reply bytes one address may draw: the burst, and what refills it a
+    /// second. Proven, three of the largest pages (60 full datagrams, 85 KB)
+    /// at once and an ordinary one (25 KB) every second and a half after.
+    /// Unproven, two capped answers at once and one every six seconds.
+    fn per_ip_budget(self) -> (f64, f64) {
+        match self {
+            SearchRequester::Unproven => (12.0 * 1024.0, 1024.0),
+            SearchRequester::VerifiedContact | SearchRequester::Keyed => {
+                (256.0 * 1024.0, 16.0 * 1024.0)
+            }
+        }
+    }
+
+    /// The same across every address. A class has its own, so forged requests
+    /// spend nothing that a better-proven requester draws on.
+    fn global_budget(self) -> (f64, f64) {
+        match self {
+            SearchRequester::Unproven => (512.0 * 1024.0, 64.0 * 1024.0),
+            SearchRequester::VerifiedContact => (1024.0 * 1024.0, 128.0 * 1024.0),
+            SearchRequester::Keyed => (2048.0 * 1024.0, 256.0 * 1024.0),
+        }
+    }
+}
+
+/// Bytes of search answers we may still send, per address and in total.
+struct SearchReplyBudgets {
+    per_ip: HashMap<(IpAddr, SearchRequester), RefillBucket>,
+    order: VecDeque<(IpAddr, SearchRequester)>,
+    unproven: RefillBucket,
+    verified_contact: RefillBucket,
+    keyed: RefillBucket,
+}
+
+impl SearchReplyBudgets {
+    fn new(now: Instant) -> Self {
+        let global = |requester: SearchRequester| {
+            let (burst, per_sec) = requester.global_budget();
+            RefillBucket::full(burst, per_sec, now)
+        };
+        SearchReplyBudgets {
+            per_ip: HashMap::new(),
+            order: VecDeque::new(),
+            unproven: global(SearchRequester::Unproven),
+            verified_contact: global(SearchRequester::VerifiedContact),
+            keyed: global(SearchRequester::Keyed),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, requester: SearchRequester, bytes: usize, now: Instant) -> bool {
+        let bytes = bytes as f64;
+        let global = match requester {
+            SearchRequester::Unproven => &mut self.unproven,
+            SearchRequester::VerifiedContact => &mut self.verified_contact,
+            SearchRequester::Keyed => &mut self.keyed,
+        };
+        // Asked before an address is given a slot, so the total also bounds
+        // how fast spoofed addresses can fill the table.
+        if !global.has(bytes, now) {
+            return false;
+        }
+        let key = (ip, requester);
+        let (burst, per_sec) = requester.per_ip_budget();
+        // A bucket that has refilled is the same as no bucket.
+        let has_slot = self.per_ip.contains_key(&key)
+            || self.per_ip.len() < MAX_IP_ENTRIES
+            || evict_idle(&mut self.per_ip, &mut self.order, |bucket| {
+                let mut probe = *bucket;
+                probe.has(bucket.capacity, now)
+            });
+        if !has_slot {
+            // A proven requester is still held by the total.
+            return requester != SearchRequester::Unproven && global.try_take(bytes, now);
+        }
+        let order = &mut self.order;
+        let bucket = self.per_ip.entry(key).or_insert_with(|| {
+            order.push_back(key);
+            RefillBucket::full(burst, per_sec, now)
+        });
+        bucket.try_take(bytes, now) && global.try_take(bytes, now)
+    }
+
+    fn cleanup(&mut self, now: Instant) {
+        self.per_ip
+            .retain(|_, bucket| !bucket.has(bucket.capacity, now));
+        let per_ip = &self.per_ip;
+        self.order.retain(|key| per_ip.contains_key(key));
+    }
+}
+
+/// Make room in `map` for one more key at `cap`, removing the longest untouched
+/// entry `order` can find in a bounded number of steps and returning its key.
+///
+/// `order` holds a row per insertion with the time it was made. A row whose
+/// entry has been refreshed since goes to the back, up to `EVICTION_PROBES`
+/// times; one whose entry is gone is dropped. `cleanup()` rebuilds the queue.
+fn evict_oldest_at_cap<K, V>(
+    map: &mut HashMap<K, V>,
+    order: &mut VecDeque<(K, Instant)>,
+    cap: usize,
+    touched: impl Fn(&V) -> Instant,
+) -> Option<K>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    if map.len() < cap {
+        return None;
+    }
+    let mut refreshed = 0;
+    while let Some((key, queued)) = order.pop_front() {
+        let Some(at) = map.get(&key).map(&touched) else {
+            continue;
+        };
+        if at != queued && refreshed < EVICTION_PROBES {
+            refreshed += 1;
+            order.push_back((key, at));
+            continue;
+        }
+        map.remove(&key);
+        return Some(key);
+    }
+    None
+}
+
+/// The eviction order for exactly what `map` holds, oldest first.
+fn rebuilt_order<K: Copy, V>(
+    map: &HashMap<K, V>,
+    touched: impl Fn(&V) -> Instant,
+) -> VecDeque<(K, Instant)> {
+    let mut rows: Vec<(K, Instant)> = map.iter().map(|(key, value)| (*key, touched(value))).collect();
+    rows.sort_by_key(|(_, at)| *at);
+    rows.into()
+}
 
 /// Bounded-work eviction for the fixed-capacity counter tables.
 ///
@@ -246,6 +473,19 @@ pub struct FloodProtection {
     request_times: HashMap<(IpAddr, u8), Instant>,
     outgoing_counters: HashMap<IpAddr, (u32, Instant)>,
     recent_ips: HashMap<IpAddr, Instant>,
+    /// Eviction order for `request_times` and `recent_ips`; see
+    /// `evict_oldest_at_cap`.
+    request_order: VecDeque<((IpAddr, u8), Instant)>,
+    recent_order: VecDeque<(IpAddr, Instant)>,
+    /// What we sent sources that have not proven their address, as (count,
+    /// last sent), and the addresses it went to. See
+    /// [`Self::track_unproven_reply`].
+    unproven_replies: HashMap<(IpAddr, u8), (u32, Instant)>,
+    unproven_order: VecDeque<((IpAddr, u8), Instant)>,
+    replied_ips: HashMap<IpAddr, Instant>,
+    replied_order: VecDeque<(IpAddr, Instant)>,
+    /// See [`SearchRequester`].
+    search_replies: SearchReplyBudgets,
     /// K21: per-IP compressed-packet counter within a 1-second window so
     /// we can decline to decompress over-quota traffic. Tracks
     /// (packet_count, compressed_wire_bytes, window_start).
@@ -317,6 +557,12 @@ fn over_per_ip_budget(
     }
 }
 
+/// Whether `sent` has `ip` inside `TRACKER_EXPIRY_SECS`.
+fn sent_recently(sent: &HashMap<IpAddr, Instant>, ip: IpAddr) -> bool {
+    sent.get(&ip)
+        .is_some_and(|at| Instant::now().saturating_duration_since(*at).as_secs() < TRACKER_EXPIRY_SECS)
+}
+
 impl FloodProtection {
     pub fn new() -> Self {
         FloodProtection {
@@ -329,6 +575,13 @@ impl FloodProtection {
             request_times: HashMap::new(),
             outgoing_counters: HashMap::new(),
             recent_ips: HashMap::new(),
+            request_order: VecDeque::new(),
+            recent_order: VecDeque::new(),
+            unproven_replies: HashMap::new(),
+            unproven_order: VecDeque::new(),
+            replied_ips: HashMap::new(),
+            replied_order: VecDeque::new(),
+            search_replies: SearchReplyBudgets::new(Instant::now()),
             compressed_counters: HashMap::new(),
             global_compressed: (0, 0, Instant::now()),
             ip_order: VecDeque::new(),
@@ -366,13 +619,19 @@ impl FloodProtection {
         )
     }
 
-    /// True when we have a prior relationship with `ip`: it is in our routing
-    /// table, or we sent it a request inside `TRACKER_EXPIRY_SECS` and it may
-    /// well be answering us. Used to decide who may degrade onto the shared
+    /// True when we have a prior relationship with `ip`: the caller vouches for
+    /// it (`known_peer`, a contact that proved its address), or we sent it a
+    /// request inside `TRACKER_EXPIRY_SECS` and it may well be answering us. Used to decide who may degrade onto the shared
     /// fallback counters when a table is saturated — a spoofed source has
     /// neither property, so a flood cannot admit itself this way.
     fn has_relationship(&self, ip: IpAddr, known_peer: bool) -> bool {
-        known_peer || self.has_recent_ip(ip)
+        known_peer || self.has_recent_request(ip)
+    }
+
+    /// Whether a search answer datagram of `bytes` may go to `ip` now, and
+    /// charges it to the budgets of `requester` if so.
+    pub fn allow_search_reply(&mut self, ip: IpAddr, requester: SearchRequester, bytes: usize) -> bool {
+        self.search_replies.allow(ip, requester, bytes, Instant::now())
     }
 
     /// K21: returns true when `ip` has exceeded its compressed-packet
@@ -678,6 +937,17 @@ impl FloodProtection {
     pub fn track_request(&mut self, addr: SocketAddr, opcode: u8) {
         let now = Instant::now();
         let key = (addr.ip(), opcode);
+        if !self.request_times.contains_key(&key) {
+            if let Some(oldest) = evict_oldest_at_cap(
+                &mut self.request_times,
+                &mut self.request_order,
+                MAX_TRACKED_REQUESTS,
+                |at| *at,
+            ) {
+                self.forget_request(&oldest);
+            }
+            self.request_order.push_back((key, now));
+        }
         let count = self.outgoing_requests.entry(key).or_insert(0);
         *count = count.saturating_add(1);
         if matches!(opcode, 0x33..=0x35) {
@@ -708,23 +978,86 @@ impl FloodProtection {
         // subsequent send bumps all three keys' timestamps by
         // similar amounts.
         self.request_times.insert(key, now);
-        self.recent_ips.insert(addr.ip(), now);
+        let ip = addr.ip();
+        if !self.recent_ips.contains_key(&ip) {
+            evict_oldest_at_cap(
+                &mut self.recent_ips,
+                &mut self.recent_order,
+                MAX_RECENT_IPS,
+                |at| *at,
+            );
+            self.recent_order.push_back((ip, now));
+        }
+        self.recent_ips.insert(ip, now);
+    }
+
+    /// [`Self::track_request`] for what we send back to a source that has not
+    /// proven its address: the HELLO_RES to an unverified HELLO_REQ, and the
+    /// challenge after it.
+    ///
+    /// The answer still validates, but the peer does not become one we have a
+    /// relationship with. We sent only because a packet named that address, and
+    /// a forged one could otherwise buy it the known-peer limits, and fill the
+    /// tables that hold our own requests.
+    pub fn track_unproven_reply(&mut self, addr: SocketAddr, opcode: u8) {
+        let now = Instant::now();
+        let key = (addr.ip(), opcode);
+        if !self.unproven_replies.contains_key(&key) {
+            evict_oldest_at_cap(
+                &mut self.unproven_replies,
+                &mut self.unproven_order,
+                MAX_UNPROVEN_REPLIES,
+                |(_, at)| *at,
+            );
+            self.unproven_order.push_back((key, now));
+        }
+        let entry = self.unproven_replies.entry(key).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+        let ip = addr.ip();
+        if !self.replied_ips.contains_key(&ip) {
+            evict_oldest_at_cap(
+                &mut self.replied_ips,
+                &mut self.replied_order,
+                MAX_REPLIED_IPS,
+                |at| *at,
+            );
+            self.replied_order.push_back((ip, now));
+        }
+        self.replied_ips.insert(ip, now);
+    }
+
+    /// Drop everything kept for one tracked request.
+    fn forget_request(&mut self, key: &(IpAddr, u8)) {
+        self.outgoing_requests.remove(key);
+        self.request_times.remove(key);
+        // Only a search holds a burst allowance, and it is no use without one.
+        if self.search_response_budgets.remove(key).is_some() && !self.awaiting_search_results(key.0)
+        {
+            self.search_bursts.remove(&key.0);
+        }
     }
 
     /// Helper: decrement the counter for `key` and return whether an
     /// entry was consumed. The entry is removed entirely (along with
-    /// `request_times`) when the count reaches zero.
+    /// `request_times`) when the count reaches zero. A request of our own is
+    /// matched before a reply sent to an unproven source.
     fn consume_outgoing(&mut self, key: &(IpAddr, u8)) -> bool {
         if let Some(count) = self.outgoing_requests.get_mut(key) {
             if *count > 0 {
                 *count -= 1;
                 if *count == 0 {
-                    self.outgoing_requests.remove(key);
-                    self.search_response_budgets.remove(key);
-                    self.request_times.remove(key);
+                    self.forget_request(key);
                 }
                 return true;
             }
+        }
+        if let Some((count, _)) = self.unproven_replies.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.unproven_replies.remove(key);
+            }
+            return true;
         }
         false
     }
@@ -759,9 +1092,7 @@ impl FloodProtection {
                         if *budget > 0 {
                             *budget -= 1;
                             if *budget == 0 {
-                                self.search_response_budgets.remove(&key);
-                                self.outgoing_requests.remove(&key);
-                                self.request_times.remove(&key);
+                                self.forget_request(&key);
                             }
                             return true;
                         }
@@ -847,13 +1178,17 @@ impl FloodProtection {
         true
     }
 
-    /// O(1) check if we've communicated with this IP recently.
+    /// O(1) check if we've sent this IP a tracked packet recently, whoever
+    /// prompted it: whether a NAT mapping of ours toward it may be open. For
+    /// whether the peer has earned anything, see [`Self::has_recent_request`].
     pub fn has_recent_ip(&self, ip: IpAddr) -> bool {
-        if let Some(last) = self.recent_ips.get(&ip) {
-            Instant::now().saturating_duration_since(*last).as_secs() < TRACKER_EXPIRY_SECS
-        } else {
-            false
-        }
+        self.has_recent_request(ip) || sent_recently(&self.replied_ips, ip)
+    }
+
+    /// O(1) check if we recently sent this IP something of our own choosing,
+    /// which a spoofed packet cannot make us do.
+    pub fn has_recent_request(&self, ip: IpAddr) -> bool {
+        sent_recently(&self.recent_ips, ip)
     }
 
     /// Clean up stale tracking entries.
@@ -882,10 +1217,13 @@ impl FloodProtection {
             .map(|(key, _)| *key)
             .collect();
         for key in stale {
-            self.outgoing_requests.remove(&key);
-            self.search_response_budgets.remove(&key);
-            self.request_times.remove(&key);
+            self.forget_request(&key);
         }
+        self.request_order = rebuilt_order(&self.request_times, |at| *at);
+        self.unproven_replies.retain(|_, (_, last)| {
+            now.saturating_duration_since(*last).as_secs() <= TRACKER_EXPIRY_SECS
+        });
+        self.unproven_order = rebuilt_order(&self.unproven_replies, |(_, at)| *at);
         self.search_bursts.retain(|ip, _| {
             [0x33u8, 0x34, 0x35]
                 .iter()
@@ -894,6 +1232,11 @@ impl FloodProtection {
 
         self.recent_ips
             .retain(|_, last| now.saturating_duration_since(*last).as_secs() < TRACKER_EXPIRY_SECS);
+        self.recent_order = rebuilt_order(&self.recent_ips, |at| *at);
+        self.replied_ips
+            .retain(|_, last| now.saturating_duration_since(*last).as_secs() < TRACKER_EXPIRY_SECS);
+        self.replied_order = rebuilt_order(&self.replied_ips, |at| *at);
+        self.search_replies.cleanup(now);
         // K21: compressed-packet budget table follows the same 60s cleanup.
         self.compressed_counters
             .retain(|_, (_, _, last)| now.saturating_duration_since(*last).as_secs() < 60);
@@ -1386,6 +1729,111 @@ mod kad_protection_tests {
             fp.validate_response(reply_from, 0x4B),
             "reply from a different source port on the same IP must still validate"
         );
+    }
+
+    /// Answering a HELLO_REQ we cannot vouch for must not make its source a
+    /// known peer, yet the HELLO_RES_ACK it asks for still has to validate.
+    #[test]
+    fn a_reply_to_an_unproven_source_validates_its_answer_without_a_relationship() {
+        let mut fp = FloodProtection::new();
+        let addr: SocketAddr = "203.0.113.50:4672".parse().unwrap();
+        fp.track_unproven_reply(addr, 0x19);
+        assert!(!fp.has_recent_request(addr.ip()));
+        assert!(!fp.has_relationship(addr.ip(), false));
+        assert!(fp.has_recent_ip(addr.ip()), "we did open a NAT mapping toward it");
+        assert!(fp.validate_response(addr, 0x22));
+        assert!(!fp.validate_response(addr, 0x22), "one reply buys one answer");
+
+        fp.track_request(addr, 0x11);
+        assert!(fp.has_recent_request(addr.ip()));
+    }
+
+    /// A HELLO_REQ flood from spoofed sources fills only its own tables: a
+    /// request of ours sent before it still has its answer accepted.
+    #[test]
+    fn unproven_replies_are_capped_and_never_evict_our_requests() {
+        let mut fp = FloodProtection::new();
+        let ours: SocketAddr = "203.0.113.51:4672".parse().unwrap();
+        fp.track_request(ours, 0x21);
+        for i in 0..MAX_REPLIED_IPS + 100 {
+            fp.track_unproven_reply(SocketAddr::new(filler_ip(i), 4672), 0x19);
+        }
+        assert_eq!(fp.unproven_replies.len(), MAX_UNPROVEN_REPLIES);
+        assert_eq!(fp.replied_ips.len(), MAX_REPLIED_IPS);
+        let newest = SocketAddr::new(filler_ip(MAX_REPLIED_IPS + 99), 4672);
+        assert!(fp.validate_response(newest, 0x22), "the oldest goes first");
+        assert!(fp.has_recent_request(ours.ip()));
+        assert!(fp.validate_response(ours, 0x29));
+    }
+
+    /// Our own requests are capped too. The longest unused goes, with all that
+    /// is kept for it, and one we have since repeated is kept.
+    #[test]
+    fn tracked_requests_are_capped_and_a_repeated_one_is_kept() {
+        let mut fp = FloodProtection::new();
+        let repeated = SocketAddr::new(filler_ip(0), 4672);
+        let stale = SocketAddr::new(filler_ip(1), 4672);
+        fp.track_request(repeated, 0x33);
+        fp.track_request(stale, 0x33);
+        // The clock may be coarse, and a repeat has to be later to count.
+        std::thread::sleep(Duration::from_millis(30));
+        fp.track_request(repeated, 0x33);
+        for i in 2..MAX_TRACKED_REQUESTS + 1 {
+            fp.track_request(SocketAddr::new(filler_ip(i), 4672), 0x33);
+        }
+        assert_eq!(fp.request_times.len(), MAX_TRACKED_REQUESTS);
+        assert_eq!(fp.outgoing_requests.len(), MAX_TRACKED_REQUESTS);
+        assert_eq!(fp.search_response_budgets.len(), MAX_TRACKED_REQUESTS);
+        assert_eq!(fp.search_bursts.len(), MAX_TRACKED_REQUESTS);
+        assert!(fp.recent_ips.len() <= MAX_RECENT_IPS);
+        assert!(!fp.validate_response(stale, 0x3B));
+        assert!(fp.validate_response(repeated, 0x3B));
+        fp.cleanup();
+        assert_eq!(fp.request_order.len(), fp.request_times.len());
+    }
+
+    /// The largest page passes for a requester that proved its address, and a
+    /// next one after it; an unproven one runs out within two short answers.
+    #[test]
+    fn search_reply_budgets_fit_a_page_and_hold_an_unproven_source() {
+        let now = Instant::now();
+        let mut budgets = SearchReplyBudgets::new(now);
+        let ip = filler_ip(7);
+        let sent = |budgets: &mut SearchReplyBudgets, requester, at| {
+            (0..1000)
+                .take_while(|_| budgets.allow(ip, requester, 1420, at))
+                .count()
+        };
+        let unproven = sent(&mut budgets, SearchRequester::Unproven, now);
+        assert!(unproven >= SearchRequester::Unproven.max_datagrams());
+        assert!(unproven <= 2 * SearchRequester::Unproven.max_datagrams());
+        for requester in [SearchRequester::VerifiedContact, SearchRequester::Keyed] {
+            let burst = sent(&mut budgets, requester, now);
+            assert!(burst >= 2 * 60, "forged requests spent none of it: {burst}");
+            assert!(burst < 200, "but it is bounded: {burst}");
+        }
+        let later = now + Duration::from_secs(2);
+        assert!(
+            sent(&mut budgets, SearchRequester::Keyed, later) >= 18,
+            "and refills by an ordinary page"
+        );
+    }
+
+    /// Many forged sources share one total, which leaves the proven ones theirs.
+    #[test]
+    fn search_replies_to_unproven_sources_are_bounded_in_total() {
+        let now = Instant::now();
+        let mut budgets = SearchReplyBudgets::new(now);
+        let sent = (0..5_000)
+            .filter(|i| budgets.allow(filler_ip(*i), SearchRequester::Unproven, 1420, now))
+            .count();
+        let (burst, _) = SearchRequester::Unproven.global_budget();
+        assert_eq!(sent, (burst / 1420.0) as usize);
+        assert_eq!(budgets.per_ip.len(), sent, "a refused source takes no slot");
+        assert!(budgets.allow(filler_ip(1), SearchRequester::Keyed, 1420, now));
+
+        budgets.cleanup(now + Duration::from_secs(3600));
+        assert!(budgets.per_ip.is_empty() && budgets.order.is_empty());
     }
 
     /// SearchRes is legitimately multi-packet per one Search* request, but the

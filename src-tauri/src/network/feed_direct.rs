@@ -619,6 +619,41 @@ pub fn set_serve_checks(checks: ServeChecks) {
     *serve_checks().write() = Some(Arc::new(checks));
 }
 
+/// Whether `ed2k` is not everyone's to have, whatever its Library row says:
+/// friends-only, unshared, or not yet settled as either.
+fn withheld(snapshot: &crate::network::ed2k::upload::SharedFriendsOnlyHashes, ed2k: &[u8; 16]) -> bool {
+    use crate::network::ed2k::upload::{friends_only_snapshot_contains, unshared_snapshot_contains};
+    friends_only_snapshot_contains(snapshot, ed2k) || unshared_snapshot_contains(snapshot, ed2k)
+}
+
+/// What a feed's list may name, by the snapshot its files are served by.
+pub struct PublishGate {
+    snapshot: crate::network::ed2k::upload::SharedFriendsOnlyHashes,
+}
+
+impl PublishGate {
+    fn over(snapshot: &crate::network::ed2k::upload::SharedFriendsOnlyHashes) -> Option<Self> {
+        use crate::network::ed2k::upload::{friends_only_snapshot_ready, unshared_snapshot_is_settled};
+        // Not while every file counts as unshared for want of an answer: a
+        // publish drops for good what it may not name.
+        (friends_only_snapshot_ready(snapshot) && unshared_snapshot_is_settled(snapshot))
+            .then(|| Self { snapshot: snapshot.clone() })
+    }
+
+    /// Whether the file of this eD2K hash, in hex, has to stay off a list.
+    pub fn withholds(&self, ed2k: &str) -> bool {
+        let mut hash = [0u8; 16];
+        hex::decode_to_slice(ed2k, &mut hash).is_err() || withheld(&self.snapshot, &hash)
+    }
+}
+
+/// The gate to publish by, or `None` while it cannot be told which files are
+/// restricted: the network has not started, or not read known.met.
+pub fn publish_gate() -> Option<PublishGate> {
+    let checks = serve_checks().read().clone()?;
+    PublishGate::over(&checks.friends_only)
+}
+
 /// A follower's request for `xfer_id`: the file, if it is one of ours a feed
 /// lists that may be streamed now. Still shared with everyone by the Library
 /// when the Library can be read without waiting (it was when the table was
@@ -628,7 +663,7 @@ pub fn set_serve_checks(checks: ServeChecks) {
 /// and unknown for a file not ours to stream. A feed's list is served as it
 /// is kept; with `lists_only`, as over the server relay, nothing else is.
 pub fn served(xfer_id: &[u8; 16], lists_only: bool) -> Result<super::ember::attach_stream::FeedGrant, AttachStreamStatus> {
-    use crate::network::ed2k::upload::{friends_only_snapshot_contains, friends_only_snapshot_ready};
+    use crate::network::ed2k::upload::friends_only_snapshot_ready;
     let file = served_file(xfer_id).ok_or(AttachStreamStatus::Unknown)?;
     if let Some(folder) = &file.list_folder {
         return Ok(super::ember::attach_stream::FeedGrant {
@@ -646,7 +681,7 @@ pub fn served(xfer_id: &[u8; 16], lists_only: bool) -> Result<super::ember::atta
     if !friends_only_snapshot_ready(&checks.friends_only) {
         return Err(AttachStreamStatus::Busy);
     }
-    if friends_only_snapshot_contains(&checks.friends_only, &file.ed2k) {
+    if withheld(&checks.friends_only, &file.ed2k) {
         return Err(AttachStreamStatus::Unknown);
     }
     if let Ok(index) = checks.local_index.try_read() {
@@ -886,6 +921,27 @@ mod tests {
         let found = vec![source([1; 16], [8, 8, 8, 8], 0, Some(4672))];
         assert_eq!(take_lookup([0x36; 16], found, None).len(), 1);
         assert_eq!(poll("feed-direct-never", 0, true, Instant::now()), Poll::Gone);
+    }
+
+    #[test]
+    fn a_list_names_no_withheld_or_unshared_file_and_none_before_the_catalog_is_read() {
+        use crate::network::ed2k::upload::{
+            replace_friends_only_hashes, replace_unshared_hashes, set_friends_only_snapshot_ready,
+            SharedFriendsOnlyHashes,
+        };
+        let snapshot: SharedFriendsOnlyHashes = Arc::new(std::sync::RwLock::new(Default::default()));
+        assert!(PublishGate::over(&snapshot).is_none());
+        set_friends_only_snapshot_ready(&snapshot, true);
+        let gate = PublishGate::over(&snapshot).expect("ready");
+        let (restricted, unshared, public) = ([0x61; 16], [0x62; 16], [0x63; 16]);
+        replace_friends_only_hashes(&snapshot, [restricted]);
+        replace_unshared_hashes(&snapshot, crate::storage::share_intent::DeniedHashes::of(&[unshared]));
+        assert!(gate.withholds(&hex::encode(restricted)));
+        assert!(gate.withholds(&hex::encode(unshared)));
+        assert!(!gate.withholds(&hex::encode(public)));
+        assert!(gate.withholds("not a hash"));
+        replace_unshared_hashes(&snapshot, crate::storage::share_intent::DeniedHashes::everything());
+        assert!(PublishGate::over(&snapshot).is_none(), "which files are unshared is not known");
     }
 
     #[test]

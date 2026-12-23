@@ -751,8 +751,9 @@ pub async fn set_feed_items(
         .collect();
     let mut saved = SavedFeedItems::default();
     let out = {
+        let withheld = withheld_from_edits();
         let index = state.local_index.read().await;
-        library_items(&index, items, &held, &mut saved.dropped)
+        library_items(&index, &withheld, items, &held, &mut saved.dropped)
     };
     if !saved.dropped.is_empty() && crate::commands::sharing::startup_library_loading() {
         return Err(library_loading());
@@ -789,6 +790,7 @@ fn with_added(mut out: Vec<FeedItem>, held: &HashMap<String, String>, now: Vec<F
 /// repeat of an earlier input is skipped.
 fn library_items(
     index: &crate::search::index::LocalIndex,
+    withheld: &impl Fn(&str) -> bool,
     inputs: impl IntoIterator<Item = FeedItemInput>,
     held: &HashMap<String, String>,
     dropped: &mut Vec<String>,
@@ -799,7 +801,7 @@ fn library_items(
         if !seen.insert(input.ed2k.trim().to_ascii_lowercase()) {
             continue;
         }
-        match library_item(index, input, held) {
+        match library_item(index, withheld, input, held) {
             Ok(item) => out.push(item),
             Err(name) => dropped.push(name),
         }
@@ -811,11 +813,14 @@ fn library_items(
 /// reported dropped by.
 fn library_item(
     index: &crate::search::index::LocalIndex,
+    withheld: &impl Fn(&str) -> bool,
     input: FeedItemInput,
     held: &HashMap<String, String>,
 ) -> Result<FeedItem, String> {
     let ed2k = input.ed2k.trim().to_ascii_lowercase();
-    let shared = index.get_by_hash(&ed2k).filter(|file| file.is_public_listable() && file.ember_file_hash.len() == 64);
+    let shared = index
+        .get_by_hash(&ed2k)
+        .filter(|file| file.is_public_listable() && file.ember_file_hash.len() == 64 && !withheld(&ed2k));
     let Some(file) = shared else {
         let name = index.get_by_hash(&ed2k).map(|file| file.name.clone()).or_else(|| held.get(&ed2k).cloned());
         return Err(name.unwrap_or(ed2k));
@@ -858,6 +863,7 @@ pub async fn add_feed_items(
     // Before the edit lock: a library scan can hold the index a while, and
     // every Save and Publish waits on that lock.
     let (found, loading) = {
+        let withheld = withheld_from_edits();
         let index = state.local_index.read().await;
         let mut seen = std::collections::HashSet::new();
         let found: Vec<(String, Result<FeedItem, String>)> = ed2ks
@@ -865,7 +871,7 @@ pub async fn add_feed_items(
             .map(|ed2k| ed2k.trim().to_ascii_lowercase())
             .filter(|ed2k| seen.insert(ed2k.clone()))
             .map(|ed2k| {
-                let item = library_item(&index, FeedItemInput { ed2k: ed2k.clone(), note: String::new() }, &HashMap::new());
+                let item = library_item(&index, &withheld, FeedItemInput { ed2k: ed2k.clone(), note: String::new() }, &HashMap::new());
                 (ed2k, item)
             })
             .collect();
@@ -926,13 +932,46 @@ fn library_loading() -> String {
     )
 }
 
-/// Whether `item` is still a file the user shares with everyone, as it was
-/// when added: one since made friends-only, or gone, must not be published.
-fn still_public(index: &crate::search::index::LocalIndex, item: &FeedItem) -> bool {
-    still_public_file(index, &item.ed2k, &item.blake3)
+/// What an edit of a feed's items leaves out besides what the Library's rows
+/// say. An edit stays on this computer, so unlike a publish, which checks
+/// every item again, it does not wait for the network to start or known.met to
+/// be read.
+fn withheld_from_edits() -> impl Fn(&str) -> bool {
+    let gate = crate::network::feed_direct::publish_gate();
+    let denied = crate::storage::share_intent::denied_hashes_if_ready();
+    move |ed2k: &str| match &gate {
+        Some(gate) => gate.withholds(ed2k),
+        None => denied_to_edits(&denied, ed2k),
+    }
 }
 
-/// [`still_public`], for the file of eD2K hash `ed2k` and BLAKE3 `blake3`.
+/// [`withheld_from_edits`] by the unshared files alone. While those are not
+/// known either, every file counts as one, which says nothing about this.
+fn denied_to_edits(denied: &crate::storage::share_intent::DeniedHashes, ed2k: &str) -> bool {
+    !denied.is_everything() && hex_to16(ed2k).is_ok_and(|hash| denied.contains(&hash))
+}
+
+/// What the Library's rows are checked against before a list names them, or a
+/// refusal while that is not known yet.
+fn publish_gate() -> Result<crate::network::feed_direct::PublishGate, String> {
+    crate::network::feed_direct::publish_gate().ok_or_else(library_loading)
+}
+
+/// Whether `item` is still a file the user shares with everyone, as it was
+/// when added: one since made friends-only, unshared, or gone, must not be
+/// published. The Library row can be ahead of what is recorded, so it is not
+/// enough by itself.
+fn still_public(
+    index: &crate::search::index::LocalIndex,
+    gate: &crate::network::feed_direct::PublishGate,
+    item: &FeedItem,
+) -> bool {
+    still_public_file(index, &item.ed2k, &item.blake3) && !gate.withholds(&item.ed2k)
+}
+
+/// Whether the Library row of eD2K hash `ed2k` and BLAKE3 `blake3` is shared
+/// with everyone. Enough for the table of served files, each of which is
+/// checked again when it is asked for.
 fn still_public_file(index: &crate::search::index::LocalIndex, ed2k: &str, blake3: &str) -> bool {
     index
         .get_by_hash(ed2k)
@@ -1125,10 +1164,11 @@ pub async fn publish_feed(
         // locks are held here: waiting it out would hold up every Save,
         // Delete and republish behind this Publish.
         let kept: Vec<FeedItem> = {
+            let gate = publish_gate()?;
             let Ok(index) = tokio::time::timeout(INDEX_WAIT, state.local_index.read()).await else {
                 return Err(library_loading());
             };
-            items.iter().filter(|item| still_public(&index, item)).cloned().collect()
+            items.iter().filter(|item| still_public(&index, &gate, item)).cloned().collect()
         };
         if kept.len() != items.len() {
             if crate::commands::sharing::startup_library_loading() {
@@ -5400,6 +5440,35 @@ pub fn spawn_feeds(app: crate::host::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the network not started, or known.met unreadable, an edit goes by
+    /// the Library and the files known to be unshared.
+    #[test]
+    fn items_can_be_edited_before_the_publish_gate_is_ready() {
+        use crate::storage::share_intent::DeniedHashes;
+        let (public, unshared) = ([0xE1u8; 16], [0xE2u8; 16]);
+        let mut index = crate::search::index::LocalIndex::new();
+        for hash in [public, unshared] {
+            let row = serde_json::json!({
+                "id": hex::encode(hash), "name": hex::encode(hash), "path": hex::encode(hash), "size": 1,
+                "hash": hex::encode(hash), "ember_file_hash": "ab".repeat(32), "extension": "", "modified_at": 0,
+            });
+            index.add_file(serde_json::from_value(row).unwrap());
+        }
+        let saved = |denied: std::sync::Arc<DeniedHashes>| {
+            let inputs = [public, unshared].map(|hash| FeedItemInput { ed2k: hex::encode(hash), note: String::new() });
+            let mut dropped = Vec::new();
+            let withheld = |ed2k: &str| denied_to_edits(&denied, ed2k);
+            let items = library_items(&index, &withheld, inputs, &HashMap::new(), &mut dropped);
+            (items.into_iter().map(|item| item.ed2k).collect::<Vec<_>>(), dropped)
+        };
+        assert_eq!(
+            saved(DeniedHashes::of(&[unshared])),
+            (vec![hex::encode(public)], vec![hex::encode(unshared)])
+        );
+        let (items, dropped) = saved(DeniedHashes::everything());
+        assert_eq!((items.len(), dropped.len()), (2, 0), "not known is no reason to drop anything");
+    }
 
     fn followed(auto_item: i64, auto_day: i64) -> FollowedFeed {
         FollowedFeed {

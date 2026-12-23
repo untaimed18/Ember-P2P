@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "Pausar las descargas seleccionadas, o reanudarlas si ninguna está en curso",
   "tray_cancel_exit": "Cancelar salida",
   "tray_cancel_sleep": "Cancelar suspensión",
+  "session_end_saving": "Guardando tus descargas y ajustes",
   "transfers_ctx_queue_front": "Mover al principio de la cola",
   "transfers_ctx_queue_back": "Mover al final de la cola",
   "transfers_ctx_queue_hint": "Las descargas siguen empezando primero por prioridad. Esto cambia su orden dentro de la misma prioridad.",

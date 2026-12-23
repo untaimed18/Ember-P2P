@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "Pause the selected downloads, or resume them if none is running",
   "tray_cancel_exit": "Cancel exit",
   "tray_cancel_sleep": "Cancel sleep",
+  "session_end_saving": "Saving your downloads and settings",
   "transfers_ctx_queue_front": "Move to front of queue",
   "transfers_ctx_queue_back": "Move to back of queue",
   "transfers_ctx_queue_hint": "Downloads still start by priority first. This changes their order within the same priority.",

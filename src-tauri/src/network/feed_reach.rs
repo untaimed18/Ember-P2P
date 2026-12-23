@@ -52,6 +52,10 @@ const MAX_FEED_RELAY_SESSIONS: usize = 2;
 /// How long a relayed list session may run in all.
 const FEED_RELAY_SESSION_MAX: Duration = Duration::from_secs(120);
 
+/// How long a follower on the relay has to join it, finish the handshake and
+/// ask. It joins after us, on its next look at the ticket.
+const FEED_RELAY_REQUEST_WAIT: Duration = Duration::from_secs(30);
+
 /// How long the publisher's answer to a request may take.
 const STATUS_WAIT: Duration = Duration::from_secs(60);
 
@@ -193,28 +197,30 @@ fn take_punch_slot(follower: [u8; 16]) -> bool {
     true
 }
 
-/// One of the [`MAX_FEED_RELAY_SESSIONS`], while held.
-pub struct RelaySlot(());
+/// One of the [`MAX_FEED_RELAY_SESSIONS`], while held, and the follower it
+/// serves.
+pub struct RelaySlot(String);
 
-static RELAY_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The followers being served over the relay now, by hashed id.
+static RELAY_SESSIONS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
 impl Drop for RelaySlot {
     fn drop(&mut self) {
-        RELAY_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        RELAY_SESSIONS.lock().retain(|held| *held != self.0);
     }
 }
 
-/// A slot to serve a relayed list in, or `None` while all are taken.
-// Rust 1.99 deprecates `fetch_update` for `try_update`, which is newer than
-// this crate's `rust-version`.
-#[allow(deprecated)]
-pub fn relay_slot() -> Option<RelaySlot> {
-    RELAY_SESSIONS
-        .fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |held| {
-            (held < MAX_FEED_RELAY_SESSIONS).then_some(held + 1)
-        })
-        .ok()
-        .map(|_| RelaySlot(()))
+/// A slot to serve `follower` (the hashed id its ticket is signed under) a
+/// relayed list in, or `None` while all are taken or it has one already: one
+/// follower would otherwise hold every slot.
+pub fn relay_slot(follower: &str) -> Option<RelaySlot> {
+    let follower = follower.to_ascii_lowercase();
+    let mut held = RELAY_SESSIONS.lock();
+    if held.len() >= MAX_FEED_RELAY_SESSIONS || held.contains(&follower) {
+        return None;
+    }
+    held.push(follower.clone());
+    Some(RelaySlot(follower))
 }
 
 /// What the punch responder needs to answer a follower's feed punch.
@@ -333,19 +339,27 @@ pub async fn serve_relayed_list(
 ) {
     let session = async {
         let (reader, writer) = tokio::io::split(ws);
-        let mut reader = tokio::io::BufReader::new(reader);
-        let first = reader.read_u8().await?;
-        let mut parts = crate::network::ed2k::secure_stream::accept_after_first(
-            Box::new(reader),
-            Box::new(writer),
-            first,
-            our_hash,
-            our_pubkey,
-            our_secret,
-        )
-        .await?;
-        let mut header = [0u8; 7];
-        parts.reader.read_exact(&mut header).await?;
+        // Bounded apart from the session, so one that joins and says nothing
+        // does not keep a slot for the whole of it.
+        let asked = async {
+            let mut reader = tokio::io::BufReader::new(reader);
+            let first = reader.read_u8().await?;
+            let mut parts = crate::network::ed2k::secure_stream::accept_after_first(
+                Box::new(reader),
+                Box::new(writer),
+                first,
+                our_hash,
+                our_pubkey,
+                our_secret,
+            )
+            .await?;
+            let mut header = [0u8; 7];
+            parts.reader.read_exact(&mut header).await?;
+            anyhow::Ok((parts, header))
+        };
+        let (mut parts, header) = tokio::time::timeout(FEED_RELAY_REQUEST_WAIT, asked)
+            .await
+            .map_err(|_| anyhow::anyhow!("nothing was asked for in time"))??;
         if header[0] != FEED_STREAM_MSG_TYPE {
             anyhow::bail!("a relayed feed session asked for something other than a feed stream");
         }
@@ -746,9 +760,14 @@ mod tests {
 
     #[test]
     fn relay_sessions_are_capped_and_given_back() {
-        let held: Vec<_> = (0..MAX_FEED_RELAY_SESSIONS).map(|_| relay_slot().expect("room")).collect();
-        assert!(relay_slot().is_none());
-        drop(held);
-        assert!(relay_slot().is_some());
+        let first = relay_slot("ab").expect("room");
+        assert!(relay_slot("AB").is_none(), "one follower, one slot");
+        let rest: Vec<_> = (1..MAX_FEED_RELAY_SESSIONS)
+            .map(|n| relay_slot(&n.to_string()).expect("room"))
+            .collect();
+        assert!(relay_slot("cd").is_none(), "all taken");
+        drop(first);
+        assert!(relay_slot("ab").is_some());
+        drop(rest);
     }
 }

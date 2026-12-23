@@ -245,6 +245,39 @@ fn quarantine_copy(path: &Path) -> bool {
     }
 }
 
+/// A `known.met` that is there but could not be read, after retries: held by
+/// another program, or refused. Nothing is known about what it contains, so
+/// unlike a parse failure this is no sign of damage.
+#[derive(Debug)]
+pub(crate) struct CatalogUnreadable(std::io::Error);
+
+/// Set when the startup scan could not read `known.met`.
+static UNREAD_AT_STARTUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The startup scan resolved the Library without the catalog. The network task
+/// reads the file separately and may well succeed a moment later, but the scan
+/// could not carry the unshared and friends-only choices of a file edited
+/// since, whose new hash nothing else knows, so its row says public. No copy of
+/// the catalog counts as authoritative for the rest of the session: nothing is
+/// published from it, uploads go to friends alone, and the file is not written
+/// over. The next launch scans with it.
+pub(crate) fn note_unread_at_startup() {
+    UNREAD_AT_STARTUP.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// See [`note_unread_at_startup`].
+pub(crate) fn unread_at_startup() -> bool {
+    UNREAD_AT_STARTUP.load(std::sync::atomic::Ordering::Acquire)
+}
+
+impl std::fmt::Display for CatalogUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "known.met could not be read: {}", self.0)
+    }
+}
+
+impl std::error::Error for CatalogUnreadable {}
+
 /// Set one field of a record's media, creating the struct on first sight.
 ///
 /// The fields arrive as separate tags in whatever order they were written, and
@@ -438,6 +471,26 @@ impl KnownRecords {
     }
 }
 
+/// Hashes the user has shared, or returned to the open network, where that is
+/// not saved yet or could not be. The Library row already says public, so
+/// everything that publishes or uploads to strangers has to ask here too
+/// ([`KnownFileList::is_withheld`]). Kept up by the network's `CatalogCommits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsettledLifts {
+    /// Shares waiting for a save.
+    pub shared: HashSet<[u8; 16]>,
+    /// Lifts of friends-only waiting for a save.
+    pub friends_only: HashSet<[u8; 16]>,
+    /// Lifts of either kind that failed, until the Library row says so.
+    pub failed: HashSet<[u8; 16]>,
+}
+
+impl UnsettledLifts {
+    pub fn hashes(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.shared.iter().chain(&self.friends_only).chain(&self.failed)
+    }
+}
+
 #[derive(Clone)]
 pub struct KnownFileList {
     files: CowMap<[u8; 16], KnownFileRecord>,
@@ -462,6 +515,12 @@ pub struct KnownFileList {
     /// absorbed, replayed over it then: it would otherwise bring every one of
     /// those paths back. Empty once absorbed.
     forgets_before_absorb: Vec<PendingForget>,
+    /// Of this session only; never saved.
+    unsettled_lifts: Arc<UnsettledLifts>,
+    /// The share intent's denials, which every offer of a complete file asks
+    /// after, and the epoch they are of. See [`Self::refresh_denied`].
+    denied: Arc<crate::storage::share_intent::DeniedHashes>,
+    denied_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -546,7 +605,58 @@ impl KnownFileList {
             authoritative: false,
             lost_records: false,
             forgets_before_absorb: Vec::new(),
+            unsettled_lifts: Arc::default(),
+            denied: Arc::default(),
+            denied_epoch: 0,
         }
+    }
+
+    /// Take up the share intent's current denials. Never waits.
+    pub fn refresh_denied(&mut self) {
+        self.denied_epoch = crate::storage::share_intent::intent_epoch();
+        self.denied = crate::storage::share_intent::denied_hashes_if_ready();
+    }
+
+    pub fn denied_is_stale(&self) -> bool {
+        self.denied_epoch != crate::storage::share_intent::intent_epoch()
+    }
+
+    pub fn denied(&self) -> &Arc<crate::storage::share_intent::DeniedHashes> {
+        &self.denied
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_denied_for_tests(&mut self, denied: Arc<crate::storage::share_intent::DeniedHashes>) {
+        self.denied = denied;
+    }
+
+    /// Whether the user has `hash` unshared, by the share intent. A complete
+    /// file is then offered to nobody, whatever its Library row says; the row
+    /// can be ahead of a change, or have been put back after one that landed.
+    /// Not asked for a download's partial, which is shared as it comes in.
+    pub fn is_denied(&self, hash: &[u8; 16]) -> bool {
+        self.denied.contains(hash)
+    }
+
+    /// [`Self::is_denied`] for a Library row's hash.
+    pub fn is_denied_hex(&self, hash_hex: &str) -> bool {
+        let mut hash = [0u8; 16];
+        hex::decode_to_slice(hash_hex, &mut hash).is_ok() && self.is_denied(&hash)
+    }
+
+    pub fn unsettled_lifts(&self) -> &UnsettledLifts {
+        &self.unsettled_lifts
+    }
+
+    pub fn set_unsettled_lifts(&mut self, lifts: UnsettledLifts) {
+        self.unsettled_lifts = Arc::new(lifts);
+    }
+
+    /// Whether `hash` must stay off the open network whatever its Library row
+    /// says. See [`UnsettledLifts`].
+    pub fn is_withheld(&self, hash: &[u8; 16]) -> bool {
+        let lifts = &self.unsettled_lifts;
+        lifts.shared.contains(hash) || lifts.friends_only.contains(hash) || lifts.failed.contains(hash)
     }
 
     /// Forget `paths`, files confirmed gone from them: their path entries,
@@ -832,7 +942,7 @@ impl KnownFileList {
     pub fn load_checked(path: &Path) -> anyhow::Result<Self> {
         let mut list = Self::new();
         crate::security::recover_interrupted_replace(path);
-        let meta = match std::fs::metadata(path) {
+        let meta = match crate::storage::config::retry_read(|| std::fs::metadata(path)) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Missing is only a real answer when nothing is parked beside
@@ -868,7 +978,7 @@ impl KnownFileList {
                 list.authoritative = true;
                 return Ok(list);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(CatalogUnreadable(error).into()),
         };
         if meta.len() > MAX_KNOWN_MET_BYTES {
             anyhow::bail!(
@@ -876,7 +986,7 @@ impl KnownFileList {
                 meta.len()
             );
         }
-        let data = std::fs::read(path)?;
+        let data = crate::storage::config::read_with_retry(path).map_err(CatalogUnreadable)?;
         // Set before parsing, not after: a partial parse clears it, and that
         // verdict has to survive rather than being overwritten here.
         list.authoritative = true;
@@ -900,6 +1010,21 @@ impl KnownFileList {
                     list.repair_partial_load(path);
                 }
                 list
+            }
+            // Not damaged as far as anyone knows, so neither copied aside nor
+            // written over: the empty list stays unauthoritative, which `save`
+            // refuses and which keeps the session from publishing anything or
+            // uploading to anyone but friends.
+            //
+            // The share-intent store is left alone on purpose. It already
+            // holds every unshare and friends-only choice of earlier launches,
+            // and both ways of failing closed there outlast this session:
+            // `enter_fail_closed` is saved, and `force_unshared_all` makes the
+            // Library's rows read unshared, which the reconcile then records
+            // as a denial of each (`SharedFilesChangedAck`).
+            Err(e) if e.is::<CatalogUnreadable>() => {
+                warn!("{e}; leaving it alone and publishing nothing from it this session");
+                Self::new()
             }
             Err(e) => {
                 // Only a preserved copy makes the fresh list safe to write
@@ -1799,7 +1924,16 @@ impl KnownFileList {
     /// periodic writer does not spend a blocking task and the save lock on a
     /// write that cannot land, and does not then report the no-op as a failed
     /// one.
+    ///
+    /// Never, in a session whose startup scan could not read the file: see
+    /// [`note_unread_at_startup`].
     pub fn is_authoritative(&self) -> bool {
+        self.authoritative && !unread_at_startup()
+    }
+
+    /// Whether this copy itself was read from disk in full (or is a genuine
+    /// first run), whatever the startup scan found.
+    pub fn was_read_in_full(&self) -> bool {
         self.authoritative
     }
 
@@ -1930,7 +2064,8 @@ impl KnownFileList {
         // `save_nodes_dat` has guarded the same mistake for the routing table
         // since long before this; known.met is the far more expensive file to
         // rebuild, because every byte of it has to be re-hashed.
-        if !self.authoritative && path.exists() {
+        // Not `exists()`, which also says no to a file it could not look at.
+        if !self.is_authoritative() && !matches!(path.try_exists(), Ok(false)) {
             warn!(
                 "Skipping known.met save: the on-disk catalog was never loaded, so writing {} \
                  record(s) now would discard it",
@@ -2506,6 +2641,10 @@ pub fn migrate_aich_v2(data_dir: &Path) {
     }
     {
         let mut list = KnownFileList::load(&known_met);
+        // Not read, so not migrated, and `save` would decline: next startup.
+        if !list.is_authoritative() {
+            return;
+        }
         let cleared = list.clear_stale_multipart_aich();
         if cleared > 0 {
             if let Err(e) = list.save(&known_met) {
@@ -3095,6 +3234,35 @@ mod tests {
 
         assert!(repaired.save_reporting(&path).unwrap());
         assert!(KnownFileList::load_checked(&path).unwrap().is_authoritative());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A catalog that could not be read is not a damaged one: it is neither
+    /// copied aside nor written over. A folder in its place stands in for a
+    /// file another program holds.
+    #[test]
+    fn a_catalog_that_cannot_be_read_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-known-unreadable-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path = dir.join("known.met");
+        std::fs::create_dir_all(&path).unwrap();
+
+        let error = KnownFileList::load_checked(&path).err().unwrap();
+        assert!(error.is::<CatalogUnreadable>(), "{error}");
+        let mut list = KnownFileList::load(&path);
+        assert!(!list.is_authoritative());
+        list.add_or_update(sample_record());
+        assert!(!list.save_reporting(&path).unwrap(), "nothing is saved over it");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no copy is set aside");
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"\xFFnot a catalog").unwrap();
+        let error = KnownFileList::load_checked(&path).err().unwrap();
+        assert!(!error.is::<CatalogUnreadable>(), "damage is still damage: {error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

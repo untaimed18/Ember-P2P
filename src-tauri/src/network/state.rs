@@ -284,6 +284,10 @@ pub(super) struct NetworkState {
     /// download completing): the catalog is saved right after the event, or
     /// as soon as a save already running finishes.
     pub(super) known_met_save_soon: bool,
+    /// Commands answered once the known.met save that carries them lands.
+    pub(super) catalog_commits: CatalogCommits,
+    /// Reads of `ipfilter.dat` running or waiting off the loop.
+    pub(super) ip_filter_loads: IpFilterLoads,
     /// Monotonic generation for async `server.met` writes (latest wins).
     pub(super) server_met_save_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Serializes async `server.met` writers so a superseded snapshot cannot
@@ -1791,6 +1795,10 @@ pub(super) struct NetworkState {
     /// have all finished — up to ~55 seconds during which the guard saw nothing
     /// and a second session was started for the same peer.
     pub(super) channel_relay_pending: HashSet<[u8; 32]>,
+    /// Every relay session counted against the caps, negotiating or open, by
+    /// peer: its id, and the room it is charged to. One whose entry is gone or
+    /// names another id was given up, and is dropped when it next reports.
+    pub(super) channel_relay_rooms: HashMap<[u8; 32], (u64, [u8; 16])>,
     pub(super) channel_relay_offer_at: HashMap<[u8; 32], std::time::Instant>,
     /// In-flight FIND_VALUE of channel handoff keys (`search_id` → old id).
     pub(super) ember_channel_handoff_searches: HashMap<u32, [u8; 16]>,

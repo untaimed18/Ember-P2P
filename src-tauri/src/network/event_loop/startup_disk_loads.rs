@@ -36,6 +36,18 @@ fn notify_catalog_reset_if_lost(app_handle: &crate::host::AppHandle) {
     });
 }
 
+/// Whether the startup load leaves the filter fit to let anyone through. With
+/// the filter off at startup it read no file, so its own readiness says
+/// nothing, and the live filter's stands: turned on since, that is closed
+/// until the installed list has been read. Ask before switching `loaded` on.
+fn deferred_filter_ready(loaded: &IpFilter, live: &IpFilter) -> bool {
+    if loaded.is_enabled() {
+        loaded.ranges_ready()
+    } else {
+        live.ranges_ready()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn apply_deferred_disk_loads(
     state: &mut NetworkState,
@@ -58,16 +70,20 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
                     // If ReloadIpFilter (or a manual add that loaded the
                     // file) already replaced the live list, do not write
                     // the stale startup snapshot back over it.
-                    if state.ip_filter.has_loaded_ranges() {
+                    //
+                    // Nor while such a load is still running: with the filter
+                    // off at startup this one read no file, and putting its
+                    // empty list in force would open a filter turned on since.
+                    if state.ip_filter.has_loaded_ranges() || state.ip_filter_loads.is_busy() {
                         info!(
-                            "Deferred IP filter load skipped: live filter already loaded"
+                            "Deferred IP filter load skipped: live filter already loaded or loading"
                         );
                     } else {
                         let live_enabled = state.ip_filter.is_enabled();
                         let live_block_private = state.ip_filter.blocks_private();
                         let mut loaded = loads.ip_filter;
                         // Capture before set_enabled(true), which clears ranges_ready.
-                        let deferred_load_ready = loaded.ranges_ready();
+                        let deferred_load_ready = deferred_filter_ready(&loaded, &state.ip_filter);
                         loaded.merge_ranges_from(&state.ip_filter);
                         loaded.set_enabled(live_enabled);
                         loaded.set_block_private(live_block_private);
@@ -163,7 +179,7 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
                     // Absorbing the catalog is the *only* thing that makes
                     // it authoritative, and authoritative is what un-gates
                     // every advertise and serve path: `kad_may_advertise_*`
-                    // and `mark_friends_only_snapshot_ready`. Leaving it
+                    // and `set_friends_only_snapshot_ready`. Leaving it
                     // unset because an unrelated part of that task (the IP
                     // filter, the AICH sets) panicked would silently turn
                     // off KAD and Ember publishing, `OP_OFFERFILES`, and
@@ -242,5 +258,31 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filter_turned_on_during_startup_stays_closed_when_its_list_cannot_be_read() {
+        // Off at startup, so the deferred load read nothing.
+        let unread = IpFilter::new(false, false);
+        assert!(unread.ranges_ready());
+
+        // Turned on since; the load that followed failed.
+        let mut live = IpFilter::new(false, false);
+        live.set_enabled(true);
+        assert!(!deferred_filter_ready(&unread, &live));
+        // Turned on with no list installed, which is not a failure.
+        live.mark_ranges_ready();
+        assert!(deferred_filter_ready(&unread, &live));
+
+        // On at startup, the load answers for itself.
+        let mut read = IpFilter::new(true, false);
+        assert!(!deferred_filter_ready(&read, &live));
+        read.mark_ranges_ready();
+        assert!(deferred_filter_ready(&read, &IpFilter::new(true, false)));
     }
 }

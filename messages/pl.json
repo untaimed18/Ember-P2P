@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "Wstrzymaj zaznaczone pobierane pliki lub wznów je, jeśli żaden nie jest aktywny",
   "tray_cancel_exit": "Anuluj zamykanie",
   "tray_cancel_sleep": "Anuluj uśpienie",
+  "session_end_saving": "Zapisywanie pobrań i ustawień",
   "transfers_ctx_queue_front": "Przenieś na początek kolejki",
   "transfers_ctx_queue_back": "Przenieś na koniec kolejki",
   "transfers_ctx_queue_hint": "Kolejność rozpoczynania pobierania nadal zależy przede wszystkim od priorytetu. Ta opcja zmienia kolejność w obrębie tego samego priorytetu.",

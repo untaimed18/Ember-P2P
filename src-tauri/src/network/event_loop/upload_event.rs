@@ -1348,7 +1348,7 @@ pub(in crate::network) async fn on_upload_event(
             // or a large library would still answer with an arbitrary thousand.
             let mut visible: Vec<&FileInfo> = files
                 .iter()
-                .filter(|f| f.is_friend_visible())
+                .filter(|f| f.is_friend_visible() && !known_files.is_denied_hex(&f.hash))
                 .filter(|f| filter.as_ref().is_none_or(|filter| filter.admits(&f.name, f.size, &f.hash)))
                 .collect();
             visible.sort_by_key(|f| std::cmp::Reverse(f.modified_at));
@@ -2117,9 +2117,12 @@ pub(in crate::network) async fn on_upload_event(
                 }
                 if let Some(uh) = user_hash {
                     let peer_id_hex = hex::encode(uh);
-                    if let Err(e) = db.add_banned_peer_address(&peer_id_hex, *ip) {
-                        warn!("Failed to record captured ban IP {ip} for peer {peer_id_hex}: {e}");
-                    }
+                    let (db, ip) = (db.clone(), *ip);
+                    queue_ban_write(move || {
+                        if let Err(e) = db.add_banned_peer_address(&peer_id_hex, ip) {
+                            warn!("Failed to record captured ban IP {ip} for peer {peer_id_hex}: {e}");
+                        }
+                    });
                 }
             } else {
                 // Abuse / AddRequestCount: a timing heuristic, so it

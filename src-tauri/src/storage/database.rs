@@ -2676,15 +2676,13 @@ impl Database {
                 );
                 false
             };
+            if encrypted_now {
+                Self::owe_plaintext_scrub(&tx)?;
+            }
             set_version(&tx, 23)?;
             tx.commit()?;
 
             if encrypted_now {
-                // Remove plaintext remnants from WAL/free pages after the
-                // transactional rewrite. `secure_delete=ON` protects released
-                // cells; checkpoint+VACUUM also rewrites the main file so a raw
-                // database scan cannot recover old message canaries.
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
                 info!("Encrypted local chat history (database v23)");
             }
         }
@@ -3623,10 +3621,12 @@ impl Database {
                 Some(key) => Self::seal_chat_attachment_rows(&tx, key)?,
                 None => 0,
             };
+            if sealed > 0 {
+                Self::owe_plaintext_scrub(&tx)?;
+            }
             set_version(&tx, 60)?;
             tx.commit()?;
             if sealed > 0 {
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
                 info!("Sealed {sealed} chat attachment row(s) (database v60)");
             }
         }
@@ -3768,9 +3768,11 @@ impl Database {
                     0
                 };
                 if encrypted > 0 || hashed > 0 {
+                    if encrypted > 0 {
+                        Self::owe_plaintext_scrub(&tx)?;
+                    }
                     tx.commit()?;
                     if encrypted > 0 {
-                        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
                         info!(
                             "Encrypted {encrypted} chat history row(s) left in plaintext by a \
                              migration that ran while the chat key was unavailable"
@@ -3783,8 +3785,8 @@ impl Database {
                 let tx = conn.unchecked_transaction()?;
                 let sealed = Self::seal_chat_attachment_rows(&tx, key)?;
                 if sealed > 0 {
+                    Self::owe_plaintext_scrub(&tx)?;
                     tx.commit()?;
-                    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
                     info!(
                         "Sealed {sealed} chat attachment row(s) left readable by a migration \
                          that ran while the chat key was unavailable"
@@ -3793,6 +3795,49 @@ impl Database {
             }
         }
 
+        Self::settle_plaintext_scrub(&conn)
+    }
+
+    /// Record, in the transaction that encrypts rows stored in plaintext, that
+    /// [`Self::settle_plaintext_scrub`] has to run. The table's presence is
+    /// the record. Outside the numbered chain: older builds never name it.
+    fn owe_plaintext_scrub(tx: &Connection) -> anyhow::Result<()> {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS owed_plaintext_scrub (owed INTEGER);")?;
+        Ok(())
+    }
+
+    /// Remove plaintext remnants from WAL/free pages after a transactional
+    /// rewrite, when one is owed. `secure_delete=ON` protects released cells;
+    /// checkpoint+VACUUM also rewrites the main file so a raw database scan
+    /// cannot recover old message canaries.
+    ///
+    /// VACUUM needs room for a second copy of the file, so it can fail on a
+    /// full disk. The rows are already encrypted and committed by then, so
+    /// that does not fail the launch: it stays owed, and the next one tries
+    /// again. A corrupt page it reads is still fatal, as in v21, so that
+    /// recovery preserves the file and starts afresh.
+    fn settle_plaintext_scrub(conn: &Connection) -> anyhow::Result<()> {
+        let owed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type='table' AND name='owed_plaintext_scrub')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !owed {
+            return Ok(());
+        }
+        if let Err(e) = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; DROP TABLE owed_plaintext_scrub;",
+        ) {
+            let e = anyhow::Error::from(e);
+            if Self::is_corruption_error(&e) {
+                return Err(e.context("VACUUM found ember.db corrupt"));
+            }
+            warn!(
+                "Could not clear the unencrypted remains of newly encrypted chat rows from \
+                 ember.db; trying again at the next launch: {e}"
+            );
+        }
         Ok(())
     }
 
@@ -5520,7 +5565,8 @@ impl Database {
                 AND status NOT IN ('completed', 'noneneeded')",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.filter_map(Result::ok).collect())
+        // A row left out would let the sweep delete that download's part file.
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The [`Self::incomplete_downloads_owning_partials`] with bytes on disk,
@@ -17122,13 +17168,24 @@ impl Database {
         Ok(messages)
     }
 
-    pub fn mark_channel_messages_read(&self, channel_id: &str) -> anyhow::Result<()> {
+    /// Mark a room read, returning the newest row id given out by then: a line
+    /// with a later one was stored since and is still unread. The table's
+    /// counter rather than the room's newest row, which a removed line would
+    /// put below one already announced.
+    pub fn mark_channel_messages_read(&self, channel_id: &str) -> anyhow::Result<i64> {
         let conn = self.conn.lock();
         conn.execute(
             "UPDATE channel_messages SET read = 1 WHERE channel_id = ?1 AND read = 0",
             params![channel_id],
         )?;
-        Ok(())
+        let up_to: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'channel_messages'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(up_to.unwrap_or(0))
     }
 
     #[cfg(test)]
@@ -17824,24 +17881,26 @@ impl Database {
         let (changed, target_present) =
             Self::write_channel_reaction_locked(&tx, channel_id, msg_id, member_pubkey, reaction, reacted_at, sig)?;
         if !target_present {
-            Self::sweep_orphan_channel_reactions_locked(&tx, channel_id)?;
+            Self::sweep_orphan_channel_reactions_locked(&tx, channel_id, "")?;
         }
         tx.commit()?;
         Ok(changed)
     }
 
     /// [`Self::set_channel_message_reaction`] for a whole frame's worth of
-    /// entries, in one transaction. Each entry is
+    /// entries off the network, in one transaction. Each entry is
     /// `(target_msg_id_hex, member_hex, reaction, reacted_at, signature_hex)`
-    /// and is judged exactly as the single call judges it (newest
-    /// `reacted_at` wins, a tie keeps what is stored). The orphan sweep runs at
-    /// most once, at the end, if any entry named a line this device does not
-    /// hold. Returns the indices into `entries` that changed state; a room that
-    /// is not here, or was deleted, takes none.
+    /// and is judged as the single call judges it (newest `reacted_at` wins, a
+    /// tie keeps what is stored), after the caps in
+    /// [`Self::channel_reaction_admitted_locked`], which `own_member` is exempt
+    /// from. The orphan sweep runs at most once, at the end, if any entry named
+    /// a line this device does not hold. Returns the indices into `entries`
+    /// that changed state; a room that is not here, or was deleted, takes none.
     pub fn apply_channel_reactions_batch(
         &self,
         channel_id: &str,
         entries: &[(String, String, u8, i64, String)],
+        own_member: &str,
     ) -> anyhow::Result<Vec<usize>> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -17853,7 +17912,13 @@ impl Database {
         }
         let mut changed = Vec::new();
         let mut orphan = false;
+        let mut room_rows = None;
         for (index, (msg_id, member, reaction, reacted_at, sig)) in entries.iter().enumerate() {
+            if !member.eq_ignore_ascii_case(own_member)
+                && !Self::channel_reaction_admitted_locked(&tx, channel_id, msg_id, member, &mut room_rows)?
+            {
+                continue;
+            }
             let (moved, present) = Self::write_channel_reaction_locked(
                 &tx,
                 channel_id,
@@ -17869,10 +17934,60 @@ impl Database {
             orphan |= !present;
         }
         if orphan {
-            Self::sweep_orphan_channel_reactions_locked(&tx, channel_id)?;
+            Self::sweep_orphan_channel_reactions_locked(&tx, channel_id, own_member)?;
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// Reactions kept on one line, and in one room, from members on its
+    /// roster. Anyone else may fill only half of either, so keys minted to
+    /// react leave a whole roster its room.
+    const CHANNEL_REACTIONS_PER_MESSAGE: i64 = 512;
+    const CHANNEL_REACTIONS_PER_CHANNEL: i64 = 32_768;
+
+    /// Whether a member's reaction off the network may be written: always when
+    /// it replaces one of theirs, and otherwise while the line and the room
+    /// are under their caps. A full line or room refuses the newcomer and
+    /// never gives up a row it holds, so a flood cannot push out what was
+    /// there before it.
+    ///
+    /// `room_rows` carries the room's row count between the entries of one
+    /// frame, so it is counted at most once.
+    fn channel_reaction_admitted_locked(
+        tx: &Connection,
+        channel_id: &str,
+        msg_id: &str,
+        member_pubkey: &str,
+        room_rows: &mut Option<i64>,
+    ) -> anyhow::Result<bool> {
+        let member = member_pubkey.to_ascii_lowercase();
+        let (held, on_message, on_roster): (bool, i64, bool) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_message_reactions
+                            WHERE channel_id = ?1 AND msg_id = ?2 AND member_pubkey = ?3),
+                    (SELECT COUNT(*) FROM channel_message_reactions
+                      WHERE channel_id = ?1 AND msg_id = ?2),
+                    EXISTS(SELECT 1 FROM channel_members
+                            WHERE channel_id = ?1 AND member_pubkey = ?3 AND banned = 0)",
+            params![channel_id, msg_id, member],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if held {
+            return Ok(true);
+        }
+        let in_room = match *room_rows {
+            Some(rows) => rows,
+            None => tx.query_row(
+                "SELECT COUNT(*) FROM channel_message_reactions WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )?,
+        };
+        let share = if on_roster { 1 } else { 2 };
+        let admitted = on_message < Self::CHANNEL_REACTIONS_PER_MESSAGE / share
+            && in_room < Self::CHANNEL_REACTIONS_PER_CHANNEL / share;
+        *room_rows = Some(in_room + i64::from(admitted));
+        Ok(admitted)
     }
 
     /// One reaction upsert inside the caller's transaction. Returns whether it
@@ -17927,13 +18042,19 @@ impl Database {
     /// Keep only the newest [`Self::CHANNEL_ORPHAN_REACTIONS_PER_CHANNEL`]
     /// reactions to lines this device does not hold. Newest kept, oldest
     /// dropped: a reaction that has waited longest for its line is the one
-    /// least likely to ever be matched.
-    fn sweep_orphan_channel_reactions_locked(tx: &Connection, channel_id: &str) -> anyhow::Result<()> {
+    /// least likely to ever be matched. `own_member`'s are left alone: one of
+    /// ours, made on another device, may only be ahead of its line.
+    fn sweep_orphan_channel_reactions_locked(
+        tx: &Connection,
+        channel_id: &str,
+        own_member: &str,
+    ) -> anyhow::Result<()> {
         tx.execute(
             "DELETE FROM channel_message_reactions
              WHERE rowid IN (
                  SELECT r.rowid FROM channel_message_reactions r
                  WHERE r.channel_id = ?1
+                   AND r.member_pubkey <> lower(?3)
                    AND NOT EXISTS (
                        SELECT 1 FROM channel_messages m
                        WHERE m.channel_id = r.channel_id AND m.msg_id = r.msg_id
@@ -17941,7 +18062,7 @@ impl Database {
                  ORDER BY r.reacted_at DESC
                  LIMIT -1 OFFSET ?2
              )",
-            params![channel_id, Self::CHANNEL_ORPHAN_REACTIONS_PER_CHANNEL],
+            params![channel_id, Self::CHANNEL_ORPHAN_REACTIONS_PER_CHANNEL, own_member],
         )?;
         Ok(())
     }
@@ -22638,6 +22759,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A cleanup that fails (here because VACUUM cannot run in a transaction,
+    /// as it cannot on a full disk) does not fail the launch, and stays owed
+    /// until one succeeds.
+    #[test]
+    fn a_failed_plaintext_scrub_is_retried_at_the_next_open() {
+        let (db, path) = scratch_db("owed-scrub");
+        let owed = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='owed_plaintext_scrub')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        {
+            let conn = db.conn.lock();
+            assert!(!owed(&conn), "the first open settled its own");
+            Database::owe_plaintext_scrub(&conn).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            Database::settle_plaintext_scrub(&conn).expect("not fatal");
+            conn.execute_batch("ROLLBACK;").unwrap();
+            assert!(owed(&conn));
+        }
+        drop(db);
+
+        let db = Database::open_at(&path).expect("reopen");
+        assert!(!owed(&db.conn.lock()), "the next open settles it");
+        drop(db);
+        remove_scratch_db(&path);
+    }
+
     fn remove_scratch_db(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -23065,7 +23217,11 @@ mod tests {
                 .unwrap());
             assert!(!db.apply_channel_ban_action(room, &member, true, now).unwrap());
             assert!(db
-                .apply_channel_reactions_batch(room, &[("11".repeat(16), member.clone(), 1, now, String::new())])
+                .apply_channel_reactions_batch(
+                    room,
+                    &[("11".repeat(16), member.clone(), 1, now, String::new())],
+                    &"ec".repeat(32),
+                )
                 .unwrap()
                 .is_empty());
         }
@@ -23106,11 +23262,63 @@ mod tests {
             (missing.clone(), b.clone(), 4, now - 5, String::new()), // early, kept
             (held.clone(), a.clone(), 0, now, String::new()),        // newer clear
         ];
-        assert_eq!(db.apply_channel_reactions_batch(&channel, &entries).unwrap(), vec![2, 3, 4]);
-        assert!(db.apply_channel_reactions_batch(&channel, &entries).unwrap().is_empty(), "a replay");
+        let me = "ed".repeat(32);
+        assert_eq!(db.apply_channel_reactions_batch(&channel, &entries, &me).unwrap(), vec![2, 3, 4]);
+        assert!(db.apply_channel_reactions_batch(&channel, &entries, &me).unwrap().is_empty(), "a replay");
         let mut live = db.channel_message_reactions(&channel).unwrap();
         live.sort();
         assert_eq!(live, vec![(held.clone(), b.clone(), 1), (missing.clone(), b.clone(), 4)]);
+        drop_scratch_db(db, path);
+    }
+
+    /// Minted keys fill half a line's reactions and then half the room's, and
+    /// no further. What is held stays and can still change, and the roster's
+    /// members and ourselves still get in.
+    #[test]
+    fn a_flood_of_reactions_stops_at_its_caps_and_displaces_nothing() {
+        let (db, path) = scratch_db("reaction-caps");
+        let channel = "cf".repeat(16);
+        let line = "31".repeat(16);
+        let other = "32".repeat(16);
+        let me = "ed".repeat(32);
+        let known = "a7".repeat(32);
+        db.insert_channel(&channel, &me, "Room", "public", false, None, None).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for id in [&line, &other] {
+            db.insert_channel_message(&channel, &known, "received", "line", id, now - 50, "", false)
+                .unwrap();
+        }
+        db.upsert_channel_member(&channel, &known, "n", now, None).unwrap();
+        let entry = |id: &String, member: &String, at: i64| (id.clone(), member.clone(), 1u8, at, String::new());
+
+        let half = (Database::CHANNEL_REACTIONS_PER_MESSAGE / 2) as usize;
+        let flood: Vec<_> = (0..half + 8).map(|n| entry(&line, &format!("{n:064x}"), now)).collect();
+        let taken = db.apply_channel_reactions_batch(&channel, &flood, &me).unwrap();
+        assert_eq!(taken, (0..half).collect::<Vec<_>>(), "the first ones in stay");
+        let after = [
+            entry(&line, &format!("{:064x}", 0), now + 1),
+            entry(&line, &format!("{:064x}", half + 9), now + 1),
+            entry(&line, &known, now),
+            entry(&line, &me, now),
+        ];
+        assert_eq!(db.apply_channel_reactions_batch(&channel, &after, &me).unwrap(), vec![0, 2, 3]);
+
+        db.conn
+            .lock()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO channel_message_reactions
+                     (channel_id, msg_id, member_pubkey, reaction, reacted_at)
+                 SELECT ?1, printf('%032x', i), 'filler', 1, 1 FROM n",
+                params![&channel, Database::CHANNEL_REACTIONS_PER_CHANNEL / 2],
+            )
+            .unwrap();
+        let full = [
+            entry(&other, &format!("{:064x}", 1), now),
+            entry(&other, &known, now),
+            entry(&other, &me, now),
+        ];
+        assert_eq!(db.apply_channel_reactions_batch(&channel, &full, &me).unwrap(), vec![1, 2]);
         drop_scratch_db(db, path);
     }
 
@@ -27845,6 +28053,39 @@ mod tests {
             1,
             "a line arriving after the copy is the old room's own"
         );
+
+        drop_handoff_test_db(db, path);
+    }
+
+    #[test]
+    fn marking_a_room_read_says_how_far_it_reached() {
+        let (db, path) = handoff_test_db("read-up-to");
+        let room = "7c".repeat(16);
+        let them = "b2".repeat(32);
+        db.insert_channel(&room, &"a1".repeat(32), "Room", "public", false, None, None)
+            .unwrap();
+        assert_eq!(db.mark_channel_messages_read(&room).unwrap(), 0, "no line yet");
+
+        db.insert_channel_message(&room, &them, "received", "one", "m1", 100, "", false)
+            .unwrap();
+        let second = db
+            .insert_channel_message(&room, &them, "received", "two", "m2", 101, "", false)
+            .unwrap();
+        assert_eq!(db.mark_channel_messages_read(&room).unwrap(), second);
+        assert_eq!(db.get_channel(&room).unwrap().unwrap().unread, 0);
+
+        assert!(db.delete_channel_message(&room, second).unwrap());
+        assert_eq!(
+            db.mark_channel_messages_read(&room).unwrap(),
+            second,
+            "a line since removed is still covered"
+        );
+
+        let third = db
+            .insert_channel_message(&room, &them, "received", "three", "m3", 102, "", false)
+            .unwrap();
+        assert!(third > second);
+        assert_eq!(db.get_channel(&room).unwrap().unwrap().unread, 1);
 
         drop_handoff_test_db(db, path);
     }

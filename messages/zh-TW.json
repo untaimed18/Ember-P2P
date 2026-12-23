@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "暫停所選下載；若都未在執行則繼續",
   "tray_cancel_exit": "取消結束",
   "tray_cancel_sleep": "取消睡眠",
+  "session_end_saving": "正在儲存你的下載和設定",
   "transfers_ctx_queue_front": "移到佇列最前",
   "transfers_ctx_queue_back": "移到佇列最後",
   "transfers_ctx_queue_hint": "下載仍先依優先順序開始。這只會改變相同優先順序內的順序。",

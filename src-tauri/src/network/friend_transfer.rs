@@ -602,6 +602,9 @@ pub(super) async fn friend_transfer_request_status(
         Some((false, visible)) => visible,
         None => false,
     };
+    // Unshared means nobody, friends included, and the row can be behind.
+    let is_shared = is_shared
+        && !crate::storage::share_intent::denied_hashes_if_ready().contains(&request.file_hash);
     let now = std::time::Instant::now();
 
     // Whether we could take part in a coordinated punch. Deliberately the same

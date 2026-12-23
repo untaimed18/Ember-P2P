@@ -22,6 +22,25 @@
 //! about sockets. [`super::channel`] owns the wire format, and the network
 //! task owns the sending. A later QUIC implementation should be able to keep
 //! this file as-is.
+//!
+//! # Disk work
+//!
+//! The network task never reads, writes or closes a transfer's file itself: a
+//! sleeping share would stall every peer. Each transfer has one open handle,
+//! and a disk job takes it to the blocking pool and brings it back through a
+//! oneshot the network task polls without waiting. Whoever has the handle is
+//! the only one touching the file, so a transfer has at most one read or one
+//! write under way, and a result for a transfer that has ended goes nowhere:
+//! its receiver went with the transfer.
+//!
+//! - Sending: [`SendState::pump_reads`] fetches a window at a time. What was
+//!   asked for stays queued until [`SendState::take_ready`] has its bytes.
+//! - Receiving: [`RecvState::write_block`] takes a block into memory and
+//!   [`RecvState::poll_writes`] sends a window's worth to disk. Once
+//!   [`XFER_WRITE_BACKLOG_BLOCKS`] are waiting no more are asked for.
+//! - The part file's name belongs to a [`PartClaim`] until every handle on the
+//!   file is closed. [`discard_part`] deletes it then, and a transfer
+//!   restarted under the same id waits for that before it opens the name.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -30,10 +49,155 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::oneshot;
+
 use super::channel::{
     xfer_block_count, XFER_BLOCK_SIZE, XFER_BLOCK_TIMEOUT_MS, XFER_OFFER_TTL_SECS, XFER_STALL_SECS,
     XFER_WINDOW_BLOCKS,
 };
+
+/// Most blocks a receive holds in memory, being written or waiting to be. Far
+/// enough above the request window that a disk keeping up never narrows it.
+pub const XFER_WRITE_BACKLOG_BLOCKS: usize = XFER_WINDOW_BLOCKS * 4;
+
+/// Windows a send keeps read: the one being sent and the one after it.
+const READ_WINDOWS_HELD: usize = 2;
+
+/// Run disk work on the blocking pool, or here when there is no runtime to
+/// hold up (plain tests).
+fn off_loop(work: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(work);
+        }
+        Err(_) => work(),
+    }
+}
+
+/// A file handle that is closed on the blocking pool, since closing one on a
+/// share or behind a virus scanner can take as long as writing to it.
+struct OffLoop<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> OffLoop<T> {
+    fn new(held: T) -> Self {
+        Self(Some(held))
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for OffLoop<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("held until dropped")
+    }
+}
+
+impl<T: Send + 'static> std::ops::DerefMut for OffLoop<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("held until dropped")
+    }
+}
+
+impl<T: Send + 'static> Drop for OffLoop<T> {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            off_loop(move || drop(held));
+        }
+    }
+}
+
+struct ClaimedPart {
+    /// Delete the file here once the claim is let go.
+    discard: Option<PathBuf>,
+    /// Dropped with the entry, which is what wakes a claim waiting its turn.
+    released: tokio::sync::watch::Sender<()>,
+}
+
+impl ClaimedPart {
+    fn new(discard: Option<PathBuf>) -> Self {
+        Self { discard, released: tokio::sync::watch::channel(()).0 }
+    }
+}
+
+/// Part files in use, by file name.
+fn claimed_parts() -> &'static parking_lot::Mutex<HashMap<String, ClaimedPart>> {
+    static CLAIMED: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, ClaimedPart>>> =
+        std::sync::OnceLock::new();
+    CLAIMED.get_or_init(Default::default)
+}
+
+/// The right to use one part file name. Shared by everything that holds the
+/// file open, and let go when the last of them has closed it: a write still
+/// out on a slow disk keeps the name from being deleted under it, or opened
+/// again by a transfer restarted with the same id.
+pub struct PartClaim {
+    name: String,
+}
+
+impl PartClaim {
+    /// Claim `name`, once any transfer that had it is done with the file.
+    pub async fn acquire(name: String) -> Arc<Self> {
+        loop {
+            let mut released = {
+                let mut claimed = claimed_parts().lock();
+                match claimed.get(&name) {
+                    Some(part) => part.released.subscribe(),
+                    None => {
+                        claimed.insert(name.clone(), ClaimedPart::new(None));
+                        return Arc::new(Self { name });
+                    }
+                }
+            };
+            // Only ever ends by the sender going, with the entry.
+            let _ = released.changed().await;
+        }
+    }
+}
+
+impl Drop for PartClaim {
+    fn drop(&mut self) {
+        let name = std::mem::take(&mut self.name);
+        off_loop(move || release_part(&name));
+    }
+}
+
+/// Delete the part if that was asked for, then give up its name. Looks again
+/// after deleting, as a discard may be asked for up to the last moment.
+fn release_part(name: &str) {
+    loop {
+        let path = {
+            let mut claimed = claimed_parts().lock();
+            match claimed.get_mut(name).and_then(|part| part.discard.take()) {
+                Some(path) => path,
+                None => {
+                    claimed.remove(name);
+                    return;
+                }
+            }
+        };
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!("Could not delete an unfinished transfer's part file: {e}");
+            }
+        }
+    }
+}
+
+/// Delete a part file without waiting for it: once everything using it has
+/// closed it, or straight away on the blocking pool if nothing is.
+pub fn discard_part(path: PathBuf) {
+    let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        return;
+    };
+    {
+        let mut claimed = claimed_parts().lock();
+        if let Some(part) = claimed.get_mut(&name) {
+            part.discard = Some(path);
+            return;
+        }
+        claimed.insert(name.clone(), ClaimedPart::new(Some(path)));
+    }
+    drop(PartClaim { name });
+}
 
 /// Where finished room transfers land, beside `Downloads` and `Chat Files`
 /// under the download folder. Not `Downloads`: that folder is shared by
@@ -212,18 +376,15 @@ pub struct SendState {
     queued: HashSet<u64>,
     pub sent_blocks: u64,
     pub updated_at: Instant,
-    /// Held open once the transfer starts, rather than reopened per block.
-    /// At the full block rate that would be nearly two hundred `open` calls a
-    /// second for one file.
-    ///
-    /// Buffered for the same reason [`RecvState::file`] is: the receiver asks
-    /// for a window of consecutive blocks, so one read syscall answers all of
-    /// them instead of one per 1008-byte block on the network task.
-    handle: Option<std::io::BufReader<std::fs::File>>,
-    /// Where `handle`'s cursor is, when known. See [`RecvState::write_pos`] —
-    /// seeking a `BufReader` discards its buffer, so skipping the redundant
-    /// seek is what makes the buffering worth having.
-    read_pos: Option<u64>,
+    /// Held open once the transfer starts, rather than reopened per read.
+    /// `None` before the first read, and while `reading` has it.
+    handle: Option<OffLoop<std::fs::File>>,
+    /// The read under way on the blocking pool. At most one.
+    reading: Option<oneshot::Receiver<std::io::Result<SourceRead>>>,
+    /// Windows read and not yet let go, at most [`READ_WINDOWS_HELD`].
+    windows: VecDeque<ReadWindow>,
+    /// Why a read failed, until [`Self::take_source_error`] ends the transfer.
+    source_error: Option<std::io::Error>,
     /// Bytes served over a QUIC stream, when the transfer went that way.
     streamed: u64,
     reporter: ProgressReporter,
@@ -232,8 +393,25 @@ pub struct SendState {
     asked_at: Option<Instant>,
     /// The file as offered; see [`SourceStamp`]. `None` serves unchecked.
     source: Option<SourceStamp>,
-    /// Blocks read since the open handle was last checked against `source`.
-    reads_since_check: usize,
+}
+
+/// Consecutive blocks of an offered file, read together.
+struct ReadWindow {
+    first: u64,
+    data: Vec<u8>,
+}
+
+impl ReadWindow {
+    fn block(&self, block: u64) -> Option<&[u8]> {
+        let index = usize::try_from(block.checked_sub(self.first)?).ok()?;
+        self.data.chunks(XFER_BLOCK_SIZE).nth(index)
+    }
+}
+
+/// A finished read: what it read, and the handle it borrowed.
+struct SourceRead {
+    file: OffLoop<std::fs::File>,
+    window: ReadWindow,
 }
 
 /// How long a sender that has sent everything waits, once its stall timer
@@ -274,11 +452,73 @@ impl SourceStamp {
     }
 }
 
+/// Why a file could not be readied to offer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OfferPrepareError {
+    /// It was saved over or replaced while it was read.
+    Changed,
+    Unreadable(String),
+}
+
+/// Run `read` over the file at `path` and stamp the file it read, for
+/// [`SendState::with_source_stamp`]. Taken here, where the file is hashed,
+/// because opening one can stall on a share or a scanner and the network task
+/// must not wait for that. Blocking pool only.
+pub fn read_stamped<T>(
+    path: &std::path::Path,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, SourceStamp), OfferPrepareError> {
+    let stamp = || SourceStamp::of_path(path).map_err(|e| OfferPrepareError::Unreadable(e.to_string()));
+    let before = stamp()?;
+    let value = read().map_err(OfferPrepareError::Unreadable)?;
+    if stamp()? != before {
+        return Err(OfferPrepareError::Changed);
+    }
+    Ok((value, before))
+}
+
 fn source_changed() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         "the offered file changed or was replaced",
     )
+}
+
+/// Open an offered file to serve, refusing one that is not as `stamp` has it.
+fn open_source(
+    path: &std::path::Path,
+    stamp: Option<&SourceStamp>,
+) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if stamp.is_some_and(|stamp| SourceStamp::of(&file).ok().as_ref() != Some(stamp)) {
+        return Err(source_changed());
+    }
+    Ok(file)
+}
+
+/// Read the window starting at block `first`, on the blocking pool, opening
+/// the file if this is the first read. Checked against `stamp` again once the
+/// bytes are in, so a window is only ever served from the file offered.
+fn read_window(
+    held: Option<OffLoop<std::fs::File>>,
+    path: &std::path::Path,
+    stamp: Option<&SourceStamp>,
+    first: u64,
+    size: u64,
+) -> std::io::Result<SourceRead> {
+    let mut file = match held {
+        Some(file) => file,
+        None => OffLoop::new(open_source(path, stamp)?),
+    };
+    let offset = first.saturating_mul(XFER_BLOCK_SIZE as u64);
+    let len = size.saturating_sub(offset).min((XFER_WINDOW_BLOCKS * XFER_BLOCK_SIZE) as u64);
+    let mut data = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut data)?;
+    if stamp.is_some_and(|stamp| SourceStamp::of(&file).ok().as_ref() != Some(stamp)) {
+        return Err(source_changed());
+    }
+    Ok(SourceRead { file, window: ReadWindow { first, data } })
 }
 
 /// What the stall sweep should do with a send that has gone quiet.
@@ -316,12 +556,13 @@ impl SendState {
             sent_blocks: 0,
             updated_at: Instant::now(),
             handle: None,
-            read_pos: None,
+            reading: None,
+            windows: VecDeque::new(),
+            source_error: None,
             streamed: 0,
             reporter: ProgressReporter::default(),
             asked_at: None,
             source: None,
-            reads_since_check: 0,
         }
     }
 
@@ -364,46 +605,81 @@ impl SendState {
         self
     }
 
-    /// Read one block, opening the file on first use and keeping the handle.
+    /// Take in a read that has finished, and start one for the oldest block
+    /// asked for that is not in memory. Never waits for the disk.
     ///
-    /// Fails, which ends the transfer as "source gone", once the file is no
-    /// longer the one offered: checked when it is opened, and again once per
-    /// window of blocks from the handle already held.
-    pub fn read_block(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
-        if self.handle.is_none() {
-            let file = std::fs::File::open(&self.path)?;
-            if self.source.as_ref().is_some_and(|stamp| SourceStamp::of(&file).ok().as_ref() != Some(stamp)) {
-                return Err(source_changed());
-            }
-            self.handle = Some(std::io::BufReader::with_capacity(
-                XFER_WINDOW_BLOCKS * XFER_BLOCK_SIZE,
-                file,
-            ));
-            self.read_pos = Some(0);
-            self.reads_since_check = 0;
-        }
-        self.reads_since_check += 1;
-        if self.reads_since_check >= XFER_WINDOW_BLOCKS {
-            self.reads_since_check = 0;
-            let held = self.handle.as_ref().map(|reader| SourceStamp::of(reader.get_ref()));
-            if let (Some(stamp), Some(held)) = (self.source.as_ref(), held) {
-                if held.ok().as_ref() != Some(stamp) {
-                    return Err(source_changed());
+    /// Blocks stay in the queue meanwhile, so one asked for again is not read
+    /// or answered twice. A failure, which includes the file no longer being
+    /// the one offered, is kept for [`Self::take_source_error`].
+    pub fn pump_reads(&mut self) {
+        use oneshot::error::TryRecvError;
+        if let Some(reading) = self.reading.as_mut() {
+            let done = match reading.try_recv() {
+                Ok(done) => done,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Closed) => Err(std::io::Error::other("the file could not be read")),
+            };
+            self.reading = None;
+            match done {
+                Ok(read) => {
+                    self.handle = Some(read.file);
+                    self.windows.push_back(read.window);
                 }
+                Err(e) => self.source_error = Some(e),
             }
         }
-        let resuming_at = self.read_pos.take();
-        let file = self
-            .handle
-            .as_mut()
-            .expect("handle was just opened or already present");
-        let mut buf = vec![0u8; len];
-        if resuming_at != Some(offset) {
-            file.seek(SeekFrom::Start(offset))?;
+        if !self.accepted || self.source_error.is_some() {
+            return;
         }
-        file.read_exact(&mut buf)?;
-        self.read_pos = Some(offset + len as u64);
-        Ok(buf)
+        let Some(first) = self.queue.iter().copied().find(|block| self.cached(*block).is_none())
+        else {
+            return;
+        };
+        if self.windows.len() >= READ_WINDOWS_HELD {
+            // Only one nothing queued needs makes way. With both still wanted
+            // there is enough to send until one of them is.
+            let spent = self
+                .windows
+                .iter()
+                .position(|window| !self.queue.iter().any(|block| window.block(*block).is_some()));
+            let Some(spent) = spent else {
+                return;
+            };
+            self.windows.remove(spent);
+        }
+        let (tx, rx) = oneshot::channel();
+        let (held, path, source, size) =
+            (self.handle.take(), self.path.clone(), self.source.clone(), self.size);
+        off_loop(move || {
+            let _ = tx.send(read_window(held, &path, source.as_ref(), first, size));
+        });
+        self.reading = Some(rx);
+    }
+
+    /// Why the file can no longer be served, once. The transfer ends on it.
+    pub fn take_source_error(&mut self) -> Option<std::io::Error> {
+        self.source_error.take()
+    }
+
+    fn cached(&self, block: u64) -> Option<&[u8]> {
+        self.windows.iter().find_map(|window| window.block(block))
+    }
+
+    /// The oldest block asked for whose bytes are in memory. It stays queued
+    /// until [`Self::take_ready`] takes it.
+    pub fn next_ready(&self) -> Option<u64> {
+        if !self.accepted {
+            return None;
+        }
+        self.queue.iter().copied().find(|block| self.cached(*block).is_some())
+    }
+
+    /// Take `block`'s bytes to send, and it off the queue.
+    pub fn take_ready(&mut self, block: u64) -> Option<Vec<u8>> {
+        let data = self.cached(block)?.to_vec();
+        self.queue.retain(|queued| *queued != block);
+        self.queued.remove(&block);
+        Some(data)
     }
 
     pub fn bytes_sent(&self) -> u64 {
@@ -466,12 +742,6 @@ impl SendState {
         self.asked_at = None;
     }
 
-    pub fn next_block(&mut self) -> Option<u64> {
-        let block = self.queue.pop_front()?;
-        self.queued.remove(&block);
-        Some(block)
-    }
-
     pub fn has_work(&self) -> bool {
         self.accepted && !self.queue.is_empty()
     }
@@ -529,19 +799,21 @@ pub struct RecvState {
     /// What the `.part` was when it was opened, so a swap underneath the
     /// transfer is refused at completion instead of moved into place.
     pub part_identity: crate::security::filesystem::ObjectIdentity,
-    /// Buffered so a window's worth of blocks costs one write syscall instead
-    /// of one each. Blocks are 1008 bytes and arrive at up to
-    /// `XFER_BLOCKS_OUT_PER_SEC` across `XFER_MAX_ACTIVE` transfers, and this
-    /// runs on the network task — against a download folder on a share, a
-    /// cold disk, or one a virus scanner is watching, a syscall per block was
-    /// enough to starve UDP receive.
-    file: std::io::BufWriter<std::fs::File>,
-    /// Where `file`'s cursor is, when known. Blocks normally arrive in order,
-    /// so tracking this lets the common case skip the `seek` that would
-    /// otherwise flush the buffer on every block and undo the buffering.
-    /// `None` means "unknown, seek before writing".
-    write_pos: Option<u64>,
-    /// One bit per block.
+    /// The open part file. `None` while `writing` has it, and after a write
+    /// failed, which ends the transfer.
+    part: Option<OffLoop<PartHandle>>,
+    /// The write under way on the blocking pool, bringing the handle back.
+    writing: Option<oneshot::Receiver<PartDone>>,
+    /// Blocks that write covers.
+    writing_blocks: usize,
+    /// Blocks taken in and not yet handed to a write, neighbours joined.
+    pending: Vec<PendingRun>,
+    pending_blocks: usize,
+    /// Kept here as well as with the handle, to pass on to a stream.
+    claim: Option<Arc<PartClaim>>,
+    /// One bit per block received. Not a promise that it is on disk: a write
+    /// that fails later fails the whole transfer, and [`Self::finish`] has
+    /// everything written before the file is checked.
     have: Vec<u64>,
     have_blocks: u64,
     total_blocks: u64,
@@ -562,6 +834,48 @@ pub struct RecvState {
     /// here rather than walking every block already received each tick.
     first_missing: u64,
     reporter: ProgressReporter,
+}
+
+/// The part file, and the claim on its name. In this order: the file is
+/// closed before the claim is let go.
+struct PartHandle {
+    file: std::fs::File,
+    _claim: Option<Arc<PartClaim>>,
+}
+
+/// How a write ended: the handle back, or why it failed.
+type PartDone = std::io::Result<OffLoop<PartHandle>>;
+
+/// Bytes waiting to be written at `offset`.
+struct PendingRun {
+    offset: u64,
+    data: Vec<u8>,
+}
+
+fn write_runs(file: &mut std::fs::File, runs: &[PendingRun]) -> std::io::Result<()> {
+    for run in runs {
+        file.seek(SeekFrom::Start(run.offset))?;
+        file.write_all(&run.data)?;
+    }
+    Ok(())
+}
+
+/// The part file, from where it is held or from the write that has it, which
+/// is waited for. Blocking pool only.
+fn join_part(
+    held: Option<OffLoop<PartHandle>>,
+    writing: Option<oneshot::Receiver<PartDone>>,
+) -> PartDone {
+    if let Some(part) = held {
+        return Ok(part);
+    }
+    writing
+        .and_then(|writing| writing.blocking_recv().ok())
+        .unwrap_or_else(|| Err(part_writer_gone()))
+}
+
+fn part_writer_gone() -> std::io::Error {
+    std::io::Error::other("the part file's writer stopped")
 }
 
 impl RecvState {
@@ -592,11 +906,12 @@ impl RecvState {
             final_path,
             download_root,
             part_identity,
-            file: std::io::BufWriter::with_capacity(
-                XFER_WINDOW_BLOCKS * XFER_BLOCK_SIZE,
-                file,
-            ),
-            write_pos: None,
+            part: Some(OffLoop::new(PartHandle { file, _claim: None })),
+            writing: None,
+            writing_blocks: 0,
+            pending: Vec::new(),
+            pending_blocks: 0,
+            claim: None,
             have: vec![0u64; words],
             have_blocks: 0,
             total_blocks,
@@ -608,6 +923,69 @@ impl RecvState {
             first_missing: 0,
             reporter: ProgressReporter::default(),
         }
+    }
+
+    /// Hold `claim` for as long as this transfer has the part file open.
+    pub fn with_claim(mut self, claim: Arc<PartClaim>) -> Self {
+        if let Some(part) = self.part.as_mut() {
+            part._claim = Some(claim.clone());
+        }
+        self.claim = Some(claim);
+        self
+    }
+
+    /// The claim on the part file's name, for a stream that writes it too.
+    pub fn part_claim(&self) -> Option<Arc<PartClaim>> {
+        self.claim.clone()
+    }
+
+    /// Hand everything pending to a write on the blocking pool, behind the
+    /// one under way if there is one. With `handover`, a clone of the file's
+    /// handle goes there once all of it is written.
+    fn start_write(&mut self, handover: Option<oneshot::Sender<std::io::Result<std::fs::File>>>) {
+        let runs = std::mem::take(&mut self.pending);
+        self.writing_blocks += std::mem::take(&mut self.pending_blocks);
+        let (held, earlier) = (self.part.take(), self.writing.take());
+        let (tx, rx) = oneshot::channel();
+        off_loop(move || {
+            let done = join_part(held, earlier).and_then(|mut part| {
+                write_runs(&mut part.file, &runs)?;
+                Ok(part)
+            });
+            if let Some(handover) = handover {
+                let _ = handover.send(match &done {
+                    Ok(part) => part.file.try_clone(),
+                    Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+                });
+            }
+            let _ = tx.send(done);
+        });
+        self.writing = Some(rx);
+    }
+
+    /// Take in a write that has finished, and start the next once a window's
+    /// worth is waiting. Never waits for the disk. An error ends the transfer.
+    pub fn poll_writes(&mut self) -> std::io::Result<()> {
+        use oneshot::error::TryRecvError;
+        if let Some(writing) = self.writing.as_mut() {
+            let done = match writing.try_recv() {
+                Ok(done) => done,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Closed) => Err(part_writer_gone()),
+            };
+            self.writing = None;
+            self.writing_blocks = 0;
+            self.part = Some(done?);
+        }
+        if self.pending_blocks >= XFER_WINDOW_BLOCKS {
+            self.start_write(None);
+        }
+        Ok(())
+    }
+
+    /// Blocks held in memory: waiting to be written, or being written.
+    fn buffered_blocks(&self) -> usize {
+        self.pending_blocks + self.writing_blocks
     }
 
     fn advance_first_missing(&mut self) {
@@ -623,15 +1001,17 @@ impl RecvState {
             .min(self.size)
     }
 
-    /// A clone of the part file's handle for a stream to write through.
+    /// Give the part file over to a stream: marks this streaming, and sends a
+    /// clone of the handle once every block already taken in is written.
     ///
-    /// Flushed first so nothing buffered here lands on top of it later. The
-    /// clone shares this handle's cursor, which is why block requests stop
-    /// while streaming.
-    pub fn stream_handle(&mut self) -> std::io::Result<std::fs::File> {
-        self.file.flush()?;
-        self.write_pos = None;
-        self.file.get_ref().try_clone()
+    /// The clone shares this handle's cursor, so the two must never write at
+    /// once: block requests and writes stop until the stream has ended, and
+    /// the stream must wait for the clone before it starts.
+    pub fn hand_to_stream(&mut self) -> oneshot::Receiver<std::io::Result<std::fs::File>> {
+        self.set_streaming(true);
+        let (tx, rx) = oneshot::channel();
+        self.start_write(Some(tx));
+        rx
     }
 
     pub fn set_streaming(&mut self, streaming: bool) {
@@ -674,7 +1054,6 @@ impl RecvState {
         }
         self.advance_first_missing();
         self.inflight.clear();
-        self.write_pos = None;
         self.updated_at = Instant::now();
     }
 
@@ -690,7 +1069,8 @@ impl RecvState {
         }
     }
 
-    /// Store one block's payload. Returns whether it was new.
+    /// Take in one block's payload, to be written by [`Self::poll_writes`].
+    /// Returns whether it was new. An error is an earlier write's.
     ///
     /// A duplicate is written off as normal rather than treated as an error:
     /// re-requesting after a timeout races with the original arriving late,
@@ -728,18 +1108,26 @@ impl RecvState {
         if self.has(block) {
             return Ok(false);
         }
-        // Cleared first so any failure below leaves the cursor unknown rather
-        // than claimed: a half-applied seek or write must force a real seek
-        // next time, never let the next block land at a guessed offset.
-        let resuming_at = self.write_pos.take();
-        if resuming_at != Some(offset) {
-            self.file.seek(SeekFrom::Start(offset))?;
+        self.poll_writes()?;
+        // [`Self::next_requests`] leaves room for all it asks for, so only a
+        // block that came after its request had lapsed, or was never asked
+        // for, finds none. It is not marked received, so it is asked for
+        // again once there is.
+        if self.buffered_blocks() >= XFER_WRITE_BACKLOG_BLOCKS {
+            tracing::debug!("Ember Transfer: the disk is behind; block {block} will be asked for again");
+            return Ok(false);
         }
-        self.file.write_all(data)?;
-        self.write_pos = Some(offset + data.len() as u64);
+        match self.pending.last_mut() {
+            Some(run) if run.offset + run.data.len() as u64 == offset => {
+                run.data.extend_from_slice(data);
+            }
+            _ => self.pending.push(PendingRun { offset, data: data.to_vec() }),
+        }
+        self.pending_blocks += 1;
         self.set(block);
         self.have_blocks = self.have_blocks.saturating_add(1);
         self.advance_first_missing();
+        self.poll_writes()?;
         Ok(true)
     }
 
@@ -747,14 +1135,19 @@ impl RecvState {
         self.have_blocks >= self.total_blocks
     }
 
+    /// Wait out the write under way, write what is left and commit it all.
+    /// Blocking pool only.
+    ///
+    /// The verify pass that follows reopens the part file by path, so every
+    /// block has to be in it by then.
     pub fn finish(&mut self) -> std::io::Result<()> {
-        // `flush` empties the buffer into the file; `sync_all` on the inner
-        // handle then commits it. The verify pass that follows reopens the
-        // part file by path, so the flush has to happen before it, not just
-        // whenever the writer is dropped.
-        self.file.flush()?;
-        self.write_pos = None;
-        self.file.get_ref().sync_all()
+        let mut part = join_part(self.part.take(), self.writing.take())?;
+        self.writing_blocks = 0;
+        write_runs(&mut part.file, &std::mem::take(&mut self.pending))?;
+        self.pending_blocks = 0;
+        part.file.sync_all()?;
+        self.part = Some(part);
+        Ok(())
     }
 
     /// Percentage to report, if it is due. See [`ProgressReporter::due`].
@@ -773,6 +1166,9 @@ impl RecvState {
     /// Keeps [`XFER_WINDOW_BLOCKS`] outstanding. A block whose request has
     /// gone unanswered past [`XFER_BLOCK_TIMEOUT_MS`] is eligible again, which
     /// is the whole of the loss recovery: nothing is lost, it is just late.
+    ///
+    /// Asks for no more than there is memory to take in, so a disk that has
+    /// stopped taking writes stops the requests rather than losing answers.
     pub fn next_requests(&mut self, now: Instant) -> Vec<(u64, u16)> {
         if self.streaming {
             return Vec::new();
@@ -780,7 +1176,9 @@ impl RecvState {
         let timeout = Duration::from_millis(XFER_BLOCK_TIMEOUT_MS);
         self.inflight
             .retain(|_, at| now.saturating_duration_since(*at) <= timeout);
-        let mut budget = XFER_WINDOW_BLOCKS.saturating_sub(self.inflight.len());
+        let room = XFER_WRITE_BACKLOG_BLOCKS
+            .saturating_sub(self.buffered_blocks() + self.inflight.len());
+        let mut budget = XFER_WINDOW_BLOCKS.saturating_sub(self.inflight.len()).min(room);
         if budget == 0 {
             return Vec::new();
         }
@@ -969,6 +1367,280 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    impl SendState {
+        /// The first `len` bytes of the block at `offset`, asked for and read
+        /// as the network task does it. With no runtime the disk job runs in
+        /// place, so the second look has its result.
+        fn read_block(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            let block = offset / XFER_BLOCK_SIZE as u64;
+            self.accepted = true;
+            self.enqueue(block, 1);
+            for _ in 0..2 {
+                self.pump_reads();
+                if let Some(e) = self.take_source_error() {
+                    return Err(e);
+                }
+                if let Some(data) = self.take_ready(block) {
+                    return Ok(data[..len].to_vec());
+                }
+            }
+            panic!("block {block} was never read");
+        }
+
+        fn next_block(&mut self) -> Option<u64> {
+            let block = self.queue.pop_front()?;
+            self.queued.remove(&block);
+            Some(block)
+        }
+    }
+
+    /// Put `recv` in the middle of a write that ends only when the test says
+    /// so: the handle as the disk job holds it, and where that job reports.
+    fn stall_write(recv: &mut RecvState) -> (OffLoop<PartHandle>, oneshot::Sender<PartDone>) {
+        let part = recv.part.take().expect("no write under way");
+        let (tx, rx) = oneshot::channel();
+        recv.writing = Some(rx);
+        (part, tx)
+    }
+
+    fn take_in(recv: &mut RecvState, blocks: std::ops::Range<u64>) {
+        for block in blocks {
+            let offset = block * XFER_BLOCK_SIZE as u64;
+            assert!(recv.write_block(offset, &block_bytes(block, XFER_BLOCK_SIZE)).unwrap());
+        }
+    }
+
+    fn expected_file(blocks: u64) -> Vec<u8> {
+        (0..blocks).flat_map(|block| block_bytes(block, XFER_BLOCK_SIZE)).collect()
+    }
+
+    async fn finish_off_loop(mut recv: RecvState) -> RecvState {
+        tokio::task::spawn_blocking(move || {
+            recv.finish().unwrap();
+            recv
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Jobs queued behind a write still going run after it and in order: the
+    /// last bytes given for an offset are the ones left there.
+    #[tokio::test]
+    async fn writes_land_in_the_order_they_were_made() {
+        let (mut recv, _dir) = temp_recv(XFER_BLOCK_SIZE as u64);
+        let (part, tx) = stall_write(&mut recv);
+        for value in 1..=5u8 {
+            recv.pending.push(PendingRun { offset: 0, data: vec![value; XFER_BLOCK_SIZE] });
+            recv.pending_blocks += 1;
+            recv.start_write(None);
+        }
+        assert!(tx.send(Ok(part)).is_ok());
+        let recv = finish_off_loop(recv).await;
+        assert_eq!(std::fs::read(&recv.part_path).unwrap(), vec![5u8; XFER_BLOCK_SIZE]);
+    }
+
+    /// While a write is stuck, blocks are taken in without waiting until the
+    /// backlog is full, and no more are asked for than fit in it. One too many
+    /// is refused, not lost, and asked for once the disk is back.
+    #[test]
+    fn a_stalled_disk_stops_requests_and_loses_nothing() {
+        let backlog = XFER_WRITE_BACKLOG_BLOCKS as u64;
+        let blocks = backlog + 10;
+        let (mut recv, _dir) = temp_recv(blocks * XFER_BLOCK_SIZE as u64);
+        let now = Instant::now();
+        let (part, tx) = stall_write(&mut recv);
+        take_in(&mut recv, 0..backlog - 5);
+        assert!(recv.writing.is_some(), "still the one write under way");
+        assert_eq!(recv.next_requests(now), vec![(backlog - 5, 5)], "only what there is room for");
+        take_in(&mut recv, backlog - 5..backlog);
+        assert!(recv.next_requests(now).is_empty());
+
+        let extra = block_bytes(backlog, XFER_BLOCK_SIZE);
+        assert!(!recv.write_block(backlog * XFER_BLOCK_SIZE as u64, &extra).unwrap());
+        assert!(!recv.has(backlog), "a refused block is still missing");
+
+        assert!(tx.send(Ok(part)).is_ok());
+        recv.poll_writes().unwrap();
+        recv.poll_writes().unwrap();
+        assert_eq!(recv.next_requests(now), vec![(backlog, 10)]);
+        take_in(&mut recv, backlog..blocks);
+        assert!(recv.is_complete());
+        recv.finish().unwrap();
+        assert_eq!(std::fs::read(&recv.part_path).unwrap(), expected_file(blocks));
+    }
+
+    /// A write that failed fails the transfer at the next look, as a failed
+    /// flush did, and it cannot be finished either.
+    #[test]
+    fn a_failed_write_is_reported() {
+        let (mut recv, _dir) = temp_recv(XFER_BLOCK_SIZE as u64 * 2);
+        let (_part, tx) = stall_write(&mut recv);
+        assert!(tx.send(Err(std::io::Error::other("disk full"))).is_ok());
+        assert!(recv.poll_writes().is_err());
+        assert!(recv.finish().is_err());
+    }
+
+    /// The bytes still in memory, and the write under way, are both in the
+    /// file before it is checked.
+    #[tokio::test]
+    async fn everything_is_written_before_the_file_is_checked() {
+        let blocks = XFER_WINDOW_BLOCKS as u64 + 3;
+        let (mut recv, _dir) = temp_recv(blocks * XFER_BLOCK_SIZE as u64);
+        let (part, tx) = stall_write(&mut recv);
+        take_in(&mut recv, 0..blocks);
+        assert!(recv.is_complete());
+        let finishing = tokio::spawn(finish_off_loop(recv));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!finishing.is_finished(), "waits for the write under way");
+        assert!(tx.send(Ok(part)).is_ok());
+        let recv = finishing.await.unwrap();
+        assert_eq!(std::fs::read(&recv.part_path).unwrap(), expected_file(blocks));
+    }
+
+    /// The stream gets the file only once the blocks already taken in are in
+    /// it, behind a write still going.
+    #[tokio::test]
+    async fn a_stream_is_given_the_file_after_the_writes_before_it() {
+        let (mut recv, _dir) = temp_recv(XFER_BLOCK_SIZE as u64 * 3);
+        let (part, tx) = stall_write(&mut recv);
+        take_in(&mut recv, 0..2);
+        let mut handover = recv.hand_to_stream();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(handover.try_recv().is_err(), "the earlier write still has the file");
+        assert!(tx.send(Ok(part)).is_ok());
+        let file = handover.await.unwrap().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), XFER_BLOCK_SIZE as u64 * 2);
+        assert_eq!(std::fs::read(&recv.part_path).unwrap(), expected_file(2));
+    }
+
+    fn reopen(from: &std::path::Path, size: u64, claim: Arc<PartClaim>) -> RecvState {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .truncate(true)
+            .open(from)
+            .unwrap();
+        let identity = crate::security::filesystem::object_identity_from_file(&file).unwrap();
+        let dir = from.parent().unwrap().to_path_buf();
+        RecvState::new(
+            [1u8; 16],
+            [2u8; 32],
+            [3u8; 32],
+            "x.bin".into(),
+            size,
+            [0u8; 32],
+            from.to_path_buf(),
+            dir.join("x.bin"),
+            dir,
+            identity,
+            file,
+        )
+        .with_claim(claim)
+    }
+
+    /// Cancelled with a write still going, a transfer leaves no file, and one
+    /// restarted under the same id opens the name only after that: the old
+    /// write reaches neither the new transfer nor its file.
+    #[tokio::test]
+    async fn a_cancel_during_a_write_leaves_no_file_and_a_restart_waits_for_it() {
+        let size = XFER_BLOCK_SIZE as u64 * 2;
+        let (unused, dir) = temp_recv(size);
+        drop(unused);
+        let name = format!("ember-xfer-cancel-{}.part", rand::random::<u64>());
+        let path = dir.0.join(&name);
+        let mut old = reopen(&path, size, PartClaim::acquire(name.clone()).await);
+        let (mut part, tx) = stall_write(&mut old);
+
+        discard_part(old.part_path.clone());
+        drop(old);
+        let restart = tokio::spawn(PartClaim::acquire(name));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!restart.is_finished(), "the name is still in use");
+        assert!(path.exists(), "not deleted under the write");
+
+        part.file.write_all(b"late").unwrap();
+        assert!(tx.send(Ok(part)).is_err(), "nobody is left to take the result");
+        let claim = tokio::time::timeout(Duration::from_secs(10), restart)
+            .await
+            .expect("the name is let go once the write ends")
+            .unwrap();
+        assert!(!path.exists(), "nothing is left of the cancelled transfer");
+
+        let mut new = reopen(&path, size, claim);
+        take_in(&mut new, 0..2);
+        let new = finish_off_loop(new).await;
+        assert_eq!(std::fs::read(&new.part_path).unwrap(), expected_file(2));
+    }
+
+    /// Nothing deletes a part file its transfer merely let go of.
+    #[tokio::test]
+    async fn a_part_file_is_kept_unless_it_is_discarded() {
+        let (unused, dir) = temp_recv(1);
+        drop(unused);
+        let name = format!("ember-xfer-kept-{}.part", rand::random::<u64>());
+        let path = dir.0.join(&name);
+        drop(reopen(&path, 1, PartClaim::acquire(name.clone()).await));
+        let again = tokio::time::timeout(Duration::from_secs(10), PartClaim::acquire(name.clone()))
+            .await
+            .expect("let go");
+        assert!(path.exists());
+
+        drop(again);
+        discard_part(path.clone());
+        let _claim = tokio::time::timeout(Duration::from_secs(10), PartClaim::acquire(name))
+            .await
+            .expect("let go");
+        assert!(!path.exists(), "with nothing using it, it goes at once");
+    }
+
+    /// While a read is stuck, a block asked for stays queued, once, and no
+    /// second read starts.
+    #[test]
+    fn a_stalled_read_keeps_its_blocks_queued() {
+        let (mut send, _dir, contents) = temp_send(3);
+        send.accepted = true;
+        let (tx, rx) = oneshot::channel();
+        send.reading = Some(rx);
+        for _ in 0..3 {
+            send.enqueue(1, 1);
+            send.pump_reads();
+        }
+        assert_eq!(send.queue.len(), 1);
+        assert_eq!(send.next_ready(), None);
+        assert!(send.handle.is_none(), "nothing else opened the file");
+
+        let read = read_window(None, &send.path, None, 1, send.size);
+        assert!(tx.send(read).is_ok());
+        send.pump_reads();
+        assert!(send.reading.is_none(), "the window had all that was asked for");
+        assert_eq!(send.next_ready(), Some(1));
+        assert_eq!(send.queue.len(), 1, "queued until it is taken");
+        assert_eq!(send.take_ready(1).unwrap(), contents[XFER_BLOCK_SIZE..XFER_BLOCK_SIZE * 2]);
+        assert!(!send.has_work());
+    }
+
+    /// Two windows still being sent from are not given up for a third.
+    #[test]
+    fn a_window_with_blocks_still_queued_is_kept() {
+        let window = XFER_WINDOW_BLOCKS as u64;
+        let (mut send, _dir, _) = temp_send(window * 3);
+        send.accepted = true;
+        for block in [0, window, window * 2] {
+            send.enqueue(block, 1);
+        }
+        for _ in 0..5 {
+            send.pump_reads();
+        }
+        assert_eq!(send.windows.len(), READ_WINDOWS_HELD);
+        assert!(send.take_ready(0).is_some());
+        assert!(send.take_ready(window * 2).is_none());
+        send.pump_reads();
+        send.pump_reads();
+        assert!(send.take_ready(window).is_some());
+        assert!(send.take_ready(window * 2).is_some());
     }
 
     fn temp_recv(size: u64) -> (RecvState, TempDir) {
@@ -1574,6 +2246,68 @@ mod tests {
         // continuing from wherever the last read left off.
         assert_eq!(send.read_block(0, 4).unwrap(), vec![1u8; 4]);
         drop(guard);
+    }
+
+    /// Read off the caller's thread, the file reads as it does in place, and
+    /// one that is missing still fails the first read.
+    #[tokio::test]
+    async fn the_source_is_opened_and_read_on_another_thread() {
+        async fn read(send: &mut SendState, block: u64) -> std::io::Result<Vec<u8>> {
+            send.accepted = true;
+            send.enqueue(block, 1);
+            for _ in 0..500 {
+                send.pump_reads();
+                if let Some(e) = send.take_source_error() {
+                    return Err(e);
+                }
+                if let Some(data) = send.take_ready(block) {
+                    return Ok(data);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the read never finished");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "ember-xfer-open-{}-{}.bin",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut body = vec![1u8; XFER_BLOCK_SIZE];
+        body.extend([2u8; 10]);
+        std::fs::write(&path, &body).unwrap();
+        let size = body.len() as u64;
+        let new = || SendState::new([0u8; 16], [0u8; 32], [3u8; 32], "f".into(), size, path.clone());
+
+        let mut send = new();
+        assert_eq!(read(&mut send, 1).await.unwrap(), vec![2u8; 10]);
+        assert_eq!(read(&mut send, 0).await.unwrap(), vec![1u8; XFER_BLOCK_SIZE]);
+        drop(send);
+
+        std::fs::remove_file(&path).unwrap();
+        let mut gone = new();
+        assert!(read(&mut gone, 0).await.is_err());
+    }
+
+    /// The stamp an offer carries is of the file that was hashed: one that
+    /// changed meanwhile, or is not there, is not offered.
+    #[test]
+    fn a_file_that_changes_while_it_is_hashed_is_not_offered() {
+        let (send, _dir, contents) = temp_send(1);
+        let path = send.path.clone();
+        let (read, stamp) =
+            read_stamped(&path, || std::fs::read(&path).map_err(|e| e.to_string())).unwrap();
+        assert_eq!(read, contents);
+        assert_eq!(stamp, SourceStamp::of_path(&path).unwrap());
+        assert_eq!(stamp.size(), send.size);
+
+        let changed = read_stamped(&path, || {
+            std::fs::write(&path, b"saved over").map_err(|e| e.to_string())
+        });
+        assert_eq!(changed.unwrap_err(), OfferPrepareError::Changed);
+        let failed = read_stamped(&path, || Err::<(), _>("no".to_string()));
+        assert_eq!(failed.unwrap_err(), OfferPrepareError::Unreadable("no".into()));
+        let missing = read_stamped(&path.with_extension("missing"), || Ok(()));
+        assert!(matches!(missing, Err(OfferPrepareError::Unreadable(_))));
     }
 
     /// A file saved over after it was offered is not served as the offer: the

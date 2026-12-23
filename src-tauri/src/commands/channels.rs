@@ -1161,6 +1161,7 @@ pub async fn create_channel(
         .try_send(NetworkCommand::AnnounceChannelPresence {
             channel_id: ident.channel_id,
             departed: false,
+            done: None,
         });
 
     let invite = ChannelInvite {
@@ -1620,6 +1621,7 @@ async fn publish_join_presence(state: &AppState, invite: &ChannelInvite, usernam
         .try_send(NetworkCommand::AnnounceChannelPresence {
             channel_id: invite.channel_id,
             departed: false,
+            done: None,
         });
 }
 
@@ -1674,6 +1676,7 @@ pub(crate) async fn step_out_of_room(state: &AppState, channel_id: &str) -> Resu
                 .try_send(NetworkCommand::AnnounceChannelPresence {
                     channel_id: id,
                     departed: true,
+                    done: None,
                 });
         }
     }
@@ -1824,16 +1827,28 @@ async fn retire_deleted_room(state: &AppState, owned: &OwnedChannel) -> Result<(
     // sealed with. The DHT notice the tombstone leaves owed is the one that
     // is retried until it lands.
     // Queued with room to wait for, not dropped on a full queue: it is the
-    // only word the members online now get.
+    // only word the members online now get. Then waited on, since it is sealed
+    // and addressed from the key and roster the purge below takes; the delete
+    // goes ahead whether or not it went out in time.
     if owned.row.in_room_now() {
-        let _ = crate::commands::errors::bounded_send(
+        let (done, sent) = tokio::sync::oneshot::channel();
+        let queued = crate::commands::errors::bounded_send(
             &state.network_tx,
             NetworkCommand::AnnounceChannelPresence {
                 channel_id: owned.channel_id,
                 departed: true,
+                done: Some(done),
             },
         )
         .await;
+        if queued.is_ok() {
+            let _ = crate::commands::errors::await_reply(
+                sent,
+                "network_busy",
+                "The network task is unavailable",
+            )
+            .await;
+        }
     }
     let db = state.db.clone();
     let id = channel_id.clone();
@@ -2937,16 +2952,24 @@ pub async fn send_channel_message(
 
 #[ember_macros::command]
 pub async fn mark_channel_messages_read(
+    app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     channel_id: String,
 ) -> Result<(), String> {
     require_ember(&state).await?;
     let channel_id = parse_channel_id(&channel_id)?;
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&channel_id))
+    let id = channel_id.clone();
+    let up_to = tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("channels_read_failed", "Could not mark read", e))?;
+    // Every window and browser tab counts unread for itself. A line past
+    // `up_to` was stored since, and its badge must stand.
+    let _ = app.emit(
+        "ember:channel-marked-read",
+        serde_json::json!({ "channel_id": channel_id, "up_to": up_to }),
+    );
     Ok(())
 }
 
@@ -7082,19 +7105,30 @@ async fn offer_channel_transfer_from(
         }
         // Cached for the QUIC stream that will serve it, so a 2 GiB file is
         // read once here rather than again when the recipient connects.
-        let tree = crate::network::ember::attach_stream::hash_for_serving(&canonical)
-            .map_err(|e| coded_ctx("channels_xfer_failed", "Could not read that file", e))?;
+        use crate::network::ember::xfer::{read_stamped, OfferPrepareError};
+        let (tree, stamp) = read_stamped(&canonical, || {
+            crate::network::ember::attach_stream::hash_for_serving(&canonical)
+        })
+        .map_err(|e| match e {
+            OfferPrepareError::Changed => coded(
+                "channels_xfer_source_changed",
+                "The file changed or was moved before it could be offered",
+            ),
+            OfferPrepareError::Unreadable(e) => {
+                coded_ctx("channels_xfer_failed", "Could not read that file", e)
+            }
+        })?;
         if tree.file_size != meta.len() {
             return Err(coded(
                 "channels_xfer_failed",
                 "That file changed while it was being prepared",
             ));
         }
-        Ok((canonical, name, meta.len(), tree))
+        Ok((canonical, name, meta.len(), tree, stamp))
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))??;
-    let (canonical, name, size, tree) = prepared;
+    let (canonical, name, size, tree, stamp) = prepared;
 
     let mut channel_id_bytes = [0u8; 16];
     hex::decode_to_slice(&channel_id, &mut channel_id_bytes)
@@ -7112,6 +7146,7 @@ async fn offer_channel_transfer_from(
             name,
             size,
             root: tree.root_hash,
+            stamp,
             tx,
         })
         .map_err(|_| coded("channels_xfer_failed", "Network is busy"))?;

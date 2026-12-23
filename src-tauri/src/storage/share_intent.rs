@@ -77,7 +77,46 @@ pub enum UnshareOrigin {
     Unknown,
 }
 
+/// What the store said explicitly about one hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplicitMark {
+    Denied(UnshareOrigin),
+    Allowed,
+    /// Neither: the catalog's own value applies.
+    Unset,
+}
+
+/// A write that can be undone per hash, unless something wrote the hash since.
+#[derive(Debug)]
+pub struct RecordedWrite<T> {
+    /// What each hash of the batch held before it.
+    pub prior: Vec<([u8; 16], T)>,
+    /// The write's place in the write order.
+    pub seq: u64,
+}
+
 impl PersistedShareIntent {
+    fn mark_of(&self, key: &str) -> ExplicitMark {
+        match self.origin_of(key) {
+            Some(origin) => ExplicitMark::Denied(origin),
+            None if self.explicit_allow.contains(key) => ExplicitMark::Allowed,
+            None => ExplicitMark::Unset,
+        }
+    }
+
+    /// Put `key` back to exactly `mark`, origin included.
+    fn set_mark(&mut self, key: String, mark: ExplicitMark) {
+        self.denied.remove(&key);
+        self.auto_denied.remove(&key);
+        self.origin_unknown.remove(&key);
+        self.explicit_allow.remove(&key);
+        match mark {
+            ExplicitMark::Denied(origin) => self.deny(key, origin),
+            ExplicitMark::Allowed => self.allow(key),
+            ExplicitMark::Unset => {}
+        }
+    }
+
     fn origin_of(&self, key: &str) -> Option<UnshareOrigin> {
         if !self.denied.contains(key) {
             None
@@ -115,6 +154,17 @@ impl PersistedShareIntent {
         self.explicit_allow.insert(key);
     }
 
+    fn set_friends_only(&mut self, choices: &[([u8; 16], bool)]) {
+        for (hash, on) in choices {
+            let key = normalize_hash(hash);
+            if *on {
+                self.friends_only.insert(key);
+            } else {
+                self.friends_only.remove(&key);
+            }
+        }
+    }
+
     fn deny_in_effect(&self, key: &str, origin: UnshareOrigin) -> bool {
         self.denied.contains(key)
             && !self.explicit_allow.contains(key)
@@ -136,12 +186,98 @@ impl PersistedShareIntent {
     }
 }
 
+/// The hashes sharing is refused for, by the rules of
+/// [`ShareIntentStore::effective_shared`]: what must not be offered whatever
+/// the Library row or the catalog says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeniedHashes {
+    /// Nothing may be shared: the store failed, or has yet to settle.
+    everything: bool,
+    denied: HashSet<[u8; 16]>,
+    /// While sharing fails closed, the only hashes that may be.
+    allowed_only: Option<HashSet<[u8; 16]>>,
+}
+
+impl DeniedHashes {
+    pub fn contains(&self, hash: &[u8; 16]) -> bool {
+        self.everything
+            || self.denied.contains(hash)
+            || self.allowed_only.as_ref().is_some_and(|allowed| !allowed.contains(hash))
+    }
+
+    /// Whether this is no answer about any one file, only that none may be
+    /// shared for now.
+    pub fn is_everything(&self) -> bool {
+        self.everything
+    }
+
+    pub(crate) fn everything() -> Arc<Self> {
+        Arc::new(Self { everything: true, ..Default::default() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(hashes: &[[u8; 16]]) -> Arc<Self> {
+        Arc::new(Self {
+            denied: hashes.iter().copied().collect(),
+            ..Default::default()
+        })
+    }
+}
+
+fn decode_hashes(keys: &HashSet<String>) -> HashSet<[u8; 16]> {
+    keys.iter()
+        .filter_map(|key| {
+            let mut hash = [0u8; 16];
+            hex::decode_to_slice(key, &mut hash).ok()?;
+            Some(hash)
+        })
+        .collect()
+}
+
+/// The store as of its last change, for readers that must not wait for its
+/// lock, which a writer holds across an fsync.
+#[derive(Default)]
+struct IntentView {
+    denied: Arc<DeniedHashes>,
+    friends_only: Arc<HashSet<[u8; 16]>>,
+}
+
+impl IntentView {
+    fn of(state: &PersistedShareIntent) -> Self {
+        Self {
+            denied: Arc::new(DeniedHashes {
+                everything: false,
+                denied: decode_hashes(&state.denied),
+                allowed_only: state.fail_closed.then(|| decode_hashes(&state.explicit_allow)),
+            }),
+            friends_only: Arc::new(decode_hashes(&state.friends_only)),
+        }
+    }
+}
+
+/// Moves whenever the answers of [`denied_hashes_if_ready`] and
+/// [`friends_only_hashes_if_ready`] may have changed.
+static INTENT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// See [`INTENT_EPOCH`]. Read it before the hashes it is to vouch for.
+pub fn intent_epoch() -> u64 {
+    INTENT_EPOCH.load(Ordering::Acquire)
+}
+
+fn bump_intent_epoch() {
+    INTENT_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
 pub struct ShareIntentStore {
+    /// Held only to swap or copy it.
+    view: parking_lot::RwLock<Arc<IntentView>>,
     path: std::path::PathBuf,
     state: parking_lot::RwLock<PersistedShareIntent>,
     /// [`WRITE_SEQUENCE`] value of the last explicit write per hash, this
     /// session. Taken only while `state` is write-locked.
     write_seq: parking_lot::Mutex<HashMap<[u8; 16], u64>>,
+    /// The same for friends-only choices.
+    scope_seq: parking_lot::Mutex<HashMap<[u8; 16], u64>>,
 }
 
 /// Orders explicit share-intent writes; see
@@ -181,6 +317,7 @@ impl GlobalSlot {
     fn set(&self, value: Slot) {
         let _settle = self.settle.lock();
         *self.slot.write() = value;
+        bump_intent_epoch();
         self.settled.notify_all();
     }
 
@@ -193,6 +330,7 @@ impl GlobalSlot {
             return false;
         }
         *slot = value;
+        bump_intent_epoch();
         self.settled.notify_all();
         true
     }
@@ -253,6 +391,13 @@ impl ShareIntentStore {
         write_state(&self.path, state)
     }
 
+    /// Bring the view up to `state`, once a change to it stands.
+    fn publish_view(&self, state: &PersistedShareIntent) {
+        let view = Arc::new(IntentView::of(state));
+        *self.view.write() = view;
+        bump_intent_epoch();
+    }
+
     fn mutate(
         &self,
         mutation: impl FnOnce(&mut PersistedShareIntent) -> io::Result<()>,
@@ -264,6 +409,7 @@ impl ShareIntentStore {
             *guard = before;
             return Err(error);
         }
+        self.publish_view(&guard);
         Ok(())
     }
 
@@ -288,8 +434,68 @@ impl ShareIntentStore {
     /// is not persisted: the reconcile re-asserts every independent deny on
     /// each pass, and each persist is a pretty-printed, fsync'd rewrite of
     /// the whole store.
+    #[cfg(test)]
     pub fn set_explicit_batch(&self, updates: &[([u8; 16], bool)]) -> io::Result<bool> {
         self.apply_explicit_batch(updates, None, UnshareOrigin::User)
+    }
+
+    /// [`Self::set_explicit_batch_from`], reporting what it replaced, for a
+    /// caller that may have to undo it ([`Self::restore_explicit_batch`]).
+    pub fn set_explicit_batch_recording(
+        &self,
+        updates: &[([u8; 16], bool)],
+        origin: UnshareOrigin,
+    ) -> io::Result<RecordedWrite<ExplicitMark>> {
+        let mut state = self.state.write();
+        let mut write_seq = self.write_seq.lock();
+        let prior = updates
+            .iter()
+            .map(|(hash, _)| (*hash, state.mark_of(&normalize_hash(hash))))
+            .collect();
+        let (_, seq) = self.apply_explicit_locked(&mut state, &mut write_seq, updates, None, origin)?;
+        Ok(RecordedWrite { prior, seq })
+    }
+
+    /// Put each hash back to its mark, except those written after `seq`.
+    /// Returns the hashes that do not hold their mark now, and the error if
+    /// the store could not be saved. A denial is kept in memory even then: it
+    /// only withholds, and the next launch re-derives it from known.met.
+    pub fn restore_explicit_batch(
+        &self,
+        marks: &[([u8; 16], ExplicitMark)],
+        seq: u64,
+    ) -> (HashSet<[u8; 16]>, Option<io::Error>) {
+        let mut state = self.state.write();
+        let mut write_seq = self.write_seq.lock();
+        let (todo, newer): (Vec<_>, Vec<_>) = marks
+            .iter()
+            .copied()
+            .partition(|(hash, _)| write_seq.get(hash).is_none_or(|last| *last <= seq));
+        let mut kept: HashSet<[u8; 16]> = newer.into_iter().map(|(hash, _)| hash).collect();
+        if todo.is_empty() {
+            return (kept, None);
+        }
+        let before = state.clone();
+        for (hash, mark) in &todo {
+            state.set_mark(normalize_hash(hash), *mark);
+        }
+        let error = self.persist_state(&state).err();
+        if error.is_some() {
+            *state = before;
+            for (hash, mark) in &todo {
+                if matches!(mark, ExplicitMark::Denied(_)) {
+                    state.set_mark(normalize_hash(hash), *mark);
+                } else {
+                    kept.insert(*hash);
+                }
+            }
+        }
+        self.publish_view(&state);
+        let restored = WRITE_SEQUENCE.fetch_add(1, Ordering::AcqRel) + 1;
+        for (hash, _) in &todo {
+            write_seq.insert(*hash, restored);
+        }
+        (kept, error)
     }
 
     /// [`Self::set_explicit_batch`], with the denials in it recorded as made
@@ -329,6 +535,19 @@ impl ShareIntentStore {
     ) -> io::Result<bool> {
         let mut state = self.state.write();
         let mut write_seq = self.write_seq.lock();
+        self.apply_explicit_locked(&mut state, &mut write_seq, updates, ticket, origin)
+            .map(|(changed, _)| changed)
+    }
+
+    /// Whether anything changed, and the write's place in the write order.
+    fn apply_explicit_locked(
+        &self,
+        state: &mut PersistedShareIntent,
+        write_seq: &mut HashMap<[u8; 16], u64>,
+        updates: &[([u8; 16], bool)],
+        ticket: Option<u64>,
+        origin: UnshareOrigin,
+    ) -> io::Result<(bool, u64)> {
         let updates: Vec<([u8; 16], bool)> = updates
             .iter()
             .copied()
@@ -367,17 +586,18 @@ impl ShareIntentStore {
                     "share-intent store exceeds its safety limit",
                 ));
             }
-            if let Err(error) = self.persist_state(&state) {
+            if let Err(error) = self.persist_state(state) {
                 *state = before;
                 return Err(error);
             }
+            self.publish_view(state);
         }
         // Stamped even when nothing changed: a re-share of an already-allowed
         // file is still newer than a deny queued before it.
         for (hash, _) in &updates {
             write_seq.insert(*hash, seq);
         }
-        Ok(!in_effect)
+        Ok((!in_effect, seq))
     }
 
     pub fn enter_fail_closed(&self) -> io::Result<()> {
@@ -387,6 +607,7 @@ impl ShareIntentStore {
             Ok(())
         })?;
         FORCE_UNSHARED.store(false, Ordering::Release);
+        bump_intent_epoch();
         Ok(())
     }
 
@@ -420,33 +641,83 @@ impl ShareIntentStore {
     /// Record friends-only choices. Returns whether anything changed (and was
     /// persisted); a batch already in effect is not rewritten.
     pub fn set_friends_only_batch(&self, updates: &[([u8; 16], bool)]) -> io::Result<bool> {
-        let in_effect = {
-            let state = self.state.read();
-            updates
-                .iter()
-                .all(|(hash, on)| state.friends_only.contains(&normalize_hash(hash)) == *on)
-        };
-        if in_effect {
-            return Ok(false);
-        }
-        self.mutate(|state| {
-            for (hash, on) in updates {
-                let key = normalize_hash(hash);
-                if *on {
-                    state.friends_only.insert(key);
-                } else {
-                    state.friends_only.remove(&key);
-                }
-            }
-            if state.friends_only.len() > MAX_INTENTS {
-                return Err(io::Error::new(
+        let write = self.set_friends_only_recording(updates)?;
+        Ok(write
+            .prior
+            .iter()
+            .zip(updates)
+            .any(|((_, was), (_, on))| was != on))
+    }
+
+    /// [`Self::set_friends_only_batch`], reporting what it replaced, for a
+    /// caller that may have to undo it ([`Self::restore_friends_only_batch`]).
+    pub fn set_friends_only_recording(
+        &self,
+        updates: &[([u8; 16], bool)],
+    ) -> io::Result<RecordedWrite<bool>> {
+        let mut state = self.state.write();
+        let mut scope_seq = self.scope_seq.lock();
+        let prior: Vec<([u8; 16], bool)> = updates
+            .iter()
+            .map(|(hash, _)| (*hash, state.friends_only.contains(&normalize_hash(hash))))
+            .collect();
+        if prior.iter().zip(updates).any(|((_, was), (_, on))| was != on) {
+            let before = state.clone();
+            state.set_friends_only(updates);
+            let saved = if state.friends_only.len() > MAX_INTENTS {
+                Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "share-intent store exceeds its safety limit",
-                ));
+                ))
+            } else {
+                self.persist_state(&state)
+            };
+            if let Err(error) = saved {
+                *state = before;
+                return Err(error);
             }
-            Ok(())
-        })?;
-        Ok(true)
+            self.publish_view(&state);
+        }
+        // Stamped even when nothing changed, as explicit writes are.
+        let seq = WRITE_SEQUENCE.fetch_add(1, Ordering::AcqRel) + 1;
+        for (hash, _) in updates {
+            scope_seq.insert(*hash, seq);
+        }
+        Ok(RecordedWrite { prior, seq })
+    }
+
+    /// [`Self::restore_explicit_batch`] for friends-only choices; here it is a
+    /// restriction that is kept in memory when the save fails.
+    pub fn restore_friends_only_batch(
+        &self,
+        choices: &[([u8; 16], bool)],
+        seq: u64,
+    ) -> (HashSet<[u8; 16]>, Option<io::Error>) {
+        let mut state = self.state.write();
+        let mut scope_seq = self.scope_seq.lock();
+        let (todo, newer): (Vec<_>, Vec<_>) = choices
+            .iter()
+            .copied()
+            .partition(|(hash, _)| scope_seq.get(hash).is_none_or(|last| *last <= seq));
+        let mut kept: HashSet<[u8; 16]> = newer.into_iter().map(|(hash, _)| hash).collect();
+        if todo.is_empty() {
+            return (kept, None);
+        }
+        let before = state.clone();
+        state.set_friends_only(&todo);
+        let error = self.persist_state(&state).err();
+        if error.is_some() {
+            *state = before;
+            let (restrict, lift): (Vec<_>, Vec<_>) = todo.iter().copied().partition(|(_, on)| *on);
+            state.set_friends_only(&restrict);
+            kept.extend(lift.into_iter().map(|(hash, _)| hash));
+        }
+        self.publish_view(&state);
+        let restored = WRITE_SEQUENCE.fetch_add(1, Ordering::AcqRel) + 1;
+        for (hash, _) in &todo {
+            scope_seq.insert(*hash, restored);
+        }
+        (kept, error)
     }
 }
 
@@ -521,6 +792,7 @@ impl Drop for PendingInit {
     fn drop(&mut self) {
         if global_slot().settle_pending(self.generation, Slot::Failed) {
             FORCE_UNSHARED.store(true, Ordering::Release);
+            bump_intent_epoch();
             tracing::error!(
                 "Share-intent initialization did not complete; sharing is disabled for this session"
             );
@@ -598,6 +870,17 @@ fn absorb_known_catalog(data_dir: &Path, state: &mut PersistedShareIntent) {
                 note_fail_closed_entered(state);
             }
         }
+        // There, but not readable just now, which proves nothing lost. Failing
+        // closed is saved and outlasts this session, so the choices already
+        // recorded here stand as they are, and the next launch absorbs the
+        // catalog again. Not when none was ever absorbed: its unshares are
+        // then in no other place, and failing closed is what keeps them.
+        Err(error)
+            if state.catalog_seen
+                && error.is::<crate::storage::known_files::CatalogUnreadable>() =>
+        {
+            tracing::warn!("{error}; share intent keeps what it already holds");
+        }
         Err(error) => {
             tracing::error!(
                 "known.met security-state load failed: {error}; enabling fail-closed sharing"
@@ -635,9 +918,11 @@ fn persisted_store(
     state: PersistedShareIntent,
 ) -> io::Result<Arc<ShareIntentStore>> {
     let store = Arc::new(ShareIntentStore {
+        view: parking_lot::RwLock::new(Arc::new(IntentView::of(&state))),
         path,
         state: parking_lot::RwLock::new(state),
         write_seq: parking_lot::Mutex::new(HashMap::new()),
+        scope_seq: parking_lot::Mutex::new(HashMap::new()),
     });
     store.persist_state(&store.state.read())?;
     Ok(store)
@@ -709,16 +994,23 @@ pub fn friends_only_hashes_if_ready() -> HashSet<[u8; 16]> {
     let Some(Ok(store)) = global_slot().resolved() else {
         return HashSet::new();
     };
-    let state = store.state.read();
-    state
-        .friends_only
-        .iter()
-        .filter_map(|key| {
-            let mut hash = [0u8; 16];
-            hex::decode_to_slice(key, &mut hash).ok()?;
-            Some(hash)
-        })
-        .collect()
+    let view = store.view.read().clone();
+    (*view.friends_only).clone()
+}
+
+/// The hashes [`effective_shared`] refuses whatever the catalog says, as of
+/// the last change that was saved. Never waits. Until the store has settled,
+/// and if it failed to, that is every hash; before one is set up at all, which
+/// is before the network starts, none.
+pub fn denied_hashes_if_ready() -> Arc<DeniedHashes> {
+    if FORCE_UNSHARED.load(Ordering::Acquire) {
+        return DeniedHashes::everything();
+    }
+    match &*global_slot().slot.read() {
+        Slot::Ready(store) => store.view.read().denied.clone(),
+        Slot::Pending(_) | Slot::Failed => DeniedHashes::everything(),
+        Slot::Uninitialized => Arc::default(),
+    }
 }
 
 /// See [`ShareIntentStore::set_friends_only_batch`].
@@ -726,12 +1018,23 @@ pub fn set_friends_only_batch(updates: &[([u8; 16], bool)]) -> io::Result<bool> 
     global()?.set_friends_only_batch(updates)
 }
 
-/// Returns whether the store changed (and was persisted).
-pub fn set_explicit_batch(updates: &[([u8; 16], bool)]) -> io::Result<bool> {
-    global()?.set_explicit_batch(updates)
+/// See [`ShareIntentStore::set_friends_only_recording`].
+pub fn set_friends_only_recording(
+    updates: &[([u8; 16], bool)],
+) -> io::Result<RecordedWrite<bool>> {
+    global()?.set_friends_only_recording(updates)
 }
 
-/// See [`ShareIntentStore::set_explicit_batch_from`].
+/// See [`ShareIntentStore::set_explicit_batch_recording`].
+pub fn set_explicit_batch_recording(
+    updates: &[([u8; 16], bool)],
+    origin: UnshareOrigin,
+) -> io::Result<RecordedWrite<ExplicitMark>> {
+    global()?.set_explicit_batch_recording(updates, origin)
+}
+
+/// See [`ShareIntentStore::set_explicit_batch_from`]. Returns whether the
+/// store changed (and was persisted).
 pub fn set_explicit_batch_from(
     updates: &[([u8; 16], bool)],
     origin: UnshareOrigin,
@@ -777,6 +1080,7 @@ pub fn note_catalog_missing() -> io::Result<()> {
 
 pub fn force_unshared_all() {
     FORCE_UNSHARED.store(true, Ordering::Release);
+    bump_intent_epoch();
 }
 
 #[cfg(test)]
@@ -790,6 +1094,7 @@ mod tests {
 
     fn test_store(fail_closed: bool) -> ShareIntentStore {
         ShareIntentStore {
+            view: Default::default(),
             path: std::env::temp_dir().join(format!(
                 "ember-share-intent-test-{}-{}.json",
                 std::process::id(),
@@ -800,7 +1105,110 @@ mod tests {
                 ..Default::default()
             }),
             write_seq: parking_lot::Mutex::new(HashMap::new()),
+            scope_seq: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The snapshot has to answer as `effective_shared` does for a file the
+    /// catalog says is shared.
+    #[test]
+    fn the_denied_snapshot_follows_every_change() {
+        let _lock = test_store_lock();
+        let store = test_store(false);
+        let (a, b) = ([0x91; 16], [0x92; 16]);
+        let agrees = |store: &ShareIntentStore| {
+            let denied = store.view.read().denied.clone();
+            for hash in [a, b] {
+                assert_eq!(denied.contains(&hash), !store.effective_shared(&hash, true));
+            }
+        };
+        let epoch = intent_epoch();
+        let write = store
+            .set_explicit_batch_recording(&[(a, false)], UnshareOrigin::User)
+            .unwrap();
+        assert!(store.view.read().denied.contains(&a));
+        assert!(intent_epoch() > epoch);
+        agrees(&store);
+        store.restore_explicit_batch(&write.prior, write.seq);
+        assert!(!store.view.read().denied.contains(&a));
+        agrees(&store);
+        store.set_explicit_batch_from(&[(a, false)], UnshareOrigin::Allowlist).unwrap();
+        agrees(&store);
+        store.set_explicit_batch(&[(a, true)]).unwrap();
+        assert!(!store.view.read().denied.contains(&a), "a share lifts it");
+        agrees(&store);
+
+        // Failing closed, only what was shared by name is.
+        store
+            .mutate(|state| {
+                state.fail_closed = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.view.read().denied.contains(&a) && store.view.read().denied.contains(&b));
+        agrees(&store);
+
+        store.set_friends_only_batch(&[(b, true)]).unwrap();
+        assert!(store.view.read().friends_only.contains(&b));
+        let _ = std::fs::remove_file(&store.path);
+    }
+
+    #[test]
+    fn everything_is_denied_while_the_store_is_unsettled() {
+        let _lock = test_store_lock();
+        let _reset = SlotReset;
+        clear_force_unshared_for_tests();
+        let pending = PendingInit::begin();
+        assert!(denied_hashes_if_ready().contains(&[0x93; 16]));
+        drop(pending);
+        assert!(denied_hashes_if_ready().contains(&[0x93; 16]), "nor once it has failed");
+    }
+
+    #[test]
+    fn a_recorded_write_is_undone_exactly_unless_written_since() {
+        let store = test_store(false);
+        let (listed, unset, touched) = ([0x81; 16], [0x82; 16], [0x83; 16]);
+        store.set_explicit_batch_from(&[(listed, false)], UnshareOrigin::Allowlist).unwrap();
+        let write = store
+            .set_explicit_batch_recording(
+                &[(listed, true), (unset, false), (touched, false)],
+                UnshareOrigin::User,
+            )
+            .unwrap();
+        assert_eq!(
+            write.prior,
+            [
+                (listed, ExplicitMark::Denied(UnshareOrigin::Allowlist)),
+                (unset, ExplicitMark::Unset),
+                (touched, ExplicitMark::Unset),
+            ]
+        );
+        // The same value written again is still a newer choice.
+        store.set_explicit_batch(&[(touched, false)]).unwrap();
+
+        let (kept, error) = store.restore_explicit_batch(&write.prior, write.seq);
+        assert!(error.is_none());
+        assert_eq!(kept, HashSet::from([touched]));
+        assert_eq!(store.unshare_origin(&listed), Some(UnshareOrigin::Allowlist));
+        assert!(store.effective_shared(&unset, true) && !store.effective_shared(&unset, false));
+        assert!(!store.effective_shared(&touched, true));
+        let _ = std::fs::remove_file(&store.path);
+    }
+
+    #[test]
+    fn a_recorded_friends_only_write_is_undone_unless_written_since() {
+        let store = test_store(false);
+        let (plain, touched) = ([0x84; 16], [0x85; 16]);
+        let write = store
+            .set_friends_only_recording(&[(plain, true), (touched, true)])
+            .unwrap();
+        store.set_friends_only_batch(&[(touched, true)]).unwrap();
+        let (kept, error) = store.restore_friends_only_batch(&write.prior, write.seq);
+        assert!(error.is_none());
+        assert_eq!(kept, HashSet::from([touched]));
+        assert!(!store.is_friends_only(&plain));
+        assert!(store.is_friends_only(&touched));
+        let _ = std::fs::remove_file(&store.path);
     }
 
     #[test]

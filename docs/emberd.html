@@ -241,6 +241,7 @@ browse_under = ["/srv/media"]</code></pre>
         <tr><td><code>web.listen</code><br><code>EMBERD_LISTEN</code></td><td>Where the web interface listens; <code>127.0.0.1:4711</code>, reachable only from the device emberd runs on, unless set</td></tr>
         <tr><td><code>web.tls_cert</code><br><code>EMBERD_TLS_CERT</code></td><td>A certificate, as a PEM file, to serve HTTPS; set with <code>tls_key</code></td></tr>
         <tr><td><code>web.tls_key</code><br><code>EMBERD_TLS_KEY</code></td><td>The certificate&rsquo;s private key, as a PEM file</td></tr>
+        <tr><td><code>web.hosts</code><br><code>EMBERD_HOSTS</code></td><td>The only public names the web interface answers to, separated by commas in the variable; unless set, emberd <a href="#names">learns them</a> from your sign-ins</td></tr>
         <tr><td><code>folders.download</code><br><code>EMBERD_DOWNLOAD_DIR</code></td><td>Where downloads are saved</td></tr>
         <tr><td><code>folders.shared</code><br><code>EMBERD_SHARED_DIRS</code></td><td>Folders always shared in full</td></tr>
         <tr><td><code>folders.browse_under</code><br><code>EMBERD_BROWSE_UNDER</code></td><td>Folders the web interface may browse to share more from, and import from</td></tr>
@@ -282,6 +283,7 @@ browse_under = ["/srv/media"]</code></pre>
 }</code></pre>
     <p><code>$http_host</code> rather than <code>$host</code>, which drops the port: on any port but 443 every request would be refused as coming from another site. <code>X-Forwarded-Proto</code> lets emberd mark its login cookie secure. <code>client_max_body_size 0</code> lifts nginx&rsquo;s 1&nbsp;MB limit, which would refuse a backup to restore or a file to send.</p>
     <p>For Apache, use <code>ProxyPreserveHost On</code> and proxy WebSocket upgrades for <code>/api/events</code> too.</p>
+    <p id="names">emberd remembers the public names you sign in by, such as your proxy&rsquo;s domain, and after the first sign-in refuses any other, so a website cannot reach it through a name of its own. If you signed in by an IP address first and set up the domain later, allow the domain once with <code>sudo -u emberd emberd ctl allow-host ember.example.com</code>, or list every public name you use in <code>web.hosts</code> and restart emberd. IP addresses and local names such as <code>nas</code> or <code>nas.local</code> always work.</p>
     <div class="callout-warn callout">
       <p><strong>Plain HTTP over a network sends your password unencrypted.</strong> It still works, as many home setups need, but emberd warns in its log at every start and its sign-in page says so. Use HTTPS, a reverse proxy, or a VPN such as WireGuard or Tailscale to reach your home network, before you open the web interface to anything you do not trust. Never forward port 4711 from the internet to plain HTTP.</p>
     </div>
@@ -344,6 +346,7 @@ browse_under = ["/srv/media"]</code></pre>
         <tr><td><code>stop&nbsp;ID...</code></td><td>Stop them, keeping what arrived, or <code>all</code></td></tr>
         <tr><td><code>cancel&nbsp;ID...</code></td><td>Cancel them and delete what arrived</td></tr>
         <tr><td><code>search&nbsp;WORDS...</code></td><td>Search, and print what was found as <code>ed2k://</code> links to add. <code>--type</code> is <code>audio</code>, <code>video</code>, <code>image</code>, <code>program</code>, <code>document</code>, <code>archive</code>, <code>iso</code> or <code>collection</code>; <code>--method</code> is <code>global</code> (the default), <code>server</code>, <code>kad</code> or <code>ember</code>; <code>--limit</code> caps the results</td></tr>
+        <tr><td><code>allow-host&nbsp;NAME</code></td><td>Open the web interface by this <a href="#names">public name</a> too</td></tr>
       </tbody>
     </table>
     <p>An ID is the one <code>list</code> shows, or the start of it, or the start of the file&rsquo;s eD2K hash. <code>--json</code> prints emberd&rsquo;s answer as it came, for scripts, and <code>emberd ctl --help</code> lists everything. For example:</p>
@@ -422,6 +425,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
       <li><strong>Read the log first:</strong> <code>journalctl -u emberd -f</code>, or <code>docker logs -f emberd</code>. emberd says there why it will not start, which folder a rule refused, or what it could not reach.</li>
       <li><strong>The page does not load from another computer.</strong> emberd listens on <code>127.0.0.1</code> unless told otherwise; see <a href="#remote">Using it from another computer</a>. Behind a proxy, check that it passes the host and forwards WebSockets.</li>
       <li><strong>&ldquo;That request came from another site&rdquo;</strong> means a reverse proxy is not passing the host the browser asked for, port included: <code>proxy_set_header Host $http_host;</code> in nginx (not <code>$host</code>, which drops the port), <code>ProxyPreserveHost On</code> in Apache.</li>
+      <li><strong>&ldquo;emberd does not know this name&rdquo;</strong> means nobody has signed in by the domain you opened. Allow it once, as in <a href="#names">Using it from another computer</a>. In Docker: <code>docker exec emberd /opt/emberd/emberd ctl allow-host ember.example.com</code>.</li>
       <li><strong>Forgotten password.</strong> Stop emberd and run <code>emberd passwd</code>, as in <a href="#first-visit">The first visit</a>.</li>
       <li><strong>Low ID.</strong> Forward the ports in <a href="#ports">Ports and High ID</a>, then see the Connection Doctor in Settings &gt; Network.</li>
       <li><strong>Downloads cannot be saved, in Docker.</strong> The download folder on the host has to be writable by user ID 1000.</li>

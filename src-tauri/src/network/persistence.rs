@@ -317,26 +317,60 @@ pub(super) fn spawn_save_server_met(
 /// Adding or removing a range used to touch memory only, so a range the user
 /// blocked was gone after the next launch and one they deliberately unblocked
 /// came back — a security control silently reverting while the Security page
-/// reported success. Serialization happens here on the network task (cheap,
-/// no I/O) and the write goes to the blocking pool.
+/// reported success. Only the row pointers are taken here on the network task;
+/// writing the list out, a second or so for a large one, is the blocking
+/// pool's, and is skipped for an edit a newer one has superseded.
 pub(super) fn spawn_save_ipfilter_dat(ip_filter: &IpFilter, path: PathBuf) {
+    if ipfilter_dat_may_be_written(ip_filter) {
+        spawn_ordered_ipfilter_rows(path, next_ipfilter_save_generation(), ip_filter.rows());
+    }
+}
+
+/// [`spawn_save_ipfilter_dat`] for edits made while a list was being loaded,
+/// unless another has been installed since that load read it at `generation`.
+pub(super) fn spawn_save_ipfilter_dat_if_current(ip_filter: &IpFilter, path: PathBuf, generation: u64) {
+    use std::sync::atomic::Ordering;
+    if !ipfilter_dat_may_be_written(ip_filter) {
+        return;
+    }
+    let next = generation + 1;
+    if IPFILTER_SAVE_GENERATION
+        .compare_exchange(generation, next, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        spawn_ordered_ipfilter_rows(path, next, ip_filter.rows());
+    } else {
+        debug!("A newer ipfilter.dat was installed; your edits are re-applied when it loads");
+    }
+}
+
+fn ipfilter_dat_may_be_written(ip_filter: &IpFilter) -> bool {
     // Never serialize a list that was never read. Startup skips the file
     // entirely while the filter is disabled, so writing the live (empty)
     // list would replace the user's whole downloaded blacklist with the one
-    // range they just added. `ensure_ipfilter_loaded` normally makes this
-    // unreachable; it stays as a hard stop against data loss.
+    // range they just added. An edit waits for the list to load first
+    // (`ensure_ipfilter_loading`), so this is reached when that failed.
     if !ip_filter.has_loaded_ranges() {
         warn!("Not writing ipfilter.dat: the persisted list was never loaded this session");
-        return;
+        return false;
     }
+    true
+}
+
+fn spawn_ordered_ipfilter_rows(
+    path: PathBuf,
+    gen: u64,
+    rows: kad::ip_filter::IpFilterRows,
+) -> tokio::task::JoinHandle<()> {
     // Permit rows block nothing, and a file of them alone loads as a list with
     // no ranges: no blocked range left is no file.
-    let bytes = if ip_filter.range_count() == 0 {
-        Vec::new()
-    } else {
-        ip_filter.canonical_dat_bytes()
-    };
-    spawn_ordered_ipfilter_write(path, bytes);
+    queue_ipfilter_write(path, gen, move || {
+        if rows.blocks_nothing() {
+            Vec::new()
+        } else {
+            rows.canonical_dat_bytes()
+        }
+    })
 }
 
 static IPFILTER_SAVE_GENERATION: std::sync::atomic::AtomicU64 =
@@ -347,16 +381,20 @@ static IPFILTER_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// spawns its own full rewrite, the blocking pool runs them in any order, and
 /// without the gate the last rename to land — not the last edit — decided
 /// what was on disk.
-fn spawn_ordered_ipfilter_write(path: PathBuf, bytes: Vec<u8>) -> tokio::task::JoinHandle<()> {
+fn queue_ipfilter_write(
+    path: PathBuf,
+    gen: u64,
+    bytes: impl FnOnce() -> Vec<u8> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
     use std::sync::atomic::Ordering;
-    let gen = IPFILTER_SAVE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     tokio::task::spawn_blocking(move || {
         let _guard = IPFILTER_SAVE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if IPFILTER_SAVE_GENERATION.load(Ordering::Relaxed) != gen {
+        if IPFILTER_SAVE_GENERATION.load(Ordering::Acquire) != gen {
             return;
         }
+        let bytes = bytes();
         // No ranges left: an absent file is "nothing to filter", where an
         // empty one reads at startup as a damaged list and fails closed.
         if bytes.is_empty() {
@@ -370,126 +408,704 @@ fn spawn_ordered_ipfilter_write(path: PathBuf, bytes: Vec<u8>) -> tokio::task::J
             }
             return;
         }
-        if let Err(e) = crate::security::atomic_write(&path, &bytes, false) {
+        // Refused over the loader's limit: the list on disk still loads, and
+        // the edit is re-applied to it then (`load_ipfilter_with_edits`).
+        if let Err(e) = check_ipfilter_size(&bytes)
+            .and_then(|()| crate::security::atomic_write(&path, &bytes, false))
+        {
             warn!("Failed to persist ipfilter.dat after a manual range change: {e}");
         }
     })
+}
+
+fn next_ipfilter_save_generation() -> u64 {
+    IPFILTER_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+#[cfg(test)]
+fn spawn_ordered_ipfilter_write(path: PathBuf, bytes: Vec<u8>) -> tokio::task::JoinHandle<()> {
+    queue_ipfilter_write(path, next_ipfilter_save_generation(), move || bytes)
+}
+
+/// An error for a list the loader would refuse to read back. Converting one
+/// to the canonical text can take it over the limit its source was under.
+fn check_ipfilter_size(bytes: &[u8]) -> std::io::Result<()> {
+    const MAX: usize = kad::ip_filter::MAX_IPFILTER_FILE_BYTES;
+    if bytes.len() > MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the IP filter is {} bytes, over the {} MiB limit",
+                bytes.len(),
+                MAX / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Make every manual-edit save queued so far a no-op. For a caller about to
 /// replace the live list wholesale: those saves serialize the list it is
 /// replacing.
 pub(super) fn supersede_queued_ipfilter_saves() {
-    IPFILTER_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    next_ipfilter_save_generation();
 }
 
 /// Replace `ipfilter.dat` through the manual-edit gate: supersedes every
 /// queued edit save and writes after any already in progress, so neither can
 /// land an older list over this one. Every writer of `ipfilter.dat` outside
-/// startup must come through here. Blocks; call from the blocking pool.
+/// startup must come through here. A list over the loader's size limit is
+/// refused with the installed one, and any queued edit save, left as they
+/// were. Blocks; call from the blocking pool.
 pub(crate) fn write_ipfilter_dat_superseding(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<()> {
+    check_ipfilter_size(bytes)?;
     supersede_queued_ipfilter_saves();
     let _guard = IPFILTER_SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    crate::security::atomic_write(path, bytes, false)
+    let written = crate::security::atomic_write(path, bytes, false);
+    // Again now the file has changed: a load that noted the generation before
+    // this and read the old list must not take itself for current.
+    supersede_queued_ipfilter_saves();
+    written
 }
 
-/// Read `ipfilter.dat` into the live filter if it has not been read yet, so a
-/// manual add/remove rewrites the full list rather than replacing it.
+/// Rewrite `ipfilter.dat` with what a load made of the list it read at
+/// `generation`, unless a newer list was installed since, whose own reload
+/// follows. `generation` moves on with the write. Blocks.
+fn write_ipfilter_dat_if_current(
+    path: &std::path::Path,
+    bytes: &[u8],
+    generation: &mut u64,
+) -> std::io::Result<()> {
+    check_ipfilter_size(bytes)?;
+    let _guard = IPFILTER_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if IPFILTER_SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire) != *generation {
+        info!("Leaving ipfilter.dat alone: a newer list was installed while this one loaded");
+        return Ok(());
+    }
+    crate::security::atomic_write(path, bytes, false)?;
+    // An edit save queued before the load would otherwise still count itself
+    // the latest and put the old list back.
+    let next = *generation + 1;
+    if IPFILTER_SAVE_GENERATION
+        .compare_exchange(
+            *generation,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        *generation = next;
+    }
+    Ok(())
+}
+
+/// Read `path`, the installed `ipfilter.dat`, into `filter` with the user's
+/// own edits re-applied (`storage::ipfilter_edits`). Normally the file already
+/// carries them, which makes this a no-op; it does not when the list was
+/// installed without them (an eMule import) or saving them into it failed.
 ///
-/// Loading while the filter is disabled is inert: every `is_blocked*` path
-/// checks `enabled` before it consults the ranges.
-pub(super) async fn ensure_ipfilter_loaded(state: &mut NetworkState) {
-    if state.ip_filter.has_loaded_ranges() {
-        return;
-    }
-    let path = state.data_dir.join("ipfilter.dat");
-    if !path.exists() {
-        // Nothing on disk to preserve, so the live list is authoritative.
-        state.ip_filter.mark_loaded_from_disk();
-        return;
-    }
-    let enabled = state.ip_filter.is_enabled();
-    let block_private = state.ip_filter.blocks_private();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let mut fresh = IpFilter::new(enabled, block_private);
-        fresh.load_from_file(&path).map(|_| fresh)
-    })
-    .await
-    .ok()
-    .flatten();
-    match loaded {
-        Some(fresh) => {
-            state.ip_filter.merge_ranges_from(&fresh);
-            state.ip_filter.mark_loaded_from_disk();
+/// Returns the ranges the file itself holds, as `load_from_file` does: edits
+/// are not put on a list that read as damaged. Blocking.
+pub(super) fn load_ipfilter_with_edits(
+    filter: &mut IpFilter,
+    path: &std::path::Path,
+) -> Option<usize> {
+    let count = filter.load_from_file(path)?;
+    if count > 0 || filter.has_permit_ranges() {
+        if let Some(data_dir) = path.parent() {
+            crate::storage::ipfilter_edits::load(data_dir).apply(filter);
         }
-        None => warn!("Could not read ipfilter.dat before a manual range change"),
+    }
+    Some(count)
+}
+
+/// A change the user made to the range list by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RangeEdit {
+    Add { start: u32, end: u32, description: String },
+    Remove { start: u32, end: u32 },
+}
+
+impl RangeEdit {
+    fn apply(&self, filter: &mut IpFilter) {
+        match self {
+            Self::Add { start, end, description } => {
+                filter.add_ranges([(*start, *end, description.clone())]);
+            }
+            Self::Remove { start, end } => filter.remove_all_within([(*start, *end)]),
+        }
+    }
+
+    fn record(self, edits: &mut crate::storage::ipfilter_edits::IpFilterEdits) {
+        match self {
+            Self::Add { start, end, description } => edits.record_add(start, end, description),
+            Self::Remove { start, end } => edits.record_remove(start, end),
+        }
     }
 }
 
-/// Parse `ipfilter.dat` on the blocking pool when the filter is toggled on
-/// without a prior disk load. The live filter stays fail-closed until this
-/// succeeds; a zero-range or unreadable file leaves it that way.
+/// Edits not in `ipfilter_edits.json` yet, by data folder, in the order they
+/// were made. The blocking pool runs its tasks in any order, so each saves
+/// whatever is here rather than an edit of its own.
+static UNSAVED_RANGE_EDITS: std::sync::Mutex<Vec<(PathBuf, RangeEdit)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn unsaved_range_edits() -> std::sync::MutexGuard<'static, Vec<(PathBuf, RangeEdit)>> {
+    UNSAVED_RANGE_EDITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Record an edit so it outlives the list it was made on
+/// (`storage::ipfilter_edits`).
+pub(super) fn record_range_edit(data_dir: &Path, edit: RangeEdit) {
+    let data_dir = data_dir.to_path_buf();
+    unsaved_range_edits().push((data_dir.clone(), edit));
+    tokio::task::spawn_blocking(move || save_range_edits(&data_dir));
+}
+
+/// Blocking.
+fn save_range_edits(data_dir: &Path) {
+    if !unsaved_range_edits().iter().any(|(dir, _)| dir == data_dir) {
+        return;
+    }
+    crate::storage::ipfilter_edits::update(data_dir, |edits| {
+        let mut unsaved = unsaved_range_edits();
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *unsaved)
+            .into_iter()
+            .partition(|(dir, _)| dir == data_dir);
+        *unsaved = rest;
+        drop(unsaved);
+        for (_, edit) in due {
+            edit.record(edits);
+        }
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LoadKind {
+    /// Replace the live list with the one at this path.
+    Reload(PathBuf),
+    /// Read the installed list, which this session has not yet.
+    Installed,
+}
+
+/// A load, and who is to hear of it.
+pub(super) struct LoadRequest {
+    pub(super) kind: LoadKind,
+    waiters: Vec<oneshot::Sender<Result<(), String>>>,
+}
+
+impl LoadRequest {
+    pub(super) fn answer(self, result: Result<(), String>) {
+        for waiter in self.waiters {
+            let _ = waiter.send(result.clone());
+        }
+    }
+}
+
+enum LoggedEdit {
+    /// Already made to the live list.
+    Applied(RangeEdit),
+    /// A removal asked for before the installed list was read, so whether
+    /// there is such a row is not known until it is.
+    AwaitingRemove {
+        start: Ipv4Addr,
+        end: Ipv4Addr,
+        tx: oneshot::Sender<bool>,
+    },
+}
+
+/// What [`IpFilterLoads::replay`] found out about removals that had to wait.
+#[derive(Default)]
+pub(super) struct Replayed {
+    pub(super) answers: Vec<(oneshot::Sender<bool>, bool)>,
+    /// Edits to record now, in order.
+    pub(super) record: Vec<RangeEdit>,
+}
+
+/// An IP filter list read off the event loop.
+pub(super) struct IpFilterLoaded {
+    /// The save generation of the `ipfilter.dat` it matches; `None` when the
+    /// task died.
+    pub(super) generation: Option<u64>,
+    pub(super) outcome: Result<IpFilter, String>,
+}
+
+/// Loads of the IP filter, one at a time in the order they were asked for, so
+/// the newest is always the last to be applied. A reload of the path already
+/// waiting joins it. The live filter stays in force until a load lands.
+pub(super) struct IpFilterLoads {
+    tx: mpsc::UnboundedSender<IpFilterLoaded>,
+    running: Option<LoadRequest>,
+    queued: VecDeque<LoadRequest>,
+    /// Edits made since the first of these loads began. A load may have read
+    /// `ipfilter_edits.json` before they were in it, so they are made again to
+    /// what it brings; doing so twice changes nothing.
+    log: Vec<LoggedEdit>,
+}
+
+impl IpFilterLoads {
+    pub(super) fn new(tx: mpsc::UnboundedSender<IpFilterLoaded>) -> Self {
+        Self {
+            tx,
+            running: None,
+            queued: VecDeque::new(),
+            log: Vec::new(),
+        }
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.running.is_some() || !self.queued.is_empty()
+    }
+
+    fn request(&mut self, kind: LoadKind, waiter: Option<oneshot::Sender<Result<(), String>>>) {
+        if let Some(last) = self.queued.back_mut().filter(|last| last.kind == kind) {
+            last.waiters.extend(waiter);
+            return;
+        }
+        self.queued.push_back(LoadRequest {
+            kind,
+            waiters: waiter.into_iter().collect(),
+        });
+    }
+
+    fn start_next(&mut self) -> Option<LoadKind> {
+        if self.running.is_some() {
+            return None;
+        }
+        self.running = self.queued.pop_front();
+        self.running.as_ref().map(|request| request.kind.clone())
+    }
+
+    /// The load that has just reported back.
+    pub(super) fn finish_running(&mut self) -> Option<LoadRequest> {
+        self.running.take()
+    }
+
+    fn await_remove(&mut self, start: Ipv4Addr, end: Ipv4Addr, tx: oneshot::Sender<bool>) {
+        self.log.push(LoggedEdit::AwaitingRemove { start, end, tx });
+    }
+
+    pub(super) fn awaits_remove(&self) -> bool {
+        self.log
+            .iter()
+            .any(|edit| matches!(edit, LoggedEdit::AwaitingRemove { .. }))
+    }
+
+    /// Forget the logged edits; whether there were any. For when no load is
+    /// left that could be missing them.
+    fn clear_log(&mut self) -> bool {
+        !std::mem::take(&mut self.log).is_empty()
+    }
+
+    /// Once the last load is in, the `generation` to save the live list over
+    /// if edits were made meanwhile. Never after a load that failed: the file
+    /// may be a list installed since, of which the live one is not a newer
+    /// version. The edits are in `ipfilter_edits.json` for the next load.
+    pub(super) fn save_due(&mut self, installed: bool, generation: Option<u64>) -> Option<u64> {
+        if self.is_busy() || !self.clear_log() || !installed {
+            return None;
+        }
+        generation
+    }
+
+    /// Make the logged edits to `filter`, settling the removals that waited.
+    pub(super) fn replay(&mut self, filter: &mut IpFilter) -> Replayed {
+        let mut replayed = Replayed::default();
+        let mut settled = false;
+        for logged in std::mem::take(&mut self.log) {
+            let edit = match logged {
+                LoggedEdit::Applied(edit) => {
+                    edit.apply(filter);
+                    edit
+                }
+                LoggedEdit::AwaitingRemove { start, end, tx } => {
+                    let removed = filter.remove_range(&start.to_string(), &end.to_string());
+                    replayed.answers.push((tx, removed));
+                    if !removed {
+                        continue;
+                    }
+                    settled = true;
+                    RangeEdit::Remove { start: u32::from(start), end: u32::from(end) }
+                }
+            };
+            // This removal is recorded only now, so what came after it is
+            // recorded again to stay after it.
+            if settled {
+                replayed.record.push(edit.clone());
+            }
+            self.log.push(LoggedEdit::Applied(edit));
+        }
+        replayed
+    }
+
+    /// Put `fresh` in force in place of `live`, under the settings in effect
+    /// now. Returns the list it replaced, to be dropped off the loop.
+    pub(super) fn install(
+        &mut self,
+        live: &mut IpFilter,
+        mut fresh: IpFilter,
+        kind: &LoadKind,
+    ) -> (IpFilter, Replayed) {
+        if *kind == LoadKind::Installed {
+            // The startup load got there first, with the same file.
+            if live.has_loaded_ranges() && live.ranges_ready() {
+                let replayed = self.replay(live);
+                return (fresh, replayed);
+            }
+            // Ranges added before the list was read are the user's.
+            fresh.merge_ranges_from(live);
+            fresh.carry_total_hits_from(live);
+        }
+        let replayed = self.replay(&mut fresh);
+        fresh.set_enabled(live.is_enabled());
+        fresh.set_block_private(live.blocks_private());
+        fresh.mark_ranges_ready();
+        (std::mem::replace(live, fresh), replayed)
+    }
+}
+
+/// Queue a reload of the list at `path`; `tx` hears once it is applied.
+pub(super) fn request_ipfilter_reload(
+    state: &mut NetworkState,
+    path: PathBuf,
+    tx: Option<oneshot::Sender<Result<(), String>>>,
+) {
+    if path == state.data_dir.join("ipfilter.dat") {
+        // The download/import commands write ipfilter.dat themselves and then
+        // send this. An edit save still queued holds the list being replaced
+        // and would land over theirs.
+        supersede_queued_ipfilter_saves();
+    }
+    state.ip_filter_loads.request(LoadKind::Reload(path), tx);
+    start_next_ipfilter_load(state);
+}
+
+/// Start the next waiting load unless one is running.
+pub(super) fn start_next_ipfilter_load(state: &mut NetworkState) {
+    let Some(kind) = state.ip_filter_loads.start_next() else {
+        return;
+    };
+    let data_dir = state.data_dir.clone();
+    let tx = state.ip_filter_loads.tx.clone();
+    tokio::spawn(async move {
+        let loaded = tokio::task::spawn_blocking(move || {
+            // Before the file is read: see `write_ipfilter_dat_superseding`.
+            let mut generation =
+                IPFILTER_SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+            save_range_edits(&data_dir);
+            let installed = data_dir.join("ipfilter.dat");
+            let outcome = match kind {
+                LoadKind::Reload(path) => read_replacement_list(&path, &installed, &mut generation),
+                LoadKind::Installed => read_installed_list(&installed),
+            };
+            IpFilterLoaded { generation: Some(generation), outcome }
+        })
+        .await
+        .unwrap_or_else(|e| {
+            error!("IP filter load task panicked: {e}; keeping the previous filter");
+            IpFilterLoaded {
+                generation: None,
+                outcome: Err("IP filter reload task failed".into()),
+            }
+        });
+        let _ = tx.send(loaded);
+    });
+}
+
+/// The installed list, for a filter that has read none. An unusable one is an
+/// error, which leaves an enabled filter fail-closed. Blocking.
+fn read_installed_list(path: &Path) -> Result<IpFilter, String> {
+    {
+        // Under the lock: a writer's own replace parks the file for a moment.
+        let _guard = IPFILTER_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::security::recover_interrupted_replace(path);
+    }
+    let mut fresh = IpFilter::new(true, false);
+    match load_ipfilter_with_edits(&mut fresh, path) {
+        Some(n @ 1..) => {
+            info!("Loaded {n} IP filter entries from the installed list");
+            Ok(fresh)
+        }
+        // Rows that all permit: a list that blocks nothing.
+        Some(0) if fresh.has_permit_ranges() => Ok(fresh),
+        Some(0) => Err("ipfilter.dat contained no valid ranges".into()),
+        None => Err("Failed to read ipfilter.dat".into()),
+    }
+}
+
+/// The list at `path`, with the user's edits, to replace the live one; and
+/// `installed` rewritten to match it. Blocking.
+///
+/// An import is validated from a private staged copy, then its bytes are
+/// persisted atomically. This keeps startup and the live filter coherent even
+/// if an external source file is replaced while an import is in progress.
+fn read_replacement_list(
+    path: &Path,
+    installed: &Path,
+    generation: &mut u64,
+) -> Result<IpFilter, String> {
+    const MAX_BYTES: u64 = kad::ip_filter::MAX_IPFILTER_FILE_BYTES as u64;
+    let too_large = || {
+        format!(
+            "Imported IP filter exceeds the {} MiB limit",
+            MAX_BYTES / (1024 * 1024)
+        )
+    };
+    let mut staged = None;
+    let mut imported_p2b = false;
+    if path != installed {
+        // Defense in depth: `pick_and_import_ipfilter_file` (the only caller
+        // that can supply an arbitrary local path, and only one the user
+        // picked in the OS dialog) enforces this same limit before sending the
+        // command, but another path can in principle come from any future
+        // caller too. Stat-and-reject here so no caller can have an unbounded
+        // file copied into ipfilter.dat.
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_BYTES => {
+                warn!("Refusing to import IP filter from {path:?}: {} bytes is over the cap", meta.len());
+                return Err(too_large());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!("Failed to stat IP filter import path {path:?}: {e}");
+                return Err(format!("Failed to read imported IP filter: {e}"));
+            }
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("Failed to read imported IP filter: {error}"))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(too_large());
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase());
+        let extension = match extension.as_deref() {
+            Some("p2b") => "p2b",
+            Some("p2p") => "p2p",
+            _ => "dat",
+        };
+        imported_p2b = extension == "p2b";
+        let staged_path = installed.with_file_name(format!(
+            ".ipfilter-stage-{}-{}.{extension}",
+            std::process::id(),
+            uuid::Uuid::new_v4(),
+        ));
+        crate::security::atomic_write(&staged_path, &bytes, false)
+            .map_err(|error| format!("Failed to stage imported IP filter: {error}"))?;
+        staged = Some((staged_path, bytes));
+    }
+
+    let mut fresh = IpFilter::new(true, false);
+    let count = fresh.load_from_file(staged.as_ref().map_or(path, |(staged, _)| staged.as_path()));
+    if let Some((staged, _)) = &staged {
+        let _ = std::fs::remove_file(staged);
+    }
+    let range_count = match count {
+        Some(n @ 1..) => n,
+        Some(0) => {
+            warn!("Refusing zero-range IP filter from {path:?}; keeping the previous filter");
+            return Err("IP filter contains no valid ranges".into());
+        }
+        None => {
+            warn!("Failed to read IP filter {path:?}; keeping the previous filter");
+            return Err("Failed to parse IP filter".into());
+        }
+    };
+    // The user's own additions and removals outlive the list they were made on
+    // (`storage::ipfilter_edits`).
+    let edits = crate::storage::ipfilter_edits::load(installed.parent().unwrap_or(Path::new(".")));
+    if !edits.is_empty() {
+        edits.apply(&mut fresh);
+    }
+    if let Some((_, bytes)) = staged {
+        // `ipfilter.dat` is always loaded as text on startup. Preserve `.p2p`
+        // text verbatim, but convert `.p2b` binary input into canonical eMule
+        // text before it replaces that stable path. With edits re-applied the
+        // list on disk carries them too, unless converting it takes it over
+        // the size limit: every load re-applies them, so the list as it came
+        // will do.
+        let persisted = if imported_p2b || !edits.is_empty() {
+            let canonical = fresh.canonical_dat_bytes();
+            if !imported_p2b && canonical.len() as u64 > MAX_BYTES {
+                bytes
+            } else {
+                canonical
+            }
+        } else {
+            bytes
+        };
+        write_ipfilter_dat_if_current(installed, &persisted, generation).map_err(|error| {
+            warn!("Failed to persist IP filter to {installed:?}: {error}");
+            format!("Failed to persist imported IP filter: {error}")
+        })?;
+    } else if !edits.is_empty() {
+        // A downloaded list was written to ipfilter.dat before this reload;
+        // rewrite it with the edits in. If that fails the next load re-applies
+        // them to the list as it came.
+        if let Err(error) =
+            write_ipfilter_dat_if_current(installed, &fresh.canonical_dat_bytes(), generation)
+        {
+            warn!("Could not save the IP filter with your edits re-applied: {error}");
+        }
+    }
+    info!("Parsed {range_count} IP filter ranges from {path:?}");
+    Ok(fresh)
+}
+
+/// Whether there is no installed list, which is what lets an enabled filter
+/// open without one. Not one a crash left parked by an interrupted replace,
+/// which is restored first, nor one that cannot be looked at just now.
+pub(super) fn ipfilter_dat_is_absent(path: &Path) -> bool {
+    // A writer at work parks the file for a moment too, and is putting a list
+    // there. Not waited for: it holds this across an fsync.
+    let _guard = match IPFILTER_SAVE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    crate::security::recover_interrupted_replace(path);
+    matches!(path.try_exists(), Ok(false)) && !crate::security::interrupted_replace_backup_exists(path)
+}
+
+/// The filter to start with. Closed if it is `enabled` and its list cannot be
+/// used, open if there is none. With the filter off nothing is read. Blocking.
+pub(super) fn read_startup_ipfilter(path: &Path, enabled: bool, block_private: bool) -> IpFilter {
+    let mut filter = IpFilter::new(enabled, block_private);
+    if !enabled || ipfilter_dat_is_absent(path) {
+        info!("Loaded IP filter: enabled={enabled}, block_private={block_private}, no ranges read");
+        filter.mark_ranges_ready();
+        return filter;
+    }
+    match load_ipfilter_with_edits(&mut filter, path) {
+        Some(n @ 1..) => {
+            info!("Loaded IP filter: enabled={enabled}, block_private={block_private}, ranges={n}");
+            filter.mark_ranges_ready();
+            filter
+        }
+        // Readable rows that all permit: a list that blocks nothing, not a
+        // damaged one.
+        Some(0) if filter.has_permit_ranges() => {
+            info!("IP filter at {} blocks no ranges", path.display());
+            filter.mark_ranges_ready();
+            filter
+        }
+        // A failure to read it must not run as an enabled, empty blacklist.
+        // Nor may the empty result count as the list having been read, or
+        // turning the filter off and on would open it.
+        failed => {
+            warn!(
+                "IP filter at {} {}; leaving the enabled filter fail-closed until a successful reload",
+                path.display(),
+                if failed.is_some() { "contained no valid ranges" } else { "could not be read" }
+            );
+            IpFilter::new(enabled, block_private)
+        }
+    }
+}
+
+/// See that the installed list is read if it has not been this session: a
+/// session that starts with the filter off reads none. True when there is
+/// nothing to wait for, the list being loaded or there being none.
+pub(super) fn ensure_ipfilter_loading(state: &mut NetworkState) -> bool {
+    if state.ip_filter.has_loaded_ranges() {
+        return true;
+    }
+    if !state.ip_filter_loads.is_busy() {
+        if ipfilter_dat_is_absent(&state.data_dir.join("ipfilter.dat")) {
+            return true;
+        }
+        state.ip_filter_loads.request(LoadKind::Installed, None);
+        start_next_ipfilter_load(state);
+    }
+    false
+}
+
+/// Add a range by hand. It is in force at once, whatever is loading.
+pub(super) fn add_ipfilter_range(
+    state: &mut NetworkState,
+    start: Ipv4Addr,
+    end: Ipv4Addr,
+    description: String,
+) {
+    if ensure_ipfilter_loading(state) {
+        // With nothing on disk to preserve, the live list is authoritative.
+        state.ip_filter.mark_loaded_from_disk();
+    }
+    let edit = RangeEdit::Add {
+        start: u32::from(start),
+        end: u32::from(end),
+        description: description.clone(),
+    };
+    state.ip_filter.add_range(start, end, description);
+    keep_range_edit(state, edit);
+}
+
+/// Remove a range by hand and answer `tx` with whether there was one. If the
+/// installed list has yet to be read, that is known, and done, once it is.
+/// Returns whether the live list changed.
+pub(super) fn remove_ipfilter_range(
+    state: &mut NetworkState,
+    start_ip: &str,
+    end_ip: &str,
+    tx: oneshot::Sender<bool>,
+) -> bool {
+    let (Ok(start), Ok(end)) = (start_ip.parse::<Ipv4Addr>(), end_ip.parse::<Ipv4Addr>()) else {
+        let _ = tx.send(false);
+        return false;
+    };
+    if !ensure_ipfilter_loading(state) {
+        state.ip_filter_loads.await_remove(start, end, tx);
+        return false;
+    }
+    state.ip_filter.mark_loaded_from_disk();
+    let removed = state.ip_filter.remove_range(start_ip, end_ip);
+    if removed {
+        keep_range_edit(
+            state,
+            RangeEdit::Remove { start: u32::from(start), end: u32::from(end) },
+        );
+    }
+    let _ = tx.send(removed);
+    removed
+}
+
+/// Record an edit just made to the live list, and save the list; or, while
+/// another is loading, note it for that one: `ipfilter.dat` may already be the
+/// new list, and the live one must not be written over it.
+fn keep_range_edit(state: &mut NetworkState, edit: RangeEdit) {
+    record_range_edit(&state.data_dir, edit.clone());
+    if state.ip_filter_loads.is_busy() {
+        state.ip_filter_loads.log.push(LoggedEdit::Applied(edit));
+    } else {
+        spawn_save_ipfilter_dat(&state.ip_filter, state.data_dir.join("ipfilter.dat"));
+    }
+}
+
+/// Have the installed list read when the filter is toggled on without a prior
+/// disk load. The live filter stays fail-closed until that has succeeded; a
+/// zero-range or unreadable file leaves it that way.
 pub(super) async fn load_ipfilter_on_enable(state: &mut NetworkState) {
     if !state.ip_filter.is_enabled() || state.ip_filter.has_loaded_ranges() {
         return;
     }
-    let path = state.data_dir.join("ipfilter.dat");
-    if !path.exists() {
+    if ensure_ipfilter_loading(state) {
         state.ip_filter.mark_ranges_ready();
         state
             .ip_filter
             .update_shared_snapshot(&state.shared_ip_filter);
-        return;
-    }
-    let block_private = state.ip_filter.blocks_private();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let mut fresh = IpFilter::new(true, block_private);
-        match fresh.load_from_file(&path) {
-            Some(n @ 1..) => {
-                info!("Loaded {n} IP filter entries on enable");
-                Some(fresh)
-            }
-            Some(0) if fresh.has_permit_ranges() => Some(fresh),
-            Some(0) => {
-                warn!(
-                    "ipfilter.dat contained no valid ranges on enable; leaving fail-closed until a successful reload"
-                );
-                None
-            }
-            None => {
-                warn!(
-                    "Failed to read ipfilter.dat on enable; leaving fail-closed until a successful reload"
-                );
-                None
-            }
-        }
-    })
-    .await;
-    match loaded {
-        Ok(Some(fresh)) => {
-            state.ip_filter.merge_ranges_from(&fresh);
-            state.ip_filter.mark_loaded_from_disk();
-            state.ip_filter.mark_ranges_ready();
-            info!(
-                "IP filter enable load installed ({} ranges after merge)",
-                state.ip_filter.range_count()
-            );
-            state
-                .ip_filter
-                .update_shared_snapshot(&state.shared_ip_filter);
-            state.routing_table.evict_filtered_contacts();
-        }
-        Ok(None) => {}
-        Err(e) => {
-            error!(
-                "IP filter enable load task panicked: {e}; keeping previous filter"
-            );
-        }
     }
 }
 
@@ -562,6 +1178,290 @@ mod tests {
         import.await.unwrap().unwrap();
         edit.await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"imported list");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_list_the_loader_would_refuse_never_replaces_the_installed_one() {
+        let _serial = serial().await;
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-oversize-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ipfilter.dat");
+        std::fs::write(&path, b"installed").unwrap();
+        let oversize = vec![0u8; kad::ip_filter::MAX_IPFILTER_FILE_BYTES + 1];
+        assert!(write_ipfilter_dat_superseding(&path, &oversize).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"installed");
+        spawn_ordered_ipfilter_write(path.clone(), oversize).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"installed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The list on disk may lack the user's edits; loading it puts them back,
+    /// but not onto a file that holds no list.
+    #[test]
+    fn loading_the_installed_list_reapplies_the_users_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-with-edits-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ipfilter.dat");
+        let ip = |a, b, c, d| std::net::Ipv4Addr::new(a, b, c, d);
+        crate::storage::ipfilter_edits::update(&dir, |edits| {
+            edits.record_remove(u32::from(ip(1, 0, 0, 0)), u32::from(ip(1, 0, 0, 255)));
+            edits.record_add(u32::from(ip(9, 9, 9, 0)), u32::from(ip(9, 9, 9, 255)), "mine".into());
+        });
+        std::fs::write(
+            &path,
+            "1.0.0.0 - 1.0.0.255 , 000 , List\n2.0.0.0 - 2.0.0.255 , 000 , List\n",
+        )
+        .unwrap();
+        let mut filter = IpFilter::new(true, false);
+        assert_eq!(load_ipfilter_with_edits(&mut filter, &path), Some(2));
+        assert!(!filter.is_blocked(ip(1, 0, 0, 1)));
+        assert!(filter.is_blocked(ip(2, 0, 0, 1)));
+        assert!(filter.is_blocked(ip(9, 9, 9, 1)));
+
+        std::fs::write(&path, "<html>not a list</html>\n").unwrap();
+        let mut damaged = IpFilter::new(true, false);
+        assert_eq!(load_ipfilter_with_edits(&mut damaged, &path), Some(0));
+        assert_eq!(damaged.range_count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A loaded, enabled list blocking the /24 at each of `nets`.
+    fn list(nets: &[Ipv4Addr]) -> IpFilter {
+        let mut filter = IpFilter::new(true, false);
+        for net in nets {
+            filter.add_range(*net, Ipv4Addr::from(u32::from(*net) + 255), "list".into());
+        }
+        filter.mark_loaded_from_disk();
+        filter.mark_ranges_ready();
+        filter
+    }
+
+    fn range(net: Ipv4Addr) -> (u32, u32) {
+        (u32::from(net), u32::from(net) + 255)
+    }
+
+    fn loads() -> IpFilterLoads {
+        IpFilterLoads::new(mpsc::unbounded_channel().0)
+    }
+
+    const ONE: Ipv4Addr = Ipv4Addr::new(1, 0, 0, 0);
+    const TWO: Ipv4Addr = Ipv4Addr::new(2, 0, 0, 0);
+    const NINE: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 0);
+
+    #[test]
+    fn the_newest_reload_is_applied_last_and_every_caller_is_answered() {
+        let mut loads = loads();
+        let mut live = list(&[NINE]);
+        let ask = |loads: &mut IpFilterLoads, path: &str| {
+            let (tx, rx) = oneshot::channel();
+            loads.request(LoadKind::Reload(path.into()), Some(tx));
+            rx
+        };
+        let mut first = ask(&mut loads, "a");
+        assert_eq!(loads.start_next(), Some(LoadKind::Reload("a".into())));
+        let mut second = ask(&mut loads, "b");
+        let mut third = ask(&mut loads, "b");
+        assert_eq!(loads.start_next(), None, "one at a time");
+        assert!(live.is_blocked(NINE), "the list in force stays until a swap");
+
+        let request = loads.finish_running().unwrap();
+        let _ = loads.install(&mut live, list(&[ONE]), &request.kind);
+        request.answer(Ok(()));
+        assert_eq!(first.try_recv().unwrap(), Ok(()));
+        assert!(second.try_recv().is_err(), "not answered by an older list");
+        assert!(live.is_blocked(ONE) && !live.is_blocked(NINE));
+
+        assert_eq!(loads.start_next(), Some(LoadKind::Reload("b".into())));
+        let request = loads.finish_running().unwrap();
+        let _ = loads.install(&mut live, list(&[TWO]), &request.kind);
+        request.answer(Ok(()));
+        assert_eq!(second.try_recv().unwrap(), Ok(()));
+        assert_eq!(third.try_recv().unwrap(), Ok(()), "the same file asked for twice is read once");
+        assert!(live.is_blocked(TWO) && !live.is_blocked(ONE));
+        assert!(!loads.is_busy());
+    }
+
+    #[test]
+    fn edits_and_settings_changed_during_a_load_hold_after_the_swap() {
+        let mut loads = loads();
+        let mut live = list(&[ONE]);
+        loads.request(LoadKind::Reload("new".into()), None);
+        loads.start_next();
+        let (added, removed) = (range(NINE), range(ONE));
+        loads.log.push(LoggedEdit::Applied(RangeEdit::Add {
+            start: added.0,
+            end: added.1,
+            description: "mine".into(),
+        }));
+        loads
+            .log
+            .push(LoggedEdit::Applied(RangeEdit::Remove { start: removed.0, end: removed.1 }));
+        live.set_block_private(true);
+
+        let request = loads.finish_running().unwrap();
+        // The new list was read before either edit.
+        let (_, replayed) = loads.install(&mut live, list(&[ONE, TWO]), &request.kind);
+        assert!(replayed.answers.is_empty() && replayed.record.is_empty());
+        assert!(live.is_blocked(NINE) && live.is_blocked(TWO));
+        assert!(!live.is_blocked(ONE));
+        assert!(live.blocks_private() && live.is_enabled());
+
+        live.set_enabled(false);
+        let _ = loads.install(&mut live, list(&[TWO]), &request.kind);
+        assert!(!live.is_enabled(), "switched off while it loaded");
+        assert!(live.is_blocked_readonly(Ipv4Addr::new(192, 168, 0, 1)));
+        assert!(loads.clear_log() && !loads.clear_log());
+    }
+
+    #[test]
+    fn enabling_an_unread_filter_blocks_everyone_until_the_list_is_in() {
+        let mut loads = loads();
+        let mut live = IpFilter::new(false, false);
+        live.set_enabled(true);
+        loads.request(LoadKind::Installed, None);
+        loads.start_next();
+        assert!(live.is_blocked(TWO));
+
+        // A removal cannot be judged before the list is read. A later add of
+        // the same range must still come after it.
+        let (tx, mut rx) = oneshot::channel();
+        loads.await_remove(ONE, Ipv4Addr::from(range(ONE).1), tx);
+        let again = RangeEdit::Add {
+            start: range(ONE).0,
+            end: range(ONE).1,
+            description: "again".into(),
+        };
+        loads.log.push(LoggedEdit::Applied(again.clone()));
+        assert!(rx.try_recv().is_err() && loads.awaits_remove());
+
+        let request = loads.finish_running().unwrap();
+        let (_, replayed) = loads.install(&mut live, list(&[ONE]), &request.kind);
+        assert!(!live.is_blocked(TWO));
+        assert!(live.is_blocked(ONE));
+        assert_eq!(
+            replayed.record,
+            [RangeEdit::Remove { start: range(ONE).0, end: range(ONE).1 }, again]
+        );
+        for (tx, removed) in replayed.answers {
+            let _ = tx.send(removed);
+        }
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(!loads.awaits_remove());
+    }
+
+    #[test]
+    fn edits_made_during_a_failed_load_do_not_save_the_old_list() {
+        let edit = || {
+            let (start, end) = range(NINE);
+            LoggedEdit::Applied(RangeEdit::Remove { start, end })
+        };
+        let mut loads = loads();
+        loads.log.push(edit());
+        assert_eq!(loads.save_due(false, Some(7)), None, "the reload failed");
+        loads.log.push(edit());
+        assert_eq!(loads.save_due(false, None), None, "or panicked");
+        assert_eq!(loads.save_due(true, Some(7)), None, "and they are not kept for later");
+
+        loads.log.push(edit());
+        loads.request(LoadKind::Reload("next".into()), None);
+        assert_eq!(loads.save_due(true, Some(7)), None, "another load is waiting");
+        loads.start_next();
+        loads.finish_running();
+        assert_eq!(loads.save_due(true, Some(8)), Some(8));
+    }
+
+    #[tokio::test]
+    async fn a_load_does_not_write_its_list_over_one_installed_since() {
+        let _serial = serial().await;
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-newer-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ipfilter.dat");
+        let current = || IPFILTER_SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+
+        let mut read_at = current();
+        let newer = b"2.0.0.0 - 2.0.0.255 , 000 , New\n";
+        write_ipfilter_dat_superseding(&path, newer).unwrap();
+        write_ipfilter_dat_if_current(&path, b"older", &mut read_at).unwrap();
+        spawn_save_ipfilter_dat_if_current(&list(&[ONE]), path.clone(), read_at);
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+
+        // With nothing newer, the list is rewritten with the user's edits in.
+        crate::storage::ipfilter_edits::update(&dir, |edits| {
+            edits.record_add(range(NINE).0, range(NINE).1, "mine".into());
+        });
+        let mut read_at = current();
+        let mut loaded = read_replacement_list(&path, &path, &mut read_at).unwrap();
+        assert!(loaded.is_blocked(NINE) && loaded.is_blocked(TWO));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("9.9.9.0"));
+        assert_eq!(read_at, current(), "an edit made meanwhile may be saved on top");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Turning a filter off and on again asks only whether its list has been
+    /// read; one that could not be used has not.
+    #[tokio::test]
+    async fn a_startup_list_that_cannot_be_used_leaves_the_filter_closed_and_unread() {
+        let _serial = serial().await;
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-startup-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ipfilter.dat");
+
+        let mut none = read_startup_ipfilter(&path, true, false);
+        assert!(none.ranges_ready() && !none.is_blocked(TWO), "no list, nothing to block");
+
+        std::fs::write(&path, "<html>not a list</html>\n").unwrap();
+        let mut damaged = read_startup_ipfilter(&path, true, false);
+        assert!(damaged.is_blocked(TWO) && !damaged.ranges_ready());
+        assert!(!damaged.has_loaded_ranges());
+
+        // A replace a crash interrupted leaves the list under another name.
+        let parked = dir.join("ipfilter.dat.ember-replace-bak");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&parked, "1.0.0.0 - 1.0.0.255 , 000 , List\n").unwrap();
+        assert!(!ipfilter_dat_is_absent(&path));
+        assert!(path.exists() && !parked.exists());
+        let mut restored = read_startup_ipfilter(&path, true, false);
+        assert!(restored.is_blocked(ONE) && !restored.is_blocked(TWO));
+        assert!(restored.has_loaded_ranges());
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(ipfilter_dat_is_absent(&path));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edits_are_recorded_in_the_order_they_were_made() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-edit-order-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (start, end) = range(ONE);
+        unsaved_range_edits().extend([
+            (dir.clone(), RangeEdit::Remove { start, end }),
+            (dir.clone(), RangeEdit::Add { start, end, description: "mine".into() }),
+        ]);
+        save_range_edits(&dir);
+        let edits = crate::storage::ipfilter_edits::load(&dir);
+        assert_eq!((edits.added.len(), edits.removed.len()), (1, 0));
         let _ = std::fs::remove_dir_all(dir);
     }
 

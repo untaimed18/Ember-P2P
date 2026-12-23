@@ -117,6 +117,8 @@
   import { compareAllTime } from '$lib/libraryStats';
   import * as m from '$lib/paraglide/messages';
   import { codedErrorOf, getLocale, translateError } from '$lib/i18n';
+  import { beforeNavigate, goto } from '$app/navigation';
+  import { navigatingForDeepLink } from '$lib/deepLinkNavigation';
   import { plural } from '$lib/plural';
   import { openChatFilesFolder } from '$lib/api/friends';
   import { openChannelFilesFolder } from '$lib/api/channels';
@@ -1067,6 +1069,10 @@
   // --- Comments panel ---
   let commentInfo: FileCommentInfo | null = $state(null);
   let commentLoading = $state(false);
+  /** The stored comment could not be read. The editor stays away until it has
+   *  been: saving from an empty one would overwrite it. */
+  let commentLoadFailed = $state(false);
+  let commentLoadSeq = 0;
   let ourRating = $state(0);
   let ourComment = $state('');
   let commentSaveState = $state<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -1083,10 +1089,15 @@
   let pendingSelectPath: string | null = null;
   let pendingReveal = false;
   let pendingPlay = false;
+  /** The navigation the discard prompt stopped, when it was one rather than
+   *  another file being selected. */
+  let pendingLeave: (() => void) | null = null;
+  let leaving = false;
 
   function requestSelectPath(path: string | null, opts?: { reveal?: boolean; play?: boolean }): boolean {
     if (path === selectedPath) return true;
     if (commentDirty) {
+      pendingLeave = null;
       pendingSelectPath = path;
       pendingReveal = !!opts?.reveal;
       pendingPlay = !!opts?.play;
@@ -1111,6 +1122,46 @@
       mediaPlayId += 1;
     }
   }
+
+  function dropPendingDiscard() {
+    pendingLeave = null;
+    pendingSelectPath = null;
+    pendingReveal = false;
+    pendingPlay = false;
+  }
+
+  function discardComment() {
+    const leave = pendingLeave;
+    if (!leave) {
+      applyPendingSelectPath();
+      return;
+    }
+    dropPendingDiscard();
+    leave();
+  }
+
+  beforeNavigate((nav) => {
+    if (leaving || !commentDirty || nav.willUnload) return;
+    const to = nav.to?.url;
+    if (!to || to.pathname === nav.from?.url.pathname) return;
+    nav.cancel();
+    // A deep link waits for Review instead; Discard would run it a second time.
+    if (navigatingForDeepLink()) return;
+    dropPendingDiscard();
+    const delta = nav.type === 'popstate' ? nav.delta : undefined;
+    pendingLeave = delta
+      ? () => {
+          // Back or Forward: moved through history again, not pushed onto it.
+          leaving = true;
+          history.go(delta);
+          setTimeout(() => (leaving = false), 1000);
+        }
+      : () => {
+          leaving = true;
+          void goto(to.href).finally(() => (leaving = false));
+        };
+    confirmDiscardComment = true;
+  });
 
   let mounted = false;
   let busy = false;
@@ -3201,8 +3252,35 @@
   // fire a getFileComments RPC per row. Debounce so we only hit the backend
   // once the selection has settled for ~200ms.
   let commentFetchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Read `hash`'s comment into the editor. Only the newest read counts: an
+   *  older one landing late would replace what has been typed since. */
+  function loadComments(hash: string) {
+    const seq = ++commentLoadSeq;
+    commentLoading = true;
+    commentLoadFailed = false;
+    getFileComments(hash).then((info) => {
+      if (seq !== commentLoadSeq || selectedHash !== hash) return;
+      commentInfo = info;
+      ourRating = info?.our_rating ?? 0;
+      ourComment = info?.our_comment ?? '';
+      commentBaselineRating = ourRating;
+      commentBaselineText = ourComment;
+      commentLoading = false;
+    }).catch((e) => {
+      if (seq !== commentLoadSeq || selectedHash !== hash) return;
+      console.warn('library: could not read the file comment', e);
+      commentInfo = null;
+      commentLoadFailed = true;
+      commentLoading = false;
+    });
+  }
+
   $effect(() => {
     const hash = selectedHash;
+    // A read still out is for the selection being left.
+    commentLoadSeq++;
+    commentLoadFailed = false;
     commentSaveState = 'idle';
     commentSaveMessage = '';
     // Reset the bound editor fields IMMEDIATELY on selection change so the
@@ -3233,19 +3311,7 @@
     commentFetchTimer = setTimeout(() => {
       commentFetchTimer = null;
       if (selectedHash !== hash) return;
-      getFileComments(hash).then((info) => {
-        if (selectedHash !== hash) return;
-        commentInfo = info;
-        ourRating = info?.our_rating ?? 0;
-        ourComment = info?.our_comment ?? '';
-        commentBaselineRating = ourRating;
-        commentBaselineText = ourComment;
-        commentLoading = false;
-      }).catch(() => {
-        if (selectedHash !== hash) return;
-        commentInfo = null;
-        commentLoading = false;
-      });
+      loadComments(hash);
     }, 200);
     return () => {
       if (commentFetchTimer) {
@@ -3306,7 +3372,7 @@
     // The editor fields are reset on selection change and only repopulated
     // once the debounced fetch for THIS hash lands. Refuse to save until then,
     // otherwise we'd persist empty/stale fields over the file's real comment.
-    if (commentLoading) return;
+    if (commentLoading || commentLoadFailed) return;
     // The button's own gating, for Ctrl+Enter: no second save while one is in
     // flight, and no "Saved" for a write of what is already saved.
     if (commentSaveState === 'saving' || !commentDirty) return;
@@ -4987,12 +5053,8 @@
   message={m.library_confirm_discard_comment_message()}
   confirmLabel={m.library_discard()}
   danger={true}
-  onconfirm={applyPendingSelectPath}
-  oncancel={() => {
-    pendingSelectPath = null;
-    pendingReveal = false;
-    pendingPlay = false;
-  }}
+  onconfirm={discardComment}
+  oncancel={dropPendingDiscard}
 />
 
 <div class="page-header">
@@ -6710,6 +6772,11 @@
             </div>
             {#if commentLoading}
               <div class="comment-loading">{m.library_loading_comments()}</div>
+            {:else if commentLoadFailed}
+              <div class="comment-load-failed" role="alert">
+                <span>{m.error_comments_get_failed()}</span>
+                <button type="button" class="ghost" onclick={() => { if (selectedHash) loadComments(selectedHash); }}>{m.common_retry()}</button>
+              </div>
             {:else}
               <div class="comment-our">
                 <div class="comment-rating-row" role="group" aria-label={m.library_your_rating()}>
@@ -8804,6 +8871,14 @@
     color: var(--text-muted);
     font-style: italic;
     padding: 12px 2px;
+  }
+  .comment-load-failed {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 2px;
+    color: var(--text-secondary);
   }
   .comment-our {
     margin-bottom: 10px;

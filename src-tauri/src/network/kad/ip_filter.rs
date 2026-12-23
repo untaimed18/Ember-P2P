@@ -1,6 +1,7 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::Serialize;
 use tracing::{info, warn};
@@ -10,10 +11,13 @@ use tracing::{info, warn};
 /// import time and then loading as an empty filter.
 const MAX_TEXT_FILTER_LINE_BYTES: usize = 8 * 1024;
 const MAX_TEXT_FILTER_LINES: usize = 5_000_000;
-/// Same cap the download/import commands use. Local `.dat`/`.p2p` loads
-/// used to be unbounded; a no-newline multi-GB file would still be fully
-/// buffered by `read_until`.
-const MAX_TEXT_FILTER_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum size of an IP filter archive, extracted list, or persisted
+/// `ipfilter.dat`. Shared by download, import, and streaming load paths so a
+/// list accepted on download is never rejected on reload. Raised from 50 MiB
+/// after the default `upd.emule-security.org/ipfilter.zip` (`guarding.p2p`)
+/// grew past 50 MiB uncompressed.
+pub const MAX_IPFILTER_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TEXT_FILTER_FILE_BYTES: u64 = MAX_IPFILTER_FILE_BYTES as u64;
 /// Hard cap on one `get_ip_filter_stats` page so the Security IPC path
 /// cannot serialize tens of thousands of rows.
 pub const MAX_STATS_PAGE: usize = 256;
@@ -213,12 +217,53 @@ pub struct IpFilterStats {
     pub entries: Vec<IpFilterEntry>,
 }
 
+/// The rows of an [`IpFilter`] as they stood when it was taken, for writing
+/// them out on another thread. Taking one copies two pointers; the filter
+/// copies its rows only if it is edited while one is still held.
+pub struct IpFilterRows {
+    blocked: Arc<Vec<IpRange>>,
+    permits: Arc<Vec<IpRange>>,
+}
+
+impl IpFilterRows {
+    pub fn blocks_nothing(&self) -> bool {
+        self.blocked.is_empty()
+    }
+
+    /// See [`IpFilter::canonical_dat_bytes`].
+    pub fn canonical_dat_bytes(&self) -> Vec<u8> {
+        fn dat_line(range: &IpRange) -> Vec<u8> {
+            let start = Ipv4Addr::from(range.start);
+            let end = Ipv4Addr::from(range.end);
+            let description = range.description.replace(['\r', '\n'], " ");
+            let description = description.trim();
+            let description = if description.is_empty() {
+                "Ember imported range"
+            } else {
+                description
+            };
+            let level = range.access_level.min(255);
+            format!("{start} - {end} , {level:03} , {description}\n").into_bytes()
+        }
+
+        let mut rows: Vec<&IpRange> = self.blocked.iter().collect();
+        rows.extend(self.permits.iter());
+        rows.sort_by_key(|r| r.start);
+        let mut bytes = Vec::with_capacity(rows.len().saturating_mul(48));
+        for range in rows {
+            bytes.extend_from_slice(&dat_line(range));
+        }
+        bytes
+    }
+}
+
 pub struct IpFilter {
-    blocked_ranges: Vec<IpRange>,
+    /// Behind an `Arc` for [`Self::rows`].
+    blocked_ranges: Arc<Vec<IpRange>>,
     /// Level ≥ 127 rows from the last dat load. Not consulted by
     /// [`Self::is_blocked`]; serialized back on manual rewrite so allow-
     /// exceptions survive Add/Remove.
-    permit_ranges: Vec<IpRange>,
+    permit_ranges: Arc<Vec<IpRange>>,
     enabled: bool,
     block_private: bool,
     /// See [`IpFilterSnapshot::ranges_ready`].
@@ -240,8 +285,8 @@ pub struct IpFilter {
 impl IpFilter {
     pub fn new(enabled: bool, block_private: bool) -> Self {
         IpFilter {
-            blocked_ranges: Vec::new(),
-            permit_ranges: Vec::new(),
+            blocked_ranges: Arc::new(Vec::new()),
+            permit_ranges: Arc::new(Vec::new()),
             enabled,
             block_private,
             // Disabled ⇒ nothing to load. Enabled ⇒ fail closed until the
@@ -290,11 +335,11 @@ impl IpFilter {
             .collect();
 
         new_ranges.sort_by_key(|r| r.start);
-        self.blocked_ranges = new_ranges;
+        self.blocked_ranges = Arc::new(new_ranges);
         self.merge_overlapping();
 
         if !saved_hits.is_empty() {
-            for r in &self.blocked_ranges {
+            for r in self.blocked_ranges.iter() {
                 if let Some(&hits) = saved_hits.get(&(r.start, r.end)) {
                     r.hits.store(hits, Ordering::Relaxed);
                 }
@@ -424,30 +469,25 @@ impl IpFilter {
         Some(final_count)
     }
 
+    /// Merge overlapping and adjacent ranges of the sorted list, in place: a
+    /// large list is never held twice.
     fn merge_overlapping(&mut self) {
-        if self.blocked_ranges.len() <= 1 {
-            return;
-        }
-        let mut merged = Vec::with_capacity(self.blocked_ranges.len());
-        merged.push(self.blocked_ranges[0].clone());
-        for range in &self.blocked_ranges[1..] {
-            let Some(last) = merged.last_mut() else { break };
-            if range.start <= last.end.saturating_add(1) {
-                last.end = last.end.max(range.end);
-                if last.description.is_empty() && !range.description.is_empty() {
-                    last.description = range.description.clone();
-                }
-                last.add_hits(range.hit_count());
-            } else {
-                merged.push(range.clone());
+        Arc::make_mut(&mut self.blocked_ranges).dedup_by(|range, last| {
+            if range.start > last.end.saturating_add(1) {
+                return false;
             }
-        }
-        self.blocked_ranges = merged;
+            last.end = last.end.max(range.end);
+            if last.description.is_empty() {
+                last.description = std::mem::take(&mut range.description);
+            }
+            last.add_hits(range.hit_count());
+            true
+        });
     }
 
     fn replace_permit_ranges(&mut self, mut permits: Vec<IpRange>) {
         permits.sort_by_key(|r| r.start);
-        self.permit_ranges = permits;
+        self.permit_ranges = Arc::new(permits);
     }
 
     pub fn is_blocked(&mut self, ip: Ipv4Addr) -> bool {
@@ -564,28 +604,14 @@ impl IpFilter {
     /// replace that stable startup path; otherwise the next launch would
     /// dispatch their bytes to the text parser and lose every range.
     pub fn canonical_dat_bytes(&self) -> Vec<u8> {
-        fn dat_line(range: &IpRange) -> Vec<u8> {
-            let start = Ipv4Addr::from(range.start);
-            let end = Ipv4Addr::from(range.end);
-            let description = range.description.replace(['\r', '\n'], " ");
-            let description = description.trim();
-            let description = if description.is_empty() {
-                "Ember imported range"
-            } else {
-                description
-            };
-            let level = range.access_level.min(255);
-            format!("{start} - {end} , {level:03} , {description}\n").into_bytes()
-        }
+        self.rows().canonical_dat_bytes()
+    }
 
-        let mut rows: Vec<&IpRange> = self.blocked_ranges.iter().collect();
-        rows.extend(self.permit_ranges.iter());
-        rows.sort_by_key(|r| r.start);
-        let mut bytes = Vec::with_capacity(rows.len().saturating_mul(48));
-        for range in rows {
-            bytes.extend_from_slice(&dat_line(range));
+    pub fn rows(&self) -> IpFilterRows {
+        IpFilterRows {
+            blocked: self.blocked_ranges.clone(),
+            permits: self.permit_ranges.clone(),
         }
-        bytes
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -616,18 +642,26 @@ impl IpFilter {
     /// user-added ranges from AddIpRange during the load window.
     pub fn merge_ranges_from(&mut self, other: &IpFilter) {
         if !other.blocked_ranges.is_empty() {
-            self.blocked_ranges
-                .extend(other.blocked_ranges.iter().cloned());
-            self.blocked_ranges.sort_by_key(|r| r.start);
+            let blocked = Arc::make_mut(&mut self.blocked_ranges);
+            blocked.extend(other.blocked_ranges.iter().cloned());
+            blocked.sort_by_key(|r| r.start);
             self.merge_overlapping();
         }
         if !other.permit_ranges.is_empty() {
-            self.permit_ranges
-                .extend(other.permit_ranges.iter().cloned());
-            self.permit_ranges.sort_by_key(|r| r.start);
-            self.permit_ranges
-                .dedup_by(|a, b| a.start == b.start && a.end == b.end);
+            let permits = Arc::make_mut(&mut self.permit_ranges);
+            permits.extend(other.permit_ranges.iter().cloned());
+            permits.sort_by_key(|r| r.start);
+            permits.dedup_by(|a, b| a.start == b.start && a.end == b.end);
         }
+    }
+
+    /// Count `other`'s hits in this filter's totals, for one taking over from
+    /// it. Per-range hits come over with [`Self::merge_ranges_from`].
+    pub fn carry_total_hits_from(&self, other: &IpFilter) {
+        self.total_range_hits
+            .fetch_add(other.total_range_hits.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.total_special_hits
+            .fetch_add(other.total_special_hits.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// Create a shared snapshot for use by the upload handler.
@@ -703,12 +737,12 @@ impl IpFilter {
             let Some(&(start, end)) = snap.ranges.get(i) else {
                 continue;
             };
-            if let Some(range) = self
-                .blocked_ranges
-                .iter()
-                .find(|r| r.start == start && r.end == end)
-            {
-                range.add_hits(n);
+            // Sorted by start, with no two ranges sharing one.
+            if let Ok(idx) = self.blocked_ranges.binary_search_by_key(&start, |r| r.start) {
+                let range = &self.blocked_ranges[idx];
+                if range.end == end {
+                    range.add_hits(n);
+                }
             }
         }
     }
@@ -803,10 +837,27 @@ impl IpFilter {
         if s > e {
             return false;
         }
-        self.blocked_ranges.push(IpRange::new(s, e, description));
-        self.blocked_ranges.sort_by_key(|r| r.start);
+        let blocked = Arc::make_mut(&mut self.blocked_ranges);
+        blocked.push(IpRange::new(s, e, description));
+        blocked.sort_by_key(|r| r.start);
         self.merge_overlapping();
         true
+    }
+
+    /// [`Self::add_range`] for many ranges, sorting and merging once.
+    pub fn add_ranges(&mut self, ranges: impl IntoIterator<Item = (u32, u32, String)>) {
+        let before = self.blocked_ranges.len();
+        let blocked = Arc::make_mut(&mut self.blocked_ranges);
+        blocked.extend(
+            ranges
+                .into_iter()
+                .filter(|(start, end, _)| start <= end)
+                .map(|(start, end, description)| IpRange::new(start, end, description)),
+        );
+        if blocked.len() > before {
+            blocked.sort_by_key(|r| r.start);
+            self.merge_overlapping();
+        }
     }
 
     pub fn remove_range(&mut self, start_ip: &str, end_ip: &str) -> bool {
@@ -820,40 +871,53 @@ impl IpFilter {
         };
         let s = u32::from(start);
         let e = u32::from(end);
-        let before = self.blocked_ranges.len();
-        self.blocked_ranges.retain(|r| r.start != s || r.end != e);
-        self.blocked_ranges.len() < before
-    }
-
-    /// Stop blocking `start..=end`, which is what unblocking a merged row did.
-    /// A range wholly inside goes; one reaching past either end keeps only
-    /// what lies outside, as a new list merging the old row with a neighbour
-    /// must not bring the unblocked addresses back.
-    pub fn remove_ranges_within(&mut self, start: u32, end: u32) -> bool {
-        if start > end {
+        if !self.blocked_ranges.iter().any(|r| r.start == s && r.end == e) {
             return false;
         }
-        let mut changed = false;
-        let mut kept = Vec::with_capacity(self.blocked_ranges.len() + 1);
-        for range in self.blocked_ranges.drain(..) {
-            if range.end < start || range.start > end {
-                kept.push(range);
-                continue;
+        Arc::make_mut(&mut self.blocked_ranges).retain(|r| r.start != s || r.end != e);
+        true
+    }
+
+    /// Stop blocking each `start..=end`, which is what unblocking a merged row
+    /// did. A range wholly inside goes; one reaching past either end keeps
+    /// only what lies outside, as a new list merging the old row with a
+    /// neighbour must not bring the unblocked addresses back. One pass over
+    /// the list, however many are given.
+    pub fn remove_all_within(&mut self, removed: impl IntoIterator<Item = (u32, u32)>) {
+        let mut cuts: Vec<(u32, u32)> =
+            removed.into_iter().filter(|(start, end)| start <= end).collect();
+        if cuts.is_empty() {
+            return;
+        }
+        cuts.sort_unstable();
+        cuts.dedup_by(|cut, last| {
+            if cut.0 > last.1.saturating_add(1) {
+                return false;
             }
-            changed = true;
-            if range.start < start {
-                let mut left = range.clone();
-                left.end = start - 1;
-                kept.push(left);
-            }
-            if range.end > end {
-                let mut right = range.clone();
-                right.start = end + 1;
-                kept.push(right);
+            last.1 = last.1.max(cut.1);
+            true
+        });
+        let mut kept = Vec::with_capacity(self.blocked_ranges.len());
+        for mut range in Arc::make_mut(&mut self.blocked_ranges).drain(..) {
+            let mut next = cuts.partition_point(|&(_, end)| end < range.start);
+            loop {
+                let Some(&(start, end)) = cuts.get(next).filter(|cut| cut.0 <= range.end) else {
+                    kept.push(range);
+                    break;
+                };
+                if range.start < start {
+                    let mut left = range.clone();
+                    left.end = start - 1;
+                    kept.push(left);
+                }
+                if range.end <= end {
+                    break;
+                }
+                range.start = end + 1;
+                next += 1;
             }
         }
-        self.blocked_ranges = kept;
-        changed
+        self.blocked_ranges = Arc::new(kept);
     }
 
     /// Load a PeerGuardian .p2p text file (format: "Description: IP1 - IP2")
@@ -1472,6 +1536,62 @@ mod tests {
         assert_eq!(filter.range_count(), 1);
         assert!(filter.remove_range("1.0.0.0", "1.0.0.255"));
         assert_eq!(filter.range_count(), 0);
+    }
+
+    fn blocked(filter: &IpFilter) -> Vec<(u32, u32, &str)> {
+        filter
+            .blocked_ranges
+            .iter()
+            .map(|r| (r.start, r.end, r.description.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn ranges_added_together_merge_as_they_do_one_by_one() {
+        let mut filter = IpFilter::new(true, false);
+        filter.add_ranges([
+            (50, 60, "c".to_string()),
+            (10, 20, String::new()),
+            (21, 30, "b".to_string()),
+            (15, 18, "inside".to_string()),
+            (9, 1, "inverted".to_string()),
+            (u32::MAX - 1, u32::MAX, "last".to_string()),
+            (u32::MAX, u32::MAX, String::new()),
+        ]);
+        assert_eq!(
+            blocked(&filter),
+            [(10, 30, "inside"), (50, 60, "c"), (u32::MAX - 1, u32::MAX, "last")]
+        );
+    }
+
+    #[test]
+    fn ranges_removed_together_leave_only_what_lies_outside_them() {
+        let mut filter = IpFilter::new(true, false);
+        filter.add_ranges([
+            (0, 5, "low".to_string()),
+            (10, 100, "wide".to_string()),
+            (200, 210, "gone".to_string()),
+            (300, u32::MAX, "high".to_string()),
+        ]);
+        filter.remove_all_within([
+            (60, 70),
+            (20, 30),
+            (25, 40),
+            (195, 220),
+            (400, u32::MAX),
+            (0, 0),
+            (9, 1),
+        ]);
+        assert_eq!(
+            blocked(&filter),
+            [
+                (1, 5, "low"),
+                (10, 19, "wide"),
+                (41, 59, "wide"),
+                (71, 100, "wide"),
+                (300, 399, "high"),
+            ]
+        );
     }
 
     fn parse_block(line: &str) -> IpRange {

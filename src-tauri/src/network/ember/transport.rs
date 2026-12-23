@@ -289,6 +289,18 @@ const MAX_HANDSHAKE_PREFIXES: usize = 4096;
 const MALFORMED_HANDSHAKE_PER_SEC: u32 = 1024;
 const MALFORMED_HANDSHAKE_BURST: u32 = 1024;
 
+/// Handshakes a second kept for sources that echoed a valid retry cookie, and
+/// the burst above it, drawn on only once the budgets above are spent.
+///
+/// An IK initiation proves nothing about its source, so a spoofed flood across
+/// many prefixes can keep [`IK_HANDSHAKE_PER_SEC`] empty, and a peer that had
+/// proven its address was then refused along with the flood. An IK initiation
+/// cannot be asked for a cookie, since no deployed client would answer one. A
+/// quarter of the main budget, so the most CPU handshakes can take rises by a
+/// quarter and no more.
+const PROVEN_HANDSHAKE_PER_SEC: u32 = 64;
+const PROVEN_HANDSHAKE_BURST: u32 = 256;
+
 /// Bytes an `IK_INIT` adds around its payload, header included.
 const IK_MSG1_OVERHEAD: usize = HEADER_LEN + IK_MSG1_MIN_BODY;
 /// Bytes an `XX_MSG3` adds around its payload: the header, the sealed static
@@ -367,6 +379,27 @@ fn handshake_prefix(ip: IpAddr) -> IpAddr {
             IpAddr::V6(std::net::Ipv6Addr::from(octets))
         }
     }
+}
+
+/// The bucket for `prefix` in `budgets`, created full if there is none, with
+/// the oldest given up at [`MAX_HANDSHAKE_PREFIXES`].
+fn prefix_budget_for<'a>(
+    budgets: &'a mut HashMap<IpAddr, TokenBucket>,
+    order: &mut VecDeque<IpAddr>,
+    prefix: IpAddr,
+    now: Instant,
+) -> Option<&'a mut TokenBucket> {
+    if !budgets.contains_key(&prefix) {
+        while budgets.len() >= MAX_HANDSHAKE_PREFIXES {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            budgets.remove(&oldest);
+        }
+        budgets.insert(prefix, TokenBucket::full(HANDSHAKE_PREFIX_BURST, now));
+        order.push_back(prefix);
+    }
+    budgets.get_mut(&prefix)
 }
 
 /// X25519 public keys of small order, as libsodium lists them, compared with
@@ -1101,8 +1134,8 @@ pub struct EmberTransport {
     /// construction, so there was no short-circuit: one unproven remote
     /// datagram bought ~8192 comparisons on the network event loop.
     ///
-    /// Rows may name a digest the map no longer holds ([`Self::forget_handshake`],
-    /// the TTL sweep in [`Self::cleanup`]), and the same
+    /// Rows may name a digest the map no longer holds (an expired entry
+    /// replaced, the TTL sweep in [`Self::cleanup`]), and the same
     /// digest can appear twice if it is re-inserted after its TTL lapsed. Both
     /// are resolved at pop time by matching `seen_at`, so a stale row can never
     /// evict a fresher entry.
@@ -1176,6 +1209,12 @@ pub struct EmberTransport {
     /// a fresh burst for that prefix.
     prefix_budgets: HashMap<IpAddr, TokenBucket>,
     prefix_budget_order: VecDeque<IpAddr>,
+    /// What cookie-validated sources draw on once the budgets above are spent
+    /// (see [`PROVEN_HANDSHAKE_PER_SEC`]), and the prefix shares of it. Kept
+    /// apart from `prefix_budgets`, which spoofing within a prefix can empty.
+    proven_handshake_budget: TokenBucket,
+    proven_prefix_budgets: HashMap<IpAddr, TokenBucket>,
+    proven_prefix_budget_order: VecDeque<IpAddr>,
     /// What initiations that failed to read are charged instead of
     /// `handshake_budget`. See [`MALFORMED_HANDSHAKE_PER_SEC`].
     malformed_budget: TokenBucket,
@@ -1288,6 +1327,9 @@ impl EmberTransport {
             handshake_budget: TokenBucket::full(IK_HANDSHAKE_BURST, Instant::now()),
             prefix_budgets: HashMap::new(),
             prefix_budget_order: VecDeque::new(),
+            proven_handshake_budget: TokenBucket::full(PROVEN_HANDSHAKE_BURST, Instant::now()),
+            proven_prefix_budgets: HashMap::new(),
+            proven_prefix_budget_order: VecDeque::new(),
             malformed_budget: TokenBucket::full(MALFORMED_HANDSHAKE_BURST, Instant::now()),
         }
     }
@@ -1305,19 +1347,12 @@ impl EmberTransport {
     /// else a token.
     fn take_handshake_token(&mut self, from: SocketAddr) -> bool {
         let now = Instant::now();
-        let prefix = handshake_prefix(from.ip());
-        if !self.prefix_budgets.contains_key(&prefix) {
-            while self.prefix_budgets.len() >= MAX_HANDSHAKE_PREFIXES {
-                let Some(oldest) = self.prefix_budget_order.pop_front() else {
-                    break;
-                };
-                self.prefix_budgets.remove(&oldest);
-            }
-            self.prefix_budgets
-                .insert(prefix, TokenBucket::full(HANDSHAKE_PREFIX_BURST, now));
-            self.prefix_budget_order.push_back(prefix);
-        }
-        let Some(prefix_budget) = self.prefix_budgets.get_mut(&prefix) else {
+        let Some(prefix_budget) = prefix_budget_for(
+            &mut self.prefix_budgets,
+            &mut self.prefix_budget_order,
+            handshake_prefix(from.ip()),
+            now,
+        ) else {
             return false;
         };
         if !prefix_budget.has_token(now, HANDSHAKE_PREFIX_PER_SEC, HANDSHAKE_PREFIX_BURST) {
@@ -1326,6 +1361,35 @@ impl EmberTransport {
         if !self
             .handshake_budget
             .take(now, IK_HANDSHAKE_PER_SEC, IK_HANDSHAKE_BURST)
+        {
+            return false;
+        }
+        prefix_budget.tokens -= 1;
+        true
+    }
+
+    /// [`Self::take_handshake_token`] for a source that echoed a valid cookie:
+    /// refused there, it may still draw on the reserve unproven sources cannot
+    /// reach, within its prefix's share of it.
+    fn take_proven_handshake_token(&mut self, from: SocketAddr) -> bool {
+        if self.take_handshake_token(from) {
+            return true;
+        }
+        let now = Instant::now();
+        let Some(prefix_budget) = prefix_budget_for(
+            &mut self.proven_prefix_budgets,
+            &mut self.proven_prefix_budget_order,
+            handshake_prefix(from.ip()),
+            now,
+        ) else {
+            return false;
+        };
+        if !prefix_budget.has_token(now, HANDSHAKE_PREFIX_PER_SEC, HANDSHAKE_PREFIX_BURST) {
+            return false;
+        }
+        if !self
+            .proven_handshake_budget
+            .take(now, PROVEN_HANDSHAKE_PER_SEC, PROVEN_HANDSHAKE_BURST)
         {
             return false;
         }
@@ -1556,8 +1620,20 @@ impl EmberTransport {
     /// an initiation that genuinely produced nothing, wrong for one we refused
     /// on a budget, which would turn a single dropped packet into a whole
     /// replay window of them for a peer that is only retrying.
+    ///
+    /// Its row in the eviction order goes too. It is the newest one, as nothing
+    /// is recorded between the two calls. Left behind, a flood of refused
+    /// initiations grew the queue without bound between sweeps: eviction only
+    /// drains it once the map is at its cap, which refusals never fill.
     fn forget_handshake(&mut self, digest: &[u8; 32]) {
         self.recent_handshakes.remove(digest);
+        if self
+            .recent_handshake_order
+            .back()
+            .is_some_and(|(newest, _)| newest == digest)
+        {
+            self.recent_handshake_order.pop_back();
+        }
     }
 
     /// Check if a raw UDP packet is an Ember-encrypted packet.
@@ -2237,6 +2313,12 @@ impl EmberTransport {
         });
         let live_prefixes = &self.prefix_budgets;
         self.prefix_budget_order
+            .retain(|prefix| live_prefixes.contains_key(prefix));
+        self.proven_prefix_budgets.retain(|_, bucket| {
+            !bucket.is_full(now, HANDSHAKE_PREFIX_PER_SEC, HANDSHAKE_PREFIX_BURST)
+        });
+        let live_prefixes = &self.proven_prefix_budgets;
+        self.proven_prefix_budget_order
             .retain(|prefix| live_prefixes.contains_key(prefix));
         // Swept alongside the map it indexes. Stale rows are harmless at pop
         // time but would otherwise accumulate for the life of the process, since
@@ -3309,11 +3391,27 @@ impl EmberTransport {
         // address still costs a keypair and two X25519 per msg1, and the cookie
         // is reusable for its whole lifetime, so without this a host at its
         // own address could stream fresh ephemerals at the network task
-        // unmetered. Same bucket as IK, since it is the same CPU.
-        if !self.take_handshake_token(from) {
-            trace!("Dropping XX msg1 from {from}: over the handshake budget");
+        // unmetered. Same bucket as IK, since it is the same CPU, with a
+        // reserve behind it that only a proven address may draw on.
+        let admitted = if cookie_ok {
+            self.take_proven_handshake_token(from)
+        } else {
+            self.take_handshake_token(from)
+        };
+        if !admitted {
+            trace!("Declining XX msg1 from {from}: over the handshake budget");
             self.forget_handshake(&handshake_digest);
-            return IncomingResult::Rejected;
+            if cookie_ok {
+                return IncomingResult::Rejected;
+            }
+            // A cookie is the way to that reserve, and an IK flood empties the
+            // handshake budget without touching the msg2 one that otherwise
+            // decides when to ask for it. A peer that does not know the packet
+            // ignores it, which leaves it where a silent drop did.
+            return IncomingResult::HandshakeResponse {
+                to: from,
+                packets: vec![self.xx_cookie_packet(from)],
+            };
         }
         let params = match NOISE_PATTERN_XX.parse::<snow::params::NoiseParams>() {
             Ok(p) => p,
@@ -5152,6 +5250,10 @@ mod tests {
             "a refused initiation must leave no replay-cache entry, or the peer's \
              retransmit is answered with silence for the whole replay window"
         );
+        assert!(
+            bob.recent_handshake_order.is_empty(),
+            "nor a row in the eviction order, which a refused flood would grow without bound"
+        );
 
         // The control: the same packet, delivered to the same identity with a
         // full bucket, is an ordinary first contact. So it was the budget that
@@ -5526,12 +5628,14 @@ mod tests {
             ),
         };
         // A cookie waives the reflection budget, not the CPU one: with the
-        // handshake bucket empty, even a proven msg1 is refused.
+        // handshake bucket and the reserve behind it empty, even a proven msg1
+        // is refused.
         let held = bob.handshake_budget;
         bob.handshake_budget = TokenBucket {
             tokens: 0,
             refilled_at: Instant::now(),
         };
+        bob.proven_handshake_budget = frozen_bucket(0);
         assert!(matches!(
             bob.process_incoming(&proven, alice_addr),
             IncomingResult::Rejected
@@ -7026,6 +7130,60 @@ mod tests {
         assert_eq!(bob.handshake_budget.tokens, 5);
         assert!(bob.recent_handshakes.is_empty());
         assert!(bob.prefix_budgets.is_empty());
+    }
+
+    /// An IK flood that has emptied the shared budget, and the peer's own
+    /// prefix share with it, does not shut out a peer that proves its address:
+    /// it is asked for a cookie, and echoing one is served from the reserve.
+    /// An IK initiation proves nothing, so the reserve stays shut to it.
+    #[test]
+    fn a_proven_source_is_served_from_the_reserve_during_an_ik_flood() {
+        let (alice_priv, alice_pub) = make_keypair();
+        let (bob_priv, bob_pub) = make_keypair();
+        let mut alice = EmberTransport::new(alice_priv, alice_pub);
+        let mut bob = EmberTransport::new(bob_priv, bob_pub);
+        let alice_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let bob_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+
+        bob.handshake_budget = frozen_bucket(0);
+        bob.proven_handshake_budget = frozen_bucket(2);
+        let prefix = handshake_prefix(alice_addr.ip());
+        bob.prefix_budgets.insert(prefix, frozen_bucket(0));
+        bob.prefix_budget_order.push_back(prefix);
+
+        let (ik_priv, ik_pub) = make_keypair();
+        let mut ik_peer = EmberTransport::new(ik_priv, ik_pub);
+        let init = match ik_peer.prepare_outgoing(bob_addr, Some(&bob_pub), b"flood") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        assert!(matches!(
+            bob.process_incoming(&init, "9.9.9.9:1000".parse().unwrap()),
+            IncomingResult::Rejected
+        ));
+        assert_eq!(bob.proven_handshake_budget.tokens, 2, "an IK initiation cannot reach the reserve");
+
+        let msg1 = match alice.prepare_outgoing(bob_addr, None, b"hi") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        // The msg2 budget is full, so only the empty handshake budget asks.
+        let cookie = match bob.process_incoming(&msg1, alice_addr) {
+            IncomingResult::HandshakeResponse { packets, .. } => packets,
+            other => panic!("expected a cookie, got {}", incoming_variant_name(&other)),
+        };
+        assert_eq!(cookie[0][2], PKT_XX_COOKIE);
+        assert!(bob.recent_handshake_order.is_empty() && bob.pending.is_empty());
+
+        let proven = match alice.process_incoming(&cookie[0], bob_addr) {
+            IncomingResult::HandshakeResponse { packets, .. } => packets,
+            other => panic!("expected the proven msg1, got {}", incoming_variant_name(&other)),
+        };
+        match bob.process_incoming(&proven[0], alice_addr) {
+            IncomingResult::HandshakeResponse { packets, .. } => assert_eq!(packets[0][2], PKT_XX_MSG2),
+            other => panic!("expected msg2, got {}", incoming_variant_name(&other)),
+        }
+        assert_eq!(bob.proven_handshake_budget.tokens, 1);
     }
 
     #[test]

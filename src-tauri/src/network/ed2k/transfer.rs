@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -2046,8 +2046,8 @@ mod tests {
     fn hashset2_aich_requires_emules_quorum_when_expected_is_unknown() {
         let root = [0xBBu8; 20];
         let mut pinned = None;
-        let mut votes: HashMap<[u8; 20], HashSet<String>> = HashMap::new();
-        let vote = |pinned: &mut Option<[u8; 20]>, votes: &mut HashMap<_, _>, ip: &str, root| {
+        let mut votes = AichVotes::default();
+        let vote = |pinned: &mut Option<[u8; 20]>, votes: &mut AichVotes, ip: &str, root| {
             consider_hashset2_aich_pin(pinned, None, Some(votes), ip, root);
         };
         vote(&mut pinned, &mut votes, "203.0.113.5", root);
@@ -2068,7 +2068,7 @@ mod tests {
         let honest = [0xBBu8; 20];
         let forged = [0xCCu8; 20];
         let mut pinned = None;
-        let mut votes: HashMap<[u8; 20], HashSet<String>> = HashMap::new();
+        let mut votes = AichVotes::default();
         consider_hashset2_aich_pin(&mut pinned, None, Some(&mut votes), "10.1.0.1", forged);
         for n in 1..=10u8 {
             consider_hashset2_aich_pin(&mut pinned, None, Some(&mut votes), &format!("198.{n}.100.9"), honest);
@@ -2081,10 +2081,43 @@ mod tests {
     }
 
     #[test]
+    fn hashset2_aich_gives_a_network_one_vote_however_many_roots_it_names() {
+        let honest = [0xBBu8; 20];
+        let mut pinned = None;
+        let mut votes = AichVotes::default();
+        for n in 0..200u8 {
+            consider_hashset2_aich_pin(&mut pinned, None, Some(&mut votes), "10.1.0.1", [n; 20]);
+        }
+        assert_eq!(votes.0.len(), 1, "each new root replaces the last");
+        for n in 1..=12u8 {
+            consider_hashset2_aich_pin(&mut pinned, None, Some(&mut votes), &format!("198.{n}.100.9"), honest);
+        }
+        assert_eq!(pinned, Some(honest), "the forger dilutes the quorum by one network only");
+    }
+
+    #[test]
+    fn hashset2_aich_vote_flood_is_capped_and_ages_out() {
+        let honest = [0xBBu8; 20];
+        let mut pinned = None;
+        let mut votes = AichVotes::default();
+        for n in 0..AICH_MAX_VOTER_NETWORKS as u32 * 2 {
+            let mut root = [0xCCu8; 20];
+            root[..4].copy_from_slice(&n.to_le_bytes());
+            votes.cast(format!("flood {n}"), root);
+        }
+        assert_eq!(votes.0.len(), AICH_MAX_VOTER_NETWORKS);
+        for n in 0..AICH_MAX_VOTER_NETWORKS {
+            let voter = format!("10.{}.{}.1", n / 16, (n % 16) * 16);
+            consider_hashset2_aich_pin(&mut pinned, None, Some(&mut votes), &voter, honest);
+        }
+        assert_eq!(pinned, Some(honest), "later voters push the flood out");
+    }
+
+    #[test]
     fn hashset2_aich_ignores_a_conflicting_root_when_expected_is_known() {
         let expected = [0x11u8; 20];
         let mut pinned = None;
-        let mut votes: HashMap<[u8; 20], HashSet<String>> = HashMap::new();
+        let mut votes = AichVotes::default();
         consider_hashset2_aich_pin(
             &mut pinned,
             Some(expected),
@@ -4789,6 +4822,38 @@ fn aich_voter_network(voter: &str) -> String {
     }
 }
 
+/// Most source networks whose AICH votes one download tracks.
+const AICH_MAX_VOTER_NETWORKS: usize = 512;
+
+/// The AICH roots a download's sources have advertised: one vote per network,
+/// for the root it named last, oldest voter first.
+#[derive(Debug, Default)]
+pub(super) struct AichVotes(Vec<(String, [u8; 20])>);
+
+impl AichVotes {
+    /// Record `network`'s vote for `root`, replacing any earlier one. A repeat
+    /// keeps its place in line, so no network can hold a slot by re-voting;
+    /// a newcomer to a full list takes the oldest voter's, so a flood of
+    /// networks cannot shut later honest ones out.
+    fn cast(&mut self, network: String, root: [u8; 20]) {
+        if let Some((_, voted)) = self.0.iter_mut().find(|(n, _)| *n == network) {
+            *voted = root;
+            return;
+        }
+        if self.0.len() >= AICH_MAX_VOTER_NETWORKS {
+            self.0.remove(0);
+        }
+        self.0.push((network, root));
+    }
+
+    /// Whether `root` has eMule's quorum among every network that voted.
+    fn trusts(&self, root: &[u8; 20]) -> bool {
+        let behind = self.0.iter().filter(|(_, r)| r == root).count();
+        behind >= AICH_TRUST_MIN_NETWORKS
+            && behind * 100 >= self.0.len() * AICH_TRUST_MIN_PERCENT
+    }
+}
+
 /// Pin an AICH master from a HashSet2 whose MD4 hashset already verified.
 ///
 /// Whole-file ed2k still gates completion, but a first-wins pin poisons
@@ -4804,7 +4869,7 @@ fn aich_voter_network(voter: &str) -> String {
 pub(super) fn consider_hashset2_aich_pin(
     pinned: &mut Option<[u8; 20]>,
     expected: Option<[u8; 20]>,
-    votes: Option<&mut HashMap<[u8; 20], HashSet<String>>>,
+    votes: Option<&mut AichVotes>,
     voter: &str,
     root: [u8; 20],
 ) {
@@ -4821,10 +4886,8 @@ pub(super) fn consider_hashset2_aich_pin(
     let Some(votes) = votes else {
         return;
     };
-    votes.entry(root).or_default().insert(aich_voter_network(voter));
-    let total: usize = votes.values().map(HashSet::len).sum();
-    let behind = votes.get(&root).map_or(0, HashSet::len);
-    if behind >= AICH_TRUST_MIN_NETWORKS && behind * 100 >= total * AICH_TRUST_MIN_PERCENT {
+    votes.cast(aich_voter_network(voter), root);
+    if votes.trusts(&root) {
         *pinned = Some(root);
     }
 }

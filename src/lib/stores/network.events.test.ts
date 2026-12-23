@@ -11,7 +11,9 @@ vi.mock('@tauri-apps/api/event', () => ({
     return () => events.delete(name);
   }),
 }));
+const fatal = vi.hoisted(() => ({ errors: [] as string[] }));
 vi.mock('$lib/api/kad', () => ({
+  getNetworkFatalErrors: vi.fn(async () => fatal.errors),
   getNetworkStats: vi.fn(() => statsCalls.next?.() ?? Promise.reject(new Error('not ready'))),
 }));
 vi.mock('$lib/api/server', () => ({ getServerLog: vi.fn(async () => []) }));
@@ -150,5 +152,20 @@ describe('a fatal network error', () => {
 
     emit('network-status', 'connected');
     expect(get(networkError)).toBe('Listener died');
+  });
+
+  it('raised before anything listened is read back, and shown once', async () => {
+    cleanupNetworkStore();
+    fatal.errors = ['Bind failed'];
+    try {
+      await initNetworkStore();
+    } finally {
+      fatal.errors = [];
+    }
+    expect(get(networkError)).toBe('Bind failed');
+    expect(addToast).toHaveBeenCalledWith('error', expect.stringContaining('Bind failed'), 0);
+
+    emit('network-fatal-error', 'Bind failed');
+    expect(addToast).toHaveBeenCalledTimes(1);
   });
 });

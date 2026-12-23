@@ -50,15 +50,25 @@ pub struct RoomLibrary {
 }
 
 impl RoomLibrary {
-    /// Whether the library is open and `path`, already resolved to its real
-    /// path, lies in one of its folders.
-    pub fn serves(&self, path: &Path) -> bool {
-        self.open
-            && self
-                .folders
-                .iter()
-                .filter_map(|folder| Path::new(folder).canonicalize().ok())
-                .any(|folder| path.starts_with(folder))
+    /// The folders, as stored, that `path`, already resolved to its real path,
+    /// lies in. Blocking: it resolves each folder, which can stall on a share.
+    pub fn folders_holding(&self, path: &Path) -> Vec<String> {
+        self.folders
+            .iter()
+            .filter(|folder| {
+                Path::new(folder)
+                    .canonicalize()
+                    .is_ok_and(|folder| path.starts_with(folder))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the library is open and still lists one of `holding`, the
+    /// folders [`Self::folders_holding`] found a file in. In memory only, so
+    /// the network loop can ask.
+    pub fn serves_from(&self, holding: &[String]) -> bool {
+        self.open && holding.iter().any(|folder| self.folders.contains(folder))
     }
 }
 
@@ -695,10 +705,38 @@ mod tests {
             open: true,
             folders: vec![kept.canonicalize().unwrap().to_string_lossy().into_owned()],
         };
-        assert!(library.serves(&kept_file));
-        assert!(!library.serves(&dropped_file), "a folder taken out of the library");
+        let holding = library.folders_holding(&kept_file);
+        assert_eq!(holding, library.folders);
+        assert!(library.serves_from(&holding));
+        let outside = library.folders_holding(&dropped_file);
+        assert!(outside.is_empty());
+        assert!(!library.serves_from(&outside), "a file in none of its folders");
         library.open = false;
-        assert!(!library.serves(&kept_file), "a closed library serves nothing");
+        assert!(!library.serves_from(&holding), "a closed library serves nothing");
+        library.open = true;
+        library.folders.clear();
+        assert!(!library.serves_from(&holding), "a folder taken out of the library");
+    }
+
+    /// A file in two of the folders is served until both are taken out, and
+    /// the check reads nothing from disk: it holds with the folders gone.
+    #[test]
+    fn a_file_is_served_while_any_folder_holding_it_is_listed() {
+        let dir = Scratch::new();
+        let outer = dir.path().join("Outer");
+        let inner = outer.join("Inner");
+        write(&inner.join("a.txt"), 1);
+        let file = inner.join("a.txt").canonicalize().unwrap();
+        let stored = |folder: &Path| folder.canonicalize().unwrap().to_string_lossy().into_owned();
+        let (outer, inner) = (stored(&outer), stored(&inner));
+        let mut library = RoomLibrary { open: true, folders: vec![outer.clone(), inner.clone()] };
+        let holding = library.folders_holding(&file);
+        assert_eq!(holding, vec![outer, inner.clone()]);
+        drop(dir);
+        library.folders = vec![inner];
+        assert!(library.serves_from(&holding));
+        library.folders.clear();
+        assert!(!library.serves_from(&holding));
     }
 
     #[test]

@@ -59,8 +59,8 @@
     type PendingReply,
     type ReplyQuote,
   } from '$lib/channelReply';
-  import { activeChatHash, clearUnread, friendsList, onlineFriends } from '$lib/stores/friends';
-  import { clearChannelUnread, noteChannelOnScreen } from '$lib/stores/channels';
+  import { activeChatHash, friendsList, onlineFriends } from '$lib/stores/friends';
+  import { noteChannelOnScreen } from '$lib/stores/channels';
   import {
     editChannelMessage,
     getChannelReactions,
@@ -2252,8 +2252,9 @@
   async function markAsRead(channel = channelId, h = friendHash) {
     if (channel) {
       try {
+        // The badge comes down with the backend's `ember:channel-marked-read`,
+        // for the reason given below.
         await markChannelMessagesRead(channel);
-        clearChannelUnread(channel);
       } catch (e) {
         console.warn('markChannelMessagesRead failed:', e);
       }
@@ -2261,8 +2262,10 @@
     }
     if (!h) return;
     try {
+      // The badge comes down with the backend's `ember:chats-marked-read`, which
+      // says what was read. Clearing it here as well took the badge of a
+      // message that arrived before this returned.
       const started = await markMessagesRead(h);
-      clearUnread(h);
       // Reading starts a received message's disappearing timer.
       if (h === friendHash && Array.isArray(started)) applyExpiries(started);
     } catch (e) {
@@ -3141,11 +3144,20 @@
           console.warn('ChatConversation: could not drop the abandoned message', e),
         );
       }
+      // Leaving and coming back during the send reloads the transcript, which
+      // may hold the old row again if its delete was still on the way.
+      if (h === friendHash && messages.some((message) => message.id === msg.id)) {
+        messages = messages.filter((message) => message.id !== msg.id);
+      }
     } catch (e: unknown) {
       if (h === friendHash) {
-        const next = [...messages];
-        next.splice(Math.min(at, next.length), 0, restore);
-        messages = next;
+        // Unless that reload already put it back: a keyed list holding it
+        // twice breaks.
+        if (!messages.some((message) => message.id === restore.id)) {
+          const next = [...messages];
+          next.splice(Math.min(at, next.length), 0, restore);
+          messages = next;
+        }
         sendError = translateError(e, m.chat_failed_to_send());
       }
     } finally {

@@ -5,6 +5,7 @@
 //! way `command.rs` does.
 
 use super::*;
+use super::kad::protection::SearchRequester;
 
 pub(super) const FIREWALL_REQ_COOLDOWN_SECS: i64 = 60;
 pub(super) const MAX_FIREWALL_REQ_COOLDOWN_ENTRIES: usize = 4096;
@@ -349,7 +350,7 @@ pub(super) async fn maybe_send_hello_challenge(
                 );
                 state
                     .flood_protection
-                    .track_request(from, messages::KADEMLIA2_REQ);
+                    .track_unproven_reply(from, messages::KADEMLIA2_REQ);
                 debug!("Sent legacy KadReq challenge to {from} (version={version})");
             }
         }
@@ -366,7 +367,7 @@ pub(super) async fn maybe_send_hello_challenge(
                     ip,
                     LegacyChallengeTracker::OPCODE_PING,
                 );
-                state.flood_protection.track_request(from, 0x60);
+                state.flood_protection.track_unproven_reply(from, 0x60);
                 debug!("Sent legacy Ping challenge to {from}");
             }
         }
@@ -456,18 +457,47 @@ pub(super) fn kad_request_opcode(msg: &KadMessage) -> Option<u8> {
     }
 }
 
+/// What vouches for `addr` as the source of a search request, given whether
+/// the request echoed our key for it. See [`SearchRequester`].
+fn search_requester(state: &NetworkState, addr: SocketAddr, valid_receiver_key: bool) -> SearchRequester {
+    if valid_receiver_key {
+        return SearchRequester::Keyed;
+    }
+    let verified = from_ip_v4(addr).is_some_and(|ip| {
+        state
+            .routing_table
+            .all_contacts()
+            .any(|contact| contact.ip == ip && contact.verified && !contact.is_dead())
+    });
+    if verified {
+        SearchRequester::VerifiedContact
+    } else {
+        SearchRequester::Unproven
+    }
+}
+
+/// Answer a search request with `results`, as many datagrams of them as the
+/// requester's evidence of its address and the reply budgets allow.
+///
+/// `valid_receiver_key` is whether the request echoed the key we derive for
+/// its source; `peer_udp_key`, which it brought along, proves nothing.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_kad_search_results(
     socket: &UdpSocket,
     addr: SocketAddr,
-    state: &NetworkState,
+    state: &mut NetworkState,
     sender_id: KadId,
     target: KadId,
     results: &[kad::messages::SearchResultEntry],
     peer_udp_key: Option<KadUDPKey>,
+    valid_receiver_key: bool,
 ) {
     if results.is_empty() {
         return;
     }
+    let requester = search_requester(state, addr, valid_receiver_key);
+    let max_datagrams = requester.max_datagrams();
+    let mut sent = 0usize;
 
     const HEADER_OVERHEAD: usize = 50;
     const MAX_BATCH: usize = kad::messages::UDP_KAD_MAXFRAGMENT;
@@ -489,7 +519,19 @@ pub(super) async fn send_kad_search_results(
                 results: std::mem::take(&mut batch),
             };
             if let Ok(packet) = messages::encode_packet(&msg) {
+                if !state
+                    .flood_protection
+                    .allow_search_reply(addr.ip(), requester, packet.len())
+                {
+                    debug!("Search answer to {addr} cut short after {sent} datagram(s): {requester:?} budget spent");
+                    return;
+                }
                 let _ = send_kad_response(socket, &packet, addr, state, None, peer_udp_key).await;
+                sent += 1;
+                if sent >= max_datagrams {
+                    debug!("Search answer to {addr} cut short after {sent} datagram(s): {requester:?}");
+                    return;
+                }
             }
             batch_est_size = HEADER_OVERHEAD;
         }
@@ -504,7 +546,14 @@ pub(super) async fn send_kad_search_results(
             results: batch,
         };
         if let Ok(packet) = messages::encode_packet(&msg) {
-            let _ = send_kad_response(socket, &packet, addr, state, None, peer_udp_key).await;
+            if state
+                .flood_protection
+                .allow_search_reply(addr.ip(), requester, packet.len())
+            {
+                let _ = send_kad_response(socket, &packet, addr, state, None, peer_udp_key).await;
+            } else {
+                debug!("Search answer to {addr} cut short after {sent} datagram(s): {requester:?} budget spent");
+            }
         }
     }
 }

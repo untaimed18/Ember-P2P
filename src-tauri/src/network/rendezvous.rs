@@ -922,10 +922,10 @@ pub async fn register(
         .map_err(|e| format!("rendezvous register failed: {e}"))?;
     if resp.status().is_success() {
         // A server that predates the check answers with no body.
-        let elsewhere = resp
-            .json::<serde_json::Value>()
+        let elsewhere = read_bounded_bytes(resp, MAX_RESPONSE_BYTES)
             .await
             .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
             .and_then(|answer| answer.get("elsewhere").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
         // Don't leak the hashed friend ID or our public IP at `info!` level:

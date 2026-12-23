@@ -2,7 +2,7 @@ import { get, writable } from 'svelte/store';
 import { listen } from '@tauri-apps/api/event';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import type { DegradedReason, NetworkStats, ServerLogLine } from '$lib/types';
-import { getNetworkStats } from '$lib/api/kad';
+import { getNetworkFatalErrors, getNetworkStats } from '$lib/api/kad';
 import { getServerLog } from '$lib/api/server';
 import { relatedSearchSupported as apiRelatedSearchSupported } from '$lib/api/search';
 import { isAppVisible, withTimeout } from '$lib/utils';
@@ -249,6 +249,25 @@ function syncServerStatus(stats: NetworkStats, seqAtStart: number) {
   }
 }
 
+// Fatal errors already shown: one that fires while the listeners are going up
+// arrives as an event and again from the backend's record of them.
+const shownFatalErrors = new Set<string>();
+
+function showFatalNetworkError(payload: unknown) {
+  if (typeof payload === 'string') {
+    if (shownFatalErrors.has(payload)) return;
+    shownFatalErrors.add(payload);
+  }
+  const translated = typeof payload === 'string'
+    ? translateError(payload, payload)
+    : m.error_network_task_panicked();
+  networkErrorIsTransient = false;
+  networkError.set(translated);
+  // Sticky: the network stays down until a restart, so the notice must
+  // stay until the user dismisses it.
+  addToast('error', m.toast_network_stopped({ message: translated }), 0);
+}
+
 /** When the last "someone viewed your shared files" toast was shown. */
 let lastSharesBrowsedToastAt = 0;
 
@@ -453,14 +472,7 @@ export async function initNetworkStore() {
     // reached the user as a silently-dead network layer.
     registered.push(await listen<string>('network-fatal-error', (event) => {
       lastEventUpdate = Date.now();
-      const translated = typeof event.payload === 'string'
-        ? translateError(event.payload, event.payload)
-        : m.error_network_task_panicked();
-      networkErrorIsTransient = false;
-      networkError.set(translated);
-      // Sticky: the network stays down until a restart, so the notice must
-      // stay until the user dismisses it.
-      addToast('error', m.toast_network_stopped({ message: translated }), 0);
+      showFatalNetworkError(event.payload);
     }));
     // Non-fatal warnings from network start-up / ongoing operation (e.g.
     // UDP port already in use → auto-rebound to a different port). These
@@ -547,6 +559,16 @@ export async function initNetworkStore() {
   unlisteners.push(...registered);
 
   try {
+    // A network that failed at start-up said so before anything listened.
+    // After the listener is live, so an error cannot fall between the two.
+    const fatal = await getNetworkFatalErrors();
+    if (myEpoch !== storeEpoch) return;
+    for (const message of fatal) showFatalNetworkError(message);
+  } catch {
+    // Backend not ready yet; one raised from here on arrives as an event.
+  }
+
+  try {
     // Ask for the log the backend kept. Deliberately after the listener above
     // is live, so a line emitted while this is in flight is caught rather than
     // falling between the two; `hydrateServerLog` reconciles the overlap.
@@ -594,6 +616,7 @@ export function cleanupNetworkStore() {
   lastUpnpMapped = null;
   lastUpnpStoodDown = false;
   upnpWarningShown = false;
+  shownFatalErrors.clear();
   if (statsPollInterval !== null) {
     clearInterval(statsPollInterval);
     statsPollInterval = null;

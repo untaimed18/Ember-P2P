@@ -997,6 +997,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // rather than with the other result channels below because the sender
     // lives in `NetworkState`, which is built next.
     let (xfer_finish_tx, mut xfer_finish_rx) = mpsc::unbounded_channel::<XferFinishResult>();
+    // IP filter lists read and parsed off the event loop; the same goes for
+    // this sender.
+    let (ip_filter_loaded_tx, mut ip_filter_loaded_rx) = mpsc::unbounded_channel::<IpFilterLoaded>();
     let (xfer_stream_tx, xfer_stream_rx) = mpsc::unbounded_channel::<StreamFetchOutcome>();
     let (xfer_accept_tx, xfer_accept_rx) = mpsc::unbounded_channel::<XferAcceptPrepared>();
     let (attach_held_tx, attach_held_rx) = mpsc::unbounded_channel::<chat_attach::HeldLooked>();
@@ -1050,6 +1053,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         data_dir: data_dir.clone(),
         known_met_save_lock: Arc::new(tokio::sync::Mutex::new(())),
         known_met_save_soon: false,
+        catalog_commits: CatalogCommits::default(),
+        ip_filter_loads: IpFilterLoads::new(ip_filter_loaded_tx),
         server_met_save_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         server_met_save_lock: Arc::new(std::sync::Mutex::new(())),
         nodes_save_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1462,6 +1467,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         channel_neighbor_scan_after: None,
         channel_relay_outboxes: HashMap::new(),
         channel_relay_pending: HashSet::new(),
+        channel_relay_rooms: HashMap::new(),
         channel_relay_offer_at: HashMap::new(),
         ember_channel_handoff_searches: HashMap::new(),
         ember_pending_channel_handoff: Vec::new(),
@@ -2654,56 +2660,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     }
                 }
             }
-            let mut filter = IpFilter::new(ipf_enabled, ipf_block_private);
-            // Only clear the fail-closed gate when the load succeeded or the
-            // file is absent (intentional empty). Mid-file I/O failure returns
-            // None and must leave ranges_ready=false so we do not silently
-            // run with enabled+empty blacklist (R3).
-            let ranges_ready = if ipf_enabled && ipfilter_path.exists() {
-                match filter.load_from_file(&ipfilter_path) {
-                    Some(n @ 1..) => {
-                        info!(
-                            "Loaded IP filter: enabled={}, block_private={}, ranges={}",
-                            filter.is_enabled(),
-                            filter.blocks_private(),
-                            n,
-                        );
-                        true
-                    }
-                    // Readable rows that all permit: a list that blocks
-                    // nothing, not a damaged one.
-                    Some(0) if filter.has_permit_ranges() => {
-                        info!("IP filter at {} blocks no ranges", ipfilter_path.display());
-                        true
-                    }
-                    Some(0) => {
-                        filter.mark_ranges_not_ready();
-                        warn!(
-                            "IP filter at {} contained no valid ranges; leaving the enabled filter fail-closed until a successful reload",
-                            ipfilter_path.display()
-                        );
-                        false
-                    }
-                    None => {
-                        warn!(
-                            "IP filter load failed for {}; leaving fail-closed until a successful reload",
-                            ipfilter_path.display()
-                        );
-                        false
-                    }
-                }
-            } else {
-                info!(
-                    "Loaded IP filter: enabled={}, block_private={}, ranges={}",
-                    filter.is_enabled(),
-                    filter.blocks_private(),
-                    filter.range_count(),
-                );
-                true
-            };
-            if ranges_ready {
-                filter.mark_ranges_ready();
-            }
+            let filter = read_startup_ipfilter(&ipfilter_path, ipf_enabled, ipf_block_private);
             let known_files =
                 known_before_start.unwrap_or_else(|| KnownFileList::load(&known_met_path));
             info!("Loaded {} known files", known_files.file_count());
@@ -2875,6 +2832,31 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             // sequence, so it can't spawn work against state being torn down.
             state.uploads_halted_for_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
             break;
+        }
+
+        // The share intent changed: by a write that ran off the loop, or by
+        // settling at startup, until when every file is withheld.
+        if known_files.denied_is_stale() {
+            sync_shared_friends_only_hashes(&shared_friends_only_hashes, &mut known_files);
+        }
+
+        // Commands above, or in the last pass, that wait on known.met: one
+        // save for all of them, unless one is running, which starts the next
+        // when it reports back.
+        if state.catalog_commits.has_queued() {
+            start_known_met_save(
+                &mut state,
+                &mut known_files,
+                &mut known_met_save_in_flight,
+                &known_met_save_result_tx,
+                &mut known_met_save_started_at,
+            );
+        }
+
+        // A command that failed may have been taken off the network, or its
+        // caller given up waiting: settle what is published either way.
+        if state.catalog_commits.take_reconcile_due() && held_reconcile.is_none() {
+            held_reconcile = Some(reconcile_at_start());
         }
 
         // --- Deferred startup: disk loads, UPnP, transfer resume, offers ------
@@ -4671,21 +4653,34 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 db_progress_batch.flush_due(&db);
             }
 
-            Some(result) = known_met_save_result_rx.recv() => {
+            // Two results share this arm: `select!` takes no more than 64, and
+            // this loop has them all.
+            landed = next_disk_result(&mut known_met_save_result_rx, &mut ip_filter_loaded_rx) => {
                 let __panic_result = std::panic::AssertUnwindSafe(async {
-                known_met_save_in_flight = false;
-                known_met_save_started_at = None;
-                match result.result {
-                    Ok(true) => known_files.mark_saved_if_generation(result.generation),
-                    Ok(false) => {
-                        known_files.mark_save_failed();
-                        warn!("known.met save completed but companion known_paths.dat was not durable; will retry");
+                let result = match landed {
+                    DiskResult::KnownMetSaved(result) => result,
+                    // An IP filter list parsed off the loop: swap it in.
+                    DiskResult::IpFilterLoaded(loaded) => {
+                        on_ip_filter_loaded(
+                            loaded,
+                            &mut state,
+                            &settings,
+                            &app_handle,
+                            &shared_server_addr,
+                        )
+                        .await;
+                        return;
                     }
-                    Err(e) => {
-                        known_files.mark_save_failed();
-                        error!("Failed to save known.met: {e}");
-                    }
-                }
+                };
+                on_known_met_save_result(
+                    result,
+                    &mut state,
+                    &mut known_files,
+                    &shared_friends_only_hashes,
+                    &mut known_met_save_in_flight,
+                    &mut known_met_save_started_at,
+                )
+                .await;
                 if state.known_met_save_soon {
                     start_known_met_save(
                         &mut state,
@@ -4697,7 +4692,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 }
                 }).catch_unwind().await;
                 if let Err(__p) = __panic_result {
-                    error!("Network loop arm 'known_met_save_result_rx' panicked: {}", describe_panic(&*__p));
+                    error!("Network loop arm 'disk_result' panicked: {}", describe_panic(&*__p));
                 }
             }
 
@@ -5135,6 +5130,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         tokio::task::yield_now().await;
     }
     }).catch_unwind().await;
+
+    // Whatever ended the loop, a panic included: nothing serves the upload
+    // listener's events from here on, so it must not take connections into the
+    // save sequence below.
+    state.uploads_halted_for_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 
     if let Err(panic_info) = loop_panic {
         error!(

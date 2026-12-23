@@ -14,7 +14,8 @@ const NODES_DAT_URL: &str = "https://upd.emule-security.org/nodes.dat";
 /// Official mirror only ships the zip nowadays; the bare `.dat` URL 404s
 /// (which made the first-run wizard IP-filter step always fail).
 const IPFILTER_ARCHIVE_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
-const IPFILTER_MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
+const IPFILTER_MAX_RESPONSE_BYTES: usize =
+    crate::network::kad::ip_filter::MAX_IPFILTER_FILE_BYTES;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]

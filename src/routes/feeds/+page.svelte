@@ -279,6 +279,8 @@
   /** The feed Unfollow asks about, named as it was asked: the dialog's
    *  title must not turn into the next feed's while it closes. */
   let unfollowTitle = $state('');
+  /** That feed itself: another can be the open one by the time of the answer. */
+  let unfollowTarget: FollowedFeed | null = null;
   let markingAll = $state(false);
   let markAllButton = $state<HTMLButtonElement | null>(null);
   let anyUnread = $derived($followedFeeds.some((f) => f.unread > 0));
@@ -850,8 +852,9 @@
   }
 
   /** Downloads waiting on the user's word, because some can run code: all
-   *  of them, and those that cannot; `from`, the row whose Download asked. */
-  let riskyAsk = $state<{ ed2ks: string[]; safe: string[]; names: string[]; from?: string } | null>(null);
+   *  of them, and those that cannot; `from`, the row whose Download asked;
+   *  `feed`, the one they are in, whichever is open at the answer. */
+  let riskyAsk = $state<{ feed: FollowedFeed; ed2ks: string[]; safe: string[]; names: string[]; from?: string } | null>(null);
 
   function riskyText(names: string[]): string {
     return plural(names.length, {
@@ -863,13 +866,15 @@
   /** Download, after asking when any of them can run code. `from`: the row
    *  whose own Download this is. */
   function askDownload(ed2ks: string[], from?: string) {
+    const feed = selected;
+    if (!feed) return;
     const wanted = new Set(ed2ks);
     const chosen = items.filter((i) => wanted.has(i.ed2k));
     const risky = chosen.filter((i) => i.risky);
     if (risky.length > 0) {
-      riskyAsk = { ed2ks, safe: chosen.filter((i) => !i.risky).map((i) => i.ed2k), names: risky.map((i) => i.name), from };
+      riskyAsk = { feed, ed2ks, safe: chosen.filter((i) => !i.risky).map((i) => i.ed2k), names: risky.map((i) => i.name), from };
     } else {
-      void download(ed2ks, from);
+      void download(feed, ed2ks, from);
     }
   }
 
@@ -910,11 +915,17 @@
     return selectedKey === keyOf(feed) ? text : m.feeds_toast_in_feed({ feed: feedLabel(feed), text });
   }
 
-  async function download(ed2ks: string[], from?: string) {
-    const feed = selected;
-    if (!feed || ed2ks.length === 0) return;
+  /** Whether a feed a dialog asked about is still followed; says so if not. */
+  function stillFollowed(feed: FollowedFeed): boolean {
+    if ($followedFeeds.some((f) => keyOf(f) === keyOf(feed))) return true;
+    toastWarning(m.error_feeds_not_found());
+    return false;
+  }
+
+  async function download(feed: FollowedFeed, ed2ks: string[], from?: string) {
+    if (ed2ks.length === 0) return;
     const key = keyOf(feed);
-    if (downloadingFor.has(key)) return;
+    if (downloadingFor.has(key) || !stillFollowed(feed)) return;
     downloadingFor = new Set([...downloadingFor, key]);
     try {
       const started = await downloadFeedItems(feed.publisher, feed.salt, ed2ks);
@@ -941,10 +952,20 @@
   let controlling = $state<ReadonlySet<string>>(new Set());
   /** The download waiting on the user's word before it is cancelled. */
   let cancelAsk = $state<FollowedItem | null>(null);
+  /** The feed it is in, whichever is open at the answer. */
+  let cancelFeed: FollowedFeed | null = null;
+
+  function askCancel(item: FollowedItem) {
+    cancelFeed = selected;
+    cancelAsk = item;
+  }
 
   /** Pause, resume or cancel an item's download, then show what it does now. */
-  async function controlItem(item: FollowedItem, run: (transferId: string) => Promise<void>) {
-    const feed = selected;
+  async function controlItem(
+    item: FollowedItem,
+    run: (transferId: string) => Promise<void>,
+    feed: FollowedFeed | null = selected,
+  ) {
     const id = item.transfer?.id;
     if (!feed || !id || controlling.has(id)) return;
     controlling = new Set([...controlling, id]);
@@ -1036,23 +1057,30 @@
   function askUnfollow() {
     if (!selected) return;
     unfollowTitle = feedLabel(selected);
+    unfollowTarget = selected;
     unfollowOpen = true;
   }
 
   async function doUnfollow(deleteFiles = false) {
-    const feed = selected;
+    const feed = unfollowTarget;
+    unfollowTarget = null;
     if (!feed) return;
     const key = keyOf(feed);
-    // Gone at once, before the unfollow returns: deleting its files can take
-    // a while, and the feed must not be acted on meanwhile. Its neighbour in
-    // the list opens in its place; a failure puts it back.
     const list = $followedFeeds;
     const at = list.findIndex((f) => keyOf(f) === key);
+    if (!stillFollowed(feed)) return;
+    // Gone at once, before the unfollow returns: deleting its files can take
+    // a while, and the feed must not be acted on meanwhile. Its neighbour in
+    // the list opens in its place, if it was the one open; a failure puts it
+    // back.
+    const wasOpen = selectedKey === key;
     const next = list[at + 1] ?? list[at - 1] ?? null;
     followedFeeds.update((feeds) => feeds.filter((f) => keyOf(f) !== key));
-    selectedKey = next ? keyOf(next) : null;
-    openedKey = null;
-    if (next) rememberFollowed(keyOf(next));
+    if (wasOpen) {
+      selectedKey = next ? keyOf(next) : null;
+      openedKey = null;
+      if (next) rememberFollowed(keyOf(next));
+    }
     const opened = selectedKey;
     let result: UnfollowResult;
     try {
@@ -1072,7 +1100,7 @@
     // The Unfollow button went with the feed: focus goes to the one opened,
     // or to Follow a feed when none is left; unless the user has moved on
     // while its files were deleted.
-    if (selectedKey === opened) {
+    if (wasOpen && selectedKey === opened) {
       if (next) {
         await focusActiveRow();
       } else {
@@ -1561,6 +1589,8 @@
   let deleteOpen = $state(false);
   /** The feed Delete asks about, as `unfollowTitle` is. */
   let deleteTitle = $state('');
+  /** That feed itself, as `unfollowTarget` is. */
+  let deleteTarget: OwnFeed | null = null;
   let pickerOpen = $state(false);
   /** What to do once the user agrees to drop unsaved edits. */
   let discardThen = $state<(() => void) | null>(null);
@@ -1857,30 +1887,40 @@
   function askDelete() {
     if (!mineFeed) return;
     deleteTitle = mineFeed.title.trim() || m.feeds_untitled();
+    deleteTarget = mineFeed;
     deleteOpen = true;
   }
 
   async function doDelete() {
-    const feed = mineFeed;
+    const feed = deleteTarget;
+    deleteTarget = null;
     if (!feed) return;
+    if (!mine.some((f) => f.salt === feed.salt)) {
+      toastWarning(m.error_feeds_not_found());
+      return;
+    }
     try {
       await deleteFeed(feed.salt);
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
       return;
     }
-    // As Unfollow does: gone at once, and its neighbour in the list opens.
+    // As Unfollow does: gone at once, and its neighbour in the list opens if
+    // it was the one open.
+    const wasOpen = mineSelected === feed.salt;
     const at = mine.findIndex((f) => f.salt === feed.salt);
     const next = mine[at + 1] ?? mine[at - 1] ?? null;
     mine = mine.filter((f) => f.salt !== feed.salt);
-    if (mineSelected === feed.salt) {
+    if (wasOpen) {
       if (next) selectMine(next);
       else mineSelected = null;
     }
     toastSuccess(m.feeds_deleted_toast({ feed: feed.title.trim() || m.feeds_untitled() }));
     // The Delete button went with the feed: focus goes to the one opened,
     // or to New feed when none is left.
-    if (next) {
+    if (!wasOpen) {
+      // Another feed is open, and its Delete button is still there.
+    } else if (next) {
       await focusActiveRow();
     } else {
       await tick();
@@ -2757,7 +2797,7 @@
                                 disabled={busy}
                                 title={m.feeds_item_cancel()}
                                 aria-label={m.feeds_item_cancel_named({ name: item.name })}
-                                onclick={() => (cancelAsk = item)}
+                                onclick={() => askCancel(item)}
                               >
                                 <IconX />
                               </button>
@@ -2790,7 +2830,7 @@
                                 disabled={controlling.has(item.transfer.id)}
                                 title={m.feeds_item_discard()}
                                 aria-label={m.feeds_item_discard_named({ name: item.name })}
-                                onclick={() => (cancelAsk = item)}
+                                onclick={() => askCancel(item)}
                               >
                                 <IconX />
                               </button>
@@ -3421,13 +3461,13 @@
   onconfirm={() => {
     const ask = riskyAsk;
     riskyAsk = null;
-    if (ask) void download(ask.ed2ks, ask.from);
+    if (ask) void download(ask.feed, ask.ed2ks, ask.from);
   }}
   altLabel={riskyAsk && riskyAsk.safe.length > 0 ? m.feeds_risky_skip({ count: formatNumber(riskyAsk.safe.length) }) : undefined}
   onalt={() => {
     const ask = riskyAsk;
     riskyAsk = null;
-    if (ask) void download(ask.safe, ask.from);
+    if (ask) void download(ask.feed, ask.safe, ask.from);
   }}
   oncancel={() => (riskyAsk = null)}
   ondismiss={() => (riskyAsk = null)}
@@ -3445,9 +3485,11 @@
   danger
   onconfirm={() => {
     const item = cancelAsk;
-    const feed = selected;
+    const feed = cancelFeed;
     cancelAsk = null;
-    if (item && feed) void controlItem(item, () => cancelFeedDownload(feed.publisher, feed.salt, item.ed2k));
+    if (item && feed && stillFollowed(feed)) {
+      void controlItem(item, () => cancelFeedDownload(feed.publisher, feed.salt, item.ed2k), feed);
+    }
   }}
   oncancel={() => (cancelAsk = null)}
 />

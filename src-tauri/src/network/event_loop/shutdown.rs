@@ -517,14 +517,9 @@ pub(in crate::network) async fn save_on_shutdown(
         )
         .await
         {
-            Ok(Some(result)) => match result.result {
-                Ok(true) => known_files.mark_saved_if_generation(result.generation),
-                Ok(false) => known_files.mark_save_failed(),
-                Err(e) => {
-                    known_files.mark_save_failed();
-                    error!("Periodic known.met save (drained at shutdown) failed: {e}");
-                }
-            },
+            Ok(Some(result)) => {
+                settle_known_met_save(state, known_files, result, shutdown_deadline).await;
+            }
             Ok(None) => {}
             Err(_) => {
                 warn!(
@@ -588,17 +583,30 @@ pub(in crate::network) async fn save_on_shutdown(
     .await
     {
         Ok(ownership) => {
+            // Holding the lock, a save the drain above gave up on has finished.
+            if let Ok(result) = known_met_save_result_rx.try_recv() {
+                settle_known_met_save(state, known_files, result, shutdown_deadline).await;
+            }
+            // Commands that arrived too late for a save of their own go with
+            // this one.
+            let plan = state.catalog_commits.begin_save(known_files);
+            let generation = known_files.dirty_generation();
             let mut snapshot = known_files.snapshot();
             let writer = tokio::task::spawn_blocking(move || {
                 let _ownership = ownership;
-                snapshot.save(&known_path)
+                plan.prepare(&mut snapshot);
+                snapshot.save(&known_path).map(|_| !snapshot.is_dirty())
             });
             let write_deadline =
                 shutdown_phase_deadline(shutdown_deadline, std::time::Duration::from_secs(5));
             match tokio::time::timeout_at(write_deadline, writer).await {
-                Ok(Ok(Ok(_))) => {}
-                Ok(Ok(Err(e))) => error!("Failed to save known.met on shutdown: {e}"),
-                Ok(Err(e)) => error!("known.met shutdown writer failed: {e}"),
+                Ok(joined) => {
+                    let result = joined
+                        .map_err(|e| anyhow::anyhow!("known.met shutdown writer failed: {e}"))
+                        .and_then(|result| result);
+                    let result = KnownMetSaveResult { generation, result };
+                    settle_known_met_save(state, known_files, result, shutdown_deadline).await;
+                }
                 Err(_) => warn!(
                     "Stopped waiting for the known.met shutdown writer at its phase deadline; \
                      the save may not complete"
@@ -609,6 +617,7 @@ pub(in crate::network) async fn save_on_shutdown(
             "Final known.met save skipped: serialized periodic writer still owns the file; refusing a racing overwrite"
         ),
     }
+    state.catalog_commits.abandon();
     // Drain remaining AICH sets into the append queue, bounded as the
     // periodic timer bounds it.
     let mut shutdown_dropped = 0usize;
@@ -732,6 +741,21 @@ pub(in crate::network) async fn save_on_shutdown(
         Ok(()) => info!("Credit state saved on shutdown"),
         Err(_) => warn!(
             "Final credit flush could not acquire/finish serialized save ownership within shutdown timeout"
+        ),
+    }
+
+    // Bans and unbans still queued for the database. The process exits soon
+    // after this sequence, and the ban writer's thread with it.
+    match tokio::time::timeout_at(
+        shutdown_phase_deadline(shutdown_deadline, std::time::Duration::from_secs(5)),
+        run_ban_write(|| ()),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!("Ban writer failed during shutdown: {e}"),
+        Err(_) => warn!(
+            "Stopped waiting for queued ban writes at their phase deadline; the latest may not be on disk"
         ),
     }
 
@@ -964,6 +988,34 @@ pub(in crate::network) async fn save_on_shutdown(
         .await;
     };
     tokio::join!(unregister, upnp_teardown);
+}
+
+/// [`finish_known_met_save`], bounded: undoing the share intents of a failed
+/// save writes to the disk that just failed. Out of time, the commands are
+/// settled without the share intent, so that the final save carries no lift
+/// its caller is told has failed. The intents may then still say shared or
+/// public, but the next launch takes the restriction from known.met.
+async fn settle_known_met_save(
+    state: &mut NetworkState,
+    known_files: &mut KnownFileList,
+    result: KnownMetSaveResult,
+    shutdown_deadline: tokio::time::Instant,
+) {
+    let deadline = shutdown_phase_deadline(shutdown_deadline, std::time::Duration::from_secs(2));
+    let landed = result.result.as_ref().ok().copied();
+    let settle = finish_known_met_save(&mut state.catalog_commits, known_files, result);
+    if tokio::time::timeout_at(deadline, settle).await.is_ok() {
+        return;
+    }
+    warn!("Stopped waiting for the share intent while settling a known.met save");
+    match landed {
+        Some(written) => {
+            state.catalog_commits.settle_saved(known_files, written, &HashSet::new());
+        }
+        None => state
+            .catalog_commits
+            .fail_in_flight(known_files, "Ember closed before the change was saved"),
+    }
 }
 
 /// Wait until the periodic reputation writer has reported, or `deadline`.

@@ -398,6 +398,8 @@ fn apply_ipfilter(data_dir: &Path, pending: &Path, backup: &Path) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("eMule's ipfilter.dat has no ranges Ember can read"))?;
     back_up(&path, backup)?;
     crate::security::atomic_write(&path, &std::fs::read(&staged)?, false)?;
+    // The user's own list, which the automatic updates must not replace.
+    crate::ipfilter_update::note_installed(data_dir, false);
     Ok(ranges as u64)
 }
 
@@ -1103,6 +1105,30 @@ mod tests {
         std::fs::write(&theirs, server_met_with(&[([1, 2, 3, 4], 4661)])).unwrap();
         assert_eq!(apply_server_met(&data, &pending).unwrap(), 1);
         assert_eq!(ServerList::load_server_met(&ours).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An imported list is the user's, so the daily update of the default list
+    /// leaves it alone; a refused one changes nothing.
+    #[test]
+    fn an_imported_ip_filter_is_recorded_as_the_users_own() {
+        let root = scratch("ipfilter");
+        let (data, pending) = (root.join("data"), root.join("pending"));
+        for dir in [&data, &pending] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let backup = root.join("backup");
+        let staged = pending.join("ipfilter.dat");
+
+        std::fs::write(&staged, b"no ranges here\n").unwrap();
+        assert!(apply_ipfilter(&data, &pending, &backup).is_err());
+        assert!(crate::ipfilter_update::read_record(&data).from_default);
+
+        std::fs::write(&staged, b"1.0.0.0 - 1.0.0.255 , 000 , eMule\n").unwrap();
+        assert_eq!(apply_ipfilter(&data, &pending, &backup).unwrap(), 1);
+        let record = crate::ipfilter_update::read_record(&data);
+        assert!(!record.from_default);
+        assert!(record.updated_at > 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

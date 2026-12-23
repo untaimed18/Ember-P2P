@@ -1820,6 +1820,9 @@ pub struct SourceEntry {
     /// source exchange said, and a later answer than `last_callback_at`
     /// means that request has had its one answer.
     pub callback_answered_at: Option<Instant>,
+    /// For a LowID source, `user_hash` is only what another peer said: neither
+    /// its server nor an answered callback has backed it.
+    pub hash_from_gossip: bool,
     /// Inbound TCP source port from a callback / push-grant adoption — the
     /// peer's ephemeral outbound port for this session, not its listening
     /// port. Kept in-memory for live identity lookups (`get_user_hash_by_addr`)
@@ -1847,6 +1850,14 @@ impl SourceEntry {
                 && self.callback_answered_at.is_none_or(|answered| answered < asked)
         })
     }
+
+    /// We have tried to reach this source, or it has answered us. A LowID row
+    /// is never UDP-asked, so its callback stamps are the only sign of it.
+    fn contacted(&self) -> bool {
+        self.last_asked.is_some()
+            || self.last_callback_at.is_some()
+            || self.callback_answered_at.is_some()
+    }
 }
 
 /// Which entry to drop when a file's source list is already at capacity.
@@ -1859,7 +1870,7 @@ impl SourceEntry {
 /// LowID ids is enough. Falls back to the least-recently-seen entry when every
 /// row has been contacted.
 ///
-/// The test is `last_asked`, which only *we* set, and deliberately not
+/// The test is [`SourceEntry::contacted`], whose stamps only *we* set, and deliberately not
 /// `user_hash`: that arrives verbatim off the wire
 /// (`entry.user_hash.unwrap_or([0u8; 16])` on every source-exchange path), so
 /// requiring it to be zero handed the attacker the switch. Supplying a distinct
@@ -1870,7 +1881,7 @@ fn source_eviction_index(entries: &[SourceEntry]) -> usize {
     entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.last_asked.is_none())
+        .filter(|(_, e)| !e.contacted())
         .min_by_key(|(_, e)| e.last_seen)
         .map(|(i, _)| i)
         .unwrap_or_else(|| {
@@ -1891,7 +1902,7 @@ fn trim_sources(entries: &mut Vec<SourceEntry>, max: usize) {
         return;
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_key(|&i| (entries[i].last_asked.is_some(), entries[i].last_seen));
+    order.sort_by_key(|&i| (entries[i].contacted(), entries[i].last_seen));
     let mut drop = vec![false; entries.len()];
     for &i in &order[..excess] {
         drop[i] = true;
@@ -2473,6 +2484,7 @@ impl SourceManager {
             last_sx_sent: None,
             last_callback_at: None,
             callback_answered_at: None,
+            hash_from_gossip: false,
             not_for_reconnect,
             origin,
         });
@@ -3444,6 +3456,7 @@ impl SourceManager {
                     last_sx_sent: None,
                     last_callback_at: None,
                     callback_answered_at: None,
+                    hash_from_gossip: false,
                     not_for_reconnect: false,
                     // Filled from the trailing `EORG` section after every v1
                     // record is in, so a v1-only file still loads.
@@ -3571,6 +3584,18 @@ impl SourceManager {
 
         let now = chrono::Utc::now().timestamp();
         let entries = self.sources.entry(file_hash).or_default();
+        // The server that handed out the ID knows who holds it now; anyone
+        // else only fills in what is missing. Taken at their word, one
+        // source exchange could point a good row at another port or hash,
+        // and the peer's callback was then not recognised.
+        let gossip = matches!(
+            origin,
+            Some(
+                crate::types::SourceOrigin::Exchange
+                    | crate::types::SourceOrigin::Kad
+                    | crate::types::SourceOrigin::Ember
+            )
+        );
 
         // A LowID `client_id` is only unique *within one server* — different
         // servers routinely hand out the same low IDs to different peers. Key
@@ -3583,17 +3608,37 @@ impl SourceManager {
                 && e.server_ip == server_ip
                 && e.server_port == server_port
         }) {
+            if gossip
+                && user_hash != [0u8; 16]
+                && existing.user_hash != [0u8; 16]
+                && existing.user_hash != user_hash
+            {
+                // About some other peer. It does not refresh the row either:
+                // if the ID has changed hands, ours must be free to expire.
+                return;
+            }
             existing.last_seen = now;
-            existing.tcp_port = port;
+            if !gossip || existing.tcp_port == 0 {
+                existing.tcp_port = port;
+            }
             existing.server_ip = server_ip;
             existing.server_port = server_port;
             if user_hash != [0u8; 16] {
                 if existing.user_hash != user_hash {
                     existing.callback_answered_at = None;
+                    existing.hash_from_gossip = gossip;
+                } else if !gossip {
+                    existing.hash_from_gossip = false;
                 }
                 existing.user_hash = user_hash;
+            } else if !gossip && existing.hash_from_gossip {
+                // Many server answers carry no hash, and each keeps the row
+                // alive. A hash only gossip gave would then stand for good,
+                // right or wrong; without one, the callback itself tells.
+                existing.user_hash = [0u8; 16];
+                existing.hash_from_gossip = false;
             }
-            if connect_options != 0 {
+            if connect_options != 0 && (!gossip || existing.connect_options == 0) {
                 existing.connect_options = connect_options;
             }
             // Write-once, as in `register_source_full_server_ex`: whoever found
@@ -3630,6 +3675,7 @@ impl SourceManager {
             last_sx_sent: None,
             last_callback_at: None,
             callback_answered_at: None,
+            hash_from_gossip: gossip && user_hash != [0u8; 16],
             not_for_reconnect: false,
             origin,
         });
@@ -3851,6 +3897,7 @@ impl SourceManager {
                 entries[i].user_hash = user_hash;
                 entries[i].last_seen = now;
                 entries[i].callback_answered_at = Some(answered_at);
+                entries[i].hash_from_gossip = false;
             }
         }
     }
@@ -5414,6 +5461,63 @@ mod tests {
                 .find_answered_callback_files(CB_SRV_IP, CB_SRV_PORT, 4662, Some(hash))
                 .is_empty());
         }
+    }
+
+    #[test]
+    fn gossip_only_fills_what_a_lowid_row_is_missing() {
+        use crate::types::SourceOrigin::{Exchange, Kad, Server};
+        let file = [0xCD; 16];
+        let (peer, spoofed) = ([0x11; 16], [0x33; 16]);
+        let mut sm = SourceManager::new();
+        let mut register = |port, hash, options, origin| {
+            sm.register_lowid_source(
+                file, 5, port, CB_SRV_IP, CB_SRV_PORT, hash, options, Some(origin),
+            );
+            let row = &sm.sources[&file][0];
+            (row.tcp_port, row.user_hash, row.connect_options)
+        };
+
+        register(4662, [0u8; 16], 0, Server);
+        assert_eq!(register(5000, peer, 1, Exchange), (4662, peer, 1), "unset values filled");
+        assert_eq!(register(5000, spoofed, 2, Exchange), (4662, peer, 1));
+        assert_eq!(register(5000, spoofed, 2, Kad), (4662, peer, 1));
+        assert_eq!(register(5000, [0u8; 16], 2, Exchange), (4662, peer, 1));
+        assert_eq!(register(5000, spoofed, 2, Server), (5000, spoofed, 2), "the server may");
+        assert_eq!(register(5000, [0u8; 16], 0, Server).1, spoofed, "its own hash stands");
+    }
+
+    #[test]
+    fn a_hash_only_gossip_gave_goes_when_the_server_names_none() {
+        use crate::types::SourceOrigin::{Exchange, Server};
+        let file = [0xCF; 16];
+        let (wrong, peer) = ([0x33; 16], [0x11; 16]);
+        let mut sm = SourceManager::new();
+        sm.register_lowid_source(file, 5, 4662, CB_SRV_IP, CB_SRV_PORT, wrong, 0, Some(Exchange));
+        sm.register_lowid_source(file, 5, 4662, CB_SRV_IP, CB_SRV_PORT, [0u8; 16], 0, Some(Server));
+        assert_eq!(sm.sources[&file][0].user_hash, [0u8; 16]);
+
+        // The callback then says who it is, and that outlasts later answers.
+        sm.mark_callback_sent(&file, 5);
+        sm.link_lowid_callback_identity(CB_SRV_IP, CB_SRV_PORT, 4662, peer);
+        sm.register_lowid_source(file, 5, 4662, CB_SRV_IP, CB_SRV_PORT, [0u8; 16], 0, Some(Server));
+        assert_eq!(sm.sources[&file][0].user_hash, peer);
+    }
+
+    #[test]
+    fn eviction_keeps_a_lowid_source_we_asked_to_call_back() {
+        let file = [0xCE; 16];
+        let mut sm = SourceManager::new();
+        sm.max_per_file = 2;
+        sm.register_lowid_source(file, 5, 4662, CB_SRV_IP, CB_SRV_PORT, [0u8; 16], 0, None);
+        sm.register_lowid_source(file, 6, 4662, CB_SRV_IP, CB_SRV_PORT, [0u8; 16], 0, None);
+        sm.mark_callback_sent(&file, 5);
+        // The older of the two, so age alone would evict it.
+        sm.sources.get_mut(&file).unwrap()[0].last_seen -= 1000;
+
+        sm.register_lowid_source(file, 7, 4662, CB_SRV_IP, CB_SRV_PORT, [0u8; 16], 0, None);
+
+        let ids: Vec<u32> = sm.sources[&file].iter().map(|e| e.client_id).collect();
+        assert_eq!(ids, vec![5, 7]);
     }
 
     #[test]

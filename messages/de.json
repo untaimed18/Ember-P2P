@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "Ausgewählte Downloads pausieren oder fortsetzen, wenn keiner läuft",
   "tray_cancel_exit": "Beenden abbrechen",
   "tray_cancel_sleep": "Energiesparmodus abbrechen",
+  "session_end_saving": "Ihre Downloads und Einstellungen werden gespeichert",
   "transfers_ctx_queue_front": "An den Anfang der Warteschlange",
   "transfers_ctx_queue_back": "An das Ende der Warteschlange",
   "transfers_ctx_queue_hint": "Downloads starten weiterhin zuerst nach Priorität. Dies ändert nur die Reihenfolge innerhalb derselben Priorität.",

@@ -113,7 +113,9 @@ pub(in crate::network) async fn on_cleanup_tick(
         let now = chrono::Utc::now().timestamp();
         let mut cbs = pending_kad_callbacks.lock().await;
         for entries in cbs.values_mut() {
-            entries.retain(|e| now - e.registered_at < ed2k::dead_sources::PENDING_KAD_CALLBACK_SECS);
+            entries.retain(|e| {
+                stamped_within(now, e.registered_at, ed2k::dead_sources::PENDING_KAD_CALLBACK_SECS)
+            });
         }
         cbs.retain(|_, v| !v.is_empty());
     }
@@ -664,7 +666,7 @@ pub(in crate::network) async fn on_cleanup_tick(
     let stale: Vec<StalePublish> = state
         .publish_pending
         .iter()
-        .filter(|(_, (_, sent_at, _, _))| now - sent_at > 120)
+        .filter(|(_, (_, sent_at, _, _))| !stamped_within(now, *sent_at, 121))
         .map(|(key, (target, sent_at, is_source, _))| StalePublish {
             key: *key,
             target: *target,
@@ -689,7 +691,15 @@ pub(in crate::network) async fn on_cleanup_tick(
     }
     state
         .publish_last_ack
-        .retain(|_, at| now - *at < PUBLISH_ACK_MEMORY_SECS);
+        .retain(|_, at| stamped_within(now, *at, PUBLISH_ACK_MEMORY_SECS));
+}
+
+/// Whether a wall-clock stamp is less than `limit` seconds from `now`, either
+/// way. A clock set back leaves stamps in the future, which would otherwise
+/// not expire until it caught up with them; the allowance keeps a small
+/// correction from expiring what was stamped a moment ago.
+fn stamped_within(now: i64, at: i64, limit: i64) -> bool {
+    now.saturating_sub(at).saturating_abs() < limit
 }
 
 /// A publish to one peer that has waited past the cleanup's limit for its
@@ -770,6 +780,16 @@ mod tests {
         let queue: Vec<[u8; 16]> = vec![[1; 16], [2; 16], [3; 16], [4; 16], [7; 16]];
         assert_eq!(sweep(&mut dialed, FriendRequestVerdict::Withdraw, &queue, 600), vec![7, 3, 4, 1]);
         assert!(!dialed.contains_key(&(FriendRequestVerdict::Withdraw, [5; 16])), "delivered rows are forgotten");
+    }
+
+    #[test]
+    fn a_stamp_left_in_the_future_by_a_clock_set_back_expires() {
+        let now = 1_000_000;
+        assert!(stamped_within(now, now - 120, 121));
+        assert!(!stamped_within(now, now - 121, 121));
+        assert!(stamped_within(now, now + 2, 121), "a small correction expires nothing");
+        assert!(!stamped_within(now, now + 86_400, 121));
+        assert!(!stamped_within(now, i64::MIN, 121));
     }
 
     fn stale(target: u8, port: u16, sent_at: i64, is_source: bool) -> StalePublish {

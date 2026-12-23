@@ -556,16 +556,18 @@
     if (!pendingRemoveEntry) return;
     const entry = pendingRemoveEntry;
     error = null;
+    let failure: string | null = null;
     try {
       await removeIpFilterRange(entry.start_ip, entry.end_ip);
       if (unmounted) return;
       flash(m.security_removed_range({ start: entry.start_ip, end: entry.end_ip }));
     } catch (e: unknown) {
       if (unmounted) return;
-      error = toErrorMsg(e);
-    } finally {
-      if (!unmounted) await loadStats();
+      failure = toErrorMsg(e);
     }
+    await loadStats();
+    // After the reload, which clears `error` as it starts and as it lands.
+    if (failure && !unmounted) error = failure;
   }
 
   function toggleSort(col: 'range' | 'hits' | 'description') {

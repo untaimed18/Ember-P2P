@@ -8,7 +8,6 @@
 //! Edits made before this file existed are not in it; they are lost on the
 //! next new list as they always were.
 
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use crate::network::kad::ip_filter::IpFilter;
@@ -69,18 +68,15 @@ impl IpFilterEdits {
         }
     }
 
-    /// Re-apply the edits to a freshly loaded list.
+    /// Re-apply the edits to a freshly loaded list. Changes nothing in one
+    /// that already carries them.
     pub fn apply(&self, filter: &mut IpFilter) {
-        for range in &self.removed {
-            filter.remove_ranges_within(range.start, range.end);
-        }
-        for range in &self.added {
-            filter.add_range(
-                Ipv4Addr::from(range.start),
-                Ipv4Addr::from(range.end),
-                range.description.clone(),
-            );
-        }
+        filter.remove_all_within(self.removed.iter().map(|range| (range.start, range.end)));
+        filter.add_ranges(
+            self.added
+                .iter()
+                .map(|range| (range.start, range.end, range.description.clone())),
+        );
     }
 }
 
@@ -88,12 +84,46 @@ fn edits_path(data_dir: &Path) -> PathBuf {
     data_dir.join(EDITS_FILE)
 }
 
-/// The recorded edits; none when the file is missing or unreadable.
+/// The recorded edits; none when the file is missing or unreadable. Blocking.
 pub fn load(data_dir: &Path) -> IpFilterEdits {
-    std::fs::read(edits_path(data_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    let _guard = EDITS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    read(data_dir).unwrap_or_else(|error| {
+        tracing::warn!("Could not read your IP filter edits, so they are not applied: {error}");
+        IpFilterEdits::default()
+    })
+}
+
+/// The recorded edits. A damaged file is moved aside and reads as none; an
+/// error means the edits may still be on disk, so nothing may be saved over
+/// them. The caller holds [`EDITS_LOCK`].
+fn read(data_dir: &Path) -> std::io::Result<IpFilterEdits> {
+    let path = edits_path(data_dir);
+    crate::security::recover_interrupted_replace(&path);
+    let bytes = match crate::storage::config::read_with_retry(&path) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !crate::security::interrupted_replace_backup_exists(&path) =>
+        {
+            return Ok(IpFilterEdits::default());
+        }
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(edits) => Ok(edits),
+        Err(error) => {
+            let aside = data_dir.join(format!(
+                "{EDITS_FILE}.{}.corrupt",
+                chrono::Utc::now().format("%Y%m%d%H%M%S%3f")
+            ));
+            std::fs::rename(&path, &aside)?;
+            tracing::warn!(
+                "The IP filter edits were damaged ({error}); kept as {}",
+                aside.display()
+            );
+            Ok(IpFilterEdits::default())
+        }
+    }
 }
 
 /// Serializes the read-modify-write in [`update`], which the network task
@@ -103,7 +133,15 @@ static EDITS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Change the recorded edits and save them. Blocking.
 pub fn update(data_dir: &Path, change: impl FnOnce(&mut IpFilterEdits)) {
     let _guard = EDITS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut edits = load(data_dir);
+    let mut edits = match read(data_dir) {
+        Ok(edits) => edits,
+        Err(error) => {
+            tracing::warn!(
+                "Not recording this IP filter edit: the earlier ones could not be read: {error}"
+            );
+            return;
+        }
+    };
     change(&mut edits);
     match serde_json::to_vec(&edits) {
         Ok(bytes) => {
@@ -118,6 +156,60 @@ pub fn update(data_dir: &Path, change: impl FnOnce(&mut IpFilterEdits)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-edits-{name}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_before_the_next_edit_is_saved() {
+        let dir = scratch("damaged");
+        std::fs::write(edits_path(&dir), b"{\"added\":[{").unwrap();
+        update(&dir, |edits| edits.record_add(1, 2, "mine".into()));
+        assert_eq!(load(&dir).added.len(), 1);
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".corrupt"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"{\"added\":[{");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A folder in the file's place stands in for one that cannot be read.
+    #[test]
+    fn edits_that_cannot_be_read_are_neither_set_aside_nor_saved_over() {
+        let dir = scratch("unreadable");
+        std::fs::create_dir(edits_path(&dir)).unwrap();
+        assert!(read(&dir).is_err());
+        update(&dir, |_| panic!("nothing may be changed or saved"));
+        assert!(load(&dir).is_empty());
+        assert!(edits_path(&dir).is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn applying_the_edits_twice_changes_nothing_more() {
+        let mut edits = IpFilterEdits::default();
+        edits.record_remove(100, 200);
+        edits.record_add(150, 160, "mine".into());
+        let mut list = IpFilter::new(true, false);
+        list.add_ranges([(50, 250, "list".to_string())]);
+        edits.apply(&mut list);
+        let once = list.canonical_dat_bytes();
+        edits.apply(&mut list);
+        assert_eq!(list.canonical_dat_bytes(), once);
+        assert_eq!(list.range_count(), 3);
+    }
 
     #[test]
     fn removing_an_added_range_forgets_it_instead_of_recording_a_removal() {

@@ -10,7 +10,7 @@ use crate::app_state::AppState;
 use crate::commands::errors::{await_reply, bounded_send, coded, coded_ctx, CMD_REPLY_TIMEOUT};
 use crate::network::kad::ip_filter::{
     canonicalize_p2b_to_dat, count_valid_entries, sniff_ipfilter_ext, IpFilter, IpFilterStats,
-    MAX_STATS_PAGE,
+    MAX_IPFILTER_FILE_BYTES, MAX_STATS_PAGE,
 };
 use crate::network::NetworkCommand;
 #[cfg(feature = "desktop")]
@@ -18,7 +18,7 @@ use tauri_plugin_dialog::DialogExt;
 
 const CMD_TIMEOUT: std::time::Duration = CMD_REPLY_TIMEOUT;
 const DEFAULT_IPFILTER_ARCHIVE_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
-const MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = MAX_IPFILTER_FILE_BYTES;
 
 #[ember_macros::command]
 pub fn get_security_policy_state(
@@ -786,9 +786,8 @@ pub(crate) async fn install_default_ipfilter(
     // over this one. Mirrors `commands/settings.rs::download_ipfilter`.
     {
         let path = filter_path.clone();
-        let payload = extracted.clone();
         tokio::task::spawn_blocking(move || {
-            crate::network::write_ipfilter_dat_superseding(&path, &payload)
+            crate::network::write_ipfilter_dat_superseding(&path, &extracted)
         })
             .await
             .map_err(|e| coded_ctx("security_save_task_failed", "Save task failed", e))?
@@ -811,6 +810,21 @@ pub(crate) async fn install_default_ipfilter(
         outcome,
         entry_count,
     })
+}
+
+/// Refuse a converted `.p2b` too large to load back, with an error that says
+/// so (`write_ipfilter_dat_superseding` refuses it either way). A record is 8
+/// bytes plus a NUL-terminated name, but each range expands to a ~50-byte text
+/// line, so an input within the limit can convert to several times over it.
+fn check_converted_ipfilter_size(canonical: &[u8]) -> Result<(), String> {
+    if canonical.len() > MAX_IPFILTER_FILE_BYTES {
+        return Err(coded_ctx(
+            "security_ipfilter_too_large",
+            "The converted filter is too large to store — keeping the existing filter",
+            MAX_IPFILTER_FILE_BYTES / (1024 * 1024),
+        ));
+    }
+    Ok(())
 }
 
 /// Record where the list just installed came from, for the automatic updates:
@@ -884,7 +898,7 @@ async fn confirm_ipfilter_override(app: &crate::host::AppHandle, url: &str) -> b
 ///
 /// The URL is validated via `security::validate_fetch_url` (DNS
 /// resolved, public/private IP filtered, host pinned) before we
-/// dial, and the response is capped at 50 MiB. That stops the command being
+/// dial, and the response is capped at 128 MiB. That stops the command being
 /// used to reach the local network; it does not make the *list* trustworthy,
 /// which is what `confirm_ipfilter_override` is for.
 #[ember_macros::command]
@@ -910,7 +924,6 @@ pub async fn update_ipfilter_from_url(
         ));
     }
 
-    const MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
     let response = crate::security::fetch_pinned_get(&url)
         .await
         .map_err(|e| coded_ctx("security_http_request_failed", "HTTP request failed", e))?
@@ -976,12 +989,14 @@ pub async fn update_ipfilter_from_url(
             return Ok((filter_bytes, 0usize));
         }
         let filter_bytes = if ext == "p2b" {
-            canonicalize_p2b_to_dat(&filter_bytes).ok_or_else(|| {
+            let canonical = canonicalize_p2b_to_dat(&filter_bytes).ok_or_else(|| {
                 coded(
                     "security_ipfilter_no_valid_entries",
                     "Downloaded file does not contain any valid IP filter entries — keeping the existing filter",
                 )
-            })?
+            })?;
+            check_converted_ipfilter_size(&canonical)?;
+            canonical
         } else {
             filter_bytes
         };
@@ -1023,9 +1038,8 @@ pub async fn update_ipfilter_from_url(
     // Atomic and gated, as in `download_and_load_ipfilter`.
     {
         let path = filter_path.clone();
-        let payload = filter_bytes.clone();
         tokio::task::spawn_blocking(move || {
-            crate::network::write_ipfilter_dat_superseding(&path, &payload)
+            crate::network::write_ipfilter_dat_superseding(&path, &filter_bytes)
         })
             .await
             .map_err(|e| coded_ctx("security_save_task_failed", "Save task failed", e))?
@@ -1239,6 +1253,7 @@ async fn import_ipfilter_from(
             } else {
                 extract_ipfilter_from_zip(&raw)?
             };
+            drop(raw);
             // Validate before this is ever written to ipfilter.dat — see
             // `download_and_load_ipfilter` for why a bad payload must never
             // reach `atomic_write` (which would otherwise faithfully
@@ -1312,22 +1327,9 @@ async fn import_ipfilter_from(
                     ));
                 }
             };
-            // A .p2b record is 8 bytes plus a NUL-terminated name, but each
-            // range expands to a ~50-byte text line, so a 50 MiB input can
-            // canonicalize into hundreds of megabytes. This writes straight to
-            // the loader's default path, which skips the network handler's
-            // MAX_IMPORTED_IPFILTER_BYTES check, and the text loaders stop at
-            // MAX_TEXT_FILTER_LINES anyway — so anything past that would be
-            // written, re-read every launch, and silently ignored.
-            const MAX_IPFILTER_DAT_BYTES: usize = 50 * 1024 * 1024;
             let canonical = filter.canonical_dat_bytes();
-            if canonical.len() > MAX_IPFILTER_DAT_BYTES {
-                return Err(coded_ctx(
-                    "security_ipfilter_too_large",
-                    "The converted filter is too large to store — keeping the existing filter",
-                    MAX_IPFILTER_DAT_BYTES / (1024 * 1024),
-                ));
-            }
+            drop(filter);
+            check_converted_ipfilter_size(&canonical)?;
             crate::network::write_ipfilter_dat_superseding(&dest, &canonical).map_err(|e| {
                 coded_ctx(
                     "security_failed_to_write_ipfilter",

@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "Mettre en pause les téléchargements sélectionnés, ou les reprendre si aucun n’est actif",
   "tray_cancel_exit": "Annuler la fermeture",
   "tray_cancel_sleep": "Annuler la mise en veille",
+  "session_end_saving": "Enregistrement de vos téléchargements et paramètres",
   "transfers_ctx_queue_front": "Placer en tête de file",
   "transfers_ctx_queue_back": "Placer en fin de file",
   "transfers_ctx_queue_hint": "Les téléchargements démarrent toujours d’abord selon leur priorité. Ceci change leur ordre à priorité égale.",

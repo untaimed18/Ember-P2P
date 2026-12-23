@@ -2612,8 +2612,9 @@
     antileechSaving = true;
     antileechMessage = null;
     antileechCompileErrors = [];
+    const submitted = antileechDraft;
     try {
-      const patterns = antileechDraft
+      const patterns = submitted
         .split(/\r?\n/)
         .map((line) => line.trim())
         // Backend ignores blanks + #-comments too, but stripping them
@@ -2621,7 +2622,8 @@
         .filter((line) => line.length > 0 && !line.startsWith('#'));
       const result = await setAntileechPatterns(patterns);
       antileechSnapshot = result.snapshot;
-      antileechDraft = result.snapshot.patterns.join('\n');
+      // Text typed while this was saving stays, still unsaved.
+      if (antileechDraft === submitted) antileechDraft = result.snapshot.patterns.join('\n');
       antileechCompileErrors = result.compile_errors;
       if (result.compile_errors.length > 0) {
         const savedCount = result.snapshot.pattern_count;

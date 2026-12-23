@@ -679,7 +679,8 @@
         })
         .catch((e) => console.error('Failed to register updater-check-result listener:', e));
 
-      // The tray menu is built by the backend, which cannot know the language.
+      // The tray menu and the message Windows shows at sign-out are the
+      // backend's, which cannot know the language.
       void setTrayLabels({
         show: m.tray_show(),
         quit: m.tray_quit(),
@@ -689,6 +690,7 @@
         altSpeed: m.tray_alt_speed(),
         cancelExit: m.tray_cancel_exit(),
         cancelSleep: m.tray_cancel_sleep(),
+        savingReason: m.session_end_saving(),
       }).catch((e) => console.error('Failed to set the tray labels:', e));
     }
 

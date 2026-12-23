@@ -161,6 +161,25 @@ pub const MAX_RESIDENT_RECORDS: usize =
 /// likely one whose publisher has left.
 const MIN_REPLICATED_LIFE_SECS: i64 = 30 * 60;
 
+/// Republish intervals for which other holders' copies and offers may stand in
+/// for our own replication of a record.
+///
+/// Whoever offers us a copy, or sends it whole, resets the clock we replicate
+/// it on, and nothing shows that they replicated it anywhere else. Records are
+/// public, so one peer repeating itself every interval kept a record from ever
+/// being replicated from here. Four intervals is eight hours, inside the 24 a
+/// keyword record lives, so each holder takes its own turn at least once in
+/// that life while one holder's pass still covers for the rest in between.
+const MAX_DEFERRED_INTERVALS: u32 = 4;
+
+/// Whether `record` is due for us to replicate: nobody has within `interval`,
+/// or others have stood in for us for as long as they may.
+fn replication_due(record: &DhtRecord, now: Instant, interval: Duration) -> bool {
+    record.republish_due
+        || now.duration_since(record.last_republished) >= interval
+        || now.duration_since(record.own_turn_at) >= interval.saturating_mul(MAX_DEFERRED_INTERVALS)
+}
+
 /// Whether `record` has enough life left for a storer to replicate it.
 fn worth_replicating(record: &DhtRecord, now_unix: i64) -> bool {
     record.expires_at_unix > now_unix.saturating_add(MIN_REPLICATED_LIFE_SECS)
@@ -516,6 +535,10 @@ pub struct DhtRecord {
     /// survive node churn. Initialised to the store time so a freshly
     /// stored record isn't immediately republished.
     pub last_republished: Instant,
+    /// When we last replicated this exact copy ourselves, or first stored it.
+    /// Unlike `last_republished`, no other holder can move it. See
+    /// [`MAX_DEFERRED_INTERVALS`].
+    pub own_turn_at: Instant,
     /// Set when a republish was handed out but never made it onto the wire,
     /// so the next pass picks the record up regardless of the clock.
     ///
@@ -966,7 +989,8 @@ impl DhtStore {
     ///
     /// Without the stamp, every holder of a record replicated it every
     /// interval: a copy sent whole reset the others' clocks, and an offer they
-    /// declined reset nothing.
+    /// declined reset nothing. The stamp only stands in for our own turn for
+    /// [`MAX_DEFERRED_INTERVALS`], as anyone can name a copy we hold.
     pub fn note_copy_offered(&mut self, key: &[u8; 16], signature_prefix: &[u8; 8]) -> bool {
         #[cfg(test)]
         if !self.stamp_offered_copies {
@@ -1551,7 +1575,7 @@ impl DhtStore {
         let attributed_to_buddy = attributed_ip
             .is_some_and(|ip| super::publish::source_buddy_ip_from_record_data(&data) == Some(ip));
         let name_keys = (key_binding(&data) >= 2).then(|| name_keys_of(&data));
-        let record = DhtRecord {
+        let mut record = DhtRecord {
             data,
             signature,
             publisher_key,
@@ -1561,6 +1585,7 @@ impl DhtStore {
             attributed_to_buddy,
             expires_at_unix,
             last_republished: now,
+            own_turn_at: now,
             republish_due: false,
             name_keys,
         };
@@ -1664,6 +1689,11 @@ impl DhtStore {
                     );
                     return false;
                 }
+            }
+            // The same copy sent again is another holder standing in for us, as
+            // an offer of it is, so it does not restart our own turn.
+            if records[pos].signature == record.signature {
+                record.own_turn_at = records[pos].own_turn_at;
             }
             let old_len = resident_cost(&records[pos]);
             let new_len = resident_cost(&record);
@@ -2131,10 +2161,9 @@ impl DhtStore {
                 if !worth_replicating(r, now_unix) {
                     continue;
                 }
-                let due =
-                    force || r.republish_due || now.duration_since(r.last_republished) >= interval;
-                if due {
+                if force || replication_due(r, now, interval) {
                     r.last_republished = now;
+                    r.own_turn_at = now;
                     r.republish_due = false;
                     out.push((r.data.clone(), r.signature));
                 }
@@ -2344,7 +2373,7 @@ impl DhtStore {
             // Counted on the same terms the batch selects on, or the gauge
             // reports work that will never be done.
             .filter(|r| worth_replicating(r, now_unix))
-            .filter(|r| r.republish_due || now.duration_since(r.last_republished) >= interval)
+            .filter(|r| replication_due(r, now, interval))
             .count()
     }
 
@@ -4651,6 +4680,47 @@ mod tests {
         assert!(store.take_republish_batch(interval, 10, false).is_empty());
     }
 
+    /// Offers and re-sent copies stand in for our own replication only so
+    /// long: a peer repeating either every half interval used to keep a record
+    /// from ever being replicated from here.
+    #[test]
+    fn a_repeated_offer_or_copy_cannot_defer_replication_for_ever() {
+        for whole in [false, true] {
+            let mut store = DhtStore::new();
+            let (sk, _) = keypair();
+            let key = [6u8; 16];
+            let (d, sig) = signed_body(key, &[RECORD_TYPE_KEYWORD, 9], &sk);
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&sig[..8]);
+            let interval = Duration::from_secs(3600);
+            let start = Instant::now();
+            store.set_clock_for_test(start);
+            assert!(store.store(key, d.clone(), sig));
+
+            // Two offers an interval, so the ordinary clock never runs out.
+            let mut replicated = Vec::new();
+            for half in 1..=MAX_DEFERRED_INTERVALS * 4 {
+                store.set_clock_for_test(start + interval * half / 2);
+                if whole {
+                    assert!(store.store(key, d.clone(), sig));
+                } else {
+                    assert!(store.note_copy_offered(&key, &prefix));
+                }
+                let due = store.republish_backlog(interval);
+                let batch = store.take_republish_batch(interval, 10, false);
+                assert_eq!(batch.len(), due, "the gauge counts what the batch takes");
+                if !batch.is_empty() {
+                    replicated.push(half);
+                }
+            }
+            assert_eq!(
+                replicated,
+                vec![MAX_DEFERRED_INTERVALS * 2, MAX_DEFERRED_INTERVALS * 4],
+                "deferred in between, but no longer than the cap (whole copies: {whole})"
+            );
+        }
+    }
+
     #[test]
     fn drop_publisher_files_takes_our_records_for_the_named_files_and_nothing_else() {
         let mut store = DhtStore::new();
@@ -5471,6 +5541,7 @@ mod tests {
             attributed_to_buddy: false,
             expires_at_unix: now_ts() - 1,
             last_republished: Instant::now(),
+            own_turn_at: Instant::now(),
             republish_due: false,
             name_keys: None,
         };

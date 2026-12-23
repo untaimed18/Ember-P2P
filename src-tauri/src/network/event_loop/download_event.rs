@@ -12,7 +12,8 @@ const DOWNLOAD_FOLDER_NOTICE_INTERVAL_SECS: i64 = 300;
 
 fn emit_download_folder_unavailable(app_handle: &crate::host::AppHandle) {
     static LAST_NOTICE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    let now = chrono::Utc::now().timestamp();
+    // Never near the zero above, so the first notice is not held back.
+    let now = crate::network::monotonic_secs();
     let last = LAST_NOTICE.load(std::sync::atomic::Ordering::Relaxed);
     if now.saturating_sub(last) < DOWNLOAD_FOLDER_NOTICE_INTERVAL_SECS
         || LAST_NOTICE
@@ -921,6 +922,8 @@ pub(in crate::network) async fn on_download_event(
                     // file with no record and no denial, which the next scan
                     // would share.
                     if !completed_shared {
+                        // The denial recorded above, for the upload listener.
+                        sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
                         state.known_met_save_soon = true;
                     }
                     if completed_friends_only {

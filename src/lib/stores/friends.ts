@@ -9,6 +9,7 @@ import {
   getIdleAway,
   getOnlineFriends,
   getUnreadMessageCounts,
+  dismissFileOffer,
   markAllChatsRead,
   isFriendDiscoverable,
   isIdentityOnlineElsewhere,
@@ -678,6 +679,11 @@ export async function initFriendsStore() {
             ids.push(typeof p.id === 'number' && p.id > 0 ? p.id : NaN);
             markAllBumps.set(hash, ids);
           }
+          if (typeof p.id === 'number' && p.id > 0) {
+            const ids = bumpedIds.get(hash);
+            if (ids) ids.push(p.id);
+            else bumpedIds.set(hash, [p.id]);
+          }
           unreadCounts.update((m) => {
             const next = new Map(m);
             next.set(hash, (next.get(hash) || 0) + 1);
@@ -712,6 +718,21 @@ export async function initFriendsStore() {
         if (hash) dropUnread(hash);
       }),
     );
+    // From the backend, so it reaches every window and browser tab, the one
+    // that read them included.
+    registered.push(
+      await listen<{ chats: { user_hash: string; up_to: number | null; left: number }[] }>(
+        'ember:chats-marked-read',
+        (event) => {
+          const chats = event.payload?.chats;
+          if (!Array.isArray(chats)) return;
+          for (const chat of chats) {
+            const hash = validFriendHash(chat?.user_hash);
+            if (hash) applyMarkedRead(hash, chat.up_to, chat.left);
+          }
+        },
+      ),
+    );
     registered.push(
       await listen<{ user_hash: string }>(UNREAD_CLEARED_EVENT, (event) => {
         const hash = validFriendHash(event.payload?.user_hash);
@@ -726,10 +747,15 @@ export async function initFriendsStore() {
       }),
     );
     registered.push(
-      await listen<{ user_hash: string; file_hash: string }>(FILE_OFFER_CLEARED_EVENT, (event) => {
+      await listen<{ user_hash: string; file_hash: string | null }>('ember:file-offer-dismissed', (event) => {
         const user_hash = validFriendHash(event.payload?.user_hash);
-        const file_hash = validFriendHash(event.payload?.file_hash);
-        if (user_hash && file_hash) dropFileOffer(user_hash, file_hash);
+        if (!user_hash) return;
+        if (event.payload.file_hash === null) {
+          dropFileOffersForFriend(user_hash);
+          return;
+        }
+        const file_hash = validFriendHash(event.payload.file_hash);
+        if (file_hash) dropFileOffer(user_hash, file_hash);
       }),
     );
     registered.push(
@@ -1238,9 +1264,28 @@ export async function initFriendsStore() {
  *  counts the same messages from the same events, and cannot see the read. */
 const UNREAD_CLEARED_EVENT = 'ember-ui:unread-cleared';
 
+/** Row ids of the messages that raised each friend's badge since it was last
+ *  cleared, so a read can tell the ones it covered from later ones. */
+const bumpedIds = new Map<string, number[]>();
+
+/**
+ * The backend marked a friend's messages read, up to row `upTo` but for `left`
+ * of them. A message past it arrived while that was being done and keeps its
+ * badge. With no `upTo` everything goes.
+ */
+function applyMarkedRead(hash: string, upTo: unknown, left: unknown) {
+  const later = typeof upTo === 'number' ? (bumpedIds.get(hash) ?? []).filter((id) => id > upTo) : [];
+  const count = (typeof left === 'number' && Number.isSafeInteger(left) && left > 0 ? left : 0) + later.length;
+  dropUnread(hash);
+  if (count === 0) return;
+  if (later.length > 0) bumpedIds.set(hash, later);
+  setUnread(hash, count);
+}
+
 function dropUnread(friendHash: string) {
   const hash = friendHash.toLowerCase();
   seedLive?.unread.set(hash, true);
+  bumpedIds.delete(hash);
   unreadCounts.update((m) => {
     if (!m.has(hash) && !m.has(friendHash)) return m;
     const next = new Map(m);
@@ -1375,6 +1420,7 @@ export function cleanupFriendsStore() {
   for (const t of searchTimers.values()) clearTimeout(t);
   searchTimers.clear();
   recentChatSigs.clear();
+  bumpedIds.clear();
   announcedAttachments.clear();
   onlineFriends.set(new Set());
   friendStatuses.set(new Map());
@@ -1425,10 +1471,6 @@ export async function acceptIncomingFileOffer(
   }
 }
 
-/** Frontend-only: a window accepted or dismissed a file offer. Both windows
- *  collect offers from the same event, so the other one has to be told. */
-const FILE_OFFER_CLEARED_EVENT = 'ember-ui:file-offer-cleared';
-
 function dropFileOffer(userHash: string, fileHash: string) {
   const user = userHash.toLowerCase();
   const file = fileHash.toLowerCase();
@@ -1443,16 +1485,22 @@ function dropFileOffer(userHash: string, fileHash: string) {
 /** Drop an offer once the user has accepted or dismissed it, in every window. */
 export function clearFileOffer(userHash: string, fileHash: string) {
   dropFileOffer(userHash, fileHash);
-  void emit(FILE_OFFER_CLEARED_EVENT, {
-    user_hash: userHash.toLowerCase(),
-    file_hash: fileHash.toLowerCase(),
-  }).catch(() => {});
+  // Every window and browser tab collects offers from the same event, so the
+  // others have to be told.
+  void dismissFileOffer(userHash, fileHash).catch(() => {});
 }
 
-/** Drop every pending offer from an identity that was removed or blocked. */
-export function clearFileOffersForFriend(userHash: string) {
+function dropFileOffersForFriend(userHash: string) {
   const hash = userHash.toLowerCase();
-  fileOffers.update((offers) =>
-    offers.filter((o) => o.user_hash.toLowerCase() !== hash),
-  );
+  fileOffers.update((offers) => {
+    const next = offers.filter((o) => o.user_hash.toLowerCase() !== hash);
+    return next.length === offers.length ? offers : next;
+  });
+}
+
+/** Drop every pending offer from an identity that was removed or blocked, in
+ *  every window. */
+export function clearFileOffersForFriend(userHash: string) {
+  dropFileOffersForFriend(userHash);
+  void dismissFileOffer(userHash).catch(() => {});
 }

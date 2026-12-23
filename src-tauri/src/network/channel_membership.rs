@@ -2208,6 +2208,32 @@ mod channel_roster_snapshot_tests {
 }
 
 #[cfg(test)]
+mod beacon_flood_cap_tests {
+    use super::{make_room_in_beacon_floods, CHANNEL_BEACON_FLOODS_MAX};
+    use std::collections::HashMap;
+
+    fn key(n: usize) -> ([u8; 16], [u8; 32]) {
+        let mut member = [0u8; 32];
+        member[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        ([1u8; 16], member)
+    }
+
+    /// Stamps all too recent to expire still give way, oldest first.
+    #[test]
+    fn a_burst_of_fresh_floods_stays_under_the_cap() {
+        let now = 1_700_000_000;
+        let mut floods = HashMap::new();
+        floods.insert(key(0), now - 1);
+        for n in 1..CHANNEL_BEACON_FLOODS_MAX {
+            floods.insert(key(n), now);
+        }
+        make_room_in_beacon_floods(&mut floods, now);
+        assert_eq!(floods.len(), CHANNEL_BEACON_FLOODS_MAX - 1);
+        assert!(!floods.contains_key(&key(0)), "the oldest went");
+    }
+}
+
+#[cfg(test)]
 mod channel_view_cache_tests {
     use super::{
         make_room_in_channel_view_cache, CachedChannelView, CHANNEL_VIEW_CACHE_MAX,
@@ -3625,13 +3651,27 @@ pub(super) fn channel_beacon_flood_ok(
     if !ember::channel::beacon_flood_allow(last, now) {
         return false;
     }
-    if state.channel_beacon_flood_at.len() >= ember::channel::CHANNEL_MEMBERS_MAX * 4 {
-        state
-            .channel_beacon_flood_at
-            .retain(|_, at| now.saturating_sub(*at) < ember::channel::PRESENCE_FRESH_SECS);
-    }
+    make_room_in_beacon_floods(&mut state.channel_beacon_flood_at, now);
     state.channel_beacon_flood_at.insert(key, now);
     true
+}
+
+/// Most flood stamps held at once, over every room.
+const CHANNEL_BEACON_FLOODS_MAX: usize = ember::channel::CHANNEL_MEMBERS_MAX * 4;
+
+/// Leave space for one more flood stamp: those too old to hold a flood back
+/// go first, then the oldest of the rest, so the map never passes its cap.
+fn make_room_in_beacon_floods(floods: &mut HashMap<([u8; 16], [u8; 32]), i64>, now: i64) {
+    if floods.len() < CHANNEL_BEACON_FLOODS_MAX {
+        return;
+    }
+    floods.retain(|_, at| !ember::channel::beacon_flood_allow(*at, now));
+    while floods.len() >= CHANNEL_BEACON_FLOODS_MAX {
+        let Some(oldest) = floods.iter().min_by_key(|(_, at)| **at).map(|(key, _)| *key) else {
+            return;
+        };
+        floods.remove(&oldest);
+    }
 }
 
 pub(super) fn channel_beacon_insert_ok(
@@ -3727,6 +3767,17 @@ pub(super) async fn apply_channel_presence_beacons(
             continue;
         }
         if beacon.departed {
+            // Nobody this device knows: not on the roster, and no beacon of
+            // theirs held. Keys are free, and a tombstone kept for each one
+            // filled the room's beacon table, shutting real members out.
+            if status.is_none()
+                && !state
+                    .channel_beacons
+                    .get(&channel_id)
+                    .is_some_and(|room| room.contains_key(&beacon.member))
+            {
+                continue;
+            }
             // Signed by the member themselves — the loop skipped our own key
             // above, so this can never be a replayed tombstone of ours removing
             // us from a room we are sitting in. `remove_channel_member` is

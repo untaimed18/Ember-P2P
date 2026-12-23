@@ -108,6 +108,16 @@ impl Machine {
         }
     }
 
+    /// Start a running countdown over, whole. Returns whether one was running.
+    fn restart_countdown(&mut self, now: Instant, now_ms: i64) -> bool {
+        if self.deadline.is_none() {
+            return false;
+        }
+        let ms = i64::try_from(COUNTDOWN.as_millis()).unwrap_or(i64::MAX);
+        self.deadline = Some((now + COUNTDOWN, now_ms.saturating_add(ms)));
+        true
+    }
+
     fn status(&self) -> FinishActionStatus {
         FinishActionStatus {
             action: self.action,
@@ -123,6 +133,40 @@ static MACHINE: parking_lot::Mutex<Machine> = parking_lot::Mutex::new(Machine {
     saw_pending: false,
     deadline: None,
 });
+
+/// Longest step between two of the monitor's one-second ticks that still
+/// counts as ordinary running, a stalled runtime included.
+const TICK_GAP: Duration = Duration::from_secs(10);
+
+/// Notices the computer having slept, or its clock having been set, between
+/// two ticks. Either makes every download look silent for however long it was,
+/// and can end a countdown nobody was there to see.
+#[derive(Debug)]
+struct TickClock {
+    last: Option<(Instant, i64)>,
+}
+
+impl TickClock {
+    const fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Record a tick, and say whether time jumped since the one before. Both
+    /// clocks are asked: `Instant` runs on through a suspend on Windows but
+    /// stops on Linux and macOS, and only the wall clock shows it being set.
+    fn jumped(&mut self, now: Instant, now_ms: i64) -> bool {
+        let Some((at, at_ms)) = self.last.replace((now, now_ms)) else {
+            return false;
+        };
+        now.saturating_duration_since(at) > TICK_GAP
+            || u128::from(now_ms.saturating_sub(at_ms).unsigned_abs()) > TICK_GAP.as_millis()
+    }
+}
+
+/// One each for the idle count and the countdown, so that a jump landing
+/// between the two in one tick is still seen by the second.
+static COUNT_CLOCK: parking_lot::Mutex<TickClock> = parking_lot::Mutex::new(TickClock::new());
+static COUNTDOWN_CLOCK: parking_lot::Mutex<TickClock> = parking_lot::Mutex::new(TickClock::new());
 
 /// When this asked the computer to sleep, so the monitor stops holding it
 /// awake for a while either side of the request.
@@ -187,6 +231,17 @@ pub(crate) struct OutstandingTrack {
     pub armed_at: i64,
 }
 
+impl OutstandingTrack {
+    /// Give every row a fresh idle allowance from `now`, after a stretch in
+    /// which nothing could have been received or the clock was set.
+    fn rebase(&mut self, now: i64) {
+        self.armed_at = now;
+        for since in self.slot_since.values_mut() {
+            *since = now;
+        }
+    }
+}
+
 static TRACK: parking_lot::Mutex<Option<OutstandingTrack>> = parking_lot::Mutex::new(None);
 
 /// How long a running download may receive nothing before it stops holding
@@ -200,9 +255,14 @@ pub const IDLE_AFTER_SECS: i64 = 60 * 60;
 /// that have gone idle, plus the downloads parked after running since it was
 /// armed.
 pub fn outstanding_downloads(manager: &TransferManager) -> usize {
-    let now = chrono::Utc::now().timestamp();
+    let wall = chrono::Utc::now();
+    let now = wall.timestamp();
+    let jumped = COUNT_CLOCK.lock().jumped(Instant::now(), wall.timestamp_millis());
     let mut track = TRACK.lock();
     let track = track.get_or_insert_with(|| OutstandingTrack { armed_at: now, ..Default::default() });
+    if jumped {
+        track.rebase(now);
+    }
     count_outstanding_at(manager, track, now)
 }
 
@@ -353,13 +413,17 @@ fn publish(app: &AppHandle, status: &FinishActionStatus) {
 
 /// One step of the monitor. `pending` is [`outstanding_downloads`] right now.
 pub fn tick(app: &AppHandle, pending: usize) {
+    let (now, now_ms) = (Instant::now(), chrono::Utc::now().timestamp_millis());
+    let jumped = COUNTDOWN_CLOCK.lock().jumped(now, now_ms);
     let (step, status) = {
         let mut machine = MACHINE.lock();
-        let step = machine.tick(
-            pending,
-            Instant::now(),
-            chrono::Utc::now().timestamp_millis(),
-        );
+        // Whoever just woke the computer gets the whole countdown to call it
+        // off, rather than the action on the first tick.
+        let restarted = jumped && machine.restart_countdown(now, now_ms);
+        let step = match machine.tick(pending, now, now_ms) {
+            Step::Nothing if restarted => Step::Changed,
+            step => step,
+        };
         (step, machine.status())
     };
     match step {
@@ -579,6 +643,61 @@ mod tests {
         assert_eq!(machine.tick(1, start + COUNTDOWN, 0), Step::Changed);
         assert_eq!(machine.status().countdown_ends_at, None);
         assert_eq!(machine.status().action, FinishAction::Exit, "still armed");
+    }
+
+    #[test]
+    fn a_jump_shows_on_either_clock_and_in_either_direction() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut clock = TickClock::new();
+        assert!(!clock.jumped(start, 0), "nothing to compare the first tick with");
+        assert!(!clock.jumped(start + second, 1_000));
+        assert!(clock.jumped(start + second * 2, 7_200_000), "slept with `Instant` stopped, or set forward");
+        assert!(!clock.jumped(start + second * 3, 7_201_000), "once per jump");
+        assert!(clock.jumped(start + second * 3_600, 7_202_000), "slept, and the clock set back over it");
+        assert!(clock.jumped(start + second * 3_601, 0), "set back");
+    }
+
+    #[test]
+    fn a_countdown_slept_through_starts_over_instead_of_running() {
+        let start = Instant::now();
+        let mut machine = armed(FinishAction::Sleep);
+        assert!(!machine.restart_countdown(start, 0), "none running yet");
+        machine.tick(1, start, 0);
+        machine.tick(0, start, 0);
+
+        let woke = start + COUNTDOWN * 60;
+        assert!(machine.restart_countdown(woke, 3_600_000));
+        assert_eq!(machine.tick(0, woke, 3_600_000), Step::Nothing);
+        assert_eq!(machine.status().countdown_ends_at, Some(3_660_000));
+        assert_eq!(
+            machine.tick(0, woke + COUNTDOWN, 3_660_000),
+            Step::Run(FinishAction::Sleep)
+        );
+    }
+
+    #[test]
+    fn a_countdown_restarted_as_downloads_count_again_is_still_called_off() {
+        let start = Instant::now();
+        let mut machine = armed(FinishAction::Exit);
+        machine.tick(1, start, 0);
+        machine.tick(0, start, 0);
+        let woke = start + COUNTDOWN * 60;
+        assert!(machine.restart_countdown(woke, 3_600_000));
+        assert_eq!(machine.tick(1, woke, 3_600_000), Step::Changed);
+        assert_eq!(machine.status().countdown_ends_at, None);
+    }
+
+    #[test]
+    fn a_rebase_gives_every_row_a_fresh_idle_allowance() {
+        let mut track = OutstandingTrack { armed_at: 1_000, ..Default::default() };
+        track.slot_since.insert("a".to_string(), 1_000);
+        track.slot_since.insert("b".to_string(), 2_000);
+        track.ran.insert("a".to_string());
+        track.rebase(50_000);
+        assert_eq!(track.armed_at, 50_000);
+        assert!(track.slot_since.values().all(|since| *since == 50_000));
+        assert!(track.ran.contains("a"), "what ran since arming is still known");
     }
 
     #[test]

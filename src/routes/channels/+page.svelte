@@ -652,10 +652,10 @@
    * Memoised primitives for `ChatConversation`. Passing `selected.name` and
    * friends inline made its props depend on `selected`'s object *identity*, and
    * every write to the channels store allocates fresh row objects — so the
-   * effect in that component which calls `clearChannelUnread` re-triggered
-   * itself, wiping the composer on each pass. A `$derived` only propagates when
-   * the value really differs, which keeps that boundary stable no matter how
-   * often the store churns.
+   * effect in that component which marks the room read re-triggered itself
+   * through its badge, wiping the composer on each pass. A `$derived` only
+   * propagates when the value really differs, which keeps that boundary stable
+   * no matter how often the store churns.
    */
   /**
    * "Owner is away, X can take over" — but only worth saying once the owner has
@@ -1382,9 +1382,10 @@
     }
   }
 
-  /** Marks each room on its own, and clears its pill only once that room's
-   *  write has landed — a pill cleared ahead of a failed mark comes back on
-   *  the next refresh, which reads as the button not working.
+  /** Marks each room on its own. Its pill comes down with the backend's
+   *  `ember:channel-marked-read`, once that room's write has landed — a pill
+   *  cleared ahead of a failed mark comes back on the next refresh, which
+   *  reads as the button not working.
    *
    *  Every joined room, not only those the search leaves on screen; the
    *  button's label and tooltip say so. */
@@ -1393,12 +1394,7 @@
     if (markingAllRead || ids.length === 0) return;
     markingAllRead = true;
     try {
-      const results = await Promise.allSettled(
-        ids.map(async (id) => {
-          await markChannelMessagesRead(id);
-          clearChannelUnread(id);
-        }),
-      );
+      const results = await Promise.allSettled(ids.map((id) => markChannelMessagesRead(id)));
       const failed = results.find(
         (result): result is PromiseRejectedResult => result.status === 'rejected',
       );
@@ -1944,11 +1940,15 @@
     deepLinkJoin = true;
     error = null;
     untrack(() => {
-      activeChannelId.set(null);
-      members = [];
-      membersFor = null;
-      membersLoading = false;
-      membersError = null;
+      // Closing the room would drop settings typed in it and not saved; the
+      // form waits behind them instead.
+      if (!roomSettingsDirty) {
+        activeChannelId.set(null);
+        members = [];
+        membersFor = null;
+        membersLoading = false;
+        membersError = null;
+      }
       const next = new URL($page.url);
       next.searchParams.delete('join');
       void goto(`${next.pathname}${next.search}${next.hash}`, {
@@ -2233,6 +2233,7 @@
     }
     error = null;
     creating = true;
+    const openedFrom = selectedId;
     try {
       const invite = await createChannel(createName.trim(), createPrivate, createLanguage);
       createName = '';
@@ -2250,7 +2251,7 @@
         copyToClipboard(invite.uri),
         refreshChannels().catch((e) => console.warn('refreshChannels after create failed:', e)),
       ]);
-      await selectChannel(invite.channel_id);
+      await openJoinedRoom({ channel_id: invite.channel_id, name: invite.name, in_room: true }, openedFrom);
       if (copied) {
         toastSuccess(m.channels_invite_copied());
       } else {
@@ -2260,6 +2261,20 @@
       error = translateError(e, m.error_operation_failed());
     } finally {
       creating = false;
+    }
+  }
+
+  /** Open a room just joined or created, unless the user has opened or closed
+   *  one since that began (`openedFrom`, the room open then) or has unsaved
+   *  settings in the open one. They are told they joined instead. */
+  async function openJoinedRoom(
+    joined: Pick<ChannelInfo, 'channel_id' | 'name' | 'in_room'>,
+    openedFrom: string | null,
+  ) {
+    if (selectedId === openedFrom && !roomSettingsDirty) {
+      await selectChannel(joined.channel_id);
+    } else if (joined.in_room && selectedId !== joined.channel_id) {
+      toastSuccess(m.channels_joined_title({ room: joined.name }));
     }
   }
 
@@ -2279,6 +2294,7 @@
       joiningForm = true;
     }
     error = null;
+    const openedFrom = selectedId;
     try {
       const joined = await joinChannel(uri.trim());
       unhideChannel(joined.channel_id);
@@ -2293,7 +2309,7 @@
       upsertChannel(joined);
       if (joined.in_room) void markJustJoined(joined);
       void refreshChannels().catch(() => {});
-      await selectChannel(joined.channel_id);
+      await openJoinedRoom(joined, openedFrom);
     } catch (e) {
       error = translateError(e, m.error_operation_failed());
     } finally {
@@ -2488,6 +2504,7 @@
     if (joiningIds.includes(ch.channel_id)) return;
     joiningIds = [...joiningIds, ch.channel_id];
     error = null;
+    const openedFrom = selectedId;
     try {
       const local = $channelsStore.find(
         (row) => row.channel_id === ch.channel_id && !row.deleted,
@@ -2504,7 +2521,7 @@
       upsertChannel(joined);
       if (joined.in_room) void markJustJoined(joined);
       void refreshChannels().catch(() => {});
-      await selectChannel(joined.channel_id);
+      await openJoinedRoom(joined, openedFrom);
     } catch (e) {
       error = translateError(e, m.error_operation_failed());
     } finally {

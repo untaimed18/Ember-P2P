@@ -1021,6 +1021,9 @@ pub struct RoutingTable {
     local_id: KadId,
     global_ip_count: HashMap<Ipv4Addr, u32>,
     global_subnet_count: HashMap<u32, u32>,
+    /// The contact at each address, of which `MAX_CONTACTS_IP` allows one, so
+    /// the flood limiter can ask about a datagram's source without a scan.
+    contact_at_ip: HashMap<Ipv4Addr, KadId>,
     /// Our external IP in host-order u32 (for UDPKey sender verification).
     external_ip: Option<u32>,
     /// eMule `CKademlia::m_tBigTimer` — next time a zone may successfully fire RandomLookup.
@@ -1043,6 +1046,7 @@ impl RoutingTable {
             local_id,
             global_ip_count: HashMap::new(),
             global_subnet_count: HashMap::new(),
+            contact_at_ip: HashMap::new(),
             external_ip: None,
             big_timer_global_deadline: now,
             next_zone_event_order: 1,
@@ -1089,11 +1093,18 @@ impl RoutingTable {
         tracing::info!("KAD RT evicted {n} contact(s) blocked by IP filter policy");
     }
 
-    pub fn has_contact_ip(&self, ip: Ipv4Addr) -> bool {
-        self.global_ip_count.get(&ip).copied().unwrap_or(0) > 0
+    /// Whether a live contact at `ip` has proven that address. One that has
+    /// not is no evidence of anything: a single HELLO_REQ with a forged source
+    /// puts it here.
+    pub fn has_verified_contact_ip(&self, ip: Ipv4Addr) -> bool {
+        self.contact_at_ip
+            .get(&ip)
+            .and_then(|id| self.get_contact(id))
+            .is_some_and(|c| c.ip == ip && c.verified && !c.is_dead())
     }
 
-    fn track_ip_add(&mut self, ip: Ipv4Addr) {
+    fn track_ip_add(&mut self, ip: Ipv4Addr, id: KadId) {
+        self.contact_at_ip.insert(ip, id);
         let ip_count = self.global_ip_count.entry(ip).or_insert(0);
         *ip_count = ip_count.saturating_add(1);
         let subnet_count = self.global_subnet_count.entry(subnet_key(ip)).or_insert(0);
@@ -1105,6 +1116,7 @@ impl RoutingTable {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.global_ip_count.remove(&ip);
+                self.contact_at_ip.remove(&ip);
             }
         }
         let snet = subnet_key(ip);
@@ -1202,7 +1214,7 @@ impl RoutingTable {
                     );
                     if let Some((old_ip, new_ip)) = ip_change {
                         self.track_ip_remove(old_ip);
-                        self.track_ip_add(new_ip);
+                        self.track_ip_add(new_ip, contact_id);
                     }
                     return false;
                 }
@@ -1232,7 +1244,7 @@ impl RoutingTable {
             if let Some(ip_change) = leaf_match {
                 if let Some((old_ip, new_ip)) = ip_change {
                     self.track_ip_remove(old_ip);
-                    self.track_ip_add(new_ip);
+                    self.track_ip_add(new_ip, contact_id);
                 }
                 return false;
             }
@@ -1250,7 +1262,7 @@ impl RoutingTable {
             contact.expires_at = now;
         }
 
-        let contact_ip = contact.ip;
+        let (contact_ip, contact_id) = (contact.ip, contact.id);
         let mut split_dropped = Vec::new();
         let result = self.root.add(
             contact,
@@ -1264,7 +1276,7 @@ impl RoutingTable {
             self.track_ip_remove(ip);
         }
         if result == AddResult::Added {
-            self.track_ip_add(contact_ip);
+            self.track_ip_add(contact_ip, contact_id);
             true
         } else {
             false
@@ -1883,7 +1895,36 @@ mod find_closest_tests {
         assert!(!rt.insert(portless.clone()));
         assert!(!rt.insert_if_new(portless));
         assert!(rt.is_empty());
-        assert!(!rt.has_contact_ip(Ipv4Addr::new(1, 2, 3, 1)));
+        assert!(rt.global_ip_count.is_empty() && rt.contact_at_ip.is_empty());
+    }
+
+    /// One HELLO_REQ with a forged source adds a contact, so only one that
+    /// proved its address, and still answers, vouches for that address.
+    #[test]
+    fn only_a_live_verified_contact_vouches_for_its_address() {
+        let mut rt = RoutingTable::new(KadId([0xFF; 16]), false);
+        let mut claimed = contact(0x01, 1);
+        claimed.verified = false;
+        assert!(rt.insert(claimed.clone()));
+        assert!(!rt.has_verified_contact_ip(claimed.ip));
+
+        assert!(rt.mark_verified_from(&claimed.id, claimed.ip));
+        assert!(rt.has_verified_contact_ip(claimed.ip));
+        assert!(!rt.has_verified_contact_ip(Ipv4Addr::new(1, 2, 3, 2)));
+
+        // The same id from another address has that address to prove.
+        let mut moved = claimed.clone();
+        moved.ip = Ipv4Addr::new(1, 2, 3, 2);
+        rt.insert(moved.clone());
+        assert!(!rt.has_verified_contact_ip(claimed.ip), "it left this one");
+        assert!(!rt.has_verified_contact_ip(moved.ip));
+        rt.mark_verified(&moved.id);
+        assert!(rt.has_verified_contact_ip(moved.ip));
+
+        rt.get_contact_mut(&moved.id).unwrap().contact_type = CONTACT_TYPE_DEAD;
+        assert!(!rt.has_verified_contact_ip(moved.ip));
+        rt.remove(&moved.id);
+        assert!(rt.contact_at_ip.is_empty());
     }
 
     /// eMule stamps a new contact's expiry with the time of the first small
@@ -2127,6 +2168,10 @@ mod invariant_tests {
         }
         if by_ip != rt.global_ip_count {
             return Some("the per-address counts disagree with the residents".into());
+        }
+        let at_ip: HashMap<Ipv4Addr, KadId> = contacts.iter().map(|c| (c.ip, c.id)).collect();
+        if at_ip != rt.contact_at_ip {
+            return Some("the contact kept for an address is not the one there".into());
         }
         if by_subnet != rt.global_subnet_count {
             return Some("the per-/24 counts disagree with the residents".into());

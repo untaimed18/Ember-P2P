@@ -131,11 +131,21 @@ const STREAM_PORTS_MAX: usize = 64;
 /// How long a stream port waits for an offer it arrived ahead of.
 const STREAM_PORT_ORPHAN_SECS: u64 = 30;
 
+/// How long a stream that stopped short is given to finish the write it left
+/// behind, before the block protocol takes over the file. See
+/// [`settle_stream_tail`].
+const STREAM_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A receive running over a QUIC stream.
 pub(super) struct StreamFetch {
     handle: tokio::task::JoinHandle<()>,
+    /// Shared with the fetch's outcome, which is how one is matched to the
+    /// fetch it came from.
     progress: Arc<StreamFetchProgress>,
     part_path: std::path::PathBuf,
+    /// Keeps the part file's name from being used again while the fetch may
+    /// still be writing it.
+    claim: Option<Arc<ember::xfer::PartClaim>>,
 }
 
 /// How far a stream fetch has got, absolute, written by its task and read by
@@ -165,6 +175,7 @@ impl StreamFetchProgress {
 /// How a stream fetch ended, posted back to the event loop.
 pub(super) struct StreamFetchOutcome {
     xfer_id: [u8; 16],
+    progress: Arc<StreamFetchProgress>,
     result: StreamFetchResult,
 }
 
@@ -191,6 +202,9 @@ pub(super) struct OutgoingXferOffer {
     pub(super) name: String,
     pub(super) size: u64,
     pub(super) root: [u8; 32],
+    /// The file as it was hashed, which the block path checks before it serves
+    /// a byte.
+    pub(super) stamp: ember::xfer::SourceStamp,
 }
 
 /// Offer a file to one member: register the send and put the sealed offer on
@@ -204,7 +218,7 @@ pub(super) async fn start_xfer_offer(
     offer: OutgoingXferOffer,
     reply: oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
-    let OutgoingXferOffer { channel_id, peer, xfer_id, path, name, size, root } = offer;
+    let OutgoingXferOffer { channel_id, peer, xfer_id, path, name, size, root, stamp } = offer;
     let fail = |reply: oneshot::Sender<Result<(), String>>, error: String| {
         let _ = reply.send(Err(error.clone()));
         Err(error)
@@ -244,21 +258,15 @@ pub(super) async fn start_xfer_offer(
     // either: from 1.7.1 to 1.7.8 the plain offer was kept for one not
     // known to read sealed offers, and the user asked about it if that
     // recipient stayed silent.
-    // The file as it stands now, which the block path checks before it
-    // serves a byte. Off this task: an open can stall on a scanner.
-    let stamp_path = path.clone();
-    let stamp = match tokio::task::spawn_blocking(move || ember::xfer::SourceStamp::of_path(&stamp_path)).await {
-        Ok(Ok(stamp)) if stamp.size() == size => stamp,
-        _ => {
-            return fail(
-                reply,
-                coded(
-                    "channels_xfer_source_changed",
-                    "The file changed or was moved before it could be offered",
-                ),
-            );
-        }
-    };
+    if stamp.size() != size {
+        return fail(
+            reply,
+            coded(
+                "channels_xfer_source_changed",
+                "The file changed or was moved before it could be offered",
+            ),
+        );
+    }
     let send = ember::xfer::SendState::new(channel_id, peer, key, name.clone(), size, path.clone())
         .with_source_stamp(stamp);
     state.xfer_send.insert(xfer_id, send);
@@ -528,15 +536,9 @@ pub(super) async fn start_xfer_stream_fetch(
     let Some(recv) = state.xfer_recv.get_mut(&xfer_id) else {
         return false;
     };
-    let part = match recv.stream_handle() {
-        Ok(part) => part,
-        Err(e) => {
-            debug!("Ember Transfer: no handle for a stream, using blocks: {e}");
-            return false;
-        }
-    };
-    recv.set_streaming(true);
+    let handover = recv.hand_to_stream();
     let part_path = recv.part_path.clone();
+    let claim = recv.part_claim();
 
     // Our own port, so the sender can punch toward us while we dial — and,
     // with no session between us, our public address to punch at. Sent before
@@ -572,21 +574,39 @@ pub(super) async fn start_xfer_stream_fetch(
     let seed = state.local_ed25519_seed;
     let node_id = ember::channel::channel_id_from_pubkey(&peer);
     let handle = tokio::spawn(async move {
-        let result = run_xfer_stream_fetch(
-            endpoint,
-            seed,
-            node_id,
-            target,
-            tcp,
-            xfer_id,
-            capability,
-            size,
-            root,
-            part,
-            task_progress,
-        )
-        .await;
-        let _ = tx.send(StreamFetchOutcome { xfer_id, result });
+        // Comes once every block already taken in is written, so nothing else
+        // is using the file when the stream starts.
+        let result = match handover.await {
+            Ok(Ok(part)) => {
+                let part = Arc::new(part);
+                let fetched = run_xfer_stream_fetch(
+                    endpoint,
+                    seed,
+                    node_id,
+                    target,
+                    tcp,
+                    xfer_id,
+                    capability,
+                    size,
+                    root,
+                    &part,
+                    task_progress.clone(),
+                )
+                .await;
+                match fetched {
+                    StreamFetchResult::FallBack { verified } => StreamFetchResult::FallBack {
+                        verified: settle_stream_tail(&part, verified).await,
+                    },
+                    ended => ended,
+                }
+            }
+            Ok(Err(e)) => {
+                debug!("Ember Transfer: no handle for a stream, using blocks: {e}");
+                StreamFetchResult::FallBack { verified: 0 }
+            }
+            Err(_) => StreamFetchResult::FallBack { verified: 0 },
+        };
+        let _ = tx.send(StreamFetchOutcome { xfer_id, progress: task_progress, result });
     });
     state.xfer_streams.insert(
         xfer_id,
@@ -594,9 +614,37 @@ pub(super) async fn start_xfer_stream_fetch(
             handle,
             progress,
             part_path,
+            claim,
         },
     );
     true
+}
+
+/// Wait for the write a stopped stream may have left on the blocking pool, and
+/// return how much of `verified` is in the file.
+///
+/// The stream counts a chunk as soon as its write is issued, and dropping it
+/// does not wait for that write. It uses the cursor the block protocol is about
+/// to, so the two would overwrite each other. A stream only ever appends, so
+/// the file being `verified` long is that write having landed; one that never
+/// lands failed, and its chunk is fetched again.
+async fn settle_stream_tail(part: &Arc<std::fs::File>, verified: u64) -> u64 {
+    let deadline = tokio::time::Instant::now() + STREAM_SETTLE_TIMEOUT;
+    loop {
+        let probe = part.clone();
+        let written = tokio::task::spawn_blocking(move || probe.metadata().map(|meta| meta.len()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0);
+        if written >= verified {
+            return verified;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return written - written % ember::attach::ATTACH_CHUNK_SIZE as u64;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,7 +658,7 @@ async fn run_xfer_stream_fetch(
     capability: [u8; 32],
     size: u64,
     root: [u8; 32],
-    part: std::fs::File,
+    part: &std::fs::File,
     progress: Arc<StreamFetchProgress>,
 ) -> StreamFetchResult {
     let fall_back = |progress: &StreamFetchProgress| StreamFetchResult::FallBack {
@@ -661,7 +709,7 @@ async fn run_xfer_stream_fetch(
                     &capability,
                     size,
                     &root,
-                    &part,
+                    part,
                     &progress,
                     &mut status_waited,
                 )
@@ -873,11 +921,11 @@ async fn sync_xfer_streams(
     for xfer_id in orphaned {
         if let Some(fetch) = state.xfer_streams.remove(&xfer_id) {
             fetch.handle.abort();
-            let part_path = fetch.part_path;
-            let handle = fetch.handle;
+            let StreamFetch { handle, part_path, claim, .. } = fetch;
             tokio::spawn(async move {
                 let _ = handle.await;
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&part_path)).await;
+                discard_part_file(part_path);
+                drop(claim);
             });
         }
     }
@@ -906,6 +954,15 @@ async fn sync_xfer_streams(
     // Receiver: fetches that ended.
     while let Ok(outcome) = state.xfer_stream_rx.try_recv() {
         let xfer_id = outcome.xfer_id;
+        // One from a fetch given up on says nothing about a transfer started
+        // since under the same id.
+        if !state
+            .xfer_streams
+            .get(&xfer_id)
+            .is_some_and(|fetch| Arc::ptr_eq(&fetch.progress, &outcome.progress))
+        {
+            continue;
+        }
         // Removed before anything else looks at the transfer, so the orphan
         // sweep above can never take a finished part file for an abandoned one.
         state.xfer_streams.remove(&xfer_id);
@@ -1040,6 +1097,8 @@ pub(super) fn drop_channel_transfers_for(
         );
     }
     super::room_library::drop_pulls_for(state, app_handle, channel_id, member, status);
+    // The same two moments end the room's relay sessions.
+    release_channel_relays(state, channel_id, member);
 }
 
 /// Hold "no transfer with a banned member" after a room's ban list changes.
@@ -1539,10 +1598,12 @@ pub(super) async fn apply_xfer_reply(
 /// removing a large file whose handle was just released blocks on the
 /// antivirus filter driver, and on the network task that stalls every peer
 /// and timer. Nothing that calls this depends on the delete landing.
+///
+/// Call it before dropping the receive: the delete then follows whatever write
+/// is still out, and comes before the name can be opened again. See
+/// [`ember::xfer::PartClaim`].
 pub(super) fn discard_part_file(path: std::path::PathBuf) {
-    tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_file(&path);
-    });
+    ember::xfer::discard_part(path);
 }
 
 /// A room transfer's part file, readied off the event loop for an accept.
@@ -1551,6 +1612,7 @@ pub(super) struct PreparedXferPart {
     done_dir: std::path::PathBuf,
     identity: crate::security::filesystem::ObjectIdentity,
     file: std::fs::File,
+    claim: Arc<ember::xfer::PartClaim>,
 }
 
 pub(super) enum XferPrepareError {
@@ -1694,9 +1756,12 @@ pub(super) fn begin_xfer_accept(
     state.xfer_accepting.insert(xfer_id, offer.size);
     let report = state.xfer_accept_tx.clone();
     tokio::spawn(async move {
+        // Waits out an earlier transfer under this id that was cancelled with
+        // a write still going: its part file has this name.
+        let claim = ember::xfer::PartClaim::acquire(part_name.clone()).await;
         let root = download_folder.clone();
         let prepared =
-            tokio::task::spawn_blocking(move || prepare_xfer_part(&root, &part_name, needed))
+            tokio::task::spawn_blocking(move || prepare_xfer_part(&root, &part_name, needed, claim))
                 .await
                 .unwrap_or_else(|e| Err(XferPrepareError::Failed(e.to_string())));
         let _ = report.send(XferAcceptPrepared {
@@ -1730,6 +1795,7 @@ fn prepare_xfer_part(
     root: &std::path::Path,
     part_name: &str,
     needed: u64,
+    claim: Arc<ember::xfer::PartClaim>,
 ) -> Result<PreparedXferPart, XferPrepareError> {
     if fs2::available_space(root).is_ok_and(|free| free < needed) {
         return Err(XferPrepareError::NoSpace);
@@ -1756,6 +1822,7 @@ fn prepare_xfer_part(
             done_dir,
             identity,
             file,
+            claim,
         })
     })()
     .map_err(|e| XferPrepareError::Failed(e.to_string()))
@@ -1802,6 +1869,7 @@ pub(super) async fn apply_xfer_accept_prepared(
         done_dir,
         identity,
         file,
+        claim,
     } = part;
     let still_waiting = state.xfer_pending.get(&xfer_id).is_some_and(|now| {
         now.channel_id == offer.channel_id
@@ -1838,7 +1906,8 @@ pub(super) async fn apply_xfer_accept_prepared(
             download_folder,
             identity,
             file,
-        ),
+        )
+        .with_claim(claim),
     );
     answer_xfer_offer(socket, state, db, app_handle, xfer_id, offer, true, tx).await;
 }
@@ -1920,6 +1989,35 @@ pub(super) fn apply_xfer_block_request(
         return;
     }
     send.enqueue(offset, count);
+    // Started now so the blocks are in memory by the next tick, which sends them.
+    send.pump_reads();
+}
+
+/// End a receive whose part file could not be written.
+fn fail_xfer_recv_write(
+    state: &mut NetworkState,
+    app_handle: &crate::host::AppHandle,
+    xfer_id: [u8; 16],
+    error: &std::io::Error,
+) {
+    tracing::warn!(error = %error, "Ember Transfer: could not write an incoming block");
+    let Some(dead) = state.xfer_recv.remove(&xfer_id) else {
+        return;
+    };
+    // Half a file helps nobody, and leaving it behind means the
+    // download folder collects `.part` files nothing will finish.
+    discard_part_file(dead.part_path.clone());
+    emit_xfer_update(
+        app_handle,
+        &xfer_id,
+        &dead.channel_id,
+        &dead.peer,
+        "receive",
+        &dead.name,
+        dead.size,
+        0,
+        "failed",
+    );
 }
 
 pub(super) fn apply_xfer_block_data(
@@ -1936,30 +2034,9 @@ pub(super) fn apply_xfer_block_data(
     if recv.peer != sender {
         return;
     }
-    match recv.write_block(offset, data) {
-        Ok(_) => {}
-        Err(e) => {
-            let (channel_id, peer, name, size) =
-                (recv.channel_id, recv.peer, recv.name.clone(), recv.size);
-            tracing::warn!(error = %e, "Ember Transfer: could not write an incoming block");
-            if let Some(dead) = state.xfer_recv.remove(&xfer_id) {
-                // Half a file helps nobody, and leaving it behind means the
-                // download folder collects `.part` files nothing will finish.
-                discard_part_file(dead.part_path.clone());
-            }
-            emit_xfer_update(
-                app_handle,
-                &xfer_id,
-                &channel_id,
-                &peer,
-                "receive",
-                &name,
-                size,
-                0,
-                "failed",
-            );
-            return;
-        }
+    if let Err(e) = recv.write_block(offset, data) {
+        fail_xfer_recv_write(state, app_handle, xfer_id, &e);
+        return;
     }
     if let Some(_pct) = recv.progress_step() {
         let (channel_id, peer, name, size, done) = (
@@ -2162,6 +2239,41 @@ pub(super) fn abandon_xfer_finishing(
     ))
 }
 
+/// Take a finish job's result off the books. `Some` is one to announce;
+/// `None` is one abandoned while it ran, already reported as ended to the UI
+/// and to the sender.
+///
+/// An abandoned file whose move won the race still has to be taken back out,
+/// which can stall on a slow disk. That runs on the blocking pool and posts
+/// the result again without its file. Until then the transfer stays counted
+/// and listed as finishing, so shutdown waits for the delete as it does for a
+/// verification, and its id is not taken up again.
+fn settle_xfer_finish(
+    finishing: &mut HashMap<[u8; 16], XferFinishing>,
+    in_flight: &mut usize,
+    tx: &mpsc::UnboundedSender<XferFinishResult>,
+    mut result: XferFinishResult,
+) -> Option<XferFinishResult> {
+    let abandoned = finishing
+        .get(&result.xfer_id)
+        .is_some_and(|f| f.abandoned.load(std::sync::atomic::Ordering::Acquire));
+    if abandoned {
+        if let Some(path) = result.final_path.take() {
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    warn!("Ember Transfer: could not delete a cancelled transfer's file: {e}");
+                }
+                let _ = tx.send(result);
+            });
+            return None;
+        }
+    }
+    finishing.remove(&result.xfer_id);
+    *in_flight = in_flight.saturating_sub(1);
+    (!abandoned).then_some(result)
+}
+
 /// Tell the sender how a transfer ended and update the UI.
 ///
 /// Split from [`finish_xfer_recv`] because the verification between them runs
@@ -2175,19 +2287,14 @@ pub(super) async fn apply_xfer_finish(
     credit_manager: &Arc<RwLock<CreditManager>>,
     result: XferFinishResult,
 ) {
-    state.xfer_finish_in_flight = state.xfer_finish_in_flight.saturating_sub(1);
-    let abandoned = state
-        .xfer_finishing
-        .remove(&result.xfer_id)
-        .is_some_and(|f| f.abandoned.load(std::sync::atomic::Ordering::Acquire));
-    if abandoned {
-        // Already reported as ended, to the UI and to the sender. A move that
-        // won the race still has to be taken back out.
-        if let Some(path) = result.final_path {
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
-        }
+    let Some(result) = settle_xfer_finish(
+        &mut state.xfer_finishing,
+        &mut state.xfer_finish_in_flight,
+        &state.xfer_finish_tx,
+        result,
+    ) else {
         return;
-    }
+    };
     let complete = result.status == "complete";
     if complete {
         // Every block came sealed from the member under this transfer's key,
@@ -2518,25 +2625,53 @@ pub(super) async fn drive_channel_transfers(
     // stop asking for its own blocks whenever it was busy answering someone
     // else's, and the two transfers would take turns stalling each other.
     'sending: for xfer_id in senders {
+        // Reads happen off the loop: what was asked for and is not in memory
+        // yet waits its turn.
+        let Some(send) = state.xfer_send.get_mut(&xfer_id) else {
+            continue;
+        };
+        send.pump_reads();
+        if let Some(e) = send.take_source_error() {
+            debug!("Ember Transfer: an offered file can no longer be read: {e}");
+            // The file moved or became unreadable mid-transfer. Say so
+            // rather than letting the other end time out guessing.
+            let (channel_id, peer) = (send.channel_id, send.peer);
+            let plain = ember::channel::encode_xfer_cancel(
+                &send.key,
+                &me,
+                &peer,
+                &xfer_id,
+                ember::channel::XferCancel::SourceGone,
+            );
+            send_xfer_frame(socket, state, db, channel_id, peer, &plain).await;
+            if let Some(send) = state.xfer_send.remove(&xfer_id) {
+                emit_xfer_update(
+                    app_handle,
+                    &xfer_id,
+                    &channel_id,
+                    &peer,
+                    "send",
+                    &send.name,
+                    send.size,
+                    0,
+                    "source_gone",
+                );
+            }
+            continue;
+        }
         // Everything the block needs is copied out while the borrow is live,
         // so the body below is free to touch `state` again for the send.
         while let Some((block, channel_id, peer, key, size)) =
-            state.xfer_send.get_mut(&xfer_id).and_then(|send| {
-                if !send.has_work() {
-                    return None;
-                }
-                let block = send.next_block()?;
+            state.xfer_send.get(&xfer_id).and_then(|send| {
+                let block = send.next_ready()?;
                 Some((block, send.channel_id, send.peer, send.key, send.size))
             })
         {
             if !xfer_block_rate_ok(state) {
-                // Out of budget for this tick. Put the block back so the next
-                // tick picks it up rather than dropping it on the floor — the
-                // old path abandoned the rest of the file here, which is
-                // precisely why attachments never finished.
-                if let Some(send) = state.xfer_send.get_mut(&xfer_id) {
-                    send.enqueue(block, 1);
-                }
+                // Out of budget for this tick. The block is still queued, so
+                // the next tick picks it up rather than dropping it on the
+                // floor — the old path abandoned the rest of the file here,
+                // which is precisely why attachments never finished.
                 break 'sending;
             }
             let offset = block * ember::channel::XFER_BLOCK_SIZE as u64;
@@ -2551,40 +2686,14 @@ pub(super) async fn drive_channel_transfers(
             // and the DHT with it. Carrying the shortfall between ticks is also
             // what lets a cap below one frame pace instead of deadlock.
             if !xfer_upload_allowance_ok(state, bandwidth_limiter, want as u64) {
-                if let Some(send) = state.xfer_send.get_mut(&xfer_id) {
-                    send.enqueue(block, 1);
-                }
                 break 'sending;
             }
-            let read = state
+            let Some(buf) = state
                 .xfer_send
                 .get_mut(&xfer_id)
-                .map(|send| send.read_block(offset, want));
-            let Some(Ok(buf)) = read else {
-                // The file moved or became unreadable mid-transfer. Say so
-                // rather than letting the other end time out guessing.
-                let plain = ember::channel::encode_xfer_cancel(
-                    &key,
-                    &me,
-                    &peer,
-                    &xfer_id,
-                    ember::channel::XferCancel::SourceGone,
-                );
-                send_xfer_frame(socket, state, db, channel_id, peer, &plain).await;
-                if let Some(send) = state.xfer_send.remove(&xfer_id) {
-                    emit_xfer_update(
-                        app_handle,
-                        &xfer_id,
-                        &channel_id,
-                        &peer,
-                        "send",
-                        &send.name,
-                        send.size,
-                        0,
-                        "source_gone",
-                    );
-                }
-                continue 'sending;
+                .and_then(|send| send.take_ready(block))
+            else {
+                break;
             };
             let Some(plain) =
                 ember::channel::encode_xfer_block_data(&key, &me, &peer, &xfer_id, offset, &buf)
@@ -2610,14 +2719,22 @@ pub(super) async fn drive_channel_transfers(
                 }
             }
         }
+        // What was just sent may have made room for the next window.
+        if let Some(send) = state.xfer_send.get_mut(&xfer_id) {
+            send.pump_reads();
+        }
     }
 
-    // Top up each receiver's window.
+    // Take in finished writes, then top up each receiver's window.
     let receivers: Vec<[u8; 16]> = state.xfer_recv.keys().copied().collect();
     for xfer_id in receivers {
         let Some(recv) = state.xfer_recv.get_mut(&xfer_id) else {
             continue;
         };
+        if let Err(e) = recv.poll_writes() {
+            fail_xfer_recv_write(state, app_handle, xfer_id, &e);
+            continue;
+        }
         let (channel_id, peer, key) = (recv.channel_id, recv.peer, recv.key);
         let runs = recv.next_requests(now);
         for (start, count) in runs {
@@ -2741,6 +2858,70 @@ mod landed_receive_tests {
         dismiss_landed_receive(&xfer_id);
         assert!(landed_receive_rows().iter().all(|row| row.xfer_id != id));
         assert_eq!(landed_receive(&xfer_id), None, "dismissed, it can no longer be saved from here");
+    }
+}
+
+#[cfg(test)]
+mod xfer_finish_tests {
+    use super::*;
+
+    fn finished(abandoned: bool, landed: std::path::PathBuf) -> (HashMap<[u8; 16], XferFinishing>, XferFinishResult) {
+        let finishing = XferFinishing {
+            channel_id: [1; 16],
+            peer: [2; 32],
+            key: [3; 32],
+            name: "a.bin".into(),
+            size: 4,
+            abandoned: Arc::new(std::sync::atomic::AtomicBool::new(abandoned)),
+        };
+        let result = XferFinishResult {
+            xfer_id: [9; 16],
+            channel_id: [1; 16],
+            peer: [2; 32],
+            key: [3; 32],
+            name: "a.bin".into(),
+            size: 4,
+            status: "complete",
+            final_path: Some(landed),
+        };
+        (HashMap::from([([9; 16], finishing)]), result)
+    }
+
+    /// Cancelled after its file was moved into place, a transfer stays counted
+    /// until the file is gone, which is what shutdown waits on, and is never
+    /// announced.
+    #[tokio::test]
+    async fn an_abandoned_file_is_deleted_before_its_finish_is_settled() {
+        let landed = std::env::temp_dir().join(format!("ember-xfer-landed-{}", rand::random::<u64>()));
+        std::fs::write(&landed, b"data").unwrap();
+        let (mut finishing, result) = finished(true, landed.clone());
+        let mut in_flight = 1;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        assert!(settle_xfer_finish(&mut finishing, &mut in_flight, &tx, result).is_none());
+        assert_eq!(in_flight, 1, "the delete is still owed");
+        assert!(finishing.contains_key(&[9; 16]), "its id is still taken");
+
+        let again = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the delete reports back")
+            .unwrap();
+        assert!(!landed.exists());
+        assert!(settle_xfer_finish(&mut finishing, &mut in_flight, &tx, again).is_none());
+        assert_eq!(in_flight, 0);
+        assert!(finishing.is_empty());
+    }
+
+    #[test]
+    fn a_finish_nobody_abandoned_is_announced_with_its_file() {
+        let landed = std::path::PathBuf::from("a.bin");
+        let (mut finishing, result) = finished(false, landed.clone());
+        let mut in_flight = 1;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = settle_xfer_finish(&mut finishing, &mut in_flight, &tx, result).expect("announced");
+        assert_eq!(result.final_path, Some(landed));
+        assert_eq!(in_flight, 0);
+        assert!(finishing.is_empty());
     }
 }
 

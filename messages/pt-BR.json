@@ -4868,6 +4868,7 @@
   "shortcuts_transfers_pause_resume": "Pausar os downloads selecionados, ou retomá-los se nenhum estiver ativo",
   "tray_cancel_exit": "Cancelar saída",
   "tray_cancel_sleep": "Cancelar suspensão",
+  "session_end_saving": "Salvando seus downloads e configurações",
   "transfers_ctx_queue_front": "Mover para o início da fila",
   "transfers_ctx_queue_back": "Mover para o fim da fila",
   "transfers_ctx_queue_hint": "Os downloads continuam começando primeiro pela prioridade. Isto muda a ordem entre os de mesma prioridade.",

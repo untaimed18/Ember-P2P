@@ -1173,7 +1173,8 @@ async fn preserve_failed_partial(
 ///
 /// Returns whether every folder was swept to the end: not when one could not
 /// be reached or read, was given up on, or held an orphan that could be
-/// neither removed nor set aside.
+/// neither removed nor set aside, nor when the database could not say which
+/// downloads own their part files, which sweeps nothing.
 pub async fn sweep_orphan_part_files(
     download_roots: &[String],
     known_ids: &std::collections::HashSet<String>,
@@ -1184,16 +1185,15 @@ pub async fn sweep_orphan_part_files(
     // Read once, up front, instead of querying per file. This runs inline on
     // the network task's startup gate, so a Temp directory full of stale
     // partials used to mean thousands of blocking queries before the loop
-    // could accept its first connection. On failure the set is empty and the
-    // sweep falls back to `known_ids` alone, which is the conservative
-    // direction only in that it may leave an orphan behind for one more run —
-    // never that it deletes a partial a live download still owns, because
-    // those ids are in `known_ids`.
+    // could accept its first connection. On failure nothing is swept:
+    // `known_ids` lacks the downloads left out of the list (`queue_overflow`
+    // rows past the pending limit), whose partials only this set protects.
+    // The next startup sweeps instead.
     let owns_partial = match db.incomplete_downloads_owning_partials() {
         Ok(set) => set,
         Err(e) => {
-            tracing::warn!("Orphan sweep: could not read owned partials; skipping DB check ({e})");
-            std::collections::HashSet::new()
+            tracing::warn!("Orphan sweep: skipped, the downloads owning part files are unreadable ({e})");
+            return false;
         }
     };
     let owns_partial = &owns_partial;
@@ -5056,6 +5056,50 @@ mod ipc_lifecycle_tests {
         .await;
         assert!(part.exists());
         assert!(room_part.exists());
+        drop(db);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// One row that will not read is a download whose part file the sweep
+    /// cannot tell from an orphan, so it removes nothing at all.
+    #[tokio::test]
+    async fn the_startup_sweep_removes_nothing_when_the_downloads_are_unreadable() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let (folders, base) = approved_old_and_new_folders("unreadable-rows");
+        let db = test_db(&base);
+        rusqlite::Connection::open(base.join("data").join("ember.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO transfers (
+                    id, file_name, file_hash, peer_id, peer_name, direction, status,
+                    progress, speed, total_size, transferred, started_at, priority, category
+                 ) VALUES (x'FF', 'a.bin', ?1, '', '', 'download', 'paused', 0, 0, 10, 0, 1, 'normal', '')",
+                [&"11".repeat(16)],
+            )
+            .unwrap();
+        assert!(db.incomplete_downloads_owning_partials().is_err());
+
+        let part = folders
+            .current
+            .join("Temp")
+            .join(format!("{}.part", uuid::Uuid::new_v4()));
+        std::fs::write(&part, b"progress").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        for disposal in [
+            super::OrphanDisposal::Delete,
+            super::OrphanDisposal::SetAside { since: chrono::Utc::now().timestamp() },
+        ] {
+            let complete = super::sweep_orphan_part_files(
+                &folders.roots(),
+                &Default::default(),
+                &db,
+                later,
+                disposal,
+            )
+            .await;
+            assert!(!complete);
+            assert!(part.exists());
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(base);
     }

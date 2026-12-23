@@ -212,6 +212,12 @@ pub struct AppState {
     /// on a network share, until the layout takes it to tell the user. The
     /// config already names the replacement, so this is the only trace.
     pub pending_restore_download_folder_notice: Arc<parking_lot::Mutex<Option<String>>>,
+    /// What stopped the network, or rate-limited transfers, until a restart.
+    /// Kept because a failure at startup is emitted before the webview is
+    /// listening, and never taken: it stays true for the whole session, so a
+    /// reloaded page has to hear of it again. Written by
+    /// [`report_network_fatal`].
+    pub network_fatal_errors: Arc<parking_lot::Mutex<Vec<String>>>,
     /// Mirror of `config.settings.close_to_tray_behavior` behind a synchronous
     /// `parking_lot::RwLock` so the `WindowEvent::CloseRequested` handler can
     /// read it from the main UI thread without blocking on the async tokio
@@ -248,6 +254,26 @@ pub struct AppState {
     /// ([`crate::bandwidth::quota`]). Advanced and saved by the background
     /// monitor, read by every resolution of the upload limit.
     pub upload_quota: Arc<parking_lot::Mutex<crate::bandwidth::quota::UploadQuota>>,
+}
+
+/// Tell the UI that the network, or rate-limited transfers, stopped until a
+/// restart. Kept before it is emitted, so a page that starts listening just
+/// after the event finds it in [`get_network_fatal_errors`].
+pub fn report_network_fatal(app: &crate::host::AppHandle, message: String) {
+    use crate::host::{Emitter, Manager};
+    if let Some(state) = app.try_state::<AppState>() {
+        state.network_fatal_errors.lock().push(message.clone());
+    }
+    let _ = app.emit("network-fatal-error", message);
+}
+
+/// The fatal network errors of this session, for a page that was not listening
+/// when they were emitted.
+#[ember_macros::command]
+pub fn get_network_fatal_errors(
+    state: crate::host::State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    Ok(state.network_fatal_errors.lock().clone())
 }
 
 impl AppState {
