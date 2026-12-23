@@ -169,6 +169,14 @@ impl TransferControl {
         true
     }
 
+    /// The move [`Self::begin_finishing`] began has failed and is over, with
+    /// the `.part` where it was: the user's stops act on the row again. Only
+    /// for the worker that began it, once nothing is moving any more.
+    pub fn finishing_failed(&self) {
+        let _gate = self.finish_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.finishing.store(false, Ordering::Release);
+    }
+
     /// Whether the finish has begun (see [`Self::begin_finishing`]).
     pub fn is_finishing(&self) -> bool {
         self.finishing.load(Ordering::Acquire)
@@ -3047,6 +3055,15 @@ mod tests {
             "a stop after the move began is refused"
         );
         assert!(!finishing.is_cancelled() && !finishing.is_paused(), "and changed nothing");
+
+        finishing.finishing_failed();
+        assert!(!finishing.is_finishing());
+        assert!(
+            finishing.stop_unless_finishing(|control| control.discard()),
+            "a stop after the move failed goes through"
+        );
+        assert!(finishing.is_cancelled());
+        assert!(!finishing.begin_finishing(), "and no move begins after it");
     }
 
     /// A rename lands before completion reads the name or is refused — never

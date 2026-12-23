@@ -5167,6 +5167,269 @@ pub(super) struct RetainedEpochRenewal {
     records: Vec<([u8; 32], ember::dht::publish::SignedRecord)>,
 }
 
+/// One key record of a [`EpochHandout`] still to start.
+#[derive(Debug, Clone)]
+struct EpochHandoutRecord {
+    /// The member it is sealed to, looked up in the ban list before it goes.
+    member: [u8; 32],
+    record: ember::dht::publish::SignedRecord,
+    /// A member is waiting on it (a rotation, an unban's re-seal), rather
+    /// than it renewing a key members already hold.
+    urgent: bool,
+}
+
+/// The key records of a private room's current epoch still to start, a few at
+/// a time as the publish table has room ([`drain_channel_epoch_handouts`]).
+///
+/// The table holds 128 publishes and a room 256 members, so a large room's
+/// rotation never fitted at once: what did not fit was dropped, and those
+/// members could neither read nor send until the owner's next pass, hours on.
+///
+/// Held in memory alone. After a restart nothing is noted as re-sealed, so the
+/// owner's first pass seals and queues the current epoch again for everyone.
+pub(super) struct EpochHandout {
+    epoch: i64,
+    queued_at: i64,
+    /// It holds the owner pass's re-seal of the whole room, which counts as
+    /// the epoch's renewal once every record has started.
+    renewal: bool,
+    records: VecDeque<EpochHandoutRecord>,
+}
+
+impl EpochHandout {
+    /// `held`, what is still queued for a room, with `records` of `epoch`
+    /// added. A newer epoch replaces an older one's whole, and an older one's
+    /// records are not taken once a newer one is queued. Within one epoch a
+    /// member's new records replace theirs still queued, and `urgent` ones go
+    /// ahead of the rest.
+    fn queued(
+        held: Option<Self>,
+        epoch: i64,
+        records: Vec<([u8; 32], ember::dht::publish::SignedRecord)>,
+        urgent: bool,
+        now: i64,
+    ) -> Self {
+        let mut handout = match held {
+            Some(held) if held.epoch > epoch => return held,
+            Some(held) if held.epoch == epoch => held,
+            _ => Self { epoch, queued_at: now, renewal: false, records: VecDeque::new() },
+        };
+        let members: HashSet<[u8; 32]> = records.iter().map(|(member, _)| *member).collect();
+        handout.records.retain(|held| !members.contains(&held.member));
+        let added = records
+            .into_iter()
+            .map(|(member, record)| EpochHandoutRecord { member, record, urgent });
+        if urgent {
+            for record in added.rev() {
+                handout.records.push_front(record);
+            }
+        } else {
+            handout.records.extend(added);
+            handout.renewal = true;
+        }
+        handout.queued_at = now;
+        handout
+    }
+
+    /// The next records to start with `slots` free, those of `banned` members
+    /// dropped first.
+    fn take(&mut self, slots: usize, banned: &HashSet<[u8; 32]>) -> Vec<EpochHandoutRecord> {
+        self.records.retain(|held| !banned.contains(&held.member));
+        self.records.drain(..slots.min(self.records.len())).collect()
+    }
+}
+
+/// What to do with a room's queued key records now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpochHandoutStep {
+    Send,
+    /// A rotation is being committed or taken back: look again after it.
+    Hold,
+    /// Not ours to hand out, superseded, taken back, or too old.
+    Discard,
+}
+
+/// [`EpochHandoutStep`] for records of `epoch` queued `age` seconds ago, for a
+/// room that is still ours and private (`ours`), holds the key of `held` and
+/// has announced `newest`. Never an epoch a newer rotation has superseded: a
+/// member it left out would be handed a key by a record sealed before it.
+fn epoch_handout_step(ours: bool, rotating: bool, epoch: i64, held: i64, newest: i64, age: i64) -> EpochHandoutStep {
+    if !ours || !(0..ember::channel::MODERATION_REPUBLISH_SECS).contains(&age) {
+        return EpochHandoutStep::Discard;
+    }
+    if rotating {
+        return EpochHandoutStep::Hold;
+    }
+    if held == epoch && newest <= epoch {
+        EpochHandoutStep::Send
+    } else {
+        EpochHandoutStep::Discard
+    }
+}
+
+/// Queue key records members are waiting on, ahead of any renewal of the same
+/// epoch ([`EpochHandout`]).
+pub(super) fn queue_urgent_epoch_records(
+    state: &mut NetworkState,
+    channel_id: [u8; 16],
+    epoch: i64,
+    records: Vec<([u8; 32], ember::dht::publish::SignedRecord)>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let held = state.channel_epoch_handouts.remove(&channel_id);
+    let handout = EpochHandout::queued(held, epoch, records, true, chrono::Utc::now().timestamp());
+    state.channel_epoch_handouts.insert(channel_id, handout);
+}
+
+/// Start as many queued key records as the publish table has room for beside
+/// [`RETAINED_EPOCH_SLOT_MARGIN`], rotations before renewals. Run when a
+/// rotation is handed over and on every maintenance tick, so what does not fit
+/// goes out within minutes.
+pub(super) async fn drain_channel_epoch_handouts(socket: &UdpSocket, state: &mut NetworkState, db: &Arc<Database>) {
+    if state.channel_epoch_handouts.is_empty() || db.chat_locked() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let our_pk = state.local_ed25519_pubkey;
+    let mut handouts: Vec<_> = std::mem::take(&mut state.channel_epoch_handouts).into_iter().collect();
+    handouts.sort_by_key(|(_, handout)| (handout.renewal, handout.queued_at));
+    for (channel_id, mut handout) in handouts {
+        let channel_id_hex = hex::encode(channel_id);
+        // Held, not sent unchecked, while the room or its ban list cannot be
+        // read.
+        let (Ok(ch), Ok(banned)) = (db.get_channel_lite(&channel_id_hex), db.list_banned_channel_pubkeys(&channel_id_hex))
+        else {
+            state.channel_epoch_handouts.insert(channel_id, handout);
+            continue;
+        };
+        let ours = ch.as_ref().is_some_and(|ch| {
+            ch.is_owner
+                && ch.visibility == ember::channel::CHANNEL_KIND_PRIVATE
+                && !ch.deleted
+                && ch.successor_id.is_empty()
+        });
+        let (held, newest) = ch.as_ref().map_or((0, 0), |ch| (ch.key_epoch, ch.key_epoch.max(ch.key_epoch_wanted)));
+        let age = now.saturating_sub(handout.queued_at);
+        match epoch_handout_step(ours, room_rotating(&channel_id_hex), handout.epoch, held, newest, age) {
+            EpochHandoutStep::Send => {}
+            EpochHandoutStep::Hold => {
+                state.channel_epoch_handouts.insert(channel_id, handout);
+                continue;
+            }
+            EpochHandoutStep::Discard => {
+                debug!(
+                    "Ember channel {channel_id_hex}: dropped {} unsent key record(s) of epoch {}",
+                    handout.records.len(),
+                    handout.epoch
+                );
+                continue;
+            }
+        }
+        let banned: HashSet<[u8; 32]> = banned.into_iter().filter(|pk| *pk != our_pk).collect();
+        let slots = ember::dht::publish::MAX_ACTIVE_PUBLISHES
+            .saturating_sub(state.ember_publish.active_count())
+            .saturating_sub(RETAINED_EPOCH_SLOT_MARGIN);
+        for queued in handout.take(slots, &banned) {
+            let started = if queued.urgent {
+                start_own_channel_publish(state, queued.record.clone())
+            } else {
+                start_own_channel_renewal(state, queued.record.clone())
+            };
+            match started {
+                Some(publish_id) => drive_ember_publish(socket, state, publish_id).await,
+                None => handout.records.push_back(queued),
+            }
+        }
+        if !handout.records.is_empty() {
+            state.channel_epoch_handouts.insert(channel_id, handout);
+            continue;
+        }
+        if handout.renewal {
+            state.channel_epoch_resealed.insert(channel_id, (handout.epoch, now));
+            if let Err(e) = db.note_channel_epoch_renewed(&channel_id_hex, handout.epoch, now) {
+                debug!("Ember channel {channel_id_hex}: could not note its epoch renewed: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod epoch_handout_tests {
+    use super::*;
+
+    fn records(members: std::ops::Range<u16>) -> Vec<([u8; 32], ember::dht::publish::SignedRecord)> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        members
+            .map(|n| {
+                let mut member = [0u8; 32];
+                member[..2].copy_from_slice(&n.to_le_bytes());
+                (member, ember::dht::publish::SignedRecord::keyword("k", [1; 16], [2; 32], 3, "f", &key))
+            })
+            .collect()
+    }
+
+    fn members(taken: &[EpochHandoutRecord]) -> Vec<[u8; 32]> {
+        taken.iter().map(|held| held.member).collect()
+    }
+
+    /// A room past the publish table's size is handed its key over a few
+    /// passes, each member once, less one banned meanwhile.
+    #[test]
+    fn a_large_rooms_records_all_go_out_as_slots_free() {
+        let all = records(0..255);
+        let mut handout = EpochHandout::queued(None, 4, all.clone(), true, 100);
+        let none = HashSet::new();
+        assert!(handout.take(0, &none).is_empty());
+        assert_eq!(handout.records.len(), 255, "a full table loses none of them");
+        let mut sent = members(&handout.take(112, &none));
+        let banned = HashSet::from([all[200].0]);
+        while !handout.records.is_empty() {
+            sent.extend(members(&handout.take(112, &banned)));
+        }
+        let expected: Vec<[u8; 32]> = all.iter().map(|(member, _)| *member).filter(|m| !banned.contains(m)).collect();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn a_newer_epoch_replaces_an_older_ones_records_and_never_the_reverse() {
+        let older = EpochHandout::queued(None, 4, records(0..9), false, 100);
+        let newer = EpochHandout::queued(Some(older), 5, records(0..3), true, 200);
+        assert_eq!((newer.epoch, newer.records.len(), newer.renewal), (5, 3, false));
+        let kept = EpochHandout::queued(Some(newer), 4, records(0..9), false, 300);
+        assert_eq!((kept.epoch, kept.records.len(), kept.renewal), (5, 3, false));
+    }
+
+    /// An unban's re-seal joins a renewal under way at its front, and a
+    /// member is never queued twice.
+    #[test]
+    fn an_urgent_record_goes_first_and_replaces_the_members_own() {
+        let renewal = EpochHandout::queued(None, 4, records(0..5), false, 100);
+        let waiting = records(3..4);
+        let mut handout = EpochHandout::queued(Some(renewal), 4, waiting.clone(), true, 200);
+        assert_eq!(handout.records.len(), 5);
+        assert!(handout.renewal, "still the room's renewal");
+        let first = handout.take(1, &HashSet::new());
+        assert_eq!(members(&first), vec![waiting[0].0]);
+        assert!(first[0].urgent);
+    }
+
+    #[test]
+    fn only_the_rooms_current_epoch_is_handed_out() {
+        use EpochHandoutStep::{Discard, Hold, Send};
+        assert_eq!(epoch_handout_step(true, false, 4, 4, 4, 60), Send);
+        assert_eq!(epoch_handout_step(true, false, 4, 5, 5, 60), Discard, "rotated past");
+        assert_eq!(epoch_handout_step(true, false, 4, 4, 5, 60), Discard, "another device rotated past it");
+        assert_eq!(epoch_handout_step(true, false, 4, 3, 3, 60), Discard, "the rotation was taken back");
+        assert_eq!(epoch_handout_step(true, true, 4, 5, 5, 60), Hold, "that rotation may yet be taken back");
+        assert_eq!(epoch_handout_step(false, false, 4, 4, 4, 60), Discard, "no longer ours");
+        let stale = ember::channel::MODERATION_REPUBLISH_SECS;
+        assert_eq!(epoch_handout_step(true, false, 4, 4, 4, stale), Discard, "the owner pass seals afresh");
+        assert_eq!(epoch_handout_step(true, false, 4, 4, 4, -1), Discard, "the clock was set back");
+    }
+}
+
 /// Of a room's epochs with when each was last renewed (`None` for never on
 /// record), the older one to renew now: due a week after its last renewal,
 /// longest unrenewed first, and of those never on record the oldest, which was
@@ -5184,7 +5447,7 @@ fn retained_epoch_to_renew(renewals: &[(i64, Option<i64>)], current: i64, now: i
 /// the same way as the current epoch's to every unbanned member and to us.
 ///
 /// One epoch at a time across all our rooms, the longest unrenewed first, its
-/// records sealed together, in an order drawn afresh ([`seal_epoch_records`]),
+/// records sealed together, in an order drawn afresh ([`seal_epoch_records_to`]),
 /// and started as the publish table has room beside
 /// [`RETAINED_EPOCH_SLOT_MARGIN`]: a large room's epoch can hold more records
 /// than the table, and starting them all at once, beside the current epoch's,
@@ -5894,27 +6157,24 @@ pub(super) async fn maybe_publish_owned_channel_records(
             // cheap: republishing an epoch a member already holds is a no-op.
             // Once per republish interval, or when the epoch has moved: a pass
             // brought forward to retry a rotation or a snapshot that stored
-            // nowhere has no new key to hand out. Noted when every record
-            // started, so the epoch's weeks as an older one count from here
+            // nowhere has no new key to hand out. Queued, and started below as
+            // the publish table has room; noted when every record has started,
+            // so the epoch's weeks as an older one count from there
             // ([`RETAINED_EPOCH_RENEW_SECS`]).
             let reseal_due = state.channel_epoch_resealed.get(&channel_id).is_none_or(|(epoch, at)| {
                 *epoch != ch.key_epoch
                     || ember::channel::schedule_due(*at, now, ember::channel::MODERATION_REPUBLISH_SECS)
             });
-            if private && ch.key_epoch > 0 && reseal_due {
-                let (started, total) =
-                    republish_channel_key_epoch(socket, state, db, &ch, &ident, identity, our_pk).await;
-                // One the publish table could not take whole goes again on
-                // the next pass, however soon.
-                if total > 0 && started == total {
-                    state.channel_epoch_resealed.insert(channel_id, (ch.key_epoch, now));
-                    if let Err(e) = db.note_channel_epoch_renewed(&ch.channel_id, ch.key_epoch, now) {
-                        debug!("Ember channel {}: could not note its epoch renewed: {e}", ch.channel_id);
-                    }
-                }
+            let resealing = state
+                .channel_epoch_handouts
+                .get(&channel_id)
+                .is_some_and(|handout| handout.renewal && handout.epoch == ch.key_epoch);
+            if private && ch.key_epoch > 0 && reseal_due && !resealing {
+                queue_channel_key_epoch(state, db, &ch, channel_id, &ident, identity, our_pk).await;
             }
         }
     }
+    drain_channel_epoch_handouts(socket, state, db).await;
 }
 
 /// The key for a room this identity is about to own: created, handed over to
@@ -6341,6 +6601,7 @@ pub(super) fn forget_channel_state(
         state.channel_settings_published.remove(channel_id);
         state.channel_return_held_since.remove(channel_id);
         state.channel_epoch_resealed.remove(channel_id);
+        state.channel_epoch_handouts.remove(channel_id);
         state.channel_republish_read_asked.remove(channel_id);
         state.channel_republish_deferred.remove(channel_id);
         state.channel_handoff_publishes.remove(channel_id);
@@ -6944,7 +7205,7 @@ pub(super) fn rotate_owned_channel_key(
 }
 
 /// Re-seal the room's current content key to every member still entitled to it,
-/// and to ourselves ([`seal_epoch_records`]).
+/// and to ourselves ([`seal_epoch_records_to`]).
 ///
 /// Skips banned members, exactly as the rotation did. Reads the `banned` flag
 /// from the database, which is safe here because any ban that triggered a
@@ -6973,17 +7234,17 @@ pub(super) fn rotate_owned_channel_key(
 /// key and chooses to vouch for someone: they could as easily hand that
 /// someone the key.
 ///
-/// Returns how many of its records started, of how many. The older epochs the
-/// room keeps are renewed apart ([`maybe_renew_retained_channel_epochs`]).
-pub(super) async fn republish_channel_key_epoch(
-    socket: &UdpSocket,
+/// Queued rather than started ([`EpochHandout`]). The older epochs the room
+/// keeps are renewed apart ([`maybe_renew_retained_channel_epochs`]).
+async fn queue_channel_key_epoch(
     state: &mut NetworkState,
     db: &Arc<Database>,
     ch: &crate::storage::database::StoredChannel,
+    channel_id: [u8; 16],
     ident: &ember::channel::ChannelIdentity,
     identity: &crate::storage::identity::NodeIdentity,
     our_pk: [u8; 32],
-) -> (usize, usize) {
+) {
     let records = {
         let db = db.clone();
         let channel_id_hex = ch.channel_id.clone();
@@ -6991,26 +7252,21 @@ pub(super) async fn republish_channel_key_epoch(
         let ident = ident.clone();
         let our_seed = zeroize::Zeroizing::new(identity.ed25519_secret_key);
         tokio::task::spawn_blocking(move || {
-            seal_epoch_records(&db, &channel_id_hex, current, &ident, &our_seed, our_pk)
+            seal_epoch_records_to(&db, &channel_id_hex, current, &ident, &our_seed, our_pk)
         })
         .await
         .unwrap_or_default()
     };
-    let total = records.len();
-    let mut started = 0;
-    for record in records {
-        if let Some(publish_id) = start_own_channel_renewal(state, record) {
-            drive_ember_publish(socket, state, publish_id).await;
-            started += 1;
-        }
+    if records.is_empty() {
+        return;
     }
-    (started, total)
+    let held = state.channel_epoch_handouts.remove(&channel_id);
+    let handout = EpochHandout::queued(held, ch.key_epoch, records, false, chrono::Utc::now().timestamp());
+    state.channel_epoch_handouts.insert(channel_id, handout);
 }
 
-/// The records [`republish_channel_key_epoch`] publishes for one epoch: every
-/// form of the room's `epoch` key sealed to us and to each unbanned member.
-/// Empty when that key is not held. Blocking: it reads the key and the roster,
-/// and runs a DH and a seal per member.
+/// [`seal_epoch_records_to`]'s records alone.
+#[cfg(test)]
 fn seal_epoch_records(
     db: &Database,
     channel_id_hex: &str,
@@ -7025,7 +7281,10 @@ fn seal_epoch_records(
         .collect()
 }
 
-/// [`seal_epoch_records`], each record with the member it is sealed to.
+/// The records that publish one epoch: every form of the room's `epoch` key
+/// sealed to us and to each unbanned member, each with the member it is sealed
+/// to. Empty when that key is not held. Blocking: it reads the key and the
+/// roster, and runs a DH and a seal per member.
 fn seal_epoch_records_to(
     db: &Database,
     channel_id_hex: &str,

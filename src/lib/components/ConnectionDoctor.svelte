@@ -18,6 +18,7 @@
   const { toast, toastError } = toastsFor('network');
   import { copyToClipboard } from '$lib/utils';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+  import { maskAddress } from '$lib/components/addressMask';
   import { portal } from '$lib/actions/portal';
   import * as m from '$lib/paraglide/messages';
 
@@ -217,10 +218,7 @@
    *  pasting into a support thread. */
   function address(value: string): string {
     if (!value) return '-';
-    if (includeAddresses) return value;
-    // IPv6: the first three groups name a provider's /48, never one home.
-    if (value.includes(':')) return `${value.split(':').slice(0, 3).join(':')}:x`;
-    return value.replace(/\d+$/, 'x');
+    return includeAddresses ? value : maskAddress(value);
   }
 
   function reportText(r: ConnectionReport): string {

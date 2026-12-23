@@ -1340,122 +1340,92 @@ pub(in crate::network) async fn on_search_poll_tick(
 
             let total_found = sources.len() + callback_sources.len() + effective_lowid;
 
-            if let Some(pending) = state.pending_downloads.remove(&transfer_id) {
+            if state.pending_downloads.contains_key(&transfer_id) {
                 if sources.is_empty() && callback_sources.is_empty() && effective_lowid == 0 {
                     info!("No sources found yet for {transfer_id}, will retry later");
-                    insert_pending_download_bounded(&mut state.pending_downloads, transfer_id, pending);
-                } else if sources.is_empty() {
-                    // Only callback/LowID sources — keep pending; callbacks
-                    // will arrive via kad_callback_rx or server poll.
-                    let indirect_count = callback_sources.len() + effective_lowid + type6_count;
-                    info!(
-                        "Only indirect sources for {transfer_id}: {} callback, {} lowid, {} type6 — waiting for callbacks",
-                        callback_sources.len(), effective_lowid, type6_count
-                    );
-                    {
+                } else {
+                    // On the download's own list whether or not it may start
+                    // now, so a queued or paused one has them when it does.
+                    for ds in &direct_sources {
+                        if state.dead_sources.is_dead_source_for_file(
+                            &search_file_hash,
+                            u32::from(ds.ip),
+                            ds.tcp_port,
+                        ) || !is_source_admissible(state, ds.ip, ds.tcp_port, None)
+                        {
+                            continue;
+                        }
+                        let max_sources = state.max_sources_per_file;
+                        let added = state
+                            .per_file_sources
+                            .entry(transfer_id.clone())
+                            .or_insert_with(|| {
+                                ed2k::sources::PerFileSourceList::new(search_file_hash, max_sources)
+                            })
+                            .add_source_full(ds.ip, ds.tcp_port, ds.udp_port);
+                        if added {
+                            state.ember_payload_dirty = true;
+                        }
+                    }
+                    // Started the way every other source starts one, so pause
+                    // and Max concurrent downloads hold here too. Starting it
+                    // by hand ran queued downloads past the cap, and gave one
+                    // added paused a worker that quit at once and left the row
+                    // Active, to be promoted later as if nobody had paused it.
+                    // When it may not start, or every source found is dead or
+                    // refused, the row and its status stay as they were.
+                    let started = !sources.is_empty()
+                        && try_start_pending_download_from_known_sources(
+                            state,
+                            &transfer_id,
+                            transfer_manager,
+                            source_manager,
+                            credit_manager,
+                            bandwidth_limiter,
+                            dl_event_tx,
+                            app_handle,
+                            settings,
+                            shared_ember_payload,
+                            ember_payload_generation,
+                            shared_banned_ips,
+                            geoip,
+                            friend_hashes,
+                            ember_hash,
+                            ed25519_pubkey,
+                            ed25519_secret_key,
+                            &stats_manager.sx_counters,
+                            &stats_manager.file_req_counters,
+                            &stats_manager.epx_counters,
+                        )
+                        .await;
+                    // Type-6 sources are asked over their own path, but to the
+                    // user each is a source for this file we are trying to
+                    // reach, so they count.
+                    let visible_total = u32::try_from(total_found + type6_count).unwrap_or(u32::MAX);
+                    let sm_known = {
+                        let sm = source_manager.read().await;
+                        sm.source_count(&search_file_hash) as u32
+                    };
+                    let source_count = visible_total.max(sm_known);
+                    if !started {
+                        info!(
+                            "KAD found {source_count} source(s) for {transfer_id} ({} direct, {} callback, {} lowid, {} type6); not started now",
+                            sources.len(), callback_sources.len(), effective_lowid, type6_count
+                        );
+                    }
+                    let (searching, counts) = {
                         let mut mgr = transfer_manager.write().await;
-                        mgr.update_source_total(&transfer_id, indirect_count as u32);
-                        // Skip rows when the peer IP is already
-                        // represented — either by an existing
-                        // placeholder from a prior search cycle
-                        // or by the real `(ip, ephemeral_port)`
-                        // row the callback arrived on. Without
-                        // the guard each ~45s search refresh
-                        // stomps the placeholder back to
-                        // `Connecting`, producing duplicate
-                        // rows for peers that are already
-                        // queued or transferring.
-                        for cb_src in &callback_sources {
-                            let ip_s = upload_server::kad_callback_display_key(
-                                cb_src.ip,
-                                cb_src.source_user_hash,
-                            );
-                            if mgr.has_source_detail_for_ip(&transfer_id, &ip_s) {
-                                continue;
-                            }
-                            mgr.update_source_detail(
-                                &transfer_id,
-                                crate::types::SourceInfo {
-                                    ip: ip_s.clone(),
-                                    port: cb_src.tcp_port,
-                                    status: crate::types::SourceStatus::WaitCallback,
-                                    queue_rank: None,
-                                    speed: 0,
-                                    transferred: 0,
-                                    // Empty, not "KAD Callback":
-                                    // we have not spoken to this
-                                    // peer yet, so we do not know
-                                    // what it runs. The two facts
-                                    // that string used to stand in
-                                    // for now have fields of their
-                                    // own.
-                                    client_software: String::new(),
-                                    peer_name: String::new(),
-                                    available_parts: None,
-                                    total_parts: None,
-                                    country_code: crate::geoip::lookup_country(geoip, std::net::IpAddr::V4(cb_src.ip)),
-                                    user_hash: cb_src.source_user_hash,
-                                    origin: Some(crate::types::SourceOrigin::Kad),
-                                    placeholder: true,
-                                    browsable: None,
-                                    friend_hash: None,
-                                },
-                            );
-                            // Fresh row → fresh timestamp, always.
-                            // Overwrites any stale entry left over
-                            // from a prior pause/resume cycle
-                            // where `source_details` was cleared
-                            // but we hadn't swept the timestamp
-                            // map yet.
-                            state.callback_row_pending_since.insert(
-                                (transfer_id.clone(), ip_s, cb_src.tcp_port),
-                                std::time::Instant::now(),
-                            );
-                        }
-                        for dc_src in &direct_callback_sources {
-                            let ip_s = dc_src.ip.to_string();
-                            if mgr.has_source_detail_for_ip(&transfer_id, &ip_s) {
-                                continue;
-                            }
-                            mgr.update_source_detail(
-                                &transfer_id,
-                                crate::types::SourceInfo {
-                                    ip: ip_s.clone(),
-                                    port: dc_src.tcp_port,
-                                    status: crate::types::SourceStatus::WaitCallback,
-                                    queue_rank: None,
-                                    speed: 0,
-                                    transferred: 0,
-                                    client_software: String::new(),
-                                    peer_name: String::new(),
-                                    available_parts: None,
-                                    total_parts: None,
-                                    country_code: crate::geoip::lookup_country(geoip, std::net::IpAddr::V4(dc_src.ip)),
-                                    user_hash: dc_src.source_user_hash,
-                                    origin: Some(crate::types::SourceOrigin::Kad),
-                                    placeholder: true,
-                                    browsable: None,
-                                    friend_hash: None,
-                                },
-                            );
-                            state.callback_row_pending_since.insert(
-                                (transfer_id.clone(), ip_s, dc_src.tcp_port),
-                                std::time::Instant::now(),
-                            );
-                        }
-                        for ls in &lowid_sources {
-                            if state.server_connected {
-                                let server_ip = lowid_server_ip(ls);
-                                let ip_str = server_ip.to_string();
-                                if mgr.has_source_detail_for_ip(&transfer_id, &ip_str) {
-                                    continue;
-                                }
+                        mgr.update_source_total(&transfer_id, source_count);
+                        if started {
+                            for (ip_s, port) in &sources {
+                                let cc = ip_s.parse::<std::net::IpAddr>().ok()
+                                    .and_then(|ip| crate::geoip::lookup_country(geoip, ip));
                                 mgr.update_source_detail(
                                     &transfer_id,
                                     crate::types::SourceInfo {
-                                        ip: ip_str.clone(),
-                                        port: ls.ed2k_server_port,
-                                        status: crate::types::SourceStatus::WaitCallback,
+                                        ip: ip_s.clone(),
+                                        port: *port,
+                                        status: crate::types::SourceStatus::Connecting,
                                         queue_rank: None,
                                         speed: 0,
                                         transferred: 0,
@@ -1463,445 +1433,91 @@ pub(in crate::network) async fn on_search_poll_tick(
                                         peer_name: String::new(),
                                         available_parts: None,
                                         total_parts: None,
-                                        country_code: crate::geoip::lookup_country(geoip, std::net::IpAddr::V4(server_ip)),
-                                        user_hash: ls.source_user_hash,
-                                        // A LowID peer only reachable
-                                        // because a server will relay
-                                        // our callback to it.
-                                        origin: Some(crate::types::SourceOrigin::Server),
-                                        placeholder: true,
+                                        country_code: cc,
+                                        user_hash: None,
+                                        // `sources` here is the KAD
+                                        // search's own answer list.
+                                        origin: Some(crate::types::SourceOrigin::Kad),
+                                        placeholder: false,
                                         browsable: None,
                                         friend_hash: None,
                                     },
                                 );
-                                state.callback_row_pending_since.insert(
-                                    (transfer_id.clone(), ip_str, ls.ed2k_server_port),
-                                    std::time::Instant::now(),
-                                );
                             }
                         }
-                    }
-                    let _ = app_handle.emit("transfer-status", serde_json::json!({
-                        "id": &transfer_id,
-                        "status": "searching",
-                        "sources": indirect_count,
-                    }));
-                    insert_pending_download_bounded(&mut state.pending_downloads, transfer_id, pending);
-                } else {
-                    let hash_bytes = match hex::decode(&pending.file_hash) {
-                        Ok(b) if b.len() == 16 => {
-                            let mut arr = [0u8; 16];
-                            arr.copy_from_slice(&b);
-                            arr
-                        }
-                        _ => {
-                            error!("Bad hash in pending download, re-queuing for retry");
-                            insert_pending_download_bounded(&mut state.pending_downloads, transfer_id, pending);
-                            continue;
-                        }
-                    };
-
-                    let sm_known = {
-                        let sm = source_manager.read().await;
-                        sm.source_count(&hash_bytes) as u32
-                    };
-                    // Include type-6 (direct-callback) in the
-                    // visible-sources count. `total_found`
-                    // is derived from
-                    // `sources.len() + callback_sources.len()
-                    //  + effective_lowid`, which deliberately
-                    // omits type-6 because direct-callback is
-                    // handled via a separate code path. But
-                    // from the user's perspective a type-6
-                    // source is "a source for this file that
-                    // we're trying to reach" and must show
-                    // up in the transfer's source count —
-                    // otherwise sessions with several type-6
-                    // peers display a source count
-                    // significantly lower than eMule's for
-                    // the same file.
-                    let visible_total = (total_found as u32).saturating_add(type6_count as u32);
-                    let source_count = visible_total.max(sm_known);
-                    // Release this transfer-manager write guard before the
-                    // source_manager locks and the `live_sources.is_empty()`
-                    // branch below: that branch re-acquires
-                    // `transfer_manager.write()`, which is not reentrant, so
-                    // holding the guard across it deadlocks the network task.
-                    {
-                        let mut mgr = transfer_manager.write().await;
-                        mgr.update_status(&transfer_id, TransferStatus::Active);
-                        mgr.update_sources(&transfer_id, source_count, 0, 0);
-                        for (ip_s, port) in &sources {
-                            let cc = ip_s.parse::<std::net::IpAddr>().ok()
-                                .and_then(|ip| crate::geoip::lookup_country(geoip, ip));
-                            mgr.update_source_detail(
-                                &transfer_id,
-                                crate::types::SourceInfo {
-                                    ip: ip_s.clone(),
-                                    port: *port,
-                                    status: crate::types::SourceStatus::Connecting,
-                                    queue_rank: None,
-                                    speed: 0,
-                                    transferred: 0,
-                                    client_software: String::new(),
-                                    peer_name: String::new(),
-                                    available_parts: None,
-                                    total_parts: None,
-                                    country_code: cc,
-                                    user_hash: None,
-                                    // `sources` here is the KAD
-                                    // search's own answer list.
-                                    origin: Some(crate::types::SourceOrigin::Kad),
-                                    placeholder: false,
-                                    browsable: None,
-                                    friend_hash: None,
-                                },
-                            );
-                        }
-                        // Also populate the per-source detail
-                        // rows for callback and type-6
-                        // (direct-callback) sources. These
-                        // are REAL sources we're actively
-                        // trying to reach — the CallbackReq
-                        // has already been sent to each
-                        // buddy (see `callback_sources` loop
-                        // earlier in this function) and
-                        // DIRECTCALLBACKREQ to each type-6
-                        // peer — so they belong in the
-                        // transfer's source table just as
-                        // much as HighID direct sources.
-                        // The previously-existing code only
-                        // registered these rows in the
-                        // "indirect-only" branch (when
-                        // `sources.is_empty()`); the same
-                        // sources being ALSO present as
-                        // direct candidates caused the
-                        // branch above to be taken, which
-                        // silently dropped the callback /
-                        // type-6 rows from the UI. Status
-                        // starts as `Connecting` for both
-                        // — the callback branch transitions
-                        // to `Queued` / `Transferring` once
-                        // the buddy relays and the LowID
-                        // peer connects back to us; the
-                        // type-6 branch transitions on the
-                        // UDP punch-response.
-                        // Skip callback/type-6 placeholders when
-                        // the peer IP is already represented.
-                        // See the parallel block in the
-                        // "only indirect sources" branch for
-                        // the full rationale — essentially
-                        // the real callback connection lands
-                        // on an ephemeral port that doesn't
-                        // match the listed listening port,
-                        // so a refreshed placeholder would
-                        // duplicate-row the same peer.
+                        // The peers that have to connect to us: each has been
+                        // asked to above, and its row says we wait for it.
                         for cb_src in &callback_sources {
-                            let ip_s = upload_server::kad_callback_display_key(
-                                cb_src.ip,
-                                cb_src.source_user_hash,
-                            );
-                            if mgr.has_source_detail_for_ip(&transfer_id, &ip_s) {
-                                continue;
-                            }
-                            let cc = crate::geoip::lookup_country(
-                                geoip, std::net::IpAddr::V4(cb_src.ip),
-                            );
-                            mgr.update_source_detail(
+                            note_waiting_source(
+                                &mut mgr,
+                                &mut state.callback_row_pending_since,
+                                geoip,
                                 &transfer_id,
-                                crate::types::SourceInfo {
-                                    ip: ip_s.clone(),
-                                    port: cb_src.tcp_port,
-                                    status: crate::types::SourceStatus::WaitCallback,
-                                    queue_rank: None,
-                                    speed: 0,
-                                    transferred: 0,
-                                    client_software: String::new(),
-                                    peer_name: String::new(),
-                                    available_parts: None,
-                                    total_parts: None,
-                                    country_code: cc,
-                                    user_hash: cb_src.source_user_hash,
-                                    origin: Some(crate::types::SourceOrigin::Kad),
-                                    placeholder: true,
-                                    browsable: None,
-                                    friend_hash: None,
-                                },
-                            );
-                            // Fresh row → fresh timestamp, always.
-                            // Overwrites any stale entry left over
-                            // from a prior pause/resume cycle
-                            // where `source_details` was cleared
-                            // but we hadn't swept the timestamp
-                            // map yet.
-                            state.callback_row_pending_since.insert(
-                                (transfer_id.clone(), ip_s, cb_src.tcp_port),
-                                std::time::Instant::now(),
+                                upload_server::kad_callback_display_key(
+                                    cb_src.ip,
+                                    cb_src.source_user_hash,
+                                ),
+                                cb_src.ip,
+                                cb_src.tcp_port,
+                                cb_src.source_user_hash,
+                                crate::types::SourceOrigin::Kad,
                             );
                         }
                         for dc_src in &direct_callback_sources {
-                            let ip_s = dc_src.ip.to_string();
-                            if mgr.has_source_detail_for_ip(&transfer_id, &ip_s) {
-                                continue;
-                            }
-                            let cc = crate::geoip::lookup_country(
-                                geoip, std::net::IpAddr::V4(dc_src.ip),
-                            );
-                            mgr.update_source_detail(
+                            note_waiting_source(
+                                &mut mgr,
+                                &mut state.callback_row_pending_since,
+                                geoip,
                                 &transfer_id,
-                                crate::types::SourceInfo {
-                                    ip: ip_s.clone(),
-                                    port: dc_src.tcp_port,
-                                    status: crate::types::SourceStatus::WaitCallback,
-                                    queue_rank: None,
-                                    speed: 0,
-                                    transferred: 0,
-                                    client_software: String::new(),
-                                    peer_name: String::new(),
-                                    available_parts: None,
-                                    total_parts: None,
-                                    country_code: cc,
-                                    user_hash: dc_src.source_user_hash,
-                                    origin: Some(crate::types::SourceOrigin::Kad),
-                                    placeholder: true,
-                                    browsable: None,
-                                    friend_hash: None,
-                                },
-                            );
-                            state.callback_row_pending_since.insert(
-                                (transfer_id.clone(), ip_s, dc_src.tcp_port),
-                                std::time::Instant::now(),
+                                dc_src.ip.to_string(),
+                                dc_src.ip,
+                                dc_src.tcp_port,
+                                dc_src.source_user_hash,
+                                crate::types::SourceOrigin::Kad,
                             );
                         }
-                        // Parity with the indirect-only branch:
-                        // populate Server-Relay ("Low ID") placeholder
-                        // rows so mixed KAD results (direct HighID
-                        // + Type-2 LowID via connected server) show
-                        // ALL the peers we're pursuing, not just
-                        // the direct ones. Without this the user
-                        // sees e.g. "7 sources found" in the
-                        // summary but a shorter list in the detail
-                        // panel whenever a download has both
-                        // reachable-direct and Low-ID candidates —
-                        // same visual inconsistency that motivated
-                        // the callback placeholder rows in the
-                        // first place.
-                        for ls in &lowid_sources {
-                            if !state.server_connected {
-                                continue;
-                            }
-                            let server_ip = lowid_server_ip(ls);
-                            let ip_str = server_ip.to_string();
-                            if mgr.has_source_detail_for_ip(&transfer_id, &ip_str) {
-                                continue;
-                            }
-                            mgr.update_source_detail(
-                                &transfer_id,
-                                crate::types::SourceInfo {
-                                    ip: ip_str.clone(),
-                                    port: ls.ed2k_server_port,
-                                    status: crate::types::SourceStatus::WaitCallback,
-                                    queue_rank: None,
-                                    speed: 0,
-                                    transferred: 0,
-                                    client_software: String::new(),
-                                    peer_name: String::new(),
-                                    available_parts: None,
-                                    total_parts: None,
-                                    country_code: crate::geoip::lookup_country(
-                                        geoip, std::net::IpAddr::V4(server_ip),
-                                    ),
-                                    user_hash: ls.source_user_hash,
-                                    origin: Some(crate::types::SourceOrigin::Server),
-                                    placeholder: true,
-                                    browsable: None,
-                                    friend_hash: None,
-                                },
-                            );
-                            state.callback_row_pending_since.insert(
-                                (transfer_id.clone(), ip_str, ls.ed2k_server_port),
-                                std::time::Instant::now(),
-                            );
-                        }
-                    }
-                    let peer_desc = sources.iter()
-                        .map(|(ip, port)| format!("{ip}:{port}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = app_handle.emit("transfer-status", serde_json::json!({
-                        "id": transfer_id,
-                        "status": "active",
-                        "peer_id": peer_desc,
-                        "sources": source_count,
-                        "active_sources": 0,
-                        "queued_sources": 0,
-                    }));
-
-                    // Populate persistent per-file source list
-                    {
-                        let pfs = state.per_file_sources
-                            .entry(transfer_id.clone())
-                            .or_insert_with(|| ed2k::sources::PerFileSourceList::new(hash_bytes, state.max_sources_per_file));
-                        for (ip_s, port) in &sources {
-                            if let Ok(v4) = ip_s.parse::<Ipv4Addr>() {
-                                let udp_port = {
-                                    let sm = source_manager.read().await;
-                                    sm.get_udp_sources(&hash_bytes)
-                                        .into_iter()
-                                        .find(|(ip, tcp_port, _)| ip == &v4 && tcp_port == port)
-                                        .map(|(_, _, udp)| udp)
-                                        .unwrap_or(0)
-                                };
-                                if pfs.add_source_full(v4, *port, udp_port) {
-                                    state.ember_payload_dirty = true;
-                                }
-                            }
-                        }
-                    }
-
-                    {
-                        let live_sources: Vec<&(String, u16)> = sources
-                            .iter()
-                            .filter(|(ip, port)| {
-                                if let Ok(v4) = ip.parse::<Ipv4Addr>() {
-                                    !state.dead_sources.is_dead_source_for_file(&hash_bytes, u32::from(v4), *port)
-                                        && is_source_admissible(state, v4, *port, None)
-                                } else {
-                                    false
-                                }
-                            })
-                            .collect();
-                        if live_sources.is_empty() {
-                            debug!("All {} sources are dead for {transfer_id}, re-queuing", sources.len());
-                            // Revert the just-emitted Active transition:
-                            // we set status=Active + emitted the
-                            // `transfer-status` event up above in the
-                            // optimistic path, but now we've discovered
-                            // every candidate is on the dead-source
-                            // cooldown list so no worker is actually
-                            // going to start. Flip back to Searching
-                            // and re-emit so the UI lifecycle phase
-                            // (and the priority badge, health color,
-                            // context menu entries, etc.) reflects
-                            // reality instead of sitting at Active
-                            // with 0 peers until the next retry tick.
-                            {
-                                let mut mgr = transfer_manager.write().await;
-                                mgr.update_status(
+                        if state.server_connected {
+                            for ls in &lowid_sources {
+                                let server_ip = lowid_server_ip(ls);
+                                note_waiting_source(
+                                    &mut mgr,
+                                    &mut state.callback_row_pending_since,
+                                    geoip,
                                     &transfer_id,
-                                    TransferStatus::Searching,
+                                    server_ip.to_string(),
+                                    server_ip,
+                                    ls.ed2k_server_port,
+                                    ls.source_user_hash,
+                                    // Only reachable because a server will
+                                    // relay our callback to it.
+                                    crate::types::SourceOrigin::Server,
                                 );
                             }
-                            let _ = app_handle.emit(
-                                "transfer-status",
-                                serde_json::json!({
-                                    "id": &transfer_id,
-                                    "status": "searching",
-                                }),
-                            );
-                            insert_pending_download_bounded(&mut state.pending_downloads, transfer_id, pending);
-                            continue;
                         }
-                        info!(
-                            "Starting multi-source download {transfer_id} from {} sources ({} dead filtered)",
-                            live_sources.len(), sources.len() - live_sources.len()
+                        let searching = state
+                            .pending_downloads
+                            .get(&transfer_id)
+                            .is_some_and(|pd| pending_download_may_run(&mgr, pd));
+                        (searching, mgr.source_counts(&transfer_id))
+                    };
+                    // Not for a queued or paused row, which would then read as
+                    // searching while nothing is going to start it.
+                    if searching {
+                        let _ = app_handle.emit("transfer-status", serde_json::json!({
+                            "id": &transfer_id,
+                            "status": "searching",
+                            "sources": source_count,
+                        }));
+                    } else if let Some((sources, active_sources, queued_sources)) = counts {
+                        let _ = app_handle.emit(
+                            "transfer-sources",
+                            &crate::types::TransferSourcesPayload {
+                                id: &transfer_id,
+                                sources,
+                                active_sources,
+                                queued_sources,
+                            },
                         );
-                        {
-                            let mut sm = source_manager.write().await;
-                            for (ip, port) in &sources {
-                                if let Ok(v4) = ip.parse::<Ipv4Addr>() {
-                                    sm.register_source(hash_bytes, v4, *port, None);
-                                }
-                            }
-                        }
-                        // D9: dedup (ip, port) — see the
-                        // equivalent block in the initial-start
-                        // path for rationale.
-                        let download_sources: Vec<DownloadSource> = {
-                            let sm = source_manager.read().await;
-                            let mut seen: HashSet<(String, u16)> = HashSet::new();
-                            let mut out: Vec<DownloadSource> = Vec::with_capacity(live_sources.len());
-                            for (ip, port) in live_sources {
-                                if !seen.insert((ip.clone(), *port)) { continue; }
-                                let uh = ip.parse::<Ipv4Addr>().ok()
-                                    .and_then(|v4| sm.get_user_hash(&hash_bytes, v4, *port));
-                                let co = ip.parse::<Ipv4Addr>().ok()
-                                    .and_then(|v4| sm.get_connect_options(&hash_bytes, v4, *port));
-                                out.push(DownloadSource {
-                                    peer_ip: ip.clone(),
-                                    peer_port: *port,
-                                    available_parts: Vec::new(),
-                                    peer_user_hash: uh,
-                                    peer_connect_options: co,
-                                });
-                            }
-                            out
-                        };
-                        let (src_inject_tx, src_inject_rx) = mpsc::channel::<DownloadSource>(32);
-                        let (est_inject_tx, est_inject_rx) =
-                            mpsc::channel::<ed2k::multi_source::EstablishedSource>(ESTABLISHED_SOURCE_CHANNEL_CAP);
-                        let expected_aich_master =
-                            expected_aich_bytes(pending.expected_aich.as_deref());
-                        let ms_download = MultiSourceDownload {
-                            transfer_id: pending.transfer_id,
-                            file_hash: hash_bytes,
-                            file_name: pending.file_name,
-                            file_size: pending.file_size,
-                            sources: download_sources,
-                            download_folders: state.download_folders.clone(),
-                            user_hash: state.user_hash,
-                            nickname: state.shared_nickname.clone(),
-                            tcp_port: advertised_tcp_port(state),
-                            udp_port: advertised_udp_port(state),
-                            bandwidth_limiter: bandwidth_limiter.clone(),
-                            control: pending.control,
-                            source_manager: Some(source_manager.clone()),
-                            comment_manager: Some(state.comment_manager.clone()),
-                            credit_manager: Some(credit_manager.clone()),
-                            shared_buddy_info: Some(state.shared_buddy_info.clone()),
-                            obfuscation_enabled: state.obfuscation_enabled,
-                            server_addr: state.server_addr,
-                            new_source_rx: Some(src_inject_rx),
-                            new_established_rx: Some(est_inject_rx),
-            ed2k_limits: settings.ed2k_download_limits(),
-            ember_hash,
-            ed25519_public_key: ed25519_pubkey,
-            ed25519_secret_key,
-            friend_hashes: Some(friend_hashes.clone()),
-                            ember_payload: shared_ember_payload.clone(),
-                            ember_payload_generation: ember_payload_generation.clone(),
-                            ip_filter: Some(state.shared_ip_filter.clone()),
-                            banned_ips: Some(shared_banned_ips.clone()),
-                            external_ip: state.external_ip,
-                            aich_pending: Some(state.aich_recovery_pending.clone()),
-                            trusted_aich_master: expected_aich_master
-                                .or_else(|| state.aich_root_map.get(&hash_bytes).copied()),
-                            expected_aich_master,
-                            ember_file_hash: state.ember_content_hashes.get(&hash_bytes).map(|pin| pin.digest).unwrap_or([0u8; 32]),
-                            geoip: geoip.clone(),
-                            tracker_registry: Some(state.tracker_registry.clone()),
-                            sx_overhead: stats_manager.sx_counters.clone(),
-                            file_req_overhead: stats_manager.file_req_counters.clone(),
-                            epx_overhead: stats_manager.epx_counters.clone(),
-                        };
-                        let tid = ms_download.transfer_id.clone();
-                        let tid2 = tid.clone();
-                        state.active_source_senders.insert(tid.clone(), src_inject_tx);
-                        state.active_established_senders.insert(tid.clone(), est_inject_tx);
-                        let tx = dl_event_tx.clone();
-                        let tx2 = tx.clone();
-                        if let Some(old_handle) = state.download_handles.remove(&tid2) {
-                            old_handle.abort();
-                        }
-                        let generation = Some(ms_download.control.generation());
-                        let handle = tokio::spawn(async move {
-                            if let Err(e) = ms_download.run(tx).await {
-                                error!("Multi-source download failed: {e}");
-                                let kind = classify_error(&e.to_string());
-                                let _ = tx2.send(DownloadEvent::Failed { transfer_id: tid, error: e.to_string(), failure_kind: kind, generation }).await;
-                            }
-                        });
-                        state.download_handles.insert(tid2, handle);
                     }
                 }
             } else if let Some(fh) = resolved_file_hash {
@@ -2525,6 +2141,56 @@ pub(super) fn kad_keyword_batch_due(streamed: usize, total: usize, since_last: s
             || since_last >= KAD_KEYWORD_STREAM_FLUSH)
 }
 
+/// Show a peer that has to connect to us as a row waiting for its callback,
+/// under `key`, unless the download already lists that address: the peer's
+/// connection lands on another port than the one it published, so a second
+/// row would be the same peer again, and stamping over the first would turn a
+/// queued or sending one back to waiting.
+///
+/// The row names no client software and is marked a placeholder: nobody has
+/// spoken to the peer yet. `since` is stamped with it, over any stamp left
+/// from before a pause cleared the rows.
+#[allow(clippy::too_many_arguments)]
+fn note_waiting_source(
+    mgr: &mut TransferManager,
+    since: &mut HashMap<(String, String, u16), std::time::Instant>,
+    geoip: &crate::geoip::GeoIpReader,
+    transfer_id: &str,
+    key: String,
+    ip: Ipv4Addr,
+    port: u16,
+    user_hash: Option<[u8; 16]>,
+    origin: crate::types::SourceOrigin,
+) {
+    if mgr.has_source_detail_for_ip(transfer_id, &key) {
+        return;
+    }
+    mgr.update_source_detail(
+        transfer_id,
+        crate::types::SourceInfo {
+            ip: key.clone(),
+            port,
+            status: crate::types::SourceStatus::WaitCallback,
+            queue_rank: None,
+            speed: 0,
+            transferred: 0,
+            client_software: String::new(),
+            peer_name: String::new(),
+            available_parts: None,
+            total_parts: None,
+            country_code: crate::geoip::lookup_country(geoip, std::net::IpAddr::V4(ip)),
+            user_hash,
+            origin: Some(origin),
+            placeholder: true,
+            browsable: None,
+            friend_hash: None,
+        },
+    );
+    since.insert(
+        (transfer_id.to_string(), key, port),
+        std::time::Instant::now(),
+    );
+}
 /// The eD2K server a type-2 (LowID) KAD source is registered on. Its IP is
 /// carried the eD2K way, a little-endian `u32`.
 fn lowid_server_ip(source: &KadSource) -> Ipv4Addr {

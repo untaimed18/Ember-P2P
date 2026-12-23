@@ -129,6 +129,19 @@ pub async fn dial_secure(
     .await
 }
 
+/// [`dial_secure`] to a friend, whose address the IP filter and the ban list
+/// have a say in like that of any other friend dial.
+pub async fn dial_friend_secure(
+    addr: SocketAddr,
+    our_hash: [u8; 16],
+    our_ed25519_public_key: [u8; 32],
+    our_ed25519_secret_key: [u8; 32],
+    friend: [u8; 16],
+) -> anyhow::Result<SecureStreamParts> {
+    crate::network::ed2k::friend_connect::check_friend_dial(addr)?;
+    dial_secure(addr, our_hash, our_ed25519_public_key, our_ed25519_secret_key, friend).await
+}
+
 /// [`super::attach_stream::fetch_stream_waiting`] over a secure TCP stream,
 /// saying [`TCP_STREAM_RECEIVED`] once the file is complete.
 #[allow(clippy::too_many_arguments)]
@@ -192,6 +205,25 @@ mod tests {
     use crate::network::ember::crypto::node_id_from_public_key;
     use crate::network::ember::transfer::HashTree;
     use ed25519_dalek::SigningKey;
+
+    /// A chat attachment's TCP fallback went to the friend's address whatever
+    /// the ban list said of it.
+    #[tokio::test]
+    async fn a_friend_at_a_banned_address_is_not_dialled_for_a_file() {
+        use crate::network::ed2k::friend_connect::{friend_dial_was_refused, test_dial_policy};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _policy = test_dial_policy::ban(&[std::net::Ipv4Addr::LOCALHOST]);
+        let err = dial_friend_secure(addr, [1; 16], [2; 32], [3; 32], [4; 16])
+            .await
+            .err()
+            .expect("refused");
+        assert!(friend_dial_was_refused(&err));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            "never dialled"
+        );
+    }
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(

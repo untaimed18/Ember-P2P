@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { REQUEST_HEADER } from './session';
-import { pickAndUpload, uploadFile } from './files';
+import * as m from '$lib/paraglide/messages';
+import * as session from './session';
+import { pickAndUpload, saveToThisComputer, uploadFile } from './files';
+
+const { REQUEST_HEADER } = session;
+vi.mock('./session', async (original) => ({
+  ...(await original<typeof import('./session')>()),
+  loggedOut: vi.fn(),
+}));
 
 /** The hidden `<input type="file">` the picker stands in with. */
 class FakeInput {
@@ -37,6 +44,32 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.mocked(session.loggedOut).mockClear();
+});
+
+describe('a file asked for or sent when emberd cannot take it', () => {
+  const actions = [
+    ['save', () => saveToThisComputer('C:\\films\\a.mkv')],
+    ['upload', () => uploadFile('/api/upload?name=x', new File(['x'], 'x'))],
+  ] as const;
+
+  it.each(actions)('says emberd is unreachable: %s', async (_, act) => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    await expect(act()).rejects.toBe(m.web_runtime_unreachable());
+    expect(session.loggedOut).not.toHaveBeenCalled();
+  });
+
+  it.each(actions)('goes back to the login once the session has ended: %s', async (_, act) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 401 })));
+    await expect(act()).rejects.toMatch(/401/);
+    expect(session.loggedOut).toHaveBeenCalledTimes(1);
+  });
+
+  it('still says a file is gone when it is', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
+    await expect(saveToThisComputer('gone')).rejects.toMatch(/server_file_unavailable/);
+    expect(session.loggedOut).not.toHaveBeenCalled();
+  });
 });
 
 function answering(status: number, body: unknown) {

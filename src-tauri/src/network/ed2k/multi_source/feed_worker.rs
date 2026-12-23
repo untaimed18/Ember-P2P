@@ -402,17 +402,7 @@ impl FeedWorker {
     /// Whether the IP filter or the ban list refuses `ip`, as they would any
     /// peer at that address.
     fn address_refused(&self, ip: std::net::IpAddr) -> bool {
-        let std::net::IpAddr::V4(v4) = ip else {
-            return false;
-        };
-        if let Some(filter) = &self.ip_filter {
-            if filter.read().unwrap_or_else(|e| e.into_inner()).is_blocked(v4) {
-                return true;
-            }
-        }
-        self.banned_ips
-            .as_ref()
-            .is_some_and(|banned| banned.read().unwrap_or_else(|e| e.into_inner()).contains(&v4))
+        super::web_worker::address_refused(ip, self.ip_filter.as_ref(), self.banned_ips.as_ref())
     }
 
     async fn report(&self, source: &StreamSource, status: &str, speed: u64, transferred: u64, kind: Option<SourceFailureKind>) {

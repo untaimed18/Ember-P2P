@@ -273,6 +273,38 @@ pub(in crate::network) fn allocated_bytes_at(path: &std::path::Path) -> std::io:
     allocated_bytes(&options.open(path)?)
 }
 
+/// Longest stem a derived file name keeps, in bytes. The suffixes and random
+/// parts added to it then fit in the 255 a name may have; past that, a
+/// preview lost its extension and was refused, and a recovered archive could
+/// not be created.
+pub(super) const MAX_DERIVED_STEM_BYTES: usize = 150;
+
+/// `stem` cut to [`MAX_DERIVED_STEM_BYTES`] on a character boundary.
+pub(super) fn derived_stem(stem: &str) -> &str {
+    let mut end = stem.len().min(MAX_DERIVED_STEM_BYTES);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    &stem[..end]
+}
+
+/// Removes a preview that was not finished, however its copy ended.
+struct RemoveUnlessKept(Option<PathBuf>);
+
+impl RemoveUnlessKept {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveUnlessKept {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Create a temporary preview file by copying filled ranges.
 pub fn create_preview_file(
     part_file_path: &Path,
@@ -301,6 +333,7 @@ pub fn create_preview_file(
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "preview".to_string());
+    let stem = derived_stem(&stem);
 
     // Route the temp filename through the same sanitizer used for downloads so
     // a hostile `file_name` can't produce traversal, reserved-device, or other
@@ -321,7 +354,10 @@ pub fn create_preview_file(
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
-    let (preview_path, mut dst) = temp_dir.create_random_file(safe_stem, safe_ext)?;
+    let (preview_path, created) = temp_dir.create_random_file(safe_stem, safe_ext)?;
+    let unfinished = RemoveUnlessKept(Some(preview_path.clone()));
+    // Declared after the guard, so an error closes the file before it is removed.
+    let mut dst = created;
 
     let mut src = std::fs::File::open(part_file_path)?;
 
@@ -349,8 +385,6 @@ pub fn create_preview_file(
 
     for range in verified_ranges {
         if range.start >= range.end || range.end > src.metadata()?.len() {
-            drop(dst);
-            let _ = std::fs::remove_file(&preview_path);
             anyhow::bail!("invalid MD4-verified preview range");
         }
         src.seek(SeekFrom::Start(range.start))?;
@@ -361,8 +395,6 @@ pub fn create_preview_file(
             let to_read = (remaining as usize).min(COPY_BUFFER_SIZE);
             let n = src.read(&mut buf[..to_read])?;
             if n == 0 {
-                drop(dst);
-                let _ = std::fs::remove_file(&preview_path);
                 anyhow::bail!(
                     "unexpected EOF copying preview range [{}, {}), {} bytes remaining",
                     range.start,
@@ -376,6 +408,8 @@ pub fn create_preview_file(
     }
 
     dst.sync_all()?;
+    drop(dst);
+    unfinished.keep();
     // Only after the new one is complete on disk, so a failure above leaves the
     // previous preview playable rather than deleting it for a replacement that
     // never arrived.
@@ -608,6 +642,45 @@ mod tests {
             let local = std::env::temp_dir().join("player.exe");
             assert!(player_path_is_local(&local));
         }
+    }
+
+    /// A name near the limit left no room for what a preview adds to it: the
+    /// extension was cut off, and the launch then refused the copy.
+    #[test]
+    fn a_preview_of_a_long_named_file_keeps_its_extension() {
+        assert_eq!(derived_stem("short"), "short");
+        assert_eq!(derived_stem(&"é".repeat(76)).len(), MAX_DERIVED_STEM_BYTES);
+        assert_eq!(derived_stem(&"映".repeat(60)).len(), MAX_DERIVED_STEM_BYTES);
+        assert_eq!(derived_stem(&"🎬".repeat(60)).len(), 148);
+
+        let part = std::env::temp_dir().join(format!(
+            "ember-preview-long-test-{}-{}.part",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&part, b"GOOD").unwrap();
+        for stem in ["映".repeat(83), "a".repeat(251)] {
+            let name = format!("{stem}.mkv");
+            let preview =
+                create_preview_file(&part, &[FilledRange { start: 0, end: 4 }], &name).unwrap();
+            assert!(crate::security::filesystem::passive_type_agrees(&name, &preview));
+            let _ = std::fs::remove_file(preview);
+        }
+        let _ = std::fs::remove_file(part);
+    }
+
+    #[test]
+    fn an_unfinished_preview_is_removed_and_a_finished_one_kept() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-preview-guard-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&path, b"x").unwrap();
+        RemoveUnlessKept(Some(path.clone())).keep();
+        assert!(path.exists());
+        drop(RemoveUnlessKept(Some(path.clone())));
+        assert!(!path.exists());
     }
 
     #[test]

@@ -338,6 +338,32 @@
       field.value = before ?? 'everyone';
     }
     busy = false;
+    await catchFocus(field);
+  }
+
+  /** Focus `el` once the screen has caught up, if focus fell out of the
+   *  dialog: a control that is disabled or removed loses it to the page, out
+   *  of Escape's and Tab's reach. */
+  async function catchFocus(el?: HTMLElement | null) {
+    await tick();
+    const active = document.activeElement;
+    if (!open || (active && active !== document.body)) return;
+    (el && document.contains(el) ? el : overlayEl)?.focus();
+  }
+
+  const applyButton = () => dialogEl?.querySelector<HTMLButtonElement>('.cat-apply button');
+
+  async function askApply(category: string) {
+    delete applied[category];
+    confirmingApply = category;
+    await tick();
+    dialogEl?.querySelector<HTMLButtonElement>('.cat-apply-cancel')?.focus();
+  }
+
+  async function cancelApply() {
+    confirmingApply = null;
+    await tick();
+    applyButton()?.focus();
   }
 
   async function applySharing(category: string) {
@@ -360,6 +386,8 @@
       error = translateError(e, m.transfers_operation_failed());
     }
     busy = false;
+    await tick();
+    await catchFocus(applyButton());
   }
 
   /** The folder named after a category, as shown in the user's language, for
@@ -438,8 +466,9 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      // Backs out of a remove first, as it does a folder edit.
+      // Backs out of a remove or an apply first, as it does a folder edit.
       if (confirmingRemove !== null) void cancelRemove();
+      else if (confirmingApply !== null) void cancelApply();
       else void close();
       return;
     }
@@ -696,7 +725,7 @@
               disabled={busy}
               onclick={() => { confirmingApply = null; void applySharing(category); }}
             >{m.transfers_categories_sharing_apply()}</button>
-            <button type="button" class="secondary" disabled={busy} onclick={() => (confirmingApply = null)}>{m.common_cancel()}</button>
+            <button type="button" class="secondary cat-apply-cancel" disabled={busy} onclick={() => void cancelApply()}>{m.common_cancel()}</button>
           </div>
         {:else}
           <div class="cat-apply">
@@ -705,7 +734,7 @@
               class="secondary"
               disabled={busy}
               title={m.transfers_categories_sharing_apply_title()}
-              onclick={() => { delete applied[category]; confirmingApply = category; }}
+              onclick={() => void askApply(category)}
             >{m.transfers_categories_sharing_apply()}</button>
             <span class="cat-apply-result" aria-live="polite">{applied[category] ?? ''}</span>
           </div>

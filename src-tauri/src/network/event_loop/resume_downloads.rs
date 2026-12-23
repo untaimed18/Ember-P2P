@@ -1799,6 +1799,42 @@ mod tests {
         assert_eq!(pins[&file].digest, [0xDD; 32], "but not a digest hashed here");
     }
 
+    /// A stop that comes before the move is honoured and keeps the `.part`; one
+    /// after it is refused, as the file lands whatever the row then says.
+    #[test]
+    fn a_reverified_download_moves_only_when_no_stop_came_first() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let scratch = Scratch::new("reverify");
+        let (current, data) = (scratch.folder("current"), scratch.0.join("data"));
+        std::fs::create_dir_all(&data).unwrap();
+        let root = current.to_string_lossy().into_owned();
+        crate::security::filesystem::initialize_approved_roots(&data, std::slice::from_ref(&root))
+            .unwrap();
+        let id = uuid();
+        let part = current.join("Temp").join(format!("{id}.part"));
+        std::fs::write(&part, [3u8; 100]).unwrap();
+        let hash = ed2k::hash::ed2k_hash_open_file(&mut std::fs::File::open(&part).unwrap()).unwrap();
+        let ember = blake3::hash(&[3u8; 100]).to_hex().to_string();
+        let reverify = |control: &TransferControl| {
+            reverify_complete_part_file(
+                &id, &hash, "movie.bin", 100, None, Some(&ember), &current, &current, control,
+            )
+        };
+
+        let stopped = TransferControl::new();
+        stopped.cancel();
+        let error = reverify(&stopped).unwrap_err().to_string();
+        assert!(ed2k::transfer::is_user_cancel_error(&error), "{error}");
+        assert!(part.exists());
+        assert!(!stopped.is_finishing());
+
+        let live = TransferControl::new();
+        let landed = reverify(&live).unwrap();
+        assert_eq!(std::fs::read(landed).unwrap(), [3u8; 100]);
+        assert!(!live.stop_unless_finishing(|control| control.discard()));
+        assert!(!live.is_cancelled());
+    }
+
     #[tokio::test]
     async fn restore_check_reports_even_when_its_task_is_aborted() {
         let (tx, mut rx) = mpsc::channel(4);

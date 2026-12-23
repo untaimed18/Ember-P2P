@@ -52,6 +52,7 @@ pub(in crate::network) async fn on_ember_search_tick(
     pending_kad_callbacks: &upload_server::PendingKadCallbacks,
     spam_filter: &Arc<RwLock<crate::search::spam::SpamFilter>>,
 ) {
+
     // Cold join, and deliberately ahead of the idle guard below: a
     // node that cannot reach anyone has nothing in flight, so it
     // takes the early return every tick. The 60-second maintenance

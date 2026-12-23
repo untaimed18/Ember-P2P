@@ -42,6 +42,46 @@ fn hidden() -> &'static parking_lot::RwLock<Shares> {
     SHARES.get_or_init(Default::default)
 }
 
+/// What the owner of a followed feed's list starts with. Such a list is served
+/// to whoever asks for it, but a source record naming this side for it says
+/// that this identity, at this address, follows the feed, so it is announced
+/// only while the feed's "Share files from this feed" is on.
+const FOLLOWED_OWNER: &str = "follow:";
+
+/// The holder of the list of the followed feed `salt` of `publisher`.
+pub fn followed_owner(publisher: &str, salt: &str) -> String {
+    format!("{FOLLOWED_OWNER}{publisher}:{salt}")
+}
+
+/// Holders of followed feeds' lists whose feeds share their files.
+fn sharing_followed() -> &'static parking_lot::RwLock<std::collections::HashSet<String>> {
+    static SHARING: std::sync::OnceLock<parking_lot::RwLock<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SHARING.get_or_init(Default::default)
+}
+
+/// Whether the followed feed held by `owner` shares its files, and so has its
+/// list announced.
+pub fn set_followed_announced(owner: &str, announced: bool) {
+    let mut sharing = sharing_followed().write();
+    if announced {
+        sharing.insert(owner.to_string());
+    } else {
+        sharing.remove(owner);
+    }
+}
+
+/// Whether `owner`'s hold on a list is announced with a source record: our own
+/// feeds' always, a followed feed's only when it shares its files.
+fn announces(owner: &str) -> bool {
+    !owner.starts_with(FOLLOWED_OWNER) || sharing_followed().read().contains(owner)
+}
+
+/// Whether some holder of `ed2k_hash` has it announced.
+pub fn is_announced(ed2k_hash: &[u8; 16]) -> bool {
+    hidden().read().get(ed2k_hash).is_some_and(|holders| holders.iter().any(|(owner, _)| announces(owner)))
+}
+
 /// Serve `share` to anyone asking for `ed2k_hash`, held by `owner` (a feed).
 pub fn share_hidden(ed2k_hash: [u8; 16], owner: &str, share: HiddenShare) {
     let mut shares = hidden().write();
@@ -87,7 +127,8 @@ pub fn hidden_share(ed2k_hash: &[u8; 16]) -> Option<HiddenShare> {
 
 /// Every hidden share, once per list, for the Ember source publisher: only
 /// those with a copy on disk, so a list deleted, or on a drive unplugged, is
-/// not offered to followers who would be refused it.
+/// not offered to followers who would be refused it, and never a followed
+/// feed's whose files are not shared ([`FOLLOWED_OWNER`]).
 pub fn hidden_shares() -> Vec<([u8; 16], HiddenShare)> {
     hidden()
         .read()
@@ -95,7 +136,7 @@ pub fn hidden_shares() -> Vec<([u8; 16], HiddenShare)> {
         .filter_map(|(hash, holders)| {
             holders
                 .iter()
-                .find(|(_, share)| share.path.is_file())
+                .find(|(owner, share)| announces(owner) && share.path.is_file())
                 .map(|(_, share)| (*hash, share.clone()))
         })
         .collect()
@@ -272,6 +313,34 @@ mod tests {
         assert!(unshare_hidden(&hash, "b"));
         assert!(hidden_share(&hash).is_none());
         assert!(!unshare_hidden(&hash, "b"), "nothing was held");
+    }
+
+    /// Following a feed keeps its list to serve, but no source record says so
+    /// unless the feed shares its files; turning that off stops it again. A
+    /// list of our own is announced whatever a follow of it says.
+    #[test]
+    fn a_followed_list_is_announced_only_while_its_feed_shares() {
+        let hash = [0xC5u8; 16];
+        let path = std::env::temp_dir().join(format!("ember-feed-announced-{}-{}", std::process::id(), rand::random::<u64>()));
+        std::fs::write(&path, b"list").unwrap();
+        let share = HiddenShare { path: path.clone(), size: 4, name: "n".into(), ember_file_hash: "e".into() };
+        let owner = followed_owner("c5c5", "0a0a");
+        let offered = || hidden_shares().iter().any(|(listed, _)| *listed == hash);
+
+        share_hidden(hash, &owner, share.clone());
+        assert!(hidden_share(&hash).is_some(), "served to whoever asks");
+        assert!(!is_announced(&hash) && !offered());
+        set_followed_announced(&owner, true);
+        assert!(is_announced(&hash) && offered());
+        set_followed_announced(&owner, false);
+        assert!(!is_announced(&hash) && !offered());
+
+        share_hidden(hash, "own:0a0a", share);
+        assert!(is_announced(&hash) && offered());
+        unshare_hidden(&hash, "own:0a0a");
+        assert!(!is_announced(&hash) && hidden_share(&hash).is_some());
+        unshare_hidden(&hash, &owner);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

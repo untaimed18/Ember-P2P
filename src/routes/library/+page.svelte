@@ -369,12 +369,16 @@
   }
 
   // --- Web sources of a file, for the links copied from the Library ---
-  /** `loaded`: the list as it was read, so Save waits for a change to it. */
-  const WEB_SOURCES_CLOSED = { open: false, hash: '', name: '', value: '', loaded: '', error: null as string | null, busy: false, loading: false };
+  /** `loaded`: the list as it was read, so Save waits for a change to it.
+   *  `loadFailed`: it could not be read. Nothing can be typed or saved until it
+   *  has been: Save replaces the list, and would drop what is stored. */
+  const WEB_SOURCES_CLOSED = { open: false, hash: '', name: '', value: '', loaded: '', error: null as string | null, busy: false, loading: false, loadFailed: false };
   let webSourcesDialog = $state({ ...WEB_SOURCES_CLOSED });
   let webSourcesOverlayEl: HTMLDivElement | undefined = $state(undefined);
   let webSourcesModalEl: HTMLDivElement | undefined = $state(undefined);
   let webSourcesInputEl: HTMLTextAreaElement | undefined = $state(undefined);
+  let webSourcesRetryEl: HTMLButtonElement | undefined = $state(undefined);
+  let webSourcesLoadSeq = 0;
   let webSourcesReturnFocus: HTMLElement | null = null;
   /** Copied links leave the list out while this setting is off. */
   let linksCarryMirrors = $derived($appSettings?.copied_links_carry_mirrors ?? true);
@@ -390,19 +394,34 @@
     }
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     webSourcesReturnFocus = active instanceof HTMLElement && active !== document.body ? active : null;
-    webSourcesDialog = { ...WEB_SOURCES_CLOSED, open: true, hash: f.hash, name: f.name, loading: true };
-    const hash = f.hash;
+    webSourcesDialog = { ...WEB_SOURCES_CLOSED, open: true, hash: f.hash, name: f.name };
+    await loadWebSources();
+  }
+
+  /** Read the open dialog's list into it. Only the newest read counts. */
+  async function loadWebSources() {
+    if (!webSourcesDialog.open || webSourcesDialog.loading) return;
+    const hash = webSourcesDialog.hash;
+    const seq = ++webSourcesLoadSeq;
+    const current = () => seq === webSourcesLoadSeq && webSourcesDialog.open && webSourcesDialog.hash === hash;
+    // Retry goes away with the failure it is for; keep focus, and so Escape,
+    // in the dialog.
+    if (webSourcesDialog.loadFailed) webSourcesOverlayEl?.focus();
+    webSourcesDialog.loading = true;
+    webSourcesDialog.loadFailed = false;
+    webSourcesDialog.error = null;
     try {
       const urls = await getLibraryWebSources(hash);
-      if (!webSourcesDialog.open || webSourcesDialog.hash !== hash) return;
+      if (!current()) return;
       webSourcesDialog.value = urls.join('\n');
       webSourcesDialog.loaded = webSourcesDialog.value;
     } catch (e: unknown) {
-      if (webSourcesDialog.hash === hash) webSourcesDialog.error = toErr(e);
-    } finally {
-      if (webSourcesDialog.hash === hash) webSourcesDialog.loading = false;
+      if (!current()) return;
+      webSourcesDialog.loadFailed = true;
+      webSourcesDialog.error = toErr(e);
     }
-    requestAnimationFrame(() => webSourcesInputEl?.focus());
+    webSourcesDialog.loading = false;
+    requestAnimationFrame(() => (webSourcesRetryEl ?? webSourcesInputEl)?.focus());
   }
 
   function closeWebSources() {
@@ -416,7 +435,7 @@
   }
 
   async function submitWebSources() {
-    if (!webSourcesDialog.open || webSourcesDialog.busy || webSourcesDialog.loading) return;
+    if (!webSourcesDialog.open || webSourcesDialog.busy || webSourcesDialog.loading || webSourcesDialog.loadFailed) return;
     const lines = webSourcesDialog.value
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -2518,11 +2537,23 @@
     }
     bulkBusy = true;
     const copies = sharedCopiesOf(targets);
+    // Kept per batch: one that fails leaves those before it unshared, and
+    // those still need saying, with their Undo.
+    let count = 0;
+    const donePaths = new Set<string>();
     try {
-      const count = await runBulkBatches(targets, batchUnshare);
-      offerUnshareUndo(unsharedText(count), copies);
+      await runBulkBatches(targets, async (paths) => {
+        const changed = await batchUnshare(paths);
+        count += changed;
+        for (const path of paths) donePaths.add(path);
+        return changed;
+      });
     } catch (e: unknown) { toastError(toErr(e)); }
     finally {
+      if (donePaths.size > 0) {
+        const doneHashes = new Set(targets.filter((f) => donePaths.has(f.path)).map((f) => f.hash));
+        offerUnshareUndo(unsharedText(count), copies.filter((f) => doneHashes.has(f.hash)));
+      }
       await refresh();
       bulkBusy = false;
     }
@@ -2745,10 +2776,10 @@
         selectedPath = neighbourOutside(selectedPath, deletedPaths);
       }
       // Files that failed, or were never tried after a "Keep file", stay
-      // checked so a retry does not mean selecting them all again.
-      const remaining = targets.filter((f) => !deletedPaths.has(f.path)).map((f) => f.path);
-      if (remaining.length === 0) clearChecked();
-      else checkedPaths = new Set(remaining);
+      // checked so a retry does not mean selecting them all again, as do any
+      // checked while this ran.
+      checkedPaths = new Set([...checkedPaths].filter((p) => !deletedPaths.has(p)));
+      if (lastClickedPath && deletedPaths.has(lastClickedPath)) lastClickedPath = null;
       await refresh();
       if (deleted > 0) {
         const base = plural(deleted, {
@@ -4148,10 +4179,16 @@
           toastSuccess(m.library_sent_offer_named({ name: f.name }));
           break;
         }
-        case 'friends_only':
-          if (multi) await bulkFriendsOnly(!f.friends_only);
-          else await applyFriendsOnly(f, !f.friends_only);
+        // The choice the item showed, not the opposite of the row as it is by
+        // now: a refresh landing while the menu was open would turn "Friends
+        // Only" into sharing the file with everyone.
+        case 'friends_only': {
+          if (extra !== 'on' && extra !== 'off') break;
+          const restrict = extra === 'on';
+          if (multi) await bulkFriendsOnly(restrict);
+          else await applyFriendsOnly(f, restrict);
           break;
+        }
         case 'republish': {
           if (!f.hash || !f.shared) break;
           await republishFile(f.hash);
@@ -5739,7 +5776,7 @@
               placeholder="https://"
               bind:this={webSourcesInputEl}
               bind:value={webSourcesDialog.value}
-              disabled={webSourcesDialog.busy || webSourcesDialog.loading}
+              disabled={webSourcesDialog.busy || webSourcesDialog.loading || webSourcesDialog.loadFailed}
               spellcheck="false"
               autocomplete="off"
               aria-describedby="lib-web-sources-help"
@@ -5754,10 +5791,13 @@
           {#if webSourcesDialog.error}
             <p class="rename-error" role="alert">{webSourcesDialog.error}</p>
           {/if}
+          {#if webSourcesDialog.loadFailed}
+            <button type="button" class="ghost" bind:this={webSourcesRetryEl} onclick={() => void loadWebSources()}>{m.common_retry()}</button>
+          {/if}
         </div>
         <div class="modal-footer">
           <button type="button" class="ghost" onclick={closeWebSources} disabled={webSourcesDialog.busy}>{m.common_cancel()}</button>
-          <button type="submit" disabled={webSourcesDialog.busy || webSourcesDialog.loading || webSourcesDialog.value === webSourcesDialog.loaded}>{m.common_save()}</button>
+          <button type="submit" disabled={webSourcesDialog.busy || webSourcesDialog.loading || webSourcesDialog.loadFailed || webSourcesDialog.value === webSourcesDialog.loaded}>{m.common_save()}</button>
         </div>
       </form>
     </div>
@@ -7187,7 +7227,7 @@
           role="menuitemcheckbox"
           aria-checked={!!ctxMenu.file.friends_only}
           disabled={bulkLocked}
-          onclick={() => ctxAction('friends_only')}
+          onclick={() => ctxAction('friends_only', ctxMenu?.file.friends_only ? 'off' : 'on')}
           title={m.library_friends_only_hint()}
         >{multi
           ? ctxMenu.file.friends_only

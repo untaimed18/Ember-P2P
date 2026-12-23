@@ -1450,7 +1450,8 @@ pub fn parse_ember_hello(payload: &[u8]) -> Option<EmberIdentity> {
     if p + mod_len > payload.len() {
         return None;
     }
-    let mod_version = String::from_utf8_lossy(&payload[p..p + mod_len]).to_string();
+    let mod_version =
+        crate::security::sanitize_remote_text(&String::from_utf8_lossy(&payload[p..p + mod_len]), mod_len);
     cursor.set_position((p + mod_len) as u64);
     let nick_len = cursor.read_u16::<LittleEndian>().ok()? as usize;
     if nick_len > 256 {
@@ -1460,7 +1461,7 @@ pub fn parse_ember_hello(payload: &[u8]) -> Option<EmberIdentity> {
     if p + nick_len > payload.len() {
         return None;
     }
-    let nickname = String::from_utf8_lossy(&payload[p..p + nick_len]).to_string();
+    let nickname = clean_peer_nickname(&String::from_utf8_lossy(&payload[p..p + nick_len]));
     let mut p = p + nick_len;
     let ed25519_pubkey = if (flags & 0x01) != 0 {
         if p + 32 > payload.len() {
@@ -1768,7 +1769,27 @@ fn harvest_mod_version_tag(caps: &mut PeerCapabilities, name_id: u8, bytes: &[u8
         return;
     }
     let capped = bytes.len().min(MAX_MOD_VERSION_LEN);
-    caps.mod_version = String::from_utf8_lossy(&bytes[..capped]).to_string();
+    // Shown as the client's name and version. Cleaned, it also cannot slip past
+    // an anti-leech pattern with an invisible character in the mod's name.
+    caps.mod_version =
+        crate::security::sanitize_remote_text(&String::from_utf8_lossy(&bytes[..capped]), capped);
+}
+
+/// A nickname a peer announced, as it is stored and shown: without control,
+/// invisible or direction-changing characters, and no longer than
+/// [`crate::security::sanitize_display_name`] allows. Empty when nothing is
+/// left, unlike there: empty is how every reader knows the peer gave no name,
+/// and shows its address or keeps the name it had.
+///
+/// Another Ember's site tag comes off too: it is for eMule users, and an Ember
+/// user knows the client already.
+fn clean_peer_nickname(raw: &str) -> String {
+    const MAX_NICKNAME_CHARS: usize = 128;
+    let clean = crate::security::sanitize_remote_text(raw, raw.len());
+    crate::security::sanitize_remote_text(
+        crate::types::without_nickname_site_tag(&clean),
+        MAX_NICKNAME_CHARS,
+    )
 }
 
 /// Parse an EmuleInfo or EmuleInfoAnswer payload into peer capabilities.
@@ -2052,9 +2073,7 @@ pub fn parse_hello_answer(payload: &[u8]) -> io::Result<([u8; 16], PeerCapabilit
                     const MAX_HELLO_STRING_LEN: usize = 8192;
                     let capped = slen.min(MAX_HELLO_STRING_LEN);
                     let name = String::from_utf8_lossy(&payload[pos..pos + capped]);
-                    // Another Ember's name as eMule users see it: the tag is
-                    // for them, and an Ember user knows the client already.
-                    caps.peer_name = crate::types::without_nickname_site_tag(&name).to_string();
+                    caps.peer_name = clean_peer_nickname(&name);
                 } else {
                     // CT_MODVERSION / ET_MOD_VERSION. Mods that skip
                     // OP_EMULEINFO still often put VeryCD / easyMule here;
@@ -3912,6 +3931,25 @@ mod tests {
         assert!(caps.supports_source_ex2);
         assert!(caps.supports_direct_udp_callback);
         assert_eq!(caps.extended_requests_ver, 2);
+    }
+
+    /// Both hellos store a name fit to show, and none at all as empty, which
+    /// is what readers take as "no name given".
+    #[test]
+    fn a_peers_nickname_is_cleaned_where_it_is_parsed() {
+        assert_eq!(clean_peer_nickname("\u{202E}ev\nil\u{200B} name\u{7}"), "evil name");
+        assert_eq!(clean_peer_nickname("Pöttinger שלום"), "Pöttinger שלום");
+        assert_eq!(clean_peer_nickname("\u{200B} \u{202E}"), "");
+        assert_eq!(clean_peer_nickname(&"é".repeat(500)).chars().count(), 128);
+        let tagged = format!("{}\u{200B}", crate::types::ed2k_nickname("ali\u{202E}ce", true));
+        assert_eq!(clean_peer_nickname(&tagged), "alice");
+
+        let hello = parse_ember_hello(&build_ember_hello(&[1u8; 16], "\u{202E}bob\u{7}", None)).unwrap();
+        assert_eq!(hello.nickname, "bob");
+
+        let mut caps = PeerCapabilities::default();
+        harvest_mod_version_tag(&mut caps, 0x55, "Very\u{200B}CD\u{202E}".as_bytes());
+        assert_eq!(caps.mod_version, "VeryCD");
     }
 
     #[test]

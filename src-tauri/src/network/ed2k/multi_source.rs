@@ -1474,7 +1474,8 @@ fn try_admit_outbound_dial() -> Option<std::time::Duration> {
 /// A slot in the shared connection budget for a download dial, taken only
 /// once the "New Connections / 5s" window has room for it.
 ///
-/// The window is waited out without a slot. Accepts count toward it too, so a
+/// The window is waited out without a slot of that budget (the caller holds its
+/// download's share by then). Accepts count toward it too, so a
 /// busy sharer can keep it full for a while, and a dial parked on a slot in
 /// the meantime is one requester the listener turns away — enough of them, and
 /// after [`MAX_LISTENER_FLOOR_WAIT`] they reach into the listener's reserve as
@@ -1564,6 +1565,15 @@ fn live_peer_ids() -> &'static std::sync::Mutex<LivePeerSet> {
 fn is_live_peer(transfer_id: &str, id: &LivePeerId) -> bool {
     let map = live_peer_ids().lock().unwrap_or_else(|p| p.into_inner());
     map.get(transfer_id).is_some_and(|s| s.contains(id))
+}
+
+/// Whether `transfer_id` has a live source connection to the peer at `ip`, or
+/// to the one with `user_hash` wherever it connected from. Covers Ember peers,
+/// whose connections `peer_sessions::is_busy` keeps apart.
+pub(crate) fn has_live_session(transfer_id: &str, user_hash: Option<[u8; 16]>, ip: Ipv4Addr) -> bool {
+    let ip = ip.to_string();
+    is_live_peer(transfer_id, &live_peer_id(&user_hash.unwrap_or_default(), &ip))
+        || is_live_peer(transfer_id, &LivePeerId::Ip(ip))
 }
 
 /// Claim `id` as live for `transfer_id`. Returns `true` if we are the first
@@ -2626,6 +2636,28 @@ async fn acquire_source_permit<'a>(
             }
         }
     }
+}
+
+/// Both permits a dial needs: one of its download's `budget`, then what `slot`
+/// waits for, the machine-wide connection slot.
+///
+/// In that order, so nothing waits for its file's share while holding a
+/// machine-wide slot. A file with more sources than its share used to park the
+/// rest of them on slots no socket was using, until the listener turned peers
+/// away and other downloads could not dial. A dial waiting for its slot keeps
+/// only a place among its own file's, and a stream that is already open takes
+/// a share if one is free and goes ahead without one, so nothing is held up by
+/// that. Both queues are first come, first served, and whoever holds a slot
+/// never waits here again, so neither can wait on the other.
+async fn share_then_slot<'a, T>(
+    budget: &'a SourceConnBudget,
+    control: &TransferControl,
+    slot: impl std::future::Future<Output = T>,
+) -> anyhow::Result<(tokio::sync::SemaphorePermit<'a>, T)> {
+    let share = acquire_source_permit(budget, control).await?;
+    let slot = slot.await;
+    check_control(control).await?;
+    Ok((share, slot))
 }
 
 /// How a source session that did not fail ended, which sets the peer's redial
@@ -4950,14 +4982,20 @@ impl MultiSourceDownload {
                             }
                         } => {
                             match new_src {
+                                // Only a new peer ends the wait. Ending it for
+                                // one we had stopped the mirrors with nobody
+                                // else to ask, and the download was re-queued
+                                // in the middle of a fetch.
                                 Some(source) => {
-                                    info!(
-                                        "Download {}: a new peer {}:{} arrived while mirrors were fetching",
-                                        self.transfer_id, source.peer_ip, source.peer_port
-                                    );
-                                    fresh_source |=
-                                        remember_injected_source(&mut injected_sources, source);
-                                    break;
+                                    let from = format!("{}:{}", source.peer_ip, source.peer_port);
+                                    if remember_new_source(&known_sources, &mut injected_sources, source) {
+                                        info!(
+                                            "Download {}: a new peer {from} arrived while mirrors were fetching",
+                                            self.transfer_id
+                                        );
+                                        fresh_source = true;
+                                        break;
+                                    }
                                 }
                                 None => post_phase_new_source_rx = None,
                             }
@@ -4994,7 +5032,7 @@ impl MultiSourceDownload {
                             match new_src {
                                 Some(source) => {
                                     fresh_source |=
-                                        remember_injected_source(&mut injected_sources, source);
+                                        remember_new_source(&known_sources, &mut injected_sources, source);
                                 }
                                 None => post_phase_new_source_rx = None,
                             }
@@ -5994,6 +6032,7 @@ impl MultiSourceDownload {
                 let finish_tx = event_tx.clone();
                 let finish_id = self.transfer_id.clone();
                 let finish_id_for_move = self.transfer_id.clone();
+                let finish_control = self.control.clone();
                 let finish_generation = Some(self.control.generation());
                 // A fetch for the feeds code finishes where it asked, in the
                 // app data folder, never in `Downloads`.
@@ -6044,6 +6083,10 @@ impl MultiSourceDownload {
                     let actual_final = match moved {
                         Ok(path) => path,
                         Err(e) => {
+                            // Nothing is moving any more, so the row can be
+                            // stopped or removed again: a full disk leaves it
+                            // waiting under this same control.
+                            finish_control.finishing_failed();
                             let error = e.to_string();
                             let _ = finish_tx
                                 .send(DownloadEvent::Failed {
@@ -7090,12 +7133,32 @@ async fn download_parts_from_source(
         // Global connection cap + dial pacing apply to outbound dials only:
         // a machine-wide slot (eMule's `maxconnections`) once the "New
         // Connections / 5s" window has room, then spacing so a burst of source
-        // starts can't storm the network. The machine-wide slot comes first so
-        // that a dial parked on it holds none of this download's share.
-        _global_conn_permit = acquire_dial_slot(&control).await;
-        check_control(&control).await?;
-        _source_permit = Some(acquire_source_permit(conn_budget, &control).await?);
+        // starts can't storm the network. This download's share comes first;
+        // see `share_then_slot`.
+        let (share, slot) =
+            share_then_slot(conn_budget, &control, acquire_dial_slot(&control)).await?;
+        _source_permit = Some(share);
+        _global_conn_permit = slot;
         space_outbound_dial().await;
+        // Either wait can be long enough for the address to have been banned or
+        // filtered, or for another path to have asked this peer for the file.
+        if is_sx_rejected(&dial_v4, addr.port())
+            || peer_sessions::upload_request_wait(
+                source.peer_user_hash,
+                dial_v4,
+                &[addr.port()],
+                file_hash,
+            )
+            .is_some()
+        {
+            debug!(
+                "Source {} ({}) skip dial: filtered, banned or asked already while we waited to dial",
+                _src_idx, addr,
+            );
+            // Clears the Connecting row without counting against the peer.
+            emit_source!("duplicate", None, 0u64);
+            return Ok(SessionEnd::Finished);
+        }
         // Reserved only now: holding it through the slot wait would turn away
         // our own upload side's push-grant to this peer meanwhile.
         let Some(session) = peer_sessions::try_reserve(source.peer_user_hash, dial_v4, addr.port())
@@ -13091,6 +13154,18 @@ fn remember_injected_source(injected: &mut Vec<DownloadSource>, source: Download
     true
 }
 
+/// [`remember_injected_source`], and whether the peer is one this run has not
+/// had before: neither in the list yet nor among `known`, which the sources
+/// the download started with are in from the start.
+fn remember_new_source(
+    known: &HashSet<(String, u16)>,
+    injected: &mut Vec<DownloadSource>,
+    source: DownloadSource,
+) -> bool {
+    let had = known.contains(&(source.peer_ip.clone(), source.peer_port));
+    remember_injected_source(injected, source) && !had
+}
+
 /// Pick the next part to pre-pipeline for this source, applying the
 /// same two-stage selection (strict, then relaxed) as the post-part
 /// dynamic-extend path. Returns `None` when there's nothing useful to
@@ -14236,6 +14311,78 @@ mod tests {
 
         budget.resize(3);
         assert_eq!(budget.sem.available_permits(), 3);
+    }
+
+    /// A dial waiting for its file's share must not have asked for a
+    /// machine-wide slot yet, and gets one once the share is free.
+    #[tokio::test]
+    async fn a_dial_asks_for_a_connection_slot_only_once_it_has_its_files_share() {
+        // More than any share, so the resize a waiter does never grows it.
+        const ALL: u32 = 100_000;
+        let budget = SourceConnBudget::new(ALL as usize);
+        let held = budget.sem.acquire_many(ALL).await.unwrap();
+        let control = TransferControl::new();
+        let asked = AtomicBool::new(false);
+        let dial = share_then_slot(&budget, &control, async {
+            asked.store(true, Ordering::Relaxed);
+            7
+        });
+        tokio::pin!(dial);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut dial).await;
+        assert!(early.is_err(), "no share is free");
+        assert!(!asked.load(Ordering::Relaxed), "and no slot was asked for meanwhile");
+
+        drop(held);
+        let (_share, slot) = tokio::time::timeout(std::time::Duration::from_secs(5), dial)
+            .await
+            .expect("a freed share lets the dial through")
+            .unwrap();
+        assert_eq!(slot, 7);
+    }
+
+    /// A pause that lands while a dial waits for its slot gives the share back.
+    #[tokio::test]
+    async fn a_dial_stopped_while_waiting_for_a_slot_returns_its_share() {
+        let budget = SourceConnBudget::new(per_download_conn_cap());
+        let control = TransferControl::new();
+        let stopped = share_then_slot(&budget, &control, async { control.pause() }).await;
+        assert!(stopped.is_err());
+        drop(stopped);
+        assert_eq!(budget.sem.available_permits(), *budget.size.lock().unwrap());
+    }
+
+    /// A peer the run already has, whether it started with it or was handed it
+    /// later, is not new and must not end the wait for a mirror.
+    #[test]
+    fn only_a_peer_the_run_has_not_had_counts_as_new() {
+        let source = |ip: &str| DownloadSource {
+            peer_ip: ip.to_string(),
+            peer_port: 4662,
+            available_parts: Vec::new(),
+            peer_user_hash: None,
+            peer_connect_options: None,
+        };
+        let known: HashSet<(String, u16)> = [("10.0.0.1".to_string(), 4662)].into_iter().collect();
+        let mut injected = Vec::new();
+        assert!(!remember_new_source(&known, &mut injected, source("10.0.0.1")), "started with");
+        assert!(remember_new_source(&known, &mut injected, source("10.0.0.2")));
+        assert!(!remember_new_source(&known, &mut injected, source("10.0.0.2")), "handed over again");
+        assert_eq!(injected.len(), 2, "both are kept for a later round");
+    }
+
+    #[test]
+    fn a_live_session_is_found_by_hash_or_address() {
+        let tid = "has-live-session-test";
+        let ip = Ipv4Addr::new(203, 0, 113, 77);
+        assert!(!has_live_session(tid, Some([9; 16]), ip));
+        assert!(claim_live_peer(tid, LivePeerId::Hash([9; 16])));
+        assert!(has_live_session(tid, Some([9; 16]), ip));
+        assert!(!has_live_session(tid, None, ip));
+        assert!(claim_live_peer(tid, LivePeerId::Ip(ip.to_string())));
+        assert!(has_live_session(tid, None, ip));
+        assert!(has_live_session(tid, Some([8; 16]), ip), "met before it named itself");
+        release_live_peer(tid, &LivePeerId::Hash([9; 16]));
+        release_live_peer(tid, &LivePeerId::Ip(ip.to_string()));
     }
 
     /// `yy` in the Sources column is the size of the source list, so committing

@@ -1,5 +1,18 @@
 import * as m from '$lib/paraglide/messages';
-import { REQUEST_HEADER } from './session';
+import { loggedOut, REQUEST_HEADER } from './session';
+
+/** `fetch`, failing as `invoke` does: in the user's language when emberd is
+ *  unreachable, and back to the login when the session has ended. */
+async function request(url: string, init: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(url, { credentials: 'same-origin', ...init });
+  } catch {
+    throw m.web_runtime_unreachable();
+  }
+  if (response.status === 401) loggedOut();
+  return response;
+}
 
 /** Have the browser save what `url` answers with. */
 export function saveFrom(url: string): void {
@@ -19,7 +32,8 @@ export function saveFrom(url: string): void {
  */
 export async function saveToThisComputer(path: string): Promise<void> {
   const url = `/api/file/${encodeURIComponent(path)}`;
-  const check = await fetch(url, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
+  const check = await request(url, { method: 'HEAD', cache: 'no-store' });
+  if (check.status === 401) throw m.web_runtime_bad_status({ status: check.status });
   if (!check.ok) {
     throw JSON.stringify({
       __coded: true,
@@ -39,9 +53,8 @@ export function saveOffered(id: string): void {
 /** Send a file from this computer to `emberd` at `url`: what it answered
  *  with, or a rejection with the coded error it refused with. */
 export async function uploadFile(url: string, file: File): Promise<unknown> {
-  const response = await fetch(url, {
+  const response = await request(url, {
     method: 'POST',
-    credentials: 'same-origin',
     headers: { 'content-type': 'application/octet-stream', [REQUEST_HEADER]: '1' },
     body: file,
   });

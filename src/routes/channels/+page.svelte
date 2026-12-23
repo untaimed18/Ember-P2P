@@ -32,6 +32,13 @@
   import RoomLibrarySettingsDialog from '$lib/components/RoomLibrarySettingsDialog.svelte';
   import RoomLibraryBrowser from '$lib/components/RoomLibraryBrowser.svelte';
   import {
+    aboutRoom,
+    roomTarget,
+    stillInRoom,
+    type MemberTarget,
+    type RoomTarget,
+  } from '$lib/components/roomConfirm';
+  import {
     getRoomLibrary,
     listRoomLibraryMembers,
     ROOM_LIBRARY_ERROR_EVENT,
@@ -238,12 +245,16 @@
   let error: string | null = $state(null);
   let leaveOpen = $state(false);
   let deleteOpen = $state(false);
-  let leaveTargetId = $state<string | null>(null);
+  /** Each confirmation's room, captured as it opens; see `roomConfirm.ts`.
+   *  Kept once answered, so the wording does not change as it closes. */
+  let deleteTarget = $state<RoomTarget | null>(null);
+  let rotateTarget = $state<RoomTarget | null>(null);
+  let claimTarget = $state<RoomTarget | null>(null);
+  let leaveTarget = $state<RoomTarget | null>(null);
   let forgetOpen = $state(false);
-  let forgetTargetId = $state<string | null>(null);
-  /** Whether the room being removed has saved messages here, or is only a
-   *  Discover listing, which removing just hides. */
-  let forgetTargetStored = $state(true);
+  /** `stored`: whether the room being removed has saved messages here, or is
+   *  only a Discover listing, which removing just hides. */
+  let forgetTarget = $state<(RoomTarget & { stored: boolean }) | null>(null);
   let forgettingIds = $state<string[]>([]);
   let usernameDraft = $state('');
   let claimingUsername = $state(false);
@@ -266,15 +277,14 @@
   /** Matches the backend default; the backend clamps to 7–365 either way. */
   const DEFAULT_CLAIM_DAYS = 14;
   const CLAIM_WINDOWS = [7, 14, 30, 90, 180, 365];
-  let transferTarget = $state<ChannelMemberInfo | null>(null);
+  let transferTarget = $state<MemberTarget | null>(null);
   let transferOpen = $state(false);
   /** The member a Ban is waiting on confirmation for, and whether banning
    *  them rotates the room's key (an owner, in a private room), read when the
    *  menu item was pressed so the dialog's wording cannot change under it. */
-  let banTarget = $state<ChannelMemberInfo | null>(null);
-  let banRotates = $state(false);
+  let banTarget = $state<(MemberTarget & { rotates: boolean }) | null>(null);
   let banOpen = $state(false);
-  let demoteTarget = $state<ChannelMemberInfo | null>(null);
+  let demoteTarget = $state<MemberTarget | null>(null);
   let demoteOpen = $state(false);
   let claimOpen = $state(false);
   let composeMode = $state<'create' | 'join' | null>(null);
@@ -822,8 +832,10 @@
   let libraryMembers = $state<Record<string, string[]>>({});
   let ownLibraryOpen = $state<Record<string, boolean>>({});
   let librarySettingsOpen = $state(false);
+  /** The room each library window was opened for, whatever is selected since. */
+  let librarySettingsRoom = $state('');
   let libraryBrowseOpen = $state(false);
-  let libraryBrowseMember = $state<{ pubkey: string; name: string } | null>(null);
+  let libraryBrowseMember = $state<{ channelId: string; pubkey: string; name: string } | null>(null);
   let selectedLibraryMembers = $derived(new Set(libraryMembers[selectedChannelId] ?? []));
 
   $effect(() => {
@@ -841,8 +853,13 @@
     });
   });
 
+  function openLibrarySettings(channelId: string) {
+    librarySettingsRoom = channelId;
+    librarySettingsOpen = true;
+  }
+
   function openLibraryBrowser(mem: ChannelMemberInfo) {
-    libraryBrowseMember = { pubkey: mem.member_pubkey, name: roomMemberLabel(mem) };
+    libraryBrowseMember = { channelId: selectedChannelId, pubkey: mem.member_pubkey, name: roomMemberLabel(mem) };
     libraryBrowseOpen = true;
   }
   let selectedKeyBehind = $derived(selected?.key_behind ?? false);
@@ -1012,19 +1029,12 @@
   }
   /** Only the owner may hand out invites here, and we are not the owner. */
   let invitesClosed = $derived(!!selected && selected.invites_owner_only && !selected.is_owner);
-  let leaveTargetName = $derived(
-    directoryList.find((c) => c.channel_id === leaveTargetId)?.name
-      ?? channelList.find((c) => c.channel_id === leaveTargetId)?.name
-      ?? '',
-  );
-  /** Falls through to the raw sources: confirming the removal hides the room,
-   *  which takes it out of `directoryList` while the dialog is still closing. */
-  let forgetTargetName = $derived(
-    directoryList.find((c) => c.channel_id === forgetTargetId)?.name
-      ?? channelList.find((c) => c.channel_id === forgetTargetId)?.name
-      ?? (forgetTargetId ? discoveredById.get(forgetTargetId)?.name : undefined)
-      ?? '',
-  );
+  function roomNameOf(channelId: string): string {
+    return directoryList.find((c) => c.channel_id === channelId)?.name
+      ?? channelList.find((c) => c.channel_id === channelId)?.name
+      ?? discoveredById.get(channelId)?.name
+      ?? '';
+  }
   /** Rooms with a row on this device. A Discover-only listing has no row to
    *  delete, so removing one is a hide and nothing more. */
   let storedChannelIds = $derived(new Set(channelList.map((c) => c.channel_id)));
@@ -2322,8 +2332,9 @@
   }
 
   async function handleLeave() {
-    const id = leaveTargetId;
-    if (!id) return;
+    const id = leaveTarget?.id;
+    // Left or deleted while the question was up: there is nothing to leave.
+    if (!id || !stillInRoom($channelsStore, id)) return;
     const wasOpen = selectedId === id;
     if (wasOpen) {
       activeChannelId.set(null);
@@ -2355,9 +2366,8 @@
       discovered = discovered.map((item) =>
         item.channel_id === id ? { ...item, joined: true } : item,
       );
-      if (wasOpen) await selectChannel(id);
-    } finally {
-      leaveTargetId = null;
+      // Not over a room opened since.
+      if (wasOpen && selectedId === null) await selectChannel(id);
     }
   }
 
@@ -2530,21 +2540,33 @@
   }
 
   function requestLeave(channelId: string) {
-    leaveTargetId = channelId;
+    leaveTarget = { id: channelId, name: roomNameOf(channelId) };
     leaveOpen = true;
   }
 
   function requestForget(channelId: string) {
-    forgetTargetId = channelId;
-    // Read now, not while the dialog closes: removing a stored room drops its
-    // row, which would flip the wording under the closing animation.
-    forgetTargetStored = storedChannelIds.has(channelId);
+    forgetTarget = {
+      id: channelId,
+      name: roomNameOf(channelId),
+      stored: storedChannelIds.has(channelId),
+    };
     forgetOpen = true;
   }
 
+  /** The room a confirmation was about is no longer one this device is in:
+   *  say so instead of acting on whatever is open now. */
+  function roomGone(id: string): boolean {
+    if (stillInRoom($channelsStore, id)) return false;
+    toastError(m.error_channels_not_found());
+    return true;
+  }
+
   async function handleForget() {
-    const id = forgetTargetId;
-    if (!id || forgettingIds.includes(id)) return;
+    const target = forgetTarget;
+    if (!target || forgettingIds.includes(target.id)) return;
+    const id = target.id;
+    // Joined while the question was up: it was about a room that was not.
+    if (stillInRoom($channelsStore, id)) return;
     forgettingIds = [...forgettingIds, id];
     // Hide first: a public room is still listed after we drop our copy of it,
     // so this is the half that actually takes it off the list; the delete
@@ -2554,7 +2576,8 @@
     hideChannel(id);
     let deleted = false;
     try {
-      if (storedChannelIds.has(id)) await forgetChannel(id);
+      // Only what the question said: hiding a listing deletes nothing.
+      if (target.stored && storedChannelIds.has(id)) await forgetChannel(id);
       deleted = true;
       // Only once it is really gone: a forget that failed brings the room
       // back, and it has to come back muted and ignoring whom it did.
@@ -2575,22 +2598,20 @@
   }
 
   async function handleDeleteOwned() {
-    const id = selectedId;
-    if (!id || deletingOwned) return;
+    const id = deleteTarget?.id;
+    if (!id || deletingOwned || roomGone(id)) return;
     deletingOwned = true;
     try {
       await deleteOwnedChannel(id);
       forgetChannelNotifyLevel(id);
       forgetChannelFavourite(id);
       forgetChannelIgnores(id);
-      roomInfoOpen = false;
-      activeChannelId.set(null);
-      members = [];
-      membersFor = null;
-      membersLoading = false;
-      membersError = null;
       discovered = discovered.filter((item) => item.channel_id !== id);
-      resetSearch();
+      // Another room may have been opened since; it stays as it is.
+      if (selectedId === id) {
+        clearSelection();
+        resetSearch();
+      }
       // After the conversation unmounts — its cleanup stashes the composer,
       // and a draft for a room we just deleted should not come back. Effects
       // flush in a microtask, so clearing in this tick ran before that cleanup.
@@ -2662,23 +2683,28 @@
     }
   }
 
+  /** `member` in the open room, for a question about them there. */
+  function memberTarget(member: ChannelMemberInfo): MemberTarget | null {
+    const room = roomTarget(selected);
+    return room ? { ...room, pubkey: member.member_pubkey, label: roomMemberLabel(member) } : null;
+  }
+
   function requestBan(member: ChannelMemberInfo) {
-    banTarget = member;
-    banRotates = !!selected?.is_owner && selected.visibility === 'private';
+    const target = memberTarget(member);
+    if (!target) return;
+    banTarget = { ...target, rotates: !!selected?.is_owner && selected.visibility === 'private' };
     banOpen = true;
   }
 
   // The target stays set while the dialog animates closed, so its title does
   // not lose the name; the next request replaces it.
   function confirmBan() {
-    if (banTarget) void handleBan(banTarget.member_pubkey);
+    if (banTarget) void handleBan(banTarget.id, banTarget.pubkey, banTarget.rotates);
   }
 
-  async function handleBan(memberPubkey: string) {
-    const id = selectedId;
-    if (!id || moderationBusy) return;
+  async function handleBan(id: string, memberPubkey: string, rotates: boolean) {
+    if (moderationBusy || roomGone(id)) return;
     moderatingMember = memberPubkey;
-    const rotates = !!selected?.is_owner && selected.visibility === 'private';
     try {
       await banChannelMember(id, memberPubkey);
       await refreshMembers(id, true);
@@ -2692,9 +2718,8 @@
     }
   }
 
-  async function handleUnban(memberPubkey: string) {
-    const id = selectedId;
-    if (!id || moderationBusy) return;
+  async function handleUnban(id: string, memberPubkey: string) {
+    if (moderationBusy || roomGone(id)) return;
     moderatingMember = memberPubkey;
     try {
       await unbanChannelMember(id, memberPubkey);
@@ -2706,9 +2731,8 @@
     }
   }
 
-  async function handleAddModerator(memberPubkey: string) {
-    const id = selectedId;
-    if (!id || moderationBusy) return;
+  async function handleAddModerator(id: string, memberPubkey: string) {
+    if (moderationBusy || roomGone(id)) return;
     moderatingMember = memberPubkey;
     try {
       await addChannelModerator(id, memberPubkey);
@@ -2721,17 +2745,16 @@
   }
 
   function requestRemoveModerator(member: ChannelMemberInfo) {
-    demoteTarget = member;
-    demoteOpen = true;
+    demoteTarget = memberTarget(member);
+    demoteOpen = demoteTarget !== null;
   }
 
   function confirmRemoveModerator() {
-    if (demoteTarget) void handleRemoveModerator(demoteTarget.member_pubkey);
+    if (demoteTarget) void handleRemoveModerator(demoteTarget.id, demoteTarget.pubkey);
   }
 
-  async function handleRemoveModerator(memberPubkey: string) {
-    const id = selectedId;
-    if (!id || moderationBusy) return;
+  async function handleRemoveModerator(id: string, memberPubkey: string) {
+    if (moderationBusy || roomGone(id)) return;
     moderatingMember = memberPubkey;
     try {
       await removeChannelModerator(id, memberPubkey);
@@ -2844,9 +2867,24 @@
     }
   }
 
+  function requestDelete() {
+    deleteTarget = roomTarget(selected);
+    deleteOpen = deleteTarget !== null;
+  }
+
+  function requestRotate() {
+    rotateTarget = roomTarget(selected);
+    rotateOpen = rotateTarget !== null;
+  }
+
+  function requestClaim() {
+    claimTarget = roomTarget(selected);
+    claimOpen = claimTarget !== null;
+  }
+
   async function handleRotateKey() {
-    const id = selectedId;
-    if (!id || rotatingKey) return;
+    const id = rotateTarget?.id;
+    if (!id || rotatingKey || roomGone(id)) return;
     rotatingKey = true;
     try {
       replaceChannel(await rotateChannelRoomKey(id));
@@ -2859,25 +2897,23 @@
   }
 
   function requestTransfer(member: ChannelMemberInfo) {
-    transferTarget = member;
-    transferOpen = true;
+    transferTarget = memberTarget(member);
+    transferOpen = transferTarget !== null;
   }
 
   async function handleTransfer() {
-    const id = selectedId;
     const target = transferTarget;
-    if (!id || !target || transferring) return;
+    if (!target || transferring || roomGone(target.id)) return;
     transferring = true;
     try {
-      await transferChannelOwnership(id, target.member_pubkey);
-      transferSent = { ...transferSent, [id]: target.member_pubkey };
+      await transferChannelOwnership(target.id, target.pubkey);
+      transferSent = { ...transferSent, [target.id]: target.pubkey };
       toastSuccess(m.channels_transfer_started());
       await refreshChannels().catch((e) => console.warn('refreshChannels after transfer failed:', e));
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
     } finally {
       transferring = false;
-      transferTarget = null;
     }
   }
 
@@ -2904,14 +2940,15 @@
   }
 
   async function handleClaim() {
-    const id = selectedId;
-    if (!id || claiming) return;
+    const id = claimTarget?.id;
+    if (!id || claiming || roomGone(id)) return;
     claiming = true;
     try {
       const successor = await claimChannelOwnership(id);
       toastSuccess(m.channels_claimed());
       await refreshChannels().catch((e) => console.warn('refreshChannels after claim failed:', e));
-      await selectChannel(successor.channel_id);
+      // Not over a room opened while it ran.
+      if (selectedId === id) await selectChannel(successor.channel_id);
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
     } finally {
@@ -4255,7 +4292,7 @@
                   class="icon-btn library-btn"
                   class:on={librarySettingsOpen}
                   class:shared={ownLibraryOpen[selectedChannelId] === true}
-                  onclick={() => (librarySettingsOpen = true)}
+                  onclick={() => openLibrarySettings(selectedChannelId)}
                   title={ownLibraryOpen[selectedChannelId] ? m.channels_library_button_open() : m.channels_library()}
                   aria-haspopup="dialog"
                   aria-expanded={librarySettingsOpen}
@@ -4477,7 +4514,7 @@
             <div class="successor-banner" role="status" in:slide={{ duration: revealMs }}>
               <span>{nomineeNotice}</span>
               {#if selected.can_claim}
-                <button class="ghost" disabled={claiming} onclick={() => (claimOpen = true)}>
+                <button class="ghost" disabled={claiming} onclick={requestClaim}>
                   {claiming ? m.channels_taking_over() : m.channels_claim_ownership()}
                 </button>
               {/if}
@@ -4887,7 +4924,7 @@
                               role="menuitem"
                               tabindex="-1"
                               disabled={moderationBusy}
-                              onclick={(e) => { closeCardMenu(e.currentTarget); handleUnban(mem.member_pubkey); }}
+                              onclick={(e) => { closeCardMenu(e.currentTarget); void handleUnban(selected.channel_id, mem.member_pubkey); }}
                             >{m.channels_unban()}</button>
                           {:else if !isChannelOwner(mem)}
                             <button
@@ -4915,7 +4952,7 @@
                               role="menuitem"
                               tabindex="-1"
                               disabled={moderationBusy}
-                              onclick={(e) => { closeCardMenu(e.currentTarget); handleAddModerator(mem.member_pubkey); }}
+                              onclick={(e) => { closeCardMenu(e.currentTarget); void handleAddModerator(selected.channel_id, mem.member_pubkey); }}
                             >{m.channels_add_moderator()}</button>
                           {/if}
                           {#if !transferPendingTo || transferPendingTo === mem.member_pubkey}
@@ -5407,7 +5444,7 @@
               class="ghost danger"
               aria-disabled={rotatingKey || moderationBusy}
               onclick={() => {
-                if (!rotatingKey && !moderationBusy) rotateOpen = true;
+                if (!rotatingKey && !moderationBusy) requestRotate();
               }}
             >
               {rotatingKey ? m.channels_rotating() : m.channels_rotate_btn()}
@@ -5473,7 +5510,7 @@
             class="conv-action conv-delete"
             aria-disabled={deletingOwned}
             onclick={() => {
-              if (!deletingOwned) deleteOpen = true;
+              if (!deletingOwned) requestDelete();
             }}
           >
             {deletingOwned ? m.channels_deleting() : m.channels_delete()}
@@ -5498,7 +5535,7 @@
 <ConfirmDialog
   bind:open={leaveOpen}
   title={m.channels_leave_confirm()}
-  message={m.channels_leave_confirm_body({ name: leaveTargetName })}
+  message={m.channels_leave_confirm_body({ name: leaveTarget?.name ?? '' })}
   confirmLabel={m.channels_leave()}
   danger
   onconfirm={handleLeave}
@@ -5507,9 +5544,7 @@
 <ConfirmDialog
   bind:open={transferOpen}
   title={m.channels_transfer_confirm()}
-  message={m.channels_transfer_confirm_body({
-    name: transferTarget ? roomMemberLabel(transferTarget) : '',
-  })}
+  message={aboutRoom(transferTarget, m.channels_transfer_confirm_body({ name: transferTarget?.label ?? '' }))}
   confirmLabel={m.channels_transfer_ownership()}
   danger
   onconfirm={handleTransfer}
@@ -5517,8 +5552,11 @@
 
 <ConfirmDialog
   bind:open={banOpen}
-  title={m.channels_ban_confirm({ name: banTarget ? roomMemberLabel(banTarget) : '' })}
-  message={banRotates ? m.channels_ban_confirm_body_rotates() : m.channels_ban_confirm_body()}
+  title={m.channels_ban_confirm({ name: banTarget?.label ?? '' })}
+  message={aboutRoom(
+    banTarget,
+    banTarget?.rotates ? m.channels_ban_confirm_body_rotates() : m.channels_ban_confirm_body(),
+  )}
   confirmLabel={m.channels_ban()}
   danger
   onconfirm={confirmBan}
@@ -5526,8 +5564,8 @@
 
 <ConfirmDialog
   bind:open={demoteOpen}
-  title={m.channels_remove_moderator_confirm({ name: demoteTarget ? roomMemberLabel(demoteTarget) : '' })}
-  message={m.channels_remove_moderator_confirm_body()}
+  title={m.channels_remove_moderator_confirm({ name: demoteTarget?.label ?? '' })}
+  message={aboutRoom(demoteTarget, m.channels_remove_moderator_confirm_body())}
   confirmLabel={m.channels_remove_moderator()}
   danger
   onconfirm={confirmRemoveModerator}
@@ -5536,7 +5574,7 @@
 <ConfirmDialog
   bind:open={claimOpen}
   title={m.channels_claim_confirm()}
-  message={m.channels_claim_confirm_body()}
+  message={aboutRoom(claimTarget, m.channels_claim_confirm_body())}
   confirmLabel={m.channels_claim_ownership()}
   danger
   onconfirm={handleClaim}
@@ -5545,7 +5583,7 @@
 <ConfirmDialog
   bind:open={rotateOpen}
   title={m.channels_rotate_confirm()}
-  message={m.channels_rotate_confirm_body()}
+  message={aboutRoom(rotateTarget, m.channels_rotate_confirm_body())}
   confirmLabel={m.channels_rotate_btn()}
   danger
   onconfirm={handleRotateKey}
@@ -5553,11 +5591,11 @@
 
 <ConfirmDialog
   bind:open={forgetOpen}
-  title={forgetTargetStored ? m.channels_forget_confirm() : m.channels_hide_listing_confirm()}
-  message={forgetTargetStored
-    ? m.channels_forget_confirm_body({ name: forgetTargetName })
-    : m.channels_hide_listing_confirm_body({ name: forgetTargetName })}
-  confirmLabel={forgetTargetStored ? m.channels_forget() : m.channels_hide_listing()}
+  title={forgetTarget?.stored ? m.channels_forget_confirm() : m.channels_hide_listing_confirm()}
+  message={forgetTarget?.stored
+    ? m.channels_forget_confirm_body({ name: forgetTarget.name })
+    : m.channels_hide_listing_confirm_body({ name: forgetTarget?.name ?? '' })}
+  confirmLabel={forgetTarget?.stored ? m.channels_forget() : m.channels_hide_listing()}
   danger
   onconfirm={handleForget}
 />
@@ -5565,23 +5603,27 @@
 <ConfirmDialog
   bind:open={deleteOpen}
   title={m.channels_delete_confirm()}
-  message={m.channels_delete_confirm_body({ name: selected?.name ?? '' })}
+  message={m.channels_delete_confirm_body({ name: deleteTarget?.name ?? '' })}
   confirmLabel={m.channels_delete()}
   danger
   onconfirm={handleDeleteOwned}
 />
 
-{#if selectedPrivate && selectedChannelId}
-  <RoomLibrarySettingsDialog
-    bind:open={librarySettingsOpen}
-    channelId={selectedChannelId}
-    onchange={(info) => (ownLibraryOpen = { ...ownLibraryOpen, [selectedChannelId]: info.open })}
-  />
+{#if librarySettingsRoom}
+  <!-- One per room: a folder still being added, or a switch still being saved,
+       must not draw its room's library in another's window. -->
+  {#key librarySettingsRoom}
+    <RoomLibrarySettingsDialog
+      bind:open={librarySettingsOpen}
+      channelId={librarySettingsRoom}
+      onchange={(channelId, info) => (ownLibraryOpen = { ...ownLibraryOpen, [channelId]: info.open })}
+    />
+  {/key}
 {/if}
-{#if libraryBrowseMember && selectedChannelId}
+{#if libraryBrowseMember}
   <RoomLibraryBrowser
     bind:open={libraryBrowseOpen}
-    channelId={selectedChannelId}
+    channelId={libraryBrowseMember.channelId}
     memberPubkey={libraryBrowseMember.pubkey}
     memberName={libraryBrowseMember.name}
   />

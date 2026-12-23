@@ -1632,6 +1632,13 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
+    // After the UDP pass, so a source just reasked that way is left to answer.
+    let redialed =
+        redial_due_active_sources(state, transfer_manager, source_manager, a4af_shared, tick_now).await;
+    if redialed > 0 {
+        debug!("Handed {redialed} source(s) due a reask back to running downloads");
+    }
+
     // Second pass: for remaining pending downloads, start new Kad + server searches.
     // Limit KAD searches per tick to avoid overwhelming the routing table when
     // many downloads are queued (eMule staggers source searches).

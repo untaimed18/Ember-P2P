@@ -199,6 +199,19 @@ pub enum OfferHold {
     Refused,
 }
 
+/// What a peer's refusal of a request we sent them did; see
+/// [`Database::decline_friend_request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FriendDeclineOutcome {
+    /// Nothing of ours was waiting on them.
+    NotPending,
+    /// They never accepted us: the row is gone, with what was queued in it.
+    Removed,
+    /// They were a friend once. The row and its conversation stay, as one who
+    /// removed us; the chat rows still queued for them, now failed.
+    Kept(Vec<i64>),
+}
+
 impl OfferHold {
     pub fn is_held(self) -> bool {
         !matches!(self, OfferHold::Refused)
@@ -651,6 +664,18 @@ pub struct OwnerRoomPolicy<'a> {
     pub language: Option<&'a str>,
 }
 
+/// What came of [`Database::commit_owner_channel_edit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerEditCommit {
+    /// Made, under the stamp its record must be signed with.
+    Stamped(i64),
+    /// Not made: these bans are in force, and the edit neither carries nor
+    /// lifts them.
+    UnseenBans(Vec<[u8; 32]>),
+    /// The room is not on this device.
+    NoRoom,
+}
+
 /// How a moderation snapshot is weighed against the one this device holds.
 #[derive(Debug, Clone, Copy)]
 enum ModerationOrder<'a> {
@@ -935,6 +960,9 @@ fn claimable_owner_silence(
 
 const CHAT_KEY_FILE: &str = "chat-history.key";
 const CHAT_CIPHERTEXT_PREFIX: &str = "EMBRCHAT1:";
+/// Marks a `chat_messages.body_hash` taken under the chat key; one without it
+/// is a bare hash from an earlier build. See [`Database::chat_body_index`].
+const CHAT_BODY_INDEX_PREFIX: &str = "k1:";
 const CHAT_UNAVAILABLE_TEXT: &str = "[Message unavailable]";
 /// `chat_messages.delivery` states. Added in schema v24; every pre-existing
 /// row defaults to `CHAT_DELIVERED` because it was only ever written after a
@@ -1327,6 +1355,14 @@ impl Database {
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_chat_messages_friend_id ON chat_messages(friend_hash, id);",
             )?;
+            // What `save_peer` evicts by and `get_peers` lists by. Older builds
+            // never name it. Only speed rests on it, so a failure is no reason
+            // not to open.
+            if let Err(e) = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_peers_banned_last_seen ON peers(banned, last_seen);",
+            ) {
+                warn!("Could not index the peers table: {e}");
+            }
             db.ensure_transfer_part_folders(&conn)?;
             db.ensure_chat_mailbox(&conn)?;
             db.ensure_chat_meta(&conn)?;
@@ -1470,33 +1506,38 @@ impl Database {
         }
     }
 
-    /// Every column sealed with the chat key, as `(table, ciphertext predicate)`.
+    /// Every column sealed with the chat key, as `(table, column, prefix)`. A
+    /// column sealed anywhere in this module or the ones under it belongs
+    /// here; `every_sealed_prefix_guards_the_chat_key` holds the prefixes to
+    /// it.
     ///
     /// Direct messages are only one of them. A profile that never opened a DM
     /// still has room history, join secrets, epoch keys and a parked handoff
-    /// seed under this key, and treating `chat_messages` as the whole story
-    /// rotates all of that away.
+    /// seed under this key, private messages outlive the rooms they came
+    /// through, and treating `chat_messages` as the whole story rotates all of
+    /// that away.
     ///
-    /// Both prefixes are matched with case-sensitive GLOB, matching
+    /// The prefixes are matched with case-sensitive GLOB, matching
     /// `starts_with` elsewhere: under LIKE a plaintext body beginning
     /// `embrchat1:` would count as ciphertext and seal chat permanently instead
     /// of minting a fresh key.
-    const CHAT_KEYED_COLUMNS: [(&'static str, &'static str); 8] = [
-        ("chat_messages", "message GLOB 'EMBRCHAT1:*'"),
-        ("channel_messages", "message GLOB 'EMBRCHAT1:*'"),
-        (
-            "channels",
-            "join_secret GLOB 'EMBRCSEC1:*' OR owner_seed GLOB 'EMBRCSEC1:*'",
-        ),
-        ("channel_key_epochs", "secret_enc GLOB 'EMBRCSEC1:*'"),
-        ("channel_handoff_pending", "owner_seed GLOB 'EMBRCSEC1:*'"),
-        ("channel_handoff_superseded", "owner_seed GLOB 'EMBRCSEC1:*'"),
-        ("channel_handoff_retired", "owner_seed GLOB 'EMBRCSEC1:*'"),
-        (
-            "chat_attachments",
-            "file_name GLOB 'EMBRCATT1:*' OR source_path GLOB 'EMBRCATT1:*' \
-             OR dest_path GLOB 'EMBRCATT1:*'",
-        ),
+    const CHAT_KEYED_COLUMNS: &'static [(&'static str, &'static str, &'static str)] = &[
+        ("chat_messages", "message", "EMBRCHAT1:"),
+        ("channel_messages", "message", "EMBRCHAT1:"),
+        ("channel_messages", "v2_body", "EMBRCV2F1:"),
+        ("channels", "join_secret", "EMBRCSEC1:"),
+        ("channels", "owner_seed", "EMBRCSEC1:"),
+        ("channel_key_epochs", "secret_enc", "EMBRCSEC1:"),
+        ("channel_handoff_pending", "owner_seed", "EMBRCSEC1:"),
+        ("channel_handoff_superseded", "owner_seed", "EMBRCSEC1:"),
+        ("channel_handoff_retired", "owner_seed", "EMBRCSEC1:"),
+        ("channel_departures_owed", "secret_enc", "EMBRCSEC1:"),
+        ("channel_drafts", "body", "EMBRCDRF1:"),
+        ("chat_attachments", "file_name", "EMBRCATT1:"),
+        ("chat_attachments", "source_path", "EMBRCATT1:"),
+        ("chat_attachments", "dest_path", "EMBRCATT1:"),
+        ("chat_attachments", "inbound_offer", "EMBRCATT1:"),
+        ("room_dm_messages", "body", "EMBRDM1:"),
     ];
 
     /// Whether anything in the database is still sealed under the chat key.
@@ -1504,23 +1545,23 @@ impl Database {
     /// Errors propagate rather than reading as `false`: the caller may only mint
     /// a replacement key once absence has actually been established.
     fn database_holds_chat_ciphertext(conn: &Connection) -> rusqlite::Result<bool> {
-        for (table, predicate) in Self::CHAT_KEYED_COLUMNS {
-            // A table missing from an older schema cannot hold ciphertext, and
-            // naming it in a prepared statement would fail before the predicate
-            // ever ran.
-            let table_exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-                 WHERE type='table' AND name=?1)",
-                [table],
+        for (table, column, prefix) in Self::CHAT_KEYED_COLUMNS {
+            // A table or column missing from an older schema cannot hold
+            // ciphertext, and naming it in a prepared statement would fail
+            // before the predicate ever ran. This runs ahead of the
+            // migrations, so one can well be missing.
+            let column_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                params![table, column],
                 |row| row.get(0),
             )?;
-            if !table_exists {
+            if !column_exists {
                 continue;
             }
             // Interpolated from `CHAT_KEYED_COLUMNS` only: compile-time literals,
             // never anything a caller or peer supplied.
             let found: bool = conn.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate} LIMIT 1)"),
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} GLOB '{prefix}*' LIMIT 1)"),
                 [],
                 |row| row.get(0),
             )?;
@@ -1629,8 +1670,101 @@ impl Database {
             .map_err(|_| anyhow::anyhow!("Chat history row {id} decrypted to invalid UTF-8"))
     }
 
+    /// A message's body hash as receipts and timers carry it. Never stored: it
+    /// has no key, so beside a sealed row it lets anyone holding the file test
+    /// guesses at what a short message says. See [`Self::chat_body_index`].
     fn friend_chat_body_hash_hex(message: &str) -> String {
         hex::encode(chat_body_hash(message))
+    }
+
+    /// What `chat_messages.body_hash` holds for the body whose wire hash is
+    /// `wire_hash`: that hash under a key derived from the chat key, and bound
+    /// to the friend, so the same words to two friends do not look alike.
+    ///
+    /// Taken over the wire hash rather than the text so a receipt, which has
+    /// only the hash, finds its row, and so a row that still holds a bare one
+    /// is moved over without opening it. [`CHAT_BODY_INDEX_PREFIX`] tells the
+    /// two apart; a build that predates it matches no receipt to such a row
+    /// and sends none for it, which costs a "Seen" and nothing else.
+    fn chat_body_index(key: &[u8; 32], friend_hash: &str, wire_hash: &str) -> String {
+        let index_key = blake3::derive_key("Ember 2026-12 friend chat body index v1", key);
+        let mut hasher = blake3::Hasher::new_keyed(&index_key);
+        hasher.update(friend_hash.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(wire_hash.to_ascii_lowercase().as_bytes());
+        format!("{CHAT_BODY_INDEX_PREFIX}{}", hex::encode(&hasher.finalize().as_bytes()[..16]))
+    }
+
+    /// [`Self::chat_body_index`] under this database's key; the wire hash
+    /// itself while chat is locked, which still finds a row not moved over yet.
+    fn chat_body_index_or_wire(&self, friend_hash: &str, wire_hash: &str) -> String {
+        match self.chat_key.as_deref() {
+            Some(key) => Self::chat_body_index(key, friend_hash, wire_hash),
+            None => wire_hash.to_string(),
+        }
+    }
+
+    /// Put the bare body hashes earlier builds stored under the chat key; see
+    /// [`Self::chat_body_index`]. Returns how many rows it rewrote.
+    ///
+    /// For the background, on every start: a downgrade writes bare ones again.
+    /// A few hundred rows at a time, each batch its own transaction and turn
+    /// on the connection, so it holds nothing up and one cut short goes on at
+    /// the next start. Rows not reached yet still match, as every lookup asks
+    /// for both forms. Nothing while chat is locked.
+    pub fn key_chat_body_hashes(&self) -> anyhow::Result<usize> {
+        const ROWS_PER_BATCH: i64 = 500;
+        let Some(key) = self.chat_key.as_deref() else {
+            return Ok(0);
+        };
+        let mut rewritten = 0usize;
+        let mut after = 0i64;
+        loop {
+            let mut conn = self.conn.lock();
+            let rows: Vec<(i64, String, String)> = conn
+                .prepare_cached(
+                    "SELECT id, friend_hash, body_hash FROM chat_messages
+                     WHERE id > ?1 ORDER BY id LIMIT ?2",
+                )?
+                .query_map(params![after, ROWS_PER_BATCH], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some((last, ..)) = rows.last() else {
+                break;
+            };
+            after = *last;
+            let bare: Vec<_> = rows
+                .iter()
+                .filter(|(_, _, held)| !held.is_empty() && !held.starts_with(CHAT_BODY_INDEX_PREFIX))
+                .collect();
+            if bare.is_empty() {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            {
+                let mut update =
+                    tx.prepare_cached("UPDATE chat_messages SET body_hash = ?1 WHERE id = ?2")?;
+                for (id, friend_hash, held) in &bare {
+                    update.execute(params![Self::chat_body_index(key, friend_hash, held), id])?;
+                }
+            }
+            tx.commit()?;
+            rewritten += bare.len();
+            drop(conn);
+            // The lock is not a fair one: leave whoever waits for it a turn.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if rewritten > 0 {
+            // `secure_delete` wiped the old values from the file's pages; this
+            // takes them out of the write-ahead log as well. No VACUUM, which
+            // on a large database would hold up the next launch.
+            let conn = self.conn.lock();
+            if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                warn!("Could not empty the write-ahead log of old chat body hashes: {e}");
+            }
+        }
+        Ok(rewritten)
     }
 
     /// Fill `body_hash` on rows written before schema v45, so a later receipt
@@ -1662,7 +1796,10 @@ impl Database {
             };
             tx.execute(
                 "UPDATE chat_messages SET body_hash = ?1 WHERE id = ?2",
-                params![Self::friend_chat_body_hash_hex(&plain), id],
+                params![
+                    Self::chat_body_index(key, &friend_hash, &Self::friend_chat_body_hash_hex(&plain)),
+                    id
+                ],
             )?;
             filled += 1;
         }
@@ -4821,25 +4958,38 @@ impl Database {
         Ok(())
     }
 
+    /// Record a peer as last seen on the network.
+    ///
+    /// Never writes `banned`, whatever `peer.banned` says, and leaves a banned
+    /// row's addresses alone. KAD contacts and bans share the `id` column, and
+    /// a contact's id is whatever its sender claimed: a banned peer answering
+    /// our hello under its own user hash lifted its ban and replaced the
+    /// addresses the ban covers. Only [`Self::ban_peer`], [`Self::unban_peer`],
+    /// [`Self::add_banned_peer_address`] and [`Self::reset_security_policy`]
+    /// decide a ban.
     pub fn save_peer(&self, peer: &PeerInfo) -> anyhow::Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
         let addresses = serde_json::to_string(&peer.addresses)?;
-        conn.execute(
-            "INSERT INTO peers (id, addresses, nickname, last_seen, files_shared, banned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        let tx = conn.transaction()?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peers WHERE id = ?1)",
+            params![peer.id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO peers (id, addresses, nickname, last_seen, files_shared)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
-               addresses = excluded.addresses,
+               addresses = CASE WHEN peers.banned = 0 THEN excluded.addresses ELSE peers.addresses END,
                nickname = excluded.nickname,
                last_seen = excluded.last_seen,
-               files_shared = excluded.files_shared,
-               banned = excluded.banned",
+               files_shared = excluded.files_shared",
             params![
                 peer.id,
                 addresses,
                 peer.nickname,
                 peer.last_seen,
                 peer.files_shared,
-                peer.banned as i32,
             ],
         )?;
         // Banned rows are exempt. A ban is a user decision with no natural
@@ -4848,15 +4998,25 @@ impl Database {
         // a hash we had never met starts at 0 and is evicted immediately).
         // The ban list is rebuilt from `banned = 1` at startup, so eviction
         // silently un-banned peers within days on an active node.
-        conn.execute(
-            "DELETE FROM peers WHERE id IN (
-                SELECT id FROM peers
-                WHERE banned = 0
-                ORDER BY last_seen DESC
-                LIMIT -1 OFFSET ?1
-            )",
-            params![MAX_PEERS_ROWS],
-        )?;
+        //
+        // Only a new row can put the table past the cap, so a peer seen again,
+        // which is nearly every call, costs no count and no sort.
+        if !known {
+            let held: i64 =
+                tx.query_row("SELECT COUNT(*) FROM peers WHERE banned = 0", [], |row| row.get(0))?;
+            if held > MAX_PEERS_ROWS {
+                tx.execute(
+                    "DELETE FROM peers WHERE id IN (
+                        SELECT id FROM peers
+                        WHERE banned = 0
+                        ORDER BY last_seen ASC
+                        LIMIT ?1
+                    )",
+                    params![held - MAX_PEERS_ROWS],
+                )?;
+            }
+        }
+        tx.commit()?;
         self.bump_peers_generation();
         Ok(())
     }
@@ -5264,14 +5424,18 @@ impl Database {
 
     #[cfg(test)]
     pub fn get_incomplete_downloads(&self) -> anyhow::Result<Vec<Transfer>> {
-        self.get_incomplete_downloads_page(usize::MAX, 0)
+        Ok(self.get_incomplete_downloads_page(usize::MAX, 0)?.0)
     }
 
+    /// Up to `limit` unfinished downloads from `offset`, with how many rows
+    /// were read for them. A row that cannot be read is left out of the
+    /// downloads but counted: paging on by the downloads alone fell behind,
+    /// restored rows twice, and stopped at a page of nothing but such rows.
     pub fn get_incomplete_downloads_page(
         &self,
         limit: usize,
         offset: usize,
-    ) -> anyhow::Result<Vec<Transfer>> {
+    ) -> anyhow::Result<(Vec<Transfer>, usize)> {
         let conn = self.conn.lock();
         // Include `failed` so Temp `.part` files for hash-failed downloads are
         // still owned by a known transfer id and survive orphan sweep. They are
@@ -5286,6 +5450,7 @@ impl Database {
              LIMIT ?1 OFFSET ?2"
         )?;
 
+        let mut rows_read = 0usize;
         let transfers = stmt
             .query_map(
                 params![
@@ -5440,6 +5605,7 @@ impl Database {
                     })
                 },
             )?
+            .inspect(|_| rows_read += 1)
             .filter_map(|r| match r {
                 Ok(v) => Some(v),
                 Err(e) => {
@@ -5449,7 +5615,7 @@ impl Database {
             })
             .collect();
 
-        Ok(transfers)
+        Ok((transfers, rows_read))
     }
 
     /// Deterministically quarantine legacy pending rows beyond the one global
@@ -6046,6 +6212,46 @@ impl Database {
         }
         tx.commit()?;
         Ok(since)
+    }
+
+    /// Where the volume of each download folder is mounted, as `(folder, mount
+    /// point)`, for those on one of their own; see
+    /// `part_folders::remember_volumes`. Created on first use for the same
+    /// reason as [`Self::ensure_transfer_part_folders_locked`].
+    fn ensure_download_folder_mounts_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS download_folder_mounts (
+                folder TEXT PRIMARY KEY,
+                mount TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    pub fn download_folder_mounts(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock();
+        Self::ensure_download_folder_mounts_locked(&conn)?;
+        let mut stmt = conn.prepare("SELECT folder, mount FROM download_folder_mounts")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Put `mounts` in place of every one recorded.
+    pub fn set_download_folder_mounts(&self, mounts: &[(String, String)]) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock();
+        Self::ensure_download_folder_mounts_locked(&conn)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM download_folder_mounts", [])?;
+        for (folder, mount) in mounts {
+            tx.execute(
+                "INSERT OR REPLACE INTO download_folder_mounts (folder, mount) VALUES (?1, ?2)",
+                params![folder, mount],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The download folder each download's `.part` was last recorded in.
@@ -7208,6 +7414,7 @@ impl Database {
             .optional()?;
         Self::ensure_friend_removal_locked(&tx)?;
         tx.execute("DELETE FROM friends_removed_us WHERE user_hash = ?1", params![user_hash])?;
+        tx.execute("DELETE FROM friends_once_mutual WHERE user_hash = ?1", params![user_hash])?;
         if let Some((last_ip, last_port)) = mutual {
             tx.execute(
                 "INSERT INTO friend_removal_notices (user_hash, last_ip, last_port, queued_at) \
@@ -7315,25 +7522,57 @@ impl Database {
 
     /// Act on a peer's refusal of a request we sent them.
     ///
-    /// Deletes only a `friends` row they have never accepted. `mutual = 0` is
-    /// the whole of the guard: once a friendship is established their refusal
-    /// of a request that no longer exists must not be able to end it, and the
-    /// wire message carries nothing but an identity, so the row's own state is
-    /// the only thing that can decide whether it is still refusable.
+    /// Deletes only a `friends` row they have never accepted. Once a
+    /// friendship is established their refusal of a request that no longer
+    /// exists must not be able to end it, and the wire message carries nothing
+    /// but an identity, so what is on record here is the only thing that can
+    /// decide whether it is still refusable.
     ///
-    /// `Ok(false)` when there was nothing pending — they accepted first, or we
-    /// removed them in the meantime.
-    pub fn decline_friend_request(&self, user_hash: &str) -> anyhow::Result<bool> {
+    /// `mutual = 0` alone does not say they never accepted: a friend who
+    /// removed us, and whom the user then added again, has it too, and their
+    /// refusal deleted the whole conversation. Such a row, once mutual (see
+    /// [`Self::ensure_friend_removal_locked`]) or with chat or files that
+    /// passed between us, goes back to one that removed us instead, with
+    /// everything in it.
+    pub fn decline_friend_request(&self, user_hash: &str) -> anyhow::Result<FriendDeclineOutcome> {
         let conn = self.conn.lock();
+        Self::ensure_friend_removal_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let tx = conn.unchecked_transaction()?;
-        let removed = tx.execute(
+        // One marked as having removed us has no request of ours to refuse:
+        // adding them again is what clears the mark.
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM friends WHERE user_hash = ?1 AND mutual = 0
+                 AND user_hash NOT IN (SELECT user_hash FROM friends_removed_us))",
+            params![user_hash],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            return Ok(FriendDeclineOutcome::NotPending);
+        }
+        // The chat and files stand in for the mark on a friendship that ended
+        // and was asked for again before the mark was kept.
+        let was_friend: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM friends_once_mutual WHERE user_hash = ?1)
+                 OR EXISTS(SELECT 1 FROM chat_messages WHERE friend_hash = ?1 AND delivery = ?2)
+                 OR EXISTS(SELECT 1 FROM chat_attachments
+                            WHERE friend_hash = ?1 AND (direction = 'received' OR status = 'complete'))",
+            params![user_hash, CHAT_DELIVERED],
+            |row| row.get(0),
+        )?;
+        if was_friend {
+            let failed = Self::note_removed_us_locked(&tx, user_hash)?;
+            tx.execute(
+                "DELETE FROM friend_request_retractions WHERE user_hash = ?1",
+                params![user_hash],
+            )?;
+            tx.commit()?;
+            return Ok(FriendDeclineOutcome::Kept(failed));
+        }
+        tx.execute(
             "DELETE FROM friends WHERE user_hash = ?1 AND mutual = 0",
             params![user_hash],
         )?;
-        if removed == 0 {
-            tx.commit()?;
-            return Ok(false);
-        }
         // As removal does: queued messages would otherwise stay counted as
         // pending, and a `sent` attachment row is a live read grant that a
         // later re-add would bring back.
@@ -7353,7 +7592,7 @@ impl Database {
             params![user_hash],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(FriendDeclineOutcome::Removed)
     }
 
     /// Queue a refusal of `user_hash`'s request for delivery.
@@ -7523,6 +7762,10 @@ impl Database {
     /// Removal notices owed to former mutual friends, and our note of the
     /// friends who removed us. Tables of their own for the reason
     /// [`Self::ensure_chat_timers_locked`] gives.
+    ///
+    /// `friends_once_mutual` keeps, past their being added again, that a
+    /// friend who removed us had been mutual, which `friends.mutual` no longer
+    /// says ([`Self::decline_friend_request`]). It goes with the friend.
     fn ensure_friend_removal_locked(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS friend_removal_notices (
@@ -7534,6 +7777,9 @@ impl Database {
             CREATE TABLE IF NOT EXISTS friends_removed_us (
                 user_hash TEXT PRIMARY KEY,
                 removed_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS friends_once_mutual (
+                user_hash TEXT PRIMARY KEY
             );",
         )?;
         Ok(())
@@ -7544,6 +7790,13 @@ impl Database {
     fn clear_friend_removal_locked(tx: &Connection, user_hash: &str) -> anyhow::Result<()> {
         Self::ensure_friend_removal_locked(tx)?;
         tx.execute("DELETE FROM friend_removal_notices WHERE user_hash = ?1", params![user_hash])?;
+        // Kept past the mark itself, and so also for a mark made by a build
+        // that did not record it.
+        tx.execute(
+            "INSERT OR IGNORE INTO friends_once_mutual (user_hash)
+             SELECT user_hash FROM friends_removed_us WHERE user_hash = ?1",
+            params![user_hash],
+        )?;
         tx.execute("DELETE FROM friends_removed_us WHERE user_hash = ?1", params![user_hash])?;
         Ok(())
     }
@@ -7604,9 +7857,22 @@ impl Database {
         if updated == 0 {
             return Ok(None);
         }
+        let failed = Self::note_removed_us_locked(&tx, user_hash)?;
+        tx.commit()?;
+        Ok(Some(failed))
+    }
+
+    /// Mark `user_hash`, whose row is one-sided, as a friend who removed us,
+    /// and stop what is queued or left for them. The caller has ensured the
+    /// removal and mailbox tables. Returns the chat rows that failed.
+    fn note_removed_us_locked(tx: &Connection, user_hash: &str) -> anyhow::Result<Vec<i64>> {
         tx.execute(
             "INSERT OR REPLACE INTO friends_removed_us (user_hash, removed_at) VALUES (?1, ?2)",
             params![user_hash, chrono::Utc::now().timestamp()],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO friends_once_mutual (user_hash) VALUES (?1)",
+            params![user_hash],
         )?;
         let failed: Vec<i64> = tx
             .prepare(
@@ -7619,8 +7885,7 @@ impl Database {
             "UPDATE friend_chat_caps SET mailbox = 0 WHERE friend_hash = ?1",
             params![user_hash],
         )?;
-        tx.commit()?;
-        Ok(Some(failed))
+        Ok(failed)
     }
 
     /// The friends who removed us and have not added us back.
@@ -7700,6 +7965,7 @@ impl Database {
         )?;
         // Nor the removal notice: a block sends nothing.
         Self::clear_friend_removal_locked(&tx, user_hash)?;
+        tx.execute("DELETE FROM friends_once_mutual WHERE user_hash = ?1", params![user_hash])?;
         tx.commit()?;
         Ok(())
     }
@@ -8530,7 +8796,11 @@ impl Database {
         // age out the oldest entries on insert so the DB stays compact.
         const MAX_MESSAGES_PER_FRIEND: i64 = 5_000;
         let now = chrono::Utc::now().timestamp();
-        let body_hash = Self::friend_chat_body_hash_hex(message);
+        let body_hash = Self::chat_body_index(
+            self.require_chat_key()?,
+            friend_hash,
+            &Self::friend_chat_body_hash_hex(message),
+        );
         tx.execute(
             "INSERT INTO chat_messages (friend_hash, direction, message, timestamp, read, delivery, seen, body_hash) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
@@ -8656,7 +8926,7 @@ impl Database {
         let expiry = match peer_ttl.filter(|ttl| *ttl > 0) {
             Some(ttl) => {
                 let body_hash = Self::friend_chat_body_hash_hex(message);
-                Self::apply_peer_chat_ttl_in(&tx, friend_hash, &body_hash, ttl)?
+                self.apply_peer_chat_ttl_in(&tx, friend_hash, &body_hash, ttl)?
                     .and_then(|(row, at)| at.map(|at| (row, at)))
             }
             None => None,
@@ -8963,12 +9233,13 @@ impl Database {
         else {
             return Ok(false);
         };
-        let encrypted =
-            Self::encrypt_chat_body(self.require_chat_key()?, id, friend_hash, &direction, timestamp, text)?;
+        let key = self.require_chat_key()?;
+        let encrypted = Self::encrypt_chat_body(key, id, friend_hash, &direction, timestamp, text)?;
+        let body_hash = Self::chat_body_index(key, friend_hash, &Self::friend_chat_body_hash_hex(text));
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE chat_messages SET message = ?1, body_hash = ?2 WHERE id = ?3",
-            params![encrypted, Self::friend_chat_body_hash_hex(text), id],
+            params![encrypted, body_hash, id],
         )?;
         tx.execute(
             "UPDATE chat_message_meta SET edited_at = ?1 WHERE message_id = ?2",
@@ -9659,7 +9930,7 @@ impl Database {
         let conn = self.conn.lock();
         self.ensure_chat_timers(&conn)?;
         let tx = conn.unchecked_transaction()?;
-        let applied = Self::apply_peer_chat_ttl_in(&tx, friend_hash, body_hash, ttl_secs)?;
+        let applied = self.apply_peer_chat_ttl_in(&tx, friend_hash, body_hash, ttl_secs)?;
         tx.commit()?;
         Ok(applied)
     }
@@ -9667,6 +9938,7 @@ impl Database {
     /// The body of [`Self::apply_peer_chat_ttl`], inside the caller's
     /// transaction.
     fn apply_peer_chat_ttl_in(
+        &self,
         tx: &Connection,
         friend_hash: &str,
         body_hash: &str,
@@ -9676,13 +9948,14 @@ impl Database {
         let Some((id, read)) = tx
             .query_row(
                 "SELECT id, read FROM chat_messages \
-                 WHERE friend_hash = ?1 AND direction = 'received' AND body_hash = ?2 \
+                 WHERE friend_hash = ?1 AND direction = 'received' AND body_hash IN (?2, ?4) \
                    AND timestamp >= ?3 \
                  ORDER BY id DESC LIMIT 1",
                 params![
                     friend_hash,
                     body_hash,
-                    now - crate::types::CHAT_DISAPPEAR_PEER_WINDOW_SECS
+                    now - crate::types::CHAT_DISAPPEAR_PEER_WINDOW_SECS,
+                    self.chat_body_index_or_wire(friend_hash, body_hash)
                 ],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)),
             )
@@ -9941,17 +10214,30 @@ impl Database {
     /// Body hash of the newest received message this device has already read,
     /// for a read-receipt watermark. `None` if there is nothing to acknowledge.
     pub fn latest_read_received_hash(&self, friend_hash: &str) -> anyhow::Result<Option<String>> {
-        let conn = self.conn.lock();
-        let hash: Option<String> = conn
-            .query_row(
-                "SELECT body_hash FROM chat_messages \
+        let row: Option<(String, i64, i64, String)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT body_hash, id, timestamp, message FROM chat_messages \
                  WHERE friend_hash = ?1 AND direction = 'received' AND read = 1 AND body_hash != '' \
                  ORDER BY id DESC LIMIT 1",
                 params![friend_hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .optional()?;
-        Ok(hash.filter(|h| !h.is_empty()))
+            .optional()?
+        };
+        let Some((held, id, timestamp, stored)) = row else {
+            return Ok(None);
+        };
+        if !held.starts_with(CHAT_BODY_INDEX_PREFIX) {
+            return Ok(Some(held));
+        }
+        // The friend knows the line by its bare hash, which only its text
+        // gives. One that does not open is not acknowledged.
+        Ok(self.chat_key.as_deref().and_then(|key| {
+            Self::decrypt_chat_body(key, id, friend_hash, "received", timestamp, &stored)
+                .ok()
+                .map(|text| Self::friend_chat_body_hash_hex(&text))
+        }))
     }
 
     /// Mark our sent messages up through the one named by `body_hash` as seen.
@@ -9978,14 +10264,16 @@ impl Database {
         let matches: Vec<i64> = {
             let mut stmt = conn.prepare(
                 "SELECT id FROM chat_messages \
-                 WHERE friend_hash = ?1 AND direction = 'sent' AND body_hash = ?2 \
+                 WHERE friend_hash = ?1 AND direction = 'sent' AND body_hash IN (?2, ?5) \
                    AND delivery = ?3 \
                  ORDER BY id DESC LIMIT ?4",
             )?;
             let limit = i64::try_from(passed_over.len()).unwrap_or(i64::MAX).saturating_add(1);
-            let rows = stmt.query_map(params![friend_hash, body_hash, CHAT_DELIVERED, limit], |row| {
-                row.get::<_, i64>(0)
-            })?;
+            let index = self.chat_body_index_or_wire(friend_hash, body_hash);
+            let rows = stmt.query_map(
+                params![friend_hash, body_hash, CHAT_DELIVERED, limit, index],
+                |row| row.get::<_, i64>(0),
+            )?;
             rows.collect::<Result<_, _>>()?
         };
         let Some(id) = matches
@@ -12819,6 +13107,9 @@ impl Database {
             if transition == ChannelHandoffTransition::Refused {
                 return Ok(false);
             }
+            if transition != ChannelHandoffTransition::Linked {
+                Self::owe_handoff_copy_locked(&tx, old_channel_id, successor_channel_id)?;
+            }
             tx.commit()?;
             bump_channel_roster_generation(old_channel_id);
             bump_channel_roster_generation(successor_channel_id);
@@ -13023,76 +13314,194 @@ impl Database {
     /// Copy history into the successor and drop the nominee-side seed rows.
     ///
     /// Outside the handoff transaction: 5,000 inserts is too long to hold the
-    /// write lock for, and it is safe to resume because `predecessor_id` is
-    /// already recorded and the message IDs are deterministic.
-    ///
-    /// Copies keep their read flag, and the old room's copied lines are then
-    /// marked read, so an unread line is counted once, in the successor.
-    /// Marked only after every copy: a resumed copy takes its flag from the
-    /// old line.
+    /// write lock for. The copy that transaction left owed
+    /// ([`Self::owe_handoff_copy_locked`]) goes over in batches, each one
+    /// transaction with how far it got, so one cut short by a crash or an
+    /// error goes on from there ([`Self::resume_channel_handoff_copies`]).
     fn finish_channel_handoff(
         &self,
         old_channel_id: &str,
         successor_channel_id: &str,
     ) -> anyhow::Result<()> {
-        let history = self.get_channel_messages_opened(old_channel_id, 5_000, None)?;
-        let mut copied_unread = Vec::new();
-        // A line that would not open here is left behind rather than copied as
-        // its "unavailable" stand-in, which the successor would then hold as
-        // though its author had written it.
-        for row in history
-            .into_iter()
-            .rev()
-            .filter_map(|(row, readable)| readable.then_some(row))
-        {
-            let msg_id = format!("handoff-{old_channel_id}-{}", row.id);
-            // No signature travels with a handoff copy. The author signed the
-            // line against the *old* room's id, so the original does not verify
-            // under the successor's, and re-signing here is the forgery the
-            // signature exists to prevent. The copy stays readable locally and
-            // is not re-served to anyone else.
-            let copied = self.insert_channel_message(
-                successor_channel_id,
-                &row.sender_pubkey,
-                &row.direction,
-                &row.message,
-                &msg_id,
-                row.timestamp,
-                "",
-                row.read,
-            );
-            // `row.message` is the body without its signed trailer, which could
-            // not verify here anyway, so the quote is carried by pointing the
-            // copy at its parent's copy. Oldest first, so that copy is already
-            // written; local-only like the rest of a handoff copy.
-            if copied.is_ok() && !row.read {
-                copied_unread.push(row.id);
-            }
-            if let (Ok(copy_id), Some(parent)) = (copied, row.reply_parent.as_ref()) {
-                let _ = self.conn.lock().execute(
-                    "UPDATE channel_messages SET reply_to = ?1 WHERE id = ?2",
-                    params![format!("handoff-{old_channel_id}-{}", parent.id), copy_id],
-                );
-            }
-        }
-        // Only lines whose copy landed, so each unread line is counted once:
-        // in the successor if it was copied, here if it was not (past the copy
-        // window, or a copy that failed).
-        if !copied_unread.is_empty() {
-            let mut conn = self.conn.lock();
-            let tx = conn.transaction()?;
-            {
-                let mut mark = tx.prepare(
-                    "UPDATE channel_messages SET read = 1 WHERE channel_id = ?1 AND id = ?2",
-                )?;
-                for id in copied_unread {
-                    mark.execute(params![old_channel_id, id])?;
-                }
-            }
-            tx.commit()?;
+        // The move itself stands whatever becomes of the copy, which stays
+        // owed and is tried again at the next start.
+        if let Err(e) = self.copy_owed_handoff_history(old_channel_id, successor_channel_id) {
+            warn!("History of room {old_channel_id} not all copied to its successor yet: {e}");
         }
         let _ = self.clear_handoff_pending(old_channel_id);
         Ok(())
+    }
+
+    /// Lines one batch of a handoff's history copy carries over.
+    const HANDOFF_COPY_BATCH: usize = 200;
+
+    /// Handoffs whose history is not all copied yet, with the last line of the
+    /// old room that was. Created on first use like `channel_handoff_commits`;
+    /// an older build never names it, and copies in one go as it always did.
+    fn ensure_channel_handoff_copies_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS channel_handoff_copies (
+                old_channel_id TEXT PRIMARY KEY,
+                successor_id TEXT NOT NULL,
+                copied_through INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// Record, in the transaction that moves a room, that its history is still
+    /// to be copied. One already under way keeps its place.
+    fn owe_handoff_copy_locked(conn: &Connection, old_channel_id: &str, successor_id: &str) -> anyhow::Result<()> {
+        Self::ensure_channel_handoff_copies_locked(conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO channel_handoff_copies (old_channel_id, successor_id) VALUES (?1, ?2)",
+            params![old_channel_id, successor_id],
+        )?;
+        Ok(())
+    }
+
+    /// Copy what is still owed of a handoff's history, then forget it was.
+    /// Nothing when nothing is; put off while chat is locked, when no line
+    /// would open.
+    fn copy_owed_handoff_history(&self, old_channel_id: &str, successor_id: &str) -> anyhow::Result<()> {
+        if self.chat_key.is_none() {
+            return Ok(());
+        }
+        let owed: Option<(i64, i64)> = {
+            let conn = self.conn.lock();
+            Self::ensure_channel_handoff_copies_locked(&conn)?;
+            conn.query_row(
+                "SELECT copied_through,
+                        (SELECT COUNT(*) FROM channel_messages WHERE channel_id = ?2)
+                 FROM channel_handoff_copies WHERE old_channel_id = ?1 AND successor_id = ?2",
+                params![old_channel_id, successor_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        };
+        let Some((copied_through, held)) = owed else {
+            return Ok(());
+        };
+        // A line that would not open here is left behind rather than copied as
+        // its "unavailable" stand-in, which the successor would then hold as
+        // though its author had written it.
+        let mut history: Vec<ChannelMessageRow> = self
+            .get_channel_messages_opened(old_channel_id, Self::CHANNEL_MESSAGES_PER_CHANNEL, None)?
+            .into_iter()
+            .rev()
+            .filter_map(|(row, readable)| (readable && row.id > copied_through).then_some(row))
+            .collect();
+        // The successor keeps its newest rows by id, so on a copy resumed after
+        // it took lines of its own, the oldest history gives way to those.
+        let room = Self::CHANNEL_MESSAGES_PER_CHANNEL.saturating_sub(held).max(0) as usize;
+        history.drain(..history.len().saturating_sub(room));
+        for batch in history.chunks(Self::HANDOFF_COPY_BATCH) {
+            if !self.copy_handoff_batch(old_channel_id, successor_id, batch)? {
+                break;
+            }
+        }
+        self.conn.lock().execute(
+            "DELETE FROM channel_handoff_copies WHERE old_channel_id = ?1",
+            params![old_channel_id],
+        )?;
+        Ok(())
+    }
+
+    /// Copy `batch`, oldest first, in one transaction. `false`, copying
+    /// nothing, when the successor is no longer here.
+    ///
+    /// Copies keep their read flag, and the old room's copied lines are marked
+    /// read with them, so an unread line is counted once, in the successor;
+    /// one never copied stays unread in the old room.
+    fn copy_handoff_batch(
+        &self,
+        old_channel_id: &str,
+        successor_id: &str,
+        batch: &[ChannelMessageRow],
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if !Self::channel_live_locked(&tx, successor_id)? {
+            return Ok(false);
+        }
+        for row in batch {
+            let msg_id = format!("handoff-{old_channel_id}-{}", row.id);
+            // One the user has removed from the successor since stays removed.
+            if !Self::channel_message_forgotten_locked(&tx, successor_id, &msg_id, &row.sender_pubkey)? {
+                // No signature travels with a handoff copy. The author signed
+                // the line against the *old* room's id, so the original does
+                // not verify under the successor's, and re-signing here is the
+                // forgery the signature exists to prevent. The copy stays
+                // readable locally and is not re-served to anyone else.
+                let copy_id = self.insert_channel_message_locked(
+                    &tx,
+                    successor_id,
+                    &row.sender_pubkey,
+                    &row.direction,
+                    &row.message,
+                    &msg_id,
+                    row.timestamp,
+                    "",
+                    row.read,
+                    None,
+                )?;
+                // `row.message` is the body without its signed trailer, which
+                // could not verify here anyway, so the quote is carried by
+                // pointing the copy at its parent's copy. Oldest first, so that
+                // copy is already written; local-only like the rest of it.
+                if let Some(parent) = row.reply_parent.as_ref() {
+                    tx.execute(
+                        "UPDATE channel_messages SET reply_to = ?1 WHERE id = ?2",
+                        params![format!("handoff-{old_channel_id}-{}", parent.id), copy_id],
+                    )?;
+                }
+            }
+            if !row.read {
+                tx.execute(
+                    "UPDATE channel_messages SET read = 1 WHERE channel_id = ?1 AND id = ?2",
+                    params![old_channel_id, row.id],
+                )?;
+            }
+        }
+        if let Some(last) = batch.last() {
+            tx.execute(
+                "UPDATE channel_handoff_copies SET copied_through = ?2 WHERE old_channel_id = ?1",
+                params![old_channel_id, last.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Finish the history copies a crash cut short. At startup, before the
+    /// successors take lines of their own. Returns how many were taken up.
+    pub fn resume_channel_handoff_copies(&self) -> anyhow::Result<usize> {
+        if self.chat_key.is_none() {
+            return Ok(0);
+        }
+        let owed: Vec<(String, String)> = {
+            let conn = self.conn.lock();
+            Self::ensure_channel_handoff_copies_locked(&conn)?;
+            // A room forgotten or deleted since has nothing to copy, or
+            // nowhere to copy it.
+            conn.execute(
+                "DELETE FROM channel_handoff_copies
+                 WHERE old_channel_id NOT IN (SELECT channel_id FROM channels WHERE deleted = 0)
+                    OR successor_id NOT IN (SELECT channel_id FROM channels WHERE deleted = 0)",
+                [],
+            )?;
+            let mut stmt = conn.prepare("SELECT old_channel_id, successor_id FROM channel_handoff_copies")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for (old_channel_id, successor_id) in &owed {
+            if let Err(e) = self.copy_owed_handoff_history(old_channel_id, successor_id) {
+                warn!("History of room {old_channel_id} still not all copied to its successor: {e}");
+            }
+        }
+        Ok(owed.len())
     }
 
     /// Created on first use by the handoff-commit helpers rather than by a
@@ -14301,6 +14710,9 @@ impl Database {
                     chrono::Utc::now().timestamp(),
                 )?;
             }
+            if transition == ChannelHandoffTransition::Applied {
+                Self::owe_handoff_copy_locked(&tx, channel_id, &successor_id)?;
+            }
             tx.commit()?;
             bump_channel_roster_generation(channel_id);
             bump_channel_roster_generation(&successor_id);
@@ -15338,6 +15750,51 @@ impl Database {
     /// and after a stamp from a clock that ran fast (see
     /// [`Self::stamp_owner_snapshot`]) its own last snapshot can be dated after
     /// the edit it is making now.
+    ///
+    /// A snapshot is a whole ban list, so a ban in force that it leaves out is
+    /// lifted for the room. Only those `lifting` names may be: any other was
+    /// made after the caller read the list it edited, and comes back as
+    /// [`OwnerEditCommit::UnseenBans`] with nothing changed.
+    pub fn commit_owner_channel_edit(
+        &self,
+        channel_id: &str,
+        snapshot: &ModerationSnapshot<'_>,
+        policy: &OwnerRoomPolicy<'_>,
+        lifting: &[[u8; 32]],
+        now: i64,
+    ) -> anyhow::Result<OwnerEditCommit> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        // The newest a snapshot carries, as `list_banned_channel_pubkeys`
+        // reads them: older ones past the cap were never the caller's to name.
+        let mut unseen = Self::hex_pubkeys_from_query(
+            &tx,
+            &format!(
+                "SELECT member_pubkey FROM channel_members
+                 WHERE channel_id = ?1 AND banned = 1
+                 ORDER BY ban_revised_at DESC, member_pubkey
+                 LIMIT {}",
+                crate::network::ember::dht::publish::CHANNEL_BAN_LIST_MAX
+            ),
+            channel_id,
+        )?;
+        unseen.retain(|pk| {
+            !snapshot.banned_pubkeys.contains(pk) && !lifting.contains(pk) && snapshot.owner_pubkey != Some(pk)
+        });
+        if !unseen.is_empty() {
+            return Ok(OwnerEditCommit::UnseenBans(unseen));
+        }
+        let Some(stamp) = Self::commit_owner_snapshot_locked(&tx, channel_id, snapshot, policy, now)? else {
+            return Ok(OwnerEditCommit::NoRoom);
+        };
+        tx.commit()?;
+        bump_channel_roster_generation(channel_id);
+        Ok(OwnerEditCommit::Stamped(stamp))
+    }
+
+    /// [`Self::commit_owner_channel_edit`] lifting whatever the snapshot
+    /// leaves out, for tests that write a room's state directly.
+    #[cfg(test)]
     pub fn commit_owner_channel_moderation(
         &self,
         channel_id: &str,
@@ -15347,11 +15804,27 @@ impl Database {
     ) -> anyhow::Result<Option<i64>> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
-        let Some(stamp) = Self::stamp_owner_snapshot_locked(&tx, channel_id, now)? else {
+        let Some(stamp) = Self::commit_owner_snapshot_locked(&tx, channel_id, snapshot, policy, now)? else {
+            return Ok(None);
+        };
+        tx.commit()?;
+        bump_channel_roster_generation(channel_id);
+        Ok(Some(stamp))
+    }
+
+    /// The writes of an owner's edit, in the caller's transaction.
+    fn commit_owner_snapshot_locked(
+        tx: &Connection,
+        channel_id: &str,
+        snapshot: &ModerationSnapshot<'_>,
+        policy: &OwnerRoomPolicy<'_>,
+        now: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        let Some(stamp) = Self::stamp_owner_snapshot_locked(tx, channel_id, now)? else {
             return Ok(None);
         };
         if !Self::apply_channel_moderation_locked(
-            &tx,
+            tx,
             channel_id,
             snapshot,
             stamp,
@@ -15359,12 +15832,10 @@ impl Database {
         )? {
             return Ok(None);
         }
-        Self::apply_owner_room_policy_locked(&tx, channel_id, policy)?;
+        Self::apply_owner_room_policy_locked(tx, channel_id, policy)?;
         // An edit that changes or withdraws the nomination ends what the
         // silence could stand for: a claim by that nominee is ours to refuse.
-        Self::settle_channel_owner_silence_locked(&tx, channel_id, now)?;
-        tx.commit()?;
-        bump_channel_roster_generation(channel_id);
+        Self::settle_channel_owner_silence_locked(tx, channel_id, now)?;
         Ok(Some(stamp))
     }
 
@@ -19530,14 +20001,18 @@ mod tests {
             )
             .expect("seed");
 
-        assert!(db.decline_friend_request("11").expect("decline pending"));
+        assert_eq!(
+            db.decline_friend_request("11").expect("decline pending"),
+            FriendDeclineOutcome::Removed
+        );
         assert_eq!(
             row_count(&db, "SELECT COUNT(*) FROM friends WHERE user_hash = '11'"),
             0
         );
 
-        assert!(
-            !db.decline_friend_request("22").expect("decline mutual"),
+        assert_eq!(
+            db.decline_friend_request("22").expect("decline mutual"),
+            FriendDeclineOutcome::NotPending,
             "a mutual friendship must not be endable by a decline"
         );
         assert_eq!(
@@ -19546,7 +20021,175 @@ mod tests {
         );
 
         // Nothing on file at all is the accepted-first case, and is not an error.
-        assert!(!db.decline_friend_request("33").expect("decline unknown"));
+        assert_eq!(
+            db.decline_friend_request("33").expect("decline unknown"),
+            FriendDeclineOutcome::NotPending
+        );
+    }
+
+    /// A friend who removed us and was added again is `mutual = 0` like one
+    /// who never answered. Their refusal must not take the conversation.
+    #[test]
+    fn a_decline_from_a_former_friend_keeps_the_conversation() {
+        let db = friends_only_db();
+        db.conn
+            .lock()
+            .execute_batch("INSERT INTO friends (user_hash, nickname, mutual) VALUES ('aa', 'Was', 1);")
+            .expect("seed");
+        assert!(db.mark_removed_by_friend("aa").expect("removed").is_some());
+        assert_eq!(
+            db.decline_friend_request("aa").expect("nothing asked"),
+            FriendDeclineOutcome::NotPending,
+            "marked as gone, there is no request of ours to refuse"
+        );
+        // Added again: the mark goes, and what it said is kept.
+        assert_eq!(db.add_friend("aa", "Was", None).expect("add"), Some(false));
+        assert!(db.friends_removed_us().expect("marks").is_empty());
+        let queued = db.insert_pending_chat_message("aa", "hello again").expect("queue");
+
+        assert_eq!(
+            db.decline_friend_request("aa").expect("decline"),
+            FriendDeclineOutcome::Kept(vec![queued])
+        );
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM friends WHERE user_hash = 'aa'"), 1);
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM chat_messages"), 1);
+        assert!(db.friends_removed_us().expect("marks").contains("aa"));
+
+        db.remove_friend("aa").expect("remove");
+        assert_eq!(
+            row_count(&db, "SELECT COUNT(*) FROM friends_once_mutual"),
+            0,
+            "the record goes with the friend"
+        );
+    }
+
+    /// One added again before the record was kept has only the chat to say it.
+    #[test]
+    fn a_decline_keeps_chat_from_before_former_friends_were_recorded() {
+        let db = friends_only_db();
+        db.conn
+            .lock()
+            .execute_batch("INSERT INTO friends (user_hash, nickname, mutual) VALUES ('bb', 'Old', 0);")
+            .expect("seed");
+        db.insert_chat_message("bb", "received", "from years ago").expect("chat");
+        assert_eq!(
+            db.decline_friend_request("bb").expect("decline"),
+            FriendDeclineOutcome::Kept(Vec::new())
+        );
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM chat_messages"), 1);
+    }
+
+    fn contact(id: &str, address: &str, last_seen: i64) -> PeerInfo {
+        PeerInfo {
+            id: id.to_string(),
+            addresses: vec![address.to_string()],
+            nickname: String::new(),
+            last_seen,
+            files_shared: 0,
+            banned: false,
+        }
+    }
+
+    /// A KAD contact's id is whatever it claims, and a ban sits under the same
+    /// kind of id.
+    #[test]
+    fn a_contact_under_a_banned_hash_neither_lifts_the_ban_nor_moves_it() {
+        let path = std::env::temp_dir().join(format!("ember-ban-contact-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let id = "ab".repeat(16);
+        db.ban_peer(&id).unwrap();
+        db.add_banned_peer_address(&id, std::net::Ipv4Addr::new(203, 0, 113, 7)).unwrap();
+        db.save_peer(&contact(&id, "198.51.100.1:4662", 50)).unwrap();
+
+        let row = db.get_peers().unwrap().into_iter().find(|p| p.id == id).expect("row");
+        assert!(row.banned);
+        assert_eq!(row.addresses, vec!["203.0.113.7:0".to_string()]);
+
+        // Lifted by the user, it is a contact like any other.
+        db.unban_peer(&id).unwrap();
+        db.save_peer(&contact(&id, "198.51.100.1:4662", 60)).unwrap();
+        let row = db.get_peers().unwrap().into_iter().find(|p| p.id == id).expect("row");
+        assert!(!row.banned);
+        assert_eq!(row.addresses, vec!["198.51.100.1:4662".to_string()]);
+        // Nor can a save place one.
+        let mut claimed = contact(&"cd".repeat(16), "198.51.100.2:4662", 60);
+        claimed.banned = true;
+        db.save_peer(&claimed).unwrap();
+        assert!(db.get_banned_peers().unwrap().is_empty());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// The oldest contacts go once a new one passes the cap, bans never.
+    #[test]
+    fn only_a_new_contact_past_the_cap_evicts_and_never_a_ban() {
+        let path = std::env::temp_dir().join(format!("ember-peer-cap-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        {
+            let conn = db.conn.lock();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 1..=MAX_PEERS_ROWS {
+                tx.execute(
+                    "INSERT INTO peers (id, last_seen) VALUES (?1, ?2)",
+                    params![format!("{i:032x}"), i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let banned = "ff".repeat(16);
+        db.ban_peer(&banned).unwrap();
+        db.save_peer(&contact(&format!("{:032x}", 1), "198.51.100.1:1", 1)).unwrap();
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM peers WHERE banned = 0"), MAX_PEERS_ROWS);
+
+        db.save_peer(&contact(&"ee".repeat(16), "198.51.100.2:1", MAX_PEERS_ROWS + 1)).unwrap();
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM peers WHERE banned = 0"), MAX_PEERS_ROWS);
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM peers WHERE last_seen = 1"), 0, "the oldest went");
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM peers WHERE banned = 1"), 1);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A row too damaged to read is left out but still counted, so paging on
+    /// by the count neither repeats a row nor stops at it.
+    #[test]
+    fn restore_pages_count_the_rows_they_cannot_read() {
+        let path = std::env::temp_dir().join(format!("ember-restore-pages-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        for (i, id) in ["a", "bad", "c", "d"].into_iter().enumerate() {
+            db.conn
+                .lock()
+                .execute(
+                    "INSERT INTO transfers (
+                        id, file_name, file_hash, peer_id, peer_name, direction, status,
+                        progress, speed, total_size, transferred, started_at, priority, category
+                     ) VALUES (?1, 'f.bin', ?2, '', '', 'download', 'paused', 0, 0, 10, 0, ?3, 'normal', '')",
+                    params![id, "11".repeat(16), i as i64],
+                )
+                .unwrap();
+        }
+        db.conn
+            .lock()
+            .execute("UPDATE transfers SET total_size = 'not a size' WHERE id = 'bad'", [])
+            .unwrap();
+        let (mut offset, mut seen) = (0, Vec::new());
+        loop {
+            let (page, read) = db.get_incomplete_downloads_page(2, offset).unwrap();
+            offset += read;
+            seen.extend(page.into_iter().map(|t| t.id));
+            if read < 2 {
+                break;
+            }
+        }
+        assert_eq!(seen, vec!["a", "c", "d"]);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// The request row holds the only address we have for somebody who is not
@@ -21125,9 +21768,9 @@ mod tests {
         assert_eq!(db.quarantine_excess_pending_downloads(2, 20).unwrap(), 1);
         let first = db.get_incomplete_downloads_page(1, 0).unwrap();
         let second = db.get_incomplete_downloads_page(1, 1).unwrap();
-        assert_eq!(first[0].id, "oldest");
-        assert_eq!(second[0].id, "middle");
-        assert!(db.get_incomplete_downloads_page(1, 2).unwrap().is_empty());
+        assert_eq!((first.0[0].id.as_str(), first.1), ("oldest", 1));
+        assert_eq!((second.0[0].id.as_str(), second.1), ("middle", 1));
+        assert_eq!(db.get_incomplete_downloads_page(1, 2).unwrap().1, 0);
         assert!(
             db.incomplete_downloads_owning_partials()
                 .unwrap()
@@ -22290,6 +22933,41 @@ mod tests {
         drop_handoff_test_db(db, path);
     }
 
+    /// An owner's edit made from a ban list read before a moderator's ban
+    /// landed changes nothing and says which it missed, rather than lift it
+    /// for the room; with it taken in the edit goes through, and a ban the
+    /// owner does mean to lift is lifted.
+    #[test]
+    fn an_owner_edit_does_not_lift_a_ban_it_never_saw() {
+        use crate::network::ember::channel::ChannelIdentity;
+
+        let (db, path) = handoff_test_db("unseen-ban");
+        let room = ChannelIdentity::generate();
+        let id = hex::encode(room.channel_id);
+        db.insert_channel(&id, &hex::encode(room.pubkey), "Ours", "public", true, Some(&room.seed()), None)
+            .unwrap();
+        let (known, late) = ([0x51u8; 32], [0x52u8; 32]);
+        let now = chrono::Utc::now().timestamp();
+        assert!(db.apply_channel_ban_action(&id, &hex::encode(known), true, now - 20).unwrap());
+        let read = db.list_banned_channel_pubkeys(&id).unwrap();
+        assert!(db.apply_channel_ban_action(&id, &hex::encode(late), true, now - 10).unwrap());
+
+        let edit = |bans: &[[u8; 32]], lifting: &[[u8; 32]]| {
+            let snapshot = ModerationSnapshot { banned_pubkeys: bans, ..topic_only("new topic") };
+            db.commit_owner_channel_edit(&id, &snapshot, &NO_POLICY, lifting, now).unwrap()
+        };
+        assert_eq!(edit(&read, &[]), OwnerEditCommit::UnseenBans(vec![late]));
+        assert_eq!(db.get_channel(&id).unwrap().unwrap().topic, "", "nothing was changed");
+        assert_eq!(db.list_banned_channel_pubkeys(&id).unwrap().len(), 2);
+
+        assert!(matches!(edit(&[known, late], &[]), OwnerEditCommit::Stamped(_)));
+        assert_eq!(db.list_banned_channel_pubkeys(&id).unwrap().len(), 2, "both still banned");
+        assert_eq!(edit(&[late], &[]), OwnerEditCommit::UnseenBans(vec![known]));
+        assert!(matches!(edit(&[late], &[known]), OwnerEditCommit::Stamped(_)));
+        assert_eq!(db.list_banned_channel_pubkeys(&id).unwrap(), vec![late]);
+        drop_handoff_test_db(db, path);
+    }
+
     /// An owner's unban is dated on a room this device owns, so a snapshot of
     /// this identity's signed before it that still bans them, from the other
     /// device or this one, does not ban them here again; one the other device
@@ -22880,6 +23558,220 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// Its own folder, for a test that touches the chat key beside it.
+    fn keyed_scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn stored_body_hash(db: &Database, id: i64) -> String {
+        db.conn
+            .lock()
+            .query_row("SELECT body_hash FROM chat_messages WHERE id = ?1", params![id], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The bare hash of a short message gives it away to anyone who can guess
+    /// it, so it is not what the row holds; receipts and timers still find it.
+    #[test]
+    fn chat_body_hashes_are_keyed_and_still_match_receipts() {
+        let db = friends_only_db();
+        let bare = Database::friend_chat_body_hash_hex("yes");
+        let sent = db.insert_chat_message("aa", "sent", "yes").unwrap();
+        let other = db.insert_chat_message("bb", "sent", "yes").unwrap();
+        let received = db.insert_chat_message("aa", "received", "yes").unwrap();
+        for id in [sent, other, received] {
+            assert!(stored_body_hash(&db, id).starts_with(CHAT_BODY_INDEX_PREFIX));
+            assert!(!stored_body_hash(&db, id).contains(&bare));
+        }
+        assert_ne!(
+            stored_body_hash(&db, sent),
+            stored_body_hash(&db, other),
+            "the same words to two friends do not look alike"
+        );
+        assert_eq!(db.mark_sent_seen_by_hash("aa", &bare, &[]).unwrap(), Some(sent));
+        assert_eq!(db.apply_peer_chat_ttl("aa", &bare, 60).unwrap(), Some((received, None)));
+        // Our own receipt still names the line as the friend knows it.
+        db.mark_messages_read("aa").unwrap();
+        assert_eq!(db.latest_read_received_hash("aa").unwrap(), Some(bare));
+
+        // An edit moves the hash with the text.
+        assert!(db.edit_chat_message("aa", sent, "no", 1).unwrap());
+        let edited = Database::friend_chat_body_hash_hex("no");
+        assert_eq!(db.mark_sent_seen_by_hash("aa", &edited, &[]).unwrap(), Some(sent));
+    }
+
+    /// Rows from an earlier build match before they are moved over and after,
+    /// and moving them over again changes nothing.
+    #[test]
+    fn bare_chat_body_hashes_match_until_and_after_they_are_keyed() {
+        let mut db = friends_only_db();
+        let bare = Database::friend_chat_body_hash_hex("ok");
+        let mut ids = Vec::new();
+        for _ in 0..501 {
+            ids.push(db.insert_chat_message("aa", "sent", "ok").unwrap());
+        }
+        db.conn.lock().execute("UPDATE chat_messages SET body_hash = ?1", params![bare]).unwrap();
+        let last = *ids.last().unwrap();
+        assert_eq!(db.mark_sent_seen_by_hash("aa", &bare, &[]).unwrap(), Some(last));
+
+        // Locked, nothing is touched and a bare row is still found.
+        let key = db.chat_key.take();
+        assert_eq!(db.key_chat_body_hashes().unwrap(), 0);
+        assert_eq!(stored_body_hash(&db, last), bare);
+        assert_eq!(db.mark_sent_seen_by_hash("aa", &bare, &[]).unwrap(), Some(last));
+        db.chat_key = key;
+
+        assert_eq!(db.key_chat_body_hashes().unwrap(), 501, "past one batch");
+        let keyed = stored_body_hash(&db, last);
+        assert!(keyed.starts_with(CHAT_BODY_INDEX_PREFIX));
+        assert_eq!(db.mark_sent_seen_by_hash("aa", &bare, &[]).unwrap(), Some(last));
+        assert_eq!(db.key_chat_body_hashes().unwrap(), 0);
+        assert_eq!(stored_body_hash(&db, last), keyed);
+    }
+
+    /// Private messages outlive every room, and must hold the key on their own.
+    #[test]
+    fn private_messages_alone_keep_a_missing_chat_key_from_being_replaced() {
+        let dir = keyed_scratch_dir("chat-key-dm-only");
+        let path = dir.join("ember.db");
+        let db = Database::open_at(&path).unwrap();
+        db.dm_record_outgoing(&"ab".repeat(32), "Them", &"cd".repeat(16), &"ef".repeat(16), "hi", 100, 200, 300)
+            .unwrap();
+        drop(db);
+        let key_path = dir.join(CHAT_KEY_FILE);
+        std::fs::remove_file(&key_path).unwrap();
+        let locked = Database::open_at(&path).unwrap();
+        assert!(locked.chat_locked());
+        assert!(!key_path.exists());
+        drop(locked);
+        remove_test_database(&path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every prefix the source seals under has to be one the missing-key check
+    /// looks for, and every column that check names has to exist: a rename or
+    /// a new sealed column would otherwise let the key be replaced under it.
+    #[test]
+    fn every_sealed_prefix_guards_the_chat_key() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let sealed = regex::Regex::new(r#""(EMBR[A-Z0-9]+:)"#).unwrap();
+        let guarded: std::collections::HashSet<&str> =
+            Database::CHAT_KEYED_COLUMNS.iter().map(|(_, _, prefix)| *prefix).collect();
+        let mut found = std::collections::HashSet::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            for prefix in sealed.captures_iter(&source).filter_map(|c| c.get(1)) {
+                assert!(
+                    guarded.contains(prefix.as_str()),
+                    "{} seals under {}, which CHAT_KEYED_COLUMNS does not name",
+                    file.display(),
+                    prefix.as_str()
+                );
+                found.insert(prefix.as_str().to_string());
+            }
+        }
+        assert!(found.contains(CHAT_CIPHERTEXT_PREFIX), "the scan reads the source");
+
+        let (db, path) = scratch_db("sealed-columns");
+        // Those made on first use.
+        db.dm_threads(0).unwrap();
+        db.load_channel_draft("none").unwrap();
+        db.owed_channel_departures(0).unwrap();
+        db.handoff_seed_rooms(0).unwrap();
+        db.retired_channel_handoffs(0).unwrap();
+        for (table, column, _) in Database::CHAT_KEYED_COLUMNS {
+            let exists: bool = db
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{table}.{column} is not a column");
+        }
+        drop_scratch_db(db, path);
+    }
+
+    /// A handoff's history copy cut short goes on where it stopped, brings
+    /// back nothing removed since, and leaves nothing owed.
+    #[test]
+    fn a_handoff_copy_cut_short_is_resumed() {
+        let (db, path) = scratch_db("handoff-resume");
+        let (old, successor) = ("7a".repeat(16), "8b".repeat(16));
+        let them = "b2".repeat(32);
+        db.insert_channel(&old, &"a1".repeat(32), "Room", "public", false, None, None).unwrap();
+        let lines = Database::HANDOFF_COPY_BATCH + 5;
+        let mut ids = Vec::new();
+        for i in 0..lines {
+            ids.push(
+                db.insert_channel_message(
+                    &old,
+                    &them,
+                    "received",
+                    &format!("line {i}"),
+                    &format!("{i:032x}"),
+                    100 + i as i64,
+                    "",
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+        assert!(db
+            .apply_channel_handoff(&old, &"9c".repeat(32), &successor, 1, false, None)
+            .unwrap());
+        assert_eq!(row_count(&db, "SELECT COUNT(*) FROM channel_handoff_copies"), 0);
+        assert_eq!(db.get_channel(&successor).unwrap().unwrap().unread, lines as i64);
+        assert_eq!(db.get_channel(&old).unwrap().unwrap().unread, 0);
+
+        // As a crash after the first batch leaves it, with one of the copies
+        // it did make removed by the user before the next start.
+        let through = ids[Database::HANDOFF_COPY_BATCH - 1];
+        {
+            let conn = db.conn.lock();
+            for id in ids.iter().filter(|id| **id > through) {
+                conn.execute(
+                    "DELETE FROM channel_messages WHERE channel_id = ?1 AND msg_id = ?2",
+                    params![successor, format!("handoff-{old}-{id}")],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO channel_handoff_copies (old_channel_id, successor_id, copied_through) VALUES (?1, ?2, ?3)",
+                params![old, successor, through],
+            )
+            .unwrap();
+        }
+        let first_copy = db.get_channel_messages(&successor, 1_000, None).unwrap().pop().unwrap();
+        assert!(db.delete_channel_message(&successor, first_copy.id).unwrap());
+
+        assert_eq!(db.resume_channel_handoff_copies().unwrap(), 1);
+        let copied = db.get_channel_messages(&successor, 1_000, None).unwrap();
+        assert_eq!(copied.len(), lines - 1);
+        assert_eq!(copied[0].message, format!("line {}", lines - 1), "in order, newest last");
+        assert_eq!(db.resume_channel_handoff_copies().unwrap(), 0);
+        drop_scratch_db(db, path);
     }
 
     /// Removing or blocking a friend has to take their attachment rows too: a

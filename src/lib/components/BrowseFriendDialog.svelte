@@ -996,7 +996,7 @@
       bulkConfirming = true;
       return;
     }
-    bulkConfirming = false;
+    cancelBulkConfirm();
     void downloadSelected();
   }
 
@@ -1109,6 +1109,16 @@
   function keepGoing() {
     closeThenTransfers = false;
     closeConfirming = false;
+    catchFocus();
+  }
+
+  function cancelBulkConfirm() {
+    bulkConfirming = false;
+    catchFocus();
+  }
+
+  /** Focus the dialog once a prompt that held focus is gone. */
+  function catchFocus() {
     void tick().then(() => {
       if (open && (!document.activeElement || document.activeElement === document.body)) {
         modalEl?.focus();
@@ -1121,7 +1131,7 @@
       e.preventDefault();
       e.stopPropagation();
       if (bulkConfirming) {
-        bulkConfirming = false;
+        cancelBulkConfirm();
         return;
       }
       if (closeConfirming) {
@@ -1379,7 +1389,7 @@
                   <button
                     type="button"
                     class="browse-secondary-btn"
-                    onclick={() => (bulkConfirming = false)}
+                    onclick={cancelBulkConfirm}
                   >{m.common_cancel()}</button>
                   <button
                     type="button"

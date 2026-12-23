@@ -3874,6 +3874,13 @@ async fn handle_command_inner(
             maybe_publish_channel_settings(socket, state, db, settings).await;
         }
 
+        NetworkCommand::HandOutChannelKeyRecords { channel_id, epoch, records } => {
+            queue_urgent_epoch_records(state, channel_id, epoch, records);
+            if settings.ember_native_enabled {
+                drain_channel_epoch_handouts(socket, state, db).await;
+            }
+        }
+
         NetworkCommand::AnnounceChannelPresence {
             channel_id,
             departed,
@@ -4859,6 +4866,23 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::RecheckFirewall { tx } => {
+            // Before the check starts, not after: one with nobody to ask still
+            // stamps its start, which put off the automatic check for an hour
+            // on a node that had only just begun to find contacts.
+            const RECHECK_REQUESTS: usize = 4;
+            const RECHECK_CANDIDATES: usize = 16;
+            let candidates: Vec<KadContact> = state
+                .routing_table
+                .all_contacts()
+                .filter(|contact| contact.verified && !contact.is_dead())
+                .take(RECHECK_CANDIDATES)
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                let _ = tx.send(Err("No verified contacts available for firewall recheck".to_string()));
+                return;
+            }
+
             info!("Rechecking firewall status");
             state.firewall_checks_sent = 0;
 
@@ -4873,16 +4897,6 @@ async fn handle_command_inner(
             // automatic check asked the same contact moments ago, so a held
             // one is passed over for the next contact rather than waited on as
             // if it had gone.
-            const RECHECK_REQUESTS: usize = 4;
-            const RECHECK_CANDIDATES: usize = 16;
-            let candidates: Vec<KadContact> = state
-                .routing_table
-                .all_contacts()
-                .filter(|contact| contact.verified && !contact.is_dead())
-                .take(RECHECK_CANDIDATES)
-                .cloned()
-                .collect();
-
             let fw_tcp_port = advertised_tcp_port(state);
             let mut tried = 0usize;
             for contact in &candidates {
@@ -6039,6 +6053,8 @@ async fn handle_command_inner(
                     let file_name = transfer.file_name.clone();
                     let file_size = transfer.total_size;
                     let expected_aich = transfer.expected_aich.clone();
+                    let expected_hash = parse_ed2k_hash16(&transfer.file_hash)
+                        .ok_or_else(|| "Invalid transfer hash".to_string())?;
                     let tid = transfer.id.clone();
                     drop(mgr_guard);
 
@@ -6058,10 +6074,20 @@ async fn handle_command_inner(
                     let file_name_for_preview = file_name.clone();
 
                     tokio::task::spawn_blocking(move || {
-                        let tracker =
-                            ed2k::part_tracker::PartTracker::new(file_size, &part_path);
+                        // Bound to this download's own hash: a sidecar that
+                        // describes another file, or whose hashset does not
+                        // come to that hash, vouches for no part.
+                        let tracker = ed2k::part_tracker::PartTracker::new_with_identity(
+                            file_size,
+                            &part_path,
+                            expected_hash,
+                        );
                         let completed_bytes = tracker.completed_bytes();
-                        let has_part_hashes = !tracker.part_hashes().is_empty();
+                        let has_part_hashes = ed2k::transfer::verify_hashset(
+                            &expected_hash,
+                            tracker.part_hashes(),
+                            file_size,
+                        );
                         let verified_complete_parts = tracker.verified_parts();
                         let part_size = ed2k::hash::PARTSIZE;
 
@@ -6433,13 +6459,17 @@ async fn handle_command_inner(
                                             // next chat attempt skips the
                                             // multi-second TCP timeout against
                                             // the same address and goes straight
-                                            // to rendezvous.
-                                            let hash_hex_clear = hex::encode(friend_eh);
-                                            let db_for_clear = db3.clone();
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                db_for_clear.clear_friend_address(&hash_hex_clear)
-                                            })
-                                            .await;
+                                            // to rendezvous. One the IP filter, a ban or
+                                            // a missing network interface kept us from
+                                            // dialling was never tried.
+                                            if !ed2k::friend_connect::friend_dial_was_refused(&e) {
+                                                let hash_hex_clear = hex::encode(friend_eh);
+                                                let db_for_clear = db3.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    db_for_clear.clear_friend_address(&hash_hex_clear)
+                                                })
+                                                .await;
+                                            }
                                         }
                                     }
                                     // Always release the outbound-task slot
@@ -6813,12 +6843,15 @@ async fn handle_command_inner(
                                             // jumps straight to rendezvous
                                             // instead of paying for the same
                                             // dial timeout. Same rationale as
-                                            // the chat path above.
-                                            let hash_hex_clear = hex::encode(friend_eh);
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                db3.clear_friend_address(&hash_hex_clear)
-                                            })
-                                            .await;
+                                            // the chat path above, and the same
+                                            // exception.
+                                            if !ed2k::friend_connect::friend_dial_was_refused(&e) {
+                                                let hash_hex_clear = hex::encode(friend_eh);
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    db3.clear_friend_address(&hash_hex_clear)
+                                                })
+                                                .await;
+                                            }
                                         }
                                     }
                                     // Always release the outbound-task slot

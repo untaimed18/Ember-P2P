@@ -1741,9 +1741,15 @@ and is deleted at startup; a feed of ours published with one is published
 again, sealed.
 The list is shared hidden by its publisher and by every follower holding it,
 under the name `ember-feed-list`:
-served to whoever asks for its hash, with Ember source records, and never in
-the Library, a browse answer, a keyword record, KAD or a server. Its source
-records go out ahead of the library's, so a publisher with a large library
+served to whoever asks for its hash, and never in the Library, a browse
+answer, a keyword record, KAD or a server. Its publisher announces it with an
+Ember source record. A follower does so only while "Share files from this
+feed" is on for the feed, since the record shows that its identity, at its
+address, follows it; builds before this announced the list of every feed
+followed. Turned off, no more records go out, and those other nodes hold lapse
+within six hours. The publisher counts its followers by these records, so the
+count is a minimum: followers that do not share the feed's files are not seen.
+These source records go out ahead of the library's, so a publisher with a large library
 behind a firewall is found as a source of a new list within one publishing
 pass. A follower connected to the publisher as a friend also asks the friend
 directly. A fetch is given up after 30 minutes with no byte and no source

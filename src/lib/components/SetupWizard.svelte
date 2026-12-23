@@ -9,7 +9,9 @@
   import ToggleSwitch from './ToggleSwitch.svelte';
   import SpeedInput from './SpeedInput.svelte';
   import EmuleImport from './EmuleImport.svelte';
+  import { stagedKey } from './emuleImportChoices';
   import {
+    discardEmuleImport,
     stageEmuleImport,
     type EmuleImportSelection,
     type EmulePreview,
@@ -86,7 +88,9 @@
     const filled: Prefill = {};
     const nick = p.nickname?.trim();
     if (nick && nickname === _init.nickname) nickname = filled.nickname = nick;
-    if (p.incoming_dir && downloadFolder === _init.download_folder) {
+    // Not on emberd, whose download folder is its config's: saving another is
+    // refused, and there is no Browse here to put it back with.
+    if (!isServer && p.incoming_dir && downloadFolder === _init.download_folder) {
       downloadFolder = filled.downloadFolder = p.incoming_dir;
     }
     if (p.tcp_port && tcpPort === _init.tcp_port) tcpPort = filled.tcpPort = p.tcp_port;
@@ -290,14 +294,21 @@
     }
   }
 
+  /** Moved on by a new test and by finishing. A test still running when setup
+   *  finishes changes nothing: the limits are saved by then, and the summary
+   *  must go on showing what was. */
+  let speedTestSeq = 0;
+
   /** `auto` is the run the Bandwidth step starts by itself; its result fills
    *  in only limits still at Unlimited, so a number typed while it ran stays. */
   async function runSpeedTest(auto = false) {
+    const seq = ++speedTestSeq;
     speedTestRunning = true;
     speedTestResult = '';
     speedTestFailed = false;
     try {
       const result: { recommended_upload_limit: number; recommended_download_limit: number } = await invoke('run_speed_test');
+      if (seq !== speedTestSeq) return;
       if (!auto || maxUploadSpeed === 0) maxUploadSpeed = result.recommended_upload_limit;
       if (!auto || maxDownloadSpeed === 0) maxDownloadSpeed = result.recommended_download_limit;
       speedTestResult = m.wizard_speed_test_recommended({
@@ -305,6 +316,7 @@
         down: fmtSpeedShort(result.recommended_download_limit),
       });
     } catch {
+      if (seq !== speedTestSeq) return;
       speedTestResult = m.wizard_speed_test_failed();
       speedTestFailed = true;
     } finally {
@@ -320,6 +332,12 @@
 
   let importStatus = $state<'idle' | 'pending' | 'ok'>('idle');
   let importPercent: number | null = $state(null);
+  let emuleImport = $state<EmuleImport>();
+  /** What the staged import was made from; see `stagedKey`. */
+  let stagedFrom = '';
+  /** An import was discarded: its preview is used up, and one read while it
+   *  was staged does not have the downloads it had moved. */
+  let mustReread = false;
   /** The last finish stopped at the import, so the error offers a way past it. */
   let importFailed = $state(false);
   /** Finish without the import the user chose. Not `emuleSelection = null`,
@@ -346,8 +364,28 @@
     step = IMPORT_STEP;
   }
 
+  /**
+   * An import staged by an earlier finish that no longer matches the choices:
+   * take it back, or the restart would apply it anyway. Discarding returns the
+   * downloads it moved out of eMule. `false` when that failed: the import is
+   * then still staged, and finishing has to wait for it.
+   */
+  async function discardStaleImport(): Promise<boolean> {
+    if (importStatus !== 'ok') return true;
+    if (emuleSelection && !skipImport && stagedKey(emuleSelection, downloadFolder) === stagedFrom) return true;
+    try {
+      await discardEmuleImport();
+      importStatus = 'idle';
+      mustReread = true;
+      return true;
+    } catch (e) {
+      saveError = translateError(e, m.error_operation_failed());
+      return false;
+    }
+  }
+
   /** Stage the chosen import once the download folder it needs is saved. */
-  async function stageImport(selection: EmuleImportSelection): Promise<boolean> {
+  async function stageImport(chosen: EmuleImportSelection): Promise<boolean> {
     importStatus = 'pending';
     importPercent = null;
     const unlisten = await listen<EmuleStageProgress>('emule-import-progress', (event) => {
@@ -355,7 +393,13 @@
       importPercent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
     }).catch(() => null);
     try {
+      let selection = chosen;
+      if (mustReread) {
+        selection = (await emuleImport?.reread()) ?? chosen;
+        mustReread = false;
+      }
       await stageEmuleImport(selection);
+      stagedFrom = stagedKey(selection, downloadFolder);
       importStatus = 'ok';
       return true;
     } catch (e) {
@@ -385,6 +429,7 @@
     // forward one port number for both protocols.
     tcpPort = tcp;
     udpPort = udp;
+    speedTestSeq++;
     saving = true;
     saveError = '';
     importFailed = false;
@@ -462,6 +507,14 @@
 
     // Staged before `setup_complete` flips, so a failure leaves the wizard up
     // to retry or skip it, and the relaunch below is the one that applies it.
+    if (importStatus === 'ok') {
+      importing = true;
+      downloading = false;
+      if (!(await discardStaleImport())) {
+        importing = false;
+        return;
+      }
+    }
     if (emuleSelection && !skipImport && importStatus !== 'ok') {
       importing = true;
       downloading = false;
@@ -961,6 +1014,7 @@
         <h2 class="step-title">{m.wizard_import_title()}</h2>
         <p class="step-desc">{m.wizard_import_desc()}</p>
         <EmuleImport
+          bind:this={emuleImport}
           mode="wizard"
           bind:selection={emuleSelection}
           downloadFolderIsIncoming={!!emulePreview?.incoming_dir && downloadFolder === emulePreview.incoming_dir}

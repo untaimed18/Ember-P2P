@@ -828,18 +828,121 @@ pub(super) const EMBER_KEYWORDS_PER_FILE_ESTIMATE: usize = 8;
 /// is one interval's worth of files and the floor covers it.
 pub(super) const EMBER_SOURCE_BACKLOG_DRAIN_TICKS: usize = 10;
 
-/// Media probes one keyword publish tick may perform.
+/// Media probes one keyword publish tick may start.
 ///
-/// The probe is awaited from the network `select!`, so however long it takes is
-/// time eD2K, KAD and Ember are all suspended — the hazard the download path names
-/// explicitly where it refuses to await a file hash inline. The tick's own budget
-/// is not a tight enough bound: it reaches `EMBER_KEYWORD_PUBLISH_MAX_PER_TICK`,
-/// and that many header reads on a slow or networked disk is a visible stall in
-/// every transfer on the first ticks after a library is added.
-///
-/// Nothing is lost by going slower, because a file whose turn has not come
-/// publishes without media now and gains it on republish.
+/// A small slice, so the reads stay a trickle on the disk the transfers use.
+/// Nothing is lost by going slower, because a file not yet read publishes
+/// without media now and gains it on republish.
 pub(super) const MEDIA_PROBES_PER_TICK: usize = 8;
+
+/// The media probe under way, if any: header reads of shared files on the
+/// blocking pool, never waited on.
+///
+/// The keyword tick used to await them, and it runs on the network `select!`,
+/// so a share that had gone away or a disk spinning up suspended eD2K, KAD and
+/// Ember for as long as the reads took. Now the tick takes what has finished
+/// and starts the next slice, and a read that never returns costs only the
+/// media of the files after it.
+#[derive(Default)]
+pub(super) struct EmberMediaProbe {
+    task: Option<tokio::task::JoinHandle<Vec<MediaProbed>>>,
+}
+
+/// A file's hash, and the media its header held.
+type MediaProbed = ([u8; 16], Option<crate::types::MediaMetadata>);
+
+impl EmberMediaProbe {
+    /// What the last probe found, once it has finished. Never waits for it.
+    async fn take_finished(&mut self) -> Vec<MediaProbed> {
+        let Some(task) = self.task.take_if(|task| task.is_finished()) else {
+            return Vec::new();
+        };
+        task.await.unwrap_or_else(|e| {
+            debug!("Ember keyword publish: media probe task failed: {e}");
+            Vec::new()
+        })
+    }
+
+    fn is_running(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Read `files` with `read`, unless a probe is under way or has results
+    /// waiting. A file whose header makes the reader panic counts as holding
+    /// no media, or it would be read again on every pass and take the rest of
+    /// its slice with it.
+    fn start(
+        &mut self,
+        files: Vec<([u8; 16], String)>,
+        read: impl Fn(&str) -> Option<crate::types::MediaMetadata> + Send + 'static,
+    ) {
+        if files.is_empty() || self.is_running() {
+            return;
+        }
+        self.task = Some(tokio::task::spawn_blocking(move || {
+            files
+                .into_iter()
+                .map(|(hash, path)| {
+                    let media = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&path))).unwrap_or(None);
+                    (hash, media)
+                })
+                .collect()
+        }));
+    }
+}
+
+#[cfg(test)]
+mod media_probe_tests {
+    use super::*;
+
+    async fn finished(probe: &mut EmberMediaProbe) -> Vec<MediaProbed> {
+        for _ in 0..500 {
+            let found = probe.take_finished().await;
+            if !found.is_empty() {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the probe never finished");
+    }
+
+    fn file(n: u8) -> ([u8; 16], String) {
+        ([n; 16], format!("f{n}.mp3"))
+    }
+
+    /// A read that does not come back holds nothing up, and nothing else is
+    /// read meanwhile; its result is taken once it does.
+    #[tokio::test]
+    async fn a_stuck_read_is_not_waited_for_and_runs_alone() {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let mut probe = EmberMediaProbe::default();
+        probe.start(vec![file(1)], move |_| {
+            let _ = stuck.recv();
+            None
+        });
+        assert!(probe.take_finished().await.is_empty(), "returns at once");
+        assert!(probe.is_running());
+        probe.start(vec![file(2)], |_| None);
+        release.send(()).unwrap();
+        assert_eq!(finished(&mut probe).await.iter().map(|(hash, _)| hash[0]).collect::<Vec<_>>(), vec![1]);
+        assert!(!probe.is_running());
+        probe.start(vec![file(2)], |_| None);
+        assert_eq!(finished(&mut probe).await.len(), 1, "the next slice may be read now");
+    }
+
+    #[tokio::test]
+    async fn a_header_that_breaks_the_reader_counts_as_no_media() {
+        let mut probe = EmberMediaProbe::default();
+        probe.start(vec![file(1), file(2)], |path| {
+            assert!(path != "f1.mp3", "a broken header");
+            Some(crate::types::MediaMetadata { bitrate: Some(320), ..Default::default() })
+        });
+        let found = finished(&mut probe).await;
+        assert_eq!(found.len(), 2);
+        assert!(found[0].1.is_none());
+        assert_eq!(found[1].1.as_ref().and_then(|media| media.bitrate), Some(320));
+    }
+}
 
 /// Which of this tick's due files still need reading for media.
 ///
@@ -3956,8 +4059,10 @@ pub(super) async fn maybe_publish_ember_sources(
     // followers find them through source records alone. Chosen first, ahead
     // of the Library: a firewalled node's buddy takes only so many a minute,
     // and a large Library spent all of it, so a list was never placed and
-    // nobody could fetch the feed. A few a pass, so a hundred followed
-    // feeds spread out; the stalest first, as the Library's are.
+    // nobody could fetch the feed. Our own feeds' lists, and those of
+    // followed feeds whose files are shared; the others are not announced. A
+    // few a pass, so a hundred spread out; the stalest first, as the
+    // Library's are.
     const FEED_LISTS_PER_PASS: usize = 4;
     let hidden = crate::sharing::feed_files::hidden_shares();
     let list_hashes: HashSet<[u8; 16]> = hidden.iter().map(|(hash, _)| *hash).collect();
@@ -4662,6 +4767,12 @@ pub(super) async fn maybe_publish_ember_keywords(
     local_index: &Arc<RwLock<LocalIndex>>,
     known_files: &mut KnownFileList,
 ) {
+    // Remembered whatever this tick does next, "none" included: that is the
+    // answer for most of a library, and has to be as durable as a positive one
+    // or every archive is read again on every pass.
+    for (hash, media) in state.ember_media_probe.take_finished().await {
+        known_files.set_media(&hash, media);
+    }
     if !settings.ember_native_enabled || ember_publishable_peer_count(state) == 0 {
         return;
     }
@@ -4826,53 +4937,24 @@ pub(super) async fn maybe_publish_ember_keywords(
         return;
     }
 
-    // Read the media off files that have never been probed, and remember the
-    // answer — including "none", which is the answer for most of a library and has
-    // to be as durable as a positive one or every archive is re-read on every
-    // pass.
-    //
-    // Held to a small slice of the tick rather than all of `due`. This is awaited
-    // from the network `select!`, so its duration is time eD2K, KAD and Ember are
-    // all suspended — the hazard the download path names explicitly where it
-    // refuses to await a file hash inline. `due` alone is not a tight enough
-    // bound: it reaches EMBER_KEYWORD_PUBLISH_MAX_PER_TICK, and 96 header reads on
-    // a slow or networked disk is a visible stall in every transfer.
-    //
-    // Nothing is lost by going slower. A file whose turn has not come publishes
-    // without media now and gains it on republish, and at this rate a library of
-    // several thousand is fully probed inside one republish interval anyway.
-    let unscanned = files_needing_media_probe(
-        &due,
-        |hash| known_files.media_for(hash).map(|(seen, _)| seen),
-        MEDIA_PROBES_PER_TICK,
-    );
-    if !unscanned.is_empty() {
-        let probed = tokio::task::spawn_blocking(move || {
-            unscanned
-                .into_iter()
-                .map(|(hash, path)| {
-                    (
-                        hash,
-                        crate::commands::sharing::extract_media_metadata(&path),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .await;
-        match probed {
-            Ok(results) => {
-                for (hash, media) in results {
-                    known_files.set_media(&hash, media);
-                }
-            }
-            Err(e) => debug!("Ember keyword publish: media probe task failed: {e}"),
-        }
+    // Read the media off files that have never been probed, a small slice at a
+    // time and off this task ([`EmberMediaProbe`]). They publish without media
+    // now and gain it on republish.
+    if !state.ember_media_probe.is_running() {
+        let unscanned = files_needing_media_probe(
+            &due,
+            |hash| known_files.media_for(hash).map(|(seen, _)| seen),
+            MEDIA_PROBES_PER_TICK,
+        );
+        state
+            .ember_media_probe
+            .start(unscanned, crate::commands::sharing::extract_media_metadata);
     }
 
     let mut files_with_no_keywords: Vec<[u8; 16]> = Vec::new();
     let mut files_capped_out: Vec<[u8; 16]> = Vec::new();
     for (file_hash, file_size, file_name, ember_file_hash, _path) in due {
-        // Whatever the probe above (or an earlier pass) found. Announced with the
+        // Whatever an earlier probe found. Announced with the
         // record so an Ember-only search hit can fill the Length, Bitrate, Codec
         // and tag columns a server result fills — something KAD has no room for
         // in a keyword entry at all.

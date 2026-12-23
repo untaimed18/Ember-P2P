@@ -32,6 +32,7 @@ use crate::network::ember::crypto::{
     derive_feed_presence_capability, derive_pairwise_presence_capability, node_id_from_ed25519_bytes,
     pairwise_capability_epoch,
 };
+use crate::network::ed2k::friend_connect::member_dial_refusal;
 use crate::network::ember::{attach_stream, attach_tcp, relay};
 use crate::network::rendezvous;
 
@@ -279,12 +280,17 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
     };
     let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&responder.our_secret).verifying_key().to_bytes();
     let ours = own_feed_for_capability(&our_pubkey, info.epoch, &info.capability).is_some();
-    if !ours || !routable || info.port == 0 || !take_punch_slot(follower) {
+    let follower_addr = SocketAddr::new(ip, info.port);
+    if !ours
+        || !routable
+        || info.port == 0
+        || member_dial_refusal(follower_addr).is_some()
+        || !take_punch_slot(follower)
+    {
         ack(&info).await;
         return;
     }
     ack(&info).await;
-    let follower_addr = SocketAddr::new(ip, info.port);
     debug!("Feed punch: answering a follower at {follower_addr}");
     let reciprocate = async {
         let Some(external_ip) = responder.external_ip else {
@@ -478,7 +484,17 @@ pub async fn fetch_list(ctx: &ReachContext, target: &ListTarget) -> Result<(Vec<
     relayed(ctx, target, publisher_hash).await.map(|bytes| (bytes, ReachedBy::Relay))
 }
 
+/// Refuse a publisher's address the IP filter or the ban list has, as the
+/// downloads of its items do.
+fn check_publisher_dial(addr: SocketAddr) -> Result<(), String> {
+    match member_dial_refusal(addr) {
+        Some(reason) => Err(format!("not dialling the publisher: {reason}")),
+        None => Ok(()),
+    }
+}
+
 async fn direct(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16], addr: SocketAddr) -> Result<Vec<u8>, String> {
+    check_publisher_dial(addr)?;
     let mut parts = tokio::time::timeout(
         DIAL_TIMEOUT,
         attach_tcp::dial_secure(addr, ctx.our_hash, ctx.our_pubkey, ctx.our_secret, publisher_hash),
@@ -611,6 +627,7 @@ async fn punch_publisher(
         let (Some(addr), true) = (addr, expected == Some(info.capability)) else {
             continue;
         };
+        check_publisher_dial(addr)?;
         let (cert, key) = crate::network::ember::quic::generate_self_signed_cert(&ctx.our_secret).map_err(|e| e.to_string())?;
         let conn = tokio::time::timeout(
             DIAL_TIMEOUT,
@@ -737,6 +754,31 @@ mod tests {
 
         set_own_feeds(Vec::new());
         assert_eq!(own_feed_for_capability(&publisher, 100, &capability), None, "no longer ours");
+    }
+
+    /// A feed's list was fetched from wherever the publisher was registered,
+    /// whatever the filter and the ban list said of it.
+    #[tokio::test]
+    async fn a_publisher_at_a_banned_address_is_not_dialled() {
+        use crate::network::ed2k::friend_connect::test_dial_policy;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = ReachContext {
+            rendezvous_url: String::new(),
+            our_hash: [1; 16],
+            our_pubkey: [2; 32],
+            our_secret: [3; 32],
+            external_ip: None,
+            tcp_port: 0,
+            nat: crate::network::ember::nat::new_shared_friend_nat_context(),
+        };
+        let target = ListTarget { publisher: [4; 32], salt: [5; 16], ed2k: [6; 16], blake3: [7; 32], size: 1 };
+        let _policy = test_dial_policy::ban(&[Ipv4Addr::LOCALHOST]);
+        assert!(direct(&ctx, &target, [8; 16], addr).await.unwrap_err().contains("banned"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            "never dialled"
+        );
     }
 
     #[test]

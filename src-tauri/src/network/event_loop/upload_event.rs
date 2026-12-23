@@ -938,11 +938,13 @@ pub(in crate::network) async fn on_upload_event(
 
     if let UploadEventKind::EmberFriendDecline { ember_hash: decline_hash } = event.kind {
         let hash_hex = hex::encode(decline_hash);
-        // Only a row they have never accepted. `decline_friend_request`
-        // is written to refuse a mutual friendship outright, so this
-        // cannot become a way to remove yourself from somebody
-        // else's friend list — and if they accepted a moment ago,
-        // there is nothing one-sided left to delete.
+        // Only a row they have never accepted is deleted.
+        // `decline_friend_request` is written to refuse a mutual
+        // friendship outright, and to keep a former friend's row and
+        // conversation, so this cannot become a way to remove yourself
+        // from somebody else's friend list — and if they accepted a
+        // moment ago, there is nothing one-sided left to delete.
+        use crate::storage::database::FriendDeclineOutcome;
         let db_decline = db.clone();
         let h_decline = hash_hex.clone();
         match tokio::task::spawn_blocking(move || {
@@ -950,7 +952,29 @@ pub(in crate::network) async fn on_upload_event(
         })
         .await
         {
-            Ok(Ok(true)) => {
+            // A friend once: as when they remove us, below. They stay listed
+            // with the conversation, without what being mutual gave them.
+            Ok(Ok(FriendDeclineOutcome::Kept(failed))) => {
+                info!("Friend request to former friend {hash_hex} was declined; keeping the conversation");
+                mutual_friend_hashes.write().await.remove(&decline_hash);
+                crate::network::friends::forget_friend_network_state(
+                    state,
+                    settings,
+                    app_handle,
+                    upload_queue_handle,
+                    transfer_manager,
+                    decline_hash,
+                    "Friend request was declined",
+                )
+                .await;
+                let failed: Vec<(i64, String)> = failed.into_iter().map(|id| (id, hash_hex.clone())).collect();
+                emit_chat_delivery_failed(app_handle, &failed);
+                let _ = app_handle.emit(
+                    "ember:friend-removed-you",
+                    serde_json::json!({ "user_hash": hash_hex }),
+                );
+            }
+            Ok(Ok(FriendDeclineOutcome::Removed)) => {
                 info!("Friend request to {hash_hex} was declined");
                 // We added them, which granted them friend access
                 // to this node; their refusal ends that. Dropping
@@ -994,7 +1018,7 @@ pub(in crate::network) async fn on_upload_event(
             // Nothing one-sided on file: they accepted first, or we
             // had already removed them. Either way the decline has
             // nothing to act on and is not worth telling anyone.
-            Ok(Ok(false)) => {
+            Ok(Ok(FriendDeclineOutcome::NotPending)) => {
                 debug!("Ignoring a decline from {hash_hex} with no pending request")
             }
             Ok(Err(e)) => warn!("Failed to clear declined request to {hash_hex}: {e}"),
@@ -1874,6 +1898,21 @@ pub(in crate::network) async fn on_upload_event(
             mutual_friend_hashes,
         )
         .await;
+
+        // An address the IP filter or a ban keeps us from dialling. Said
+        // now, so the friend gives the source up to its next attempt
+        // rather than wait for a dial that never comes, and without
+        // starting the cooldown another method would run into.
+        if status == ed2k::messages::XFER_STATUS_ACCEPTED
+            && request.method == ed2k::messages::EmberXferMethod::ConnectBack
+        {
+            let dial_addr = SocketAddr::new(xfer_peer_addr.ip(), request.tcp_port);
+            if let Some(reason) = ed2k::friend_connect::friend_dial_refusal(dial_addr) {
+                debug!("Not connecting back to a friend at {dial_addr}: {reason}");
+                status = ed2k::messages::XFER_STATUS_DECLINED_METHOD;
+                state.friend_xfer_inbound_last.remove(&xfer_eh);
+            }
+        }
 
         // Enqueue the dial *before* acking, so an accept is never
         // sent for a connect-back that never happens: the friend

@@ -367,6 +367,19 @@ do.
 - **The interface's listener is the one socket outside `net_bind`,** on
   purpose: it is for the administrator, and must stay on loopback or the LAN
   when *Connect through* keeps everything else on a VPN.
+- ***Connect through* holds each socket to the device** (`SO_BINDTODEVICE`), so
+  a VPN that is up without holding the route lets nothing out another way. From
+  Linux 5.7 on that needs no privilege, in a container either; before it,
+  `CAP_NET_RAW`, which Docker grants to root in the container but not to the
+  user the image runs as. Where it is refused `emberd` stays offline and logs
+  why. In a container the interface is the container's own (`eth0`, or the VPN's
+  when the container shares its network). A device taken down and made again,
+  as some VPN clients do to reconnect, takes a restart of `emberd`. An HTTP
+  proxy on loopback cannot be reached from a socket held to another device.
+- **Name lookups (DNS) are not kept on it.** They go through the system's
+  resolver, which may ask a server outside the VPN; set the VPN's DNS servers
+  on the host, or with `--dns` for a container. UPnP's search, made only when
+  the interface is not a VPN's, is bound to its address alone.
 
 ### Folders and files
 

@@ -512,19 +512,30 @@
   );
   let ownFilesOnly = $derived(offerSubfolderChoice && !includeSubfolders);
 
+  /** The address bar holds a folder that has not been opened. The main button
+   *  opens it then: sharing would take the folder still open instead. */
+  let pathPending = $derived(
+    selectedCount === 0
+      && !!currentEntry
+      && pathDraft.trim() !== ''
+      && pathDraft.trim() !== currentEntry.path,
+  );
+
   let shareIds = $derived.by(() => {
     if (selectedCount > 0) {
       return [...selectedPaths].map((path) => idByPath.get(path)).filter((id): id is number => id != null);
     }
+    if (pathPending) return [];
     if (ownFilesOnly) return currentOwnFiles.map((entry) => entry.id);
     // A filtered list reads as "these", so sharing the whole folder from it
     // would offer far more than what is on screen.
     if (filterActive) return [];
     return currentEntry && (currentShareable || currentPartial) ? [currentEntry.id] : [];
   });
-  let shareDisabled = $derived(sharing || loading || shareIds.length === 0);
+  let shareDisabled = $derived(sharing || loading || (shareIds.length === 0 && !pathPending));
   let shareLabel = $derived.by(() => {
     if (sharing) return m.library_explorer_sharing();
+    if (pathPending) return m.library_open_folder();
     if (ownFilesOnly) {
       return plural(currentOwnFiles.length, {
         one: () => m.library_explorer_share_file_one({ count: formatNumber(currentOwnFiles.length) }),
@@ -552,6 +563,7 @@
     return m.library_explorer_share_other({ count: formatNumber(selectedCount) });
   });
   let shareOutcome = $derived.by(() => {
+    if (pathPending) return m.library_explorer_choose();
     if (ownFilesOnly) {
       return currentOwnFiles.length === 0
         ? m.library_explorer_outcome_no_own_files()
@@ -838,6 +850,13 @@
     // `shareDisabled` covers a listing still loading: Ctrl+Enter then would
     // share what was ticked in the folder being left.
     if (sessionId == null || shareDisabled) return;
+    if (pathPending) {
+      await goPath(pathDraft);
+      await tick();
+      // The button was disabled while it loaded, which drops its focus.
+      if (open && (!document.activeElement || document.activeElement === document.body)) pathInputEl?.focus();
+      return;
+    }
     sharing = true;
     error = null;
     try {
@@ -1252,7 +1271,7 @@
             type="button"
             onclick={() => void shareSelected()}
             disabled={shareDisabled}
-            title={m.library_explorer_share_shortcut({ keys: SHARE_SHORTCUT })}
+            title={pathPending ? undefined : m.library_explorer_share_shortcut({ keys: SHARE_SHORTCUT })}
             aria-keyshortcuts={IS_MAC ? 'Meta+Enter' : 'Control+Enter'}
           >
             {shareLabel}

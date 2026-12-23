@@ -319,6 +319,13 @@ pub(in crate::network) async fn on_punch_poll_tick(
             return;
         }
         let initiator_addr = SocketAddr::new(ip, info.port);
+        // As the listener would do with the stream: a banned or filtered
+        // address is not dialled for being a friend's.
+        if let Some(reason) = crate::network::ed2k::friend_connect::friend_dial_refusal(initiator_addr) {
+            tracing::debug!("Punch responder: not dialling {initiator_addr}: {reason}");
+            ack_taken(&rv_url, &our_punch_hash, &info, &punch_secret).await;
+            return;
+        }
         tracing::info!(
             "Punch responder: reciprocating for initiator {} at {initiator_addr}",
             &info.from_id[..8.min(info.from_id.len())]

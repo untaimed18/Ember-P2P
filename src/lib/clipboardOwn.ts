@@ -24,7 +24,13 @@ export function noteOwnClipboardText(text: string): void {
   try {
     localStorage.setItem(STORAGE_KEY, own);
   } catch {
-    // This window still knows.
+    // This window still knows, as long as an older copy left in storage does
+    // not outrank it. Removing needs no room, which is what writing ran out of.
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // No storage at all, so there is nothing to read back either.
+    }
   }
 }
 

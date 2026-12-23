@@ -166,9 +166,139 @@ pub(crate) fn folder_reachable(folder: &Path) -> bool {
         return false;
     }
     match std::fs::symlink_metadata(folder) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => volume_present(folder),
+        // Made again below the empty mount point, it is not the folder on the
+        // volume: unless a download has been started in it since, it says
+        // nothing of what that one holds.
+        Ok(_) => known_volume_mounted(folder) != Some(false) || folder.join("Temp").exists(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            known_volume_mounted(folder).unwrap_or_else(|| volume_present(folder))
+        }
         Err(_) => false,
+    }
+}
+
+/// Each download folder on a volume of its own, with where that volume is
+/// mounted, as [`remember_volumes`] last knew them.
+fn known_mounts() -> &'static parking_lot::Mutex<Vec<(PathBuf, PathBuf)>> {
+    static MOUNTS: std::sync::OnceLock<parking_lot::Mutex<Vec<(PathBuf, PathBuf)>>> =
+        std::sync::OnceLock::new();
+    MOUNTS.get_or_init(Default::default)
+}
+
+/// Whether the volume `folder` was last seen on is mounted now, `None` when it
+/// was not seen on one of its own.
+fn known_volume_mounted(folder: &Path) -> Option<bool> {
+    let mount = known_mounts()
+        .lock()
+        .iter()
+        .find(|(known, _)| same_path(known, folder))
+        .map(|(_, mount)| mount.clone())?;
+    Some(is_mount_point(&mount, &device_of))
+}
+
+/// The device number (`st_dev`) of the file system `path` is on. `None` when
+/// it cannot be asked, and on Windows, where the drive or share root says
+/// what [`volume_present`] needs.
+fn device_of(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|meta| meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Where the volume holding `folder` is mounted: its outermost ancestor still
+/// on the same device. `None` when that is the root's own, or cannot be told.
+///
+/// The mount point is what is kept between runs rather than the device number,
+/// which may be another one after every boot (btrfs, NFS, a disk found in a
+/// different order): a folder deleted from a disk that is there would then
+/// have read as on one that is not.
+fn mount_point_of(folder: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> Option<PathBuf> {
+    let on = device(folder)?;
+    let mut mount = folder;
+    for ancestor in folder.ancestors().skip(1) {
+        if device(ancestor)? != on {
+            return Some(mount.to_path_buf());
+        }
+        mount = ancestor;
+    }
+    None
+}
+
+/// Whether a volume is mounted at `mount`: it is on another device than the
+/// folder it is in.
+fn is_mount_point(mount: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> bool {
+    match (device(mount), mount.parent().and_then(device)) {
+        (Some(there), Some(above)) => there != above,
+        _ => false,
+    }
+}
+
+/// Learn where the volumes of the download folders are mounted, for
+/// [`folder_reachable`] to tell a volume that is gone from a folder that is.
+/// Without it only the usual places for removable volumes are known, and an
+/// empty `/home/me/nas` read as a folder whose downloads had been deleted.
+///
+/// A folder whose recorded volume is not mounted keeps its record, whatever
+/// is at its path now. Touches the disk for at most
+/// [`STARTUP_LISTING_BUDGET`], and not at all on Windows. A folder chosen
+/// since the last start is learnt at the next one.
+fn remember_volumes(db: &crate::storage::database::Database, folders: &[PathBuf]) {
+    if !cfg!(unix) {
+        return;
+    }
+    let recorded = match db.download_folder_mounts() {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            tracing::warn!("Could not read where download folders are mounted: {e}");
+            return;
+        }
+    };
+    let seen = probe_within(folders, STARTUP_LISTING_BUDGET, |folder| {
+        folder
+            .canonicalize()
+            .ok()
+            .and_then(|folder| mount_point_of(&folder, &device_of))
+    });
+    let mut mounts: Vec<(String, String)> = Vec::new();
+    for (folder, seen) in folders.iter().zip(seen) {
+        // A name that is not text could not be found again from the record.
+        let Some(name) = folder.to_str() else {
+            continue;
+        };
+        let known = recorded
+            .iter()
+            .find(|(known, _)| same_folder(known, name))
+            .map(|(_, mount)| mount.clone());
+        let mount = match (known, seen) {
+            // It did not answer in time: nothing new is known of it.
+            (known, None) => known,
+            (Some(known), Some(_)) if !is_mount_point(Path::new(&known), &device_of) => Some(known),
+            (_, Some(seen)) => seen.and_then(|mount| mount.to_str().map(str::to_string)),
+        };
+        if let Some(mount) = mount {
+            mounts.push((name.to_string(), mount));
+        }
+    }
+    {
+        let mut known = known_mounts().lock();
+        known.retain(|(known, _)| !folders.iter().any(|folder| same_path(folder, known)));
+        known.extend(mounts.iter().map(|(folder, mount)| (PathBuf::from(folder), PathBuf::from(mount))));
+    }
+    let mut before = recorded;
+    before.sort();
+    let mut now = mounts.clone();
+    now.sort();
+    if before != now {
+        if let Err(e) = db.set_download_folder_mounts(&mounts) {
+            tracing::warn!("Could not record where download folders are mounted: {e}");
+        }
     }
 }
 
@@ -666,6 +796,13 @@ pub fn forget_finished_previous_folders(
         tracing::warn!("Could not forget the part folders of finished downloads: {e}");
     }
     let previous = &config.settings.previous_download_folders;
+    // First, since the listings below ask whether each folder can be reached.
+    let known: Vec<PathBuf> = std::iter::once(&config.settings.download_folder)
+        .chain(previous)
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    remember_volumes(db, &known);
     if previous.is_empty() {
         return;
     }
@@ -1019,6 +1156,55 @@ mod tests {
             }
         );
         assert_eq!(folders.folder_to_resume_in(&id), Ok(PathBuf::from(&new)));
+    }
+
+    /// `/home/me/nas` is a volume while it is on another device than the
+    /// folder it is in, and an empty folder of the disk below once it is not.
+    #[test]
+    fn a_mount_point_is_told_by_the_device_changing_at_it() {
+        let folder = Path::new("/home/me/nas/dl/Ember");
+        let mounted = |path: &Path| Some(if path.starts_with("/home/me/nas") { 45u64 } else { 1 });
+        let unmounted = |_: &Path| Some(1u64);
+        let nas = PathBuf::from("/home/me/nas");
+        assert_eq!(mount_point_of(folder, &mounted), Some(nas.clone()));
+        assert_eq!(mount_point_of(Path::new("/home/me/dl"), &mounted), None, "on the root's own");
+        assert_eq!(mount_point_of(folder, &unmounted), None);
+        assert_eq!(mount_point_of(folder, &|_: &Path| None), None, "it cannot be asked");
+        assert!(is_mount_point(&nas, &mounted));
+        assert!(!is_mount_point(&nas, &unmounted));
+        // Another number after a boot is the same mount point still.
+        let renumbered = |path: &Path| Some(if path.starts_with("/home/me/nas") { 52u64 } else { 1 });
+        assert!(is_mount_point(&nas, &renumbered));
+    }
+
+    /// A folder recorded on a volume that is no longer mounted is offline,
+    /// gone from the empty mount point or made again in it, and its downloads
+    /// are held rather than taken for deleted.
+    #[test]
+    fn a_folder_whose_recorded_volume_is_not_mounted_is_offline() {
+        let scratch = Scratch::new();
+        // On the same device as the scratch folder it is in, so nothing is
+        // mounted at it.
+        let mount = scratch.0.join("nas");
+        std::fs::create_dir_all(&mount).unwrap();
+        let folder = mount.join("Ember");
+        assert!(folder_reachable(&folder), "nothing says it is on a volume of its own");
+        known_mounts().lock().push((folder.clone(), mount));
+
+        assert!(!folder_reachable(&folder));
+        assert_eq!(part_names(&folder), None);
+        let new = scratch.folder("new");
+        let folders = DownloadFolders::new(&new, &[folder.to_string_lossy().into_owned()]);
+        let id = uuid();
+        note_located(&id, &folder);
+        assert_eq!(folders.folder_to_resume_in(&id), Err(folder.clone()));
+
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(!folder_reachable(&folder), "made again below the mount point");
+        // Used since: what is in it can be looked at, and removed.
+        std::fs::create_dir_all(folder.join("Temp")).unwrap();
+        assert!(folder_reachable(&folder));
+        known_mounts().lock().retain(|(known, _)| *known != folder);
     }
 
     /// The volume decides: a missing drive letter on Windows reads as offline

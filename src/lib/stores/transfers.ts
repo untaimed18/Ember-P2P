@@ -413,6 +413,38 @@ export function setLocalCategory(ids: ReadonlySet<string>, category: string) {
   transfers.update((list) => list.map((t) => (ids.has(t.id) ? { ...t, category } : t)));
 }
 
+/**
+ * Which of the downloads a cancel was confirmed for are still to be cancelled.
+ * One that completed while its prompt was up is taken off the list instead:
+ * the backend would record it in the history as cancelled. One that failed
+ * meanwhile is still cancelled, since Remove would keep its partial file and
+ * the prompt said that would be deleted.
+ */
+export function splitConfirmedCancel(
+  ids: readonly string[],
+  rows: readonly Transfer[],
+): { cancel: string[]; remove: string[] } {
+  const completed = new Set(rows.filter((t) => t.status === 'completed').map((t) => t.id));
+  return {
+    cancel: ids.filter((id) => !completed.has(id)),
+    remove: ids.filter((id) => completed.has(id)),
+  };
+}
+
+/**
+ * The hidden columns to save, in `keys` order. `beforeCompact` is the layout a
+ * narrow window is compacting for now: that is the user's own, and what is
+ * saved, so the automatic compacting never outlives the narrow window.
+ */
+export function hiddenColumnsToSave(
+  keys: readonly string[],
+  shown: Readonly<Record<string, boolean>>,
+  beforeCompact: Readonly<Record<string, boolean>> | null,
+): string[] {
+  const hidden = beforeCompact ?? shown;
+  return keys.filter((key) => hidden[key]);
+}
+
 /** When the page last renamed each download; see `categorySetAt`. */
 const renamedAt = new Map<string, number>();
 

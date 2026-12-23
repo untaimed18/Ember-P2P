@@ -609,43 +609,55 @@ pub(crate) fn dedupe_overlapping_shared_folders(folders: Vec<String>) -> (Vec<St
     (kept, changed)
 }
 
-fn normalize_shared_folders(folders: Vec<String>) -> Result<Vec<String>, String> {
-    let mut normalized: Vec<std::path::PathBuf> = Vec::with_capacity(folders.len());
-    for folder in folders {
-        let configured = std::path::PathBuf::from(&folder);
-        // A temporarily offline USB/network path must not fail the entire
-        // settings save. Keep the configured string and still run overlap /
-        // duplicate checks via path components.
-        let canonical = match configured.canonicalize() {
-            Ok(path) => path,
-            Err(e) => {
-                warn!("Shared folder cannot be resolved (keeping configured path): {folder} ({e})");
-                configured
-            }
-        };
-        let canonical_components = normalized_path_components(&canonical);
-        if normalized
-            .iter()
-            .any(|existing| normalized_path_components(existing) == canonical_components)
-        {
-            continue;
-        }
-        if let Some(existing) = normalized
-            .iter()
-            .find(|existing| shared_paths_overlap(existing, &canonical))
-        {
-            return Err(coded_ctx(
-                "settings_shared_folder_overlap",
-                "Shared folders must not overlap",
-                format!("{} and {}", existing.display(), canonical.display()),
-            ));
-        }
-        normalized.push(canonical);
-    }
-    Ok(normalized
+/// The shared folders as stored, less any listed twice in two spellings.
+///
+/// Each keeps the string it was approved under and is never resolved here. A
+/// save used to store what each folder resolved to, so one that had been
+/// replaced by a junction or symlink was read as "the old folder removed, its
+/// target added": the target was approved without anyone being asked, and the
+/// limits on a partial share went with the old name. Left as it is, such a
+/// folder fails its identity check and waits for the user to re-approve it.
+fn without_repeated_folders(folders: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    folders
         .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect())
+        .filter(|folder| seen.insert(normalized_path_components(std::path::Path::new(folder))))
+        .collect()
+}
+
+/// Where a shared folder led when it was approved, or its own path when it has
+/// no approval. From memory: a folder swapped since is not followed, and a
+/// network share is not contacted.
+fn approved_form(folder: &str) -> std::path::PathBuf {
+    crate::security::filesystem::approved_roots()
+        .ok()
+        .and_then(|registry| registry.recorded_canonical(folder))
+        .map_or_else(|| std::path::PathBuf::from(folder), std::path::PathBuf::from)
+}
+
+/// Whether the shared folder `shared` is `resolved`, holds it or sits inside
+/// it, by its own spelling or by the folder it was approved as: one listed
+/// through a link, a mapped drive or a short name is still that folder.
+pub(crate) fn shared_folder_overlaps(shared: &str, resolved: &std::path::Path) -> bool {
+    shared_paths_overlap(std::path::Path::new(shared), resolved)
+        || shared_paths_overlap(&approved_form(shared), resolved)
+}
+
+/// Whether the shared folder `shared` was approved as `resolved`, however it
+/// is spelled.
+pub(crate) fn shared_folder_is(shared: &str, resolved: &std::path::Path) -> bool {
+    normalized_path_components(&approved_form(shared)) == normalized_path_components(resolved)
+}
+
+/// The shared folders a save may approve without asking: only the release
+/// folder, which Ember makes itself inside the download folder. Every other
+/// shared folder is added, and approved, by the sharing commands.
+fn approved_by_save(settings: &AppSettings, added_shared_folders: &[String]) -> Vec<String> {
+    added_shared_folders
+        .iter()
+        .filter(|folder| is_release_share_folder(settings, folder))
+        .cloned()
+        .collect()
 }
 
 /// What a save did to the release folder (`release_share`), for once it is
@@ -679,9 +691,26 @@ async fn sync_release_share_folder(settings: &mut AppSettings) -> Result<Option<
             Some(PathBuf::from(&listed))
         }
         Some(at) => {
-            let created = tokio::task::spawn_blocking(move || crate::release_share::create(&at))
-                .await
-                .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?;
+            let download_folder = PathBuf::from(&settings.download_folder);
+            let created = tokio::task::spawn_blocking(move || {
+                let folder = crate::release_share::create(&at)?;
+                // The save approves this folder without asking, so it has to
+                // be the one Ember makes, not wherever a link of its name leads.
+                let own = folder.parent() == Some(download_folder.canonicalize()?.as_path())
+                    && folder
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(crate::release_share::FOLDER_NAME));
+                if own {
+                    Ok(folder)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is a link to another folder", at.display()),
+                    ))
+                }
+            })
+            .await
+            .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?;
             match created {
                 Ok(folder) => Some(folder),
                 Err(error) if listed.is_empty() => {
@@ -713,9 +742,9 @@ async fn sync_release_share_folder(settings: &mut AppSettings) -> Result<Option<
         let covered = settings
             .shared_folders
             .iter()
-            .any(|shared| shared_paths_overlap(std::path::Path::new(shared), &folder));
+            .any(|shared| shared_folder_overlaps(shared, &folder));
         if !covered {
-            // As `normalize_shared_folders` writes every other entry.
+            // Canonical, as the sharing commands store every other folder.
             settings.shared_folders.push(folder.to_string_lossy().into_owned());
         }
         settings.ember_releases_folder = crate::commands::share_browser::display_fs_path(&folder);
@@ -1745,6 +1774,44 @@ fn settle_channel_languages(settings: &mut AppSettings, old_settings: &AppSettin
     Ok(primary_changed || secondary_changed)
 }
 
+/// Something a save must ask the user before it can go through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveQuestion {
+    /// Web services this save would add.
+    AddWebServices(Vec<crate::webservices::WebService>),
+    DeletePermanently,
+    /// The download folder, to approve whatever is at its path now.
+    ReapproveDownloadFolder(String),
+}
+
+/// What the user has answered for this save so far. An answer holds only for
+/// exactly what was asked.
+#[derive(Debug, Default)]
+struct SaveAnswers(Vec<(SaveQuestion, bool)>);
+
+impl SaveAnswers {
+    fn to(&self, question: &SaveQuestion) -> Option<bool> {
+        self.0.iter().find(|(asked, _)| asked == question).map(|(_, answer)| *answer)
+    }
+}
+
+/// How far one pass over a save got.
+enum SaveStep {
+    Saved(Box<UpdateSettingsResult>),
+    /// Nothing was saved: ask this, then start over.
+    Ask(SaveQuestion),
+}
+
+async fn ask_before_saving(app: &crate::host::AppHandle, state: &AppState, question: &SaveQuestion) -> bool {
+    match question {
+        SaveQuestion::AddWebServices(added) => confirm_web_service_additions(app, added).await,
+        SaveQuestion::DeletePermanently => confirm_permanent_delete(app).await,
+        SaveQuestion::ReapproveDownloadFolder(folder) => {
+            download_root_reapproval_authorized(app, state.approved_roots.clone(), folder).await
+        }
+    }
+}
+
 #[ember_macros::command]
 pub async fn update_settings(
     app: crate::host::AppHandle,
@@ -1758,6 +1825,41 @@ pub async fn update_settings(
     // live, which the chat window is refused one by one.
     crate::commands::chat_window::require_main_window(&window)?;
     let reapprove_download_root = reapprove_download_root.unwrap_or(false);
+    // Asked with the settings lock released: unsharing a file or removing a
+    // folder takes the same lock, and waited for as long as a question stood
+    // unanswered. Each pass takes the lock afresh and checks the revision
+    // again, so a save overtaken while the user was reading is refused as
+    // stale rather than written over the newer settings.
+    let mut answers = SaveAnswers::default();
+    loop {
+        let step = save_settings_pass(
+            app.clone(),
+            state.clone(),
+            settings.clone(),
+            reapprove_download_root,
+            &answers,
+        )
+        .await?;
+        match step {
+            SaveStep::Saved(result) => return Ok(*result),
+            SaveStep::Ask(question) => {
+                let answer = ask_before_saving(&app, &state, &question).await;
+                answers.0.push((question, answer));
+            }
+        }
+    }
+}
+
+/// One pass over a save, from reading the current settings to applying the new
+/// ones, all under the settings lock. Stops before writing anything when it
+/// needs an answer `answers` does not have.
+async fn save_settings_pass(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    settings: serde_json::Value,
+    reapprove_download_root: bool,
+    answers: &SaveAnswers,
+) -> Result<SaveStep, String> {
     // Serialize the read/merge/write transaction before deserializing the
     // renderer payload. Internal cursor/pending maps can advance without
     // changing the visible settings revision, so reading them before this lock
@@ -1830,11 +1932,7 @@ pub async fn update_settings(
         .collect::<String>()
         .trim()
         .to_string();
-    let shared_folders = std::mem::take(&mut settings.shared_folders);
-    settings.shared_folders =
-        tokio::task::spawn_blocking(move || normalize_shared_folders(shared_folders))
-            .await
-            .map_err(|e| coded_ctx("settings_validation_task_failed", "Validation failed", e))??;
+    settings.shared_folders = without_repeated_folders(std::mem::take(&mut settings.shared_folders));
     // Provenance before validation. `validate_settings` resolves the folder on
     // disk, and resolving `\\host\share` opens an SMB session that hands the
     // user's NTLM credentials to that host — so a changed folder the picker
@@ -1911,6 +2009,22 @@ pub async fn update_settings(
         ));
     }
 
+    // Same provenance rule as for the download folder, for the media player,
+    // and the same narrowness: only a *change* is gated, so the background
+    // callers that persist through here with no user present re-save the
+    // existing value untouched. Clearing it is exempt — an empty player is the
+    // default, and refusing to let someone turn the feature off would be
+    // perverse. Before the questions below: a save this refuses asks nothing.
+    if settings.preview_player != old_settings.preview_player
+        && !settings.preview_player.is_empty()
+        && !preview_player_was_picked(std::path::Path::new(&settings.preview_player))
+    {
+        return Err(coded(
+            "settings_preview_player_not_picked",
+            "Choose the media player with Browse before saving",
+        ));
+    }
+
     // A web service is a destination this app hands to the browser, and unlike
     // `rendezvous_url` it cannot be backend-owned: curating the list is the
     // whole feature. So the renderer may propose one and the user approves it
@@ -1927,9 +2041,16 @@ pub async fn update_settings(
     // the caller retries and the user would answer the same question twice.
     let added_web_services =
         crate::webservices::newly_added(&old_settings.web_services, &settings.web_services);
-    if !added_web_services.is_empty()
-        && !confirm_web_service_additions(&app, &added_web_services).await
-    {
+    let web_services_allowed = if added_web_services.is_empty() {
+        true
+    } else {
+        let question = SaveQuestion::AddWebServices(added_web_services.clone());
+        match answers.to(&question) {
+            Some(answer) => answer,
+            None => return Ok(SaveStep::Ask(question)),
+        }
+    };
+    if !web_services_allowed {
         // Declining drops the new destinations and keeps the rest of the save,
         // rather than failing it: the payload carries every other setting on
         // the page, and this command answers with the settings it actually
@@ -1950,13 +2071,39 @@ pub async fn update_settings(
     // compromised webview from wiping shared folders for good with a loop of
     // Delete calls, so the renderer must not be able to switch it off alone.
     // Declining keeps the bin and the rest of the save.
-    if settings.delete_permanently
-        && !old_settings.delete_permanently
-        && !confirm_permanent_delete(&app).await
-    {
-        settings.delete_permanently = false;
-        info!("Permanent delete was not turned on: the native confirmation was declined");
+    if settings.delete_permanently && !old_settings.delete_permanently {
+        match answers.to(&SaveQuestion::DeletePermanently) {
+            Some(true) => {}
+            Some(false) => {
+                settings.delete_permanently = false;
+                info!("Permanent delete was not turned on: the native confirmation was declined");
+            }
+            None => return Ok(SaveStep::Ask(SaveQuestion::DeletePermanently)),
+        }
     }
+    // A root revoked for an identity mismatch stays unusable until it is
+    // re-approved, and the download folder has no other way back: re-picking
+    // the same folder is not an addition, so it never reaches
+    // `explicit_additions` and every download keeps failing.
+    //
+    // Deliberately narrow. Re-approval grants the sandbox to whatever object
+    // now sits at the path, and `update_settings` is also reached from
+    // background paths with no user present. The flag says the download folder
+    // was picked in Settings, but it travels over IPC, so it is treated as a
+    // request rather than as consent and `download_root_reapproval_authorized`
+    // decides. It is also skipped unless something is actually there: a root
+    // that is merely offline (unplugged drive, disconnected share) must keep
+    // its record, which `build_next` retains on `NotFound`, rather than be
+    // re-captured and lost.
+    let reapprove_download_root = if reapprove_download_root && !settings.download_folder.is_empty() {
+        let question = SaveQuestion::ReapproveDownloadFolder(settings.download_folder.clone());
+        match answers.to(&question) {
+            Some(answer) => answer,
+            None => return Ok(SaveStep::Ask(question)),
+        }
+    } else {
+        false
+    };
     let (removed_shared_folders, added_shared_folders) =
         shared_folder_changes(&old_settings.shared_folders, &settings.shared_folders);
     // Per-folder defaults, pending file intents, and page cursors have no
@@ -2045,7 +2192,8 @@ pub async fn update_settings(
     };
     {
         let roots = settings.configured_roots();
-        let mut explicit_additions = added_shared_folders.clone();
+        let mut explicit_additions = Vec::new();
+        let release_additions = approved_by_save(&settings, &added_shared_folders);
         if download_folder_changed {
             // Moving the download folder approves a new sandbox root and
             // redirects every future download, so the path must have come from
@@ -2074,47 +2222,7 @@ pub async fn update_settings(
                 })?;
             explicit_additions.push(settings.download_folder.clone());
         }
-        // Same provenance rule for the media player, and the same narrowness:
-        // only a *change* is gated, so the background callers that persist
-        // through here with no user present re-save the existing value
-        // untouched. Clearing it is exempt — an empty player is the default,
-        // and refusing to let someone turn the feature off would be perverse.
-        if settings.preview_player != old_settings.preview_player
-            && !settings.preview_player.is_empty()
-            && !preview_player_was_picked(std::path::Path::new(&settings.preview_player))
-        {
-            return Err(coded(
-                "settings_preview_player_not_picked",
-                "Choose the media player with Browse before saving",
-            ));
-        }
         let registry = state.approved_roots.clone();
-        // A root revoked for an identity mismatch stays unusable until it is
-        // re-approved, and the download folder has no other way back:
-        // re-picking the same folder is not an addition, so it never reaches
-        // `explicit_additions` and every download keeps failing.
-        //
-        // Deliberately narrow. Re-approval grants the sandbox to whatever
-        // object now sits at the path, and `update_settings` is also reached
-        // from background paths with no user present. The flag says the
-        // download folder was picked in Settings, but it travels over IPC, so
-        // it is treated as a request rather than as consent and
-        // `download_root_reapproval_authorized` decides.
-        // It is also skipped unless something is actually there: a root that
-        // is merely offline (unplugged drive, disconnected share) must keep
-        // its record, which `build_next` retains on `NotFound`, rather than be
-        // re-captured and lost.
-        //
-        // Resolved before the persistence task starts: the authorization may
-        // need a native dialog, and that must not run inside the closure that
-        // holds the approved-root transaction open.
-        let reapprove_download_root = reapprove_download_root
-            && download_root_reapproval_authorized(
-                &app,
-                registry.clone(),
-                &settings.download_folder,
-            )
-            .await;
         // Last, immediately before the commit and still under
         // `settings_save_lock`: any refusal after the claim would leave the
         // registry and config.json naming different handles. The claim stores
@@ -2128,7 +2236,17 @@ pub async fn update_settings(
         }
         let download_folder = settings.download_folder.clone();
         let (data, tmp, final_path) = save_data;
+        let shared_folders = settings.shared_folders.clone();
+        let registry_after = registry.clone();
         let persisted = tokio::task::spawn_blocking(move || {
+            // One listed before and turned into a link since is not approved
+            // as whatever it leads to now.
+            explicit_additions.extend(release_additions.into_iter().filter(|folder| {
+                match crate::security::filesystem::ensure_not_reparse(std::path::Path::new(folder)) {
+                    Ok(_) => true,
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                }
+            }));
             let mut reapprovals = Vec::new();
             if reapprove_download_root
                 && !download_folder.is_empty()
@@ -2146,16 +2264,32 @@ pub async fn update_settings(
                 &explicit_additions,
                 &reapprovals,
                 || crate::storage::config::AppConfig::write_to_disk(&data, &tmp, &final_path),
+            )?;
+            anyhow::Ok(
+                shared_folders
+                    .iter()
+                    .any(|folder| registry_after.is_replaced(std::path::Path::new(folder))),
             )
         })
         .await
         .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))
         .and_then(|result| result.map_err(|e| coded_ctx("settings_save_failed", "Save failed", e)));
-        if let Err(error) = persisted {
-            if username_changed {
-                restore_previous_username_claim(&state, &old_settings.channel_username).await;
+        let share_replaced = match persisted {
+            Ok(share_replaced) => share_replaced,
+            Err(error) => {
+                if username_changed {
+                    restore_previous_username_claim(&state, &old_settings.channel_username).await;
+                }
+                return Err(error);
             }
-            return Err(error);
+        };
+        // A shared folder with something else in its place is offered for
+        // re-approval in the Library, which looks again on this event.
+        if share_replaced {
+            let _ = app.emit(
+                "shared-files-changed",
+                serde_json::json!({ "phase": "approval-lapsed" }),
+            );
         }
     }
     {
@@ -2346,10 +2480,10 @@ pub async fn update_settings(
     }
 
     if runtime_update_deferred {
-        return Ok(UpdateSettingsResult {
+        return Ok(SaveStep::Saved(Box::new(UpdateSettingsResult {
             outcome: SettingsUpdateOutcome::Deferred,
             settings,
-        });
+        })));
     }
 
     // Compared with what this process started on, not with the previous save,
@@ -2365,7 +2499,7 @@ pub async fn update_settings(
     } else {
         SettingsUpdateOutcome::Applied
     };
-    Ok(UpdateSettingsResult { outcome, settings })
+    Ok(SaveStep::Saved(Box::new(UpdateSettingsResult { outcome, settings })))
 }
 
 #[ember_macros::command]
@@ -4349,7 +4483,7 @@ mod tests {
         type Change = Option<(PathBuf, Option<PathBuf>)>;
         // The folders as `update_settings` hands them on: normalized first.
         async fn sync_release_share_folder(_old: &AppSettings, settings: &mut AppSettings) -> Result<Change, String> {
-            settings.shared_folders = normalize_shared_folders(std::mem::take(&mut settings.shared_folders))?;
+            settings.shared_folders = without_repeated_folders(std::mem::take(&mut settings.shared_folders));
             Ok(super::sync_release_share_folder(settings).await?.map(|change| (change.from, change.to)))
         }
         let base = std::env::temp_dir().join(format!(
@@ -4522,6 +4656,258 @@ mod tests {
         assert!(recovered.verify_root(&new_root).is_err());
         assert!(!data.join("approved_roots.transaction.json").exists());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// `link` as a folder that leads to `target`: a junction on Windows, which
+    /// needs no privilege, and a symlink elsewhere.
+    fn link_folder(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()])
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn unlink_folder(link: &std::path::Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+    }
+
+    fn root_test_base(name: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "ember-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        base
+    }
+
+    /// What `save_settings_pass` does with the shared folders: which it keeps,
+    /// what it prunes, and what it approves.
+    fn save_shared_folders(
+        registry: &std::sync::Arc<crate::security::filesystem::ApprovedRootRegistry>,
+        settings: &mut AppSettings,
+    ) -> anyhow::Result<()> {
+        let old = settings.shared_folders.clone();
+        settings.shared_folders = without_repeated_folders(std::mem::take(&mut settings.shared_folders));
+        let (removed, added) = shared_folder_changes(&old, &settings.shared_folders);
+        let active = settings.shared_folders.clone();
+        prune_removed_shared_folder_state(settings, &removed, &active);
+        persist_with_root_transaction(
+            registry.clone(),
+            &settings.shared_folders,
+            &approved_by_save(settings, &added),
+            &[],
+            || Ok(()),
+        )
+    }
+
+    /// Moving a partly shared folder away and leaving a junction or symlink in
+    /// its place must not let any later save share the folder it leads to: not
+    /// approved, not listed, and the limits on the share still there, with the
+    /// re-approval the Library offers as the way back.
+    #[test]
+    fn a_save_does_not_approve_what_a_shared_folder_was_replaced_with() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let base = root_test_base("replaced-share");
+        let share = base.join("share");
+        let private = base.join("private");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let listed = share.canonicalize().unwrap().to_string_lossy().into_owned();
+        let registry = crate::security::filesystem::initialize_approved_roots(
+            &base.join("data"),
+            std::slice::from_ref(&listed),
+        )
+        .unwrap();
+
+        let key = crate::search::index::normalize_path_key(&listed);
+        let offered = format!("{key}{}offered.bin", std::path::MAIN_SEPARATOR);
+        let kept = format!("{key}{}kept.bin", std::path::MAIN_SEPARATOR);
+        let mut settings = AppSettings {
+            shared_folders: vec![listed.clone()],
+            ..Default::default()
+        };
+        settings.pending_folder_allowlists.insert(key.clone(), vec![offered.clone()]);
+        settings.withheld_folder_files.insert(key.clone(), vec![kept.clone()]);
+        settings.pending_friends_only.insert(offered.clone());
+        settings.pending_share_states.insert(kept.clone(), false);
+        let before = settings.clone();
+
+        std::fs::remove_dir(&share).unwrap();
+        link_folder(&share, &private);
+        save_shared_folders(&registry, &mut settings).expect("an unrelated save goes through");
+
+        assert_eq!(settings.shared_folders, vec![listed.clone()], "the stored folder is not rewritten");
+        assert_eq!(settings.pending_folder_allowlists, before.pending_folder_allowlists);
+        assert_eq!(settings.withheld_folder_files, before.withheld_folder_files);
+        assert_eq!(settings.pending_friends_only, before.pending_friends_only);
+        assert_eq!(settings.pending_share_states, before.pending_share_states);
+        assert!(registry.verify_root(&private).is_err(), "the link's target was never approved");
+        assert!(!registry.is_recorded(&private.canonicalize().unwrap()));
+        let in_place = std::path::Path::new(&listed);
+        assert!(registry.verify_root(in_place).is_err(), "nor is the link in the folder's place");
+
+        // Only asking for it does.
+        registry
+            .reapprove_roots(&settings.shared_folders, std::slice::from_ref(&listed))
+            .unwrap();
+        assert!(registry.verify_root(in_place).is_ok());
+
+        unlink_folder(&share);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The same folder in another spelling is the same share: a save keeps its
+    /// string, its limits and its approval.
+    #[test]
+    fn a_save_keeps_a_share_however_it_is_spelled() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let base = root_test_base("respelled-share");
+        let share = base.join("Share");
+        std::fs::create_dir_all(&share).unwrap();
+        let plain = share.to_string_lossy().into_owned();
+        #[allow(unused_mut)]
+        let mut spellings = vec![
+            plain.clone(),
+            format!("{plain}{}", std::path::MAIN_SEPARATOR),
+            share.canonicalize().unwrap().to_string_lossy().into_owned(),
+        ];
+        #[cfg(windows)]
+        spellings.extend([plain.to_uppercase(), plain.replace('\\', "/")]);
+        for spelling in spellings {
+            let data = base.join("data");
+            let _ = std::fs::remove_dir_all(&data);
+            std::fs::create_dir_all(&data).unwrap();
+            let registry = crate::security::filesystem::initialize_approved_roots(
+                &data,
+                std::slice::from_ref(&spelling),
+            )
+            .unwrap();
+            let key = crate::search::index::normalize_path_key(&plain);
+            let mut settings = AppSettings {
+                shared_folders: vec![spelling.clone()],
+                ..Default::default()
+            };
+            settings.pending_folder_allowlists.insert(key.clone(), Vec::new());
+            save_shared_folders(&registry, &mut settings).unwrap();
+            assert_eq!(settings.shared_folders, vec![spelling.clone()]);
+            assert!(settings.pending_folder_allowlists.contains_key(&key), "{spelling}");
+            assert!(registry.verify_root(std::path::Path::new(&spelling)).is_ok(), "{spelling}");
+        }
+
+        // Listed twice, it stays listed once, with nothing pruned.
+        let twice = without_repeated_folders(vec![plain.clone(), format!("{plain}{}", std::path::MAIN_SEPARATOR)]);
+        assert_eq!(twice, vec![plain]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A folder approved through a link (or a mapped drive, or a short name)
+    /// keeps working, and is known as the folder it leads to where shares must
+    /// not overlap.
+    #[test]
+    fn a_share_approved_through_a_link_is_known_by_where_it_leads() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let base = root_test_base("linked-share");
+        let real = base.join("real");
+        let alias = base.join("alias");
+        std::fs::create_dir_all(real.join("inner")).unwrap();
+        link_folder(&alias, &real);
+        let listed = alias.to_string_lossy().into_owned();
+        let registry = crate::security::filesystem::initialize_approved_roots(
+            &base.join("data"),
+            std::slice::from_ref(&listed),
+        )
+        .unwrap();
+        let mut settings = AppSettings {
+            shared_folders: vec![listed.clone()],
+            ..Default::default()
+        };
+        save_shared_folders(&registry, &mut settings).unwrap();
+        assert_eq!(settings.shared_folders, vec![listed.clone()]);
+        assert!(registry.verify_root(&alias).is_ok());
+
+        let resolved = real.canonicalize().unwrap();
+        assert!(shared_folder_is(&listed, &resolved));
+        assert!(shared_folder_overlaps(&listed, &resolved.join("inner")));
+        assert!(!shared_folder_overlaps(&listed, &base.canonicalize().unwrap().join("other")));
+
+        unlink_folder(&alias);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// One share deleted and made again must not fail the save of everything
+    /// else, nor take another share's approval with it.
+    #[test]
+    fn a_replaced_share_does_not_block_an_unrelated_save() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let base = root_test_base("unrelated-share");
+        let gone = base.join("gone");
+        let spare = base.join("spare");
+        let good = base.join("good");
+        for dir in [&gone, &spare, &good] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let folders: Vec<String> =
+            [&gone, &good].iter().map(|dir| dir.to_string_lossy().into_owned()).collect();
+        let registry =
+            crate::security::filesystem::initialize_approved_roots(&base.join("data"), &folders).unwrap();
+        // Another folder moved to its place: a different object for certain,
+        // where a new one could be given the old one's number again.
+        std::fs::remove_dir(&gone).unwrap();
+        std::fs::rename(&spare, &gone).unwrap();
+
+        let mut settings = AppSettings {
+            shared_folders: folders.clone(),
+            ..Default::default()
+        };
+        save_shared_folders(&registry, &mut settings).unwrap();
+        assert_eq!(settings.shared_folders, folders, "still listed, for the user to re-approve");
+        assert!(registry.verify_root(&gone).is_err(), "what is there now is not approved");
+        assert!(registry.is_replaced(&gone), "so the Library is told to offer it");
+        assert!(registry.is_recorded(&gone), "and the approved folder can still come back");
+        assert!(registry.verify_root(&good).is_ok());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_save_approves_only_the_release_folder() {
+        let settings = AppSettings {
+            ember_releases_folder: "/dl/Ember releases".into(),
+            ..Default::default()
+        };
+        let added = vec!["/dl/Ember releases".to_string(), "/home/me/private".to_string()];
+        assert_eq!(approved_by_save(&settings, &added), vec!["/dl/Ember releases".to_string()]);
+        assert!(approved_by_save(&AppSettings::default(), &added).is_empty());
+    }
+
+    /// An answer is good for exactly the question it was given to.
+    #[test]
+    fn an_answer_counts_only_for_what_was_asked() {
+        let service = |url: &str| crate::webservices::WebService {
+            name: "Lookup".into(),
+            url: url.into(),
+        };
+        let asked = SaveQuestion::AddWebServices(vec![service("https://one.example/#hashid")]);
+        let mut answers = SaveAnswers::default();
+        assert_eq!(answers.to(&asked), None);
+        answers.0.push((asked.clone(), true));
+        assert_eq!(answers.to(&asked), Some(true));
+        let other = SaveQuestion::AddWebServices(vec![service("https://two.example/#hashid")]);
+        assert_eq!(answers.to(&other), None);
+        assert_eq!(answers.to(&SaveQuestion::DeletePermanently), None);
+        answers.0.push((SaveQuestion::ReapproveDownloadFolder("/dl".into()), true));
+        assert_eq!(answers.to(&SaveQuestion::ReapproveDownloadFolder("/elsewhere".into())), None);
     }
 
     #[test]

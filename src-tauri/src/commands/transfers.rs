@@ -1084,7 +1084,12 @@ async fn preserve_failed_partial(
     };
     let part_path = part_root.join("Temp").join(format!("{transfer_id}.part"));
     let allowed = vec![part_root.to_string_lossy().into_owned()];
-    let pinned = match pin_cleanup_target(&part_path, &allowed) {
+    // Off the runtime: a download folder on a stalled share can hold the open
+    // for as long as the system waits for it.
+    let pinned = tokio::task::spawn_blocking(move || pin_cleanup_target(&part_path, &allowed))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+    let pinned = match pinned {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!("preserve_failed_partial: refusing unverified part path: {error}");
@@ -4376,6 +4381,28 @@ pub async fn clear_completed(
     Ok(count)
 }
 
+/// The `.part` archive recovery reads, and the `Temp` folder it writes in,
+/// both resolved inside `download_folder`. Blocking.
+fn recovery_paths(download_folder: &str, transfer_id: &str) -> Result<(PathBuf, PathBuf), String> {
+    use crate::security::filesystem::{ensure_not_reparse, verify_existing_path};
+    let allowed = &[download_folder.to_string()];
+    let temp = Path::new(download_folder).join("Temp");
+    let part = temp.join(format!("{transfer_id}.part"));
+    if !part.exists() {
+        return Err(coded(
+            "transfers_part_file_not_found",
+            "Part file not found — download may not have started",
+        ));
+    }
+    let part = verify_existing_path(&part, allowed)
+        .map_err(|e| coded_ctx("transfers_part_path_invalid", "Invalid or changed part path", e))?;
+    let temp = verify_existing_path(&temp, allowed)
+        .map_err(|e| coded_ctx("transfers_temp_path_invalid", "Invalid or changed temp folder", e))?;
+    ensure_not_reparse(&temp)
+        .map_err(|e| coded_ctx("transfers_temp_path_reparse", "Unsafe temp folder", e))?;
+    Ok((part, temp))
+}
+
 #[ember_macros::command]
 pub async fn recover_archive(
     window: crate::host::WebviewWindow,
@@ -4426,38 +4453,13 @@ pub async fn recover_archive(
             .to_string_lossy()
             .into_owned()
     };
-    let part_path = std::path::PathBuf::from(&dl_folder)
-        .join("Temp")
-        .join(format!("{transfer_id_clone}.part"));
-
-    if !part_path.exists() {
-        return Err(coded(
-            "transfers_part_file_not_found",
-            "Part file not found — download may not have started",
-        ));
-    }
-    let canonical_part =
-        crate::security::filesystem::verify_existing_path(&part_path, std::slice::from_ref(&dl_folder))
-            .map_err(|e| {
-                coded_ctx(
-                    "transfers_part_path_invalid",
-                    "Invalid or changed part path",
-                    e,
-                )
-            })?;
-    let canonical_temp = crate::security::filesystem::verify_existing_path(
-        &std::path::PathBuf::from(&dl_folder).join("Temp"),
-        std::slice::from_ref(&dl_folder),
-    )
-    .map_err(|e| {
-        coded_ctx(
-            "transfers_temp_path_invalid",
-            "Invalid or changed temp folder",
-            e,
-        )
-    })?;
-    crate::security::filesystem::ensure_not_reparse(&canonical_temp)
-        .map_err(|e| coded_ctx("transfers_temp_path_reparse", "Unsafe temp folder", e))?;
+    // Off the runtime, as every other look at the download folder is.
+    let (canonical_part, canonical_temp) = tokio::task::spawn_blocking({
+        let dl_folder = dl_folder.clone();
+        move || recovery_paths(&dl_folder, &transfer_id_clone)
+    })
+    .await
+    .map_err(|e| coded_ctx("transfers_recovery_unavailable", "Archive recovery unavailable", e))??;
 
     let expected_file_hash = {
         let bytes = hex::decode(
@@ -4646,6 +4648,28 @@ mod ipc_lifecycle_tests {
     fn test_db(base: &std::path::Path) -> Arc<Database> {
         std::fs::create_dir_all(base.join("data")).unwrap();
         Arc::new(Database::open_at(&base.join("data").join("ember.db")).unwrap())
+    }
+
+    #[test]
+    fn recovery_paths_stay_in_the_approved_download_folder() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let (root, base) = approved_download_folder("recovery-paths");
+        let root_s = root.to_string_lossy().into_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        let missing = recovery_paths(&root_s, &id).unwrap_err();
+        assert!(missing.contains("transfers_part_file_not_found"), "{missing}");
+
+        let part = root.join("Temp").join(format!("{id}.part"));
+        std::fs::write(&part, b"PK").unwrap();
+        let (found, temp) = recovery_paths(&root_s, &id).unwrap();
+        assert_eq!(found, part.canonicalize().unwrap());
+        assert_eq!(temp, root.join("Temp").canonicalize().unwrap());
+
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("Temp")).unwrap();
+        std::fs::write(elsewhere.join("Temp").join(format!("{id}.part")), b"PK").unwrap();
+        assert!(recovery_paths(&elsewhere.to_string_lossy(), &id).is_err(), "never approved");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]

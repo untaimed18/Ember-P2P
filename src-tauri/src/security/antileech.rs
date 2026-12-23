@@ -15,8 +15,10 @@
 //!
 //! ## File format
 //!
-//! UTF-8, one regex per line. `#` introduces a comment to end-of-line.
-//! Blank lines and comment-only lines are ignored. Patterns are
+//! UTF-8, one regex per line. A line starting with `#` is a comment; a `#`
+//! later in a line is part of the pattern. A file from before
+//! [`FORMAT_MARKER`] may also carry a note after a pattern (`VeryCD # why`),
+//! which is still left off. Blank lines are ignored. Patterns are
 //! Rust-flavour regex (the `regex` crate's syntax) with case-insensitive
 //! matching enabled implicitly (the leading `(?i)` is added if absent).
 //!
@@ -61,6 +63,34 @@ pub const MAX_PATTERN_LEN: usize = 256;
 /// kilobytes; this keeps a corrupted local file from being read fully into
 /// memory during startup or settings reload.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Written into every saved file: from then on a `#` is a comment only at the
+/// start of a line. Older files were documented to allow one anywhere, and a
+/// pattern saved from Settings with a `#` in it came back cut short, which
+/// turned `BadMod|#spam` into `BadMod|`, matching every client.
+const FORMAT_MARKER: &str = "# ember-antileech-format: 2";
+
+/// The pattern on one line of the file, empty for a comment. `marked` is
+/// whether the file carries [`FORMAT_MARKER`].
+///
+/// In an older file only a `#` standing alone between spaces starts a note:
+/// that is how one is written after a pattern, and leaves a `#` inside a
+/// pattern to it.
+fn pattern_on_line(line: &str, marked: bool) -> &str {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return "";
+    }
+    if marked {
+        return line;
+    }
+    let note = line.char_indices().find(|&(at, c)| {
+        c == '#'
+            && line[..at].ends_with(char::is_whitespace)
+            && line[at + 1..].chars().next().is_none_or(char::is_whitespace)
+    });
+    note.map_or(line, |(at, _)| line[..at].trim_end())
+}
 
 /// Memory budget passed to the `regex` crate when compiling a pattern.
 /// 1 MiB is the crate's default, named here so it's auditable in one
@@ -163,10 +193,14 @@ pub struct AntiLeechFilter {
     /// `set` so we can map a `RegexSet::matches` hit back to the
     /// original user-readable pattern for logs and the settings UI.
     raw_patterns: Vec<String>,
-    /// `true` when the user has explicitly disabled the filter via the
-    /// settings UI. We keep the compiled patterns around so re-enabling
-    /// is instant.
+    /// Whether the filter is running: `requested`, and there are compiled
+    /// patterns to run. The compiled patterns are kept while it is off so
+    /// re-enabling is instant.
     enabled: bool,
+    /// Whether the user has the filter turned on. Kept apart from `enabled`
+    /// so a list that cannot run (empty, or too large to compile) does not
+    /// turn the filter off for the list that replaces it.
+    requested: bool,
 }
 
 /// Result of a match check. `None` means the peer is allowed through.
@@ -274,9 +308,8 @@ impl AntiLeechFilter {
         let effective_enabled = enabled && set.is_some();
         if enabled && !effective_enabled {
             warn!(
-                "AntiLeech: disabling filter at runtime because RegexSet build failed; \
-                 user-facing setting still reads enabled=true and the next save/reload \
-                 will retry the build with the current pattern list",
+                "AntiLeech: the filter is turned on but has no patterns it can run; \
+                 nothing is filtered until the next pattern list that compiles",
             );
         }
         (
@@ -284,9 +317,18 @@ impl AntiLeechFilter {
                 set,
                 raw_patterns: accepted,
                 enabled: effective_enabled,
+                requested: enabled,
             },
             errors,
         )
+    }
+
+    /// No patterns, for a file that is missing or cannot be read.
+    fn without_patterns(enabled: bool) -> Self {
+        Self {
+            requested: enabled,
+            ..Self::default()
+        }
     }
 
     /// Build a filter pre-loaded with the built-in default pattern list.
@@ -311,30 +353,31 @@ impl AntiLeechFilter {
                     meta.len(),
                     MAX_FILE_BYTES
                 );
-                return Self::default();
+                return Self::without_patterns(enabled);
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Self::default();
+                return Self::without_patterns(enabled);
             }
             Err(e) => {
                 warn!("AntiLeech: failed to stat {}: {e}", path.display());
-                return Self::default();
+                return Self::without_patterns(enabled);
             }
         }
         let data = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Self::default();
+                return Self::without_patterns(enabled);
             }
             Err(e) => {
                 warn!("AntiLeech: failed to read {}: {e}", path.display());
-                return Self::default();
+                return Self::without_patterns(enabled);
             }
         };
+        let marked = data.lines().any(|line| line.trim() == FORMAT_MARKER);
         let patterns = data
             .lines()
-            .map(|line| line.split('#').next().unwrap_or("").to_string());
+            .map(|line| pattern_on_line(line, marked).to_string());
         let (filter, errors) = Self::from_patterns(patterns, enabled);
         for (pat, err) in &errors {
             warn!(
@@ -357,7 +400,10 @@ impl AntiLeechFilter {
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         let mut buf = String::with_capacity(self.raw_patterns.len() * 32);
         buf.push_str("# Ember anti-leech client filter — one regex per line.\n");
-        buf.push_str("# Lines starting with `#` and blank lines are ignored.\n");
+        buf.push_str(FORMAT_MARKER);
+        buf.push('\n');
+        buf.push_str("# Lines starting with `#` and blank lines are ignored; a `#` later in a\n");
+        buf.push_str("# line is part of the pattern.\n");
         buf.push_str("# Patterns are matched case-insensitively against the rendered\n");
         buf.push_str("# client-software string plus the peer's mod tag when present\n");
         buf.push_str("# (e.g. \"eMule 0.50 VeryCD 080828\", \"eMule 0.48 easyMule\").\n");
@@ -386,8 +432,14 @@ impl AntiLeechFilter {
         Some(LeechMatch { pattern })
     }
 
+    /// Whether the filter is running.
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether the user has the filter turned on, running or not.
+    pub fn requested(&self) -> bool {
+        self.requested
     }
 
     /// Toggle the filter on or off.
@@ -411,6 +463,7 @@ impl AntiLeechFilter {
             );
         }
         self.enabled = enabled;
+        self.requested = enabled;
         Ok(())
     }
 
@@ -428,8 +481,7 @@ impl AntiLeechFilter {
         &mut self,
         patterns: impl IntoIterator<Item = String>,
     ) -> Vec<(String, regex::Error)> {
-        let was_enabled = self.enabled;
-        let (new_self, errors) = Self::from_patterns(patterns, was_enabled);
+        let (new_self, errors) = Self::from_patterns(patterns, self.requested);
         *self = new_self;
         errors
     }
@@ -644,12 +696,65 @@ VeryCD
 MagicMule
 "
         .lines()
-        .map(|s| s.split('#').next().unwrap_or("").to_string());
+        .map(|line| pattern_on_line(line, true).to_string());
         let (filter, errors) = AntiLeechFilter::from_patterns(raw, true);
         assert!(errors.is_empty(), "no compile errors expected");
         assert_eq!(filter.pattern_count(), 2);
         assert!(filter.check("VeryCD eMule v1.0").is_some());
         assert!(filter.check("MagicMule 2.0").is_some());
+    }
+
+    /// A pattern with a `#` in it means the same after a restart, also in a
+    /// file saved before the marker; a note after a pattern in such a file is
+    /// still left off.
+    #[test]
+    fn a_hash_inside_a_pattern_survives_saving_and_loading() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-antileech-hash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEFAULT_FILE_NAME);
+        let patterns = vec!["BadMod|#spam".to_string(), "Mod # 1".to_string(), "C#".to_string()];
+        let (saved, errors) = AntiLeechFilter::from_patterns(patterns.clone(), true);
+        assert!(errors.is_empty());
+        saved.save_to_file(&path).unwrap();
+        let loaded = AntiLeechFilter::load_from_file(&path, true);
+        assert_eq!(loaded.patterns(), patterns);
+        assert!(loaded.check("eMule 0.50").is_none(), "must not match everyone");
+
+        std::fs::write(
+            &path,
+            "# Lines starting with `#` are ignored.\nBadMod|#spam\nVeryCD # credit gaming\n  # note\nxMule #\n",
+        )
+        .unwrap();
+        let older = AntiLeechFilter::load_from_file(&path, true);
+        assert_eq!(older.patterns(), ["BadMod|#spam", "VeryCD", "xMule"]);
+        assert!(older.check("eMule 0.50").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list that cannot run leaves the filter turned on for the next one.
+    #[test]
+    fn the_filter_comes_back_with_the_next_usable_list() {
+        let mut filter = AntiLeechFilter::with_defaults(true);
+        filter.replace_patterns(Vec::new());
+        assert!(!filter.enabled(), "nothing to run");
+        assert!(filter.requested());
+        filter.replace_patterns(vec!["BadMod".to_string()]);
+        assert!(filter.enabled());
+        assert!(filter.check("BadMod 1.0").is_some());
+
+        filter.set_enabled(false).unwrap();
+        filter.replace_patterns(vec!["OtherMod".to_string()]);
+        assert!(!filter.enabled() && !filter.requested(), "turned off by the user stays off");
+
+        let missing = AntiLeechFilter::load_from_file(Path::new("/no/such/antileech.dat"), true);
+        assert!(missing.requested() && !missing.enabled());
     }
 
     #[test]

@@ -777,6 +777,15 @@ pub enum NetworkCommand {
     /// tick: a rotation has just been committed, and members behind the
     /// room's key check invites against the commitment it brings.
     PublishOwnedChannelSettings,
+    /// Hand out key records of an owned private room's current epoch, each
+    /// with the member it is sealed to: a committed rotation's, or an
+    /// unbanned member's. One command for all of them, so those the publish
+    /// table has no room for are queued rather than lost.
+    HandOutChannelKeyRecords {
+        channel_id: [u8; 16],
+        epoch: i64,
+        records: Vec<([u8; 32], crate::network::ember::dht::publish::SignedRecord)>,
+    },
     /// Announce our arrival or departure on the live mesh right now.
     ///
     /// The DHT record this pairs with takes a republish interval to be written

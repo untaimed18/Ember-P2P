@@ -1059,16 +1059,35 @@ pub(crate) async fn relocate_library_files(
     if moves.is_empty() {
         return None;
     }
-    let listed_moves: Vec<(String, String, bool)> = {
+    let mut listed_moves: Vec<(String, String, bool)> = Vec::new();
+    let mut rowless: Vec<(String, String)> = Vec::new();
+    {
         let index = state.local_index.read().await;
-        moves
-            .iter()
-            .filter_map(|mv| {
-                let row = index.get_by_path(&mv.from).filter(|row| row_moved_with(row, mv))?;
-                Some((mv.from.clone(), mv.to.to_string_lossy().into_owned(), row.shared))
-            })
-            .collect()
-    };
+        for mv in moves {
+            let to = mv.to.to_string_lossy().into_owned();
+            match index.get_by_path(&mv.from) {
+                Some(row) if row_moved_with(row, mv) => listed_moves.push((mv.from.clone(), to, row.shared)),
+                Some(_) => {}
+                None => rowless.push((mv.from.clone(), to)),
+            }
+        }
+    }
+    // A watcher rescan that ran between the rename and here has already
+    // dropped the row, as its path is gone. The list that named the file must
+    // follow it all the same, or its new name is in no list and it leaves the
+    // Library unshared.
+    if !rowless.is_empty() {
+        let config = state.config.read().await;
+        let settings = &config.settings;
+        listed_moves.extend(
+            rowless
+                .into_iter()
+                .filter(|(from, _)| {
+                    named_by_folder_lists(&settings.pending_folder_allowlists, &settings.withheld_folder_files, from)
+                })
+                .map(|(from, to)| (from, to, false)),
+        );
+    }
     let mut lists_error = None;
     if !listed_moves.is_empty() {
         if let Err(e) = edit_folder_lists(state, |allowlists, withheld| {
@@ -1137,6 +1156,50 @@ pub(crate) async fn relocate_library_files(
         serde_json::json!({ "phase": "moved", "count": moves.len() }),
     );
     lists_error
+}
+
+/// Whether the partly shared folder that holds `path` names it, or a folder
+/// over it, among what it offers or what it holds back.
+fn named_by_folder_lists(
+    allowlists: &std::collections::HashMap<String, Vec<String>>,
+    withheld: &std::collections::HashMap<String, Vec<String>>,
+    path: &str,
+) -> bool {
+    let Some(folder) = innermost_listed_folder(allowlists, path) else {
+        return false;
+    };
+    let key = crate::search::index::normalize_path_key(path);
+    [allowlists, withheld].iter().any(|lists| {
+        lists.get(folder).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| path_key_covers(entry, &key) || crate::sharing::indexer::flat_entry_offers(entry, &key))
+        })
+    })
+}
+
+/// How long a batch of renames runs before the Library follows the files
+/// renamed so far. Short of the four seconds the folder watcher waits at the
+/// least: its rescan would otherwise find the old names gone and the new ones
+/// in no list, and drop the files.
+const RENAME_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Do `work` on `items` in order until `budget` is spent, on one at least.
+/// Returns what was done and the items left.
+fn work_within<T, R>(
+    mut items: std::collections::VecDeque<T>,
+    budget: std::time::Duration,
+    mut work: impl FnMut(T) -> R,
+) -> (Vec<R>, std::collections::VecDeque<T>) {
+    let started = std::time::Instant::now();
+    let mut done = Vec::new();
+    while let Some(item) = items.pop_front() {
+        done.push(work(item));
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
+    (done, items)
 }
 
 /// The innermost partly shared folder of `allowlists` that holds `path`, as
@@ -1329,10 +1392,16 @@ pub async fn move_files_to_category(
             }
         }
     }
-    let outcome = tokio::task::spawn_blocking(move || {
-        candidates
-            .into_iter()
-            .map(|(path, name, hash)| {
+    let mut moves = Vec::new();
+    let mut stayed = Vec::new();
+    let mut recategorized = 0usize;
+    let mut warnings = Vec::new();
+    // In batches the Library follows one by one; see `RENAME_BATCH_TIME`.
+    let mut waiting = std::collections::VecDeque::from(candidates);
+    while !waiting.is_empty() {
+        let (roots, subdir) = (roots.clone(), subdir.clone());
+        let (outcome, rest) = tokio::task::spawn_blocking(move || {
+            work_within(waiting, RENAME_BATCH_TIME, |(path, name, hash): (String, String, String)| {
                 let result = crate::network::ed2k::transfer::move_finished_download(
                     std::path::Path::new(&path),
                     &roots,
@@ -1341,38 +1410,37 @@ pub async fn move_files_to_category(
                 );
                 (path, name, hash, result)
             })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?;
+        })
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?;
+        waiting = rest;
 
-    let mut moves = Vec::new();
-    let mut stayed = Vec::new();
-    for (path, name, hash, result) in outcome {
-        match result {
-            Ok(Some(to)) => moves.push(FileMove { from: path, to, hash }),
-            Ok(None) => stayed.push(FileMove {
-                to: std::path::PathBuf::from(&path),
-                from: path,
-                hash,
-            }),
-            Err(e) => {
-                warn!("Could not move {path} into the {category:?} category's folder: {e:#}");
-                failed.push(coded_ctx(
-                    "sharing_move_to_category_failed",
-                    "The file could not be moved",
-                    format!("{name}: {e:#}"),
-                ));
+        let mut moved_now = Vec::new();
+        for (path, name, hash, result) in outcome {
+            match result {
+                Ok(Some(to)) => moved_now.push(FileMove { from: path, to, hash }),
+                Ok(None) => stayed.push(FileMove {
+                    to: std::path::PathBuf::from(&path),
+                    from: path,
+                    hash,
+                }),
+                Err(e) => {
+                    warn!("Could not move {path} into the {category:?} category's folder: {e:#}");
+                    failed.push(coded_ctx(
+                        "sharing_move_to_category_failed",
+                        "The file could not be moved",
+                        format!("{name}: {e:#}"),
+                    ));
+                }
             }
         }
-    }
-    let mut recategorized = 0usize;
-    let mut warnings = Vec::new();
-    if !moves.is_empty() {
-        recategorized +=
-            crate::commands::transfers::follow_moved_finished_downloads(&state, &moves, &category).await;
-        warnings.extend(relocate_library_files(&app, &state, &moves).await);
-        info!("Moved {} library file(s) into the {category:?} category's folder", moves.len());
+        if !moved_now.is_empty() {
+            recategorized +=
+                crate::commands::transfers::follow_moved_finished_downloads(&state, &moved_now, &category).await;
+            warnings.extend(relocate_library_files(&app, &state, &moved_now).await);
+            info!("Moved {} library file(s) into the {category:?} category's folder", moved_now.len());
+        }
+        moves.extend(moved_now);
     }
     // Already in the category's folder: nothing to move, but a finished
     // download that wrote the file still takes the category picked.
@@ -1991,33 +2059,39 @@ async fn rename_library_paths(
     if candidates.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let allowed_dirs = {
-        let config = state.config.read().await;
-        shared_access_dirs(&config)
-    };
-    let outcome = tokio::task::spawn_blocking(move || {
-        candidates
-            .into_iter()
-            .map(|(path, new_name, hash)| {
+    let mut moves = Vec::new();
+    let mut warning = None;
+    // In batches the Library follows one by one; see `RENAME_BATCH_TIME`.
+    let mut waiting = std::collections::VecDeque::from(candidates);
+    while !waiting.is_empty() {
+        // Read for each batch: a folder can stop being shared in between.
+        let allowed_dirs = {
+            let config = state.config.read().await;
+            shared_access_dirs(&config)
+        };
+        let (outcome, rest) = tokio::task::spawn_blocking(move || {
+            work_within(waiting, RENAME_BATCH_TIME, |(path, new_name, hash): (String, String, String)| {
                 let result = rename_in_place(&path, &new_name, &allowed_dirs);
                 (path, hash, result)
             })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?;
+        })
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?;
+        waiting = rest;
 
-    let mut moves = Vec::new();
-    for (path, hash, result) in outcome {
-        match result {
-            Ok(to) => moves.push(FileMove { from: path, to, hash }),
-            Err(failure) => failed.push(failure.error),
+        let mut renamed_now = Vec::new();
+        for (path, hash, result) in outcome {
+            match result {
+                Ok(to) => renamed_now.push(FileMove { from: path, to, hash }),
+                Err(failure) => failed.push(failure.error),
+            }
         }
+        for mv in &renamed_now {
+            crate::commands::transfers::follow_renamed_finished_download(state, mv).await;
+        }
+        warning = warning.or(relocate_library_files(app, state, &renamed_now).await);
+        moves.extend(renamed_now);
     }
-    for mv in &moves {
-        crate::commands::transfers::follow_renamed_finished_download(state, mv).await;
-    }
-    let warning = relocate_library_files(app, state, &moves).await;
     Ok((moves, warning))
 }
 
@@ -2328,6 +2402,76 @@ fn effective_shared_root_changes(
     (removed, added)
 }
 
+/// The rows of `index` under `removed` that no folder of `active` holds, taken
+/// out of it.
+fn take_rows_under(index: &mut LocalIndex, removed: &[String], active: &[String]) -> Vec<FileInfo> {
+    let gone = |file: &FileInfo| {
+        file_in_shared_folders(&file.path, removed) && !file_in_shared_folders(&file.path, active)
+    };
+    let taken = index
+        .all_files()
+        .iter()
+        .filter(|file| gone(file))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !taken.is_empty() {
+        index.remove_files_where(gone);
+    }
+    taken
+}
+
+/// Take the rows under `removed` that no folder of `active` still holds out of
+/// the Library and withdraw what they published, without waiting for a scan.
+/// Safe while one runs: a hash finishing for a row that is gone is dropped.
+/// The caller reconciles. Whether there were any.
+async fn withdraw_rows_under(state: &AppState, removed: &[String], active: &[String]) -> bool {
+    let (fresh_hashes, unpublish) = {
+        let mut index = state.local_index.write().await;
+        let taken = take_rows_under(&mut index, removed, active);
+        if taken.is_empty() {
+            return false;
+        }
+        let candidates = taken
+            .iter()
+            .filter_map(|file| fresh_part_hash_key(&file.hash))
+            .collect::<HashSet<_>>();
+        let dropped = taken.into_iter().map(|file| file.hash).collect::<Vec<_>>();
+        (
+            unreferenced_fresh_part_hashes(index.all_files(), &candidates),
+            hashes_no_longer_offered(&index, &dropped),
+        )
+    };
+    discard_fresh_part_hashes(&state.fresh_part_hashes, &fresh_hashes).await;
+    refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
+    unpublish_ember_files(&state.network_tx, unpublish).await;
+    true
+}
+
+/// Once the scan running when `folder` was taken off the shared list is over,
+/// remove whatever it put back. The rows known at the time are long gone; this
+/// is for a scan that had read the folder list just before. A folder shared
+/// again meanwhile keeps its files.
+async fn tidy_after_removed_folder(app: crate::host::AppHandle, folder: String) {
+    let state = app.state::<AppState>();
+    let removed = [folder];
+    let put_back = {
+        let _scan = state.scan_coordination.lock().await;
+        if state.bw_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let active = state.config.read().await.settings.shared_folders.clone();
+        withdraw_rows_under(&state, &removed, &active).await
+    };
+    if put_back {
+        forget_known_paths_under_removed(&state, &removed).await;
+        reconcile_shared_files_best_effort(&state.network_tx).await;
+        let _ = app.emit(
+            "shared-files-changed",
+            serde_json::json!({ "folder": removed[0], "removed": true }),
+        );
+    }
+}
+
 /// Apply a `shared_folders` change made through the generic Settings command.
 /// The explicit add/remove commands have equivalent logic, but Settings can
 /// replace the entire root list in one save and must revoke removed roots
@@ -2355,7 +2499,7 @@ pub(crate) async fn reconcile_shared_folder_roots(
     // boundary even while a long-running discovery pass still owns
     // `scan_coordination`.
     let immediate_active_roots = state.config.read().await.settings.shared_folders.clone();
-    *state.upload_shared_folders.write().await = immediate_active_roots;
+    *state.upload_shared_folders.write().await = immediate_active_roots.clone();
 
     // Signal per-folder scans under removed roots BEFORE queueing on
     // `scan_coordination`, mirroring `remove_shared_folder`. Signaled only
@@ -2372,6 +2516,12 @@ pub(crate) async fn reconcile_shared_folder_roots(
                 flag.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    // The files go now as well: left listed until the scan was over, which can
+    // be hours, a removed folder went on being offered to the networks.
+    if withdraw_rows_under(state, removed_roots, &immediate_active_roots).await {
+        reconcile_shared_files_best_effort(&state.network_tx).await;
     }
 
     // Scans persist their resume cursors while holding scan_coordination and
@@ -2620,20 +2770,21 @@ fn scan_can_write_under(scan_key: &str, removed_folder: &str) -> bool {
 }
 
 /// The stored shared folder a removal request names, spelled as stored.
-/// Matched on the canonical form and on the spelling the request carried,
-/// since an offline root cannot canonicalize.
+/// The spelling the request carried comes first: a share since replaced by a
+/// link to another share resolves to that one, which is not the one named.
+/// What it resolves to counts only when no share is listed as requested.
 fn stored_shared_folder(
     shared_folders: &[String],
     canonical: Option<&str>,
     requested: &str,
 ) -> Option<String> {
-    shared_folders
-        .iter()
-        .find(|stored| {
-            canonical.is_some_and(|canonical| paths_equal_ignore_case(stored, canonical))
-                || paths_equal_ignore_case(stored, requested)
-        })
-        .cloned()
+    let listed_as = |wanted: &str| {
+        shared_folders
+            .iter()
+            .find(|stored| paths_equal_ignore_case(stored, wanted))
+            .cloned()
+    };
+    listed_as(requested).or_else(|| canonical.and_then(listed_as))
 }
 
 /// Whether an unshare request names a stored shared folder or something inside
@@ -3063,6 +3214,27 @@ fn parse_single_range(range: Option<&str>, length: u64) -> Result<Option<(u64, u
     (start <= end).then_some((start, end)).ok_or(()).map(Some)
 }
 
+/// Whether `canonical`, the file an open of the row at `key` led to, is that
+/// row's file and not one a link inside the folder leads to. The folder itself
+/// may be listed through a link, a mapped drive or a short name: its row's
+/// path then resolves to the same place under what the folder resolves to.
+fn is_the_indexed_file(canonical: &std::path::Path, key: &str, roots: &[String]) -> bool {
+    use crate::search::index::normalize_path_key;
+    let opened = normalize_path_key(&canonical.to_string_lossy());
+    opened == key
+        || roots
+            .iter()
+            .filter(|root| crate::security::path_within_dir(key, root))
+            .any(|root| {
+                let Ok(resolved) = std::fs::canonicalize(root) else {
+                    return false;
+                };
+                let depth = std::path::Path::new(&normalize_path_key(root)).components().count();
+                let below: std::path::PathBuf = std::path::Path::new(key).components().skip(depth).collect();
+                normalize_path_key(&resolved.join(below).to_string_lossy()) == opened
+            })
+}
+
 /// Serve in-app media with a containment decision made at request time, not
 /// only when the UI originally created the URL. This makes a removed share root
 /// immediately inaccessible even if a stale WebView URL is retained.
@@ -3103,10 +3275,9 @@ pub(crate) async fn serve_media_request(
             &allowed_dirs,
             false,
         )?;
-        let canonical_key = crate::search::index::normalize_path_key(&canonical.to_string_lossy());
         let indexed_name = indexed
             .as_ref()
-            .filter(|(key, _)| *key == canonical_key)
+            .filter(|(key, _)| is_the_indexed_file(&canonical, key, &allowed_dirs))
             .map(|(_, name)| name);
         if indexed_name.is_none()
             || !crate::security::filesystem::passive_type_agrees(
@@ -3211,7 +3382,7 @@ pub(crate) async fn open_library_file_for_download(
             false,
         )
         .ok()?;
-        if crate::search::index::normalize_path_key(&canonical.to_string_lossy()) != key {
+        if !is_the_indexed_file(&canonical, &key, &allowed_dirs) {
             return None;
         }
         let length = file.metadata().ok()?.len();
@@ -5232,15 +5403,14 @@ pub(crate) async fn add_shared_folder_approved(
         let existing = config.settings.shared_folders.iter().find(|f| {
             paths_equal_ignore_case(f, &canonical_str)
                 || (limit.is_some() && crate::security::path_within_dir(&canonical_str, f))
+                // Listed through a link or a mapped drive: the same share.
+                || (limit.is_none() && crate::commands::settings::shared_folder_is(f, &canonical))
         });
         if let Some(existing) = existing {
             Err(existing.clone())
         } else {
             if let Some(existing) = config.settings.shared_folders.iter().find(|existing| {
-                crate::commands::settings::shared_paths_overlap(
-                    std::path::Path::new(existing),
-                    &canonical,
-                )
+                crate::commands::settings::shared_folder_overlaps(existing, &canonical)
             }) {
                 // Named as the folder the user never added, the overlap would
                 // read as a mistake of theirs.
@@ -6854,11 +7024,10 @@ pub(crate) async fn remove_shared_folder_as(
         live.retain(|f| !paths_equal_ignore_case(f, &canonical_path));
     }
 
-    // Revocation above is intentionally ahead of this wait: a long-running
-    // startup/reload scan must not leave the folder uploadable or media-
-    // accessible while removal waits for its final index cleanup. Once the
-    // existing generation yields, remove any rows it raced to add.
-    let scan_coordination_guard = state.scan_coordination.lock().await;
+    // Without waiting for a running scan, which can take hours over some other
+    // folder: until its rows go, a removed folder is still listed, searched
+    // and offered to the networks. What that scan may yet put back is removed
+    // once it is over, below.
     let (removed_hashes, unpublish) = {
         let mut index = state.local_index.write().await;
         let hashes = fresh_part_hashes_exclusively_under_roots(
@@ -6877,7 +7046,6 @@ pub(crate) async fn remove_shared_folder_as(
     };
     discard_fresh_part_hashes(&state.fresh_part_hashes, &removed_hashes).await;
     refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
-    drop(scan_coordination_guard);
     unpublish_ember_files(&state.network_tx, unpublish).await;
     forget_known_paths_under_removed(&state, std::slice::from_ref(&canonical_path)).await;
 
@@ -6896,6 +7064,9 @@ pub(crate) async fn remove_shared_folder_as(
         "shared-files-changed",
         serde_json::json!({ "folder": path, "removed": true }),
     );
+    // Registered, so shutdown can end one still waiting for its scan.
+    let handle = tokio::spawn(tidy_after_removed_folder(app.clone(), canonical_path));
+    state.register_background_scan(handle).await;
 
     Ok(())
 }
@@ -9151,8 +9322,18 @@ async fn reload_shared_files_page(
         // its rows count as found, so neither the reconcile nor a finished
         // paged cycle removes them.
         if !discovery_unreadable.is_empty() {
+            // A listing that broke off found some of the files itself, and what
+            // it found is newer than their rows.
+            let found = discovered
+                .iter()
+                .map(|file| crate::search::index::normalize_path_key(&file.path))
+                .collect::<HashSet<_>>();
             let index = local_index.read().await;
-            discovered.extend(rows_under_unreadable(&index, &discovery_unreadable, &reloaded_folders));
+            discovered.extend(
+                rows_under_unreadable(&index, &discovery_unreadable, &reloaded_folders)
+                    .into_iter()
+                    .filter(|row| !found.contains(&crate::search::index::normalize_path_key(&row.path))),
+            );
         }
 
         // Folders past the page cap reconcile once per cursor cycle; see
@@ -9258,6 +9439,16 @@ async fn reload_shared_files_page(
         discard_fresh_part_hashes(&fresh_part_hashes, &removed_fresh_hashes).await;
         refresh_file_cache(&local_index, &file_cache).await;
         unpublish_ember_files(&network_tx, unpublish).await;
+        // A folder removed after this pass read the list has had its rows put
+        // back just now. Its removal saves the list before it takes the rows,
+        // so either it shows here or the removal has yet to take them.
+        let still_active = config.read().await.settings.shared_folders.clone();
+        if reloaded_folders
+            .iter()
+            .any(|folder| !file_in_shared_folders(folder, &still_active))
+        {
+            withdraw_rows_under(&app_state, &reloaded_folders, &still_active).await;
+        }
 
         let _ = app.emit(
             "shared-files-changed",
@@ -10820,6 +11011,91 @@ mod tests {
         }
     }
 
+    /// A removed folder's rows leave the Library, hashed or not, and nothing
+    /// else does; a hash that finishes for one afterwards brings nothing back.
+    #[test]
+    fn a_removed_folder_takes_only_its_own_rows() {
+        let (gone, kept) = (sep("/gone"), sep("/kept"));
+        let mut hashing = indexed_file(&sep("/gone/hashing.bin"), "");
+        hashing.id = format!("{}{}", crate::search::index::PENDING_ID_PREFIX, hashing.path);
+        let mut index = LocalIndex::new();
+        index.add_files(vec![
+            indexed_file(&sep("/gone/a.bin"), "AA"),
+            hashing.clone(),
+            indexed_file(&sep("/gone-too/b.bin"), "BB"),
+            indexed_file(&sep("/kept/c.bin"), "CC"),
+        ]);
+        let taken = take_rows_under(&mut index, std::slice::from_ref(&gone), std::slice::from_ref(&kept));
+        assert_eq!(taken.len(), 2);
+        assert_eq!(index.all_files().len(), 2);
+        assert!(index.get_by_path(&sep("/gone-too/b.bin")).is_some());
+        assert!(index.get_by_path(&sep("/kept/c.bin")).is_some());
+        let mut hashed = hashing.clone();
+        hashed.hash = "DD".to_string();
+        assert!(index.finalize_pending_hash(&hashing.id, hashed).is_none());
+
+        // Shared again before the tidy ran: its files stay.
+        index.add_files(vec![indexed_file(&sep("/gone/a.bin"), "AA")]);
+        let again = [kept, gone.clone()];
+        assert!(take_rows_under(&mut index, std::slice::from_ref(&gone), &again).is_empty());
+        assert!(index.get_by_path(&sep("/gone/a.bin")).is_some());
+    }
+
+    #[test]
+    fn work_stops_at_its_budget_and_hands_back_the_rest() {
+        let items = std::collections::VecDeque::from([1, 2, 3]);
+        let (done, left) = work_within(items.clone(), std::time::Duration::ZERO, |n| n * 10);
+        assert_eq!((done, left), (vec![10], std::collections::VecDeque::from([2, 3])), "one at least");
+        let (done, left) = work_within(items, std::time::Duration::from_secs(60), |n| n * 10);
+        assert_eq!(done, vec![10, 20, 30]);
+        assert!(left.is_empty());
+    }
+
+    /// A renamed file whose row a rescan has already dropped is still followed
+    /// where a partly shared folder's list names it, and only there.
+    #[test]
+    fn a_rowless_rename_follows_only_a_file_the_lists_name() {
+        let share = sep("/share");
+        let (offered, held, unlisted) =
+            (sep("/share/a.zip"), sep("/share/b.zip"), sep("/share/c.zip"));
+        let mut allowlists = folder_lists(&[(&share, &[&offered])]);
+        let mut withheld = folder_lists(&[(&share, &[&held])]);
+        assert!(named_by_folder_lists(&allowlists, &withheld, &offered));
+        assert!(named_by_folder_lists(&allowlists, &withheld, &held));
+        assert!(!named_by_folder_lists(&allowlists, &withheld, &unlisted));
+        assert!(!named_by_folder_lists(&allowlists, &withheld, &sep("/whole/a.zip")));
+
+        let renamed = sep("/share/[Ember-P2P] a.zip");
+        assert!(relocate_folder_list_entries(
+            &mut allowlists,
+            &mut withheld,
+            &[(offered.clone(), renamed.clone(), false)],
+        ));
+        assert_eq!(allowlists[&key(&share)], vec![key(&renamed)], "offered as before");
+        assert_eq!(withheld[&key(&share)], vec![key(&held)]);
+    }
+
+    /// A folder listed under another name than it resolves to serves its own
+    /// files, and not one a link inside it leads to.
+    #[test]
+    fn a_row_is_matched_to_its_file_through_the_folder_it_is_listed_by() {
+        let base = std::env::temp_dir().join(format!(
+            "ember-indexed-file-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(base.join("inner")).unwrap();
+        // The same folder by a path that does not match its resolved one.
+        let listed = base.join("inner").join("..").to_string_lossy().into_owned();
+        let row = format!("{listed}{}a.mp3", std::path::MAIN_SEPARATOR);
+        let resolved = base.canonicalize().unwrap();
+        let roots = [listed];
+        assert!(is_the_indexed_file(&resolved.join("a.mp3"), &key(&row), &roots));
+        assert!(!is_the_indexed_file(&resolved.join("inner").join("a.mp3"), &key(&row), &roots));
+        assert!(is_the_indexed_file(&resolved.join("a.mp3"), &key(&resolved.join("a.mp3").to_string_lossy()), &[]));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn applying_a_category_reaches_the_unfiled_files_in_its_own_folder_only() {
         let files = vec![
@@ -12248,6 +12524,21 @@ mod tests {
         index.remove_files_by_path_prefix(&target);
         assert_eq!(index.file_count(), 1);
         assert_eq!(index.all_files()[0].path, elsewhere);
+    }
+
+    /// Removing a share that is now a link to another share removes the one
+    /// named, whichever is listed first.
+    #[test]
+    fn a_removal_takes_the_share_it_names_before_the_one_it_leads_to() {
+        let (named, real) = (sep("/data/share"), sep("/other/real"));
+        for shared in [vec![real.clone(), named.clone()], vec![named.clone(), real.clone()]] {
+            assert_eq!(stored_shared_folder(&shared, Some(&real), &named), Some(named.clone()));
+            let slashed = format!("{named}{}", std::path::MAIN_SEPARATOR);
+            assert_eq!(stored_shared_folder(&shared, Some(&real), &slashed), Some(named.clone()));
+        }
+        let only_real = [real.clone()];
+        assert_eq!(stored_shared_folder(&only_real, Some(&real), &named), Some(real), "no share is listed as named");
+        assert_eq!(stored_shared_folder(&only_real, None, &named), None);
     }
 
     /// The drive-aware operations only ever run on a stored share. A request

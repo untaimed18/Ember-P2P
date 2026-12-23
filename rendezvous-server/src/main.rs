@@ -31,6 +31,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+#[cfg(test)]
+mod abuse_tests;
 mod chat_mailbox;
 mod registry;
 
@@ -55,6 +57,15 @@ const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// WebSocket upgrades complete their HTTP request immediately and retain their
 /// separate relay lifetime rules.
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Whole life of one connection that is not a WebSocket. The deadline above
+/// ends once a response starts, and each byte a client takes of it resets the
+/// idle timeout, so a reader taking a few at a time held its permit for as
+/// long as it liked. The largest response is about 200 KB, which this leaves
+/// some 40 seconds for.
+const HTTP_CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
+/// Pause after a failed `accept`. Errors such as running out of file
+/// descriptors repeat at once, and the loop would spin on them.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
 
 fn http_path_admitted(reserve_only: bool, path: &str) -> bool {
     !reserve_only || path == "/health"
@@ -82,6 +93,11 @@ impl NetworkConnectionLimiter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if counts.get(&network).copied().unwrap_or(0) >= limit {
+            return None;
+        }
+        const ORDINARY: usize = MAX_HTTP_CONNECTIONS - RESERVED_HEALTH_CONNECTIONS;
+        let pressed = counts.values().sum::<usize>() * 2 >= ORDINARY;
+        if network_usage(&counts, client_ip).over(v6_blocks(client_ip), 1, CONNECTION_BLOCK_CAPS, pressed) {
             return None;
         }
         *counts.entry(network).or_insert(0) += 1;
@@ -258,6 +274,19 @@ const OP_CHANNEL_NAME_DISPLAY_V4: u8 = 0x2b;
 /// Rename of a room's registry name. Its own opcode, so no claim signature —
 /// which an owner's client re-sends on a timer — can ever be read as one.
 const OP_CHANNEL_RENAME_V4: u8 = 0x2c;
+/// The successor room's own agreement to a handover. See
+/// [`build_channel_handover_consent_v4_msg`].
+const OP_CHANNEL_HANDOVER_CONSENT_V4: u8 = 0x2d;
+
+/// Whether a handover must carry the successor room's signature.
+///
+/// Off, because no released client sends one: turning it on now would strand
+/// the name of every room that changes hands. The rollout is: this server
+/// checks one when it is there and says so as `handover_consent` in
+/// `/v4/protocol`; clients start sending it; and once the ones that do not are
+/// no longer supported, this becomes `true`. Until then a room can be given a
+/// name it did not ask for, and can rename at once to be rid of it.
+const REQUIRE_HANDOVER_CONSENT: bool = false;
 
 /// Canonical signed-IP encoding: `4 || ipv4` or `6 || ipv6`.
 const SIGNED_IP_V4: u8 = 4;
@@ -312,6 +341,105 @@ fn client_network(ip: IpAddr) -> IpAddr {
             u128::from(v6) & (u128::MAX << (128 - CLIENT_NETWORK_V6_PREFIX)),
         )),
     }
+}
+
+/// What an ISP commonly gives one customer: 256 of the /64s the per-client
+/// caps count. A /48 is 256 of these, split among as many customers by some
+/// ISPs and given whole to one site by others.
+const V6_CUSTOMER_PREFIX: u32 = 56;
+
+/// An IPv6 prefix and its length: a /56 and the /48 starting at the same
+/// address are different blocks.
+type V6Block = (u32, u128);
+
+/// The two blocks an IPv6 client counts toward beyond its /64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct V6Blocks {
+    customer: V6Block,
+    site: V6Block,
+}
+
+/// `None` for IPv4, whose addresses cost money and are shared by unrelated
+/// subscribers behind carrier-grade NAT.
+fn v6_blocks(ip: IpAddr) -> Option<V6Blocks> {
+    let IpAddr::V6(v6) = canonical_ip(ip) else {
+        return None;
+    };
+    let block = |prefix: u32| (prefix, u128::from(v6) & (u128::MAX << (128 - prefix)));
+    Some(V6Blocks { customer: block(V6_CUSTOMER_PREFIX), site: block(NEW_KEY_V6_SITE_PREFIX) })
+}
+
+/// How much of a shared table the blocks of one IPv6 client may hold.
+///
+/// The customer cap always applies, so no one customer can bring about the
+/// pressure below and take the rest of its /48 down with it. The site cap
+/// applies only once the table is half full: a busy ISP is not held to it
+/// while there is room, and a /48 in one pair of hands stops at half.
+#[derive(Clone, Copy)]
+struct BlockCaps {
+    customer: usize,
+    site: usize,
+}
+
+impl BlockCaps {
+    /// A sixteenth of `capacity` per customer, an eighth per site.
+    const fn share_of(capacity: usize) -> Self {
+        Self { customer: capacity / 16, site: capacity / 8 }
+    }
+}
+
+const CONNECTION_BLOCK_CAPS: BlockCaps = BlockCaps { customer: 48, site: 72 };
+const RELAY_BLOCK_CAPS: BlockCaps = BlockCaps { customer: 48, site: 64 };
+const CAPABILITY_BLOCK_CAPS: BlockCaps = BlockCaps::share_of(MAX_STORE_ENTRIES);
+const TICKET_BLOCK_CAPS: BlockCaps = BlockCaps::share_of(MAX_RELAY_TICKETS);
+const TICKET_BYTES_BLOCK_CAPS: BlockCaps = BlockCaps::share_of(MAX_RELAY_TICKET_ENVELOPE_BYTES);
+
+/// What each IPv6 block holds of one table.
+#[derive(Debug, Default)]
+struct V6Usage {
+    held: HashMap<V6Block, usize>,
+}
+
+impl V6Usage {
+    fn add(&mut self, blocks: Option<V6Blocks>, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        for block in blocks.iter().flat_map(|blocks| [blocks.customer, blocks.site]) {
+            *self.held.entry(block).or_insert(0) += amount;
+        }
+    }
+
+    fn release(&mut self, blocks: Option<V6Blocks>, amount: usize) {
+        for block in blocks.iter().flat_map(|blocks| [blocks.customer, blocks.site]) {
+            if let Some(held) = self.held.get_mut(&block) {
+                *held = held.saturating_sub(amount);
+                if *held == 0 {
+                    self.held.remove(&block);
+                }
+            }
+        }
+    }
+
+    /// Whether `amount` more would put `blocks` past `caps`.
+    fn over(&self, blocks: Option<V6Blocks>, amount: usize, caps: BlockCaps, pressed: bool) -> bool {
+        let Some(blocks) = blocks else {
+            return false;
+        };
+        let after = |block| self.held.get(&block).copied().unwrap_or(0) + amount;
+        after(blocks.customer) > caps.customer || (pressed && after(blocks.site) > caps.site)
+    }
+}
+
+/// [`V6Usage`] of a small per-[`client_network`] count, for judging `client`.
+fn network_usage(counts: &HashMap<IpAddr, usize>, client: IpAddr) -> V6Usage {
+    let mut usage = V6Usage::default();
+    if v6_blocks(client).is_some() {
+        for (network, count) in counts {
+            usage.add(v6_blocks(*network), *count);
+        }
+    }
+    usage
 }
 
 fn parse_routable_ip(s: &str) -> Option<IpAddr> {
@@ -895,6 +1023,21 @@ fn build_channel_handover_v4_msg(
     message
 }
 
+/// What the successor room's key signs to accept a handover: exactly what the
+/// outgoing side signs, under an opcode of its own, so neither signature can
+/// stand in for the other.
+fn build_channel_handover_consent_v4_msg(
+    old_channel_id: &[u8; 16],
+    new_channel_id: &[u8; 16],
+    new_pubkey: &[u8; 32],
+    signer: &[u8; 32],
+    ts: i64,
+) -> Vec<u8> {
+    let mut message = build_channel_handover_v4_msg(old_channel_id, new_channel_id, new_pubkey, signer, ts);
+    message[RDV_V4_DOMAIN.len()] = OP_CHANNEL_HANDOVER_CONSENT_V4;
+    message
+}
+
 fn decode_hex_channel_id(s: &str) -> Option<[u8; 16]> {
     let mut out = [0u8; 16];
     if hex::decode_to_slice(s, &mut out).is_ok() {
@@ -1003,8 +1146,22 @@ const MAX_CHANNEL_CREATES_PER_HOUR: u64 = 6;
 /// The pool is deliberately larger than one address's share rather than equal
 /// to it, because carrier-grade NAT puts many unrelated subscribers in one
 /// /24; refreshes are never charged, so only genuinely new names compete for
-/// it. For IPv6 both tiers key on the /64, so this adds nothing there.
+/// it. For IPv6 both tiers key on the /64, so this adds nothing there; the
+/// two below do.
 const MAX_CHANNEL_CREATES_PER_NETWORK_PER_HOUR: u64 = 24;
+/// The same budget for an IPv6 /56 and /48. One /48 has 65,536 /64s, whose own
+/// six an hour filled the registry for good within the hour. The /56 gets what
+/// an IPv4 /24 does, so one customer of an ISP that splits a /48 cannot spend
+/// what the others in it share.
+const MAX_CHANNEL_CREATES_PER_V6_CUSTOMER_PER_HOUR: u64 = 24;
+const MAX_CHANNEL_CREATES_PER_V6_SITE_PER_HOUR: u64 = 96;
+/// Creations an hour from everywhere. At this rate an empty table still takes
+/// two days to fill, long enough to be noticed. Refreshes and deletes of named
+/// rooms are not creations and never count.
+const MAX_CHANNEL_CREATES_PER_HOUR_TOTAL: u64 = 1_000;
+/// What one IPv4 /24 or IPv6 /48 may create in an hour in which half the
+/// total has gone, so a flood spends its own share and newcomers the rest.
+const PRESSED_CHANNEL_CREATES_PER_NETWORK_PER_HOUR: u64 = 12;
 const CHANNEL_CREATE_WINDOW: Duration = Duration::from_secs(3600);
 /// Signing keys one IPv6 /48 may introduce per hour once a global table they
 /// fill is half full: presence registrations for ids the store does not hold,
@@ -1029,6 +1186,11 @@ const MAX_PUNCH_PER_TARGET: usize = 8;
 /// remainder keeps a stranger with the target's friend code from crowding its
 /// actual friends out of the queue.
 const MAX_PUNCH_PER_TARGET_OPEN_INTRO: usize = 2;
+/// Pending relay offers to one responder from initiators authorized only by its
+/// public intro capability. Friends' offers are served first whatever these
+/// are, and even at one 2 KiB offer to a page a poll a second reaches the last
+/// of them well inside the 45 seconds an initiator waits.
+const MAX_INTRO_TICKETS_PER_RESPONDER: usize = 16;
 const MAX_PUNCH_REQUESTS_TOTAL: usize = 100_000;
 /// Relay session cap per client network. Was `2`, which was the cause of every
 /// `WebSocket protocol error: Sending after closing is not allowed`
@@ -1105,6 +1267,10 @@ const RELAY_NETWORK_BYTES_PER_SEC: u64 = 1024 * 1024;
 /// What a network may send at once before pacing starts, so a handshake or a
 /// few queued eD2K blocks pass at full speed.
 const RELAY_NETWORK_BURST_BYTES: u64 = 4 * 1024 * 1024;
+/// Least a frame is charged for pacing, whatever it is and however little it
+/// carries: handling one costs about the same either way, and an empty, text
+/// or ping frame used to be free.
+const RELAY_MIN_FRAME_CHARGE: usize = 512;
 /// Hard per-session lifetime, independent of activity. Was `120s`,
 /// which is far too short for the byte cap above to ever be reached
 /// at realistic relay throughput (256 MiB in 120s needs a sustained
@@ -1242,6 +1408,17 @@ struct PairwisePresenceEntry {
     epoch: i64,
     legacy_proof: Option<(i64, [u8; 64])>,
     v4_proof: Option<(i64, [u8; 64])>,
+    /// Where it was registered from, for [`CAPABILITY_BLOCK_CAPS`].
+    origin: Option<V6Blocks>,
+}
+
+/// What each block holds, counted afresh after a scan dropped entries.
+fn capability_usage(capabilities: &HashMap<String, PairwisePresenceEntry>) -> V6Usage {
+    let mut usage = V6Usage::default();
+    for entry in capabilities.values() {
+        usage.add(entry.origin, 1);
+    }
+    usage
 }
 
 fn capability_allows_peer(
@@ -1413,9 +1590,15 @@ impl RateBucket {
     }
 
     fn exhausted(&self, key: IpAddr, max_requests: u64, window: Duration, now: Instant) -> bool {
-        self.entries.get(&key).is_some_and(|entry| {
-            now.duration_since(entry.window_start) < window && entry.count >= max_requests
-        })
+        self.count(key, window, now) >= max_requests
+    }
+
+    /// Charges in `key`'s current window.
+    fn count(&self, key: IpAddr, window: Duration, now: Instant) -> u64 {
+        self.entries
+            .get(&key)
+            .filter(|entry| now.duration_since(entry.window_start) < window)
+            .map_or(0, |entry| entry.count)
     }
 
     /// Drop every window that started at least `retain_for` ago.
@@ -1482,87 +1665,68 @@ struct PunchEntry {
 /// were silently dropped. The bridge is now genuinely full-duplex.
 #[derive(Clone)]
 struct RelayQueueSender {
-    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
-    queued_bytes: Arc<AtomicUsize>,
+    sender: tokio::sync::mpsc::Sender<QueuedRelayFrame>,
+    /// One permit per byte the queue may still take.
+    room: Arc<tokio::sync::Semaphore>,
 }
 
+/// A frame and the queue room it takes, given back when it leaves.
+type QueuedRelayFrame = (Vec<u8>, tokio::sync::OwnedSemaphorePermit);
+
 struct RelayQueueReceiver {
-    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    queued_bytes: Arc<AtomicUsize>,
+    receiver: tokio::sync::mpsc::Receiver<QueuedRelayFrame>,
 }
 
 impl RelayQueueSender {
     async fn send(&self, frame: Vec<u8>) -> Result<(), ()> {
-        let len = frame.len();
-        // Rust 1.99 deprecates `fetch_update` for `try_update`, which is newer
-        // than this crate's `rust-version`.
-        #[allow(deprecated)]
-        let reserved = self
-            .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
-                current
-                    .checked_add(len)
-                    .filter(|next| *next <= MAX_RELAY_QUEUE_BYTES)
-            })
-            .is_ok();
-        if !reserved {
+        if frame.len() > MAX_RELAY_QUEUE_BYTES {
             return Err(());
         }
-        struct Reservation<'a> {
-            counter: &'a AtomicUsize,
-            len: usize,
-            armed: bool,
-        }
-        impl Drop for Reservation<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.counter.fetch_sub(self.len, Ordering::AcqRel);
-                }
-            }
-        }
-        let mut reservation = Reservation {
-            counter: &self.queued_bytes,
-            len,
-            armed: true,
+        let len = u32::try_from(frame.len()).map_err(|_| ())?;
+        // Waits for room of either kind: bytes, which 16 KiB frames run out of
+        // first, and the channel's frame count, which small ones do. Every
+        // caller treats an error as the end of the relay, so refusing at once
+        // turned a receiver slower than its sender into a dropped session.
+        // Waiting stops the sender's socket being read, and TCP slows it down.
+        // The timeout ends the wait when nothing leaves the queue at all.
+        let queued = async {
+            let room = self.room.clone().acquire_many_owned(len).await.map_err(|_| ())?;
+            self.sender.send((frame, room)).await.map_err(|_| ())
         };
-        // Bounded await, not `try_send`. The byte reservation above only binds
-        // for frames averaging 4 KiB or more; below that the channel's 64-frame
-        // capacity fills first, so `try_send` reported Full with most of the
-        // byte budget free. Every caller treats an error as fatal and tears the
-        // relay down, which turned ordinary backpressure — a peer sitting in a
-        // send for up to RELAY_FORWARD_TIMEOUT — into a dropped session. The
-        // timeout still keeps the goal this replaced `send().await` for: no
-        // relay task parks in a forwarding await indefinitely.
-        match tokio::time::timeout(RELAY_FORWARD_TIMEOUT, self.sender.send(frame)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => return Err(()),
-        }
-        reservation.armed = false;
-        Ok(())
+        tokio::time::timeout(RELAY_FORWARD_TIMEOUT, queued).await.unwrap_or(Err(()))
+    }
+
+    /// [`Self::send`] as a future of its own. A relay half keeps the one it is
+    /// waiting on beside the rest of its work, so it goes on emptying its own
+    /// queue meanwhile: two halves each waiting on the other's full queue would
+    /// otherwise both stop until they timed out.
+    fn forward(&self, frame: Vec<u8>) -> RelayForward {
+        let queue = self.clone();
+        Box::pin(async move { queue.send(frame).await })
+    }
+}
+
+type RelayForward = Pin<Box<dyn Future<Output = Result<(), ()>> + Send>>;
+
+/// The outcome of the forward under way; never ready without one.
+async fn forwarded(forward: &mut Option<RelayForward>) -> Result<(), ()> {
+    match forward {
+        Some(forward) => forward.await,
+        None => std::future::pending().await,
     }
 }
 
 impl RelayQueueReceiver {
     async fn recv(&mut self) -> Option<Vec<u8>> {
-        let frame = self.receiver.recv().await?;
-        self.queued_bytes.fetch_sub(frame.len(), Ordering::AcqRel);
+        let (frame, _room) = self.receiver.recv().await?;
         Some(frame)
     }
 }
 
 fn relay_queue() -> (RelayQueueSender, RelayQueueReceiver) {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
-    let queued_bytes = Arc::new(AtomicUsize::new(0));
-    (
-        RelayQueueSender {
-            sender,
-            queued_bytes: queued_bytes.clone(),
-        },
-        RelayQueueReceiver {
-            receiver,
-            queued_bytes,
-        },
-    )
+    let room = Arc::new(tokio::sync::Semaphore::new(MAX_RELAY_QUEUE_BYTES));
+    (RelayQueueSender { sender, room }, RelayQueueReceiver { receiver })
 }
 
 type RelayPeerChannel = (RelayQueueSender, Arc<AtomicUsize>);
@@ -1638,13 +1802,14 @@ impl RelayPacer {
         }
     }
 
-    /// Charge a frame this socket sent; until when its reads must pause.
+    /// Charge a frame this socket sent, never less than
+    /// [`RELAY_MIN_FRAME_CHARGE`]; until when its reads must pause.
     fn charge(&self, bytes: usize) -> Option<tokio::time::Instant> {
         let wait = self
             .bandwidth
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .charge(self.network, bytes, Instant::now());
+            .charge(self.network, bytes.max(RELAY_MIN_FRAME_CHARGE), Instant::now());
         (!wait.is_zero()).then(|| tokio::time::Instant::now() + wait)
     }
 }
@@ -1653,6 +1818,14 @@ impl RelayPacer {
 /// keepalive ping (clients answer but never send pings), or a ping of its own.
 fn relay_control_frame_shows_liveness(message: &Message) -> bool {
     matches!(message, Message::Pong(_) | Message::Ping(_))
+}
+
+fn relay_message_len(message: &Message) -> usize {
+    match message {
+        Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len(),
+        Message::Text(text) => text.len(),
+        Message::Close(_) => 0,
+    }
 }
 
 struct RelaySessionEntry {
@@ -1682,6 +1855,11 @@ struct RelayTicket {
     initiator_reservation: Option<u64>,
     responder_reservation: Option<u64>,
     accepted: bool,
+    /// The initiator holds only the responder's public intro capability, not
+    /// one the responder gave it. See [`MAX_INTRO_TICKETS_PER_RESPONDER`].
+    via_open_intro: bool,
+    /// Where it was offered from, for [`TICKET_BLOCK_CAPS`].
+    origin: Option<V6Blocks>,
     expires_at: Instant,
 }
 
@@ -1694,9 +1872,16 @@ struct RelayTicketStore {
     /// Sum of `mailbox_envelope` lengths over `tickets`.
     envelope_bytes: usize,
     by_responder: HashMap<String, BTreeMap<String, String>>,
+    /// Tickets, and envelope bytes, each IPv6 block holds.
+    block_tickets: V6Usage,
+    block_bytes: V6Usage,
     /// Pending (unaccepted) offers only — mailbox rotation never scans accepted slots.
     pending_by_responder: HashMap<String, BTreeMap<String, String>>,
     mailbox_cursors: HashMap<String, String>,
+    /// The same for offers `via_open_intro`, which a page takes up only once
+    /// it has every pending one from `pending_by_responder` that fits.
+    intro_pending_by_responder: HashMap<String, BTreeMap<String, String>>,
+    intro_mailbox_cursors: HashMap<String, String>,
     /// Last page served for an idempotent poll `(nonce, ts)`. Retries with the
     /// same read credentials must observe the same offers without advancing the
     /// round-robin cursor again.
@@ -1766,14 +1951,92 @@ fn select_mailbox_candidate(
     true
 }
 
+/// Fill a page from one responder's pending offers, round-robin from after
+/// `cursor`. Returns the last initiator looked at.
+fn scan_pending_offers(
+    tickets: &HashMap<String, RelayTicket>,
+    by_initiator: Option<&BTreeMap<String, String>>,
+    cursor: Option<&str>,
+    now: Instant,
+    selected: &mut Vec<String>,
+    page_bytes: &mut usize,
+) -> Option<String> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let by_initiator = by_initiator?;
+    let after = by_initiator.range::<str, _>((cursor.map_or(Unbounded, Excluded), Unbounded));
+    let before = cursor
+        .into_iter()
+        .flat_map(|cursor| by_initiator.range::<str, _>((Unbounded, Included(cursor))));
+    let mut last_scanned = None;
+    let mut scanned = 0usize;
+    for (initiator, ticket_id) in after.chain(before) {
+        if !select_mailbox_candidate(
+            tickets,
+            initiator,
+            ticket_id,
+            now,
+            &mut scanned,
+            &mut last_scanned,
+            selected,
+            page_bytes,
+        ) {
+            break;
+        }
+    }
+    last_scanned
+}
+
+/// Drop `initiator`'s offer from one pending index, if it is `ticket_id`.
+fn remove_pending(
+    pending: &mut HashMap<String, BTreeMap<String, String>>,
+    responder: &str,
+    initiator: &str,
+    ticket_id: &str,
+) {
+    if let Some(by_initiator) = pending.get_mut(responder) {
+        if by_initiator.get(initiator).is_some_and(|id| id == ticket_id) {
+            by_initiator.remove(initiator);
+        }
+        if by_initiator.is_empty() {
+            pending.remove(responder);
+        }
+    }
+}
+
 impl RelayTicketStore {
+    /// Whether a new ticket of `bytes` from `origin` would exceed its blocks'
+    /// share of the store.
+    fn over_block_share(&self, origin: Option<V6Blocks>, bytes: usize) -> bool {
+        self.block_tickets.over(origin, 1, TICKET_BLOCK_CAPS, self.tickets.len() * 2 >= MAX_RELAY_TICKETS)
+            || self.block_bytes.over(
+                origin,
+                bytes,
+                TICKET_BYTES_BLOCK_CAPS,
+                self.envelope_bytes * 2 >= MAX_RELAY_TICKET_ENVELOPE_BYTES,
+            )
+    }
+
+    fn intro_offers_pending(&self, responder_id: &str) -> usize {
+        self.intro_pending_by_responder.get(responder_id).map_or(0, BTreeMap::len)
+    }
+
+    fn release_block_share(&mut self, ticket: &RelayTicket) {
+        self.block_tickets.release(ticket.origin, 1);
+        self.block_bytes.release(ticket.origin, ticket.mailbox_envelope.len());
+    }
+
     fn insert(&mut self, ticket_id: String, ticket: RelayTicket) {
         self.by_responder
             .entry(ticket.responder_id.clone())
             .or_default()
             .insert(ticket.initiator_id.clone(), ticket_id.clone());
         if !ticket.accepted {
-            self.pending_by_responder
+            let pending = if ticket.via_open_intro {
+                &mut self.intro_pending_by_responder
+            } else {
+                &mut self.pending_by_responder
+            };
+            pending
                 .entry(ticket.responder_id.clone())
                 .or_default()
                 .insert(ticket.initiator_id.clone(), ticket_id.clone());
@@ -1791,14 +2054,18 @@ impl RelayTicketStore {
         self.expirations
             .push_back((ticket.expires_at, ticket_id.clone()));
         self.envelope_bytes += ticket.mailbox_envelope.len();
+        self.block_tickets.add(ticket.origin, 1);
+        self.block_bytes.add(ticket.origin, ticket.mailbox_envelope.len());
         if let Some(replaced) = self.tickets.insert(ticket_id, ticket) {
             self.envelope_bytes -= replaced.mailbox_envelope.len();
+            self.release_block_share(&replaced);
         }
     }
 
     fn remove(&mut self, ticket_id: &str) -> Option<RelayTicket> {
         let ticket = self.tickets.remove(ticket_id)?;
         self.envelope_bytes -= ticket.mailbox_envelope.len();
+        self.release_block_share(&ticket);
         if let Some(by_initiator) = self.by_responder.get_mut(&ticket.responder_id) {
             if by_initiator
                 .get(&ticket.initiator_id)
@@ -1809,18 +2076,11 @@ impl RelayTicketStore {
             if by_initiator.is_empty() {
                 self.by_responder.remove(&ticket.responder_id);
                 self.mailbox_cursors.remove(&ticket.responder_id);
+                self.intro_mailbox_cursors.remove(&ticket.responder_id);
             }
         }
-        if let Some(pending) = self.pending_by_responder.get_mut(&ticket.responder_id) {
-            if pending
-                .get(&ticket.initiator_id)
-                .is_some_and(|id| id == ticket_id)
-            {
-                pending.remove(&ticket.initiator_id);
-            }
-            if pending.is_empty() {
-                self.pending_by_responder.remove(&ticket.responder_id);
-            }
+        for pending in [&mut self.pending_by_responder, &mut self.intro_pending_by_responder] {
+            remove_pending(pending, &ticket.responder_id, &ticket.initiator_id, ticket_id);
         }
         if let Some(count) = self.initiator_counts.get_mut(&ticket.initiator_id) {
             *count = count.saturating_sub(1);
@@ -1948,166 +2208,62 @@ impl RelayTicketStore {
             .accepted_responder_counts
             .entry(responder_id.clone())
             .or_insert(0) += 1;
-        if let Some(pending) = self.pending_by_responder.get_mut(&responder_id) {
-            pending.remove(&initiator_id);
-            if pending.is_empty() {
-                self.pending_by_responder.remove(&responder_id);
-            }
+        for pending in [&mut self.pending_by_responder, &mut self.intro_pending_by_responder] {
+            remove_pending(pending, &responder_id, &initiator_id, ticket_id);
         }
         true
     }
 
-    fn mailbox_page_ids(&mut self, responder_id: &str, now: Instant) -> Vec<String> {
-        self.mailbox_page_ids_inner(responder_id, now, true)
-    }
-
-    /// Select a mailbox page without advancing the round-robin cursor. Used for
-    /// idempotent retries after a process restart dropped the served-page cache.
-    fn mailbox_peek_page_ids(&self, responder_id: &str, now: Instant) -> Vec<String> {
-        // Reborrow as mutable via interior selection that does not write cursors.
-        // Implemented by duplicating the scan with a local-only last_scanned.
-        let Some(by_initiator) = self.pending_by_responder.get(responder_id) else {
-            return Vec::new();
-        };
-        let cursor = self.mailbox_cursors.get(responder_id).cloned();
-        let mut selected = Vec::with_capacity(MAX_RELAY_MAILBOX_RESULTS);
-        let mut last_scanned = None;
-        let mut scanned = 0usize;
-        let mut page_bytes = 0usize;
-
-        if let Some(cursor) = cursor {
-            use std::ops::Bound::{Excluded, Included, Unbounded};
-            for (initiator, ticket_id) in by_initiator.range((Excluded(cursor.clone()), Unbounded))
-            {
-                if !select_mailbox_candidate(
-                    &self.tickets,
-                    initiator,
-                    ticket_id,
-                    now,
-                    &mut scanned,
-                    &mut last_scanned,
-                    &mut selected,
-                    &mut page_bytes,
-                ) {
-                    break;
-                }
-            }
-            if scanned < MAX_RELAY_MAILBOX_SCAN_PER_POLL
-                && selected.len() < MAX_RELAY_MAILBOX_RESULTS
-            {
-                for (initiator, ticket_id) in by_initiator.range((Unbounded, Included(cursor))) {
-                    if !select_mailbox_candidate(
-                        &self.tickets,
-                        initiator,
-                        ticket_id,
-                        now,
-                        &mut scanned,
-                        &mut last_scanned,
-                        &mut selected,
-                        &mut page_bytes,
-                    ) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (initiator, ticket_id) in by_initiator {
-                if !select_mailbox_candidate(
-                    &self.tickets,
-                    initiator,
-                    ticket_id,
-                    now,
-                    &mut scanned,
-                    &mut last_scanned,
-                    &mut selected,
-                    &mut page_bytes,
-                ) {
-                    break;
-                }
-            }
-        }
-        let _ = last_scanned;
-        selected
-    }
-
-    fn mailbox_page_ids_inner(
-        &mut self,
+    /// The next page of offers for `responder_id`: friends' first, then
+    /// strangers' in whatever room is left, each kind in its own rotation.
+    /// Returns where each rotation got to beside the page.
+    fn scan_mailbox_page(
+        &self,
         responder_id: &str,
         now: Instant,
-        advance_cursor: bool,
-    ) -> Vec<String> {
-        let Some(by_initiator) = self.pending_by_responder.get(responder_id) else {
+    ) -> (Vec<String>, Option<String>, Option<String>) {
+        let mut selected = Vec::with_capacity(MAX_RELAY_MAILBOX_RESULTS);
+        let mut page_bytes = 0usize;
+        let mut scan = |pending: &HashMap<String, BTreeMap<String, String>>, cursors: &HashMap<String, String>| {
+            scan_pending_offers(
+                &self.tickets,
+                pending.get(responder_id),
+                cursors.get(responder_id).map(String::as_str),
+                now,
+                &mut selected,
+                &mut page_bytes,
+            )
+        };
+        let friends = scan(&self.pending_by_responder, &self.mailbox_cursors);
+        let strangers = scan(&self.intro_pending_by_responder, &self.intro_mailbox_cursors);
+        (selected, friends, strangers)
+    }
+
+    fn mailbox_page_ids(&mut self, responder_id: &str, now: Instant) -> Vec<String> {
+        if !self.pending_by_responder.contains_key(responder_id)
+            && !self.intro_pending_by_responder.contains_key(responder_id)
+        {
             self.mailbox_cursors.remove(responder_id);
+            self.intro_mailbox_cursors.remove(responder_id);
             self.mailbox_page_cache.remove(responder_id);
             return Vec::new();
-        };
-        let cursor = self.mailbox_cursors.get(responder_id).cloned();
-        let mut selected = Vec::with_capacity(MAX_RELAY_MAILBOX_RESULTS);
-        let mut last_scanned = None;
-        let mut scanned = 0usize;
-        let mut page_bytes = 0usize;
-
-        if let Some(cursor) = cursor {
-            use std::ops::Bound::{Excluded, Included, Unbounded};
-            for (initiator, ticket_id) in by_initiator.range((Excluded(cursor.clone()), Unbounded))
-            {
-                if !select_mailbox_candidate(
-                    &self.tickets,
-                    initiator,
-                    ticket_id,
-                    now,
-                    &mut scanned,
-                    &mut last_scanned,
-                    &mut selected,
-                    &mut page_bytes,
-                ) {
-                    break;
-                }
-            }
-            if scanned < MAX_RELAY_MAILBOX_SCAN_PER_POLL
-                && selected.len() < MAX_RELAY_MAILBOX_RESULTS
-            {
-                for (initiator, ticket_id) in by_initiator.range((Unbounded, Included(cursor))) {
-                    if !select_mailbox_candidate(
-                        &self.tickets,
-                        initiator,
-                        ticket_id,
-                        now,
-                        &mut scanned,
-                        &mut last_scanned,
-                        &mut selected,
-                        &mut page_bytes,
-                    ) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (initiator, ticket_id) in by_initiator {
-                if !select_mailbox_candidate(
-                    &self.tickets,
-                    initiator,
-                    ticket_id,
-                    now,
-                    &mut scanned,
-                    &mut last_scanned,
-                    &mut selected,
-                    &mut page_bytes,
-                ) {
-                    break;
-                }
-            }
         }
-
-        if advance_cursor {
+        let (selected, friends, strangers) = self.scan_mailbox_page(responder_id, now);
+        for (cursors, last_scanned) in
+            [(&mut self.mailbox_cursors, friends), (&mut self.intro_mailbox_cursors, strangers)]
+        {
             if let Some(last_scanned) = last_scanned {
-                self.mailbox_cursors
-                    .insert(responder_id.to_owned(), last_scanned);
+                cursors.insert(responder_id.to_owned(), last_scanned);
             }
         }
         selected
     }
 
+    /// Select a mailbox page without advancing the round-robin cursors. Used for
+    /// idempotent retries after a process restart dropped the served-page cache.
+    fn mailbox_peek_page_ids(&self, responder_id: &str, now: Instant) -> Vec<String> {
+        self.scan_mailbox_page(responder_id, now).0
+    }
     fn store_mailbox_page(
         &mut self,
         responder_id: &str,
@@ -2117,7 +2273,7 @@ impl RelayTicketStore {
         now: Instant,
     ) {
         // An empty page has nothing to replay-protect, and caching one is what made
-        // this map grow with every identity that ever polled: `mailbox_page_ids_inner`
+        // this map grow with every identity that ever polled: `mailbox_page_ids`
         // removes the entry for a responder with no pending offers, and the caller
         // re-inserted it on the very next line, so the removal never stuck.
         if ticket_ids.is_empty() {
@@ -2246,6 +2402,9 @@ struct KeyReplayState {
     /// arrival order. A scope's older requests need no mark: they are below
     /// its newest timestamp and refused for that.
     marks: Vec<ReplayMark>,
+    /// Where its marks were made from, while it holds any; what
+    /// [`ReplayGuard::block_marks`] counts them against.
+    origin: Option<V6Blocks>,
 }
 
 /// Replay protection keyed by signing key.
@@ -2272,6 +2431,11 @@ struct ReplayGuard {
     keys: HashMap<[u8; 32], KeyReplayState>,
     by_horizon: BTreeSet<(i64, [u8; 32])>,
     marks: usize,
+    /// Marks by IPv6 block. A block past its share of the pool is treated as
+    /// if the pool were full: its keys make do with the marks they hold.
+    /// Charging only new keys let a /48 bring in few and then fill the pool
+    /// with 64 marks for each.
+    block_marks: V6Usage,
     max_keys: usize,
     max_marks: usize,
     max_marks_per_key: usize,
@@ -2296,6 +2460,7 @@ impl ReplayGuard {
             keys: HashMap::new(),
             by_horizon: BTreeSet::new(),
             marks: 0,
+            block_marks: V6Usage::default(),
             max_keys: max_keys.max(1),
             max_marks: max_marks.max(1),
             max_marks_per_key: max_marks_per_key.max(1),
@@ -2328,6 +2493,7 @@ impl ReplayGuard {
             self.by_horizon.pop_first();
             if let Some(state) = self.keys.remove(&key) {
                 self.marks -= state.marks.len();
+                self.block_marks.release(state.origin, state.marks.len());
                 self.dropped_through = self.dropped_through.max(horizon);
             }
         }
@@ -2364,6 +2530,7 @@ impl ReplayGuard {
             floor: i64::MIN,
             horizon: i64::MIN,
             marks: Vec::new(),
+            origin: None,
         }))
     }
 
@@ -2391,8 +2558,23 @@ impl ReplayGuard {
         before - state.marks.len()
     }
 
+    #[cfg(test)]
     fn admit(
         &mut self,
+        key: [u8; 32],
+        scope: u64,
+        ts: i64,
+        digest: u128,
+        mode: ReplayMode,
+        now: ReplayNow,
+    ) -> ReplayAdmission {
+        self.admit_from(None, key, scope, ts, digest, mode, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_from(
+        &mut self,
+        origin: Option<V6Blocks>,
         key: [u8; 32],
         scope: u64,
         ts: i64,
@@ -2404,12 +2586,28 @@ impl ReplayGuard {
             return ReplayAdmission::Stale;
         }
         self.prune(now);
-        let pool_full = self.marks >= self.max_marks;
+        // A key's marks all count against one place, so it keeps the one it has
+        // until they are gone.
+        let origin = match self.keys.get(&key) {
+            Some(state) if !state.marks.is_empty() => state.origin,
+            _ => origin,
+        };
+        let block_full = self.block_marks.over(
+            origin,
+            1,
+            BlockCaps::share_of(self.max_marks),
+            self.marks * 2 >= self.max_marks,
+        );
+        if block_full && !self.knows(&key) {
+            return ReplayAdmission::Full;
+        }
+        let pool_full = block_full || self.marks >= self.max_marks;
         let max_per_key = self.max_marks_per_key;
         let clock = now.prune_clock();
         let Some(state) = self.state_mut(key, now) else {
             return ReplayAdmission::Full;
         };
+        state.origin = origin;
         let old_horizon = state.horizon;
         let mut released = 0;
         let dropped = state
@@ -2475,8 +2673,10 @@ impl ReplayGuard {
             ReplayAdmission::Accepted
         };
         self.marks -= released;
+        self.block_marks.release(origin, released);
         if outcome == ReplayAdmission::Accepted {
             self.marks += 1;
+            self.block_marks.add(origin, 1);
         }
         if let Some(dropped) = dropped {
             self.dropped_through = self.dropped_through.max(dropped);
@@ -2499,7 +2699,9 @@ impl ReplayGuard {
         }
         let old_horizon = state.horizon;
         let released = Self::raise_floor_of(state, ts.saturating_add(1));
+        let origin = state.origin;
         self.marks -= released;
+        self.block_marks.release(origin, released);
         self.reindex(key, old_horizon);
         ReplayAdmission::Accepted
     }
@@ -2731,6 +2933,9 @@ struct AppState {
     /// Public reachability is indexed only by rotating pairwise capability,
     /// never by the stable Friend ID kept in `store` for mailbox auth.
     capability_store: Arc<RwLock<HashMap<String, PairwisePresenceEntry>>>,
+    /// Entries of `capability_store` by IPv6 block. Changed only while that is
+    /// held for writing.
+    capability_blocks: Arc<std::sync::Mutex<V6Usage>>,
     /// Rate-limit window for the **general** API surface
     /// (`register`, `lookup`, `unregister`, `relay-invite`, etc.). Every
     /// bucket here is keyed by [`rate_key`].
@@ -2764,6 +2969,8 @@ struct AppState {
     /// own map because a /24 key would collide with the exact address that
     /// ends in `.0` in the per-address tier.
     channel_create_network_rate_limits: RateLimitBucket,
+    /// The tiers above both: IPv6 /56s and /48s, and everyone.
+    channel_create_wide_limits: Arc<RwLock<WideCreateLimits>>,
     /// Pending hole-punch registrations, keyed by `(target_id, from_id)`.
     /// Keying by both IDs (rather than just `target_id`) prevents an
     /// unauthenticated attacker from overwriting a legit registrant's
@@ -3294,13 +3501,77 @@ async fn check_ticket_read_rate_limit(state: &AppState, ip: IpAddr) -> bool {
 /// the request has proved itself genuine, so a bad signature cannot spend the
 /// allowance of the address it was sent from.
 ///
-/// Two tiers: [`MAX_CHANNEL_CREATES_PER_HOUR`] per [`rate_key`], then
-/// [`MAX_CHANNEL_CREATES_PER_NETWORK_PER_HOUR`] per [`client_network`].
+/// [`MAX_CHANNEL_CREATES_PER_HOUR`] per [`rate_key`], then
+/// [`MAX_CHANNEL_CREATES_PER_NETWORK_PER_HOUR`] per [`client_network`], then
+/// what [`WideCreateLimits`] allows.
 async fn check_channel_create_rate_limit(state: &AppState, ip: IpAddr) -> bool {
-    // Always taken in this order; nothing else holds both.
+    // Always taken in this order; nothing else holds more than one.
     let mut per_address = state.channel_create_rate_limits.write().await;
     let mut per_network = state.channel_create_network_rate_limits.write().await;
-    admit_channel_create(&mut per_address, &mut per_network, ip, Instant::now())
+    let mut wide = state.channel_create_wide_limits.write().await;
+    let now = Instant::now();
+    if !wide.admits(&per_network, ip, now) || !admit_channel_create(&mut per_address, &mut per_network, ip, now) {
+        return false;
+    }
+    wide.charge(ip, now);
+    true
+}
+
+/// Creation budgets wider than one client network.
+#[derive(Default)]
+struct WideCreateLimits {
+    v6_customers: RateBucket,
+    v6_sites: RateBucket,
+    total: RateBucket,
+}
+
+impl WideCreateLimits {
+    /// The one key of `total`.
+    const EVERYONE: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+    fn block_keys(ip: IpAddr) -> Option<(IpAddr, IpAddr)> {
+        let key = |(_, bits): V6Block| IpAddr::V6(Ipv6Addr::from(bits));
+        v6_blocks(ip).map(|blocks| (key(blocks.customer), key(blocks.site)))
+    }
+
+    /// Whether one more creation from `ip` fits. Charges nothing.
+    fn admits(&self, per_network: &RateBucket, ip: IpAddr, now: Instant) -> bool {
+        const WINDOW: Duration = CHANNEL_CREATE_WINDOW;
+        let total = self.total.count(Self::EVERYONE, WINDOW, now);
+        if total >= MAX_CHANNEL_CREATES_PER_HOUR_TOTAL {
+            warn!("channel creations have reached the hourly total; refusing more");
+            return false;
+        }
+        let from_network = match Self::block_keys(ip) {
+            Some((customer, site)) => {
+                if self.v6_customers.exhausted(customer, MAX_CHANNEL_CREATES_PER_V6_CUSTOMER_PER_HOUR, WINDOW, now)
+                    || self.v6_sites.exhausted(site, MAX_CHANNEL_CREATES_PER_V6_SITE_PER_HOUR, WINDOW, now)
+                {
+                    return false;
+                }
+                self.v6_sites.count(site, WINDOW, now)
+            }
+            None => per_network.count(rate_key(client_network(ip)), WINDOW, now),
+        };
+        total * 2 < MAX_CHANNEL_CREATES_PER_HOUR_TOTAL
+            || from_network < PRESSED_CHANNEL_CREATES_PER_NETWORK_PER_HOUR
+    }
+
+    fn charge(&mut self, ip: IpAddr, now: Instant) {
+        const WINDOW: Duration = CHANNEL_CREATE_WINDOW;
+        if let Some((customer, site)) = Self::block_keys(ip) {
+            let entries = MAX_RATE_ENTRIES;
+            self.v6_customers.charge(customer, MAX_CHANNEL_CREATES_PER_V6_CUSTOMER_PER_HOUR, WINDOW, now, entries);
+            self.v6_sites.charge(site, MAX_CHANNEL_CREATES_PER_V6_SITE_PER_HOUR, WINDOW, now, entries);
+        }
+        self.total.charge(Self::EVERYONE, MAX_CHANNEL_CREATES_PER_HOUR_TOTAL, WINDOW, now, 1);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        for bucket in [&mut self.v6_customers, &mut self.v6_sites, &mut self.total] {
+            bucket.prune(now, CHANNEL_CREATE_WINDOW);
+        }
+    }
 }
 
 /// Charges both tiers only when both admit. Charging one tier for a request
@@ -3364,7 +3635,8 @@ async fn admit_signed_request(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let digest = signed_request_digest(message, sig);
-    let admission = state.replay_guard.write().await.admit(
+    let admission = state.replay_guard.write().await.admit_from(
+        v6_blocks(client_ip),
         *signer,
         scope,
         ts,
@@ -3711,8 +3983,17 @@ async fn reserve_relay_ticket_join(
     if joined_sockets >= MAX_GLOBAL_RELAY_SOCKETS {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    let block_full = network_usage(&counts, client_ip).over(
+        v6_blocks(client_ip),
+        1,
+        RELAY_BLOCK_CAPS,
+        joined_sockets * 2 >= MAX_GLOBAL_RELAY_SOCKETS,
+    );
     let count = counts.entry(network).or_insert(0);
-    if *count >= MAX_RELAY_SESSIONS_PER_NETWORK {
+    if *count >= MAX_RELAY_SESSIONS_PER_NETWORK || block_full {
+        if *count == 0 {
+            counts.remove(&network);
+        }
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     *count += 1;
@@ -4015,6 +4296,9 @@ async fn protocol_v4() -> Json<serde_json::Value> {
         // other 429 from it as the general limit. Clients treat every 429 as
         // the hourly one from a server that does not advertise this.
         "reachability_hourly_reason": true,
+        // `/v4/channels/handover` checks `new_sig`, the successor room's own
+        // signature, when it is sent. See `REQUIRE_HANDOVER_CONSENT`.
+        "handover_consent": true,
     }))
 }
 
@@ -4172,6 +4456,10 @@ struct ChannelHandoverRequest {
     signer: String,
     ts: i64,
     sig: String,
+    /// The successor room's key over
+    /// [`build_channel_handover_consent_v4_msg`]. No released client sends it.
+    #[serde(default)]
+    new_sig: Option<String>,
 }
 
 async fn claim_channel_username_v4(
@@ -4375,11 +4663,11 @@ async fn rename_channel_name_v4(
     }
     let channel_hex = hex::encode(channel_id);
     // A rename of a room the registry already knows writes no new room, so it
-    // is never charged the creation budget. One it has never seen is a claim
-    // in all but name, and is charged exactly as `claim_channel_name_v4`
-    // would charge it.
-    let is_new_room = !state.channels_registry.read().await.has_channel(&channel_hex);
-    if is_new_room && !check_channel_create_rate_limit(&state, client_ip).await {
+    // is not charged the creation budget, but for the first after a handover.
+    // One it has never seen is a claim in all but name, and is charged exactly
+    // as `claim_channel_name_v4` would charge it.
+    let charged = state.channels_registry.read().await.rename_needs_budget(&channel_hex, &body.name);
+    if charged && !check_channel_create_rate_limit(&state, client_ip).await {
         return StatusCode::TOO_MANY_REQUESTS;
     }
     let mut registry = state.channels_registry.write().await;
@@ -4428,11 +4716,13 @@ async fn delete_channel_v4(
     // durable state than a name claim does and must not be cheaper to issue.
     // Only charged when it would actually record something new: re-deleting an
     // already-tombstoned room is idempotent and free, so a client retrying
-    // cannot burn its own budget.
+    // cannot burn its own budget. A room with a name here paid when it took the
+    // name, and its owner must be able to destroy it whoever else has spent
+    // the budget, or filled the table, meanwhile.
     let channel_hex = hex::encode(channel_id);
     let records_new_tombstone = {
         let registry = state.channels_registry.read().await;
-        !registry.is_deleted(&channel_hex)
+        !registry.is_deleted(&channel_hex) && !registry.holds_any_name(&channel_hex)
     };
     if records_new_tombstone && !check_channel_create_rate_limit(&state, client_ip).await {
         return StatusCode::TOO_MANY_REQUESTS;
@@ -4562,6 +4852,26 @@ async fn handover_channel_name_v4(
     );
     if !ed25519_verify(&signer, &signed, &sig) {
         return StatusCode::FORBIDDEN;
+    }
+    match body.new_sig.as_deref() {
+        Some(new_sig) => {
+            let Some(new_sig) = decode_hex_sig(new_sig) else {
+                return StatusCode::BAD_REQUEST;
+            };
+            let consent = build_channel_handover_consent_v4_msg(
+                &old_channel_id,
+                &new_channel_id,
+                &new_pubkey,
+                &signer,
+                body.ts,
+            );
+            if !ed25519_verify(&new_pubkey, &consent, &new_sig) {
+                return StatusCode::FORBIDDEN;
+            }
+        }
+        // A retry the successor room's own key signs is its agreement already.
+        None if REQUIRE_HANDOVER_CONSENT && signer != new_pubkey => return StatusCode::FORBIDDEN,
+        None => {}
     }
     if let Err(status) = admit_signed_request(
         &state,
@@ -5030,12 +5340,22 @@ async fn capability_register_impl(
     {
         return StatusCode::FORBIDDEN;
     }
-    if capabilities.len() >= MAX_STORE_ENTRIES && !capabilities.contains_key(&key) {
-        if state.capability_purge.try_begin(now) {
-            capabilities.retain(|_, entry| entry.expires_at > now);
-        }
+    let origin = v6_blocks(client_ip);
+    let mut blocks = state.capability_blocks.lock().unwrap_or_else(|poison| poison.into_inner());
+    if !capabilities.contains_key(&key) {
         if capabilities.len() >= MAX_STORE_ENTRIES {
-            return StatusCode::SERVICE_UNAVAILABLE;
+            if state.capability_purge.try_begin(now) {
+                capabilities.retain(|_, entry| entry.expires_at > now);
+                *blocks = capability_usage(&capabilities);
+            }
+            if capabilities.len() >= MAX_STORE_ENTRIES {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+        }
+        // New entries only, so nobody already present is dropped by it.
+        let pressed = capabilities.len() * 2 >= MAX_STORE_ENTRIES;
+        if blocks.over(origin, 1, CAPABILITY_BLOCK_CAPS, pressed) {
+            return StatusCode::TOO_MANY_REQUESTS;
         }
     }
     let matching = capabilities.get(&key).is_some_and(|entry| {
@@ -5066,7 +5386,7 @@ async fn capability_register_impl(
         return StatusCode::CONFLICT;
     }
     if !matching {
-        capabilities.insert(
+        let replaced = capabilities.insert(
             key.clone(),
             PairwisePresenceEntry {
                 ip,
@@ -5078,9 +5398,15 @@ async fn capability_register_impl(
                 epoch: body.epoch,
                 legacy_proof: None,
                 v4_proof: None,
+                origin,
             },
         );
+        if let Some(replaced) = replaced {
+            blocks.release(replaced.origin, 1);
+        }
+        blocks.add(origin, 1);
     }
+    drop(blocks);
     let entry = capabilities
         .get_mut(&key)
         .expect("matching or inserted capability remains while lock is held");
@@ -5803,18 +6129,19 @@ async fn relay_mailbox_offer(
             .ok_or(StatusCode::FORBIDDEN)?;
         (responder_pubkey, initiator_pubkey)
     };
-    let capability_live = state
+    // Also whether the public intro capability is all it has: see
+    // `punch_register_impl`, which keeps strangers to a share the same way.
+    let via_open_intro = state
         .capability_store
         .read()
         .await
         .get(&body.capability.to_lowercase())
-        .is_some_and(|entry| {
+        .filter(|entry| {
             capability_allows_peer(entry, &initiator_pubkey, body.epoch, Instant::now())
                 && entry.pubkey == responder_pubkey
-        });
-    if !capability_live {
-        return Err(StatusCode::FORBIDDEN);
-    }
+        })
+        .map(|entry| entry.open_intro && entry.peer_pubkey != initiator_pubkey)
+        .ok_or(StatusCode::FORBIDDEN)?;
     // One-time per request, scoped to the responder. Once the ticket expires
     // a replay would re-create it under the same id, and role tokens derive
     // from that id, so the replayer would be handed the initiator token.
@@ -5847,6 +6174,8 @@ async fn relay_mailbox_offer(
         initiator_reservation: None,
         responder_reservation: None,
         accepted: false,
+        via_open_intro,
+        origin: v6_blocks(client_ip),
         expires_at: now + RELAY_TICKET_TTL,
     };
     let mut tickets = state.relay_tickets.write().await;
@@ -5878,6 +6207,19 @@ async fn relay_mailbox_offer(
     if tickets.tickets.len() - freed_tickets >= MAX_RELAY_TICKETS
         || tickets.envelope_bytes - freed_bytes + ticket.mailbox_envelope.len()
             > MAX_RELAY_TICKET_ENVELOPE_BYTES
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let earlier = replaced.as_ref().and_then(|replaced_id| tickets.tickets.get(replaced_id));
+    // One offered from the same place takes up what the earlier one gives back.
+    let same_place = earlier.is_some_and(|earlier| earlier.origin == ticket.origin);
+    if !same_place && tickets.over_block_share(ticket.origin, ticket.mailbox_envelope.len()) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let holds_intro_slot = earlier.is_some_and(|earlier| earlier.via_open_intro && !earlier.accepted);
+    if via_open_intro
+        && !holds_intro_slot
+        && tickets.intro_offers_pending(&ticket.responder_id) >= MAX_INTRO_TICKETS_PER_RESPONDER
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -6310,6 +6652,7 @@ async fn run_peer1_loop(
     let mut reads_paused_until: Option<tokio::time::Instant> = None;
     let mut announce_rx = Some(peer2_announce_rx);
     let mut peer2_tx: Option<RelayQueueSender> = None;
+    let mut forward: Option<RelayForward> = None;
     let mut total_bytes: Option<Arc<AtomicUsize>> = None;
     let mut prebridge_frames = VecDeque::<Vec<u8>>::new();
     let mut prebridge_bytes = 0usize;
@@ -6383,10 +6726,18 @@ async fn run_peer1_loop(
                     }
                 }
             }
-            // Stop reading while a bounded pre-bridge queue is full, or while
-            // this network's relay bandwidth is paced. This applies
-            // WebSocket/TCP backpressure instead of silently losing frames.
+            sent = forwarded(&mut forward), if forward.is_some() => {
+                forward = None;
+                if sent.is_err() {
+                    break;
+                }
+            }
+            // Stop reading while a bounded pre-bridge queue is full, while
+            // peer2's queue has no room for the last frame, or while this
+            // network's relay bandwidth is paced. This applies WebSocket/TCP
+            // backpressure instead of silently losing frames.
             msg = socket.recv(), if reads_paused_until.is_none()
+                && forward.is_none()
                 && (peer2_tx.is_some()
                     || (prebridge_frames.len() < MAX_PREBRIDGE_RELAY_FRAMES
                         && prebridge_bytes < MAX_PREBRIDGE_RELAY_BYTES)) => {
@@ -6406,10 +6757,9 @@ async fn run_peer1_loop(
                                 info!("relay session {} bandwidth cap reached (peer1→peer2)", &session_id[..8.min(session_id.len())]);
                                 break;
                             }
-                            if tx.send(data.to_vec()).await.is_err() {
-                                break;
-                            }
-                        } else if enqueue_prebridge_frame(
+                            // An empty frame carries nothing to deliver.
+                            forward = (!data.is_empty()).then(|| tx.forward(data.to_vec()));
+                        } else if !data.is_empty() && enqueue_prebridge_frame(
                             &mut prebridge_frames,
                             &mut prebridge_bytes,
                             data.to_vec(),
@@ -6422,12 +6772,15 @@ async fn run_peer1_loop(
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(control)) if relay_control_frame_shows_liveness(&control) => {
-                        peer_idle_timeout
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + RELAY_BRIDGE_IDLE_TIMEOUT);
+                    Some(Ok(other)) => {
+                        reads_paused_until = pacer.charge(relay_message_len(&other));
+                        if relay_control_frame_shows_liveness(&other) {
+                            peer_idle_timeout
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + RELAY_BRIDGE_IDLE_TIMEOUT);
+                        }
                     }
-                    _ => {}
+                    Some(Err(_)) => {}
                 }
             }
             data = peer1_inbox_rx.recv() => {
@@ -6482,6 +6835,7 @@ async fn bridge_relay(
     let peer_idle_timeout = tokio::time::sleep(RELAY_BRIDGE_IDLE_TIMEOUT);
     tokio::pin!(peer_idle_timeout);
     let mut reads_paused_until: Option<tokio::time::Instant> = None;
+    let mut forward: Option<RelayForward> = None;
     // The upgraded socket still sits on the `IdleTimeoutStream` that
     // `serve_connection` was given, and `with_upgrades()` hands that same IO to
     // this task — so `HTTP_IDLE_TIMEOUT` outranks every relay lifetime rule
@@ -6519,7 +6873,15 @@ async fn bridge_relay(
                 if reads_paused_until.is_some() => {
                 reads_paused_until = None;
             }
-            msg = socket.recv(), if reads_paused_until.is_none() => {
+            sent = forwarded(&mut forward), if forward.is_some() => {
+                forward = None;
+                if sent.is_err() {
+                    break;
+                }
+            }
+            // Not while peer1's queue has no room for the last frame: as in
+            // `run_peer1_loop`, that is what slows the sender down.
+            msg = socket.recv(), if reads_paused_until.is_none() && forward.is_none() => {
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
                         if data.len() > MAX_RELAY_FRAME_BYTES {
@@ -6538,17 +6900,18 @@ async fn bridge_relay(
                             );
                             break;
                         }
-                        if peer1_inbox_tx.send(data.to_vec()).await.is_err() {
-                            break;
-                        }
+                        forward = (!data.is_empty()).then(|| peer1_inbox_tx.forward(data.to_vec()));
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(control)) if relay_control_frame_shows_liveness(&control) => {
-                        peer_idle_timeout
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + RELAY_BRIDGE_IDLE_TIMEOUT);
+                    Some(Ok(other)) => {
+                        reads_paused_until = pacer.charge(relay_message_len(&other));
+                        if relay_control_frame_shows_liveness(&other) {
+                            peer_idle_timeout
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + RELAY_BRIDGE_IDLE_TIMEOUT);
+                        }
                     }
-                    _ => {}
+                    Some(Err(_)) => {}
                 }
             }
             data = peer2_inbox_rx.recv() => {
@@ -6850,6 +7213,7 @@ async fn prune_rate_limits(state: &AppState, now: Instant) {
         .write()
         .await
         .prune(now, CHANNEL_CREATE_WINDOW);
+    state.channel_create_wide_limits.write().await.prune(now);
     state
         .reachability_rate_limits
         .write()
@@ -6971,6 +7335,8 @@ async fn sweep_expired(state: AppState) {
         {
             let mut capabilities = state.capability_store.write().await;
             capabilities.retain(|_, entry| entry.expires_at > now);
+            *state.capability_blocks.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                capability_usage(&capabilities);
         }
         {
             let removed = state.chat_mailbox.write().await.prune_expired(now);
@@ -7085,6 +7451,8 @@ async fn main() {
         punch_rate_limits: Arc::new(RwLock::new(RateBucket::default())),
         channel_create_rate_limits: Arc::new(RwLock::new(RateBucket::default())),
         channel_create_network_rate_limits: Arc::new(RwLock::new(RateBucket::default())),
+        channel_create_wide_limits: Arc::new(RwLock::new(WideCreateLimits::default())),
+        capability_blocks: Arc::new(std::sync::Mutex::new(V6Usage::default())),
         punch_requests: Arc::new(RwLock::new(PunchStore::default())),
         relay_sessions: Arc::new(RwLock::new(HashMap::new())),
         bridged_relays: Arc::new(RwLock::new(HashMap::new())),
@@ -7152,6 +7520,7 @@ async fn main() {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         warn!("HTTP accept failed: {error}");
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
                         continue;
                     }
                 };
@@ -7236,26 +7605,7 @@ async fn main() {
                             }
                         },
                     );
-                    let io = hyper_util::rt::TokioIo::new(IdleTimeoutStream::new(
-                        stream,
-                        HTTP_IDLE_TIMEOUT,
-                    ));
-                    // This listener deliberately serves HTTP/1.1 only. A
-                    // single HTTP/2 connection can carry endless control
-                    // frames and many streams while holding one admission
-                    // permit; HTTP/1.1 lets the per-request deadline bound a
-                    // slow body and leaves upgraded WebSockets to relay-level
-                    // liveness limits.
-                    let mut builder = hyper::server::conn::http1::Builder::new();
-                    builder
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(HTTP_HEADER_TIMEOUT)
-                        .max_buf_size(32 * 1024);
-                    if let Err(error) = builder
-                        .serve_connection(io, service)
-                        .with_upgrades()
-                        .await
-                    {
+                    if let Err(error) = serve_http_connection(stream, service, HTTP_CONNECTION_LIFETIME).await {
                         debug!("HTTP connection from {peer_addr} closed: {error}");
                     }
                 });
@@ -7266,6 +7616,37 @@ async fn main() {
         info!("channels registry flushed for shutdown");
     } else {
         warn!("could not flush the channels registry at shutdown");
+    }
+}
+
+/// Serve one connection for at most `lifetime`. An upgrade ends it here: the
+/// WebSocket goes on by itself, under the relay's own limits.
+async fn serve_http_connection<S>(
+    stream: tokio::net::TcpStream,
+    service: S,
+    lifetime: Duration,
+) -> Result<(), String>
+where
+    S: hyper::service::Service<
+        hyper::Request<hyper::body::Incoming>,
+        Response = hyper::Response<axum::body::Body>,
+        Error = std::convert::Infallible,
+    >,
+{
+    let io = hyper_util::rt::TokioIo::new(IdleTimeoutStream::new(stream, HTTP_IDLE_TIMEOUT));
+    // This listener deliberately serves HTTP/1.1 only. A single HTTP/2
+    // connection can carry endless control frames and many streams while
+    // holding one admission permit; HTTP/1.1 lets the per-request deadline
+    // bound a slow body and leaves upgraded WebSockets to relay-level liveness
+    // limits.
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_TIMEOUT)
+        .max_buf_size(32 * 1024);
+    match tokio::time::timeout(lifetime, builder.serve_connection(io, service).with_upgrades()).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err(format!("still open after {}s", lifetime.as_secs())),
     }
 }
 
@@ -7311,6 +7692,8 @@ mod relay_ticket_tests {
             punch_rate_limits: Arc::new(RwLock::new(RateBucket::default())),
             channel_create_rate_limits: Arc::new(RwLock::new(RateBucket::default())),
             channel_create_network_rate_limits: Arc::new(RwLock::new(RateBucket::default())),
+            channel_create_wide_limits: Arc::new(RwLock::new(WideCreateLimits::default())),
+            capability_blocks: Arc::new(std::sync::Mutex::new(V6Usage::default())),
             punch_requests: Arc::new(RwLock::new(PunchStore::default())),
             relay_sessions: Arc::new(RwLock::new(HashMap::new())),
             bridged_relays: Arc::new(RwLock::new(HashMap::new())),
@@ -7372,6 +7755,7 @@ mod relay_ticket_tests {
             epoch: 7,
             legacy_proof: None,
             v4_proof: Some((now_unix_secs(), [0; 64])),
+            origin: None,
         };
         assert!(capability_allows_peer(
             &entry,
@@ -7412,6 +7796,7 @@ mod relay_ticket_tests {
             epoch: 7,
             legacy_proof: None,
             v4_proof: None,
+            origin: None,
         };
 
         assert!(capability_owner_allows_register(&entry, &owner, now));
@@ -8333,6 +8718,8 @@ mod relay_ticket_tests {
                 initiator_reservation: None,
                 responder_reservation: None,
                 accepted: true,
+                via_open_intro: false,
+                origin: None,
                 expires_at,
             },
         );
@@ -8366,6 +8753,8 @@ mod relay_ticket_tests {
             initiator_reservation: None,
             responder_reservation: None,
             accepted,
+            via_open_intro: false,
+            origin: None,
             expires_at: Instant::now() + Duration::from_secs(30),
         }
     }
@@ -9995,6 +10384,7 @@ mod relay_ticket_tests {
                 epoch: 7,
                 legacy_proof: None,
                 v4_proof: None,
+                origin: None,
             },
         );
         let offer = |ticket_id: String, nonce: u8| {
@@ -10223,14 +10613,21 @@ mod relay_ticket_tests {
     }
 
     #[tokio::test]
-    async fn relay_queue_enforces_byte_budget() {
+    async fn a_full_relay_queue_waits_for_room_instead_of_failing() {
         let (sender, mut receiver) = relay_queue();
         for _ in 0..(MAX_RELAY_QUEUE_BYTES / MAX_RELAY_FRAME_BYTES) {
             sender.send(vec![0u8; MAX_RELAY_FRAME_BYTES]).await.unwrap();
         }
-        assert!(sender.send(vec![1]).await.is_err());
+        let mut waiting = Some(sender.forward(vec![1]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), forwarded(&mut waiting)).await.is_err(),
+            "the byte budget holds"
+        );
         assert_eq!(receiver.recv().await.unwrap().len(), MAX_RELAY_FRAME_BYTES);
-        sender.send(vec![1]).await.unwrap();
+        assert_eq!(forwarded(&mut waiting).await, Ok(()), "and the frame goes once there is room");
+        // A queue whose reader is gone fails at once, full or not.
+        drop(receiver);
+        assert_eq!(sender.send(vec![0u8; MAX_RELAY_FRAME_BYTES]).await, Err(()));
         assert_eq!(MAX_RELAY_FRAME_BYTES, 16 * 1024);
     }
 
@@ -10657,6 +11054,7 @@ mod relay_ticket_tests {
                 epoch,
                 legacy_proof: None,
                 v4_proof: Some((now_unix_secs(), [0; 64])),
+                origin: None,
             },
         );
         let addr: SocketAddr = "8.8.8.8:40000".parse().unwrap();
@@ -11091,6 +11489,7 @@ mod relay_ticket_tests {
                     signer: hex::encode(thief_pk),
                     ts,
                     sig: hex::encode(thief.sign(&stolen).to_bytes()),
+                    new_sig: None,
                 }),
             )
             .await,
@@ -11112,6 +11511,7 @@ mod relay_ticket_tests {
                     signer: hex::encode(owner_pk),
                     ts,
                     sig: hex::encode(owner.sign(&handover).to_bytes()),
+                    new_sig: None,
                 }),
             )
             .await,
@@ -11791,6 +12191,7 @@ mod relay_ticket_tests {
                 epoch,
                 legacy_proof: None,
                 v4_proof: Some((now_unix_secs(), [0; 64])),
+                origin: None,
             },
         );
         let ts = now_unix_secs();

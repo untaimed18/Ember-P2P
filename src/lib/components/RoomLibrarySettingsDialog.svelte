@@ -26,8 +26,9 @@
   }: {
     open?: boolean;
     channelId: string;
-    /** The library was opened or closed. */
-    onchange?: (info: RoomLibraryInfo) => void;
+    /** `channelId`'s library was opened or closed. The room is named because
+     *  the answer can come after another one was selected. */
+    onchange?: (channelId: string, info: RoomLibraryInfo) => void;
   } = $props();
 
   let info = $state<RoomLibraryInfo | null>(null);
@@ -97,11 +98,13 @@
     if (saving) return;
     saving = true;
     error = null;
+    const id = channelId;
+    const changed = onchange;
     try {
-      const updated = await setRoomLibraryOpen(channelId, next);
-      if (unmounted) return;
+      const updated = await setRoomLibraryOpen(id, next);
+      changed?.(id, updated);
+      if (unmounted || id !== channelId) return;
       take(updated);
-      onchange?.(updated);
     } catch (e: unknown) {
       if (unmounted) return;
       libraryOpen = !next;
@@ -116,9 +119,10 @@
     if (isServer && !serverPath.trim()) return;
     adding = true;
     error = null;
+    const id = channelId;
     try {
-      const updated = await addRoomLibraryFolder(channelId, serverPath.trim());
-      if (unmounted || !updated) return;
+      const updated = await addRoomLibraryFolder(id, serverPath.trim());
+      if (unmounted || !updated || id !== channelId) return;
       take(updated);
       serverPath = '';
     } catch (e: unknown) {
@@ -132,9 +136,10 @@
     if (removing.includes(path)) return;
     removing = [...removing, path];
     error = null;
+    const id = channelId;
     try {
-      const updated = await removeRoomLibraryFolder(channelId, path);
-      if (!unmounted) take(updated);
+      const updated = await removeRoomLibraryFolder(id, path);
+      if (!unmounted && id === channelId) take(updated);
     } catch (e: unknown) {
       if (!unmounted) error = translateError(e, m.error_operation_failed());
     } finally {

@@ -815,6 +815,101 @@ export function patchSearchTabByRequestId(requestId: number, fn: (tab: SearchTab
   updateTabs((tabs) => updateTabByRequestId(tabs, requestId, fn));
 }
 
+/** The timer that would end each request: its cancel watchdog while the invoke
+ *  is out, then the completion fallback. Kept here rather than on the search
+ *  page: timers outlive a visit to it, and Search More reuses the request id,
+ *  so the next visit has to be able to clear what the last one armed. */
+export const searchTimeouts = new Map<number, ReturnType<typeof setTimeout>>();
+
+/** Request ids whose invoke has settled (success or error). Prevents a late
+ *  getSettings() from re-arming the cancel watchdog after the completion
+ *  fallback is already in `searchTimeouts`. */
+export const searchInvokeSettled = new Set<number>();
+
+export function clearSearchTimeoutForRequest(requestId: number) {
+  const t = searchTimeouts.get(requestId);
+  if (t) {
+    clearTimeout(t);
+    searchTimeouts.delete(requestId);
+  }
+}
+
+/** Drop a request's settled flag once nothing can re-arm a timer for it.
+ *  Both the cancel watchdog and the completion fallback live in
+ *  `searchTimeouts`, so an id with no entry left there has neither, and
+ *  `getSettings`'s own `searchTimeouts.has` guard already covers it.
+ *  Without this the set gained an entry per search. */
+export function forgetSettledRequest(requestId: number) {
+  if (!searchTimeouts.has(requestId)) searchInvokeSettled.delete(requestId);
+}
+
+// Grace period after the backend confirms a search finished (the
+// `search_files` invoke resolved) during which we still expect the
+// `search-complete` event to flip `isSearching` off. If that event is
+// ever dropped on the IPC bridge the spinner would spin forever, so this
+// fallback clears it — but only when no retry phase is still running
+// (the retry path owns the spinner until its own completion).
+// Kad-only: short grace (oneshot ≈ search end). Global/server: TCP/UDP can
+// still stream for ~90s+ after the invoke returns.
+const SEARCH_COMPLETE_GRACE_KAD_MS = 5000;
+// UDP global can run queue+90s (~590s). The page re-arms this timer on late
+// results/progress, which covers a busy stream; the 10min ceiling covers
+// a sparse tail if search-complete is dropped.
+const SEARCH_COMPLETE_GRACE_ED2K_MS = 600_000;
+
+export function armSearchCompletionFallback(requestId: number, method: SearchMethod) {
+  clearSearchTimeoutForRequest(requestId);
+  const graceMs =
+    method === 'kad' ? SEARCH_COMPLETE_GRACE_KAD_MS : SEARCH_COMPLETE_GRACE_ED2K_MS;
+  searchTimeouts.set(
+    requestId,
+    setTimeout(() => {
+      searchTimeouts.delete(requestId);
+      forgetSettledRequest(requestId);
+      patchSearchTabByRequestId(requestId, (tab) => {
+        if (!tab.isSearching) return tab;
+        return { ...tab, isSearching: false, progress: null };
+      });
+    }, graceMs),
+  );
+}
+
+/**
+ * `results` with one row per file hash, in the order listed. A size variant
+ * gives way to its file's own row: it pairs the hash with a size the file does
+ * not have. One with no such row in `results` stays, so picking only a variant
+ * still means that variant. Rows with no hash yet are all kept.
+ */
+export function oneResultPerHash(results: readonly SearchResult[]): SearchResult[] {
+  const out: SearchResult[] = [];
+  const at = new Map<string, number>();
+  for (const r of results) {
+    const hash = r.file.hash?.trim().toLowerCase();
+    if (!hash) {
+      out.push(r);
+      continue;
+    }
+    const i = at.get(hash);
+    if (i === undefined) {
+      at.set(hash, out.length);
+      out.push(r);
+    } else if (out[i].size_variant && !r.size_variant) {
+      out[i] = r;
+    }
+  }
+  return out;
+}
+
+// Mirrors the backend `is_invisible_or_bidi_control` set plus C0/C1 controls:
+// `<bdi dir="auto">` isolates direction but does not neutralize an embedded RLO.
+const DISPLAY_STRIP_RE =
+  /[\u0000-\u001F\u007F-\u009F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2028\u2029\u2060-\u2064\u2066-\u2069\uFE00-\uFE0F\uFEFF\u{E0100}-\u{E01EF}]/gu;
+
+/** Peer-supplied text without the characters that hide or reorder it. */
+export function stripDisplayControls(text: string | null | undefined): string {
+  return (text ?? '').replace(DISPLAY_STRIP_RE, '');
+}
+
 /** Merge results into the tab owning `requestId`. The only supported way to
  *  add results to a tab: it keeps the per-tab id index and the result cap in
  *  step, which a caller assembling `results` itself would not. */
@@ -1678,6 +1773,9 @@ export function cleanupSearchStore() {
   openTabsRescoreAll = false;
   continuedSearchRequests.clear();
   stoppingSearchRequests.clear();
+  for (const timer of searchTimeouts.values()) clearTimeout(timer);
+  searchTimeouts.clear();
+  searchInvokeSettled.clear();
   spamUserOverrides.clear();
   spamFilterEpoch.update((n) => n + 1);
   // Save the tabs before dropping them, and leave the emptied store unsaved.

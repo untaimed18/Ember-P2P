@@ -26,10 +26,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::network::ed2k::messages::ED2K_MAX_FILE_SIZE_BYTES;
 use crate::network::ed2k::part_tracker::{summarize_part_met, PartMetSummary, PartTracker};
+use crate::storage::database::Database;
 
 pub const PENDING_DIR: &str = "emule-import-pending";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const REPORT_FILE: &str = "emule-import-report.json";
+/// Staged downloads still to go back to eMule ([`retry_returns`]). Apart from
+/// the staging folder, so that one whose drive is gone does not hold up the
+/// next import, nor is lost with it.
+const RETURNS_FILE: &str = "emule-import-returns.json";
 const MANIFEST_VERSION: u32 = 1;
 /// Credits unused this long are left behind, as Ember's own are
 /// (`CREDIT_EXPIRY_DAYS`, eMule's 150).
@@ -197,12 +202,36 @@ pub struct StagedDownload {
     /// `<download folder>/Temp`, where the staged files wait under
     /// [`STAGED_PART_PREFIX`].
     pub temp_dir: String,
-    /// eMule's `.part` and `.part.met`. A staged file whose source is still
-    /// there is a copy of it; one whose source is gone was moved from it and
-    /// goes back there if the import is undone. Deciding by what exists, not
-    /// by what was recorded, is what makes an interrupted stage undoable.
+    /// eMule's `.part` and `.part.met`, where the download goes back to if the
+    /// import is undone ([`return_download`]).
     pub source_part: String,
     pub source_met: String,
+    /// Whether the `.part` left eMule rather than being copied. `None` until
+    /// it is placed, and for one staged by an earlier build: what is on disk
+    /// decides then, which is what makes an interrupted stage undoable.
+    #[serde(default)]
+    pub moved: Option<bool>,
+    /// Where the volumes holding `temp_dir` and eMule's folder are mounted,
+    /// for those on one of their own ([`mount_point_of`]), so that an empty
+    /// mount point is not taken for a folder whose files are gone. Kept here
+    /// because eMule's folder is not one `part_folders` knows, and a download
+    /// folder changed since is one it forgets.
+    #[serde(default)]
+    pub temp_mount: Option<PathBuf>,
+    #[serde(default)]
+    pub source_mount: Option<PathBuf>,
+    /// Which volumes those are ([`live_volume`]): another one can be mounted at
+    /// the same place, or take the same drive letter. `None` where that cannot
+    /// be told, and from an earlier build.
+    #[serde(default)]
+    pub temp_volume: Option<String>,
+    #[serde(default)]
+    pub source_volume: Option<String>,
+    /// The download is safe under another name, in eMule's folder again or in
+    /// Ember's own, so that what is still staged is to spare. Written before
+    /// any of it is deleted.
+    #[serde(default)]
+    pub settled: bool,
 }
 
 /// A folder shared the way eMule shares one: its own files, not its
@@ -564,9 +593,11 @@ pub fn scan(source_id: u32, ctx: &ScanContext) -> anyhow::Result<EmulePreview> {
         nickname: prefs.nickname.clone(),
         tcp_port: prefs.tcp_port,
         udp_port: prefs.udp_port,
+        // Offered as the download folder, which emberd takes from its config.
         incoming_dir: prefs
             .incoming_dir
             .as_ref()
+            .filter(|_| ctx.bounds.is_none())
             .map(|p| crate::commands::share_browser::display_fs_path(p)),
         max_upload: prefs.max_upload,
         max_download: prefs.max_download,
@@ -806,8 +837,9 @@ fn pending_dir(data_dir: &Path) -> PathBuf {
 }
 
 pub fn read_manifest(data_dir: &Path) -> Option<Manifest> {
-    let bytes = std::fs::read(pending_dir(data_dir).join(MANIFEST_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let path = pending_dir(data_dir).join(MANIFEST_FILE);
+    crate::security::recover_interrupted_replace(&path);
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 pub(crate) fn staged_part(download: &StagedDownload) -> PathBuf {
@@ -818,31 +850,439 @@ pub(crate) fn staged_met(download: &StagedDownload) -> PathBuf {
     Path::new(&download.temp_dir).join(format!("{STAGED_PART_PREFIX}{}.part.met", download.id))
 }
 
-/// Hand a staged download back: to eMule's folder when it was moved from
-/// there, or deleted when it is a copy and eMule kept its own.
-fn return_download(download: &StagedDownload) -> std::io::Result<()> {
-    let pairs = [
-        (staged_part(download), PathBuf::from(&download.source_part)),
-        (staged_met(download), PathBuf::from(&download.source_met)),
-    ];
-    for (staged, source) in pairs {
-        let _ = std::fs::remove_file(copying_path(&staged));
-        if !staged.exists() {
-            continue;
+/// Hand a staged download back to eMule's folder, or delete it when eMule
+/// still has the same download itself.
+///
+/// eMule reuses the number of a download that left, so the names it had can
+/// belong to another one by now. It then goes back beside it, both files under
+/// the next free number: eMule loads every `.part.met` in its folder. Nothing
+/// is ever overwritten, and on an error what was not returned is still staged.
+///
+/// Both volumes have to be the ones it was staged on and from before anything
+/// is written, deleted, or taken for returned. A folder of eMule's that was
+/// deleted is made again, on a volume known to be the right one.
+///
+/// `settled` records that the download is back, before the staged files go: a
+/// try cut short after that has only those left to delete.
+fn return_download(
+    download: &StagedDownload,
+    data_dir: &Path,
+    settled: &mut dyn FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (part, met) = (staged_part(download), staged_met(download));
+    let confirmed = staging_there(download, data_dir)?;
+    for staged in [&part, &met] {
+        remove_if_there(&copying_path(staged))?;
+    }
+    if !download.settled && is_there(&Path::new(&download.temp_dir).join(format!("{}.part", download.id)))? {
+        return Err(std::io::Error::other(
+            "it is among Ember's own downloads, and is seen to when Ember restarts",
+        ));
+    }
+    if !is_there(&part)? && !is_there(&met)? {
+        // Returned by a try that was cut short, or deleted by the user.
+        if confirmed || download.settled || emule_kept_it(download, data_dir) {
+            return Ok(());
         }
-        if !source.exists() {
-            move_or_copy(&staged, &source, &mut |_| {})?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("its files are not in {}, which may be on another drive", download.temp_dir),
+        ));
+    }
+    if !download.settled {
+        let dir = Path::new(&download.source_part).parent().unwrap_or(Path::new(""));
+        if !source_there(download, data_dir)? && !is_there(dir)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is gone, and its drive cannot be told from another one", dir.display()),
+            ));
         }
-        let _ = std::fs::remove_file(&staged);
+        if !emule_has_it(download, &part, &met) {
+            std::fs::create_dir_all(dir)?;
+            put_back(download, dir, &part, &met)?;
+        }
+        settled()?;
+    }
+    clear_staged(download)
+}
+
+/// Place the staged files in eMule's folder `dir`, or see that an earlier try
+/// did.
+fn put_back(download: &StagedDownload, dir: &Path, part: &Path, met: &Path) -> std::io::Result<()> {
+    let (has_part, has_met) = (is_there(part)?, is_there(met)?);
+    let ours = our_mets(dir, download)?;
+    // Told from another download of the same file by its whole contents.
+    let same_met = |placed: &Path| !has_met || same_contents(met, placed);
+    if has_part && ours.iter().any(|(to_part, to_met)| same_met(to_met) && same_contents(part, to_part)) {
+        return Ok(());
+    }
+    let half = ours
+        .into_iter()
+        .find(|(to_part, to_met)| has_part && is_there(to_part).is_ok_and(|there| !there) && same_met(to_met));
+    let (to_part, to_met) = match half {
+        Some(names) => names,
+        None => new_names(download, dir, has_part, has_met.then_some(met))?,
+    };
+    // The `.part.met` first: should this stop in between, the next try finds
+    // it by its hash and puts the `.part` beside it.
+    let place_met = has_met && !same_contents(met, &to_met);
+    if place_met {
+        move_new(met, &to_met)?;
+    }
+    if has_part {
+        if let Err(e) = move_new(part, &to_part) {
+            if place_met {
+                if !is_there(met).unwrap_or(true) {
+                    let _ = move_new(&to_met, met);
+                } else if same_contents(met, &to_met) {
+                    let _ = std::fs::remove_file(&to_met);
+                }
+            }
+            return Err(e);
+        }
+    }
+    // What a copy cut short left at this number, which is this download's now.
+    // Only Ember names files so.
+    for placed in [&to_part, &to_met] {
+        let _ = std::fs::remove_file(copying_path(placed));
+    }
+    if to_part != Path::new(&download.source_part) {
+        tracing::info!("eMule import: {} went back to {}", download.file_name, to_part.display());
     }
     Ok(())
 }
 
-/// Where [`move_or_copy`] writes a copy until it is complete.
+/// Delete the staged files of a download that is safe elsewhere. One that
+/// cannot be deleted is an error, so that it is tried again.
+fn clear_staged(download: &StagedDownload) -> std::io::Result<()> {
+    remove_if_there(&staged_part(download))?;
+    remove_if_there(&staged_met(download))
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Whether there is a file at `path`. Unlike `exists`, one that cannot be asked
+/// about is an error rather than missing.
+fn is_there(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`volume_there`] for the folder the download is staged in.
+fn staging_there(download: &StagedDownload, data_dir: &Path) -> std::io::Result<bool> {
+    let temp = Path::new(&download.temp_dir);
+    volume_there(
+        temp,
+        temp.parent().unwrap_or(temp),
+        download.temp_volume.as_deref(),
+        download.temp_mount.as_deref(),
+        data_dir,
+    )
+}
+
+/// [`volume_there`] for eMule's folder.
+fn source_there(download: &StagedDownload, data_dir: &Path) -> std::io::Result<bool> {
+    let dir = Path::new(&download.source_part).parent().unwrap_or(Path::new(""));
+    volume_there(dir, dir, download.source_volume.as_deref(), download.source_mount.as_deref(), data_dir)
+}
+
+/// An error while `folder` is not on the volume it was on when the download was
+/// staged: `volume`, and `mount` where that was mounted, if on one of its own.
+///
+/// Whether that is certain. Without a recorded volume all that can be asked is
+/// whether some volume is there, by `reach`, the folder `part_folders` knows.
+/// Nor is it certain of a network share, whose name stays when the disk behind
+/// it is changed.
+fn volume_there(
+    folder: &Path,
+    reach: &Path,
+    volume: Option<&str>,
+    mount: Option<&Path>,
+    data_dir: &Path,
+) -> std::io::Result<bool> {
+    let there = match volume {
+        Some(volume) => live_volume(folder, data_dir).as_deref() == Some(volume),
+        None => {
+            mount.is_none_or(|mount| is_mount_point(mount, &device_of))
+                && crate::storage::part_folders::folder_reachable(reach)
+        }
+    };
+    if !there {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("the drive holding {} is not connected", folder.display()),
+        ));
+    }
+    Ok(volume.is_some_and(|volume| !volume.starts_with(SHARE_VOLUME)))
+}
+
+/// What [`live_volume`] starts a network share's name with.
+const SHARE_VOLUME: &str = "share:";
+
+/// The volume `folder` is on, or was before it was deleted: that of its nearest
+/// ancestor still there. `None` when that cannot be told.
+fn live_volume(folder: &Path, data_dir: &Path) -> Option<String> {
+    #[cfg(test)]
+    if let Some(simulated) = simulated_volume(folder) {
+        return simulated;
+    }
+    for path in folder.ancestors() {
+        match std::fs::metadata(path) {
+            Ok(_) => return volume_id(path, data_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// The serial a volume was formatted with, which NTFS, FAT and exFAT all have.
+/// A network share goes by its name instead: the serial it reports is the
+/// server's to make up. A file system without one reports 0, which names
+/// nothing.
+#[cfg(windows)]
+fn volume_id(path: &Path, _data_dir: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Some(Component::Prefix(prefix)) = real.components().next() {
+        if let Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) = prefix.kind() {
+            let name = format!("{}/{}", server.to_string_lossy(), share.to_string_lossy());
+            return Some(format!("{SHARE_VOLUME}{}", name.to_lowercase()));
+        }
+    }
+    let serial = crate::security::filesystem::volume_serial(&real).ok()?;
+    (serial != 0).then(|| format!("serial:{serial:08x}"))
+}
+
+/// The UUID on the file system, where Linux tells it. The device number is not
+/// kept, being another one after a remount, but one shared with Ember's own
+/// data says that the folder is on the volume that has it. `None` for the rest:
+/// network mounts, and other volumes on macOS or in a container.
+#[cfg(unix)]
+fn volume_id(path: &Path, data_dir: &Path) -> Option<String> {
+    let real = path.canonicalize().ok()?;
+    if let Some(volume) = crate::security::volume::volume_of(&real) {
+        return Some(format!("fs:{}", volume.id));
+    }
+    (device_of(&real)? == device_of(data_dir)?).then(|| "data".to_string())
+}
+
+/// Volumes tests put in place of the real ones, by the folder they hold.
+#[cfg(test)]
+fn simulated_volumes() -> &'static std::sync::Mutex<Vec<(PathBuf, Option<String>)>> {
+    static VOLUMES: std::sync::Mutex<Vec<(PathBuf, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+    &VOLUMES
+}
+
+#[cfg(test)]
+fn simulated_volume(folder: &Path) -> Option<Option<String>> {
+    let volumes = simulated_volumes().lock().unwrap_or_else(|e| e.into_inner());
+    volumes.iter().find(|(root, _)| folder.starts_with(root)).map(|(_, volume)| volume.clone())
+}
+
+/// Make everything under `root` read as on `volume`, or on none that answers.
+#[cfg(test)]
+fn simulate_volume(root: &Path, volume: Option<&str>) {
+    end_simulation(root);
+    let mut volumes = simulated_volumes().lock().unwrap_or_else(|e| e.into_inner());
+    volumes.push((root.to_path_buf(), volume.map(str::to_string)));
+}
+
+#[cfg(test)]
+fn end_simulation(root: &Path) {
+    simulated_volumes().lock().unwrap_or_else(|e| e.into_inner()).retain(|(known, _)| known != root);
+}
+
+/// The device `path` is on. `None` when it cannot be asked, and on Windows,
+/// where the drive or share root says whether a volume is there.
+fn device_of(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|meta| meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Where the volume holding `folder` is mounted: its outermost ancestor on the
+/// same device. `None` when that is the root's own, or cannot be told.
+fn mount_point_of(folder: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> Option<PathBuf> {
+    let on = device(folder)?;
+    let mut mount = folder;
+    for ancestor in folder.ancestors().skip(1) {
+        if device(ancestor)? != on {
+            return Some(mount.to_path_buf());
+        }
+        mount = ancestor;
+    }
+    None
+}
+
+/// Whether a volume is mounted at `mount`: it is on another device than the
+/// folder it is in.
+fn is_mount_point(mount: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> bool {
+    match (device(mount), mount.parent().and_then(device)) {
+        (Some(there), Some(above)) => there != above,
+        _ => false,
+    }
+}
+
+/// [`mount_point_of`] for a folder as the user or eMule names it.
+fn mount_of(folder: &Path) -> Option<PathBuf> {
+    mount_point_of(&folder.canonicalize().ok()?, &device_of)
+}
+
+/// Whether eMule has this very download under the names it was staged from, so
+/// the staged files are not needed: they were copied from it, or hold exactly
+/// what it does.
+fn emule_has_it(download: &StagedDownload, part: &Path, met: &Path) -> bool {
+    let source_part = Path::new(&download.source_part);
+    let source_met = Path::new(&download.source_met);
+    let named = is_met_of(source_met, download) || is_met_of(&met_beside(source_part), download);
+    source_part.exists()
+        && named
+        && (download.moved == Some(false)
+            || ((!part.exists() || same_contents(part, source_part))
+                && (!met.exists() || same_contents(met, source_met))))
+}
+
+/// Whether eMule has a download of the same file at least as far along as the
+/// staged one was. Its files being gone is then no loss, wherever they went.
+fn emule_kept_it(download: &StagedDownload, data_dir: &Path) -> bool {
+    let Some(dir) = Path::new(&download.source_part).parent() else {
+        return false;
+    };
+    let Some(hash) = hex::decode(&download.file_hash).ok().and_then(|hash| <[u8; 16]>::try_from(hash).ok()) else {
+        return false;
+    };
+    source_there(download, data_dir).is_ok()
+        && our_mets(dir, download).is_ok_and(|ours| {
+            ours.iter().any(|(part, _)| {
+                part.is_file()
+                    && PartTracker::new_with_identity(download.file_size, part, hash).completed_bytes()
+                        >= download.completed
+            })
+        })
+}
+
+/// The names a staged download goes back under when none of it is in eMule's
+/// folder yet: its own, or the next free number. `met` is its staged
+/// `.part.met`, if there.
+fn new_names(
+    download: &StagedDownload,
+    dir: &Path,
+    has_part: bool,
+    met: Option<&Path>,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let home = (PathBuf::from(&download.source_part), PathBuf::from(&download.source_met));
+    if !has_part {
+        // Its `.part` went back without it; not when that name has a
+        // `.part.met` already, which is then another download's.
+        let taken = home.1.exists() || (home.0.exists() && met_beside(&home.0).exists());
+        return if taken { free_names(dir) } else { Ok(home) };
+    }
+    let met_fits = !home.1.exists()
+        || match met {
+            Some(met) => same_contents(met, &home.1),
+            None => is_met_of(&home.1, download),
+        };
+    if !home.0.exists() && met_fits { Ok(home) } else { free_names(dir) }
+}
+
+/// Every `.part.met` in `dir` for this download's file, with the name of its
+/// `.part`, which may not be there.
+fn our_mets(dir: &Path, download: &StagedDownload) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut ours = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = strip_suffix_ignore_case(&name, ".part.met") else {
+            continue;
+        };
+        if is_met_of(&entry.path(), download) {
+            ours.push((dir.join(format!("{stem}.part")), entry.path()));
+        }
+    }
+    Ok(ours)
+}
+
+/// The first number eMule would give a new download in `dir` (`001.part`, …)
+/// with none of its files there.
+fn free_names(dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    const MAX_NUMBER: u32 = 99_999;
+    std::fs::metadata(dir)?;
+    (1..=MAX_NUMBER)
+        .map(|n| dir.join(format!("{n:03}.part")))
+        .find(|part| {
+            let met = met_beside(part);
+            !part.exists() && !met.exists() && !with_suffix(&met, ".bak").exists()
+        })
+        .map(|part| {
+            let met = met_beside(&part);
+            (part, met)
+        })
+        .ok_or_else(|| std::io::Error::other(format!("no free download number in {}", dir.display())))
+}
+
+/// Whether `met` is a `.part.met` for this download's file.
+fn is_met_of(met: &Path, download: &StagedDownload) -> bool {
+    std::fs::read(met)
+        .ok()
+        .and_then(|bytes| summarize_part_met(&bytes).ok())
+        .is_some_and(|summary| hex::encode(summary.file_hash).eq_ignore_ascii_case(&download.file_hash))
+}
+
+/// Whether both files are there and hold the same bytes. One that cannot be
+/// read counts as different, which keeps both.
+fn same_contents(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let compare = || -> std::io::Result<bool> {
+        let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+        let mut left = a.metadata()?.len();
+        if left != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut from_a, mut from_b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        while left > 0 {
+            let n = left.min(1 << 20) as usize;
+            a.read_exact(&mut from_a[..n])?;
+            b.read_exact(&mut from_b[..n])?;
+            if from_a[..n] != from_b[..n] {
+                return Ok(false);
+            }
+            left -= n as u64;
+        }
+        Ok(true)
+    };
+    compare().unwrap_or(false)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// The `.part.met` of a `.part`.
+fn met_beside(part: &Path) -> PathBuf {
+    with_suffix(part, ".met")
+}
+
+/// Where [`copy_file`] writes a copy until it is complete.
 fn copying_path(to: &Path) -> PathBuf {
-    let mut name = to.file_name().unwrap_or_default().to_os_string();
-    name.push(".copying");
-    to.with_file_name(name)
+    with_suffix(to, ".copying")
 }
 
 /// Move a file, or copy it when it is on another volume. Returns whether it
@@ -852,6 +1292,31 @@ fn move_or_copy(from: &Path, to: &Path, progress: &mut dyn FnMut(u64)) -> std::i
     if std::fs::rename(from, to).is_ok() {
         return Ok(true);
     }
+    copy_file(from, to, true, progress).map(|()| false)
+}
+
+/// [`move_or_copy`] to a name nothing has: one taken meanwhile is an error,
+/// and both files stay as they are.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(name_taken(to));
+    }
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_file(from, to, false, &mut |_| {})
+}
+
+fn name_taken(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{} is already there", path.display()),
+    )
+}
+
+/// Copy a file, which lands under its real name only once complete. Without
+/// `replace`, a file that took the name while this copied is left alone.
+fn copy_file(from: &Path, to: &Path, replace: bool, progress: &mut dyn FnMut(u64)) -> std::io::Result<()> {
     let tmp = copying_path(to);
     let copied = (|| {
         let mut reader = std::fs::File::open(from)?;
@@ -867,12 +1332,15 @@ fn move_or_copy(from: &Path, to: &Path, progress: &mut dyn FnMut(u64)) -> std::i
         }
         writer.sync_all()?;
         drop(writer);
+        if !replace && to.exists() {
+            return Err(name_taken(to));
+        }
         std::fs::rename(&tmp, to)
     })();
     if copied.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    copied.map(|()| false)
+    copied
 }
 
 /// Convert the selected parts of the last scan into `emule-import-pending/`
@@ -886,6 +1354,7 @@ pub fn stage(
     selection: &EmuleImportSelection,
     progress: &mut dyn FnMut(StageProgress),
 ) -> anyhow::Result<StageSummary> {
+    let _one_at_a_time = working();
     let scan = {
         let mut slot = last_scan().lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
@@ -953,12 +1422,10 @@ fn stage_scan(
             }
         }
     }
-    set_aside_unreadable(data_dir);
-    if read_manifest(data_dir).is_some() {
-        discard(data_dir)?;
-    }
+    // Downloads of an earlier import that cannot go back yet are recorded
+    // apart, and do not hold this one up.
+    discard_now(data_dir, None)?;
     let pending = pending_dir(data_dir);
-    let _ = std::fs::remove_dir_all(&pending);
     std::fs::create_dir_all(&pending)?;
 
     let mut manifest = Manifest {
@@ -1126,6 +1593,12 @@ fn stage_scan(
                 temp_dir: temp_dir.to_string_lossy().into_owned(),
                 source_part: download.part.to_string_lossy().into_owned(),
                 source_met: download.met.to_string_lossy().into_owned(),
+                moved: None,
+                temp_mount: mount_of(&temp_dir),
+                source_mount: download.part.parent().and_then(mount_of),
+                temp_volume: live_volume(&temp_dir, data_dir),
+                source_volume: download.part.parent().and_then(|dir| live_volume(dir, data_dir)),
+                settled: false,
             };
             // On disk before anything moves: if Ember dies mid-copy, the next
             // stage or launch finds this download and can hand it back.
@@ -1139,8 +1612,14 @@ fn stage_scan(
                         total,
                     })
                 })?;
-                let met_moved = move_or_copy(&download.met, &staged_met(&record), &mut |_| {})?;
-                if moved && !met_moved {
+                if let Some(placed) = manifest.downloads.last_mut() {
+                    placed.moved = Some(moved);
+                }
+                write_manifest(&pending, &manifest)?;
+                if !moved {
+                    // eMule keeps the part, so it keeps the `.part.met` too.
+                    copy_file(&download.met, &staged_met(&record), true, &mut |_| {})?;
+                } else if !move_or_copy(&download.met, &staged_met(&record), &mut |_| {})? {
                     // The part left eMule, so its `.part.met` goes with it.
                     let _ = std::fs::remove_file(&download.met);
                 }
@@ -1149,7 +1628,7 @@ fn stage_scan(
             match placed {
                 Ok(moved) => summary.copied_downloads += usize::from(!moved),
                 Err(e) => {
-                    if let Err(undo) = discard(data_dir) {
+                    if let Err(undo) = discard_now(data_dir, None) {
                         tracing::warn!("eMule import: could not undo the staged downloads: {undo}");
                     }
                     anyhow::bail!("could not place {}: {e}", download.summary.file_name);
@@ -1161,7 +1640,7 @@ fn stage_scan(
 
     manifest.complete = true;
     if let Err(e) = write_manifest(&pending, &manifest) {
-        if let Err(undo) = discard(data_dir) {
+        if let Err(undo) = discard_now(data_dir, None) {
             tracing::warn!("eMule import: could not undo the staged downloads: {undo}");
         }
         return Err(e.into());
@@ -1213,17 +1692,162 @@ pub fn selected_drive_roots(selection: &EmuleImportSelection) -> Vec<(usize, Pat
 }
 
 /// Undo a staged import that has not been applied: put moved downloads back,
-/// delete copied ones, and remove the staging folder.
+/// delete copied ones, and remove the staging folder. Downloads that cannot go
+/// back yet, of this import or an earlier one, are tried again by the next
+/// call and at each launch; [`waiting_returns`] lists them.
 pub fn discard(data_dir: &Path) -> anyhow::Result<()> {
+    let _one_at_a_time = working();
+    discard_now(data_dir, None).map(drop)
+}
+
+/// Held while files are staged or returned, so that no two calls work from the
+/// same record.
+fn working() -> std::sync::MutexGuard<'static, ()> {
+    static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WORKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`discard`], with how many downloads still wait to go back.
+///
+/// They are recorded as waiting before the manifest that lists them goes, and
+/// only then returned. Cut short in between they are in both, which the next
+/// launch takes for what it is ([`apply::apply_pending`]).
+fn discard_now(data_dir: &Path, db: Option<&Database>) -> anyhow::Result<usize> {
+    set_aside_unreadable(data_dir);
     if let Some(manifest) = read_manifest(data_dir) {
-        for download in &manifest.downloads {
-            return_download(download)?;
+        add_returns(data_dir, manifest.downloads)?;
+    } else if is_there(&pending_dir(data_dir).join(MANIFEST_FILE))? {
+        anyhow::bail!("a staged import this build cannot read could not be set aside");
+    }
+    remove_pending(data_dir)?;
+    retry_returns(data_dir, db)
+}
+
+/// Remove the staging folder, its manifest first: without that, what is left of
+/// the folder is nothing to apply.
+fn remove_pending(data_dir: &Path) -> std::io::Result<()> {
+    let pending = pending_dir(data_dir);
+    remove_if_there(&pending.join(MANIFEST_FILE))?;
+    match std::fs::remove_dir_all(&pending) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Returns {
+    downloads: Vec<StagedDownload>,
+}
+
+/// The downloads still to go back to eMule. A record that does not parse is
+/// kept under a new name, as a manifest is ([`set_aside_unreadable`]).
+fn read_returns(data_dir: &Path) -> std::io::Result<Vec<StagedDownload>> {
+    let path = data_dir.join(RETURNS_FILE);
+    crate::security::recover_interrupted_replace(&path);
+    let bytes = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read?,
+    };
+    match serde_json::from_slice::<Returns>(&bytes) {
+        Ok(returns) => Ok(returns.downloads),
+        Err(e) => {
+            let aside = data_dir.join(format!("{RETURNS_FILE}-unreadable-{}", uuid::Uuid::new_v4()));
+            std::fs::rename(&path, &aside)?;
+            tracing::warn!("eMule import: set aside an unreadable list of returns, at {}: {e}", aside.display());
+            Ok(Vec::new())
         }
     }
-    match std::fs::remove_dir_all(pending_dir(data_dir)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+}
+
+fn write_returns(data_dir: &Path, downloads: &[StagedDownload]) -> std::io::Result<()> {
+    let path = data_dir.join(RETURNS_FILE);
+    if downloads.is_empty() {
+        return remove_if_there(&path);
     }
+    let returns = Returns { downloads: downloads.to_vec() };
+    let bytes = serde_json::to_vec_pretty(&returns).map_err(std::io::Error::other)?;
+    crate::security::atomic_write(&path, &bytes, true)
+}
+
+/// Record `downloads` as waiting to go back, beside those that already are.
+fn add_returns(data_dir: &Path, downloads: Vec<StagedDownload>) -> std::io::Result<()> {
+    if downloads.is_empty() {
+        return Ok(());
+    }
+    let mut waiting = read_returns(data_dir)?;
+    for mut download in downloads {
+        match waiting.iter_mut().find(|known| known.id == download.id) {
+            Some(known) => {
+                download.settled |= known.settled;
+                *known = download;
+            }
+            None => waiting.push(download),
+        }
+    }
+    write_returns(data_dir, &waiting)
+}
+
+/// Hand back every download waiting to go, and return how many still are. `db`,
+/// at launch, also lets one that had already reached Ember's own downloads be
+/// finished there.
+fn retry_returns(data_dir: &Path, db: Option<&Database>) -> anyhow::Result<usize> {
+    let mut waiting = read_returns(data_dir)?;
+    let mut at = 0;
+    while at < waiting.len() {
+        let download = waiting[at].clone();
+        let placed = match db {
+            Some(db) => apply::finish_placed(db, &download, data_dir),
+            None => Ok(false),
+        };
+        let returned = match placed {
+            Ok(true) => Ok(()),
+            Ok(false) => return_download(&download, data_dir, &mut || {
+                waiting[at].settled = true;
+                write_returns(data_dir, &waiting)
+            })
+            .map_err(anyhow::Error::from),
+            Err(e) => Err(e),
+        };
+        match returned {
+            Ok(()) => {
+                waiting.remove(at);
+                write_returns(data_dir, &waiting)?;
+            }
+            Err(e) => {
+                tracing::warn!("eMule import: {} still has to go back: {e:#}", download.file_name);
+                at += 1;
+            }
+        }
+    }
+    Ok(waiting.iter().filter(|download| !download.settled).count())
+}
+
+/// A download that could not go back to eMule yet, for the user to see which
+/// drive it needs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitingReturn {
+    pub file_name: String,
+    pub staged_in: String,
+    pub returns_to: String,
+}
+
+/// Every [`WaitingReturn`]. Only reads, and leaves an unreadable record to
+/// [`read_returns`].
+fn waiting_returns(data_dir: &Path) -> Vec<WaitingReturn> {
+    let shown = |path: &Path| crate::commands::share_browser::display_fs_path(path);
+    std::fs::read(data_dir.join(RETURNS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Returns>(&bytes).ok())
+        .unwrap_or_default()
+        .downloads
+        .iter()
+        .filter(|download| !download.settled)
+        .map(|download| WaitingReturn {
+            file_name: download.file_name.clone(),
+            staged_in: shown(Path::new(&download.temp_dir)),
+            returns_to: shown(Path::new(&download.source_part).parent().unwrap_or(Path::new(""))),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1274,6 +1898,422 @@ mod tests {
         buf.extend_from_slice(&[0x0B, 1, 0, 0x02]);
         buf.extend_from_slice(&size.to_le_bytes());
         buf
+    }
+
+    /// A staged download in a scratch folder: `emule` is eMule's temp folder,
+    /// and the download came from `001.part` there.
+    struct Staged {
+        root: PathBuf,
+        emule: PathBuf,
+        download: StagedDownload,
+    }
+
+    const OURS: [u8; 16] = [0xA1; 16];
+    const OTHER: [u8; 16] = [0xB2; 16];
+
+    impl Staged {
+        fn new(moved: Option<bool>) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ember-emule-return-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let (emule, temp) = (root.join("emule"), root.join("ember"));
+            std::fs::create_dir_all(&emule).unwrap();
+            std::fs::create_dir_all(&temp).unwrap();
+            let download = StagedDownload {
+                id: "id".into(),
+                file_hash: hex::encode(OURS),
+                file_name: "ours.bin".into(),
+                file_size: 100,
+                completed: 0,
+                paused: false,
+                temp_dir: temp.to_string_lossy().into_owned(),
+                source_part: emule.join("001.part").to_string_lossy().into_owned(),
+                source_met: emule.join("001.part.met").to_string_lossy().into_owned(),
+                moved,
+                temp_mount: None,
+                source_mount: None,
+                temp_volume: Some("test".into()),
+                source_volume: Some("test".into()),
+                settled: false,
+            };
+            simulate_volume(&root, Some("test"));
+            std::fs::write(staged_part(&download), b"our data").unwrap();
+            std::fs::write(staged_met(&download), part_met(OURS, "ours.bin", 100)).unwrap();
+            Self { root, emule, download }
+        }
+
+        fn give_back(&self) -> std::io::Result<()> {
+            return_download(&self.download, &self.root, &mut || Ok(()))
+        }
+
+        /// Forget which volumes it was staged on and from, as for one staged
+        /// by an earlier build.
+        fn forget_volumes(&mut self) {
+            self.download.temp_volume = None;
+            self.download.source_volume = None;
+        }
+
+        fn all_staged(&self) -> bool {
+            staged_part(&self.download).exists() && staged_met(&self.download).exists()
+        }
+
+        /// A download of eMule's own under `number`.
+        fn emule_has(&self, number: &str, hash: [u8; 16], data: &[u8]) {
+            std::fs::write(self.emule.join(format!("{number}.part")), data).unwrap();
+            std::fs::write(self.emule.join(format!("{number}.part.met")), part_met(hash, "e.bin", 100)).unwrap();
+        }
+
+        fn data(&self, number: &str) -> Option<Vec<u8>> {
+            std::fs::read(self.emule.join(format!("{number}.part"))).ok()
+        }
+
+        fn hash(&self, number: &str) -> Option<[u8; 16]> {
+            let bytes = std::fs::read(self.emule.join(format!("{number}.part.met"))).ok()?;
+            Some(summarize_part_met(&bytes).unwrap().file_hash)
+        }
+
+        fn nothing_staged(&self) -> bool {
+            !staged_part(&self.download).exists() && !staged_met(&self.download).exists()
+        }
+
+        fn files(&self) -> usize {
+            std::fs::read_dir(&self.emule).unwrap().count()
+        }
+    }
+
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            end_simulation(&self.root);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_moved_download_goes_back_under_its_own_name_while_that_is_free() {
+        for moved in [Some(true), None] {
+            let s = Staged::new(moved);
+            s.give_back().unwrap();
+            assert_eq!(s.data("001").as_deref(), Some(&b"our data"[..]));
+            assert_eq!(s.hash("001"), Some(OURS));
+            assert!(s.nothing_staged());
+        }
+    }
+
+    /// eMule gave `001` to another download, or to the same file added again:
+    /// either way the staged data exists nowhere else.
+    #[test]
+    fn a_moved_download_whose_name_was_reused_goes_back_under_a_free_number() {
+        for (moved, reused_by) in [(Some(true), OTHER), (Some(true), OURS), (None, OTHER), (None, OURS)] {
+            let s = Staged::new(moved);
+            s.emule_has("001", reused_by, b"theirs");
+            // Half a pair holds its number too.
+            std::fs::write(s.emule.join("002.part.met"), b"x").unwrap();
+            std::fs::write(s.emule.join("003.part.met.bak"), b"x").unwrap();
+            s.give_back().unwrap();
+            assert_eq!(s.data("001").as_deref(), Some(&b"theirs"[..]));
+            assert_eq!(s.hash("001"), Some(reused_by));
+            assert_eq!(s.data("004").as_deref(), Some(&b"our data"[..]));
+            assert_eq!(s.hash("004"), Some(OURS));
+            assert!(s.nothing_staged());
+        }
+    }
+
+    #[test]
+    fn a_copy_is_deleted_only_while_emule_still_has_the_download() {
+        let s = Staged::new(Some(false));
+        s.emule_has("001", OURS, b"our data, and more since");
+        s.give_back().unwrap();
+        assert!(s.nothing_staged());
+        assert_eq!(s.files(), 2, "eMule kept its own");
+
+        let s = Staged::new(Some(false));
+        s.emule_has("001", OTHER, b"theirs");
+        s.give_back().unwrap();
+        assert_eq!(s.data("001").as_deref(), Some(&b"theirs"[..]));
+        assert_eq!(s.data("002").as_deref(), Some(&b"our data"[..]));
+        assert_eq!(s.hash("002"), Some(OURS));
+    }
+
+    /// Nothing recorded whether it was moved: an identical source is proof
+    /// enough that the staged files are spare.
+    #[test]
+    fn an_interrupted_copy_identical_to_its_source_is_deleted() {
+        let s = Staged::new(None);
+        std::fs::copy(staged_part(&s.download), &s.download.source_part).unwrap();
+        std::fs::copy(staged_met(&s.download), &s.download.source_met).unwrap();
+        s.give_back().unwrap();
+        assert!(s.nothing_staged());
+        assert_eq!(s.files(), 2);
+    }
+
+    #[test]
+    fn halves_of_a_download_are_put_back_together() {
+        // Staging stopped with the `.part.met` still in eMule's folder.
+        let s = Staged::new(None);
+        std::fs::rename(staged_met(&s.download), &s.download.source_met).unwrap();
+        s.give_back().unwrap();
+        assert_eq!(s.data("001").as_deref(), Some(&b"our data"[..]));
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+
+        // An earlier return stopped after placing it under a free number.
+        let s = Staged::new(Some(true));
+        s.emule_has("001", OTHER, b"theirs");
+        std::fs::rename(staged_met(&s.download), s.emule.join("002.part.met")).unwrap();
+        s.give_back().unwrap();
+        assert_eq!(s.data("002").as_deref(), Some(&b"our data"[..]));
+        assert_eq!((s.hash("002"), s.files()), (Some(OURS), 4));
+
+        // The `.part` went back alone, as earlier builds returned it first.
+        let s = Staged::new(None);
+        std::fs::rename(staged_part(&s.download), &s.download.source_part).unwrap();
+        s.give_back().unwrap();
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+        assert!(s.nothing_staged());
+    }
+
+    /// eMule's folder is gone. On the volume it was on it was deleted, and is
+    /// made again; with another one there, or none, the download waits.
+    #[test]
+    fn a_download_goes_back_only_to_the_volume_it_came_from() {
+        let s = Staged::new(Some(true));
+        std::fs::remove_dir_all(&s.emule).unwrap();
+        for volume in [None, Some("another")] {
+            simulate_volume(&s.root, volume);
+            assert!(s.give_back().is_err());
+            assert!(!s.emule.exists(), "nothing is made on the wrong volume");
+            assert!(s.all_staged());
+        }
+
+        simulate_volume(&s.root, Some("test"));
+        s.give_back().unwrap();
+        assert_eq!(s.data("001").as_deref(), Some(&b"our data"[..]));
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+        assert!(s.nothing_staged());
+    }
+
+    /// The staged files are nowhere to be seen: with another drive in place of
+    /// theirs they are still to be returned, on their own they are gone.
+    #[test]
+    fn missing_staged_files_are_taken_for_returned_only_on_their_own_volume() {
+        let s = Staged::new(Some(true));
+        let temp = PathBuf::from(&s.download.temp_dir);
+        let away = s.root.join("away");
+        std::fs::rename(&temp, &away).unwrap();
+        // The other drive can have the same folders on it.
+        std::fs::create_dir_all(&temp).unwrap();
+        for volume in [None, Some("another")] {
+            simulate_volume(&s.root, volume);
+            assert!(s.give_back().is_err());
+        }
+        simulate_volume(&s.root, Some("test"));
+        assert!(s.give_back().is_ok());
+
+        std::fs::remove_dir(&temp).unwrap();
+        std::fs::rename(&away, &temp).unwrap();
+        s.give_back().unwrap();
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+    }
+
+    /// Staged by an earlier build, or where a volume has no name: an ordinary
+    /// return works, and nothing is concluded from files that are not there.
+    #[test]
+    fn without_a_known_volume_missing_files_keep_waiting() {
+        let mut s = Staged::new(Some(true));
+        s.forget_volumes();
+        s.give_back().unwrap();
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+        assert!(s.give_back().is_ok(), "eMule has it, as far along as it was");
+
+        s.download.completed = 101;
+        assert!(s.give_back().is_err(), "a download of the same file that is behind is no proof");
+        s.download.settled = true;
+        assert!(s.give_back().is_ok(), "recorded as returned");
+        s.download.settled = false;
+        s.download.completed = 0;
+        std::fs::remove_dir_all(&s.emule).unwrap();
+        std::fs::create_dir_all(&s.emule).unwrap();
+        assert!(s.give_back().is_err());
+
+        let mut s = Staged::new(Some(true));
+        s.forget_volumes();
+        std::fs::remove_dir_all(&s.emule).unwrap();
+        assert!(s.give_back().is_err());
+        assert!(!s.emule.exists() && s.all_staged(), "made only on a volume known to be the right one");
+    }
+
+    /// A share keeps its name when the disk behind it is changed, so it is no
+    /// proof that files missing from it are gone.
+    #[test]
+    fn a_network_share_is_not_certain() {
+        let mut s = Staged::new(Some(true));
+        let share = format!("{SHARE_VOLUME}nas/files");
+        s.download.temp_volume = Some(share.clone());
+        s.download.source_volume = Some(share.clone());
+        simulate_volume(&s.root, Some(&share));
+        s.give_back().unwrap();
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+        std::fs::remove_file(s.emule.join("001.part")).unwrap();
+        assert!(s.give_back().is_err());
+    }
+
+    #[test]
+    fn a_folders_volume_is_told_even_once_it_is_deleted() {
+        let root = std::env::temp_dir().join(format!("ember-emule-volume-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let volume = live_volume(&root, &root);
+        assert!(volume.is_some(), "Ember's own data is on it");
+        assert_eq!(live_volume(&root.join("no").join("such"), &root), volume);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A return to another drive killed while the `.part` was being copied goes
+    /// on where it was, rather than under one more number.
+    #[test]
+    fn a_return_cut_short_goes_on_under_the_same_number() {
+        let s = Staged::new(Some(true));
+        s.emule_has("001", OTHER, b"theirs");
+        std::fs::copy(staged_met(&s.download), s.emule.join("002.part.met")).unwrap();
+        std::fs::write(s.emule.join("002.part.copying"), b"our").unwrap();
+        s.give_back().unwrap();
+        assert_eq!(s.data("002").as_deref(), Some(&b"our data"[..]));
+        assert_eq!((s.hash("002"), s.files()), (Some(OURS), 4));
+        assert!(s.nothing_staged());
+    }
+
+    /// Killed once both copies were complete: nothing is left but to delete the
+    /// staged files.
+    #[test]
+    fn a_return_that_was_complete_is_not_made_twice() {
+        let s = Staged::new(Some(true));
+        s.emule_has("001", OTHER, b"theirs");
+        std::fs::copy(staged_part(&s.download), s.emule.join("002.part")).unwrap();
+        std::fs::copy(staged_met(&s.download), s.emule.join("002.part.met")).unwrap();
+        s.give_back().unwrap();
+        assert_eq!(s.files(), 4);
+        assert!(s.nothing_staged());
+    }
+
+    /// The same file in eMule's folder, but not what was staged: eMule's own.
+    #[test]
+    fn a_met_that_is_not_the_staged_one_is_left_to_emule() {
+        let s = Staged::new(Some(true));
+        s.emule_has("001", OTHER, b"theirs");
+        let theirs = part_met(OURS, "e.bin", 100);
+        std::fs::write(s.emule.join("002.part.met"), &theirs).unwrap();
+        s.give_back().unwrap();
+        assert!(s.data("002").is_none());
+        assert_eq!(std::fs::read(s.emule.join("002.part.met")).unwrap(), theirs);
+        assert_eq!(s.data("003").as_deref(), Some(&b"our data"[..]));
+    }
+
+    /// The staged files can be read but not deleted: that is an error, and the
+    /// next try deletes them without placing the download again.
+    #[cfg(windows)]
+    #[test]
+    fn staged_files_that_cannot_be_deleted_are_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut s = Staged::new(Some(true));
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(staged_part(&s.download))
+            .unwrap();
+        let mut settled = false;
+        let first = return_download(&s.download, &s.root, &mut || {
+            settled = true;
+            Ok(())
+        });
+        assert!(first.is_err() && settled);
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
+        drop(held);
+        // eMule went on with it meanwhile.
+        std::fs::write(s.emule.join("001.part"), b"our data, and more").unwrap();
+        s.download.settled = true;
+        s.give_back().unwrap();
+        assert_eq!(s.files(), 2);
+        assert!(s.nothing_staged());
+    }
+
+    #[test]
+    fn returns_are_merged_and_each_is_tried() {
+        let blocked = Staged::new(Some(true));
+        let free = Staged::new(Some(true));
+        let data = &free.root;
+        let named = |s: &Staged, id: &str| {
+            let mut download = s.download.clone();
+            download.id = id.into();
+            std::fs::rename(staged_part(&s.download), staged_part(&download)).unwrap();
+            std::fs::rename(staged_met(&s.download), staged_met(&download)).unwrap();
+            download
+        };
+        let (a, b) = (named(&blocked, "a"), named(&free, "b"));
+        simulate_volume(&blocked.root, None);
+        add_returns(data, vec![a.clone()]).unwrap();
+        add_returns(data, vec![b, a.clone()]).unwrap();
+        assert_eq!(read_returns(data).unwrap().len(), 2);
+
+        assert_eq!(retry_returns(data, None).unwrap(), 1);
+        assert_eq!((free.hash("001"), free.files()), (Some(OURS), 2));
+        assert_eq!(read_returns(data).unwrap(), vec![a]);
+        assert_eq!(waiting_returns(data).len(), 1);
+
+        simulate_volume(&blocked.root, Some("test"));
+        assert_eq!(retry_returns(data, None).unwrap(), 0);
+        assert_eq!((blocked.hash("001"), blocked.files()), (Some(OURS), 2));
+        assert!(!data.join(RETURNS_FILE).exists());
+    }
+
+    #[test]
+    fn an_unreadable_list_of_returns_is_kept() {
+        let s = Staged::new(Some(true));
+        std::fs::write(s.root.join(RETURNS_FILE), b"{ not json").unwrap();
+        add_returns(&s.root, vec![s.download.clone()]).unwrap();
+        assert_eq!(read_returns(&s.root).unwrap().len(), 1);
+        let aside = std::fs::read_dir(&s.root).unwrap().flatten().filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&format!("{RETURNS_FILE}-unreadable-"))
+        });
+        assert_eq!(aside.count(), 1);
+    }
+
+    #[test]
+    fn a_download_staged_by_an_earlier_build_still_loads() {
+        let old = r#"{"id":"i","file_hash":"00","file_name":"f","file_size":1,"completed":0,
+            "paused":false,"temp_dir":"t","source_part":"p","source_met":"m"}"#;
+        let download: StagedDownload = serde_json::from_str(old).unwrap();
+        assert_eq!((download.moved, download.temp_volume, download.source_volume), (None, None, None));
+        assert!(!download.settled);
+    }
+
+    #[test]
+    fn a_mount_point_is_where_the_device_changes() {
+        let nas = Path::new("/home/me/nas");
+        let mounted = |path: &Path| Some(if path.starts_with("/home/me/nas") { 45u64 } else { 1 });
+        let unmounted = |_: &Path| Some(1u64);
+        let folder = Path::new("/home/me/nas/eMule/Temp");
+        assert_eq!(mount_point_of(folder, &mounted).as_deref(), Some(nas));
+        assert_eq!(mount_point_of(Path::new("/home/me/dl"), &mounted), None, "on the root's own");
+        assert_eq!(mount_point_of(folder, &|_: &Path| None), None, "it cannot be asked");
+        assert!(is_mount_point(nas, &mounted));
+        assert!(!is_mount_point(nas, &unmounted));
+    }
+
+    /// The `.part` is held open, so only its `.part.met` could go back: neither
+    /// does, and nothing is left in eMule's folder without the other.
+    #[cfg(windows)]
+    #[test]
+    fn a_return_that_fails_halfway_is_undone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let s = Staged::new(Some(true));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(staged_part(&s.download)).unwrap();
+        assert!(s.give_back().is_err());
+        assert_eq!(s.files(), 0);
+        assert!(staged_part(&s.download).exists() && staged_met(&s.download).exists());
+        drop(held);
+        s.give_back().unwrap();
+        assert_eq!((s.hash("001"), s.files()), (Some(OURS), 2));
     }
 
     /// Summed into the staging total, two such sizes overflowed — a panic,

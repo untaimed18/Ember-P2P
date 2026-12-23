@@ -942,6 +942,8 @@ pub(super) struct NetworkState {
     /// publishable files.
     pub(super) ember_keyword_cap_at: Option<std::time::Instant>,
     pub(super) ember_keyword_cap_files: usize,
+    /// The media header reads under way for keyword records, off this task.
+    pub(super) ember_media_probe: super::ember_publishing::EmberMediaProbe,
     /// Rounds in `ember_publish_unplaced` in which at least one key failed on
     /// every replica, with those keys, so a round that also placed others
     /// comes back soon for the ones that did not.
@@ -1740,6 +1742,9 @@ pub(super) struct NetworkState {
     /// The epoch the owner pass last re-sealed for each room we own, and when
     /// (`channel_membership::maybe_publish_owned_channel_records`).
     pub(super) channel_epoch_resealed: HashMap<[u8; 16], (i64, i64)>,
+    /// Key records of each owned room's current epoch still to start, as the
+    /// publish table has room (`channel_membership::drain_channel_epoch_handouts`).
+    pub(super) channel_epoch_handouts: HashMap<[u8; 16], super::channel_membership::EpochHandout>,
     /// Owner moderation STOREs in flight, by publish id, so one that stores
     /// nowhere is retried soon (`channel_membership::note_owner_snapshot_finished`).
     pub(super) owner_snapshot_publishes: HashMap<u32, [u8; 16]>,

@@ -438,6 +438,10 @@ pub(super) fn apply_xfer_stream(
             }) else {
                 return;
             };
+            // Before the one punch this transfer gets is spent.
+            let Some(target) = member_dial_target(ip, ports.quic) else {
+                return;
+            };
             let first = state.xfer_grants.lock().get(&xfer_id).is_some_and(|grant| {
                 !grant
                     .progress
@@ -447,9 +451,6 @@ pub(super) fn apply_xfer_stream(
             if !first {
                 return;
             }
-            let Some(target) = chat_attach::dial_target(ip, ports.quic) else {
-                return;
-            };
             chat_attach::spawn_punch(
                 endpoint,
                 state.local_ed25519_seed,
@@ -458,6 +459,18 @@ pub(super) fn apply_xfer_stream(
             );
         }
     }
+}
+
+/// Where to dial a room member for a transfer: [`chat_attach::dial_target`],
+/// unless the IP filter or the ban list has the address. With `None` the block
+/// protocol carries the transfer, as for a member with no direct path.
+fn member_dial_target(ip: std::net::IpAddr, port: u16) -> Option<SocketAddr> {
+    let target = chat_attach::dial_target(ip, port)?;
+    if let Some(reason) = ed2k::friend_connect::member_dial_refusal(target) {
+        debug!("Ember Transfer: not dialling {target}: {reason}");
+        return None;
+    }
+    Some(target)
 }
 
 /// After accepting: fetch the transfer over a stream if the sender offered
@@ -507,7 +520,11 @@ pub(super) async fn start_xfer_stream_fetch(
         );
         return false;
     };
-    let Some(target) = chat_attach::dial_target(peer_ip, ports.quic) else {
+    let Some(target) = member_dial_target(peer_ip, ports.quic) else {
+        info!(
+            "Ember Transfer: {xfer_hex} uses the block protocol: the sender's address cannot be \
+             dialled, or the IP filter or a ban refuses it"
+        );
         return false;
     };
     let Some(capability) = ember::channel::derive_xfer_stream_capability(
@@ -523,7 +540,7 @@ pub(super) async fn start_xfer_stream_fetch(
     // key; the grant is what limits the stream to this transfer.
     let tcp = ports
         .tcp
-        .and_then(|port| chat_attach::dial_target(peer_ip, port))
+        .and_then(|port| member_dial_target(peer_ip, port))
         .and_then(|addr| {
             Some(RoomTcpFallback {
                 addr,
@@ -674,6 +691,11 @@ async fn run_xfer_stream_fetch(
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
+        // Asked again for each dial: a ban may have come since the last.
+        if let Some(reason) = ed2k::friend_connect::member_dial_refusal(target) {
+            debug!("Ember Transfer: not dialling {target}: {reason}");
+            return fall_back(&progress);
+        }
         let quic = async {
             tokio::time::timeout(
                 STREAM_DIAL_TIMEOUT,
@@ -768,6 +790,10 @@ async fn run_xfer_stream_fetch(
 async fn dial_room_tcp(
     tcp: &RoomTcpFallback,
 ) -> Option<(&RoomTcpFallback, crate::network::ed2k::secure_stream::SecureStreamParts)> {
+    if let Some(reason) = ed2k::friend_connect::member_dial_refusal(tcp.addr) {
+        debug!("Ember Transfer: not dialling {}: {reason}", tcp.addr);
+        return None;
+    }
     match ember::attach_tcp::dial_secure(tcp.addr, tcp.our_hash, tcp.our_pubkey, tcp.seed, tcp.peer_hash)
         .await
     {
@@ -2858,6 +2884,81 @@ mod landed_receive_tests {
         dismiss_landed_receive(&xfer_id);
         assert!(landed_receive_rows().iter().all(|row| row.xfer_id != id));
         assert_eq!(landed_receive(&xfer_id), None, "dismissed, it can no longer be saved from here");
+    }
+}
+
+#[cfg(test)]
+mod member_dial_tests {
+    use super::*;
+    use crate::network::ed2k::friend_connect::{friend_dial_refusal, test_dial_policy};
+
+    /// A room member is a stranger: the filter, the bans and "Block private
+    /// IPs" all hold for them, where a friend on the LAN is let past the last.
+    #[test]
+    fn a_member_is_dialled_only_where_a_stranger_may_be() {
+        let at = |ip: &str| member_dial_target(ip.parse().unwrap(), 41330);
+        let v4 = |ip: &str| ip.parse::<Ipv4Addr>().unwrap();
+        let range = Some((v4("8.8.8.0"), v4("8.8.8.255")));
+
+        let policy = test_dial_policy::install(&[v4("9.9.9.9")], range, true);
+        assert_eq!(at("1.1.1.1"), Some("1.1.1.1:41330".parse().unwrap()));
+        assert_eq!(at("9.9.9.9"), None, "banned");
+        assert_eq!(at("::ffff:9.9.9.9"), None, "banned, mapped");
+        assert_eq!(at("8.8.8.8"), None, "filtered");
+        assert_eq!(at("192.168.1.20"), None);
+        assert_eq!(at("100.64.0.9"), None);
+        assert_eq!(friend_dial_refusal("192.168.1.20:41330".parse().unwrap()), None);
+        drop(policy);
+
+        let _policy = test_dial_policy::install(&[v4("192.168.1.21")], range, false);
+        assert!(at("192.168.1.20").is_some(), "a LAN room, with private addresses allowed");
+        assert_eq!(at("192.168.1.21"), None, "where a ban still holds");
+    }
+
+    /// A refusal while the fetch is running, a ban since it started say, hands
+    /// the transfer to the block protocol without dialling either port.
+    #[tokio::test]
+    async fn a_refused_member_falls_back_to_blocks_undialled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = || RoomTcpFallback {
+            addr,
+            our_hash: [1; 16],
+            our_pubkey: [2; 32],
+            seed: [3; 32],
+            peer_hash: [4; 16],
+        };
+        let _policy = test_dial_policy::ban(&[Ipv4Addr::LOCALHOST]);
+        assert!(dial_room_tcp(&tcp()).await.is_none());
+
+        let endpoint = Arc::new(quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap());
+        // Never written to: the fetch ends before it has anything to write.
+        let part = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let progress = Arc::new(StreamFetchProgress::default());
+        progress.verified.store(4096, std::sync::atomic::Ordering::Relaxed);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_xfer_stream_fetch(
+                endpoint,
+                [3; 32],
+                [4; 16],
+                addr,
+                Some(tcp()),
+                [5; 16],
+                [6; 32],
+                10_000,
+                [7; 32],
+                &part,
+                progress,
+            ),
+        )
+        .await
+        .expect("ends at once");
+        assert!(matches!(result, StreamFetchResult::FallBack { verified: 4096 }), "keeping what it had");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err(),
+            "never dialled"
+        );
     }
 }
 

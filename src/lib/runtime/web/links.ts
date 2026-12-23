@@ -15,6 +15,13 @@ export async function openInNewTab(address: Promise<string>): Promise<void> {
     tab?.close();
     throw error;
   }
+  // An invitation by e-mail: handed to the mail program, which leaves the page
+  // where it is and would leave a new tab blank.
+  if (/^mailto:\?/i.test(url)) {
+    tab?.close();
+    window.location.href = url;
+    return;
+  }
   if (!/^https?:\/\//i.test(url)) {
     tab?.close();
     throw new Error(m.web_runtime_not_web_address());

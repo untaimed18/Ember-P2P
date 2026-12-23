@@ -902,6 +902,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
 
     let shared_banned_ips: ed2k::upload::SharedBannedIps =
         Arc::new(std::sync::RwLock::new(banned_ips.clone()));
+    // Before anything can dial: a command queued while the network started runs
+    // ahead of the loop's first tick.
+    ed2k::friend_connect::install_friend_dial_policy(&shared_ip_filter, &shared_banned_ips);
     let shared_banned_hashes: ed2k::upload::SharedBannedHashes =
         Arc::new(std::sync::RwLock::new(banned_hashes));
     ed2k::upload::register_udp_banned_hashes(&shared_banned_hashes);
@@ -1245,6 +1248,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_keyword_cap: HashMap::new(),
         ember_keyword_cap_at: None,
         ember_keyword_cap_files: 0,
+        ember_media_probe: Default::default(),
         ember_publish_partial: HashMap::new(),
         ember_keyword_retry_keys: HashMap::new(),
         ember_keyword_due_last: 0,
@@ -1450,6 +1454,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         channel_retained_renewal: None,
         channel_retained_scan_at: 0,
         channel_epoch_resealed: HashMap::new(),
+        channel_epoch_handouts: HashMap::new(),
         owner_snapshot_publishes: HashMap::new(),
         channel_moderation_passes: HashMap::new(),
         channel_settings_fetch_owed: HashSet::new(),
@@ -1541,6 +1546,27 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             Ok(Err(e)) => warn!("Could not forget old finished downloads: {e}"),
             Err(e) => warn!("Finished download prune task failed: {e}"),
         }
+    }
+    // Room history a crash left half copied to the room that succeeded it.
+    // Waited for: lines the successor takes meanwhile would sort ahead of it.
+    {
+        let db = db.clone();
+        match tokio::task::spawn_blocking(move || db.resume_channel_handoff_copies()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(rooms)) => info!("Took up the history copy of {rooms} moved room(s) again"),
+            Ok(Err(e)) => warn!("Could not take up room history copies again: {e}"),
+            Err(e) => warn!("Room history copy task failed: {e}"),
+        }
+    }
+    // Chat body hashes from before they were keyed. In the background, as a
+    // long history takes a while, and every lookup reads both forms meanwhile.
+    {
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || match db.key_chat_body_hashes() {
+            Ok(0) => {}
+            Ok(rows) => info!("Put the body hashes of {rows} chat message(s) under the chat key"),
+            Err(e) => warn!("Could not put chat body hashes under the chat key: {e}"),
+        });
     }
     // Web sources downloads were added with, before any of them can start.
     ed2k::web_sources::set_enabled(settings.web_sources_enabled);
@@ -2609,11 +2635,16 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     let mut restore_offset = 0usize;
     loop {
         match db.get_incomplete_downloads_page(RESTORE_PAGE_SIZE, restore_offset) {
-            Ok(page) if page.is_empty() => break,
-            Ok(page) => {
-                restore_offset = restore_offset.saturating_add(page.len());
+            // On by the rows read, which count the ones too damaged to
+            // restore. A short page is the last, and is also what a page the
+            // database cannot read to its end comes back as, which asking
+            // again would not get past.
+            Ok((page, rows_read)) => {
+                restore_offset = restore_offset.saturating_add(rows_read);
                 restored_rows.extend(page);
-                if restored_rows.len() >= crate::commands::transfers::MAX_PENDING_DOWNLOADS {
+                if rows_read < RESTORE_PAGE_SIZE
+                    || restored_rows.len() >= crate::commands::transfers::MAX_PENDING_DOWNLOADS
+                {
                     break;
                 }
             }

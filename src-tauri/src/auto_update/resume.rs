@@ -60,6 +60,7 @@ const ROUTES: &[&str] = &[
     "/library",
     "/friends",
     "/channels",
+    "/feeds",
     "/servers",
     "/kad",
     "/kad-network",

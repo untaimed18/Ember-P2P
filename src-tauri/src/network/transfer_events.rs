@@ -126,6 +126,37 @@ pub(super) async fn take_fresh_part_hashes(
     fresh_part_hashes.write().await.remove(file_hash)
 }
 
+/// Run the blocking `run` with a flag that is set when `control` is cancelled,
+/// for hashing that polls a flag between reads and has no async side to set it.
+fn with_cancel_flag<T>(
+    control: &TransferControl,
+    run: impl FnOnce(&std::sync::atomic::AtomicBool) -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Ends the watcher however `run` ends: the scope waits for it.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let cancelled = AtomicBool::new(control.is_cancelled());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _done = SetOnDrop(&done);
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                if control.is_cancelled() {
+                    cancelled.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        run(&cancelled)
+    })
+}
+
 /// Re-verify a .part file that was fully downloaded but the app crashed before
 /// completion.  On success, moves the file to `Downloads/` and cleans up.
 ///
@@ -151,22 +182,30 @@ pub(super) fn reverify_complete_part_file(
         let (_, mut file) =
             crate::security::filesystem::open_existing_approved(&part_path, &allowed, false)?;
         let identity = crate::security::filesystem::opened_file_identity(&file)?;
-        let hash = ed2k::hash::ed2k_hash_open_file(&mut file)?;
-        let aich = if expected_aich.is_some() {
-            Some(hex::encode(
-                ed2k::aich::AICHRecoveryHashSet::build_from_open_file(&mut file)?.root_hash,
-            ))
-        } else {
-            None
+        // One read for all three digests, off the handle the identity check
+        // covers, and given up on when the user stops the download: it is a
+        // whole file, minutes of reading for a large one.
+        let digests = with_cancel_flag(control, |cancelled| {
+            ed2k::hash::hash_open_file_digests_cancellable(
+                &mut file,
+                ed2k::hash::WantedDigests {
+                    aich: expected_aich.is_some(),
+                    ember: expected_ember.is_some(),
+                },
+                cancelled,
+            )
+        });
+        let digests = match digests {
+            Ok(digests) => digests,
+            Err(_) if control.is_cancelled() => anyhow::bail!("cancelled by user"),
+            Err(error) => return Err(error),
         };
-        // Hashed off the same handle the identity check covers, like the
-        // other two, so all three describe the file that is about to move.
-        let ember = if expected_ember.is_some() {
-            Some(hex::encode(ember::crypto::blake3_hash_open_file(&mut file)?))
-        } else {
-            None
-        };
-        (hash, identity, aich, ember)
+        (
+            digests.ed2k,
+            identity,
+            digests.aich.map(hex::encode),
+            digests.ember.map(hex::encode),
+        )
     };
     let expected = file_hash;
 
@@ -197,7 +236,11 @@ pub(super) fn reverify_complete_part_file(
     // A Pause, Stop or Cancel that arrived during the verify: the verified
     // `.part` stays where it is, as on the live path, rather than moving a
     // file the user has just stopped. The Failed handler ignores this error.
-    if control.is_cancelled() {
+    // Decided under the control's gate, so one arriving from here on is
+    // refused rather than racing the move, which would leave the file in
+    // Downloads with no row. The row stays Verifying meanwhile: what a failed
+    // check does to it depends on that status.
+    if !control.begin_finishing() {
         anyhow::bail!("cancelled by user");
     }
     let safe_name =
@@ -209,7 +252,9 @@ pub(super) fn reverify_complete_part_file(
         download_dir,
         &safe_name,
         &verified_identity,
-    )?;
+    )
+    // Nothing is moving any more, so the row can be stopped or removed again.
+    .inspect_err(|_| control.finishing_failed())?;
 
     // Clean up .part.met
     let met_path = part_path.with_extension("part.met");

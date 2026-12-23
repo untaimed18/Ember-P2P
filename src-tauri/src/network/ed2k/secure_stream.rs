@@ -7,11 +7,14 @@
 //! never enters this module.
 
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::{oneshot, Mutex};
 
 use crate::network::ember::crypto;
 
@@ -40,6 +43,34 @@ const MAX_NOISE_MESSAGE: usize = 65_535;
 const NOISE_TAG_LEN: usize = 16;
 const MAX_RECORD_PLAINTEXT: usize = MAX_NOISE_MESSAGE - NOISE_TAG_LEN;
 const DUPLEX_CAPACITY: usize = 128 * 1024;
+
+/// How long what the application wrote before it let go of the stream may
+/// take to reach the transport. At most [`DUPLEX_CAPACITY`] is waiting then.
+const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on the transport's own close, which flushes and may wait on the peer.
+const TRANSPORT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the transport's read half outlives a stream the application has
+/// let go of, counted from the end of its last write, unless the peer hangs up
+/// first. Closing it at once could cost the peer what we just sent: a TCP
+/// socket closed with input still arriving answers with a reset, which
+/// discards what the peer has not read yet, and the last handle on a QUIC
+/// connection takes its unacknowledged data with it.
+///
+/// Short for a stream that carried little: anyone can complete the handshake
+/// and be refused, and the session's place in the connection limits is given
+/// back before this runs out.
+#[cfg(not(test))]
+const LINGER_AFTER_LITTLE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const LINGER_AFTER_LITTLE: Duration = Duration::from_millis(300);
+/// As [`LINGER_AFTER_LITTLE`], for a stream that sent more than
+/// [`LITTLE_SENT_BYTES`] and so may still have a full send buffer to deliver.
+#[cfg(not(test))]
+const LINGER_AFTER_MUCH: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const LINGER_AFTER_MUCH: Duration = Duration::from_secs(2);
+const LITTLE_SENT_BYTES: u64 = 64 * 1024;
 
 /// Stable bare error code understood by the UI in all supported locales.
 pub const UPGRADE_REQUIRED_ERROR: &str = "SecureFriendV2Required";
@@ -356,41 +387,31 @@ fn spawn_record_layer(
 ) -> SecureStreamParts {
     let transport = Arc::new(Mutex::new(transport));
 
+    // Each resolves once the other end is dropped, never by a send.
+    let (writer_open, writer_dropped) = oneshot::channel::<()>();
+    let (reader_open, reader_dropped) = oneshot::channel::<()>();
+    let (sending, sending_done) = oneshot::channel::<()>();
+    let sent_bytes = Arc::new(AtomicU64::new(0));
+
     // Writes to `app_writer` are read by `plain_reader`, encrypted in bounded
     // chunks, and emitted as u16-length-prefixed Noise records.
     let (app_writer, mut plain_reader) = tokio::io::duplex(DUPLEX_CAPACITY);
     let write_transport = transport.clone();
+    let written = sent_bytes.clone();
     tokio::spawn(async move {
-        let mut plaintext = vec![0u8; MAX_RECORD_PLAINTEXT];
-        loop {
-            let read = match plain_reader.read(&mut plaintext).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            let mut ciphertext = vec![0u8; read + NOISE_TAG_LEN];
-            let encrypted = {
-                let mut state = write_transport.lock().await;
-                match state.write_message(&plaintext[..read], &mut ciphertext) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        tracing::debug!("secure-stream record encryption failed: {e}");
-                        break;
-                    }
-                }
-            };
-            ciphertext.truncate(encrypted);
-            let result = tokio::time::timeout(RECORD_TIMEOUT, async {
-                raw_writer.write_u16(encrypted as u16).await?;
-                raw_writer.write_all(&ciphertext).await?;
-                raw_writer.flush().await
-            })
-            .await;
-            if !matches!(result, Ok(Ok(()))) {
-                break;
+        let _sending = sending;
+        // The application's last writes are still delivered after it drops the
+        // stream, but not for as long as the peer cares to stall them.
+        tokio::select! {
+            _ = encrypt_records(&mut plain_reader, &mut *raw_writer, &write_transport, &written) => {}
+            _ = async {
+                let _ = writer_dropped.await;
+                tokio::time::sleep(FINAL_DRAIN_TIMEOUT).await;
+            } => {
+                tracing::debug!("secure-stream final writes stalled; closing the transport");
             }
         }
-        let _ = raw_writer.shutdown().await;
+        let _ = tokio::time::timeout(TRANSPORT_SHUTDOWN_TIMEOUT, raw_writer.shutdown()).await;
     });
 
     // Decrypted bytes are written to `plain_writer` and read by `app_reader`.
@@ -400,49 +421,178 @@ fn spawn_record_layer(
     let (mut plain_writer, app_reader) = tokio::io::duplex(DUPLEX_CAPACITY);
     let read_transport = transport;
     tokio::spawn(async move {
-        loop {
-            let len = match tokio::time::timeout(RECORD_TIMEOUT, raw_reader.read_u16()).await {
-                Ok(Ok(n)) => n as usize,
-                _ => break,
-            };
-            if len <= NOISE_TAG_LEN || len > MAX_NOISE_MESSAGE {
-                break;
-            }
-            let mut ciphertext = vec![0u8; len];
-            if !matches!(
-                tokio::time::timeout(RECORD_TIMEOUT, raw_reader.read_exact(&mut ciphertext)).await,
-                Ok(Ok(_))
-            ) {
-                break;
-            }
-            let mut plaintext = vec![0u8; len - NOISE_TAG_LEN];
-            let decrypted = {
-                let mut state = read_transport.lock().await;
-                match state.read_message(&ciphertext, &mut plaintext) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        tracing::debug!(
-                            "secure-stream record authentication/replay check failed: {e}"
-                        );
-                        break;
-                    }
-                }
-            };
-            if plain_writer
-                .write_all(&plaintext[..decrypted])
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
+        // Nothing here notices that the application is gone while the peer is
+        // quiet, and this task owns half the socket: waiting out the record
+        // timeout kept it open minutes past the session it belonged to.
+        let app_gone = tokio::select! {
+            biased;
+            _ = reader_dropped => true,
+            gone = decrypt_records(&mut *raw_reader, &mut plain_writer, &read_transport) => gone,
+        };
         let _ = plain_writer.shutdown().await;
+        drop(plain_writer);
+        if app_gone {
+            linger_until_closed(&mut *raw_reader, sending_done, &sent_bytes).await;
+        }
     });
 
     SecureStreamParts {
-        reader: Box::new(app_reader),
-        writer: Box::new(app_writer),
+        reader: Box::new(AppReader {
+            inner: app_reader,
+            _open: reader_open,
+        }),
+        writer: Box::new(AppWriter {
+            inner: app_writer,
+            _open: writer_open,
+        }),
         peer,
+    }
+}
+
+/// Seal what the application writes into records until it closes its side, the
+/// transport fails, or a record stalls. Ends with everything written before
+/// the close on the transport.
+async fn encrypt_records<W: AsyncWrite + Unpin + Send + ?Sized>(
+    plain_reader: &mut DuplexStream,
+    raw_writer: &mut W,
+    transport: &Mutex<snow::TransportState>,
+    sent_bytes: &AtomicU64,
+) {
+    let mut plaintext = vec![0u8; MAX_RECORD_PLAINTEXT];
+    loop {
+        let read = match plain_reader.read(&mut plaintext).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let mut ciphertext = vec![0u8; read + NOISE_TAG_LEN];
+        let encrypted = {
+            let mut state = transport.lock().await;
+            match state.write_message(&plaintext[..read], &mut ciphertext) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::debug!("secure-stream record encryption failed: {e}");
+                    return;
+                }
+            }
+        };
+        ciphertext.truncate(encrypted);
+        let result = tokio::time::timeout(RECORD_TIMEOUT, async {
+            raw_writer.write_u16(encrypted as u16).await?;
+            raw_writer.write_all(&ciphertext).await?;
+            raw_writer.flush().await
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            return;
+        }
+        sent_bytes.fetch_add(encrypted as u64, Ordering::Relaxed);
+    }
+}
+
+/// Open the peer's records for the application until the stream ends. True
+/// when it ended because the application no longer reads.
+async fn decrypt_records<R: AsyncRead + Unpin + Send + ?Sized>(
+    raw_reader: &mut R,
+    plain_writer: &mut DuplexStream,
+    transport: &Mutex<snow::TransportState>,
+) -> bool {
+    loop {
+        let len = match tokio::time::timeout(RECORD_TIMEOUT, raw_reader.read_u16()).await {
+            Ok(Ok(n)) => n as usize,
+            _ => return false,
+        };
+        if len <= NOISE_TAG_LEN || len > MAX_NOISE_MESSAGE {
+            return false;
+        }
+        let mut ciphertext = vec![0u8; len];
+        if !matches!(
+            tokio::time::timeout(RECORD_TIMEOUT, raw_reader.read_exact(&mut ciphertext)).await,
+            Ok(Ok(_))
+        ) {
+            return false;
+        }
+        let mut plaintext = vec![0u8; len - NOISE_TAG_LEN];
+        let decrypted = {
+            let mut state = transport.lock().await;
+            match state.read_message(&ciphertext, &mut plaintext) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::debug!("secure-stream record authentication/replay check failed: {e}");
+                    return false;
+                }
+            }
+        };
+        if plain_writer.write_all(&plaintext[..decrypted]).await.is_err() {
+            return true;
+        }
+    }
+}
+
+/// Read and discard what the peer still sends once the application is gone:
+/// for as long as the application's writer is in use, then until the peer
+/// hangs up or the linger (see [`LINGER_AFTER_LITTLE`]) runs out.
+async fn linger_until_closed<R: AsyncRead + Unpin + Send + ?Sized>(
+    raw_reader: &mut R,
+    sending_done: oneshot::Receiver<()>,
+    sent_bytes: &AtomicU64,
+) {
+    let mut scratch = vec![0u8; 8 * 1024];
+    let closed_by_peer = async {
+        while matches!(raw_reader.read(&mut scratch).await, Ok(n) if n > 0) {}
+    };
+    let given_up = async {
+        let _ = sending_done.await;
+        let linger = if sent_bytes.load(Ordering::Relaxed) > LITTLE_SENT_BYTES {
+            LINGER_AFTER_MUCH
+        } else {
+            LINGER_AFTER_LITTLE
+        };
+        tokio::time::sleep(linger).await;
+    };
+    tokio::select! {
+        _ = closed_by_peer => {}
+        _ = given_up => {}
+    }
+}
+
+/// The application's read half. Dropping it is what ends the record layer's
+/// reader (see [`spawn_record_layer`]).
+struct AppReader {
+    inner: DuplexStream,
+    _open: oneshot::Sender<()>,
+}
+
+impl AsyncRead for AppReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+/// The application's write half. Dropping it starts the bounded final drain.
+struct AppWriter {
+    inner: DuplexStream,
+    _open: oneshot::Sender<()>,
+}
+
+impl AsyncWrite for AppWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -507,6 +657,101 @@ mod tests {
             .unwrap();
         write.await.unwrap();
         assert_eq!(received, expected);
+    }
+
+    /// A transport half that holds `_alive` for as long as anything holds it.
+    struct Tracked<R> {
+        inner: R,
+        _alive: Arc<()>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Tracked<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    /// A quiet peer used to keep our half of the socket open for the whole
+    /// record timeout after the session over it had ended.
+    #[tokio::test]
+    async fn a_dropped_stream_lets_go_of_a_transport_whose_peer_stays_quiet() {
+        let (alice_key, alice_hash) = identity();
+        let (bob_key, bob_hash) = identity();
+        let (alice_wire, bob_wire) = tokio::io::duplex(64 * 1024);
+        let (alice_r, alice_w) = tokio::io::split(alice_wire);
+        let (mut bob_r, bob_w) = tokio::io::split(bob_wire);
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let responder = tokio::spawn(async move {
+            let first = bob_r.read_u8().await.unwrap();
+            accept_after_first(
+                Box::new(Tracked { inner: bob_r, _alive: held }),
+                Box::new(bob_w),
+                first,
+                bob_hash,
+                bob_key.verifying_key().to_bytes(),
+                bob_key.to_bytes(),
+            )
+            .await
+        });
+        // Kept to the end: this peer neither sends nor hangs up.
+        let _alice = initiate(
+            Box::new(alice_r),
+            Box::new(alice_w),
+            alice_hash,
+            bob_hash,
+            alice_key.verifying_key().to_bytes(),
+            alice_key.to_bytes(),
+        )
+        .await
+        .unwrap();
+        let bob = responder.await.unwrap().unwrap();
+        assert_eq!(Arc::strong_count(&alive), 2);
+
+        drop(bob);
+        for _ in 0..100 {
+            if Arc::strong_count(&alive) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the transport's read half outlived the stream");
+    }
+
+    #[tokio::test]
+    async fn what_was_written_before_a_drop_still_arrives() {
+        let (mut alice, mut bob) = pair().await;
+        let data = vec![0x5A; 100 * 1024];
+        alice.writer.write_all(&data).await.unwrap();
+        drop(alice);
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), bob.reader.read_to_end(&mut received))
+            .await
+            .expect("the drop closes the stream")
+            .unwrap();
+        assert_eq!(received, data);
+    }
+
+    /// Letting go of the read half alone neither stops our own writes nor
+    /// breaks the transport under a peer that is still sending.
+    #[tokio::test]
+    async fn dropping_only_the_reader_keeps_the_writer_working() {
+        let (alice, mut bob) = pair().await;
+        let SecureStreamParts { reader, mut writer, .. } = alice;
+        drop(reader);
+        tokio::time::sleep(LINGER_AFTER_LITTLE * 2).await;
+        bob.writer.write_all(&[7u8; 4096]).await.unwrap();
+        writer.write_all(b"still here").await.unwrap();
+        let mut received = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(5), bob.reader.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, b"still here");
     }
 
     #[tokio::test]

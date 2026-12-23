@@ -1843,19 +1843,7 @@ pub fn sanitize_filename(name: &str) -> String {
         return "unnamed_file".to_string();
     }
 
-    let safe = if safe.len() > 255 {
-        let mut end = 255;
-        while end > 0 && !safe.is_char_boundary(end) {
-            end -= 1;
-        }
-        safe[..end].to_string()
-    } else {
-        safe
-    };
-
-    let safe = safe
-        .trim_end_matches(['.', ' '])
-        .to_string();
+    let safe = shorten_file_name(&safe);
     if safe.is_empty() {
         return "unnamed_file".to_string();
     }
@@ -1868,10 +1856,137 @@ pub fn sanitize_filename(name: &str) -> String {
     // reaches ShellExecute/Explorer through `open_with_default_app` and
     // `reveal_in_file_manager`, which do resolve device names.
     if is_reserved_windows_device_name(&safe) {
-        return format!("_{safe}");
+        // `COM1` padded with spaces to the limit has no room for the prefix.
+        return shorten_file_name(&format!("_{safe}"));
     }
 
     safe
+}
+
+/// Longest file name [`sanitize_filename`] gives, in bytes: what Linux allows,
+/// and never more than NTFS's 255 UTF-16 units.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Extensions of two parts, kept whole when a name is shortened: without its
+/// `.tar` a `.gz` is something else.
+const COMPOUND_EXTENSIONS: &[&str] = &[
+    ".part.met", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz", ".tar.lzma",
+];
+
+/// `name` without trailing dots and spaces, cut to [`MAX_FILE_NAME_BYTES`] on
+/// a character boundary. May be empty.
+///
+/// The cut comes out of the stem, so the file keeps its type. Cut from the
+/// end, a peer's `<251 bytes>.exe<padding>.mp4` was offered as a video and
+/// saved as a program, and a long name of an honest file lost its extension.
+/// A name whose last dot starts no plausible extension has none to keep; the
+/// last dot the cut leaves is then replaced, so that the cut cannot give it
+/// one.
+fn shorten_file_name(name: &str) -> String {
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.len() <= MAX_FILE_NAME_BYTES {
+        return name.to_string();
+    }
+    let cut = |text: &str, max: usize| {
+        let mut end = max.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].trim_end_matches(['.', ' ']).to_string()
+    };
+    match kept_extension_at(name) {
+        Some(at) => {
+            let extension = &name[at..];
+            let stem = cut(&name[..at], MAX_FILE_NAME_BYTES - extension.len());
+            let stem = if stem.is_empty() { "unnamed_file" } else { stem.as_str() };
+            format!("{stem}{extension}")
+        }
+        None => {
+            // Looked for before the trim: a trailing dot dropped by it would
+            // leave the text before it as the extension.
+            let mut end = MAX_FILE_NAME_BYTES;
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut kept = name[..end].to_string();
+            if let Some(dot) = kept.rfind('.') {
+                kept.replace_range(dot..=dot, "_");
+            }
+            cut(&kept, MAX_FILE_NAME_BYTES)
+        }
+    }
+}
+
+/// Where the extension [`shorten_file_name`] keeps begins in `name`, at its
+/// dot; `None` when it has no plausible one.
+fn kept_extension_at(name: &str) -> Option<usize> {
+    let compound = COMPOUND_EXTENSIONS.iter().find_map(|suffix| {
+        let at = name.len().checked_sub(suffix.len())?;
+        name.get(at..)
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+            .then_some(at)
+    });
+    compound.or_else(|| {
+        name.rfind('.').filter(|&dot| {
+            let extension = &name[dot + 1..];
+            extension.chars().count() <= 16 && !extension.contains(char::is_whitespace)
+        })
+    })
+}
+
+/// Recognizes a file saved under the name [`sanitize_filename`] gave before it
+/// kept extensions, when it cut a long name at its end, by `name`, what it
+/// gives now. `None` when `name` is too short to have been cut.
+///
+/// What was cut away is gone from `name`, so the old one is known by the stem
+/// the two share, where that was cut to make room for the extension: a volume
+/// `<title>.002` is not the old name of `<title>.001`. Long names can share
+/// that much, so the caller must also match the file's size, and leave out
+/// files that are another's by name. Compare both in the same case where the
+/// file system ignores it.
+///
+/// `strict`, for deleting, also turns down an old name that goes on with a dot
+/// of the title's, which could be another file's extension.
+pub fn end_cut_form(name: &str, strict: bool) -> Option<impl Fn(&str) -> bool + '_> {
+    // A cut lands a few bytes short of the limit when it falls inside a
+    // character or after a space or dot.
+    let near_limit = |text: &str| (MAX_FILE_NAME_BYTES - 11..=MAX_FILE_NAME_BYTES).contains(&text.len());
+    if !near_limit(name) {
+        return None;
+    }
+    let parts = kept_extension_at(name).map(|at| name.split_at(at));
+    // Cut at the end now as then, but for the last dot replaced, which kept
+    // the end from being trimmed when the dot was there.
+    let dot_replaced = move |found: &str| {
+        let (was, is) = (found.as_bytes(), name.as_bytes());
+        let in_place = was.len() == is.len()
+            && found.rfind('.').is_some_and(|dot| {
+                is[dot] == b'_' && was[..dot] == is[..dot] && was[dot + 1..] == is[dot + 1..]
+            });
+        in_place || name.strip_prefix(found).is_some_and(|end| end.trim_start_matches(['.', ' ']) == "_")
+    };
+    // What `found` has after the stem is what the extension took the place of.
+    let stem_cut = move |found: &str| {
+        let Some((stem, extension)) = parts else { return false };
+        let Some(rest) = found.strip_prefix(stem) else { return false };
+        // The stem ends where the next character no longer fitted, or at dots
+        // and spaces trimmed before it. Had that fitted, nothing was cut.
+        let next = rest.trim_start_matches(['.', ' ']);
+        let trimmed = rest.len() - next.len();
+        let fitted = next.chars().next().is_some_and(|c| {
+            stem.len() + trimmed + c.len_utf8() + extension.len() <= MAX_FILE_NAME_BYTES
+        });
+        // With a dot trimmed, the old name reaches further than this one. One
+        // that does not may be another volume, so it is turned down, though a
+        // title with its dot exactly at the cut looks the same.
+        if fitted || (rest.starts_with('.') && rest.len() <= extension.len()) {
+            return false;
+        }
+        // The one dot sure to be no other extension's begins what the cut left
+        // of this one's.
+        !strict || rest.find('.').is_none_or(|dot| dot > 0 && extension.starts_with(&rest[dot..]))
+    };
+    Some(move |found: &str| near_limit(found) && (found == name || dot_replaced(found) || stem_cut(found)))
 }
 
 /// DOS device detection as Windows applies it to a final path component:
@@ -2272,6 +2387,133 @@ mod tests {
         // An ordinary name only loses its trailing space.
         assert_eq!(sanitize_filename("report.txt "), "report.txt");
         assert_eq!(sanitize_filename("console.txt "), "console.txt");
+    }
+
+    /// A long name is shortened in the stem: whatever its type was offered as,
+    /// that is the type it is saved with.
+    #[test]
+    fn a_long_file_name_keeps_its_true_extension() {
+        let padding = "p".repeat(300);
+        let spoof = format!("{}.exe{padding}.mp4", "a".repeat(251));
+        let safe = sanitize_filename(&spoof);
+        assert_eq!(safe.len(), 255);
+        assert!(safe.ends_with(".mp4") && !safe.contains(".exe"), "{safe}");
+
+        // 90 three-byte characters: over the limit in bytes, not in letters.
+        let cjk = sanitize_filename(&format!("{}.mkv", "映".repeat(90)));
+        assert_eq!(cjk, format!("{}.mkv", "映".repeat(83)));
+
+        for suffix in [".part.met", ".TAR.GZ", ".emulecollection"] {
+            let safe = sanitize_filename(&format!("{padding}{suffix}"));
+            assert_eq!(safe.len(), 255, "{suffix}");
+            assert!(safe.ends_with(suffix), "{safe}");
+        }
+        // Trailing dots and spaces are no part of the extension.
+        assert!(sanitize_filename(&format!("{padding}.mkv . ")).ends_with("p.mkv"));
+        // At the limit nothing is taken.
+        let exact = format!("{}.mkv", "b".repeat(251));
+        assert_eq!(sanitize_filename(&exact), exact);
+        // Nothing but dots and spaces before the extension once cut.
+        assert_eq!(sanitize_filename(&format!("{}x.mkv", " ".repeat(300))), "unnamed_file.mkv");
+    }
+
+    /// With no plausible extension of its own, a name must not be given one
+    /// by where it is cut.
+    #[test]
+    fn cutting_a_long_file_name_never_exposes_an_extension() {
+        let stem = "a".repeat(251);
+        for tail in [
+            format!(".exe.{}", "z".repeat(300)),
+            format!(".exe{}z", " ".repeat(300)),
+            format!(".exe.{}z", " ".repeat(300)),
+        ] {
+            for shift in 0..8 {
+                let safe = sanitize_filename(&format!("{}{tail}", &stem[shift..]));
+                assert!(safe.len() <= 255);
+                assert!(!safe.to_ascii_lowercase().ends_with(".exe"), "{safe}");
+            }
+        }
+    }
+
+    /// A file saved when long names were cut at their end is known by the name
+    /// it would be saved under now, and other files are not.
+    #[test]
+    fn a_name_cut_at_its_end_is_recognized() {
+        // As `sanitize_filename` used to cut.
+        let end_cut = |name: &str| {
+            let mut end = name.len().min(255);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            name[..end].trim_end_matches(['.', ' ']).to_string()
+        };
+        for name in [
+            format!("{}.mkv", "a".repeat(300)),
+            format!("{}.mkv", "映".repeat(90)),
+            format!("{}.tar.gz", "a".repeat(252)),
+            format!("{}.{}", "a".repeat(200), "z".repeat(200)),
+            "é".repeat(400),
+            // Dots in the title, before the cut.
+            format!("Show.S01.{}.mkv", "a".repeat(300)),
+            // Part of the extension left by the cut.
+            format!("{}.tar.gz", "a".repeat(249)),
+        ] {
+            let (was, now) = (end_cut(&name), sanitize_filename(&name));
+            for strict in [false, true] {
+                let is_old = end_cut_form(&now, strict).expect("a long name");
+                assert!(is_old(&was), "{was} / {now}");
+                assert!(!is_old(&format!("b{}", &now[now.char_indices().nth(1).unwrap().0..])), "another name");
+                assert!(!is_old("short.mkv"));
+            }
+        }
+        // A dot of the title just before or after the cut: known, but not
+        // surely enough to delete by.
+        for before in [250, 252] {
+            let name = format!("{}.S01E02.{}.mkv", "a".repeat(before), "b".repeat(60));
+            let (was, now) = (end_cut(&name), sanitize_filename(&name));
+            assert!(end_cut_form(&now, false).unwrap()(&was), "{was} / {now}");
+            assert!(!end_cut_form(&now, true).unwrap()(&was));
+        }
+        assert!(end_cut_form("short.mkv", false).is_none(), "never cut");
+        assert!(end_cut_form("", false).is_none());
+    }
+
+    /// Volumes of one archive share a title and a size, and none is the old
+    /// name of another, however long the title.
+    #[test]
+    fn another_volume_is_not_a_name_cut_at_its_end() {
+        for title in ["映".repeat(80), "映".repeat(83), "a".repeat(240), "a".repeat(250), "a".repeat(251)] {
+            for (one, other) in [(".001", ".002"), (".rar", ".r00"), (".7z.001", ".7z.002"), (".001", "B.001")] {
+                let (one, other) = (format!("{title}{one}"), format!("{title}{other}"));
+                if one.len() > 255 || other.len() > 255 {
+                    continue;
+                }
+                for strict in [false, true] {
+                    if let Some(is_old) = end_cut_form(&one, strict) {
+                        assert!(!is_old(&other), "{one} / {other}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restored rows are sanitized again on every start.
+    #[test]
+    fn sanitizing_a_file_name_twice_changes_nothing() {
+        for name in [
+            format!("{}.exe{}.mp4", "a".repeat(251), "p".repeat(40)),
+            format!("{}.mkv", "映".repeat(90)),
+            format!("{}.{}", "a".repeat(200), "z".repeat(200)),
+            format!("COM1{}.txt", " ".repeat(247)),
+            format!("COM1{}.txt", " ".repeat(400)),
+            "é".repeat(400),
+            format!(".{}", "h".repeat(400)),
+        ] {
+            let once = sanitize_filename(&name);
+            assert!(once.len() <= 255, "{once}");
+            assert!(!is_reserved_windows_device_name(&once), "{once}");
+            assert_eq!(sanitize_filename(&once), once);
+        }
     }
 
     #[test]
