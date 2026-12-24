@@ -134,6 +134,7 @@ emberd ctl add LINK...               Download ed2k:// links (or read them from s
 emberd ctl pause|resume|stop ID...|all
 emberd ctl cancel ID...              Cancel them and delete what arrived
 emberd ctl search [--type TYPE] [--method METHOD] [--limit N] WORDS...
+emberd ctl allow-host NAME           Open the web interface by this public name too
 ```
 
 An ID is the one `list` shows, or the start of it, or the start of the file's
@@ -157,6 +158,26 @@ To use it from elsewhere, set `listen = "0.0.0.0:4711"` and either:
   and nginx needs `client_max_body_size 0;` or its 1 MB default refuses
   backups to restore and files to send.
 
+`emberd` answers only to public names it knows, so a website cannot point a name
+of its own at your server and have its page treated as emberd's (DNS
+rebinding). It learns them: sign in by your proxy's domain and that name is
+remembered. Until the first sign-in every name is answered; after it, one that
+nobody signed in has used gets a page saying how to allow it. So if you signed
+in by an IP address first and set up the domain later, allow the domain once:
+
+```sh
+sudo -u emberd emberd ctl allow-host ember.example.com
+# in Docker:
+docker exec emberd /opt/emberd/emberd ctl allow-host ember.example.com
+```
+
+or list every public name you use in `web.hosts`
+(`EMBERD_HOSTS=ember.example.com`, several separated by commas) and restart.
+With `web.hosts` set nothing is learned: the list is all there is. Addresses,
+names without a dot (`nas`, a Docker service) and names ending in `.localhost`,
+`.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` always
+work and need no listing.
+
 Over plain HTTP from another computer it still works, and says so: the log
 warns at every start and the sign-in page shows that the password would travel
 unencrypted. The Docker image listens on every address, so that the port can be
@@ -177,11 +198,13 @@ list with comments.
 | `web.root` | `EMBERD_WEB_ROOT` | `<resource_dir>/web` |
 | `web.listen` | `EMBERD_LISTEN` | `127.0.0.1:4711` (a bare port means 127.0.0.1) |
 | `web.tls_cert`, `web.tls_key` | `EMBERD_TLS_CERT`, `EMBERD_TLS_KEY` | none: plain HTTP |
+| `web.hosts` | `EMBERD_HOSTS` | unset: learned from sign-ins; `[]` in the file allows only addresses and local names |
 | `folders.download` | `EMBERD_DOWNLOAD_DIR` | Ember's default in the home folder |
 | `folders.shared` | `EMBERD_SHARED_DIRS` | none |
 | `folders.browse_under` | `EMBERD_BROWSE_UNDER` | none |
 
-The folder variables take a list separated by `:`. Unknown keys are refused, so
+The folder variables take a list separated by `:`, and `EMBERD_HOSTS` one
+separated by commas. Unknown keys are refused, so
 a typing mistake stops `emberd` rather than being ignored.
 
 **Folders** have to be full paths, outside the data folder, and outside system
@@ -238,7 +261,8 @@ into shared code fails to build there.
   and is logged, since a page that still offers it is a bug.
 - `GET /api/events` is a WebSocket carrying `{ event, payload }`. A page that
   falls behind is closed with code 4000 and reloads; one whose session ended
-  is closed with 4001 and shows the sign-in.
+  is closed with 4001 and shows the sign-in. A page whose first try at the
+  stream fails says so and reloads once it opens, at most once a minute.
 - `GET /api/media/{path}` serves the library's audio and video for the
   player, with the desktop's `ember-media` checks.
 - `GET /api/file/{path}` is *Save to this device*: only a file in the library
@@ -265,7 +289,8 @@ into shared code fails to build there.
   start; a file sent to a friend or a room moves to `emberd-sent/` until it
   has been offered for two weeks, as an attachment waits a week to be taken.
 - Sign-in: `/api/session`, `/api/setup`, `/api/login`, `/api/logout`,
-  `/api/password`, and `/api/restart` for Settings' restart.
+  `/api/password`, and `/api/restart` for Settings' restart. `/api/host`
+  remembers a public name for `emberd ctl allow-host`.
 - **The control socket** serves the same routes to `emberd ctl`, on a Unix
   socket: `/run/emberd/emberd.sock` under systemd (its folder open to the
   `emberd` group), `<data>/emberd.sock` otherwise (`emberd` alone), or where
@@ -292,19 +317,46 @@ do.
   sign-in needs a session or the API token; the `Origin`, if any, must be this
   server; and a request that changes anything must carry `X-Ember-Request`,
   which a form on another site cannot send. There are no CORS headers.
+- **`Host` is checked,** against `web.hosts` if it is set, else against the
+  names learned. A reverse proxy's domain and a rebound one look the same from
+  here, but a rebound page never has a session: the cookie belongs to the name
+  it was set for. So a request with a session or the API token is let in by any
+  name, and teaches it, as does a sign-in; a failed one teaches nothing. Any
+  other request by an unknown public name is refused with 421, in plain text,
+  whatever it asks for: a page, the sign-in or the event stream. Before the
+  first sign-in since names were kept, by any address or name, unknown ones are
+  still answered and logged, or the owner of a domain whose session had run out
+  before an upgrade could not sign in. A browser that stays signed in by an
+  address or local name does not end that; its next sign-in does. The latest 16
+  names are kept in `emberd-auth.json`. From a proxy on this computer every
+  public name in `X-Forwarded-Host` has to be known, or listed, as well as the
+  one in `Host`. A proxy that passes neither hides the name, so give it
+  a fixed `server_name`. `/api/health` and the control socket answer whatever
+  the name.
 - **Wrong passwords slow down:** three are free, then each address waits twice
   as long as the last time, up to five minutes, even for the right one. Behind
   a reverse proxy every browser comes from the proxy's address, so they share
   one count. An attempt is counted as it starts, so many sent at once are
   slowed like many sent one after another; an IPv6 address counts by its /64,
   the block one machine is given; and the addresses remembered are capped, so
-  a flood from many of them cannot grow the list without end.
+  a flood from many of them cannot grow the list without end. Thirty wrong
+  tries in ten minutes from all addresses together make every new address
+  wait. An address that logged in within 30 days (the latest 64, since `emberd`
+  started and the password last changed) and a signed-in browser changing the
+  password are spared that shared wait, never their own. `emberd` does not
+  read a proxy's `X-Forwarded-For`, so behind one a stranger's wrong tries
+  still make everyone wait.
+- **A password check that a password change overtakes fails,** so a sign-in or
+  a second change already under way with the old password does not go through.
 - **Load has limits.** Two password checks run at once (Argon2 takes a moment
   and 19 MiB each); more wait their turn, or are told after 20 seconds that
   `emberd` is busy. Sign-in requests are at most 16 KiB, 256 connections are
   served at once (and 64 more on the control socket, counted apart), and a
   connection has 30 seconds to send its headers and 15 to finish a TLS
-  handshake.
+  handshake. One that takes none of its answer for two minutes is closed; any
+  progress starts that over. What a signed-in browser asked for gets an hour,
+  since a paused video or download stops reading: a player cut off after that
+  asks for the rest by range, while a download has to be started again.
 - **The API token** in `emberd-cli-token` lets scripts call the same interface
   with `Authorization: Bearer`, without the same-site checks a browser needs.
   Changing the password replaces it, so a token that leaked with the password
@@ -315,6 +367,19 @@ do.
 - **The interface's listener is the one socket outside `net_bind`,** on
   purpose: it is for the administrator, and must stay on loopback or the LAN
   when *Connect through* keeps everything else on a VPN.
+- ***Connect through* holds each socket to the device** (`SO_BINDTODEVICE`), so
+  a VPN that is up without holding the route lets nothing out another way. From
+  Linux 5.7 on that needs no privilege, in a container either; before it,
+  `CAP_NET_RAW`, which Docker grants to root in the container but not to the
+  user the image runs as. Where it is refused `emberd` stays offline and logs
+  why. In a container the interface is the container's own (`eth0`, or the VPN's
+  when the container shares its network). A device taken down and made again,
+  as some VPN clients do to reconnect, takes a restart of `emberd`. An HTTP
+  proxy on loopback cannot be reached from a socket held to another device.
+- **Name lookups (DNS) are not kept on it.** They go through the system's
+  resolver, which may ask a server outside the VPN; set the VPN's DNS servers
+  on the host, or with `--dns` for a container. UPnP's search, made only when
+  the interface is not a VPN's, is bound to its address alone.
 
 ### Folders and files
 

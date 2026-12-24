@@ -73,8 +73,8 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
         // A follower of a feed of ours, for its list: the envelope named the
         // feed's own presence capability, so whoever it is holds its link.
         if offer.feed_salt.is_some() {
-            let Some(slot) = crate::network::feed_reach::relay_slot() else {
-                tracing::debug!("Ignoring a feed relay ticket: all feed relay slots are taken");
+            let Some(slot) = crate::network::feed_reach::relay_slot(&offer.initiator_id) else {
+                tracing::debug!("Ignoring a feed relay ticket: no feed relay slot for its follower");
                 continue;
             };
             let ticket_id = offer.ticket_id;
@@ -117,10 +117,7 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
             continue;
         }
         if let Some(channel_id) = offer.channel_id {
-            if state.channel_relay_outboxes.len()
-                + state.channel_relay_pending.len()
-                >= MAX_CHANNEL_RELAY_SESSIONS
-            {
+            if channel_relay_slots_full(&state.channel_relay_rooms, &channel_id) {
                 continue;
             }
             let members = rosters.entry(channel_id).or_insert_with(|| {
@@ -151,12 +148,13 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
             if !friend_relay_ticket_sessions_in_flight.insert(ticket_id.clone()) {
                 continue;
             }
+            let session_id = next_channel_relay_session_id();
             state.channel_relay_pending.insert(peer_pubkey);
+            state.channel_relay_rooms.insert(peer_pubkey, (session_id, channel_id));
             let rv_url = settings.rendezvous_url.clone();
             let done_tx = friend_relay_ticket_session_done_tx.clone();
             let event_tx = channel_relay_event_tx.clone();
             let fc_our_ember_hash = ember_hash;
-            let session_id = next_channel_relay_session_id();
             tokio::spawn(async move {
                 // Clears `channel_relay_pending` however this task
                 // ends, including the accept failures below.

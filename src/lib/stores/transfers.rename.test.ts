@@ -73,6 +73,36 @@ const fakeDocument = {
 
 const store = await import('./transfers');
 
+describe('confirming a cancel', () => {
+  const rows = [
+    { ...row('running') },
+    { ...row('done'), status: 'completed' as const },
+    { ...row('broken'), status: 'failed' as const },
+  ];
+
+  it('takes a download that completed meanwhile off the list instead', () => {
+    expect(store.splitConfirmedCancel(['running', 'done'], rows)).toEqual({ cancel: ['running'], remove: ['done'] });
+  });
+
+  it('still cancels one that failed meanwhile, or is no longer listed', () => {
+    expect(store.splitConfirmedCancel(['broken', 'gone'], rows)).toEqual({ cancel: ['broken', 'gone'], remove: [] });
+  });
+});
+
+describe('saving hidden columns', () => {
+  const keys = ['size', 'category', 'started_at'];
+
+  it('saves what is shown in a wide window', () => {
+    expect(store.hiddenColumnsToSave(keys, { size: false, category: true }, null)).toEqual(['category']);
+  });
+
+  it('saves the layout from before a narrow window compacted it', () => {
+    const compacted = { size: true, category: true, started_at: true };
+    const before = { size: true, category: false, started_at: false };
+    expect(store.hiddenColumnsToSave(keys, compacted, before)).toEqual(['size']);
+  });
+});
+
 describe('renaming a download', () => {
   const name = () => get(store.transfers).find((t) => t.id === 'a')?.file_name;
 

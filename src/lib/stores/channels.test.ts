@@ -560,9 +560,9 @@ describe('transfer snapshots', () => {
 
 describe('unread counters', () => {
   it('hands back the same array when there is nothing to change', () => {
-    // Not a micro-optimisation. `ChatConversation` calls `clearChannelUnread`
-    // from the same effect that reads the channel it is displaying, so an
-    // unconditional copy fed that effect its own output and span forever.
+    // Not a micro-optimisation. An effect that reads the room it shows and
+    // clears its badge would be fed its own output by an unconditional copy,
+    // and one did spin forever.
     channels.set([room({ channel_id: A, unread: 0 })]);
     const before = get(channels);
     clearChannelUnread(A);
@@ -688,6 +688,86 @@ describe('unread counters', () => {
     await first;
     expect(get(channels).map((r) => r.name)).toEqual(['New room']);
     await second;
+  });
+});
+
+describe('a room marked read in any window', () => {
+  const line = (id: number, message = 'hello', channelId = A) =>
+    eventHandlers.get('ember:channel-message')?.({
+      payload: { id, channel_id: channelId, direction: 'received', message, sender_pubkey: 'ee'.repeat(32) },
+    });
+  const marked = (payload: unknown) => eventHandlers.get('ember:channel-marked-read')?.({ payload });
+  const unread = (channelId = A) => get(channels).find((r) => r.channel_id === channelId)?.unread;
+
+  beforeEach(async () => {
+    vi.mocked(listChannels).mockResolvedValue([
+      room({ channel_id: A, unread: 2 }),
+      room({ channel_id: B, unread: 4 }),
+    ]);
+    await initChannelsStore();
+  });
+
+  it('clears the lines it covered and leaves other rooms alone', () => {
+    line(7);
+    expect(unread()).toBe(3);
+    marked({ channel_id: A.toUpperCase(), up_to: 7 });
+    expect(unread()).toBe(0);
+    expect(unread(B)).toBe(4);
+  });
+
+  it('keeps the badge of a line that arrived meanwhile', () => {
+    line(7);
+    line(8);
+    marked({ channel_id: A, up_to: 7 });
+    expect(unread()).toBe(1);
+    marked({ channel_id: A, up_to: 8 });
+    expect(unread()).toBe(0);
+  });
+
+  it('does not count a line whose own event comes after the read that covered it', () => {
+    marked({ channel_id: A, up_to: 8 });
+    line(8);
+    expect(unread()).toBe(0);
+    line(9);
+    expect(unread()).toBe(1);
+  });
+
+  it('keeps the mention flag only for a later line that earned it', () => {
+    appSettings.set({ channel_username: 'Ada', nickname: '' } as AppSettings);
+    line(7, 'hi @Ada');
+    line(8, 'nothing much');
+    marked({ channel_id: A, up_to: 7 });
+    expect(unread()).toBe(1);
+    expect(get(channelUnreadMentions)).toEqual([]);
+    line(9, 'Ada?');
+    marked({ channel_id: A, up_to: 8 });
+    expect(get(channelUnreadMentions)).toEqual([A]);
+    appSettings.set(null);
+  });
+
+  it('outlasts a snapshot asked for before it, and gives way to one after', async () => {
+    let release!: (value: ChannelInfo[]) => void;
+    vi.mocked(listChannels).mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+    const refresh = refreshChannels();
+    marked({ channel_id: A, up_to: 7 });
+    release([room({ channel_id: A, unread: 2 })]);
+    await refresh;
+    expect(unread()).toBe(0);
+
+    vi.mocked(listChannels).mockResolvedValueOnce([room({ channel_id: A, unread: 1 })]);
+    await refreshChannels();
+    expect(unread()).toBe(1);
+  });
+
+  it('changes nothing when there is nothing to clear, or the event is malformed', () => {
+    marked({ channel_id: A, up_to: 7 });
+    const before = get(channels);
+    marked({ channel_id: A, up_to: 7 });
+    marked({ channel_id: B });
+    marked({ channel_id: B, up_to: '9' });
+    marked({ channel_id: 'nope', up_to: 9 });
+    marked(null);
+    expect(get(channels)).toBe(before);
   });
 });
 

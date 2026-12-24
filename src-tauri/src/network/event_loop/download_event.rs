@@ -12,7 +12,8 @@ const DOWNLOAD_FOLDER_NOTICE_INTERVAL_SECS: i64 = 300;
 
 fn emit_download_folder_unavailable(app_handle: &crate::host::AppHandle) {
     static LAST_NOTICE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    let now = chrono::Utc::now().timestamp();
+    // Never near the zero above, so the first notice is not held back.
+    let now = crate::network::monotonic_secs();
     let last = LAST_NOTICE.load(std::sync::atomic::Ordering::Relaxed);
     if now.saturating_sub(last) < DOWNLOAD_FOLDER_NOTICE_INTERVAL_SECS
         || LAST_NOTICE
@@ -141,6 +142,7 @@ fn aich_recovery_candidate<'a>(
 ) -> Option<&'a ed2k::sources::DownloadSourceEntry> {
     let askable = pfs.sources.iter().filter(|s| {
         !failed_ips.contains(&s.ip)
+            && !s.is_called_back()
             && matches!(
                 s.state,
                 ed2k::sources::DownloadSourceState::OnQueue { .. }
@@ -921,6 +923,8 @@ pub(in crate::network) async fn on_download_event(
                     // file with no record and no denial, which the next scan
                     // would share.
                     if !completed_shared {
+                        // The denial recorded above, for the upload listener.
+                        sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
                         state.known_met_save_soon = true;
                     }
                     if completed_friends_only {
@@ -1783,12 +1787,17 @@ pub(in crate::network) async fn on_download_event(
                                 Some(SourceFailureKind::InsufficientDisk) => 0,
                                 None => 1,
                             };
+                            // It lacks the file, so we wait for it there no more.
+                            if matches!(failure_kind, Some(SourceFailureKind::Permanent)) {
+                                ed2k::peer_sessions::release_queued_file(None, v4, &[port], &pfs.file_hash);
+                            }
                             pfs.set_failed_with_penalty(v4, port, penalty, None);
                         }
                     }
                     "no_needed_parts" => pfs.set_none_needed_parts(v4, port, None),
                     "parts_busy" => pfs.set_parts_busy(v4, port, None),
                     "duplicate" => pfs.clear_duplicate_route(v4, port, None),
+                    "not_asked" => pfs.set_not_asked(v4, port, None),
                     "too_many_conns" => pfs.set_too_many_conns(v4, port, None),
                     _ => {}
                 }

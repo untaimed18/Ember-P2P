@@ -40,7 +40,9 @@ use super::ember::attach::{
     ATTACH_OFFER_TTL_SECS,
 };
 use super::ed2k::credits::CreditManager;
+use super::ed2k::friend_connect::{check_friend_dial, serve_punch_refusal};
 use super::ed2k::secure_stream::SecureStreamParts;
+use super::ed2k::upload::ServeDialRefusal;
 use super::ember::attach_stream::{self, FetchError, HeldSource, SourceStamp};
 use super::ember::attach_tcp;
 use super::NetworkState;
@@ -303,6 +305,29 @@ pub(super) fn dial_target(ip: IpAddr, port: u16) -> Option<SocketAddr> {
         return None;
     }
     Some(SocketAddr::new(ip, port))
+}
+
+/// How long a punch waits for an IP filter that is still being read. The
+/// friend goes on dialling for about as long.
+const PUNCH_FILTER_WAIT: Duration = Duration::from_secs(15);
+
+/// Whether to punch toward a friend who is fetching a file we offered. They
+/// come to us, so the listener's rule holds rather than the one for dials we
+/// start: a ban always, the IP filter when it applies to incoming connections.
+async fn may_punch_friend(target: SocketAddr, filter_incoming: bool, filter_wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + filter_wait;
+    loop {
+        let refusal = match serve_punch_refusal(target, filter_incoming) {
+            None => return true,
+            Some(ServeDialRefusal::NotNow(_)) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Some(refusal) => refusal,
+        };
+        debug!("Chat attachment: no punch to {target}: {refusal:?}");
+        return false;
+    }
 }
 
 /// A friend at this address reaches us without crossing our NAT: on the same
@@ -1272,7 +1297,13 @@ pub(super) async fn on_reply(
         emit_by_id(app, db, &xfer_hex);
         if let (Some(port), Some(endpoint), Some(addr)) = (quic_port, quic_endpoint(state), peer_addr) {
             if let Some(target) = dial_target(addr.ip(), port) {
-                spawn_punch(endpoint, state.local_ed25519_seed, friend, target);
+                let seed = state.local_ed25519_seed;
+                let filter_incoming = settings.filter_incoming_connections;
+                tokio::spawn(async move {
+                    if may_punch_friend(target, filter_incoming, PUNCH_FILTER_WAIT).await {
+                        spawn_punch(endpoint, seed, friend, target);
+                    }
+                });
             }
         }
         return;
@@ -2052,6 +2083,9 @@ enum AcceptDial {
     /// The session it would go out on is relayed. A passing state: the offer
     /// keeps waiting for a direct session, as it would for no session.
     Relayed,
+    /// The IP filter or the ban list has the address. Ours to change, so the
+    /// offer keeps waiting.
+    Refused,
     /// Nothing that can be dialled: the offer is over.
     Nowhere,
 }
@@ -2067,6 +2101,7 @@ fn accept_dial(
         None => offered_from,
     };
     match peer_addr.and_then(|addr| dial_target(addr.ip(), quic_port)) {
+        Some(dial) if check_friend_dial(dial).is_err() => AcceptDial::Refused,
         Some(dial) => AcceptDial::To(dial, peer_addr),
         None => AcceptDial::Nowhere,
     }
@@ -2121,6 +2156,13 @@ async fn accept_offer(
         AcceptDial::Relayed => {
             state.attach_inbound.insert(xfer_id, inbound);
             return Err(relayed());
+        }
+        AcceptDial::Refused => {
+            state.attach_inbound.insert(xfer_id, inbound);
+            return Err(coded(
+                "peers_attach_blocked",
+                "Your friend's address is blocked by your IP filter or ban list, so the file can't be downloaded.",
+            ));
         }
         AcceptDial::Nowhere => {
             let _ = send_ext(
@@ -2357,6 +2399,11 @@ async fn dial_quic(
     key: &[u8],
     attempt: u32,
 ) -> Result<quinn::Connection, ReceiveFailure> {
+    // Each attempt asks again: the filter may only have been loading.
+    if let Err(e) = check_friend_dial(ctx.dial) {
+        info!("Chat attachment: dial {}/{FETCH_ATTEMPTS} to {}: {e}", attempt + 1, ctx.dial);
+        return Err(ReceiveFailure::Unreachable(e.to_string()));
+    }
     let dialled = tokio::time::timeout(
         DIAL_TIMEOUT,
         super::ember::quic::connect_pinned(&ctx.endpoint, ctx.dial, "ember", Some((cert, key, ctx.friend))),
@@ -2526,7 +2573,7 @@ async fn dial_friend_tcp(
 ) -> Option<(SocketAddr, SecureStreamParts)> {
     let our_hash = super::ember::crypto::node_id_from_ed25519_bytes(&ctx.our_pubkey)?;
     for &addr in targets {
-        match attach_tcp::dial_secure(addr, our_hash, ctx.our_pubkey, ctx.seed, ctx.friend).await {
+        match attach_tcp::dial_friend_secure(addr, our_hash, ctx.our_pubkey, ctx.seed, ctx.friend).await {
             Ok(connected) => {
                 info!("Chat attachment: reached the sender over TCP at {addr}");
                 return Some((addr, connected));
@@ -3382,6 +3429,35 @@ mod tests {
         assert!(dial_target("224.0.0.1".parse().unwrap(), 41330).is_none());
         assert!(dial_target("255.255.255.255".parse().unwrap(), 41330).is_none());
         assert!(dial_target("203.0.113.7".parse().unwrap(), 0).is_none());
+    }
+
+    /// A friend fetching what we offered is punched toward by the rule their
+    /// connection is taken by: a ban holds, the IP filter only when it applies
+    /// to incoming connections, and one still being read is waited for.
+    #[tokio::test]
+    async fn a_friend_is_punched_toward_by_the_listeners_rule() {
+        use crate::network::ed2k::friend_connect::test_dial_policy;
+        let at = |ip: &str| dial_target(ip.parse().unwrap(), 41330).unwrap();
+        let v4 = |ip: &str| ip.parse::<std::net::Ipv4Addr>().unwrap();
+        let range = Some((v4("8.8.8.0"), v4("8.8.8.255")));
+        let _policy = test_dial_policy::install(&[v4("9.9.9.9")], range, true);
+
+        let wait = Duration::from_secs(10);
+        assert!(may_punch_friend(at("8.8.8.8"), false, wait).await, "let in as it is");
+        assert!(!may_punch_friend(at("8.8.8.8"), true, wait).await);
+        assert!(may_punch_friend(at("192.168.1.20"), false, wait).await, "a friend on the LAN");
+        for filter_incoming in [false, true] {
+            assert!(!may_punch_friend(at("::ffff:9.9.9.9"), filter_incoming, wait).await, "banned");
+        }
+
+        test_dial_policy::set_filter_loading(true);
+        let (allowed, ()) = tokio::join!(may_punch_friend(at("1.1.1.1"), true, wait), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            test_dial_policy::set_filter_loading(false);
+        });
+        assert!(allowed, "once the list is read");
+        test_dial_policy::set_filter_loading(true);
+        assert!(!may_punch_friend(at("1.1.1.1"), true, Duration::ZERO).await, "but not for ever");
     }
 
     /// The QUIC endpoint is bound on IPv4, so a session that arrived on a
@@ -4437,6 +4513,11 @@ mod tests {
         );
         assert_eq!(accept_dial(Some(Some(now_at)), Some(offered), 0), AcceptDial::Nowhere);
         assert_eq!(accept_dial(None, None, 41330), AcceptDial::Nowhere);
+
+        // A banned address is not dialled, and the offer is not over for it.
+        let banned = "198.51.100.7".parse().unwrap();
+        let _policy = crate::network::ed2k::friend_connect::test_dial_policy::ban(&[banned]);
+        assert_eq!(accept_dial(Some(Some(now_at)), Some(offered), 41330), AcceptDial::Refused);
     }
 
     /// No session back within the five minutes a release leaves: both ends

@@ -52,33 +52,140 @@ const MAX_DECOMPRESSION_RATIO: u64 = 200;
 /// can size its own timeout as this plus a verification allowance, rather than
 /// hardcoding a number that silently stops covering both phases.
 pub(crate) const RECOVERY_WALL_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+/// How much of [`RECOVERY_WALL_TIME`] a ZIP may spend finding its entries. The
+/// rest is for writing them out, which only starts once they are all known.
+const ZIP_SCAN_WALL_TIME: std::time::Duration = std::time::Duration::from_secs(80);
+
+/// The recovery ran out of time. Unlike any other error it leaves what was
+/// recovered so far standing.
+#[derive(Debug)]
+struct RecoveryTimedOut;
+
+impl std::fmt::Display for RecoveryTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive recovery exceeded wall-time limit")
+    }
+}
+
+impl std::error::Error for RecoveryTimedOut {}
 
 struct RecoveryBudget<'a> {
     started: std::time::Instant,
+    /// Time from `started` after which [`Self::check`] fails.
+    limit: std::time::Duration,
     output_bytes: u64,
     entries: usize,
     cancelled: &'a AtomicBool,
+    /// Lets this many checks pass, then times out once.
+    #[cfg(test)]
+    expire_after: std::cell::Cell<Option<u32>>,
+}
+
+/// Deletes a recovery output unless the recovery kept it.
+struct RemoveUnlessKept<'a> {
+    path: PathBuf,
+    allowed_roots: &'a [String],
+    kept: bool,
+}
+
+impl Drop for RemoveUnlessKept<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = crate::security::filesystem::remove_approved_file(&self.path, self.allowed_roots);
+        }
+    }
+}
+
+/// Finds where a header may start in a range of the `.part`, reading it a
+/// window at a time: a seek and a read for each byte could not get through
+/// more than some tens of megabytes before the time ran out.
+struct HeaderScan {
+    buf: Vec<u8>,
+    /// File offset of `buf[0]`, and how many bytes of `buf` are that read.
+    base: u64,
+    len: usize,
+}
+
+impl HeaderScan {
+    fn new() -> Self {
+        Self { buf: vec![0u8; 1024 * 1024], base: 0, len: 0 }
+    }
+
+    /// The first offset from `pos` on whose `need` bytes lie before
+    /// `range_end` and satisfy `is_start`. `None` when there is none, or the
+    /// range can no longer be read. Leaves `input` at any position.
+    #[allow(clippy::too_many_arguments)]
+    fn next(
+        &mut self,
+        input: &mut std::fs::File,
+        mut pos: u64,
+        range_end: u64,
+        need: usize,
+        budget: &RecoveryBudget,
+        control: Option<&TransferControl>,
+        is_start: impl Fn(&[u8]) -> bool,
+    ) -> anyhow::Result<Option<u64>> {
+        let need_bytes = need as u64;
+        while pos.saturating_add(need_bytes) <= range_end {
+            if pos < self.base || pos + need_bytes > self.base + self.len as u64 {
+                budget.check(control)?;
+                self.len = 0;
+                let want = (range_end - pos).min(self.buf.len() as u64) as usize;
+                input.seek(SeekFrom::Start(pos))?;
+                if input.read_exact(&mut self.buf[..want]).is_err() {
+                    return Ok(None);
+                }
+                self.base = pos;
+                self.len = want;
+            }
+            let from = (pos - self.base) as usize;
+            let read = &self.buf[from..self.len];
+            if let Some(at) = read.windows(need).position(&is_start) {
+                return Ok(Some(pos + at as u64));
+            }
+            // Past every offset whose `need` bytes were all in the window.
+            pos += (read.len() - need + 1) as u64;
+        }
+        Ok(None)
+    }
 }
 
 impl<'a> RecoveryBudget<'a> {
     fn new(cancelled: &'a AtomicBool) -> Self {
         Self {
             started: std::time::Instant::now(),
+            limit: RECOVERY_WALL_TIME,
             output_bytes: 0,
             entries: 0,
             cancelled,
+            #[cfg(test)]
+            expire_after: std::cell::Cell::new(None),
         }
     }
 
-    fn check(&self, control: Option<&TransferControl>) -> anyhow::Result<()> {
+    fn check_cancelled(&self, control: Option<&TransferControl>) -> anyhow::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             anyhow::bail!("archive recovery cancelled");
         }
         if control.is_some_and(TransferControl::is_cancelled) {
             anyhow::bail!("archive recovery cancelled");
         }
-        if self.started.elapsed() > RECOVERY_WALL_TIME {
-            anyhow::bail!("archive recovery exceeded wall-time limit");
+        Ok(())
+    }
+
+    /// Fails when the recovery was cancelled, or with [`RecoveryTimedOut`]
+    /// when its time is up.
+    fn check(&self, control: Option<&TransferControl>) -> anyhow::Result<()> {
+        self.check_cancelled(control)?;
+        #[cfg(test)]
+        if let Some(left) = self.expire_after.get() {
+            self.expire_after.set(left.checked_sub(1));
+            if left == 0 {
+                return Err(RecoveryTimedOut.into());
+            }
+        }
+        if self.started.elapsed() > self.limit {
+            return Err(RecoveryTimedOut.into());
         }
         Ok(())
     }
@@ -145,7 +252,8 @@ pub fn recover_archive(
     // archive entries are sanitized separately by
     // `sanitize_zip_entry_name` (zip path) and
     // `sanitize_archive_name_in_place` (RAR/ACE paths).
-    let safe_stem_full = crate::security::sanitize_filename(&stem);
+    // Cut short enough for the suffix added below to fit in a file name.
+    let safe_stem_full = crate::security::sanitize_filename(super::preview::derived_stem(&stem));
     let safe_ext = crate::security::sanitize_filename(&ext);
     let input_size = std::fs::metadata(part_path)?.len();
     if input_size > MAX_RECOVERY_INPUT_BYTES {
@@ -183,14 +291,14 @@ pub fn recover_archive(
             Err(error) => return Err(error.into()),
         }
     }
-    let (output_path, mut output_file) =
+    let (output_path, created) =
         output.ok_or_else(|| anyhow::anyhow!("could not allocate exclusive recovery output"))?;
-    if let Err(error) = crate::security::restrict_open_file_permissions_checked(&output_file, false)
-    {
-        drop(output_file);
-        let _ = crate::security::filesystem::remove_approved_file(&output_path, allowed_roots);
-        return Err(error.into());
-    }
+    let mut unfinished =
+        RemoveUnlessKept { path: output_path.clone(), allowed_roots, kept: false };
+    // Declared after the guard, so every early return closes the file before
+    // the guard deletes it.
+    let mut output_file = created;
+    crate::security::restrict_open_file_permissions_checked(&output_file, false)?;
 
     let (_, mut input) =
         crate::security::filesystem::open_existing_approved(part_path, allowed_roots, false)?;
@@ -230,28 +338,16 @@ pub fn recover_archive(
         }
         _ => Err(anyhow::anyhow!("unsupported archive format: .{ext}")),
     };
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            drop(output_file);
-            let _ = crate::security::filesystem::remove_approved_file(&output_path, allowed_roots);
-            return Err(error);
-        }
-    };
+    let result = result?;
 
     if result > 0 {
         if crate::security::filesystem::object_identity(&verified_output_dir)?
             != output_dir_identity
         {
-            drop(output_file);
-            let _ = crate::security::filesystem::remove_approved_file(&output_path, allowed_roots);
             anyhow::bail!("archive recovery input/output root changed during recovery");
         }
-        if let Err(error) = output_file.sync_all() {
-            drop(output_file);
-            let _ = crate::security::filesystem::remove_approved_file(&output_path, allowed_roots);
-            return Err(error.into());
-        }
+        output_file.sync_all()?;
+        unfinished.kept = true;
         info!(
             "Archive recovery complete: {result} entries recovered to {}",
             output_path
@@ -261,10 +357,35 @@ pub fn recover_archive(
         );
         Ok(output_path)
     } else {
-        drop(output_file);
-        let _ = crate::security::filesystem::remove_approved_file(&output_path, allowed_roots);
         anyhow::bail!("no valid archive entries found in downloaded data");
     }
+}
+
+/// What a single-pass recovery has written: entries counted, and where the
+/// output ends after the last whole one.
+#[derive(Default)]
+struct WrittenEntries {
+    count: usize,
+    end: u64,
+}
+
+/// Settle a single-pass recovery that `scan` ended: one that ran out of time
+/// keeps its whole entries, without the piece of the one it was writing.
+fn settle_written(
+    output: &mut std::fs::File,
+    scan: anyhow::Result<()>,
+    written: &WrittenEntries,
+) -> anyhow::Result<usize> {
+    if let Err(error) = scan {
+        if written.count == 0 || !error.is::<RecoveryTimedOut>() {
+            return Err(error);
+        }
+        info!("Archive recovery ran out of time; keeping the {} entries found so far", written.count);
+        output.set_len(written.end)?;
+        output.seek(SeekFrom::Start(written.end))?;
+    }
+    output.flush()?;
+    Ok(written.count)
 }
 
 fn is_filled(start: u64, end: u64, filled: &[(u64, u64)]) -> bool {
@@ -297,7 +418,6 @@ struct ZipLocalEntry {
     method: u16,
     flags: u16,
     file_name: Vec<u8>,
-    extra: Vec<u8>,
     mod_time: u16,
     mod_date: u16,
     data_offset: u64,
@@ -340,10 +460,32 @@ fn recover_zip(
     budget: &mut RecoveryBudget,
     control: Option<&TransferControl>,
 ) -> anyhow::Result<usize> {
+    let mut entries: Vec<ZipLocalEntry> = Vec::new();
+    budget.limit = ZIP_SCAN_WALL_TIME;
+    let scanned = scan_zip_entries(input, filled, budget, control, &mut entries);
+    budget.limit = RECOVERY_WALL_TIME;
+    if let Err(error) = scanned {
+        if entries.is_empty() || !error.is::<RecoveryTimedOut>() {
+            return Err(error);
+        }
+        info!("ZIP recovery ran out of time; keeping the {} entries found so far", entries.len());
+    }
+    write_zip_entries(input, output, &entries, budget, control)
+}
+
+/// Find the whole, valid entries in the `filled` ranges, adding each to
+/// `entries` as it is found, so an error leaves those before it.
+fn scan_zip_entries(
+    input: &mut std::fs::File,
+    filled: &[(u64, u64)],
+    budget: &mut RecoveryBudget,
+    control: Option<&TransferControl>,
+    entries: &mut Vec<ZipLocalEntry>,
+) -> anyhow::Result<()> {
     let file_size = input.metadata()?.len();
     let central = read_zip_central_directory(input, file_size, filled, budget, control)?;
-    let mut entries: Vec<ZipLocalEntry> = Vec::new();
-    let mut buf = [0u8; 4];
+    let magic = ZIP_LOCAL_HEADER_MAGIC.to_le_bytes();
+    let mut scan = HeaderScan::new();
 
     // Scan filled ranges for ZIP local file headers
     // Count iterations rather than testing `pos` alignment. The entry-skip
@@ -354,19 +496,19 @@ fn recover_zip(
     let mut steps: u32 = 0;
     for &(range_start, range_end) in filled {
         let mut pos = range_start;
-        while pos + ZIP_LOCAL_HEADER_SIZE as u64 <= range_end {
+        while let Some(found) = scan.next(
+            input,
+            pos,
+            range_end,
+            ZIP_LOCAL_HEADER_SIZE,
+            budget,
+            control,
+            |bytes| bytes.starts_with(&magic),
+        )? {
+            pos = found;
             steps = steps.wrapping_add(1);
             if steps.is_multiple_of(1024) {
                 budget.check(control)?;
-            }
-            input.seek(SeekFrom::Start(pos))?;
-            if input.read_exact(&mut buf).is_err() {
-                break;
-            }
-            let magic = u32::from_le_bytes(buf);
-            if magic != ZIP_LOCAL_HEADER_MAGIC {
-                pos += 1;
-                continue;
             }
 
             input.seek(SeekFrom::Start(pos))?;
@@ -405,25 +547,22 @@ fn recover_zip(
 
             let data_offset =
                 pos + ZIP_LOCAL_HEADER_SIZE as u64 + name_len as u64 + extra_len as u64;
-            // The name and extra field are copied into the output as well, so
-            // they have to be downloaded bytes just as the data does.
+            // The name is copied into the output as well, so it has to be
+            // downloaded bytes just as the data does.
             if !is_filled(pos, data_offset, filled) {
                 pos += 4;
                 continue;
             }
 
-            // Read file name and extra field
+            // The extra field after the name is left behind: it can name the
+            // entry a second time (Info-ZIP's Unicode Path), past the
+            // sanitizing below. Nothing kept needs it: Zip64 sizes are in it
+            // only for the entries skipped above, and a reader that goes by
+            // the central directory never saw it.
             let mut file_name = vec![0u8; name_len];
             if input.read_exact(&mut file_name).is_err() {
                 pos += 4;
                 continue;
-            }
-            let mut extra = vec![0u8; extra_len];
-            if extra_len > 0 {
-                if input.read_exact(&mut extra).is_err() {
-                    pos += 4;
-                    continue;
-                }
             }
 
             let central_entry = central.get(&pos).filter(|c| c.method == method);
@@ -535,7 +674,6 @@ fn recover_zip(
                 method,
                 flags,
                 file_name: safe_file_name,
-                extra,
                 mod_time,
                 mod_date,
                 data_offset,
@@ -544,7 +682,19 @@ fn recover_zip(
             pos = entry_end + sizes.descriptor_len;
         }
     }
+    Ok(())
+}
 
+/// Write the archive of `entries`, copying their data from `input`. Out of
+/// time, it closes the archive after the last entry written whole. Returns
+/// how many it holds.
+fn write_zip_entries(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+    entries: &[ZipLocalEntry],
+    budget: &mut RecoveryBudget,
+    control: Option<&TransferControl>,
+) -> anyhow::Result<usize> {
     if entries.is_empty() {
         return Ok(0);
     }
@@ -572,12 +722,11 @@ fn recover_zip(
     let mut central_dir_entries: Vec<Vec<u8>> = Vec::new();
     let mut copy_buf = vec![0u8; 64 * 1024];
 
-    for entry in &entries {
-        budget.check(control)?;
+    for entry in entries {
+        budget.check_cancelled(control)?;
         budget.reserve_output(
             ZIP_LOCAL_HEADER_SIZE as u64
                 + entry.file_name.len() as u64
-                + entry.extra.len() as u64
                 + entry.compressed_size as u64
                 + ZIP_CENTRAL_DIR_ENTRY_SIZE as u64
                 + entry.file_name.len() as u64,
@@ -590,36 +739,18 @@ fn recover_zip(
             );
         }
 
-        // Write local file header
-        output.write_u32::<LittleEndian>(ZIP_LOCAL_HEADER_MAGIC)?;
-        output.write_u16::<LittleEndian>(20)?; // version needed
-        output.write_u16::<LittleEndian>(entry.flags & !ZIP_FLAG_DATA_DESCRIPTOR)?;
-        output.write_u16::<LittleEndian>(entry.method)?;
-        output.write_u16::<LittleEndian>(entry.mod_time)?;
-        output.write_u16::<LittleEndian>(entry.mod_date)?;
-        output.write_u32::<LittleEndian>(entry.crc32)?;
-        output.write_u32::<LittleEndian>(entry.compressed_size)?;
-        output.write_u32::<LittleEndian>(entry.uncompressed_size)?;
-        output.write_u16::<LittleEndian>(entry.file_name.len() as u16)?;
-        output.write_u16::<LittleEndian>(entry.extra.len() as u16)?;
-        output.write_all(&entry.file_name)?;
-        output.write_all(&entry.extra)?;
-
-        // Copy compressed data
-        input.seek(SeekFrom::Start(entry.data_offset))?;
-        let mut remaining = entry.compressed_size as u64;
-        while remaining > 0 {
-            budget.check(control)?;
-            let to_read = (remaining as usize).min(copy_buf.len());
-            let n = input.read(&mut copy_buf[..to_read])?;
-            if n == 0 {
-                anyhow::bail!(
-                    "short read during archive recovery: {} bytes remaining",
-                    remaining
-                );
+        if let Err(error) = write_zip_entry(input, output, entry, &mut copy_buf, budget, control) {
+            if central_dir_entries.is_empty() || !error.is::<RecoveryTimedOut>() {
+                return Err(error);
             }
-            output.write_all(&copy_buf[..n])?;
-            remaining -= n as u64;
+            info!(
+                "ZIP recovery ran out of time writing; keeping {} of {} entries",
+                central_dir_entries.len(),
+                entries.len()
+            );
+            output.set_len(local_header_offset)?;
+            output.seek(SeekFrom::Start(local_header_offset))?;
+            break;
         }
 
         // Build central directory entry
@@ -655,7 +786,7 @@ fn recover_zip(
     }
     let mut cd_size: u64 = 0;
     for cd in &central_dir_entries {
-        budget.check(control)?;
+        budget.check_cancelled(control)?;
         output.write_all(cd)?;
         cd_size += cd.len() as u64;
     }
@@ -672,15 +803,56 @@ fn recover_zip(
     output.write_u32::<LittleEndian>(ZIP_END_OF_CENTRAL_DIR_MAGIC)?;
     output.write_u16::<LittleEndian>(0)?; // disk number
     output.write_u16::<LittleEndian>(0)?; // disk number with CD
-    output.write_u16::<LittleEndian>(entries.len() as u16)?;
-    output.write_u16::<LittleEndian>(entries.len() as u16)?;
+    output.write_u16::<LittleEndian>(central_dir_entries.len() as u16)?;
+    output.write_u16::<LittleEndian>(central_dir_entries.len() as u16)?;
     output.write_u32::<LittleEndian>(cd_size as u32)?;
     output.write_u32::<LittleEndian>(cd_offset as u32)?;
     output.write_u16::<LittleEndian>(comment.len() as u16)?;
     output.write_all(comment)?;
 
     output.flush()?;
-    Ok(entries.len())
+    Ok(central_dir_entries.len())
+}
+
+/// Write one entry's local header, with no extra field, and its data.
+fn write_zip_entry(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+    entry: &ZipLocalEntry,
+    copy_buf: &mut [u8],
+    budget: &RecoveryBudget,
+    control: Option<&TransferControl>,
+) -> anyhow::Result<()> {
+    output.write_u32::<LittleEndian>(ZIP_LOCAL_HEADER_MAGIC)?;
+    output.write_u16::<LittleEndian>(20)?; // version needed
+    output.write_u16::<LittleEndian>(entry.flags & !ZIP_FLAG_DATA_DESCRIPTOR)?;
+    output.write_u16::<LittleEndian>(entry.method)?;
+    output.write_u16::<LittleEndian>(entry.mod_time)?;
+    output.write_u16::<LittleEndian>(entry.mod_date)?;
+    output.write_u32::<LittleEndian>(entry.crc32)?;
+    output.write_u32::<LittleEndian>(entry.compressed_size)?;
+    output.write_u32::<LittleEndian>(entry.uncompressed_size)?;
+    output.write_u16::<LittleEndian>(entry.file_name.len() as u16)?;
+    output.write_u16::<LittleEndian>(0)?; // extra field length
+    output.write_all(&entry.file_name)?;
+
+    // Copy compressed data
+    input.seek(SeekFrom::Start(entry.data_offset))?;
+    let mut remaining = entry.compressed_size as u64;
+    while remaining > 0 {
+        budget.check(control)?;
+        let to_read = (remaining as usize).min(copy_buf.len());
+        let n = input.read(&mut copy_buf[..to_read])?;
+        if n == 0 {
+            anyhow::bail!(
+                "short read during archive recovery: {} bytes remaining",
+                remaining
+            );
+        }
+        output.write_all(&copy_buf[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
 }
 
 /// Neutralize path-traversal bytes inside an RAR/ACE filename **in
@@ -1170,7 +1342,23 @@ fn crc32_reader_limited(
     let mut total = 0u64;
     loop {
         budget.check(control)?;
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            // The inflater's word for data that is corrupt, cut short or
+            // encrypted: this entry's verdict as well, not the archive's.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                debug!("ZIP entry does not decompress, rejecting entry: {error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         if n == 0 {
             break;
         }
@@ -1220,9 +1408,24 @@ fn recover_rar(
     output.write_all(RAR_SIGNATURE_NEW)?;
     output.write_all(&RAR_MAIN_HEADER)?;
 
+    let mut written = WrittenEntries::default();
+    let scan = scan_rar_entries(input, output, filled, file_size, budget, control, &mut written);
+    settle_written(output, scan, &written)
+}
+
+/// Copy every whole file block in the `filled` ranges to `output`, noting each
+/// in `written` once it is there in full.
+fn scan_rar_entries(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+    filled: &[(u64, u64)],
+    file_size: u64,
+    budget: &mut RecoveryBudget,
+    control: Option<&TransferControl>,
+    written: &mut WrittenEntries,
+) -> anyhow::Result<()> {
     // Scan for RAR file headers in filled ranges
-    let mut recovered = 0usize;
-    let mut buf = [0u8; 7];
+    let mut scan = HeaderScan::new();
     let mut copy_buf = vec![0u8; 64 * 1024];
 
     // Iteration-counted, not `pos`-aligned: the skip strides below are
@@ -1231,29 +1434,21 @@ fn recover_rar(
     let mut steps: u32 = 0;
     for &(range_start, range_end) in filled {
         let mut pos = range_start;
-        while pos + 7 <= range_end {
+        // RAR block: [HEAD_CRC 2][HEAD_TYPE 1][HEAD_FLAGS 2][HEAD_SIZE 2]
+        while let Some(found) = scan.next(input, pos, range_end, 7, budget, control, |bytes| {
+            bytes[2] == RAR_HEAD_FILE && (32..=4096).contains(&le_u16(bytes, 5))
+        })? {
+            pos = found;
             steps = steps.wrapping_add(1);
             if steps.is_multiple_of(1024) {
                 budget.check(control)?;
             }
+
             input.seek(SeekFrom::Start(pos))?;
-            if input.read_exact(&mut buf).is_err() {
-                break;
-            }
-
-            // RAR block: [HEAD_CRC 2][HEAD_TYPE 1][HEAD_FLAGS 2][HEAD_SIZE 2]
-            let head_type = buf[2];
-            if head_type != RAR_HEAD_FILE {
-                pos += 1;
-                continue;
-            }
-
-            let head_flags = u16::from_le_bytes([buf[3], buf[4]]);
-            let head_size = u16::from_le_bytes([buf[5], buf[6]]) as u64;
-            if !(32..=4096).contains(&head_size) {
-                pos += 1;
-                continue;
-            }
+            let mut fixed = [0u8; 7];
+            input.read_exact(&mut fixed)?;
+            let head_flags = le_u16(&fixed, 3);
+            let head_size = le_u16(&fixed, 5) as u64;
 
             // Read the full header
             input.seek(SeekFrom::Start(pos))?;
@@ -1377,14 +1572,13 @@ fn recover_rar(
             }
 
             if !is_dir {
-                recovered += 1;
+                written.count += 1;
             }
+            written.end = output.stream_position()?;
             pos = data_end;
         }
     }
-
-    output.flush()?;
-    Ok(recovered)
+    Ok(())
 }
 
 /// `header` rebuilt around a sanitized name, with a `HEAD_CRC` that matches.
@@ -1477,8 +1671,24 @@ fn recover_ace(
         }
     }
 
+    let mut written = WrittenEntries::default();
+    let scan = scan_ace_entries(input, output, filled, file_size, budget, control, &mut written);
+    settle_written(output, scan, &written)
+}
+
+/// Copy every whole file block in the `filled` ranges to `output`, noting each
+/// in `written` once it is there in full.
+fn scan_ace_entries(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+    filled: &[(u64, u64)],
+    file_size: u64,
+    budget: &mut RecoveryBudget,
+    control: Option<&TransferControl>,
+    written: &mut WrittenEntries,
+) -> anyhow::Result<()> {
     // Scan for ACE file headers
-    let mut recovered = 0usize;
+    let mut scan = HeaderScan::new();
     let mut copy_buf = vec![0u8; 64 * 1024];
 
     // Iteration-counted, not `pos`-aligned: the skip strides below are
@@ -1487,24 +1697,21 @@ fn recover_ace(
     let mut steps: u32 = 0;
     for &(range_start, range_end) in filled {
         let mut pos = range_start;
-        while pos + 10 <= range_end {
+        // ACE block: [HEAD_CRC 2][HEAD_SIZE 2][HEAD_TYPE 1], sized from the type on
+        while let Some(found) = scan.next(input, pos, range_end, 10, budget, control, |bytes| {
+            bytes[4] == ACE_FILE_HEADER_TYPE && (10..=4096).contains(&le_u16(bytes, 2))
+        })? {
+            pos = found;
             steps = steps.wrapping_add(1);
             if steps.is_multiple_of(1024) {
                 budget.check(control)?;
             }
             input.seek(SeekFrom::Start(pos))?;
             let mut header_start = [0u8; 4];
-            if input.read_exact(&mut header_start).is_err() {
-                break;
-            }
+            input.read_exact(&mut header_start)?;
 
             let head_crc = u16::from_le_bytes([header_start[0], header_start[1]]);
             let head_size = u16::from_le_bytes([header_start[2], header_start[3]]) as u64;
-
-            if !(10..=4096).contains(&head_size) {
-                pos += 1;
-                continue;
-            }
 
             // Read the rest of the header
             let mut header_body = vec![0u8; head_size as usize];
@@ -1612,13 +1819,12 @@ fn recover_ace(
                 }
             }
 
-            recovered += 1;
+            written.count += 1;
+            written.end = output.stream_position()?;
             pos = data_end;
         }
     }
-
-    output.flush()?;
-    Ok(recovered)
+    Ok(())
 }
 
 /// ACE `HEAD_CRC`: the low 16 bits of unace's CRC-32 (initial value all ones,
@@ -1741,6 +1947,17 @@ mod tests {
         archive: &[u8],
         recover: RawRecovery,
     ) -> (anyhow::Result<usize>, Vec<u8>) {
+        recover_raw_within(label, archive, recover, None)
+    }
+
+    /// [`recover_raw`], running out of time once `checks` budget checks have
+    /// passed.
+    fn recover_raw_within(
+        label: &str,
+        archive: &[u8],
+        recover: RawRecovery,
+        checks: Option<u32>,
+    ) -> (anyhow::Result<usize>, Vec<u8>) {
         let base = std::env::temp_dir().join(format!(
             "ember-{label}-{}-{}",
             std::process::id(),
@@ -1754,6 +1971,7 @@ mod tests {
         let mut output = std::fs::File::create(&output_path).unwrap();
         let cancelled = AtomicBool::new(false);
         let mut budget = RecoveryBudget::new(&cancelled);
+        budget.expire_after.set(checks);
         let result = recover(
             &mut input,
             &mut output,
@@ -1765,6 +1983,153 @@ mod tests {
         let written = std::fs::read(&output_path).unwrap();
         let _ = std::fs::remove_dir_all(&base);
         (result, written)
+    }
+
+    /// The windowed scan finds what a look at every offset would, headers
+    /// across the edge of a window included, and nothing past the range.
+    #[test]
+    fn the_header_scan_finds_every_start_across_its_windows() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-header-scan-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut data = vec![0u8; 400];
+        for at in [0, 13, 14, 60, 61, 62, 63, 64, 200, 391, 396] {
+            data[at] = b'P';
+        }
+        std::fs::write(&path, &data).unwrap();
+        let mut input = std::fs::File::open(&path).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let budget = RecoveryBudget::new(&cancelled);
+        for (from, to) in [(0u64, 400u64), (5, 399), (61, 210), (395, 400)] {
+            let mut scan = HeaderScan { buf: vec![0u8; 64], base: 0, len: 0 };
+            let mut found = Vec::new();
+            let mut pos = from;
+            while let Some(at) =
+                scan.next(&mut input, pos, to, 7, &budget, None, |b| b[0] == b'P').unwrap()
+            {
+                found.push(at);
+                pos = at + 1;
+            }
+            let expected: Vec<u64> = (from..to)
+                .filter(|&at| at + 7 <= to && data[at as usize] == b'P')
+                .collect();
+            assert_eq!(found, expected, "{from}..{to}");
+        }
+        drop(input);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Running out of time used to throw away every entry already found.
+    #[test]
+    fn a_recovery_that_runs_out_of_time_keeps_its_whole_entries() {
+        let contents = |out: Vec<u8>| -> Vec<(String, usize)> {
+            let mut archive = zip::ZipArchive::new(Cursor::new(out)).unwrap();
+            (0..archive.len())
+                .map(|i| {
+                    let mut file = archive.by_index(i).unwrap();
+                    let mut data = Vec::new();
+                    file.read_to_end(&mut data).unwrap();
+                    (file.name().unwrap().to_string(), data.len())
+                })
+                .collect()
+        };
+        let big = vec![0x42u8; 200_000];
+        let mut zip = stored_zip_entry();
+        zip.extend_from_slice(&zip_local_entry(b"big.bin", &big, 0, big.len() as u32, crc32_of(&big)));
+        // While checking the second entry, then while writing it.
+        for checks in [3, 10] {
+            let (result, out) = recover_raw_within("zip-time", &zip, recover_zip, Some(checks));
+            assert_eq!(result.unwrap(), 1, "after {checks} checks");
+            assert_eq!(contents(out), vec![("a.txt".to_string(), 4)], "after {checks} checks");
+        }
+        let (result, _) = recover_raw_within("zip-no-time", &zip, recover_zip, Some(0));
+        assert!(result.unwrap_err().is::<RecoveryTimedOut>(), "nothing found: that is the reason");
+
+        let mut rar = RAR_SIGNATURE_NEW.to_vec();
+        rar.extend_from_slice(&RAR_MAIN_HEADER);
+        rar.extend_from_slice(&rar_file_entry(b"movie.avi", 0, b"frames"));
+        let whole = rar.len();
+        rar.extend_from_slice(&rar_file_entry(b"big.bin", 0, &big));
+        let (result, out) = recover_raw_within("rar-time", &rar, recover_rar, Some(3));
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(out, rar[..whole], "without the piece of the entry being written");
+
+        let mut ace = ace_file_entry(b"small.txt", b"payload");
+        let whole = ace.len();
+        ace.extend_from_slice(&ace_file_entry(b"big.bin", &big));
+        let (result, out) = recover_raw_within("ace-time", &ace, recover_ace, Some(3));
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(out, ace[..whole]);
+    }
+
+    /// Data that is corrupt, cut short or encrypted makes the inflater return
+    /// an error, which ended the recovery and deleted what it had.
+    #[test]
+    fn a_zip_entry_that_does_not_inflate_costs_only_itself() {
+        let plain = b"compressible text ".repeat(64);
+        let deflated = deflate(&plain);
+        let mut bytes = zip_local_entry(b"corrupt.txt", &[0xFFu8; 32], 8, 64, 0);
+        bytes.extend_from_slice(&zip_local_entry(
+            b"short.txt",
+            &deflated[..deflated.len() - 4],
+            8,
+            plain.len() as u32,
+            crc32_of(&plain),
+        ));
+        bytes.extend_from_slice(&stored_zip_entry());
+        let entries = recover_zip_and("inflate", &bytes, &[(0, bytes.len() as u64)], zip_contents)
+            .expect("the valid entry is recovered");
+        assert_eq!(entries, vec![("a.txt".to_string(), b"TEST".to_vec())]);
+    }
+
+    /// Info-ZIP's Unicode Path field names an entry a second time, where the
+    /// sanitizing of the first name does not reach.
+    #[test]
+    fn a_recovered_zip_entry_carries_no_extra_field() {
+        let hostile = b"../../evil.exe";
+        let mut extra = 0x7075u16.to_le_bytes().to_vec();
+        extra.extend_from_slice(&(5 + hostile.len() as u16).to_le_bytes());
+        extra.push(1);
+        extra.extend_from_slice(&crc32_of(b"a.txt").to_le_bytes());
+        extra.extend_from_slice(hostile);
+        let mut bytes = stored_zip_entry();
+        bytes[28..30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        let name_end = ZIP_LOCAL_HEADER_SIZE + b"a.txt".len();
+        bytes.splice(name_end..name_end, extra);
+
+        let filled = [(0, bytes.len() as u64)];
+        let out = recover_zip_and("extra", &bytes, &filled, |path| {
+            assert_eq!(zip_contents(path), vec![("a.txt".to_string(), b"TEST".to_vec())]);
+            std::fs::read(path).unwrap()
+        })
+        .expect("the entry is recovered");
+        assert_eq!(le_u16(&out, 28), 0);
+        assert!(!out.windows(hostile.len()).any(|bytes| bytes == hostile));
+    }
+
+    #[test]
+    fn an_archive_with_a_name_at_the_limit_is_recovered() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let (root, allowed, base) = approved_recovery_dir("longname");
+        let part = root.join("input.part");
+        let bytes = stored_zip_entry();
+        std::fs::write(&part, &bytes).unwrap();
+        for stem in ["a".repeat(251), "映".repeat(83)] {
+            let recovered = recover_archive(
+                &part,
+                &format!("{stem}.zip"),
+                &[(0, bytes.len() as u64)],
+                &root,
+                &allowed,
+                None,
+                &AtomicBool::new(false),
+            )
+            .expect("its output has a name that fits");
+            assert_eq!(recovered.extension().unwrap(), "zip");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// RAR 5 headers are vint-encoded; read as RAR 3 blocks they are garbage,
@@ -2250,6 +2615,8 @@ mod tests {
             &AtomicBool::new(false),
         )
         .is_err());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["input.part"], "the output it had created is gone");
         let _ = std::fs::remove_dir_all(base);
     }
 

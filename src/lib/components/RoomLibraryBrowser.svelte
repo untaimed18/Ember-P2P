@@ -366,7 +366,7 @@
             <span class="spinner"></span>
             <span>{m.common_loading()}</span>
           </div>
-        {:else if loadError}
+        {:else if loadError && entries.length === 0}
           <div class="shelf-placeholder" role="alert">
             <p class="shelf-load-error">{loadError}</p>
             <button type="button" class="secondary" onclick={() => void load()}>{m.common_retry()}</button>
@@ -434,13 +434,18 @@
               </li>
             {/each}
           </ul>
-          {#if fetched < total}
+          {#if loadError}
+            <!-- A later page failed: the rows already here stay, and Retry
+                 carries on from where they end. -->
+            <p class="shelf-load-error shelf-more-error" role="alert">{loadError}</p>
+          {/if}
+          {#if fetched < total || loadError}
             <div class="shelf-more">
               <button type="button" class="secondary" onclick={() => void load(true)} aria-disabled={loading} aria-busy={loading}>
                 {#if loading}
                   <span class="spinner xs current" aria-hidden="true"></span>
                 {/if}
-                {m.settings_spam_data_show_more()}
+                {loadError ? m.common_retry() : m.settings_spam_data_show_more()}
               </button>
             </div>
           {/if}
@@ -448,7 +453,7 @@
       </div>
 
       <footer class="shelf-footer">
-        {#if loaded && !loadError && !closed && !missing && total > 0}
+        {#if loaded && (!loadError || entries.length > 0) && !closed && !missing && total > 0}
           <span class="shelf-showing" role="status">
             {m.settings_spam_data_showing({ shown: formatNumber(entries.length), count: formatNumber(total) })}
           </span>
@@ -590,6 +595,9 @@
   }
   .shelf-load-error {
     color: var(--danger);
+  }
+  .shelf-more-error {
+    margin: 12px auto 0;
   }
 
   .shelf-list {

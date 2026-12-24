@@ -378,6 +378,223 @@ pub(super) fn try_inject_source(
     }
 }
 
+/// [`try_inject_source`] into the worker of `transfer_id`, or `None` when it
+/// has none: a download waiting for its first worker, which `Closed` would
+/// have mistaken for one whose worker is gone.
+fn offer_to_worker(
+    senders: &HashMap<String, mpsc::Sender<DownloadSource>>,
+    transfer_id: &str,
+    source: &DownloadSource,
+) -> Option<SourceInjectionResult> {
+    senders
+        .get(transfer_id)
+        .map(|sender| try_inject_source(Some(sender), source))
+}
+
+/// Due sources handed back to running downloads per source retry tick (5 s),
+/// over all of them, and at most one to any one download.
+const MAX_ACTIVE_REDIALS_PER_TICK: usize = 4;
+
+/// Sources of one download that may be on their way to a dial before no due
+/// one is added to them.
+const MAX_ACTIVE_REDIALS_CONNECTING: usize = 8;
+
+/// How long a row reads as on its way to a dial after it was handed over. A
+/// worker that let the source go without a word leaves the row behind, and it
+/// must not count for good.
+const ACTIVE_REDIAL_CONNECTING_SECS: u64 = 120;
+
+/// The sources of a running download that are due a TCP reask, longest unasked
+/// first, as `(ip, tcp_port, udp_port, user_hash)`.
+///
+/// Narrower than what a new worker is started from. A row that is connecting
+/// or downloading is a live session's, or a dial waiting for a connection
+/// slot, however long ago it got there, and one refused for want of slots
+/// still has its task waiting for one. A peer that has to call us back is not
+/// dialled at all.
+fn active_redial_candidates(
+    pfs: &ed2k::sources::PerFileSourceList,
+) -> Vec<(Ipv4Addr, u16, u16, Option<[u8; 16]>)> {
+    use ed2k::sources::DownloadSourceState as S;
+    let connecting = pfs
+        .sources
+        .iter()
+        .filter(|s| {
+            s.recently_handed_over()
+                || (matches!(s.state, S::Connecting)
+                    && s.state_changed.elapsed().as_secs() < ACTIVE_REDIAL_CONNECTING_SECS)
+        })
+        .count();
+    if connecting >= MAX_ACTIVE_REDIALS_CONNECTING {
+        return Vec::new();
+    }
+    let mut due: Vec<_> = pfs
+        .sources
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                S::New | S::OnQueue { .. } | S::Failed | S::Unreachable | S::NoneNeededParts
+            ) && !s.ip.is_unspecified()
+                && s.tcp_port != 0
+                && !s.recently_handed_over()
+                && s.can_try_tcp()
+                && pfs.held_source_due(s.ip, s.tcp_port) == Some(true)
+        })
+        .collect();
+    // Those the worker was offered and did not dial go behind the rest, or a
+    // few it keeps declining would take every place each time.
+    due.sort_by_key(|s| (s.last_handed_over(), s.last_asked));
+    due.into_iter()
+        .map(|s| (s.ip, s.tcp_port, s.udp_port, s.source_user_hash))
+        .collect()
+}
+
+/// Hand running downloads the sources of theirs that are due a reask.
+///
+/// A worker redials the peers it knows only once every source task it has is
+/// done, so one source that keeps going for hours left the rest unasked,
+/// queue places included, until some network happened to name them again. And
+/// a file with enough sources is not looked for any more, so for a popular
+/// one that never came. eMule asks each source again on its own timer.
+///
+/// Deliberately timid, since uploaders ban a client that asks too often. A
+/// source goes only once its `FILEREASKTIME` is up, twice that when it had
+/// nothing for us, and never while its UDP reask may still be answered, while
+/// we have a connection with the peer or a place in its queue for another
+/// file, or within `MIN_REQUESTTIME` of our last upload request to it. The
+/// worker checks all of that again before it dials. Nothing is handed over
+/// once connections reach the share kept for peers dialling us.
+///
+/// Returns how many were handed over.
+pub(super) async fn redial_due_active_sources(
+    state: &mut NetworkState,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    source_manager: &Arc<RwLock<SourceManager>>,
+    a4af_shared: &Arc<RwLock<A4AFManager>>,
+    now: std::time::Instant,
+) -> usize {
+    static NEXT_DOWNLOAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    let mut running: Vec<String> = {
+        let mgr = transfer_manager.read().await;
+        state
+            .active_source_senders
+            .iter()
+            .filter(|(tid, sender)| {
+                // An inbox half full is sources the worker has yet to take.
+                !sender.is_closed()
+                    && sender.capacity() * 2 > sender.max_capacity()
+                    && !state.pending_downloads.contains_key(*tid)
+                    && !state.active_source_overflow.contains_key(*tid)
+                    && !super::feed_direct::holds(tid)
+                    && state.download_handles.get(*tid).is_some_and(|h| !h.is_finished())
+                    && mgr
+                        .active
+                        .get(*tid)
+                        .is_some_and(|t| t.status == TransferStatus::Active)
+                    && mgr
+                        .get_control(tid)
+                        .is_some_and(|c| !c.is_cancelled() && !c.is_paused())
+            })
+            .map(|(tid, _)| tid.clone())
+            .collect()
+    };
+    if running.is_empty() {
+        return 0;
+    }
+    // Each tick starts where the last one stopped, so more running downloads
+    // than the cap covers all get their turn.
+    running.sort_unstable();
+    let start = NEXT_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed) % running.len();
+    running.rotate_left(start);
+
+    let sm = source_manager.read().await;
+    let a4af = a4af_shared.read().await;
+    let mut handed_over = 0usize;
+    let mut looked_at = 0usize;
+    for tid in &running {
+        if handed_over >= MAX_ACTIVE_REDIALS_PER_TICK {
+            break;
+        }
+        let (in_use, max) = ed2k::multi_source::shared_conn_snapshot();
+        if in_use.saturating_add(handed_over).saturating_mul(4) >= max.saturating_mul(3) {
+            break;
+        }
+        looked_at += 1;
+        let Some(pfs) = state.per_file_sources.get(tid) else {
+            continue;
+        };
+        let file_hash = pfs.file_hash;
+        for (row_ip, row_port, row_udp, row_hash) in active_redial_candidates(pfs) {
+            // A row for a connection the peer opened names a port nobody
+            // listens on; the registry knows the one to dial, if any.
+            let Some((ip, port)) = sm.remap_dial_target(&file_hash, row_ip, row_port) else {
+                continue;
+            };
+            // That address may have a row of its own, with its own clock.
+            let own_row_not_due = (ip, port) != (row_ip, row_port)
+                && state.per_file_sources.get(tid).is_some_and(|pfs| {
+                    pfs.has_source(ip, port) && pfs.held_source_due(ip, port) != Some(true)
+                });
+            if own_row_not_due {
+                continue;
+            }
+            let user_hash = sm
+                .get_user_hash(&file_hash, ip, port)
+                .or(row_hash)
+                .or_else(|| sm.get_user_hash(&file_hash, row_ip, row_port));
+            let udp_port = sm
+                .get_udp_sources(&file_hash)
+                .into_iter()
+                .find(|(uip, utcp, _)| *uip == ip && *utcp == port)
+                .map_or(row_udp, |(_, _, udp)| udp);
+            let udp_reask_open = udp_port != 0
+                && state
+                    .pending_udp_reasks
+                    .get(&(ip, udp_port))
+                    .is_some_and(|reask| !crate::network::state::udp_reask_unanswered(reask.sent_at, now));
+            if udp_reask_open
+                || ed2k::multi_source::has_live_session(tid, user_hash, ip)
+                || ed2k::peer_sessions::is_busy(user_hash, ip, port)
+                || ed2k::peer_sessions::upload_request_wait(user_hash, ip, &[port], &file_hash).is_some()
+                || ed2k::peer_sessions::queued_for_other_file(user_hash, ip, &[port], &file_hash).is_some()
+                || a4af.is_swap_candidate(SocketAddr::new(ip.into(), port), &file_hash)
+                || state
+                    .dead_sources
+                    .is_dead_source_for_file(&file_hash, u32::from(ip), port)
+            {
+                continue;
+            }
+            let source = DownloadSource {
+                peer_ip: ip.to_string(),
+                peer_port: port,
+                available_parts: Vec::new(),
+                peer_user_hash: user_hash,
+                peer_connect_options: sm.get_connect_options(&file_hash, ip, port),
+            };
+            // Checks the filter, bans and reputation, and marks the row as
+            // taken so the next tick does not hand it over again.
+            let stats = inject_source_into_active_transfers(
+                state,
+                file_hash,
+                std::slice::from_ref(tid),
+                &source,
+                udp_port,
+            );
+            if stats.injected > 0 {
+                handed_over += 1;
+                break;
+            }
+        }
+    }
+    NEXT_DOWNLOAD.store(
+        start.wrapping_add(looked_at),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    handed_over
+}
+
 pub(super) const MAX_ACTIVE_SOURCE_OVERFLOW: usize = 128;
 /// Buffer depth for newly-established (hole-punched / callback / relayed) peer
 /// streams handed to a download worker before it picks them up. Each of these
@@ -449,10 +666,13 @@ pub(super) fn drain_active_source_overflow(state: &mut NetworkState) -> Vec<(Str
             state.active_established_senders.remove(&transfer_id);
             state.active_source_overflow.remove(&transfer_id);
             // `active_kad_search_state` stays: it is the file's KAD search
-            // clock, and a worker that ended may be re-queued.
-            state
-                .download_source_searches
-                .retain(|_, (tid, _)| tid != &transfer_id);
+            // clock, and a worker that ended may be re-queued. One that already
+            // was still wants the answers of the search it has running.
+            if !state.pending_downloads.contains_key(&transfer_id) {
+                state
+                    .download_source_searches
+                    .retain(|_, (tid, _)| tid != &transfer_id);
+            }
             continue;
         }
 
@@ -1244,7 +1464,13 @@ pub(super) fn inject_source_into_active_transfers(
             continue;
         }
 
-        match try_inject_source(state.active_source_senders.get(transfer_id), source) {
+        // A download still waiting for its first worker has no inbox. That is
+        // not a worker that died: the source is on its list and in the
+        // registry, and the KAD search it has running must keep its owner.
+        let Some(offered) = offer_to_worker(&state.active_source_senders, transfer_id, source) else {
+            continue;
+        };
+        match offered {
             SourceInjectionResult::Injected => {
                 stats.injected += 1;
                 // Claim the PFS slot so rediscovery does not re-spam until
@@ -1275,10 +1501,13 @@ pub(super) fn inject_source_into_active_transfers(
         // rationale on `active_established_senders`.
         state.active_established_senders.remove(transfer_id);
         state.active_source_overflow.remove(transfer_id);
-        // The KAD search clock stays, as above.
-        state
-            .download_source_searches
-            .retain(|_, (tid, _)| tid != transfer_id);
+        // The KAD search clock stays, as above, and so does the search of a
+        // download that is waiting for its next worker.
+        if !state.pending_downloads.contains_key(transfer_id) {
+            state
+                .download_source_searches
+                .retain(|_, (tid, _)| tid != transfer_id);
+        }
     }
 
     let hash_hex = hex::encode(file_hash);
@@ -1432,6 +1661,131 @@ pub(super) async fn ask_networks_for_sources(
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod worker_offer_tests {
+    use super::*;
+    use ed2k::sources::{DownloadSourceState, PerFileSourceList};
+
+    fn source() -> DownloadSource {
+        DownloadSource {
+            peer_ip: "203.0.113.5".to_string(),
+            peer_port: 4662,
+            available_parts: Vec::new(),
+            peer_user_hash: None,
+            peer_connect_options: None,
+        }
+    }
+
+    /// A download waiting for its first worker was taken for one whose worker
+    /// had died, and the KAD search it had running was let go with it.
+    #[test]
+    fn a_download_with_no_worker_is_not_one_whose_worker_is_gone() {
+        let mut senders = HashMap::new();
+        assert_eq!(offer_to_worker(&senders, "t", &source()), None);
+
+        let (tx, rx) = mpsc::channel(1);
+        senders.insert("t".to_string(), tx);
+        assert_eq!(offer_to_worker(&senders, "t", &source()), Some(SourceInjectionResult::Injected));
+        assert_eq!(offer_to_worker(&senders, "t", &source()), Some(SourceInjectionResult::Full));
+        drop(rx);
+        assert_eq!(offer_to_worker(&senders, "t", &source()), Some(SourceInjectionResult::Closed));
+        assert_eq!(offer_to_worker(&senders, "other", &source()), None);
+    }
+
+    fn ip(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(203, 0, 113, n)
+    }
+
+    /// A list of one row per state, each last asked and last changed `mins`
+    /// ago. `None` on a machine that has not been up that long.
+    fn rows(states: &[(DownloadSourceState, u64)]) -> Option<PerFileSourceList> {
+        let mut pfs = PerFileSourceList::new([7; 16], 400);
+        for (i, (state, mins)) in states.iter().enumerate() {
+            assert!(pfs.add_source_full(ip(i as u8 + 1), 4662, 0));
+            let at = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(mins * 60))?;
+            let row = &mut pfs.sources[i];
+            row.state = state.clone();
+            row.last_asked = at;
+            row.state_changed = at;
+        }
+        Some(pfs)
+    }
+
+    fn picked(pfs: &PerFileSourceList) -> Vec<Ipv4Addr> {
+        active_redial_candidates(pfs).into_iter().map(|(ip, ..)| ip).collect()
+    }
+
+    #[test]
+    fn only_sources_past_their_reask_timer_are_redialed_longest_unasked_first() {
+        let Some(pfs) = rows(&[
+            (DownloadSourceState::OnQueue { rank: Some(40) }, 30),
+            (DownloadSourceState::Failed, 35),
+            (DownloadSourceState::OnQueue { rank: None }, 28),
+            (DownloadSourceState::Failed, 11),
+            (DownloadSourceState::NoneNeededParts, 40),
+            (DownloadSourceState::NoneNeededParts, 59),
+        ]) else {
+            return;
+        };
+        assert_eq!(picked(&pfs), [ip(6), ip(2), ip(1)]);
+
+        // Handed over, a queued source is not picked again on the next tick.
+        let mut pfs = pfs;
+        pfs.claim_for_inject(ip(1), 4662);
+        assert_eq!(picked(&pfs), [ip(6), ip(2)]);
+
+        // One the worker let go undialled is, once its minute is over.
+        pfs.claim_for_inject(ip(2), 4662);
+        pfs.set_parts_busy(ip(2), 4662, None);
+        assert_eq!(picked(&pfs), [ip(6)]);
+        let Some(minute_ago) = pfs.sources[1].last_asked.checked_sub(std::time::Duration::from_secs(61)) else {
+            return;
+        };
+        pfs.sources[1].last_asked = minute_ago;
+        assert_eq!(picked(&pfs), [ip(6), ip(2)]);
+
+        // A queued one it did not dial is offered again, after the others.
+        pfs.sources[0].lapse_hand_over_for_test();
+        if pfs.sources[0].last_handed_over().is_some() {
+            assert_eq!(picked(&pfs), [ip(6), ip(2), ip(1)]);
+        }
+    }
+
+    /// `time_until_reask` calls a row that has been connecting or downloading
+    /// for two minutes due, for when its task died. In a running download it
+    /// is a live session or a dial waiting for a slot.
+    #[test]
+    fn a_source_a_task_may_still_hold_is_never_redialed() {
+        let Some(pfs) = rows(&[
+            (DownloadSourceState::Connecting, 90),
+            (DownloadSourceState::Downloading, 90),
+            (DownloadSourceState::TooManyConns, 90),
+            (DownloadSourceState::WaitCallbackKad, 90),
+            (DownloadSourceState::LowToLowIp, 90),
+            (DownloadSourceState::EmberRelay, 90),
+            (DownloadSourceState::FriendConnect, 90),
+            (DownloadSourceState::Banned, 30),
+        ]) else {
+            return;
+        };
+        assert!(picked(&pfs).is_empty());
+    }
+
+    #[test]
+    fn a_download_already_connecting_to_several_is_given_no_more() {
+        let mut states = vec![(DownloadSourceState::Failed, 30)];
+        states.extend((1..MAX_ACTIVE_REDIALS_CONNECTING).map(|_| (DownloadSourceState::Connecting, 0)));
+        let Some(mut pfs) = rows(&states) else {
+            return;
+        };
+        assert_eq!(picked(&pfs), [ip(1)]);
+        assert!(pfs.add_source_full(ip(200), 4662, 0));
+        pfs.claim_for_inject(ip(200), 4662);
+        assert!(picked(&pfs).is_empty());
+    }
 }
 
 #[cfg(test)]

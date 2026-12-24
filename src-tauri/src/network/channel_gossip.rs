@@ -1075,7 +1075,15 @@ pub(super) async fn handle_inbound_channel_gossip(
             }
         } else if gossip_plain_proven(&gossip.msg_id, &plain) {
             // The same frame again under a new seal: a retry or a replay,
-            // nothing it did not already say. See `note_gossip_proven`.
+            // nothing it did not already say. See `note_gossip_proven`. A
+            // catch-up reply re-serves v2 lines exactly so, and still carries
+            // its neighbor forward: without that, a page of lines first heard
+            // live would be asked for again and again.
+            if let Some(progress) =
+                held_v2_reserve_progress(state, db, &gossip, &channel_id_hex, &plain, &from_id)
+            {
+                note_catch_up_progress(db, progress).await;
+            }
             return;
         }
     }
@@ -1782,7 +1790,14 @@ async fn handle_inbound_channel_chat(
     };
     let sender_hex = hex::encode(sender_pk);
     let msg_id_hex = hex::encode(line_id);
-    let catch_up = catch_up_progress(state, gossip.channel_id, &from_id, gossip.ttl, gossip.timestamp);
+    let catch_up = catch_up_progress(
+        state,
+        gossip.channel_id,
+        &from_id,
+        gossip.ttl,
+        gossip.timestamp,
+        gossip.timestamp,
+    );
     // Ahead of the rate charge: our own lines echo back as variants, and a line
     // we already hold says nothing new to us or to the mesh. A catch-up
     // re-serve of a line held from earlier this session lands here too — its
@@ -2500,6 +2515,37 @@ fn channel_reaction_entries_ok(channel_id: [u8; 16], count: usize) -> bool {
         *used = 0;
     }
     if *used + count > CHANNEL_REACTION_ENTRIES_PER_ROOM_PER_SEC {
+        return false;
+    }
+    *used += count;
+    true
+}
+
+/// Reaction entries one catch-up ask may bring in outside the room's budget:
+/// the most a whole reply can carry.
+const CATCH_UP_REACTION_ENTRIES_PER_ASK: usize =
+    ember::channel::CHANNEL_HISTORY_SYNC_FRAME_MAX * ember::channel::CHANNEL_REACTION_MAX_PER_FRAME;
+
+/// Whether `count` more entries fit what the ask sent to `peer` at `asked_at`
+/// may bring in; charges them if so.
+fn catch_up_reaction_entries_ok(
+    channel_id: [u8; 16],
+    peer: [u8; 32],
+    asked_at: std::time::Instant,
+    count: usize,
+) -> bool {
+    type SpentPerAsk = HashMap<([u8; 16], [u8; 32]), (std::time::Instant, usize)>;
+    static SPENT: std::sync::OnceLock<parking_lot::Mutex<SpentPerAsk>> = std::sync::OnceLock::new();
+    let mut spent = SPENT.get_or_init(Default::default).lock();
+    let now = std::time::Instant::now();
+    // Past the reply window nothing is taken for a reply, so nothing is charged.
+    spent.retain(|_, (asked, _)| now.saturating_duration_since(*asked) < CATCH_UP_REPLY_WINDOW);
+    let (asked, used) = spent.entry((channel_id, peer)).or_insert((asked_at, 0));
+    if *asked != asked_at {
+        *asked = asked_at;
+        *used = 0;
+    }
+    if *used + count > CATCH_UP_REACTION_ENTRIES_PER_ASK {
         return false;
     }
     *used += count;
@@ -3535,9 +3581,16 @@ pub(super) async fn handle_inbound_channel_edit(
             | crate::storage::database::ChannelEditOutcome::NotNewer
             | crate::storage::database::ChannelEditOutcome::Paired { .. })
     );
-    if let Some(progress) =
-        catch_up_progress(state, gossip.channel_id, &from_id, gossip.ttl, edit.original_timestamp)
-            .filter(|_| held)
+    // Dated by the revision: a live edit of an older line is no reply either.
+    if let Some(progress) = catch_up_progress(
+        state,
+        gossip.channel_id,
+        &from_id,
+        gossip.ttl,
+        edit.original_timestamp,
+        edit.original_timestamp.max(edit.edited_at),
+    )
+    .filter(|_| held)
     {
         note_catch_up_progress(db, progress).await;
     }
@@ -3648,11 +3701,14 @@ pub(super) async fn handle_inbound_channel_reactions(
     let now = chrono::Utc::now().timestamp();
     // The per-member charge below cannot bound a room on its own: fresh keys
     // are free, so a batch naming 32 new members always passes it. A reply to
-    // a catch-up we asked for is exempt: its lines move the frontier, so the
-    // reactions riding behind them would never be served again, and the ask
-    // itself bounds how much arrives.
-    let asked_for =
-        catch_up_progress(state, gossip.channel_id, &from_id, gossip.ttl, gossip.timestamp).is_some();
+    // a catch-up we asked for has a budget of its own: its lines move the
+    // frontier, so the reactions riding behind them would never be served
+    // again. The batch is sealed as it is served, so its envelope's date says
+    // nothing about whether it is a reply.
+    let asked_for = catch_up_neighbor(state, gossip.channel_id, &from_id, gossip.ttl)
+        .is_some_and(|(peer, asked_at)| {
+            catch_up_reaction_entries_ok(gossip.channel_id, peer, asked_at, entries.len())
+        });
     if !asked_for && !channel_reaction_entries_ok(gossip.channel_id, entries.len()) {
         debug!("Ember channel reactions: room budget spent in {channel_id_hex}");
         return false;
@@ -3712,8 +3768,11 @@ pub(super) async fn handle_inbound_channel_reactions(
     let changed = !accepted.is_empty() && {
         let db = db.clone();
         let channel = channel_id_hex.to_string();
-        match tokio::task::spawn_blocking(move || db.apply_channel_reactions_batch(&channel, &accepted))
-            .await
+        let local_hex = hex::encode(state.local_ed25519_pubkey);
+        match tokio::task::spawn_blocking(move || {
+            db.apply_channel_reactions_batch(&channel, &accepted, &local_hex)
+        })
+        .await
         {
             Ok(Ok(moved)) => !moved.is_empty(),
             Ok(Err(error)) => {
@@ -4153,28 +4212,98 @@ struct CatchUpProgress {
 /// send. A reply carried by some other hop cannot be told from a member's own
 /// TTL-1 line, so it moves nothing: that neighbor is simply asked the same
 /// range again.
+///
+/// `dated` is when what the frame carries was last written: the line's own
+/// time, or a revision's. A live line a flood brings here on its last hop has
+/// a reply's shape as well, so one no older than the ask moves nothing: taken
+/// for a reply, it carried the frontier to now, past a backlog not yet served.
+/// See [`catch_up_predates_ask`].
 fn catch_up_progress(
     state: &NetworkState,
     channel_id: [u8; 16],
     from_id: &ember::dht::EmberNodeId,
     ttl: u8,
     timestamp: i64,
+    dated: i64,
 ) -> Option<CatchUpProgress> {
+    let (peer, asked_at) = catch_up_neighbor(state, channel_id, from_id, ttl)?;
+    let now = chrono::Utc::now().timestamp();
+    let asked = now.saturating_sub(i64::try_from(asked_at.elapsed().as_secs()).unwrap_or(i64::MAX));
+    catch_up_predates_ask(dated, asked).then_some(CatchUpProgress {
+        channel_id,
+        peer,
+        through: timestamp.min(now),
+    })
+}
+
+/// [`catch_up_progress`] for a v2 line or revision served again whose frame
+/// already proved genuine here. Only for a line held here: one refused when it
+/// first came is still missing. Changes nothing itself.
+fn held_v2_reserve_progress(
+    state: &NetworkState,
+    db: &Database,
+    gossip: &ember::channel::ChannelGossip,
+    channel_id_hex: &str,
+    plain: &[u8],
+    from_id: &ember::dht::EmberNodeId,
+) -> Option<CatchUpProgress> {
+    // Ahead of the signature check and the query: most repeats are no reply.
+    catch_up_neighbor(state, gossip.channel_id, from_id, gossip.ttl)?;
+    if plain.first().is_none_or(|kind| *kind < ember::channel::EXT_KIND_MIN) {
+        return None;
+    }
+    let ext = ember::channel::decode_channel_ext_frame(
+        plain,
+        &gossip.channel_id,
+        &gossip.msg_id,
+        gossip.timestamp,
+    )?;
+    let (sender, line_id, timestamp, dated) = if ext.kind == ember::channel::EXT_KIND_CHAT_LINE {
+        let line = chat_line_from_v2(gossip, channel_id_hex, ext)?;
+        (line.sender, line.line_id, gossip.timestamp, gossip.timestamp)
+    } else if ext.kind == ember::channel::EXT_KIND_CHAT_EDIT {
+        let (edit, _) = chat_edit_from_v2(gossip, channel_id_hex, ext)?;
+        let dated = edit.original_timestamp.max(edit.edited_at);
+        (edit.sender, edit.target_msg_id, edit.original_timestamp, dated)
+    } else {
+        return None;
+    };
+    db.channel_message_known(channel_id_hex, &hex::encode(line_id), &hex::encode(sender), timestamp)
+        .unwrap_or(false)
+        .then(|| catch_up_progress(state, gossip.channel_id, from_id, gossip.ttl, timestamp, dated))
+        .flatten()
+}
+
+/// The neighbor a reply-shaped frame came from directly, and when we last
+/// asked it, if that was recent enough for the frame to be its reply.
+fn catch_up_neighbor(
+    state: &NetworkState,
+    channel_id: [u8; 16],
+    from_id: &ember::dht::EmberNodeId,
+    ttl: u8,
+) -> Option<([u8; 32], std::time::Instant)> {
     if !ember::channel::gossip_is_catch_up_shaped(ttl) {
         return None;
     }
     let now = std::time::Instant::now();
-    let peer = state.channel_history_sync_at.iter().find_map(|((room, peer), at)| {
+    state.channel_history_sync_at.iter().find_map(|((room, peer), at)| {
         (*room == channel_id
             && now.saturating_duration_since(*at) < CATCH_UP_REPLY_WINDOW
             && ember::channel::channel_id_from_pubkey(peer) == from_id.0)
-            .then_some(*peer)
-    })?;
-    Some(CatchUpProgress {
-        channel_id,
-        peer,
-        through: timestamp.min(chrono::Utc::now().timestamp()),
+            .then_some((*peer, *at))
     })
+}
+
+/// How far behind ours an author's clock may run, and how long a flood may
+/// take to get here, before a live line passes for one written before the ask.
+const CATCH_UP_CLOCK_SLACK_SECS: i64 = 2 * 60;
+
+/// Whether something dated `dated` is old enough to be what an ask sent at
+/// `asked` was for. What is too new to tell is served again on a later round,
+/// by when it is older than that round's ask, so the frontier still follows
+/// the present, this much behind it.
+fn catch_up_predates_ask(dated: i64, asked: i64) -> bool {
+    dated < asked.saturating_sub(CATCH_UP_CLOCK_SLACK_SECS)
 }
 
 const MAX_CATCH_UP_ROOMS: usize = 256;
@@ -4483,6 +4612,32 @@ pub(super) fn prune_channel_history_sync_stamps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live line arriving after the ask does not pass for its reply, and one
+    /// too new to tell this round is taken on the next.
+    #[test]
+    fn only_what_predates_the_ask_moves_the_catch_up_frontier() {
+        let asked = 1_700_000_000;
+        assert!(catch_up_predates_ask(asked - 3_600, asked), "backlog");
+        assert!(!catch_up_predates_ask(asked, asked));
+        assert!(!catch_up_predates_ask(asked + 30, asked), "a live line");
+        assert!(!catch_up_predates_ask(asked - 30, asked), "a live line from a slow clock");
+        let next = asked + ember::channel::CHANNEL_HISTORY_SYNC_SECS as i64;
+        assert!(catch_up_predates_ask(asked + 30, next), "served again, it counts");
+    }
+
+    /// One ask admits a full reply's reactions and no more; the next ask
+    /// starts afresh, and another neighbor's is its own.
+    #[test]
+    fn a_catch_up_ask_brings_in_a_bounded_number_of_reactions() {
+        let (room, peer) = ([0xC2u8; 16], [0xC3u8; 32]);
+        let asked = std::time::Instant::now();
+        assert!(catch_up_reaction_entries_ok(room, peer, asked, CATCH_UP_REACTION_ENTRIES_PER_ASK));
+        assert!(!catch_up_reaction_entries_ok(room, peer, asked, 1));
+        assert!(catch_up_reaction_entries_ok(room, [0xC4u8; 32], asked, 1));
+        let again = asked + std::time::Duration::from_secs(1);
+        assert!(catch_up_reaction_entries_ok(room, peer, again, 1));
+    }
 
     /// A decoy sent first under a frame's id — junk, or a genuine frame of
     /// its own — cannot shut the real frame out; only the same plaintext

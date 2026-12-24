@@ -65,6 +65,8 @@ describe('cleanPeerName', () => {
     expect(Array.from(cleaned)).toHaveLength(48);
     expect(cleaned.endsWith('\u2026')).toBe(true);
     expect(cleanPeerName(42)).toBe('');
+    expect(cleanPeerName('\u202eevil\u2066\u200b name\ufeff')).toBe('evil name');
+    expect(cleanPeerName('\u200b\u202e')).toBe('');
   });
 });
 

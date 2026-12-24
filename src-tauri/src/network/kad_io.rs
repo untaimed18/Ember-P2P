@@ -5,6 +5,7 @@
 //! way `command.rs` does.
 
 use super::*;
+use super::kad::protection::{SearchAnswer, SearchRequester};
 
 pub(super) const FIREWALL_REQ_COOLDOWN_SECS: i64 = 60;
 pub(super) const MAX_FIREWALL_REQ_COOLDOWN_ENTRIES: usize = 4096;
@@ -349,7 +350,7 @@ pub(super) async fn maybe_send_hello_challenge(
                 );
                 state
                     .flood_protection
-                    .track_request(from, messages::KADEMLIA2_REQ);
+                    .track_unproven_reply(from, messages::KADEMLIA2_REQ);
                 debug!("Sent legacy KadReq challenge to {from} (version={version})");
             }
         }
@@ -366,7 +367,7 @@ pub(super) async fn maybe_send_hello_challenge(
                     ip,
                     LegacyChallengeTracker::OPCODE_PING,
                 );
-                state.flood_protection.track_request(from, 0x60);
+                state.flood_protection.track_unproven_reply(from, 0x60);
                 debug!("Sent legacy Ping challenge to {from}");
             }
         }
@@ -456,25 +457,74 @@ pub(super) fn kad_request_opcode(msg: &KadMessage) -> Option<u8> {
     }
 }
 
+/// What vouches for `addr` as the source of a search request, given whether
+/// the request echoed our key for it. See [`SearchRequester`].
+fn search_requester(state: &NetworkState, addr: SocketAddr, valid_receiver_key: bool) -> SearchRequester {
+    if valid_receiver_key {
+        return SearchRequester::Keyed;
+    }
+    let verified = from_ip_v4(addr).is_some_and(|ip| {
+        state
+            .routing_table
+            .all_contacts()
+            .any(|contact| contact.ip == ip && contact.verified && !contact.is_dead())
+    });
+    if verified {
+        SearchRequester::VerifiedContact
+    } else {
+        SearchRequester::Unproven
+    }
+}
+
+/// `results` in the order to send them, `pick` being any number.
+///
+/// They are stored oldest first, so an answer held to a few datagrams was the
+/// same oldest few every time, and a newer source of a popular file was never
+/// named to anybody who could not prove their address. Starting anywhere, one
+/// searcher asking again, or asking the next node, is told of others.
+fn search_answer_order(
+    results: &[kad::messages::SearchResultEntry],
+    requester: SearchRequester,
+    pick: usize,
+) -> impl Iterator<Item = &kad::messages::SearchResultEntry> {
+    let start = match requester {
+        SearchRequester::Unproven => pick % results.len().max(1),
+        SearchRequester::VerifiedContact | SearchRequester::Keyed => 0,
+    };
+    let (before, from) = results.split_at(start);
+    from.iter().chain(before)
+}
+
+/// Answer a search request with `results`, as many datagrams of them as the
+/// requester's evidence of its address and the reply budgets allow.
+///
+/// `valid_receiver_key` is whether the request echoed the key we derive for
+/// its source; `peer_udp_key`, which it brought along, proves nothing.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_kad_search_results(
     socket: &UdpSocket,
     addr: SocketAddr,
-    state: &NetworkState,
+    state: &mut NetworkState,
+    answer: SearchAnswer,
     sender_id: KadId,
     target: KadId,
     results: &[kad::messages::SearchResultEntry],
     peer_udp_key: Option<KadUDPKey>,
+    valid_receiver_key: bool,
 ) {
     if results.is_empty() {
         return;
     }
+    let requester = search_requester(state, addr, valid_receiver_key);
+    let max_datagrams = requester.max_datagrams(answer);
+    let mut sent = 0usize;
 
     const HEADER_OVERHEAD: usize = 50;
     const MAX_BATCH: usize = kad::messages::UDP_KAD_MAXFRAGMENT;
     let mut batch: Vec<kad::messages::SearchResultEntry> = Vec::new();
     let mut batch_est_size: usize = HEADER_OVERHEAD;
 
-    for entry in results {
+    for entry in search_answer_order(results, requester, rand::random::<usize>()) {
         // Sized exactly: a batch over the fragment ceiling that does not
         // compress under it fails `encode_packet` and is lost whole, so an
         // underpriced entry (a stored blob tag, a long tag name) would let one
@@ -489,7 +539,19 @@ pub(super) async fn send_kad_search_results(
                 results: std::mem::take(&mut batch),
             };
             if let Ok(packet) = messages::encode_packet(&msg) {
+                if !state
+                    .flood_protection
+                    .allow_search_reply(addr.ip(), requester, packet.len())
+                {
+                    debug!("Search answer to {addr} cut short after {sent} datagram(s): {requester:?} budget spent");
+                    return;
+                }
                 let _ = send_kad_response(socket, &packet, addr, state, None, peer_udp_key).await;
+                sent += 1;
+                if sent >= max_datagrams {
+                    debug!("Search answer to {addr} cut short after {sent} datagram(s): {requester:?}");
+                    return;
+                }
             }
             batch_est_size = HEADER_OVERHEAD;
         }
@@ -504,7 +566,14 @@ pub(super) async fn send_kad_search_results(
             results: batch,
         };
         if let Ok(packet) = messages::encode_packet(&msg) {
-            let _ = send_kad_response(socket, &packet, addr, state, None, peer_udp_key).await;
+            if state
+                .flood_protection
+                .allow_search_reply(addr.ip(), requester, packet.len())
+            {
+                let _ = send_kad_response(socket, &packet, addr, state, None, peer_udp_key).await;
+            } else {
+                debug!("Search answer to {addr} cut short after {sent} datagram(s): {requester:?} budget spent");
+            }
         }
     }
 }
@@ -1099,6 +1168,28 @@ pub(super) async fn write_ed2k_packet_simple(
     writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod search_answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_capped_answer_can_start_at_any_result_and_leaves_none_out() {
+        let results: Vec<_> = (1..=5u8)
+            .map(|n| kad::messages::SearchResultEntry { id: KadId([n; 16]), tags: Vec::new() })
+            .collect();
+        let order = |requester, pick| -> Vec<u8> {
+            search_answer_order(&results, requester, pick).map(|entry| entry.id.0[0]).collect()
+        };
+        assert_eq!(order(SearchRequester::Unproven, 0), [1, 2, 3, 4, 5]);
+        assert_eq!(order(SearchRequester::Unproven, 3), [4, 5, 1, 2, 3]);
+        assert_eq!(order(SearchRequester::Unproven, 9), [5, 1, 2, 3, 4]);
+        // Told everything, and pages of it, so in the stored order.
+        assert_eq!(order(SearchRequester::VerifiedContact, 3), [1, 2, 3, 4, 5]);
+        assert_eq!(order(SearchRequester::Keyed, 3), [1, 2, 3, 4, 5]);
+        assert_eq!(search_answer_order(&[], SearchRequester::Unproven, 7).count(), 0);
+    }
 }
 
 #[cfg(test)]

@@ -47,7 +47,8 @@ export async function readClipboardText(): Promise<string | null> {
  * Hand the tray menu its labels in the current language. The backend never
  * learns the locale, and a language change reloads the page, so calling this
  * on every mount keeps the tray in step. `cancelUpdate` carries a literal
- * `{time}` where the backend puts the countdown.
+ * `{time}` where the backend puts the countdown. `savingReason` is not the
+ * tray's: Windows shows it while a sign-out waits for Ember's last saves.
  */
 export async function setTrayLabels(labels: {
   show: string;
@@ -58,6 +59,7 @@ export async function setTrayLabels(labels: {
   altSpeed: string;
   cancelExit: string;
   cancelSleep: string;
+  savingReason: string;
 }): Promise<void> {
   return invoke('set_tray_labels', {
     labels: {
@@ -69,6 +71,7 @@ export async function setTrayLabels(labels: {
       alt_speed: labels.altSpeed,
       cancel_exit: labels.cancelExit,
       cancel_sleep: labels.cancelSleep,
+      saving_reason: labels.savingReason,
     },
   });
 }

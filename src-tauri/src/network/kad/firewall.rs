@@ -16,6 +16,15 @@ const FIREWALL_CHECK_COUNT: u32 = 8;
 const MAX_UDP_FIREWALL_PROBES: u32 = 12;
 /// Recheck interval (1 hour)
 pub const FIREWALL_RECHECK_SECS: i64 = 3600;
+/// Recheck interval after a cycle no UDP tester answered, for the first
+/// [`MAX_QUICK_UDP_RECHECKS`] of them in a row.
+///
+/// Silence counts as firewalled here, though it may only mean that the testers
+/// were gone, and until it is corrected we index nothing for the network. eMule
+/// goes on asking others and takes six minutes of silence before it concludes
+/// anything (UDPFirewallTester.cpp:56-68). Each cycle draws new testers.
+const SILENT_UDP_RECHECK_SECS: i64 = 5 * 60;
+const MAX_QUICK_UDP_RECHECKS: u32 = 3;
 /// How long to wait for firewall responses before concluding
 const RESPONSE_WINDOW_SECS: i64 = 30;
 
@@ -64,6 +73,8 @@ pub struct FirewallChecker {
     /// IPs we sent TCP-side UDP firewall probes to (eMule UDPFirewallTester).
     pending_udp_check_ips: HashSet<Ipv4Addr>,
     udp_firewall_succeeded: bool,
+    /// Cycles in a row that ended without a UDP answer, UDP not proven open.
+    silent_udp_cycles: u32,
 }
 
 impl FirewallChecker {
@@ -85,6 +96,7 @@ impl FirewallChecker {
             pending_check_ips: HashSet::new(),
             pending_udp_check_ips: HashSet::new(),
             udp_firewall_succeeded: false,
+            silent_udp_cycles: 0,
         }
     }
 
@@ -381,6 +393,12 @@ impl FirewallChecker {
         } else if self.udp_requests_sent == 0 && self.udp_status == FirewallStatus::Unknown {
             info!("UDP firewall check: no probes dispatched, status remains Unknown");
         }
+        self.silent_udp_cycles =
+            if self.udp_firewall_responses_received == 0 && self.udp_status != FirewallStatus::Open {
+                self.silent_udp_cycles.saturating_add(1)
+            } else {
+                0
+            };
 
         true
     }
@@ -409,8 +427,13 @@ impl FirewallChecker {
         if self.checking {
             return false;
         }
+        let interval = if (1..=MAX_QUICK_UDP_RECHECKS).contains(&self.silent_udp_cycles) {
+            SILENT_UDP_RECHECK_SECS
+        } else {
+            FIREWALL_RECHECK_SECS
+        };
         let now = chrono::Utc::now().timestamp();
-        now - self.last_check_start > FIREWALL_RECHECK_SECS
+        now - self.last_check_start > interval
     }
 
     pub fn tcp_firewalled(&self) -> bool {
@@ -532,6 +555,36 @@ mod tests {
         fw.handle_tcp_connect_back();
         assert_eq!(fw.last_cycle().tcp_open, Some(true));
         assert_eq!(fw.last_cycle().udp_open, None, "no UDP answer came");
+    }
+
+    /// Testers that never answer are no verdict on our port, so others are
+    /// asked soon; a node that really is closed settles to the hourly check.
+    #[test]
+    fn a_check_no_udp_tester_answered_is_repeated_soon_a_few_times() {
+        let run = |fw: &mut FirewallChecker, opened: bool| {
+            fw.start_check();
+            fw.record_udp_firewall_request_sent(Ipv4Addr::new(9, 9, 9, 9));
+            if opened {
+                fw.handle_udp_firewall_result(true);
+            }
+            fw.last_check_start -= RESPONSE_WINDOW_SECS;
+            assert!(fw.evaluate());
+            assert!(!fw.should_recheck(), "not at once");
+            fw.last_check_start -= SILENT_UDP_RECHECK_SECS;
+            fw.should_recheck()
+        };
+        let mut fw = FirewallChecker::new();
+        for _ in 0..MAX_QUICK_UDP_RECHECKS {
+            assert!(run(&mut fw, false));
+            assert!(fw.udp_firewalled(), "still taken for closed meanwhile");
+        }
+        assert!(!run(&mut fw, false), "then hourly");
+        fw.last_check_start -= FIREWALL_RECHECK_SECS;
+        assert!(fw.should_recheck());
+
+        assert!(!run(&mut fw, true), "an answer settles it");
+        assert_eq!(fw.udp_status(), FirewallStatus::Open);
+        assert!(!run(&mut fw, false), "and proven open, silence changes nothing");
     }
 
     #[test]

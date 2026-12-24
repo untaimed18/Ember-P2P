@@ -6,10 +6,68 @@
 
 use super::*;
 
+type BanWrite = Box<dyn FnOnce() + Send>;
+
+/// The one thread every ban and unban is written to the database from.
+///
+/// One thread, so the writes land in the order the event loop decided them: on
+/// the blocking pool an unban could be overtaken by the ban it answers, and
+/// the next rebuild of the ban set would bring the ban back. `None` when the
+/// thread could not be started.
+fn ban_writer() -> Option<&'static std::sync::mpsc::Sender<BanWrite>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<BanWrite>>> =
+        std::sync::OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<BanWrite>();
+            std::thread::Builder::new()
+                .name("ember-ban-writer".into())
+                .spawn(move || {
+                    while let Ok(write) = rx.recv() {
+                        // The next write must not be lost to this one's panic.
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_err() {
+                            error!("A ban write panicked; that ban or unban may not be on disk");
+                        }
+                    }
+                })
+                .map(|_| tx)
+                .map_err(|e| warn!("Could not start the ban writer ({e}); writing bans in place"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Queue a ban or unban's database write behind those already queued, without
+/// waiting for the disk. Written in place when there is no writer to take it.
+pub(super) fn queue_ban_write(write: impl FnOnce() + Send + 'static) {
+    let write: BanWrite = Box::new(write);
+    match ban_writer() {
+        Some(writer) => {
+            if let Err(std::sync::mpsc::SendError(write)) = writer.send(write) {
+                write();
+            }
+        }
+        None => write(),
+    }
+}
+
+/// [`queue_ban_write`], waiting for the write and what it answers. An error
+/// means the write panicked.
+pub(super) async fn run_ban_write<T: Send + 'static>(
+    write: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, oneshot::error::RecvError> {
+    let (tx, rx) = oneshot::channel();
+    queue_ban_write(move || {
+        let _ = tx.send(write());
+    });
+    rx.await
+}
+
 /// Apply a durable automatic IP ban: add it to the canonical in-memory
 /// ban set (`state.banned_ips`), mirror the whole set to the shared
 /// upload set, and persist it to the DB `banned_ips` table with a finite
-/// expiry. Persisting is what lets these bans survive both a process
+/// expiry. The in-memory ban is in force on return; the row follows from the
+/// ban writer ([`queue_ban_write`]). Persisting is what lets these bans survive both a process
 /// restart and the periodic `banned_ips` cap-reset (which rebuilds the
 /// in-memory set from the database), as opposed to reputation bans whose
 /// lifetime is already governed (with its own TTL) by `reputation.json` +
@@ -41,9 +99,13 @@ pub(super) fn apply_persistent_ip_ban(
         .map(|d| d.as_secs())
         .unwrap_or(0)
         .saturating_add(ttl_secs);
-    if let Err(e) = db.ban_ip(ip, reason, expires_at) {
-        warn!("Failed to persist auto-ban for {ip}: {e}");
-    }
+    let db = db.clone();
+    let reason = reason.to_string();
+    queue_ban_write(move || {
+        if let Err(e) = db.ban_ip(ip, &reason, expires_at) {
+            warn!("Failed to persist auto-ban for {ip}: {e}");
+        }
+    });
 }
 
 /// Lifetime for a ban earned by *behaviour we inferred from timing* — asking too
@@ -113,13 +175,22 @@ pub(super) fn request_banned_ips_sync(
     *in_flight = true;
     let db = db.clone();
     let tx = tx.clone();
-    tokio::task::spawn_blocking(move || match (db.get_peers(), db.get_banned_ips()) {
-        (Ok(peers), Ok(auto_bans)) => {
-            let _ = tx.send(Some((peers, auto_bans)));
-        }
-        _ => {
-            warn!("banned_ips sync skipped: DB read failed; keeping in-memory set");
-            let _ = tx.send(None);
+    tokio::task::spawn_blocking(move || {
+        // Behind the bans and unbans still queued: a rebuild from rows that
+        // lack them would lift a ban just made, or restore one just lifted.
+        let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
+        queue_ban_write(move || {
+            let _ = landed_tx.send(());
+        });
+        let _ = landed_rx.recv();
+        match (db.get_peers(), db.get_banned_ips()) {
+            (Ok(peers), Ok(auto_bans)) => {
+                let _ = tx.send(Some((peers, auto_bans)));
+            }
+            _ => {
+                warn!("banned_ips sync skipped: DB read failed; keeping in-memory set");
+                let _ = tx.send(None);
+            }
         }
     });
 }
@@ -210,6 +281,39 @@ pub(super) fn is_neutral_upload_failure(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unban_is_written_after_the_ban_it_answers() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-ban-writer-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Arc::new(Database::open_at(&path).expect("open db"));
+        let (kept, lifted) = (Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(203, 0, 113, 8));
+        let mut banned = HashSet::new();
+        let shared: ed2k::upload::SharedBannedIps = Default::default();
+
+        // Holds the writer up, so both bans are still queued at the unban.
+        queue_ban_write(|| std::thread::sleep(std::time::Duration::from_millis(100)));
+        for ip in [kept, lifted] {
+            apply_persistent_ip_ban(&mut banned, &shared, &db, ip, "test", 3600);
+            assert!(banned.contains(&ip), "in force before it is on disk");
+            assert!(shared.read().unwrap().contains(&ip));
+        }
+        let unban_db = db.clone();
+        run_ban_write(move || unban_db.unban_ip(lifted)).await.unwrap().unwrap();
+        assert_eq!(db.get_banned_ips().unwrap(), vec![kept]);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_ban_write_that_panics_does_not_stop_the_next() {
+        assert!(run_ban_write::<()>(|| panic!("expected by this test")).await.is_err());
+        assert_eq!(run_ban_write(|| 7).await, Ok(7));
+    }
 
     #[test]
     fn our_own_session_endings_are_no_strike_against_the_peer() {

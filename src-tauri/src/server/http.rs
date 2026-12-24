@@ -22,7 +22,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use futures::FutureExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -53,6 +52,12 @@ pub struct Web {
     tls: bool,
     /// Served over plain HTTP to more than this computer.
     exposed_plain: bool,
+    /// The names it answers to, if the config says (`web.hosts`); else they
+    /// are learned ([`admit_names`]).
+    hosts: Option<Vec<String>>,
+    /// Unknown public names it was asked for by, and whether that was
+    /// refused, each logged once.
+    names_noted: parking_lot::Mutex<std::collections::HashSet<(String, bool)>>,
     /// Turns at checking a password; see [`PASSWORD_WORK`].
     password_work: Arc<tokio::sync::Semaphore>,
 }
@@ -118,6 +123,121 @@ const HEADER_WAIT: Duration = Duration::from_secs(30);
 /// proxy lets a quiet socket live.
 const EVENT_PING: Duration = Duration::from_secs(25);
 const TLS_WAIT: Duration = Duration::from_secs(15);
+/// How long a client may take none of an answer before its connection goes, or
+/// ones that stop reading would hold every slot. Any progress starts it over,
+/// and it is generous because the system reports room to write only once a
+/// good part of its buffer has drained, a while on a slow link.
+const WRITE_WAIT: Duration = Duration::from_secs(120);
+/// The same for what a signed-in browser asked for: a paused video or download
+/// stops reading for as long as the pause lasts. A player cut off after even
+/// this asks for the rest by range when it plays on.
+const SIGNED_IN_WRITE_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// How long a connection's writes may stand still, set for each request.
+#[derive(Clone)]
+struct WritePatience(Arc<std::sync::atomic::AtomicU64>);
+
+impl WritePatience {
+    fn new(wait: Duration) -> Self {
+        let patience = WritePatience(Arc::default());
+        patience.set(wait);
+        patience
+    }
+
+    fn set(&self, wait: Duration) {
+        let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.0.store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Duration {
+        Duration::from_millis(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// A connection that fails once a write has stood still for its
+/// [`WritePatience`]. Only a write that is waiting runs the clock: an event
+/// stream with nothing to say, or an answer still being made, does not.
+struct StallTimeout<S> {
+    inner: S,
+    patience: WritePatience,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> StallTimeout<S> {
+    fn new(inner: S, patience: WritePatience) -> Self {
+        StallTimeout { inner, patience, stalled: None }
+    }
+
+    fn wrote(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        result: std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        if result.is_ready() {
+            self.stalled = None;
+            return result;
+        }
+        let wait = self.patience.get();
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
+        match std::future::Future::poll(stalled.as_mut(), cx) {
+            Poll::Ready(()) => {
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the client stopped reading")))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StallTimeout<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buffer)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StallTimeout<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_write(cx, buffer);
+        this.wrote(cx, result)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, buffers);
+        this.wrote(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 async fn password_turn(web: &Web) -> Option<tokio::sync::OwnedSemaphorePermit> {
     tokio::time::timeout(PASSWORD_WAIT, web.password_work.clone().acquire_owned()).await.ok()?.ok()
@@ -178,6 +298,8 @@ impl Web {
             csp: content_security_policy(&config.web_root),
             tls: config.tls.is_some(),
             exposed_plain: config.tls.is_none() && !config.loopback_only(),
+            hosts: config.hosts.clone(),
+            names_noted: parking_lot::Mutex::default(),
             password_work: Arc::new(tokio::sync::Semaphore::new(PASSWORD_WORK)),
         }
     }
@@ -201,6 +323,7 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
             post(change_password).layer(DefaultBodyLimit::max(SMALL_BODY)).layer(middleware::from_fn(small_body_in_time)),
         )
         .route("/api/restart", post(restart))
+        .route("/api/host", post(allow_host))
         .route("/api/invoke/{command}", post(invoke))
         .route("/api/events", get(events))
         .route("/api/media/{*path}", get(media))
@@ -254,6 +377,142 @@ fn same_origin(headers: &HeaderMap, via_local_proxy: bool) -> bool {
     names(header::HOST.as_str()) || (via_local_proxy && names("x-forwarded-host"))
 }
 
+/// Endings of names that only a local network's own DNS or mDNS answers for,
+/// so no site on the internet can have a page under one.
+const LOCAL_ENDINGS: &[&str] =
+    &[".localhost", ".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain"];
+
+/// Whether a request was sent to a public name that is not one of `listed`.
+fn has_unlisted_name(headers: &HeaderMap, via_local_proxy: bool, listed: &[String]) -> bool {
+    public_names(headers, via_local_proxy).iter().any(|name| !listed.contains(name))
+}
+
+/// A site can point its own name at this server (DNS rebinding), and its page
+/// then counts as the same site here; an address, a name with no dot (a
+/// computer's, or a Docker service's) or a local one cannot be used that way.
+fn is_local_name(name: &str) -> bool {
+    !name.contains('.')
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || LOCAL_ENDINGS.iter().any(|ending| name.ends_with(ending))
+}
+
+/// Every public name a request says it was sent to: its `Host`, and from a
+/// proxy on this computer, which may put its own upstream address there, each
+/// name in `X-Forwarded-Host` as well. A page may write that header itself,
+/// and a proxy may add to what the page wrote, so none of them stands in for
+/// another: each has to be allowed.
+fn public_names(headers: &HeaderMap, via_local_proxy: bool) -> Vec<String> {
+    // A browser always sends a `Host`.
+    let mut names: Vec<String> = headers
+        .get(header::HOST)
+        .map(|host| super::config::host_name(&String::from_utf8_lossy(host.as_bytes())))
+        .filter(|name| !is_local_name(name))
+        .into_iter()
+        .collect();
+    if via_local_proxy {
+        for value in headers.get_all("x-forwarded-host") {
+            for host in String::from_utf8_lossy(value.as_bytes()).split(',') {
+                let name = super::config::host_name(host);
+                if !is_local_name(&name) && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// What a request carries that lets it in, without marking its session used.
+fn credential(web: &Web, headers: &HeaderMap) -> Option<Caller> {
+    match bearer_token(headers) {
+        Some(token) => web.auth.api_token_valid(&token).then_some(Caller::Token),
+        None => cookie_token(headers).filter(|token| web.auth.holds_session(token)).map(Caller::Session),
+    }
+}
+
+/// With no `web.hosts`: the answer to a request sent to the public `names`, if
+/// it is refused.
+///
+/// A reverse proxy's domain looks just like a rebound one, but for who uses
+/// it: a browser gives a session cookie only to the name that set it, so a
+/// page under a rebound name never has one. A request with a session or the
+/// API token is therefore let in by any name, and teaches it. One without is
+/// refused by a name nobody signed in has used, once there has been a sign-in
+/// to learn from; until then it is let in, or the owner of a domain whose
+/// session had run out could not sign in.
+fn admit_names(web: &Web, headers: &HeaderMap, via_local_proxy: bool, names: &[String]) -> Option<Response> {
+    if names.is_empty() {
+        return None;
+    }
+    if let Some(caller) = credential(web, headers) {
+        // `guard` refuses the rest of these; they teach nothing.
+        if same_origin(headers, via_local_proxy) {
+            learn_names(web, names, matches!(caller, Caller::Session(_)));
+        }
+        return None;
+    }
+    let unknown = names.iter().find(|name| !web.auth.host_known(name))?;
+    let refused = web.auth.hosts_settled();
+    note_unknown_name(web, unknown, refused);
+    refused.then(|| refuse_name(unknown))
+}
+
+/// Remember the names someone signed in uses; see [`Auth::learn_hosts`].
+fn learn_names(web: &Web, names: &[String], settles: bool) {
+    // Nothing that could not be a name in `web.hosts` is worth keeping.
+    let names: Vec<String> = names.iter().filter(|name| super::config::parse_host(name).is_ok()).cloned().collect();
+    for name in web.auth.learn_hosts(&names, settles) {
+        tracing::info!("The web interface answers to {name} from now on");
+    }
+}
+
+/// The page a person sees at a name emberd does not know. Plain text, so it
+/// needs none of the web UI's files, and nothing in the name is markup.
+fn refuse_name(name: &str) -> Response {
+    // `emberd ctl` needs a Unix socket.
+    let by_command = if cfg!(unix) {
+        let shown = super::config::parse_host(name).unwrap_or_else(|_| "ember.example.com".to_string());
+        format!("run this on the server, as the user emberd runs as:\n\n    emberd ctl allow-host {shown}\n\nor ")
+    } else {
+        String::new()
+    };
+    let text = format!(
+        "emberd does not know this name, so it does not answer to it. This keeps other websites from \
+         reaching it through a name of their own.\n\n\
+         If the name is yours, {by_command}list every name you use in web.hosts in emberd's config file \
+         (or in EMBERD_HOSTS) and restart emberd. Until then, open emberd by its IP address or its local \
+         name.\n"
+    );
+    let mut response = (StatusCode::MISDIRECTED_REQUEST, text).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The most names [`note_unknown_name`] logs, as anyone can send any.
+const MAX_NAMES_NOTED: usize = 32;
+
+fn note_unknown_name(web: &Web, name: &str, refused: bool) {
+    let mut noted = web.names_noted.lock();
+    let key = (name.to_string(), refused);
+    if noted.len() >= MAX_NAMES_NOTED || noted.contains(&key) {
+        return;
+    }
+    if refused {
+        tracing::warn!(
+            "Refused to answer to {name:?}, a name nobody has signed in by. If it is yours, run \
+             emberd ctl allow-host with it, or list it in web.hosts (EMBERD_HOSTS)."
+        );
+    } else {
+        tracing::warn!(
+            "The web interface was opened as {name:?}. After the next sign-in, emberd refuses public \
+             names nobody has signed in by."
+        );
+    }
+    noted.insert(key);
+}
+
 fn refuse(status: StatusCode, code: &'static str, message: &str) -> Response {
     (status, Json(json!({ "error": crate::commands::errors::coded(code, message) }))).into_response()
 }
@@ -285,6 +544,30 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
     let headers = request.headers();
+    // `emberd ctl` names no host of its own, and a health check says nothing
+    // a stranger could use.
+    let mut learnable: Option<Vec<String>> = None;
+    if !control && path != "/api/health" {
+        match &web.hosts {
+            Some(listed) => {
+                if has_unlisted_name(headers, from_loopback, listed) {
+                    // Plain text: a person opening the page reads it as it is.
+                    return (
+                        StatusCode::MISDIRECTED_REQUEST,
+                        "emberd does not answer to this name. Add it to web.hosts (EMBERD_HOSTS) and restart emberd.",
+                    )
+                        .into_response();
+                }
+            }
+            None => {
+                let names = public_names(headers, from_loopback);
+                if let Some(refused) = admit_names(&web, headers, from_loopback, &names) {
+                    return refused;
+                }
+                learnable = Some(names);
+            }
+        }
+    }
     // Behind an HTTPS reverse proxy on this computer emberd itself speaks
     // plain HTTP, and the session cookie went out without `Secure`, so a typed
     // `http://` address would send it in the clear.
@@ -325,6 +608,13 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
         }
         match caller {
             Some(caller) => {
+                // The event stream is never paused: a page that stops taking
+                // events is gone, and reconnects if it was only asleep.
+                if path != "/api/events" {
+                    if let Some(patience) = request.extensions().get::<WritePatience>() {
+                        patience.set(SIGNED_IN_WRITE_WAIT);
+                    }
+                }
                 request.extensions_mut().insert(caller);
             }
             None if public => {}
@@ -333,6 +623,13 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
     }
 
     let mut response = next.run(request).await;
+    // Signed in just now, by these names or by an address or local name. A
+    // wrong password or setup code answers with an error, and teaches nothing.
+    if matches!(path.as_str(), "/api/login" | "/api/setup") && response.status().is_success() {
+        if let Some(names) = learnable {
+            learn_names(&web, &names, true);
+        }
+    }
     let headers = response.headers_mut();
     // The cookie's own lifetime runs from when it was set; renewed with the
     // session's, or an active session would be logged out after the idle limit.
@@ -536,6 +833,47 @@ async fn restart(State(web): State<Shared>) -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+struct HostBody {
+    name: String,
+}
+
+/// Answer to a public name before anyone has signed in by it: `emberd ctl
+/// allow-host`.
+async fn allow_host(State(web): State<Shared>, Json(body): Json<HostBody>) -> Response {
+    if web.hosts.is_some() {
+        return refuse(
+            StatusCode::CONFLICT,
+            "server_wrong_step",
+            "The config lists the names emberd answers to: add this one to web.hosts (EMBERD_HOSTS) and restart emberd",
+        );
+    }
+    match super::config::parse_host(&body.name) {
+        Ok(name) => {
+            // A local one always works.
+            if !is_local_name(&name) {
+                learn_names(&web, std::slice::from_ref(&name), false);
+            }
+            Json(json!({ "ok": name })).into_response()
+        }
+        Err(_) => refuse(
+            StatusCode::BAD_REQUEST,
+            "server_bad_request",
+            "That is not a host name; give one such as ember.example.com, with no https:// or path",
+        ),
+    }
+}
+
+/// Run `work` in a task of its own. The browser can drop a request at any
+/// moment, and with it everything it was waiting on; a command stopped halfway
+/// leaves the Library, the config and the network disagreeing. An error if it
+/// panicked, or Ember is stopping.
+async fn run_to_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::spawn(work).await
+}
+
 /// One command, as the desktop app's `invoke` would call it: `{ "ok": value }`
 /// or `{ "error": what the command returned }`.
 async fn invoke(State(web): State<Shared>, UrlPath(command): UrlPath<String>, body: Bytes) -> Response {
@@ -555,13 +893,13 @@ async fn invoke(State(web): State<Shared>, UrlPath(command): UrlPath<String>, bo
         Ok(Value::Null) => serde_json::Map::new(),
         _ => return refuse(StatusCode::BAD_REQUEST, "server_bad_request", "The arguments must be a JSON object"),
     };
-    let call = std::panic::AssertUnwindSafe(handler(Invoke::new(web.app.clone(), args))).catch_unwind();
-    match call.await {
+    let call = Invoke::new(web.app.clone(), args);
+    match run_to_end(async move { handler(call).await }).await {
         Ok(Ok(value)) => Json(json!({ "ok": value })).into_response(),
         Ok(Err(InvokeError::Command(error))) => Json(json!({ "error": error })).into_response(),
         Ok(Err(InvokeError::Args(error))) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
-        Err(_) => {
-            tracing::error!("Command {command} panicked");
+        Err(error) => {
+            tracing::error!("Command {command} did not finish: {error}");
             refuse(StatusCode::INTERNAL_SERVER_ERROR, "server_internal", "Something went wrong")
         }
     }
@@ -912,7 +1250,12 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             let _held = (held, peer_slot);
+            let patience = WritePatience::new(WRITE_WAIT);
+            let for_requests = patience.clone();
             let service = tower::ServiceExt::map_request(router, move |mut request: Request<hyper::body::Incoming>| {
+                // Until `guard` finds this one signed in.
+                for_requests.set(WRITE_WAIT);
+                request.extensions_mut().insert(for_requests.clone());
                 request.extensions_mut().insert(ConnectInfo(peer));
                 request
             });
@@ -923,7 +1266,12 @@ pub async fn serve(
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(HEADER_WAIT);
             let result = match acceptor {
-                Some(acceptor) => match tokio::time::timeout(TLS_WAIT, acceptor.accept(stream)).await {
+                Some(acceptor) => match tokio::time::timeout(
+                    TLS_WAIT,
+                    acceptor.accept(StallTimeout::new(stream, patience)),
+                )
+                .await
+                {
                     Ok(Ok(tls)) => {
                         builder.serve_connection(hyper_util::rt::TokioIo::new(tls), service).with_upgrades().await
                     }
@@ -943,6 +1291,7 @@ pub async fn serve(
                     if !matches!(tokio::time::timeout(HEADER_WAIT, stream.peek(&mut first)).await, Ok(Ok(n)) if n > 0) {
                         return;
                     }
+                    let stream = StallTimeout::new(stream, patience);
                     builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service).with_upgrades().await
                 }
             };
@@ -1068,6 +1417,342 @@ mod tests {
         assert!(!same_origin(&evil, true));
     }
 
+    #[test]
+    fn only_a_public_name_has_to_be_listed() {
+        let listed = ["ember.example.com".to_string()];
+        let unlisted = |host: &str| has_unlisted_name(&headers(&[("host", host)]), false, &listed);
+        for fine in [
+            "localhost:4711",
+            "127.0.0.1:4711",
+            "192.168.1.5",
+            "[::1]:4711",
+            "[fd00::5]",
+            "nas:4711",
+            "emberd",
+            "nas.local",
+            "NAS.lan:4711",
+            "nas.home.arpa",
+            "host.docker.internal:4711",
+            "ember.example.com",
+            "Ember.Example.com:8443",
+            "ember.example.com.",
+        ] {
+            assert!(!unlisted(fine), "{fine}");
+        }
+        for (host, name) in [
+            ("evil.example:4711", "evil.example"),
+            ("ember.example.com.evil.example", "ember.example.com.evil.example"),
+            ("127.0.0.1.evil.example", "127.0.0.1.evil.example"),
+            ("evillan.example", "evillan.example"),
+        ] {
+            assert!(unlisted(host), "{host}");
+            assert_eq!(public_names(&headers(&[("host", host)]), false), [name]);
+        }
+        assert!(!has_unlisted_name(&headers(&[]), true, &listed), "no browser leaves it out");
+    }
+
+    #[test]
+    fn a_local_proxys_forwarded_names_count_beside_the_host() {
+        let proxied = headers(&[
+            ("host", "127.0.0.1:4711"),
+            ("x-forwarded-host", "Ember.example.com:8443, inner.example.net"),
+            ("x-forwarded-host", "nas.lan"),
+        ]);
+        assert_eq!(public_names(&proxied, true), ["ember.example.com", "inner.example.net"]);
+        assert!(public_names(&proxied, false).is_empty(), "only a proxy on this computer is asked");
+        // A page writing the header itself does not hide the name it is under.
+        let forged = headers(&[("host", "evil.example"), ("x-forwarded-host", "localhost")]);
+        assert_eq!(public_names(&forged, true), ["evil.example"]);
+    }
+
+    const PASSWORD: &str = "long enough";
+
+    /// A web interface on a data folder of its own, asked as a client would.
+    struct Site {
+        dir: std::path::PathBuf,
+        auth: Arc<Auth>,
+        router: Router,
+        setup_code: Option<String>,
+    }
+
+    impl Site {
+        /// With [`PASSWORD`] set.
+        fn new(hosts: Option<&[&str]>) -> Self {
+            let site = Self::fresh(hosts);
+            site.auth.set_password(PASSWORD).unwrap();
+            site
+        }
+
+        fn fresh(hosts: Option<&[&str]>) -> Self {
+            let dir = std::env::temp_dir().join(format!("emberd-hosts-{:016x}", rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.html"), "<html></html>").unwrap();
+            Self::open(dir, hosts)
+        }
+
+        fn open(dir: std::path::PathBuf, hosts: Option<&[&str]>) -> Self {
+            let (auth, setup_code) = Auth::load(&dir).unwrap();
+            let auth = Arc::new(auth);
+            let config = super::super::config::Config {
+                path: None,
+                data_dir: None,
+                key_file: None,
+                resource_dir: dir.clone(),
+                web_root: dir.clone(),
+                listen: super::super::config::DEFAULT_LISTEN,
+                tls: None,
+                hosts: hosts.map(|hosts| hosts.iter().map(|host| host.to_string()).collect()),
+                folders: Default::default(),
+            };
+            let web = Arc::new(Web::new(AppHandle::new(dir.clone()), auth.clone(), &config));
+            Site { router: router(web, &dir), dir, auth, setup_code }
+        }
+
+        /// The same data folder after a restart.
+        fn restarted(self, hosts: Option<&[&str]>) -> Self {
+            Self::open(self.dir, hosts)
+        }
+
+        async fn ask(&self, method: &str, path: &str, pairs: &[(&'static str, &str)], body: Value) -> Response {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(REQUEST_HEADER, "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            request.headers_mut().extend(headers(pairs));
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))));
+            tower::ServiceExt::oneshot(self.router.clone(), request).await.unwrap()
+        }
+
+        async fn get(&self, path: &str, pairs: &[(&'static str, &str)]) -> StatusCode {
+            self.ask("GET", path, pairs, Value::Null).await.status()
+        }
+
+        async fn log_in(&self, pairs: &[(&'static str, &str)], password: &str) -> StatusCode {
+            self.ask("POST", "/api/login", pairs, json!({ "password": password })).await.status()
+        }
+
+        /// A cookie for a session no request has shown a name with.
+        fn cookie(&self) -> String {
+            let token = self.auth.log_in(std::net::IpAddr::from([192, 0, 2, 7]), PASSWORD).unwrap();
+            format!("{SESSION_COOKIE}={token}")
+        }
+
+        fn done(self) {
+            let _ = std::fs::remove_dir_all(self.dir);
+        }
+    }
+
+    const REFUSED: StatusCode = StatusCode::MISDIRECTED_REQUEST;
+
+    #[tokio::test]
+    async fn a_command_runs_on_when_its_request_is_dropped() {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let mut request = Box::pin(run_to_end(async move {
+            let _ = wait.await;
+            let _ = finished.send(());
+        }));
+        let dropped = tokio::time::timeout(Duration::from_millis(20), &mut request).await;
+        assert!(dropped.is_err(), "still running");
+        drop(request);
+        go.send(()).expect("the command is still waiting");
+        tokio::time::timeout(Duration::from_secs(5), done).await.expect("in time").expect("ran to its end");
+
+        assert!(run_to_end::<()>(async { panic!("a command that panics") }).await.is_err());
+    }
+
+    /// Before the first sign-in any name is answered, so an owner whose
+    /// session ran out can sign in by theirs; a wrong password by another name
+    /// teaches nothing. After it, only the name used is answered.
+    #[tokio::test]
+    async fn the_first_sign_in_settles_the_names() {
+        let site = Site::new(None);
+        let ours = [("host", "ember.example.com")];
+        let evil = [("host", "evil.example:4711")];
+        assert_eq!(site.get("/", &ours).await, StatusCode::OK);
+        assert_eq!(site.log_in(&evil, "a guess").await, StatusCode::UNAUTHORIZED);
+        assert!(!site.auth.host_known("evil.example") && !site.auth.hosts_settled());
+
+        assert_eq!(site.log_in(&ours, PASSWORD).await, StatusCode::OK);
+        assert!(site.auth.host_known("ember.example.com") && site.auth.hosts_settled());
+        for path in ["/", "/api/session", "/api/events", "/favicon.png"] {
+            assert_eq!(site.get(path, &evil).await, REFUSED, "{path}");
+        }
+        assert_eq!(site.log_in(&evil, PASSWORD).await, REFUSED, "not even a guess");
+        assert_eq!(site.get("/api/health", &evil).await, StatusCode::OK);
+        assert_eq!(site.get("/", &ours).await, StatusCode::OK, "signed out, by a known name");
+
+        let site = site.restarted(None);
+        assert_eq!(site.get("/", &evil).await, REFUSED);
+        assert_eq!(site.get("/", &ours).await, StatusCode::OK);
+        site.done();
+    }
+
+    /// A sign-in by an address or a local name is one too, and those names
+    /// are never refused.
+    #[tokio::test]
+    async fn a_sign_in_by_address_settles_with_no_name() {
+        let site = Site::new(None);
+        assert_eq!(site.log_in(&[("host", "192.168.1.5:4711")], PASSWORD).await, StatusCode::OK);
+        for local in ["192.168.1.5:4711", "[::1]:4711", "localhost:4711", "nas", "nas.lan"] {
+            assert_eq!(site.get("/", &[("host", local)]).await, StatusCode::OK, "{local}");
+        }
+        let refused = site.ask("GET", "/", &[("host", "ember.example.com")], Value::Null).await;
+        assert_eq!(refused.status(), REFUSED);
+        let page = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(page.contains("web.hosts") && page.contains("EMBERD_HOSTS"), "{page}");
+        site.done();
+    }
+
+    /// A session or the API token is let in by any name and teaches it; a
+    /// token that is neither is a stranger's.
+    #[tokio::test]
+    async fn a_live_session_teaches_the_name_it_is_used_by() {
+        let site = Site::new(None);
+        site.auth.learn_hosts(&[], true);
+        let cookie = site.cookie();
+        let ours = "ember.example.com";
+        assert_eq!(site.get("/", &[("host", ours), ("cookie", "emberd_session=made-up")]).await, REFUSED);
+        assert_eq!(site.get("/", &[("host", ours), ("cookie", cookie.as_str())]).await, StatusCode::OK);
+        assert_eq!(site.get("/", &[("host", ours)]).await, StatusCode::OK);
+
+        let token = std::fs::read_to_string(site.dir.join(super::super::auth::CLI_TOKEN_FILE)).unwrap();
+        let bearer = format!("Bearer {}", token.trim());
+        assert_eq!(site.get("/", &[("host", "scripts.example"), ("authorization", "Bearer no")]).await, REFUSED);
+        assert_eq!(site.get("/", &[("host", "scripts.example"), ("authorization", bearer.as_str())]).await, StatusCode::OK);
+        assert!(site.auth.host_known("scripts.example"));
+
+        // A session's request that another site's page sent teaches nothing.
+        let crossed = [("host", "other.example"), ("origin", "https://evil.example"), ("cookie", cookie.as_str())];
+        assert_eq!(site.get("/api/session", &crossed).await, StatusCode::FORBIDDEN);
+        assert!(!site.auth.host_known("other.example"));
+        site.done();
+    }
+
+    /// Behind a proxy here that passes its own address as `Host`, the name
+    /// the browser asked for is the one learned and checked.
+    #[tokio::test]
+    async fn a_proxys_forwarded_name_is_learned_and_checked() {
+        let site = Site::new(None);
+        let ours = [("host", "127.0.0.1:4711"), ("x-forwarded-host", "ember.example.com")];
+        let evil = [("host", "127.0.0.1:4711"), ("x-forwarded-host", "evil.example")];
+        let appended = [("host", "127.0.0.1:4711"), ("x-forwarded-host", "ember.example.com, evil.example")];
+        assert_eq!(site.log_in(&ours, PASSWORD).await, StatusCode::OK);
+        assert_eq!(site.get("/", &ours).await, StatusCode::OK);
+        assert_eq!(site.get("/", &evil).await, REFUSED);
+        assert_eq!(site.get("/", &appended).await, REFUSED);
+        site.done();
+    }
+
+    /// Choosing the first password counts as the first sign-in; a wrong code
+    /// does not.
+    #[tokio::test]
+    async fn the_first_password_settles_the_names() {
+        let site = Site::fresh(None);
+        let code = site.setup_code.clone().unwrap();
+        let ours = [("host", "ember.example.com")];
+        let body = |code: &str| json!({ "code": code, "password": PASSWORD });
+        let wrong = site.ask("POST", "/api/setup", &[("host", "evil.example")], body("WRONG")).await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(!site.auth.hosts_settled());
+        assert_eq!(site.ask("POST", "/api/setup", &ours, body(&code)).await.status(), StatusCode::OK);
+        assert!(site.auth.host_known("ember.example.com"));
+        assert_eq!(site.get("/", &[("host", "evil.example")]).await, REFUSED);
+        site.done();
+    }
+
+    /// `web.hosts` is the whole list: a session does not add to it.
+    #[tokio::test]
+    async fn listed_names_are_the_only_ones() {
+        let site = Site::new(Some(&["ember.example.com"]));
+        let cookie = site.cookie();
+        assert_eq!(site.get("/", &[("host", "ember.example.com")]).await, StatusCode::OK);
+        assert_eq!(site.get("/", &[("host", "192.168.1.5")]).await, StatusCode::OK);
+        assert_eq!(site.get("/", &[("host", "other.example")]).await, REFUSED, "before any sign-in too");
+        assert_eq!(site.get("/", &[("host", "other.example"), ("cookie", cookie.as_str())]).await, REFUSED);
+        assert!(!site.auth.host_known("other.example"));
+
+        // Through a proxy here that sends its own upstream address as `Host`,
+        // Apache's default.
+        for (forwarded, status) in [
+            ("ember.example.com", StatusCode::OK),
+            ("nas.lan", StatusCode::OK),
+            ("evil.example", REFUSED),
+            ("ember.example.com, evil.example", REFUSED),
+        ] {
+            let proxied = [("host", "127.0.0.1:4711"), ("x-forwarded-host", forwarded)];
+            assert_eq!(site.get("/", &proxied).await, status, "{forwarded}");
+        }
+        let forged = [("host", "evil.example"), ("x-forwarded-host", "ember.example.com")];
+        assert_eq!(site.get("/", &forged).await, REFUSED);
+        site.done();
+    }
+
+    /// `emberd ctl allow-host` asks this.
+    #[tokio::test]
+    async fn a_name_can_be_allowed_before_it_is_used() {
+        let site = Site::new(None);
+        site.auth.learn_hosts(&[], true);
+        let allow = json!({ "name": "Ember.example.com:443" });
+        let stranger = site.ask("POST", "/api/host", &[("host", "localhost")], allow.clone()).await;
+        assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
+        let cookie = site.cookie();
+        let signed_in = [("host", "localhost"), ("cookie", cookie.as_str())];
+        assert_eq!(site.ask("POST", "/api/host", &signed_in, allow.clone()).await.status(), StatusCode::OK);
+        assert_eq!(site.get("/", &[("host", "ember.example.com")]).await, StatusCode::OK);
+        let wrong = site.ask("POST", "/api/host", &signed_in, json!({ "name": "https://x.example" })).await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+
+        let site = site.restarted(Some(&[]));
+        assert_eq!(site.ask("POST", "/api/host", &signed_in, allow).await.status(), StatusCode::CONFLICT);
+        site.done();
+    }
+
+    /// A client that reads nothing is let go; one that reads slowly, taking
+    /// longer over the whole than the wait allows for a standstill, is not.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_cut_and_a_slow_one_is_not() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (ours, _theirs) = tokio::io::duplex(8);
+        let mut stopped = StallTimeout::new(ours, WritePatience::new(Duration::from_millis(50)));
+        let error = stopped.write_all(&[0; 64]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+        let (ours, mut theirs) = tokio::io::duplex(8);
+        let mut slow = StallTimeout::new(ours, WritePatience::new(Duration::from_millis(600)));
+        let reader = tokio::spawn(async move {
+            let mut piece = [0u8; 8];
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                theirs.read_exact(&mut piece).await.unwrap();
+            }
+        });
+        slow.write_all(&[0; 128]).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    /// Signed in, a pause is waited out: the wait is the one set for the
+    /// request, not the one the connection began with.
+    #[tokio::test]
+    async fn a_signed_in_pause_outlasts_the_ordinary_wait() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let patience = WritePatience::new(Duration::from_millis(50));
+        let (ours, mut theirs) = tokio::io::duplex(8);
+        let mut paused = StallTimeout::new(ours, patience.clone());
+        patience.set(SIGNED_IN_WRITE_WAIT);
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut all = [0u8; 64];
+            theirs.read_exact(&mut all).await.unwrap();
+        });
+        paused.write_all(&[0; 64]).await.unwrap();
+        reader.await.unwrap();
+    }
+
     /// Text built from what headers and names are made of, the awkward
     /// characters most of all.
     fn fuzz_text(rng: &mut rand::rngs::StdRng) -> String {
@@ -1103,6 +1788,10 @@ mod tests {
             let _ = cookie_token(&map);
             let _ = bearer_token(&map);
             let _ = same_origin(&map, true);
+            if let Ok(value) = HeaderValue::from_bytes(text.as_bytes()) {
+                map.insert("x-forwarded-host", value);
+            }
+            assert!(public_names(&map, true).iter().all(|name| !is_local_name(name)), "{text:?}");
             assert!(HeaderValue::from_str(&attachment(&text)).is_ok(), "{text:?}");
             let _ = super::super::auth::normalize_code(&text);
             let name = super::super::uploads::safe_name(&text);

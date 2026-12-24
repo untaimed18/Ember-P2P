@@ -483,6 +483,57 @@ pub(super) async fn ping_ember_udp_peer(
 pub(super) const CHANNEL_RELAY_OFFER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 pub(super) const CHANNEL_RELAY_WS_MAGIC: &[u8; 4] = b"ECR1";
 pub(super) const MAX_CHANNEL_RELAY_SESSIONS: usize = 8;
+/// Of those, how many one room may have, so a room full of members only the
+/// relay reaches, or of keys made to look it, leaves the others some.
+pub(super) const MAX_CHANNEL_RELAY_SESSIONS_PER_ROOM: usize = 4;
+
+/// Whether `channel_id` may have no further relay session now, for its own
+/// cap or for the one over every room.
+pub(super) fn channel_relay_slots_full(
+    rooms: &HashMap<[u8; 32], (u64, [u8; 16])>,
+    channel_id: &[u8; 16],
+) -> bool {
+    rooms.len() >= MAX_CHANNEL_RELAY_SESSIONS
+        || rooms.values().filter(|(_, room)| room == channel_id).count()
+            >= MAX_CHANNEL_RELAY_SESSIONS_PER_ROOM
+}
+
+/// Close the relay sessions charged to a room being left (`member` of
+/// `None`), or the one with a member just banned from it.
+///
+/// A session carries every room its two ends share, so one still wanted by
+/// another room is charged to that room instead. Told from the rosters held in
+/// memory; one closed for want of a roster is offered again within a minute.
+pub(super) fn release_channel_relays(
+    state: &mut NetworkState,
+    channel_id: [u8; 16],
+    member: Option<[u8; 32]>,
+) {
+    let charged: Vec<[u8; 32]> = state
+        .channel_relay_rooms
+        .iter()
+        .filter(|(peer, (_, room))| *room == channel_id && member.is_none_or(|wanted| wanted == **peer))
+        .map(|(peer, _)| *peer)
+        .collect();
+    for peer in charged {
+        let shared = state.channel_view_cache.iter().find_map(|(room, view)| {
+            let here = view.roster.as_ref().and_then(|roster| roster.status(&peer)) == Some(false);
+            (*room != channel_id && here).then_some(*room)
+        });
+        if let Some(room) = shared {
+            if let Some(entry) = state.channel_relay_rooms.get_mut(&peer) {
+                entry.1 = room;
+            }
+            continue;
+        }
+        // Dropping the outbox ends an open session; one still negotiating is
+        // turned away when it opens, its entry being gone.
+        state.channel_relay_rooms.remove(&peer);
+        state.channel_relay_pending.remove(&peer);
+        state.channel_relay_outboxes.remove(&peer);
+    }
+}
+
 /// How long a relay counterpart has to exchange the 4-byte magic once the
 /// WebSocket upgrade completes.
 ///
@@ -514,9 +565,7 @@ pub(super) fn maybe_offer_channel_relay(
     {
         return;
     }
-    if state.channel_relay_outboxes.len() + state.channel_relay_pending.len()
-        >= MAX_CHANNEL_RELAY_SESSIONS
-    {
+    if channel_relay_slots_full(&state.channel_relay_rooms, &channel_id) {
         return;
     }
     let now = std::time::Instant::now();
@@ -533,11 +582,12 @@ pub(super) fn maybe_offer_channel_relay(
         .channel_relay_offer_at
         .retain(|_, at| now.saturating_duration_since(*at) < CHANNEL_RELAY_OFFER_INTERVAL);
     state.channel_relay_offer_at.insert(peer_pubkey, now);
+    let session_id = next_channel_relay_session_id();
     state.channel_relay_pending.insert(peer_pubkey);
+    state.channel_relay_rooms.insert(peer_pubkey, (session_id, channel_id));
     let rv_url = settings.rendezvous_url.clone();
     let peer_hash = ember::channel::channel_id_from_pubkey(&peer_pubkey);
     let event_tx = relay_event_tx.clone();
-    let session_id = next_channel_relay_session_id();
     tokio::spawn(async move {
         // Clears `channel_relay_pending` on every exit below, including the
         // ticket and handshake failures that return without ever opening.
@@ -754,6 +804,11 @@ pub(super) async fn apply_channel_relay_event(
             session_id,
             outbound_tx,
         } => {
+            // Given up while it was negotiating (`release_channel_relays`).
+            // Dropping its outbox here ends it.
+            if state.channel_relay_rooms.get(&peer_pubkey).is_none_or(|(current, _)| *current != session_id) {
+                return;
+            }
             state.channel_relay_pending.remove(&peer_pubkey);
             state
                 .channel_relay_outboxes
@@ -763,7 +818,14 @@ pub(super) async fn apply_channel_relay_event(
             peer_pubkey,
             session_id,
         } => {
-            state.channel_relay_pending.remove(&peer_pubkey);
+            if state
+                .channel_relay_rooms
+                .get(&peer_pubkey)
+                .is_some_and(|(current, _)| *current == session_id)
+            {
+                state.channel_relay_rooms.remove(&peer_pubkey);
+                state.channel_relay_pending.remove(&peer_pubkey);
+            }
             // Only if this is the session that registered it. A close from an
             // older, overlapping session must not take the live one's outbox
             // with it.
@@ -799,6 +861,32 @@ pub(super) fn ember_has_live_session(
     state
         .ember_transport
         .has_live_session(&contact.addr, &contact.noise_pub)
+}
+
+#[cfg(test)]
+mod relay_slot_tests {
+    use super::{
+        channel_relay_slots_full, MAX_CHANNEL_RELAY_SESSIONS, MAX_CHANNEL_RELAY_SESSIONS_PER_ROOM,
+    };
+    use std::collections::HashMap;
+
+    /// One room stops at its share and leaves the rest to others, up to the
+    /// cap over all of them.
+    #[test]
+    fn one_room_cannot_take_every_relay_slot() {
+        let mut rooms = HashMap::new();
+        for n in 0..MAX_CHANNEL_RELAY_SESSIONS_PER_ROOM {
+            assert!(!channel_relay_slots_full(&rooms, &[1; 16]));
+            rooms.insert([n as u8; 32], (n as u64, [1; 16]));
+        }
+        assert!(channel_relay_slots_full(&rooms, &[1; 16]));
+        for n in rooms.len()..MAX_CHANNEL_RELAY_SESSIONS {
+            let room = [n as u8 + 10; 16];
+            assert!(!channel_relay_slots_full(&rooms, &room));
+            rooms.insert([n as u8; 32], (n as u64, room));
+        }
+        assert!(channel_relay_slots_full(&rooms, &[99; 16]));
+    }
 }
 
 #[cfg(test)]

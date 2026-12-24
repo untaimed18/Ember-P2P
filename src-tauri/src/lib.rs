@@ -814,6 +814,9 @@ pub fn run() {
                 window_state::save(app_handle);
             }
             if let tauri::RunEvent::Exit = event {
+                // First: a sign-out is already counting down by now.
+                #[cfg(windows)]
+                session_end::hold_for_saves(app_handle);
                 window_state::save(app_handle);
                 // Exit is delivered on the main thread, outside the async
                 // runtime, and the process is torn down the moment this
@@ -1531,6 +1534,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         pending_restore_download_folder_notice: Arc::new(parking_lot::Mutex::new(
             restore_download_folder_notice,
         )),
+        network_fatal_errors: Default::default(),
         close_behavior: Arc::new(parking_lot::RwLock::new(
             settings.close_to_tray_behavior.clone(),
         )),
@@ -1866,7 +1870,10 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         let known_path =
             storage::paths::resolve_data_dir_with_app(&startup_app).join("known.met");
         let known_load = tokio::task::spawn_blocking(move || {
-            let known_list = storage::known_files::KnownFileList::load(&known_path);
+            let known_list = storage::known_files::KnownFileList::load_at_startup(&known_path);
+            if !known_list.was_read_in_full() {
+                storage::known_files::note_unread_at_startup();
+            }
             // The per-file `effective_shared` calls below would
             // otherwise wait out the share-intent migration on this
             // runtime worker.
@@ -2740,7 +2747,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                 // to the UI (it's shown verbatim). Log the rich version
                 // for diagnostics and send a redacted, user-facing summary.
                 let redacted = crate::security::redact_fatal_error(&e);
-                let _ = net_handle_err.emit("network-fatal-error", redacted);
+                app_state::report_network_fatal(&net_handle_err, redacted);
             }
             Err(_panic) => {
                 // Location and payload are already in the log via the
@@ -2749,8 +2756,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                 tracing::error!(
                     "Network task panicked; networking is stopped until restart"
                 );
-                let _ = net_handle_err.emit(
-                    "network-fatal-error",
+                app_state::report_network_fatal(
+                    &net_handle_err,
                     crate::commands::errors::coded(
                         "network_task_panicked",
                         "The network service stopped unexpectedly. \
@@ -2785,8 +2792,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             tracing::error!(
                 "Token refill task panicked; rate-limited transfers are stopped until restart"
             );
-            let _ = refill_handle.emit(
-                "network-fatal-error",
+            app_state::report_network_fatal(
+                &refill_handle,
                 crate::commands::errors::coded(
                     "bandwidth_refill_panicked",
                     "Bandwidth limiting stopped unexpectedly. \

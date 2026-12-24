@@ -78,9 +78,14 @@ pub const CLAIM_AFTER_DAYS_MAX: u32 = 365;
 /// tombstone un-deletes a room its owner destroyed — both worse than refusing
 /// a claim. The rate limits on the two writing endpoints are what keep an
 /// honest deployment from ever reaching these numbers.
-pub const MAX_USERNAMES: usize = 100_000;
-pub const MAX_CHANNEL_NAMES: usize = 100_000;
-pub const MAX_DELETED: usize = 100_000;
+///
+/// They bound new entries only: a file already holding more loads whole, and
+/// refreshing, renaming to a retired name and deleting a named room never ask.
+/// Halved from 100,000 because every table full at once, plus the serialised
+/// copy each write makes, did not fit the machine's 256 MB.
+pub const MAX_USERNAMES: usize = 50_000;
+pub const MAX_CHANNEL_NAMES: usize = 50_000;
+pub const MAX_DELETED: usize = 50_000;
 
 /// Listings per `/v4/channels/directory` page. A listing is at most ~270 bytes
 /// of JSON (32 + 64 hex characters of ids plus a 64-byte display name that
@@ -321,7 +326,7 @@ pub struct ChannelRegistry {
     /// Lowercase channel id -> keys in `names` whose record names that id,
     /// deleted records included.
     by_channel: HashMap<String, Vec<String>>,
-    /// [`confusable_key`] -> keys in `names` with that skeleton, deleted
+    /// Each of a record's [`lookalike_keys`] -> keys in `names` with it, deleted
     /// records included (a lookalike of a retired name stays refused).
     by_skeleton: HashMap<String, Vec<String>>,
     /// Set by every mutation, cleared when a snapshot is taken for writing.
@@ -467,18 +472,48 @@ impl ChannelRegistry {
             .entry(rec.channel_id.to_ascii_lowercase())
             .or_default()
             .push(name.clone());
-        self.by_skeleton
-            .entry(confusable_key(&name))
-            .or_default()
-            .push(name.clone());
+        for key in lookalike_keys(&name, &rec.display) {
+            self.by_skeleton.entry(key).or_default().push(name.clone());
+        }
         self.names.insert(name, rec);
     }
 
     fn remove_name(&mut self, name: &str) -> Option<ChannelNameRecord> {
         let rec = self.names.remove(name)?;
         detach_name(&mut self.by_channel, &rec.channel_id.to_ascii_lowercase(), name);
-        detach_name(&mut self.by_skeleton, &confusable_key(name), name);
+        for key in lookalike_keys(name, &rec.display) {
+            detach_name(&mut self.by_skeleton, &key, name);
+        }
         Some(rec)
+    }
+
+    /// Every record sharing one of `keys`.
+    fn lookalikes_of(&self, keys: &[String]) -> Vec<String> {
+        keys.iter().filter_map(|key| self.by_skeleton.get(key)).flatten().cloned().collect()
+    }
+
+    /// Whether a room other than `channel_id` holds a name sharing one of `keys`.
+    fn looks_like_anothers(&self, keys: &[String], channel_id: &str) -> bool {
+        keys.iter()
+            .filter_map(|key| self.by_skeleton.get(key))
+            .flatten()
+            .filter_map(|name| self.names.get(name))
+            .any(|rec| !rec.channel_id.eq_ignore_ascii_case(channel_id))
+    }
+
+    /// Whether showing `name` as `display` instead of as it is shown now would
+    /// make it look like another room's. What it already looks like is not
+    /// held against it: that was allowed when it was claimed.
+    fn recasing_looks_like_anothers(&self, name: &str, display: &str, channel_id: &str) -> bool {
+        let Some(rec) = self.names.get(name) else {
+            return false;
+        };
+        let already = lookalike_keys(name, &rec.display);
+        let gained: Vec<String> = lookalike_keys(name, display)
+            .into_iter()
+            .filter(|key| !already.contains(key))
+            .collect();
+        self.looks_like_anothers(&gained, channel_id)
     }
 
     /// Keys in `names` whose record names `channel_id` (lowercase).
@@ -706,6 +741,31 @@ impl ChannelRegistry {
             .is_some()
     }
 
+    /// Whether any record names this room, retired names included. Deleting
+    /// such a room adds one tombstone for a creation already paid for.
+    pub fn holds_any_name(&self, channel_id: &str) -> bool {
+        !self.names_of_channel(&channel_id.to_ascii_lowercase()).is_empty()
+    }
+
+    /// Whether renaming this room to `name` has to be paid for like a creation.
+    ///
+    /// A rename adds a record (the old name is held for a while), and what
+    /// bounds that is [`RENAME_INTERVAL_SECS`]. A handover starts the interval
+    /// afresh, so passing a room to new keys of one's own and renaming it each
+    /// time would add names without limit; the first rename after one is
+    /// therefore charged. So is a rename of a room with no name, a claim in all
+    /// but name.
+    pub fn rename_needs_budget(&self, channel_id: &str, name: &str) -> bool {
+        let Some(live) = self.live_name_of_channel(&channel_id.to_ascii_lowercase()) else {
+            return true;
+        };
+        normalize_channel_name(name).is_some_and(|wanted| wanted != live)
+            && self
+                .names
+                .get(&live)
+                .is_some_and(|rec| rec.renamed_at == 0 && !rec.handed_over_from.is_empty())
+    }
+
     pub fn claim_channel_name(
         &mut self,
         channel_id: &str,
@@ -739,7 +799,7 @@ impl ChannelRegistry {
         if self.deleted.contains(&id) {
             return Err(RegistryError::Taken);
         }
-        let skeleton = confusable_key(&normalized);
+        let looks = lookalike_keys(&normalized, &display);
         // Every record the checks below consult: the exact name, this room's
         // own name, and every lookalike. An abandoned one among them must read
         // as free, exactly as if the whole registry had been reaped first —
@@ -747,9 +807,7 @@ impl ChannelRegistry {
         // of `abandoned`, so a nominated room is not freed early here either.
         let mut candidates = vec![normalized.clone()];
         candidates.extend_from_slice(self.names_of_channel(&id));
-        if let Some(lookalikes) = self.by_skeleton.get(&skeleton) {
-            candidates.extend_from_slice(lookalikes);
-        }
+        candidates.extend(self.lookalikes_of(&looks));
         if self.reap_abandoned_names(candidates, now) {
             self.touch();
         }
@@ -790,18 +848,21 @@ impl ChannelRegistry {
         // homoglyph of a retired name claimable while the name itself never
         // comes back — the impersonation this check exists to stop, aimed at a
         // room that no longer has an owner to notice.
-        if !self.names.contains_key(&normalized)
-            && self.by_skeleton.get(&skeleton).is_some_and(|lookalikes| {
-                lookalikes.iter().any(|existing| {
-                    self.names
-                        .get(existing)
-                        .is_some_and(|rec| !rec.channel_id.eq_ignore_ascii_case(&id))
-                })
-            })
-        {
-            return Err(RegistryError::Taken);
+        if !self.names.contains_key(&normalized) {
+            // Only a name not on record is refused for what it is made of. One
+            // that already is keeps working, however it was let in.
+            if has_hidden_char(&display) {
+                return Err(RegistryError::InvalidName);
+            }
+            if self.looks_like_anothers(&looks, &id) {
+                return Err(RegistryError::Taken);
+            }
         }
-        if let Some(existing) = self.names.get_mut(&normalized) {
+        // A re-casing that would pass for another room's name (`linux` shown as
+        // `Iinux`) is not published, but the claim still counts: refusing it
+        // would let the name of a live room age out.
+        let keep_display = self.recasing_looks_like_anothers(&normalized, &display, &id);
+        if let Some(existing) = self.names.get(&normalized) {
             // A retired name of this very room counts as taken here: going
             // back to it is a rename, with the interval that comes with one.
             if existing.deleted
@@ -811,10 +872,19 @@ impl ChannelRegistry {
             {
                 return Err(RegistryError::Taken);
             }
-            let changed = existing.private != private || existing.display != display;
-            existing.private = private;
-            existing.display = display;
-            existing.refreshed_at = now;
+            let recased = existing.display != display && !keep_display;
+            let changed = existing.private != private || recased;
+            if recased {
+                // Out and back in, so the lookalike index follows the display.
+                if let Some(mut rec) = self.remove_name(&normalized) {
+                    rec.display = display;
+                    self.insert_name(normalized.clone(), rec);
+                }
+            }
+            if let Some(existing) = self.names.get_mut(&normalized) {
+                existing.private = private;
+                existing.refreshed_at = now;
+            }
             if changed {
                 self.touch_durable();
             } else {
@@ -901,14 +971,12 @@ impl ChannelRegistry {
         if self.deleted.contains(&id) {
             return Err(RegistryError::Taken);
         }
-        let skeleton = confusable_key(&normalized);
+        let looks = lookalike_keys(&normalized, &display);
         // The same records the claim path reaps before judging, for the same
         // reason: an abandoned one among them must read as free.
         let mut candidates = vec![normalized.clone()];
         candidates.extend_from_slice(self.names_of_channel(&id));
-        if let Some(lookalikes) = self.by_skeleton.get(&skeleton) {
-            candidates.extend_from_slice(lookalikes);
-        }
+        candidates.extend(self.lookalikes_of(&looks));
         if self.reap_abandoned_names(candidates, now) {
             self.touch();
         }
@@ -928,15 +996,14 @@ impl ChannelRegistry {
         // Lookalikes held by other rooms, tombstones included, exactly as for
         // a claim. Skipped when the exact key is on record; the block below
         // decides that case.
-        if !self.names.contains_key(&normalized)
-            && self.by_skeleton.get(&skeleton).is_some_and(|lookalikes| {
-                lookalikes.iter().any(|existing| {
-                    self.names
-                        .get(existing)
-                        .is_some_and(|rec| !rec.channel_id.eq_ignore_ascii_case(&id))
-                })
-            })
-        {
+        if !self.names.contains_key(&normalized) {
+            if has_hidden_char(&display) {
+                return Err(RegistryError::InvalidName);
+            }
+            if self.looks_like_anothers(&looks, &id) {
+                return Err(RegistryError::Taken);
+            }
+        } else if self.recasing_looks_like_anothers(&normalized, &display, &id) {
             return Err(RegistryError::Taken);
         }
         if let Some(existing) = self.names.get(&normalized) {
@@ -986,13 +1053,11 @@ impl ChannelRegistry {
             renamed_at: now,
             inheritor: old.inheritor.clone(),
         };
-        // Replaced in place when it is one of this room's retired names: same
-        // key and same room, so neither index needs to move.
-        if let Some(existing) = self.names.get_mut(&to) {
-            *existing = renamed;
-        } else {
-            self.insert_name(to, renamed);
-        }
+        // One of this room's retired names is taken out first: the same key and
+        // room, but it may be shown differently now, which the lookalike index
+        // has to follow.
+        self.remove_name(&to);
+        self.insert_name(to, renamed);
     }
 
     /// Free the oldest of `channel_id`'s retired names past
@@ -1155,6 +1220,10 @@ impl ChannelRegistry {
         rec.channel_id = new_id.clone();
         rec.pubkey = new_pk;
         rec.refreshed_at = now;
+        // The new owner did not make the old one's last rename. Carried over, it
+        // kept them from renaming for a day, which a room given a name it never
+        // asked for needs to do at once. See [`Self::rename_needs_budget`].
+        rec.renamed_at = 0;
         rec.handed_over_from = previous_id.clone();
         // The nomination belonged to the previous owner; the new one publishes
         // their own, and leaving it would let the old nominee take the name a
@@ -1653,6 +1722,21 @@ fn write_registry(gate: &PersistGate, ticket: u64, dest: &Path, bytes: &[u8]) ->
     true
 }
 
+/// Make the entry for `file` in its directory durable. A filesystem that cannot
+/// sync a directory at all is let off: failing would leave every write there
+/// unacknowledged for good.
+#[cfg(not(windows))]
+fn sync_directory_of(file: &Path) -> std::io::Result<()> {
+    let dir = match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    match fs::File::open(dir)?.sync_all() {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported) => Ok(()),
+        result => result,
+    }
+}
+
 fn atomic_write(tmp: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         let mut file = fs::File::create(tmp)?;
@@ -1661,10 +1745,13 @@ fn atomic_write(tmp: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 
     // On Unix, `rename` replaces atomically and there is nothing to arrange.
+    // The rename itself lives in the directory, so that is synced too: without
+    // it a crash of the host could bring back the older file after a claim,
+    // handover or tombstone was acknowledged.
     #[cfg(not(windows))]
     {
         fs::rename(tmp, dest)?;
-        Ok(())
+        sync_directory_of(dest)
     }
 
     // Windows cannot rename over an existing file. Deleting the destination
@@ -1753,9 +1840,90 @@ pub fn normalize_channel_name(raw: &str) -> Option<String> {
 /// form, not a display form: it maps `l`, `1` and `I` onto one representative,
 /// so a legacy record with no stored `display` would render as mojibake in the
 /// directory's fallback path.
+///
+/// Lowercased again at the end, because the tables stand a zero for a capital
+/// `O`: without it `0pen` never met `open`.
 fn confusable_key(name: &str) -> String {
     use unicode_security::confusable_detection::skeleton;
-    skeleton(&name.to_lowercase()).collect()
+    skeleton(&name.to_lowercase()).collect::<String>().to_lowercase()
+}
+
+/// The forms two names are compared in: a name looks like another when they
+/// share any of these.
+///
+/// The first is [`confusable_key`] of the map key. Lowercasing before looking
+/// for lookalikes hides the ones only capitals have, and it is the capitals
+/// Discover shows: `Iinux` lowercases to `iinux`, nothing like `linux`. The
+/// second is therefore the skeleton of the name as shown, case and all, and is
+/// compared only with other names as shown. Dropping its case, or holding it
+/// against the first form, would refuse names that look nothing alike: `AI`
+/// has the skeleton `Al`, which is `AL` only once case is gone. A name shown in
+/// lowercase has the same skeleton either way, so `Iinux` still meets `linux`.
+///
+/// A plain black flag also gets the forms it would have as each of
+/// [`SUBDIVISION_FLAGS`], which is what those show as where they are not drawn,
+/// and what is left of one that lost its tags on the way. So `🏴 Pub` meets the
+/// same name under any of the three, while the three stay apart.
+fn lookalike_keys(name: &str, display: &str) -> Vec<String> {
+    use unicode_security::confusable_detection::skeleton;
+    let shown = if display.is_empty() { name } else { display };
+    // Marked by a character no name can hold, so the two forms never meet.
+    let forms = |name: &str, shown: &str| {
+        [confusable_key(name), std::iter::once('\0').chain(skeleton(shown)).collect()]
+    };
+    let mut keys = Vec::from(forms(name, shown));
+    if shown.contains(BLACK_FLAG) && !SUBDIVISION_FLAGS.iter().any(|flag| shown.contains(flag)) {
+        for flag in SUBDIVISION_FLAGS {
+            keys.extend(forms(&name.replace(BLACK_FLAG, flag), &shown.replace(BLACK_FLAG, flag)));
+        }
+    }
+    keys
+}
+
+const BLACK_FLAG: char = '\u{1F3F4}';
+/// The flags of England, Scotland and Wales, the only ones Unicode recommends
+/// that are spelled with tag characters: a black flag, `gbeng`, `gbsct` or
+/// `gbwls` in tags, and the tag that ends them.
+const SUBDIVISION_FLAGS: [&str; 3] = [
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+];
+
+/// Whether `text` holds a character that draws nothing: Unicode's
+/// `Default_Ignorable_Code_Point`s, and the blank Braille pattern. Two names
+/// apart by one of these look identical, and the lookalike tables do not map
+/// them. [`strip_invisible`] removes some, but it is part of what clients sign
+/// and cannot grow without refusing their claims, so new names holding any of
+/// the rest are refused instead. [`SUBDIVISION_FLAGS`] are drawn, and allowed
+/// exactly as spelled there: tags anywhere else could carry text unseen.
+fn has_hidden_char(text: &str) -> bool {
+    // A space for each flag, not nothing, so what stood around it cannot join
+    // up into another.
+    let text = SUBDIVISION_FLAGS.iter().fold(text.to_owned(), |text, flag| text.replace(flag, " "));
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+    })
 }
 
 /// Channel id (lowercase hex) a room key hashes to, mirroring
@@ -2004,6 +2172,220 @@ mod tests {
         assert!(reg
             .claim_channel_name(&"77".repeat(16), &"88".repeat(32), "Lounge", false)
             .is_ok());
+    }
+
+    /// Lookalikes only the published casing shows: a capital `I` for an `l`,
+    /// and a zero for a capital `O`.
+    #[test]
+    fn a_name_that_only_looks_taken_once_shown_is_refused() {
+        let mut reg = ChannelRegistry::in_memory();
+        assert!(reg.claim_channel_name(&"11".repeat(16), &"22".repeat(32), "linux", false).is_ok());
+        assert!(reg.claim_channel_name(&"33".repeat(16), &"44".repeat(32), "Open Door", false).is_ok());
+        for name in ["Iinux", "1inux", "0pen Door", "0PEN DOOR"] {
+            assert_eq!(
+                reg.claim_channel_name(&"55".repeat(16), &"66".repeat(32), name, false),
+                Err(RegistryError::Taken),
+                "{name}"
+            );
+            assert!(!reg.has_channel(&"55".repeat(16)));
+        }
+        // The other way round: the fake was there first.
+        let mut reg = ChannelRegistry::in_memory();
+        assert!(reg.claim_channel_name(&"11".repeat(16), &"22".repeat(32), "Iinux", false).is_ok());
+        assert_eq!(
+            reg.claim_channel_name(&"33".repeat(16), &"44".repeat(32), "linux", false),
+            Err(RegistryError::Taken)
+        );
+    }
+
+    /// A capital `I` looks like a lowercase `l`, not like a capital `L`, so
+    /// names apart by those two are apart, whichever was there first.
+    #[test]
+    fn names_that_only_match_with_their_case_dropped_are_both_allowed() {
+        for (one, other) in [("AI", "AL"), ("LG", "IG"), ("LAN Party", "Ian Party"), ("Linux", "Iinux")] {
+            for (first, second) in [(one, other), (other, one)] {
+                let mut reg = ChannelRegistry::in_memory();
+                assert!(reg.claim_channel_name(&"11".repeat(16), &"22".repeat(32), first, false).is_ok());
+                assert_eq!(
+                    reg.claim_channel_name(&"33".repeat(16), &"44".repeat(32), second, false),
+                    Ok(()),
+                    "{second} beside {first}"
+                );
+            }
+        }
+        for (one, other) in [("AI", "Al"), ("linux", "Iinux"), ("Open", "0pen"), ("IG", "lG"), ("Ian Party", "lan Party")] {
+            for (first, second) in [(one, other), (other, one)] {
+                let mut reg = ChannelRegistry::in_memory();
+                assert!(reg.claim_channel_name(&"11".repeat(16), &"22".repeat(32), first, false).is_ok());
+                assert_eq!(
+                    reg.claim_channel_name(&"33".repeat(16), &"44".repeat(32), second, false),
+                    Err(RegistryError::Taken),
+                    "{second} beside {first}"
+                );
+            }
+        }
+    }
+
+    /// A room may claim a harmless form and re-case it later. The look it
+    /// would gain is not published, and the claim still keeps the name.
+    #[test]
+    fn a_recasing_into_a_lookalike_refreshes_without_being_shown() {
+        let mut reg = ChannelRegistry::in_memory();
+        assert!(reg.claim_channel_name_at(&"11".repeat(16), &"22".repeat(32), "linux", false, 1_000).is_ok());
+        let (id, pk) = ("33".repeat(16), "44".repeat(32));
+        assert!(reg.claim_channel_name_at(&id, &pk, "iinux", false, 1_000).is_ok());
+        assert!(reg.claim_channel_name_at(&id, &pk, "Iinux", true, 2_000).is_ok());
+        let rec = &reg.names["iinux"];
+        assert_eq!((rec.display.as_str(), rec.private, rec.refreshed_at), ("iinux", true, 2_000));
+        // A harmless re-casing goes through, and the index follows it.
+        assert!(reg.claim_channel_name_at(&id, &pk, "iinuX", true, 3_000).is_ok());
+        assert_eq!(reg.names["iinux"].display, "iinuX");
+        for keys in reg.by_skeleton.values() {
+            for name in keys {
+                assert!(reg.names.contains_key(name));
+            }
+        }
+        reg.remove_name("iinux");
+        assert!(!reg.by_skeleton.values().flatten().any(|name| name == "iinux"));
+    }
+
+    #[test]
+    fn the_three_subdivision_flags_are_allowed_and_no_other_tags() {
+        let [england, scotland, wales] = SUBDIVISION_FLAGS;
+        let mut reg = ChannelRegistry::in_memory();
+        // Apart from one another, on their own and in a name.
+        let names = [england.to_string(), scotland.to_string(), wales.to_string()]
+            .into_iter()
+            .chain([england, scotland, wales].map(|flag| format!("{flag} Pub")))
+            .chain([format!("{scotland}{wales} Cup")]);
+        for (index, name) in names.enumerate() {
+            let (id, pk) = (format!("{index:032x}"), format!("{index:064x}"));
+            assert_eq!(reg.claim_channel_name(&id, &pk, &name, false), Ok(()), "{name}");
+            assert_eq!(reg.claim_channel_name(&id, &pk, &name, false), Ok(()), "{name} is refreshed");
+        }
+        let (body, end) = england.split_at(england.len() - 4);
+        let texas = "\u{1F3F4}\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E007F}";
+        for name in [
+            texas.to_string(),
+            body.to_string(),
+            format!("{body} {end}"),
+            england.replace('\u{1F3F4}', ""),
+            england.replace('\u{1F3F4}', "\u{1F3F3}"),
+            england.replace('\u{E0067}', "\u{E0047}"),
+            format!("{england}{end}"),
+            // Taking the first flag out must not make the rest into another.
+            format!("{england}{}", scotland.replace('\u{1F3F4}', "")),
+            format!("\u{1F3F4}{england}{}", scotland.replace('\u{1F3F4}', "")),
+            format!("Hall {england}\u{E0001}"),
+        ] {
+            assert_eq!(
+                reg.claim_channel_name(&"ee".repeat(16), &"ff".repeat(32), &name, false),
+                Err(RegistryError::InvalidName),
+                "{:?}",
+                name.escape_unicode().to_string()
+            );
+        }
+    }
+
+    /// One client keeping a flag's tags and another losing them name the same
+    /// room: nobody else can take the other spelling, and the owner's claim
+    /// under it still counts for the room.
+    #[test]
+    fn a_flag_and_the_black_flag_left_of_it_are_one_name() {
+        for flag in SUBDIVISION_FLAGS {
+            let (whole, bare) = (format!("{flag} Pub"), "\u{1F3F4} PUB".to_string());
+            for (first, second) in [(&whole, &bare), (&bare, &whole)] {
+                let mut reg = ChannelRegistry::in_memory();
+                let (id, pk) = ("11".repeat(16), "22".repeat(32));
+                assert_eq!(reg.claim_channel_name_at(&id, &pk, first, false, 1_000), Ok(()));
+                assert_eq!(
+                    reg.claim_channel_name_at(&"33".repeat(16), &"44".repeat(32), second, false, 1_000),
+                    Err(RegistryError::Taken)
+                );
+                assert_eq!(reg.claim_channel_name_at(&id, &pk, second, false, 2_000), Err(RegistryError::Taken));
+                let key = normalize_channel_name(first).unwrap();
+                assert_eq!(reg.names[&key].refreshed_at, 2_000, "kept, under the name it has");
+                reg.remove_name(&key);
+                assert!(reg.by_skeleton.is_empty(), "every form leaves the index");
+            }
+        }
+    }
+
+    #[test]
+    fn invisible_characters_are_refused_in_new_names_only() {
+        let mut reg = ChannelRegistry::in_memory();
+        assert!(reg.claim_channel_name(&"11".repeat(16), &"22".repeat(32), "Lobby", false).is_ok());
+        let (id, pk) = ("33".repeat(16), "44".repeat(32));
+        for hidden in ['\u{00AD}', '\u{2060}', '\u{180E}', '\u{3164}', '\u{FE0F}', '\u{E0041}'] {
+            let name = format!("Lob{hidden}by");
+            assert_eq!(reg.claim_channel_name(&id, &pk, &name, false), Err(RegistryError::InvalidName));
+        }
+        assert!(reg.claim_channel_name(&id, &pk, "Attic", false).is_ok());
+        assert_eq!(
+            reg.rename_channel_name(&id, &pk, "Att\u{00AD}ic", false),
+            Err(RegistryError::InvalidName)
+        );
+    }
+
+    /// Names let in before these checks load, refresh and are deleted as they
+    /// were, even two that now count as lookalikes of each other.
+    #[test]
+    fn names_from_before_the_checks_keep_working() {
+        let record = |id: &str, pk: &str, display: &str| {
+            serde_json::json!({
+                "channel_id": id.repeat(16), "pubkey": pk.repeat(32), "private": false,
+                "deleted": false, "display": display, "refreshed_at": 1_000, "created_at": 1_000,
+            })
+        };
+        let file: RegistryFile = serde_json::from_value(serde_json::json!({
+            "names": {
+                "linux": record("11", "22", "linux"),
+                "iinux": record("33", "44", "Iinux"),
+                "lob\u{00AD}by": record("55", "66", "Lob\u{00AD}by"),
+                "old": record("77", "88", ""),
+            }
+        }))
+        .unwrap();
+        let mut reg = ChannelRegistry::from_parts(None, file, false);
+        for (id, pk, name) in [
+            ("11", "22", "linux"),
+            ("33", "44", "Iinux"),
+            ("55", "66", "Lob\u{00AD}by"),
+            ("77", "88", "Old"),
+        ] {
+            assert_eq!(
+                reg.claim_channel_name_at(&id.repeat(16), &pk.repeat(32), name, false, 2_000),
+                Ok(()),
+                "{name:?} is refreshed"
+            );
+            let rec = &reg.names[&normalize_channel_name(name).unwrap()];
+            assert_eq!((rec.display.as_str(), rec.refreshed_at), (name, 2_000));
+        }
+        assert!(reg.delete_channel(&"33".repeat(16), &"44".repeat(32)).is_ok());
+    }
+
+    /// A room given a name it never asked for can leave it at once, and the
+    /// rename that allows is charged so it cannot be used to collect names.
+    #[test]
+    fn a_handover_starts_the_rename_interval_afresh() {
+        let mut reg = ChannelRegistry::in_memory();
+        let (a, a_pk) = ("11".repeat(16), "22".repeat(32));
+        let (b, b_pk) = ("33".repeat(16), "44".repeat(32));
+        let now = 1_000_000;
+        assert!(reg.rename_needs_budget(&a, "First"), "no name yet: a claim");
+        assert!(reg.claim_channel_name_at(&a, &a_pk, "First", false, now).is_ok());
+        assert!(!reg.rename_needs_budget(&a, "Second"));
+        assert!(reg.rename_channel_name_at(&a, &a_pk, "Second", false, now).is_ok());
+        assert!(reg.handover_channel_name(&a, &b, &b_pk, &a_pk, now).is_ok());
+        assert!(!reg.rename_needs_budget(&b, "second"), "its own name is a refresh");
+        assert!(reg.rename_needs_budget(&b, "Third"));
+        assert!(reg.rename_channel_name_at(&b, &b_pk, "Third", false, now).is_ok());
+        assert_eq!(
+            reg.rename_channel_name_at(&b, &b_pk, "Fourth", false, now),
+            Err(RegistryError::RenameTooSoon)
+        );
+        assert!(reg.holds_any_name(&a), "its retired name");
+        assert!(!reg.holds_any_name(&"99".repeat(16)));
     }
 
     /// `persist` writes through a borrowed mirror of `RegistryFile` to avoid

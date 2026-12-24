@@ -30,12 +30,14 @@ const IP_RE = /^[0-9a-f:.]{2,45}$/i;
 /**
  * A remote peer chose this string, so it is kept to one short line: control
  * characters and runs of whitespace would otherwise let it break the log
- * layout or push the rest of the message off a toast.
+ * layout or push the rest of the message off a toast. Direction overrides and
+ * invisible characters go too: one would reorder the address shown after it.
  */
 export function cleanPeerName(raw: unknown): string {
   if (typeof raw !== 'string') return '';
+  const visible = raw.replace(/[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, '');
   // eslint-disable-next-line no-control-regex
-  const flat = raw.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const flat = visible.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
   const chars = Array.from(flat);
   return chars.length > MAX_NAME_CHARS ? `${chars.slice(0, MAX_NAME_CHARS - 1).join('')}\u2026` : flat;
 }

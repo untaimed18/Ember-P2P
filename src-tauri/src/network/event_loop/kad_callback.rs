@@ -190,6 +190,8 @@ pub(in crate::network) async fn on_kad_callback_conn(
     // peer at least appears as a known source for
     // retry rounds.
     let mut stream_dispatched = false;
+    let cb_firewalled = !cb_peer_caps.is_high_id();
+    let cb_udp_port = cb_peer_caps.udp_port;
     let mut pending_stream = Some(ed2k::multi_source::EstablishedStream {
         reader: parts.reader,
         writer: parts.writer,
@@ -201,11 +203,14 @@ pub(in crate::network) async fn on_kad_callback_conn(
     let mut closed_senders: Vec<String> = Vec::new();
     // The download that took the stream, however it took it.
     let mut adopted_by: Option<String> = None;
+    // Read before the hand-over, after which it could be this very connection.
+    let mut cb_session_live = false;
     for tid in &matching_tids {
         let stream = match pending_stream.take() {
             Some(s) => s,
             None => break,
         };
+        cb_session_live = ed2k::multi_source::has_live_session(tid, uh, cb_peer_ip);
         let est_source = ed2k::multi_source::EstablishedSource {
             source: download_source.clone(),
             stream,
@@ -306,6 +311,17 @@ pub(in crate::network) async fn on_kad_callback_conn(
     // than kept as failed entries, so this does NOT inflate the "N failed
     // sources hidden" counter).
     if let Some(tid) = adopted_by {
+        // Before the worker's first report on the connection is read.
+        if let Some(pfs) = state.per_file_sources.get_mut(&tid) {
+            pfs.note_called_back(
+                cb_peer_user_hash,
+                cb_peer_ip,
+                cb_peer_port,
+                cb_udp_port,
+                cb_firewalled,
+                cb_session_live,
+            );
+        }
         let peer_ip_str = cb_peer_ip.to_string();
         let uh_key = (cb_peer_user_hash != [0u8; 16]).then(|| {
             upload_server::kad_callback_display_key(Ipv4Addr::UNSPECIFIED, Some(cb_peer_user_hash))

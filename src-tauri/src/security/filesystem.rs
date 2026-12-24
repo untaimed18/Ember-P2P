@@ -98,10 +98,26 @@ enum IdentityMismatch {
     /// Surface the error. Used for explicit settings actions, where the user
     /// is waiting on the result and must be told the root was rejected.
     Reject,
-    /// Drop the stale approval and carry on. Used at startup: the root becomes
-    /// unapproved (so every operation on it still fails closed) but the
-    /// process must not be unable to launch over it.
-    Revoke,
+    /// Keep every record, as `KeepUnrelated` does, and carry on past a root
+    /// that cannot be approved, which is left as it was. Used at startup: the
+    /// process must not be unable to launch over one.
+    Keep,
+    /// Keep the record of a root this change is not about, and as `Reject` for
+    /// one it is adding. Used for a settings save, a folder being added or
+    /// removed, or one re-approved: one share deleted and made again used to
+    /// fail all of them, taking another folder off the shared list included.
+    /// The record grants
+    /// nothing to what is there now, as every use checks it, and is good again
+    /// when the approved folder is back: another USB stick may have had its
+    /// drive letter for a while.
+    KeepUnrelated,
+}
+
+/// Whether [`ApprovedRoot::verify`] found something else at the root, rather
+/// than being unable to look. The system reports the latter with its own error
+/// code; only the former carries Ember's message instead.
+fn is_identity_mismatch(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,13 +407,20 @@ impl ApprovedRootRegistry {
                         // until the same object returns.
                         existing.clone()
                     }
-                    Err(error) if on_mismatch == IdentityMismatch::Revoke => {
+                    Err(error)
+                        if on_mismatch == IdentityMismatch::Keep
+                            || (on_mismatch == IdentityMismatch::KeepUnrelated
+                                && !additions.contains(&key)) =>
+                    {
+                        // Something else there, a locked drive or a failing
+                        // share. Every use of the root checks it again, so
+                        // keeping the record grants nothing.
                         tracing::warn!(
-                            "Revoking approval for {}: {error}. It stays unusable until \
-                             re-approved.",
+                            "The approved root {} does not check out ({error}); keeping its record, \
+                             unusable until it does or is re-approved",
                             configured_path.display()
                         );
-                        continue;
+                        existing.clone()
                     }
                     Err(error) => return Err(error),
                 };
@@ -419,13 +442,16 @@ impl ApprovedRootRegistry {
                             next.insert(key, previous.clone());
                         }
                     }
-                    // At startup, as for a mismatch: the root stays unapproved
+                    // At startup, as for a mismatch: the root stays as it was
                     // rather than the process being unable to launch over it.
-                    Err(error) if on_mismatch == IdentityMismatch::Revoke => {
+                    Err(error) if on_mismatch == IdentityMismatch::Keep => {
                         tracing::warn!(
                             "Could not approve {}: {error}. It stays unusable until re-approved.",
                             configured_path.display()
                         );
+                        if let Some(previous) = current.get(&key) {
+                            next.insert(key, previous.clone());
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -461,8 +487,12 @@ impl ApprovedRootRegistry {
     /// `reapprovals` re-captures a root whose recorded identity no longer
     /// matches. It is threaded through the transaction rather than applied by a
     /// separate [`ApprovedRootRegistry::reapprove_roots`] call so the recovery
-    /// commits and rolls back with the settings write, and so every other root
-    /// keeps [`IdentityMismatch::Reject`] instead of being silently revoked.
+    /// commits and rolls back with the settings write.
+    ///
+    /// Any other root whose identity changed keeps its record, which no longer
+    /// verifies, and the Library offers it for re-approval; one in
+    /// `explicit_additions` fails the call instead, since that is the root the
+    /// user is waiting on.
     pub fn prepare_update(
         self: &Arc<Self>,
         configured_roots: &[String],
@@ -473,7 +503,7 @@ impl ApprovedRootRegistry {
             configured_roots,
             explicit_additions,
             reapprovals,
-            IdentityMismatch::Reject,
+            IdentityMismatch::KeepUnrelated,
         )?;
         Ok(ApprovedRootUpdate {
             registry: self.clone(),
@@ -503,19 +533,20 @@ impl ApprovedRootRegistry {
     /// Re-approve configured roots that lost their approval, without requiring
     /// the user to change the configured value.
     ///
-    /// A root whose identity no longer matches is revoked at startup and then
-    /// stays unusable, because only a path the user just *added* gets a new
-    /// identity captured. A shared folder can be removed and re-added in
+    /// A root whose identity no longer matches stays unusable until the
+    /// approved folder is back, because only a path the user just *added* gets
+    /// a new identity captured. A shared folder can be removed and re-added in
     /// Settings; the download folder cannot — re-picking the same folder is not
     /// an addition — so every download failed with no in-app way back. This is
     /// that way back. It grants approval to whatever object now sits at the
     /// configured path, so it must only ever run from an explicit user action,
     /// never automatically at startup.
     ///
-    /// Roots that are not listed keep the approval they already hold. A
-    /// mismatch on one of them revokes it (exactly as startup does) rather than
-    /// failing the call: a recovery action must not be blocked by an unrelated
-    /// stale root. Returns an error if a requested root could not be approved
+    /// Roots that are not listed keep the approval they already hold, one that
+    /// does not check out now included: a recovery action must neither be
+    /// blocked by an unrelated root nor cost it its approval while another
+    /// stick has its drive letter. What is there instead gains nothing, as
+    /// [`Self::verify_root`] checks the identity on every use. Returns an error if a requested root could not be approved
     /// after all — it is absent, offline, or not among `configured_roots` — so
     /// the caller can say so instead of reporting a recovery that did nothing.
     pub fn reapprove_roots(
@@ -527,7 +558,7 @@ impl ApprovedRootRegistry {
             configured_roots,
             &[],
             roots_to_reapprove,
-            IdentityMismatch::Revoke,
+            IdentityMismatch::KeepUnrelated,
         )?;
         for root in roots_to_reapprove.iter().filter(|root| !root.is_empty()) {
             self.verify_root(Path::new(root))?;
@@ -555,7 +586,7 @@ impl ApprovedRootRegistry {
 
     /// The canonical target recorded when `configured` was approved, from
     /// memory: no disk access.
-    fn recorded_canonical(&self, configured: &str) -> Option<String> {
+    pub(crate) fn recorded_canonical(&self, configured: &str) -> Option<String> {
         self.roots
             .read()
             .get(&path_key(Path::new(configured)))
@@ -578,10 +609,41 @@ impl ApprovedRootRegistry {
             })
     }
 
+    /// Whether `configured` was approved and something else is there now, as
+    /// opposed to it being offline or unreadable. Blocking.
+    pub fn is_replaced(&self, configured: &Path) -> bool {
+        let record = self.roots.read().get(&path_key(configured)).cloned();
+        record.is_some_and(|record| record.verify().is_err_and(|error| is_identity_mismatch(&error)))
+    }
+
     /// Whether `configured` has an approval record, from memory: no disk
-    /// access.
+    /// access. The record may be of a folder no longer there; only
+    /// [`Self::verify_root`] says whether it can be used.
     pub fn is_recorded(&self, configured: &Path) -> bool {
         self.roots.read().contains_key(&path_key(configured))
+    }
+
+    /// Whether `configured` has an approval record and, as far as can be told,
+    /// is still on the volume it was approved on: not another stick mounted
+    /// there since, nor the bare mount point of one that is away. In a
+    /// container neither volume can be named, and they count as the same.
+    /// Blocking.
+    fn is_recorded_on_same_volume(&self, configured: &Path) -> bool {
+        let Some(record) = self.roots.read().get(&path_key(configured)).cloned() else {
+            return false;
+        };
+        let Ok(canonical) = configured.canonicalize() else {
+            return false;
+        };
+        let live = crate::security::volume::volume_of(&canonical);
+        if live.map(|volume| volume.id) != record.volume.map(|volume| volume.id) {
+            return false;
+        }
+        // Elsewhere the serial is a device number, which a remount may change.
+        let serial = record.target_identity.volume_serial;
+        !cfg!(windows)
+            || serial == 0
+            || object_identity(&canonical).is_ok_and(|live| live.volume_serial == serial)
     }
 
     pub fn verify_root(&self, configured: &Path) -> io::Result<PathBuf> {
@@ -740,9 +802,10 @@ pub fn initialize_approved_roots(
 /// again. A container recreated over the same mounts can give each a new
 /// device and inode, which would otherwise revoke it on every `docker run`.
 /// `reapprovals_if_recorded` are captured afresh the same way, but only those
-/// with a record on file: folders someone approved before, which nothing
-/// else (a restored backup's settings, say) can add by naming them. Every one
-/// must also be in `configured_roots`.
+/// with a record on file and still on the volume it names: folders someone
+/// approved before, which nothing else (a restored backup's settings, say)
+/// can add by naming them, nor another drive by being mounted there. Every
+/// one must also be in `configured_roots`.
 pub fn initialize_approved_roots_with_additions(
     data_dir: &Path,
     configured_roots: &[String],
@@ -857,17 +920,19 @@ pub fn initialize_approved_roots_with_additions(
     reapprovals.extend(
         reapprovals_if_recorded
             .iter()
-            .filter(|root| registry.is_recorded(Path::new(root.as_str())))
+            .filter(|root| registry.is_recorded_on_same_volume(Path::new(root.as_str())))
             .cloned(),
     );
-    // Startup revokes roots whose identity changed rather than refusing to run:
-    // a folder that was deleted and recreated (or a re-imaged volume) otherwise
-    // left the app unable to launch at all, with no in-app way to recover.
+    // Startup goes on past roots whose identity changed rather than refusing to
+    // run: a folder that was deleted and recreated (or a re-imaged volume)
+    // otherwise left the app unable to launch at all, with no in-app way to
+    // recover. Their records stay, and verify again once the approved folder is
+    // back; until then the Library offers the share for re-approval.
     registry.update_roots_with_policy(
         configured_roots,
         &additions,
         &reapprovals,
-        IdentityMismatch::Revoke,
+        IdentityMismatch::Keep,
     )?;
     *global_slot().write() = Some(registry.clone());
     Ok(registry)
@@ -4226,9 +4291,9 @@ mod tests {
     /// A root that no longer has its approved identity (folder deleted and
     /// recreated, volume re-imaged) used to abort the setup hook, so the app
     /// could not launch at all and there was no in-app way to recover. Startup
-    /// must revoke the stale approval and keep going; the root stays unusable.
+    /// must keep going; the root stays unusable, on every later launch too.
     #[test]
-    fn startup_revokes_root_with_changed_identity_instead_of_failing() {
+    fn startup_survives_a_root_with_changed_identity_without_trusting_it() {
         let _registry_guard = test_registry_lock();
         let base = std::env::temp_dir().join(format!(
             "ember-root-identity-revoke-{}-{}",
@@ -4258,14 +4323,53 @@ mod tests {
             .expect("startup must survive a root whose identity changed");
         assert!(
             registry.verify_root(&root).is_err(),
-            "revoked root must fail closed until it is re-approved"
+            "a changed root must fail closed until it is re-approved"
         );
         let reloaded: PersistedRoots =
             serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        assert!(
-            reloaded.roots.is_empty(),
-            "revocation must be durable, not re-trusted on the next launch"
-        );
+        assert_eq!(reloaded.roots, persisted.roots, "the record is still of the approved folder");
+        let registry = initialize_approved_roots(&data, std::slice::from_ref(&root_string)).unwrap();
+        assert!(registry.verify_root(&root).is_err(), "nor trusted on the next launch");
+
+        *global_slot().write() = None;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Another stick under a share's drive letter costs the share nothing,
+    /// neither when Ember starts nor when another share is re-approved: it is
+    /// unusable meanwhile, and approved again when its own folder is back.
+    #[test]
+    fn a_share_whose_place_is_taken_is_approved_again_once_it_is_back() {
+        let _registry_guard = test_registry_lock();
+        let base = std::env::temp_dir().join(format!(
+            "ember-root-place-taken-{}-{}",
+            std::process::id(),
+            random_hex()
+        ));
+        let [share, other, stranger, unplugged, data] =
+            ["share", "other", "stranger", "unplugged", "data"].map(|name| base.join(name));
+        for dir in [&share, &other, &stranger, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let roots: Vec<String> =
+            [&share, &other].iter().map(|dir| dir.to_string_lossy().into_owned()).collect();
+        initialize_approved_roots(&data, &roots).unwrap();
+        std::fs::rename(&share, &unplugged).unwrap();
+        std::fs::rename(&stranger, &share).unwrap();
+
+        let registry = initialize_approved_roots(&data, &roots).unwrap();
+        assert!(registry.verify_root(&share).is_err(), "what is there now is not approved");
+        assert!(registry.is_replaced(&share), "and the share is offered for re-approval");
+
+        registry.reapprove_roots(&roots, std::slice::from_ref(&roots[1])).unwrap();
+        assert!(registry.verify_root(&other).is_ok());
+        assert!(registry.verify_root(&share).is_err(), "re-approving another share is not approving this one");
+
+        std::fs::rename(&share, &stranger).unwrap();
+        std::fs::rename(&unplugged, &share).unwrap();
+        assert!(registry.verify_root(&share).is_ok(), "its own folder is back");
+        let restarted = initialize_approved_roots(&data, &roots).unwrap();
+        assert!(restarted.verify_root(&share).is_ok());
 
         *global_slot().write() = None;
         let _ = std::fs::remove_dir_all(base);
@@ -4355,6 +4459,57 @@ mod tests {
         let registry = initialize_approved_roots_with_additions(&data, &both, &[], &[], &both).unwrap();
         assert!(registry.verify_root(&approved).is_ok(), "approved before, so captured afresh");
         assert!(registry.verify_root(&restored).is_err(), "never approved here, so it waits");
+
+        *global_slot().write() = None;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Another drive mounted where an approved one was is not approved by a
+    /// restart of emberd, and the record of the approved one is kept for when
+    /// it is back.
+    #[test]
+    fn reapproval_if_recorded_refuses_another_volume() {
+        let _registry_guard = test_registry_lock();
+        let base = std::env::temp_dir().join(format!(
+            "ember-root-reapprove-volume-{}-{}",
+            std::process::id(),
+            random_hex()
+        ));
+        let (root, data) = (base.join("root"), base.join("data"));
+        for dir in [&root, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let roots = vec![root.to_string_lossy().into_owned()];
+        initialize_approved_roots(&data, &roots).unwrap();
+
+        let state_path = data.join(ROOT_STATE_FILE);
+        let read_state = || -> PersistedRoots {
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap()
+        };
+        let mut persisted = read_state();
+        for record in &mut persisted.roots {
+            for identity in [&mut record.configured_identity, &mut record.target_identity] {
+                identity.volume_serial ^= 0xFFFF;
+                identity.file_id ^= 0xFFFF_FFFF;
+            }
+            if !cfg!(windows) {
+                record.volume = Some(crate::security::volume::VolumeId {
+                    id: "another-drive:/".into(),
+                    persistent_inodes: true,
+                });
+            }
+        }
+        std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let registry =
+            initialize_approved_roots_with_additions(&data, &roots, &[], &[], &roots).unwrap();
+        assert!(registry.verify_root(&root).is_err(), "another drive is there");
+        assert_eq!(read_state().roots, persisted.roots, "the approved drive keeps its record");
+
+        // Named by the operator, the path is approved whatever is there.
+        let registry =
+            initialize_approved_roots_with_additions(&data, &roots, &[], &roots, &[]).unwrap();
+        assert!(registry.verify_root(&root).is_ok());
 
         *global_slot().write() = None;
         let _ = std::fs::remove_dir_all(base);
@@ -4682,6 +4837,68 @@ mod tests {
 
         *global_slot().write() = None;
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A settings change goes through past a replaced root it is not about:
+    /// what is there now is not approved, and the folder that was is again
+    /// once it is back. It still refuses when the replaced root is the one
+    /// being added.
+    #[test]
+    fn a_settings_change_keeps_the_record_of_a_replaced_root() {
+        let base = std::env::temp_dir().join(format!(
+            "ember-root-keep-unrelated-{}-{}",
+            std::process::id(),
+            random_hex()
+        ));
+        let [replaced, spare, good] = ["replaced", "spare", "good"].map(|name| base.join(name));
+        for dir in [&replaced, &spare, &good] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let roots: Vec<String> =
+            [&replaced, &good].iter().map(|dir| dir.to_string_lossy().into_owned()).collect();
+        let registry = Arc::new(ApprovedRootRegistry {
+            state_path: base.join(ROOT_STATE_FILE),
+            roots: parking_lot::RwLock::new(HashMap::new()),
+        });
+        registry.update_roots(&roots, &roots).unwrap();
+        // Another stick under the same drive letter.
+        let unplugged = base.join("unplugged");
+        std::fs::rename(&replaced, &unplugged).unwrap();
+        assert!(!registry.is_replaced(&replaced), "offline is not replaced");
+        std::fs::rename(&spare, &replaced).unwrap();
+        assert!(registry.is_replaced(&replaced));
+
+        assert!(
+            registry.prepare_update(&roots, std::slice::from_ref(&roots[0]), &[]).is_err(),
+            "the root being added must be the one that was approved"
+        );
+
+        let mut update = registry.prepare_update(&roots, &[], &[]).unwrap();
+        update.commit().unwrap();
+        update.finish().unwrap();
+        assert!(registry.is_recorded(&replaced));
+        assert!(registry.is_replaced(&replaced), "still offered for re-approval");
+        assert!(registry.verify_root(&replaced).is_err(), "what is there now is not approved");
+        assert!(registry.verify_root(&good).is_ok());
+        assert!(!registry.is_replaced(&good));
+
+        std::fs::rename(&replaced, &spare).unwrap();
+        std::fs::rename(&unplugged, &replaced).unwrap();
+        assert!(registry.verify_root(&replaced).is_ok(), "the approved one is back");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn only_a_changed_identity_counts_as_a_mismatch() {
+        assert!(is_identity_mismatch(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "approved root changed identity since it was authorized: x",
+        )));
+        // Access denied (Windows) / EACCES (Unix): could not look.
+        let denied = io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!is_identity_mismatch(&denied));
+        assert!(!is_identity_mismatch(&io::Error::other("busy")));
     }
 
     /// Unreadable approval state is quarantined instead of blocking launch.

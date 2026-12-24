@@ -1366,6 +1366,17 @@ impl CreditManager {
             .map(|record| record.public_key.as_slice())
     }
 
+    /// [`Self::proven_public_key`] of an identity verified at `current_ip`,
+    /// where its sessions are not challenged again
+    /// ([`Self::secident_request_state`]). Says whose address it is, not that
+    /// the session is theirs.
+    pub fn proven_key_pinned_at(&self, user_hash: &[u8; 16], current_ip: u32) -> Option<&[u8]> {
+        let record = self.credits.get(user_hash)?;
+        (record.ident_state == IdentState::Verified && current_ip != 0 && record.ident_ip == current_ip)
+            .then(|| self.proven_public_key(user_hash))
+            .flatten()
+    }
+
     pub fn verify_signature(
         &self,
         user_hash: &[u8; 16],

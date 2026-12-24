@@ -902,6 +902,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
 
     let shared_banned_ips: ed2k::upload::SharedBannedIps =
         Arc::new(std::sync::RwLock::new(banned_ips.clone()));
+    // Before anything can dial: a command queued while the network started runs
+    // ahead of the loop's first tick.
+    ed2k::friend_connect::install_friend_dial_policy(&shared_ip_filter, &shared_banned_ips);
     let shared_banned_hashes: ed2k::upload::SharedBannedHashes =
         Arc::new(std::sync::RwLock::new(banned_hashes));
     ed2k::upload::register_udp_banned_hashes(&shared_banned_hashes);
@@ -997,6 +1000,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // rather than with the other result channels below because the sender
     // lives in `NetworkState`, which is built next.
     let (xfer_finish_tx, mut xfer_finish_rx) = mpsc::unbounded_channel::<XferFinishResult>();
+    // IP filter lists read and parsed off the event loop; the same goes for
+    // this sender.
+    let (ip_filter_loaded_tx, mut ip_filter_loaded_rx) = mpsc::unbounded_channel::<IpFilterLoaded>();
     let (xfer_stream_tx, xfer_stream_rx) = mpsc::unbounded_channel::<StreamFetchOutcome>();
     let (xfer_accept_tx, xfer_accept_rx) = mpsc::unbounded_channel::<XferAcceptPrepared>();
     let (attach_held_tx, attach_held_rx) = mpsc::unbounded_channel::<chat_attach::HeldLooked>();
@@ -1050,6 +1056,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         data_dir: data_dir.clone(),
         known_met_save_lock: Arc::new(tokio::sync::Mutex::new(())),
         known_met_save_soon: false,
+        catalog_commits: CatalogCommits::default(),
+        ip_filter_loads: IpFilterLoads::new(ip_filter_loaded_tx),
         server_met_save_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         server_met_save_lock: Arc::new(std::sync::Mutex::new(())),
         nodes_save_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1092,7 +1100,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         pending_note_publishes: HashMap::new(),
         published_notes: HashMap::new(),
         notes_publish_cursor: None,
-        overloaded_nodes: HashMap::new(),
         flood_protection: FloodProtection::new(),
         kad_outbound: parking_lot::Mutex::new(kad::outbound::KadOutboundGovernor::new()),
         legacy_challenges: LegacyChallengeTracker::new(),
@@ -1240,6 +1247,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_keyword_cap: HashMap::new(),
         ember_keyword_cap_at: None,
         ember_keyword_cap_files: 0,
+        ember_media_probe: Default::default(),
         ember_publish_partial: HashMap::new(),
         ember_keyword_retry_keys: HashMap::new(),
         ember_keyword_due_last: 0,
@@ -1445,6 +1453,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         channel_retained_renewal: None,
         channel_retained_scan_at: 0,
         channel_epoch_resealed: HashMap::new(),
+        channel_epoch_handouts: HashMap::new(),
         owner_snapshot_publishes: HashMap::new(),
         channel_moderation_passes: HashMap::new(),
         channel_settings_fetch_owed: HashSet::new(),
@@ -1462,6 +1471,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         channel_neighbor_scan_after: None,
         channel_relay_outboxes: HashMap::new(),
         channel_relay_pending: HashSet::new(),
+        channel_relay_rooms: HashMap::new(),
         channel_relay_offer_at: HashMap::new(),
         ember_channel_handoff_searches: HashMap::new(),
         ember_pending_channel_handoff: Vec::new(),
@@ -1535,6 +1545,27 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             Ok(Err(e)) => warn!("Could not forget old finished downloads: {e}"),
             Err(e) => warn!("Finished download prune task failed: {e}"),
         }
+    }
+    // Room history a crash left half copied to the room that succeeded it.
+    // Waited for: lines the successor takes meanwhile would sort ahead of it.
+    {
+        let db = db.clone();
+        match tokio::task::spawn_blocking(move || db.resume_channel_handoff_copies()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(rooms)) => info!("Took up the history copy of {rooms} moved room(s) again"),
+            Ok(Err(e)) => warn!("Could not take up room history copies again: {e}"),
+            Err(e) => warn!("Room history copy task failed: {e}"),
+        }
+    }
+    // Chat body hashes from before they were keyed. In the background, as a
+    // long history takes a while, and every lookup reads both forms meanwhile.
+    {
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || match db.key_chat_body_hashes() {
+            Ok(0) => {}
+            Ok(rows) => info!("Put the body hashes of {rows} chat message(s) under the chat key"),
+            Err(e) => warn!("Could not put chat body hashes under the chat key: {e}"),
+        });
     }
     // Web sources downloads were added with, before any of them can start.
     ed2k::web_sources::set_enabled(settings.web_sources_enabled);
@@ -2603,11 +2634,16 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     let mut restore_offset = 0usize;
     loop {
         match db.get_incomplete_downloads_page(RESTORE_PAGE_SIZE, restore_offset) {
-            Ok(page) if page.is_empty() => break,
-            Ok(page) => {
-                restore_offset = restore_offset.saturating_add(page.len());
+            // On by the rows read, which count the ones too damaged to
+            // restore. A short page is the last, and is also what a page the
+            // database cannot read to its end comes back as, which asking
+            // again would not get past.
+            Ok((page, rows_read)) => {
+                restore_offset = restore_offset.saturating_add(rows_read);
                 restored_rows.extend(page);
-                if restored_rows.len() >= crate::commands::transfers::MAX_PENDING_DOWNLOADS {
+                if rows_read < RESTORE_PAGE_SIZE
+                    || restored_rows.len() >= crate::commands::transfers::MAX_PENDING_DOWNLOADS
+                {
                     break;
                 }
             }
@@ -2654,58 +2690,21 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     }
                 }
             }
-            let mut filter = IpFilter::new(ipf_enabled, ipf_block_private);
-            // Only clear the fail-closed gate when the load succeeded or the
-            // file is absent (intentional empty). Mid-file I/O failure returns
-            // None and must leave ranges_ready=false so we do not silently
-            // run with enabled+empty blacklist (R3).
-            let ranges_ready = if ipf_enabled && ipfilter_path.exists() {
-                match filter.load_from_file(&ipfilter_path) {
-                    Some(n @ 1..) => {
-                        info!(
-                            "Loaded IP filter: enabled={}, block_private={}, ranges={}",
-                            filter.is_enabled(),
-                            filter.blocks_private(),
-                            n,
-                        );
-                        true
-                    }
-                    // Readable rows that all permit: a list that blocks
-                    // nothing, not a damaged one.
-                    Some(0) if filter.has_permit_ranges() => {
-                        info!("IP filter at {} blocks no ranges", ipfilter_path.display());
-                        true
-                    }
-                    Some(0) => {
-                        filter.mark_ranges_not_ready();
-                        warn!(
-                            "IP filter at {} contained no valid ranges; leaving the enabled filter fail-closed until a successful reload",
-                            ipfilter_path.display()
-                        );
-                        false
-                    }
-                    None => {
-                        warn!(
-                            "IP filter load failed for {}; leaving fail-closed until a successful reload",
-                            ipfilter_path.display()
-                        );
-                        false
+            let filter = read_startup_ipfilter(&ipfilter_path, ipf_enabled, ipf_block_private);
+            let known_files = match known_before_start {
+                Some(known) if known.was_read_in_full() => known,
+                // One that could not be read then may be readable by now.
+                unread => {
+                    let loaded = KnownFileList::load_at_startup(&known_met_path);
+                    match unread {
+                        Some(mut known) => {
+                            known.absorb_missing_from(loaded);
+                            known
+                        }
+                        None => loaded,
                     }
                 }
-            } else {
-                info!(
-                    "Loaded IP filter: enabled={}, block_private={}, ranges={}",
-                    filter.is_enabled(),
-                    filter.blocks_private(),
-                    filter.range_count(),
-                );
-                true
             };
-            if ranges_ready {
-                filter.mark_ranges_ready();
-            }
-            let known_files =
-                known_before_start.unwrap_or_else(|| KnownFileList::load(&known_met_path));
             info!("Loaded {} known files", known_files.file_count());
 
             let known2 = match ed2k::aich::Known2Store::open(&known2_met_path) {
@@ -2875,6 +2874,31 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             // sequence, so it can't spawn work against state being torn down.
             state.uploads_halted_for_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
             break;
+        }
+
+        // The share intent changed: by a write that ran off the loop, or by
+        // settling at startup, until when every file is withheld.
+        if known_files.denied_is_stale() {
+            sync_shared_friends_only_hashes(&shared_friends_only_hashes, &mut known_files);
+        }
+
+        // Commands above, or in the last pass, that wait on known.met: one
+        // save for all of them, unless one is running, which starts the next
+        // when it reports back.
+        if state.catalog_commits.has_queued() {
+            start_known_met_save(
+                &mut state,
+                &mut known_files,
+                &mut known_met_save_in_flight,
+                &known_met_save_result_tx,
+                &mut known_met_save_started_at,
+            );
+        }
+
+        // A command that failed may have been taken off the network, or its
+        // caller given up waiting: settle what is published either way.
+        if state.catalog_commits.take_reconcile_due() && held_reconcile.is_none() {
+            held_reconcile = Some(reconcile_at_start());
         }
 
         // --- Deferred startup: disk loads, UPnP, transfer resume, offers ------
@@ -3748,6 +3772,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     &local_index,
                     &settings,
                     &app_handle,
+                    &known_files,
+                    &transfer_manager,
                 ))
                 .catch_unwind()
                 .await;
@@ -4317,6 +4343,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     ed25519_pubkey,
                     ed25519_secret_key,
                     &connect_serve_tx,
+                    &local_index,
+                    &upload_queue_handle,
+                    &known_files,
                 )
                 .await;
             }
@@ -4342,9 +4371,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                         // See the outgoing-buddy arm above: the receiver has to
                         // be retired even when the manager has already stopped
                         // serving, or the closed channel spins this arm at
-                        // 100% CPU. `send_pong_to_serving` and
-                        // `send_callback_relay` both disconnect on a dead
-                        // writer, so that ordering is the common case rather
+                        // 100% CPU. `send_pong_to_serving` and the relay
+                        // senders all disconnect on a dead writer, so that ordering is the common case rather
                         // than a corner.
                         if state.buddy_manager.is_serving() {
                             state.buddy_manager.disconnect_serving();
@@ -4671,21 +4699,34 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 db_progress_batch.flush_due(&db);
             }
 
-            Some(result) = known_met_save_result_rx.recv() => {
+            // Two results share this arm: `select!` takes no more than 64, and
+            // this loop has them all.
+            landed = next_disk_result(&mut known_met_save_result_rx, &mut ip_filter_loaded_rx) => {
                 let __panic_result = std::panic::AssertUnwindSafe(async {
-                known_met_save_in_flight = false;
-                known_met_save_started_at = None;
-                match result.result {
-                    Ok(true) => known_files.mark_saved_if_generation(result.generation),
-                    Ok(false) => {
-                        known_files.mark_save_failed();
-                        warn!("known.met save completed but companion known_paths.dat was not durable; will retry");
+                let result = match landed {
+                    DiskResult::KnownMetSaved(result) => result,
+                    // An IP filter list parsed off the loop: swap it in.
+                    DiskResult::IpFilterLoaded(loaded) => {
+                        on_ip_filter_loaded(
+                            loaded,
+                            &mut state,
+                            &settings,
+                            &app_handle,
+                            &shared_server_addr,
+                        )
+                        .await;
+                        return;
                     }
-                    Err(e) => {
-                        known_files.mark_save_failed();
-                        error!("Failed to save known.met: {e}");
-                    }
-                }
+                };
+                on_known_met_save_result(
+                    result,
+                    &mut state,
+                    &mut known_files,
+                    &shared_friends_only_hashes,
+                    &mut known_met_save_in_flight,
+                    &mut known_met_save_started_at,
+                )
+                .await;
                 if state.known_met_save_soon {
                     start_known_met_save(
                         &mut state,
@@ -4697,7 +4738,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 }
                 }).catch_unwind().await;
                 if let Err(__p) = __panic_result {
-                    error!("Network loop arm 'known_met_save_result_rx' panicked: {}", describe_panic(&*__p));
+                    error!("Network loop arm 'disk_result' panicked: {}", describe_panic(&*__p));
                 }
             }
 
@@ -5135,6 +5176,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         tokio::task::yield_now().await;
     }
     }).catch_unwind().await;
+
+    // Whatever ended the loop, a panic included: nothing serves the upload
+    // listener's events from here on, so it must not take connections into the
+    // save sequence below.
+    state.uploads_halted_for_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 
     if let Err(panic_info) = loop_panic {
         error!(

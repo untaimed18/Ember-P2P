@@ -22,6 +22,10 @@ pub struct ImportReport {
     /// Set once the UI has shown the post-launch notice.
     #[serde(default)]
     pub seen: bool,
+    /// Downloads that could not go back to eMule yet, as they are when the
+    /// report is read.
+    #[serde(default)]
+    pub waiting: Vec<WaitingReturn>,
 }
 
 /// What the rest of startup needs from an apply.
@@ -78,12 +82,30 @@ fn remember_root_additions(data_dir: &Path, roots: &[String]) {
     }
 }
 
-pub fn read_report(data_dir: &Path) -> Option<ImportReport> {
+fn stored_report(data_dir: &Path) -> Option<ImportReport> {
     serde_json::from_slice(&std::fs::read(data_dir.join(REPORT_FILE)).ok()?).ok()
 }
 
+/// The last import's report, with the downloads waiting to go back to eMule
+/// now. Those can be there with no report, from an import that was canceled:
+/// it is then one with no items, and nothing to announce.
+pub fn read_report(data_dir: &Path) -> Option<ImportReport> {
+    let waiting = waiting_returns(data_dir);
+    match stored_report(data_dir) {
+        Some(report) => Some(ImportReport { waiting, ..report }),
+        None if waiting.is_empty() => None,
+        None => Some(ImportReport {
+            applied_at: 0,
+            source_dir: String::new(),
+            items: Vec::new(),
+            seen: true,
+            waiting,
+        }),
+    }
+}
+
 pub fn mark_report_seen(data_dir: &Path) {
-    if let Some(mut report) = read_report(data_dir) {
+    if let Some(mut report) = stored_report(data_dir) {
         report.seen = true;
         if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
             let _ = crate::security::atomic_write(&data_dir.join(REPORT_FILE), &bytes, false);
@@ -129,23 +151,49 @@ fn apply_manifest(
     settings: &mut crate::types::AppSettings,
     config_path: &Path,
 ) -> Option<Applied> {
-    let manifest = read_manifest(data_dir)?;
+    let Some(manifest) = read_manifest(data_dir) else {
+        retry_at_launch(data_dir, db);
+        return None;
+    };
+    // Downloads both staged and waiting to go back: canceling this import, or
+    // applying it, was cut short with only that left to do. Applied again it
+    // would take back what the user canceled.
+    let undoing = match read_returns(data_dir) {
+        Ok(waiting) => waiting.iter().any(|w| manifest.downloads.iter().any(|d| d.id == w.id)),
+        Err(e) => {
+            tracing::warn!("eMule import: left for the next launch, the list of returns cannot be read: {e}");
+            return None;
+        }
+    };
     let pending = pending_dir(data_dir);
     let mut report = Report(Vec::new());
     let mut applied = Applied::default();
+    // Whether the staging folder is still the only record of downloads that
+    // could not go back to eMule. It then stays, and the next launch, or
+    // Discard, tries them again.
+    let mut keep_pending = false;
     tracing::info!("Applying the eMule import staged from {}", manifest.source_dir);
 
-    if manifest.version != MANIFEST_VERSION || !manifest.complete {
+    if manifest.version != MANIFEST_VERSION || !manifest.complete || undoing {
         let reason = if manifest.version != MANIFEST_VERSION {
             format!("staged by an incompatible build (version {})", manifest.version)
         } else {
-            "Ember closed while the import was being prepared, so it was undone".to_string()
+            "the import did not finish, so it was undone".to_string()
         };
-        report.record("manifest", Err(anyhow::anyhow!(reason)));
         // Hands any moved downloads back to eMule.
-        if let Err(e) = discard(data_dir) {
-            tracing::warn!("eMule import: could not undo the staged import: {e}");
-        }
+        let undone = discard_now(data_dir, Some(db));
+        keep_pending = undone.is_err();
+        report.record(
+            "manifest",
+            Err(match undone {
+                Ok(0) => anyhow::anyhow!(reason),
+                Ok(waiting) => anyhow::anyhow!("{reason}, except for downloads still waiting to go back: {waiting}"),
+                Err(e) => {
+                    tracing::warn!("eMule import: could not undo the staged import: {e}");
+                    anyhow::anyhow!("{reason}, except for downloads still waiting to go back: {e}")
+                }
+            }),
+        );
     } else {
         let backup = data_dir.join(format!(
             "pre-emule-import-{}",
@@ -183,7 +231,22 @@ fn apply_manifest(
             report.record("settings", result.map(|()| folders));
         }
         if !manifest.downloads.is_empty() {
-            report.record("downloads", apply_downloads(db, &settings.download_folder, &manifest));
+            let mut stranded = Vec::new();
+            report.record(
+                "downloads",
+                apply_downloads(db, data_dir, &settings.download_folder, &manifest, &mut stranded),
+            );
+            // Recorded before the staging folder goes, and returned after.
+            if let Err(e) = add_returns(data_dir, stranded.clone()) {
+                tracing::warn!("eMule import: could not record the downloads to return: {e}");
+                keep_pending = true;
+                // Everything else has been applied, so what is left is an
+                // import to undo.
+                let left = Manifest { downloads: stranded, complete: false, ..manifest.clone() };
+                if let Err(e) = write_manifest(&pending, &left) {
+                    tracing::warn!("eMule import: could not record the downloads still staged: {e}");
+                }
+            }
         }
     }
 
@@ -192,6 +255,7 @@ fn apply_manifest(
         source_dir: manifest.source_dir.clone(),
         items: report.0,
         seen: false,
+        waiting: Vec::new(),
     };
     match serde_json::to_vec_pretty(&result) {
         Ok(bytes) => {
@@ -203,13 +267,23 @@ fn apply_manifest(
     }
     // Removed even when an item failed: every step above is idempotent, but
     // re-applying a failed one at every launch would only repeat its error.
-    match std::fs::remove_dir_all(&pending) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            tracing::warn!("eMule import: could not remove {}: {e}", pending.display())
-        }
-        _ => {}
+    if keep_pending {
+        return Some(applied);
+    }
+    match remove_pending(data_dir) {
+        Err(e) => tracing::warn!("eMule import: could not remove {}: {e}", pending.display()),
+        Ok(()) => retry_at_launch(data_dir, db),
     }
     Some(applied)
+}
+
+/// Try the downloads waiting to go back to eMule again.
+fn retry_at_launch(data_dir: &Path, db: &Database) {
+    match retry_returns(data_dir, Some(db)) {
+        Ok(0) => {}
+        Ok(waiting) => tracing::warn!("eMule import: {waiting} downloads still wait to go back to eMule"),
+        Err(e) => tracing::warn!("eMule import: could not see to the downloads waiting to go back: {e:#}"),
+    }
 }
 
 fn back_up(file: &Path, backup_dir: &Path) -> anyhow::Result<()> {
@@ -397,7 +471,11 @@ fn apply_ipfilter(data_dir: &Path, pending: &Path, backup: &Path) -> anyhow::Res
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("eMule's ipfilter.dat has no ranges Ember can read"))?;
     back_up(&path, backup)?;
-    crate::security::atomic_write(&path, &std::fs::read(&staged)?, false)?;
+    let list = std::fs::read(&staged)?;
+    let list = crate::network::kad::ip_filter::fit_for_older_versions(&list);
+    crate::security::atomic_write(&path, &list, false)?;
+    // The user's own list, which the automatic updates must not replace.
+    crate::ipfilter_update::note_installed(data_dir, false);
     Ok(ranges as u64)
 }
 
@@ -504,41 +582,60 @@ fn flat_share_entries(share: &super::FlatShare) -> Vec<String> {
 
 /// Give each staged download its transfer row, then its real name. The row
 /// comes first: until it exists the part keeps its staging prefix, which the
-/// orphan sweep leaves alone.
-fn apply_downloads(db: &Database, download_folder: &str, manifest: &Manifest) -> anyhow::Result<u64> {
-    let temp = Path::new(download_folder).join("Temp");
-    std::fs::create_dir_all(&temp)?;
+/// orphan sweep leaves alone. `stranded` gets those with files still staged:
+/// the ones that could not be placed, which are to go back to eMule, and any
+/// placed whose staged copy could not be deleted.
+fn apply_downloads(
+    db: &Database,
+    data_dir: &Path,
+    download_folder: &str,
+    manifest: &Manifest,
+    stranded: &mut Vec<StagedDownload>,
+) -> anyhow::Result<u64> {
+    let folder = Path::new(download_folder);
+    let temp = folder.join("Temp");
     let mut placed = 0u64;
     let mut failures = Vec::new();
     for download in &manifest.downloads {
+        // Before anything is made or taken for missing. The row is left as it
+        // is: a run cut short may have placed the files on the drive that is
+        // not there, and without a row the orphan sweep would delete them.
+        let there = staging_there(download, data_dir)
+            .and_then(|_| volume_there(&temp, folder, None, None, data_dir));
+        if let Err(e) = there {
+            failures.push(format!("{}: {e}", download.file_name));
+            stranded.push(download.clone());
+            continue;
+        }
         let final_part = temp.join(format!("{}.part", download.id));
         let final_met = temp.join(format!("{}.part.met", download.id));
         let (part, met) = (staged_part(download), staged_met(download));
+        // Placed by an earlier run, and not this one's to undo: Ember may have
+        // downloaded more into it since.
+        let earlier = [final_part.exists(), final_met.exists()];
         let result = (|| -> anyhow::Result<()> {
+            std::fs::create_dir_all(&temp)?;
             db.save_transfer(&imported_transfer(download))?;
             if !final_part.exists() && !part.exists() {
                 anyhow::bail!("staged data for {} is missing", download.file_name);
             }
-            // Each file on its own: a run cut short may have placed one and
-            // not the other. A file under its final name is complete, since
-            // copies land there by rename. The download folder may have
-            // changed since staging, which is when this copies.
-            for (staged, at_final) in [(&part, &final_part), (&met, &final_met)] {
-                if !at_final.exists() && staged.exists() {
-                    move_or_copy(staged, at_final, &mut |_| {})?;
-                }
-                if at_final.exists() {
-                    let _ = std::fs::remove_file(staged);
-                }
-            }
-            Ok(())
+            place(download, &temp)
         })();
         match result {
-            Ok(()) => placed += 1,
+            Ok(()) => {
+                placed += 1;
+                if let Err(e) = clear_staged(download) {
+                    tracing::warn!("eMule import: could not delete the staged copy of {}: {e}", download.file_name);
+                    stranded.push(StagedDownload { settled: true, ..download.clone() });
+                }
+            }
             Err(e) => {
                 // Undo what reached the final names: a partial copy is dropped
                 // while its source is still staged, a finished move goes back.
-                for (staged, at_final) in [(&part, &final_part), (&met, &final_met)] {
+                for ((staged, at_final), earlier) in [(&part, &final_part), (&met, &final_met)].into_iter().zip(earlier) {
+                    if earlier {
+                        continue;
+                    }
                     let drop_final = staged.exists()
                         || (at_final.exists()
                             && move_or_copy(at_final, staged, &mut |_| {}).is_ok());
@@ -546,12 +643,10 @@ fn apply_downloads(db: &Database, download_folder: &str, manifest: &Manifest) ->
                         let _ = std::fs::remove_file(at_final);
                     }
                 }
-                if let Err(e) = return_download(download) {
-                    tracing::warn!("eMule import: could not return {}: {e}", download.file_name);
-                }
+                stranded.push(download.clone());
                 // A part still under its final name keeps its row, or the
                 // orphan sweep would delete it as unowned.
-                if !final_part.exists() {
+                if is_there(&final_part).is_ok_and(|there| !there) {
                     let _ = db.remove_transfer(&download.id);
                 }
                 failures.push(format!("{e:#}"));
@@ -566,6 +661,55 @@ fn apply_downloads(db: &Database, download_folder: &str, manifest: &Manifest) ->
         );
     }
     Ok(placed)
+}
+
+/// Give a staged download's files their real names in `temp`. Each on its own: a
+/// run cut short may have placed one and not the other. A file under its real
+/// name is complete, since copies land there by rename. The download folder may
+/// have changed since staging, which is when this copies.
+fn place(download: &StagedDownload, temp: &Path) -> anyhow::Result<()> {
+    let (part, met) = (staged_part(download), staged_met(download));
+    // Before it goes under its final name, so that no run of this, cut short or
+    // not, leaves the marks where Ember reads them.
+    if met.exists() {
+        drop_foreign_verified_marks(&met)?;
+    }
+    for (staged, name) in [(&part, "part"), (&met, "part.met")] {
+        let at_final = temp.join(format!("{}.{name}", download.id));
+        if !at_final.exists() && staged.exists() {
+            move_or_copy(staged, &at_final, &mut |_| {})?;
+        }
+    }
+    Ok(())
+}
+
+/// Finish a download waiting to go back to eMule whose `.part` had already
+/// reached its real name where it was staged: Ember has it. `false` when it had
+/// not. Its row is what keeps the orphan sweep from it.
+pub(super) fn finish_placed(db: &Database, download: &StagedDownload, data_dir: &Path) -> anyhow::Result<bool> {
+    let temp = Path::new(&download.temp_dir);
+    if download.settled || !is_there(&temp.join(format!("{}.part", download.id)))? {
+        return Ok(false);
+    }
+    staging_there(download, data_dir)?;
+    if !db.transfer_exists(&download.id) {
+        db.save_transfer(&imported_transfer(download))?;
+    }
+    place(download, temp)?;
+    clear_staged(download)?;
+    Ok(true)
+}
+
+/// Take Ember's own record of checked parts out of a `.part.met` it did not
+/// write in this profile: Ember serves and previews such parts unread, and
+/// nothing here ever hashed them. They are hashed once the download runs.
+fn drop_foreign_verified_marks(met: &Path) -> anyhow::Result<()> {
+    use crate::network::ed2k::part_tracker::without_verified_marks;
+    // One that does not parse has no marks the loader would find either.
+    if let Ok(Some(stripped)) = without_verified_marks(&std::fs::read(met)?) {
+        crate::security::atomic_write(met, &stripped, false)?;
+    }
+    Ok(())
 }
 
 fn imported_transfer(download: &StagedDownload) -> crate::types::Transfer {
@@ -637,7 +781,6 @@ fn imported_transfer(download: &StagedDownload) -> crate::types::Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// Outside the system temp folder on purpose: on Windows that sits under
     /// `AppData`, which `validate_settings` refuses as a download or share root.
     fn scratch(name: &str) -> PathBuf {
@@ -847,6 +990,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A part marked checked in the eMule folder was not checked by this
+    /// Ember, so the import does not take the mark's word for it.
+    #[test]
+    fn an_imported_download_brings_no_verified_parts() {
+        let root = scratch("marks");
+        let part = root.join("003.part");
+        let met = root.join("003.part.met");
+        // A file of one part has its own hash as that part's.
+        let hash = [0x79; 16];
+        let mut tracker = PartTracker::new(500, &part);
+        tracker.set_file_hash(hash);
+        tracker.set_part_hashes(vec![hash]);
+        tracker.set_file_name("marked.iso");
+        tracker.fill_range(0, 500);
+        tracker.set_part_verified(0);
+        tracker.save();
+        let marked = std::fs::read(&met).unwrap();
+
+        drop_foreign_verified_marks(&met).unwrap();
+        let stripped = std::fs::read(&met).unwrap();
+        assert!(stripped.len() < marked.len());
+        drop_foreign_verified_marks(&met).unwrap();
+        assert_eq!(std::fs::read(&met).unwrap(), stripped, "nothing left to take");
+        let summary = crate::network::ed2k::part_tracker::summarize_part_met(&stripped).unwrap();
+        assert_eq!((summary.file_hash, summary.file_size), (hash, 500));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_discarded_import_puts_moved_downloads_back() {
         let _serial = serial();
@@ -1012,6 +1183,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// eMule's folder is out of reach at the launch that undoes the import, on
+    /// a drive unplugged say: what was staged from it stays recorded, and goes
+    /// back once the folder is there again.
+    #[test]
+    fn downloads_that_cannot_go_back_stay_staged_for_the_next_launch() {
+        let _serial = serial();
+        let (root, part, data, downloads, preview) = one_download_profile("stranded");
+        let selection = EmuleImportSelection {
+            token: preview.token,
+            downloads: vec![0],
+            ..EmuleImportSelection::default()
+        };
+        stage(&data, &downloads.to_string_lossy(), &selection, &mut |_| {}).unwrap();
+        let mut manifest = read_manifest(&data).unwrap();
+        assert_eq!(manifest.downloads[0].moved, Some(true));
+        manifest.complete = false;
+        write_manifest(&pending_dir(&data), &manifest).unwrap();
+        let temp = part.parent().unwrap().to_path_buf();
+
+        let db = Database::open_at(&data.join("ember.db")).unwrap();
+        let mut settings = crate::types::AppSettings {
+            download_folder: downloads.to_string_lossy().into_owned(),
+            ..crate::types::AppSettings::default()
+        };
+        // Another drive under the same letter.
+        simulate_volume(&temp, Some("another"));
+        apply_manifest(&data, &db, &mut settings, &data.join("config.json")).unwrap();
+        end_simulation(&temp);
+        assert!(staged_part(&manifest.downloads[0]).exists());
+        assert_eq!(read_returns(&data).unwrap().len(), 1, "still recorded");
+        assert_eq!(read_report(&data).unwrap().waiting[0].file_name, "keep.iso");
+        assert!(!data.join(PENDING_DIR).exists());
+
+        // Deleted since, from a drive that is there: made again, not waited for.
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert!(apply_manifest(&data, &db, &mut settings, &data.join("config.json")).is_none());
+        assert!(part.exists());
+        assert!(read_returns(&data).unwrap().is_empty());
+        assert!(read_report(&data).unwrap().waiting.is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The download drive is unplugged at the launch that applies the import:
+    /// the staged files cannot be seen, and must not be taken for returned.
+    #[test]
+    fn downloads_staged_on_an_unplugged_drive_stay_recorded() {
+        let _serial = serial();
+        let (root, part, data, downloads, preview) = one_download_profile("unplugged");
+        let selection = EmuleImportSelection {
+            token: preview.token,
+            downloads: vec![0],
+            ..EmuleImportSelection::default()
+        };
+        stage(&data, &downloads.to_string_lossy(), &selection, &mut |_| {}).unwrap();
+        let away = root.join("away");
+        std::fs::rename(&downloads, &away).unwrap();
+
+        let db = Database::open_at(&data.join("ember.db")).unwrap();
+        let mut settings = crate::types::AppSettings {
+            download_folder: downloads.to_string_lossy().into_owned(),
+            ..crate::types::AppSettings::default()
+        };
+        simulate_volume(&downloads, Some("another"));
+        apply_manifest(&data, &db, &mut settings, &data.join("config.json")).unwrap();
+        end_simulation(&downloads);
+        assert!(!downloads.exists(), "no folder is made where the drive belongs");
+        assert_eq!(read_returns(&data).unwrap().len(), 1);
+        assert!(!data.join(PENDING_DIR).exists());
+        assert!(db.get_incomplete_downloads().unwrap().is_empty());
+
+        std::fs::rename(&away, &downloads).unwrap();
+        assert!(apply_manifest(&data, &db, &mut settings, &data.join("config.json")).is_none());
+        assert!(part.exists(), "the download went back to eMule");
+        assert!(read_returns(&data).unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One download whose drive is gone holds up neither Discard nor the next
+    /// import, and is still there to go back once the drive is.
+    #[test]
+    fn a_download_that_cannot_go_back_does_not_hold_up_the_next_import() {
+        let _serial = serial();
+        let (root, part, data, downloads, preview) = one_download_profile("next");
+        let temp = part.parent().unwrap().to_path_buf();
+        let target = downloads.to_string_lossy().into_owned();
+        let selection = EmuleImportSelection {
+            token: preview.token,
+            downloads: vec![0],
+            ..EmuleImportSelection::default()
+        };
+        stage(&data, &target, &selection, &mut |_| {}).unwrap();
+        let first = read_manifest(&data).unwrap().downloads.remove(0);
+        assert!(first.temp_volume.is_some() && first.source_volume.is_some());
+
+        simulate_volume(&temp, Some("another"));
+        discard(&data).unwrap();
+        assert!(read_manifest(&data).is_none());
+        assert_eq!(read_returns(&data).unwrap(), vec![first.clone()]);
+        let report = read_report(&data).unwrap();
+        assert!(report.seen && report.items.is_empty() && report.waiting.len() == 1);
+
+        // The other drive has a download of its own under the same name.
+        std::fs::write(&part, vec![2u8; 500]).unwrap();
+        let mut tracker = PartTracker::new(500, &part);
+        tracker.set_file_hash([0x79; 16]);
+        tracker.set_file_name("second.iso");
+        tracker.save();
+        let context = ScanContext { data_dir: data.clone(), ..ScanContext::default() };
+        let preview = scan(preview.source.id, &context).unwrap();
+        stage(&data, &target, &EmuleImportSelection { token: preview.token, ..selection }, &mut |_| {}).unwrap();
+        let second = read_manifest(&data).unwrap().downloads;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].file_name, "second.iso");
+        assert!(staged_part(&first).exists() && staged_part(&second[0]).exists());
+        assert_eq!(read_returns(&data).unwrap(), vec![first.clone()]);
+
+        discard(&data).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), vec![2u8; 500]);
+        assert!(staged_part(&first).exists());
+        end_simulation(&temp);
+        discard(&data).unwrap();
+        assert_eq!(std::fs::read(temp.join("001.part")).unwrap(), vec![1u8; 500], "beside the one there now");
+        assert!(read_returns(&data).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Ember closed between recording the downloads of a canceled import as
+    /// waiting and removing the import: it is undone, not applied.
+    #[test]
+    fn a_cancel_that_was_cut_short_is_finished_at_launch() {
+        let _serial = serial();
+        let (root, part, data, downloads, preview) = one_download_profile("canceled");
+        let selection = EmuleImportSelection {
+            token: preview.token,
+            downloads: vec![0],
+            ..EmuleImportSelection::default()
+        };
+        stage(&data, &downloads.to_string_lossy(), &selection, &mut |_| {}).unwrap();
+        add_returns(&data, read_manifest(&data).unwrap().downloads).unwrap();
+
+        let db = Database::open_at(&data.join("ember.db")).unwrap();
+        let mut settings = crate::types::AppSettings {
+            download_folder: downloads.to_string_lossy().into_owned(),
+            ..crate::types::AppSettings::default()
+        };
+        apply_manifest(&data, &db, &mut settings, &data.join("config.json")).unwrap();
+        assert!(part.exists());
+        assert!(db.get_incomplete_downloads().unwrap().is_empty());
+        assert!(read_returns(&data).unwrap().is_empty());
+        assert!(!data.join(PENDING_DIR).exists());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A run cut short had given the `.part` its real name: Ember keeps the
+    /// download, with the row the orphan sweep goes by.
+    #[test]
+    fn a_download_already_among_embers_own_is_finished_there() {
+        let _serial = serial();
+        let (root, part, data, downloads, preview) = one_download_profile("placed");
+        let selection = EmuleImportSelection {
+            token: preview.token,
+            downloads: vec![0],
+            ..EmuleImportSelection::default()
+        };
+        stage(&data, &downloads.to_string_lossy(), &selection, &mut |_| {}).unwrap();
+        let download = read_manifest(&data).unwrap().downloads.remove(0);
+        let placed = downloads.join("Temp").join(format!("{}.part", download.id));
+        std::fs::rename(staged_part(&download), &placed).unwrap();
+
+        discard(&data).unwrap();
+        assert_eq!(read_returns(&data).unwrap().len(), 1, "left for the launch, which has the database");
+        let db = Database::open_at(&data.join("ember.db")).unwrap();
+        assert_eq!(retry_returns(&data, Some(&db)).unwrap(), 0);
+        assert!(placed.exists() && placed.with_extension("part.met").exists());
+        assert!(db.transfer_exists(&download.id));
+        assert!(!part.exists() && !staged_met(&download).exists());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn hash_sets_ember_saves_after_staging_survive_the_swap() {
         use crate::network::ed2k::aich::{AICHRecoveryHashSet, Known2Store};
@@ -1103,6 +1457,57 @@ mod tests {
         std::fs::write(&theirs, server_met_with(&[([1, 2, 3, 4], 4661)])).unwrap();
         assert_eq!(apply_server_met(&data, &pending).unwrap(), 1);
         assert_eq!(ServerList::load_server_met(&ours).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An imported list is the user's, so the daily update of the default list
+    /// leaves it alone; a refused one changes nothing.
+    #[test]
+    fn an_imported_ip_filter_is_recorded_as_the_users_own() {
+        let root = scratch("ipfilter");
+        let (data, pending) = (root.join("data"), root.join("pending"));
+        for dir in [&data, &pending] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let backup = root.join("backup");
+        let staged = pending.join("ipfilter.dat");
+
+        std::fs::write(&staged, b"no ranges here\n").unwrap();
+        assert!(apply_ipfilter(&data, &pending, &backup).is_err());
+        assert!(crate::ipfilter_update::read_record(&data).from_default);
+
+        std::fs::write(&staged, b"1.0.0.0 - 1.0.0.255 , 000 , eMule\n").unwrap();
+        assert_eq!(apply_ipfilter(&data, &pending, &backup).unwrap(), 1);
+        let record = crate::ipfilter_update::read_record(&data);
+        assert!(!record.from_default);
+        assert!(record.updated_at > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Ember 1.9.0 blocks everyone over a list larger than it reads.
+    #[test]
+    fn an_imported_ip_filter_is_kept_within_what_older_versions_read() {
+        const OLDER_LIMIT: usize = 50 * 1024 * 1024;
+        let root = scratch("ipfilter-large");
+        let (data, pending) = (root.join("data"), root.join("pending"));
+        for dir in [&data, &pending] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let description = "d".repeat(8000);
+        let rows = OLDER_LIMIT / description.len() + 1;
+        let mut list = String::new();
+        for n in 0..rows {
+            // Every other /24, so that none merge.
+            let net = std::net::Ipv4Addr::from(0x0100_0000 + n as u32 * 512);
+            list.push_str(&format!("{net} - {net} , 000 , {description}\n"));
+        }
+        assert!(list.len() > OLDER_LIMIT);
+        std::fs::write(pending.join("ipfilter.dat"), &list).unwrap();
+        assert_eq!(apply_ipfilter(&data, &pending, &root.join("backup")).unwrap(), rows as u64);
+        let stored = data.join("ipfilter.dat");
+        assert!(std::fs::metadata(&stored).unwrap().len() <= OLDER_LIMIT as u64);
+        let mut filter = crate::network::kad::ip_filter::IpFilter::new(true, false);
+        assert_eq!(filter.load_from_file(&stored), Some(rows));
         let _ = std::fs::remove_dir_all(&root);
     }
 

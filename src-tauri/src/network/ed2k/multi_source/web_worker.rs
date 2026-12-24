@@ -181,6 +181,21 @@ impl Drop for ActiveRequest {
     }
 }
 
+/// Whether `filter` or `banned` refuses `ip`. Both know IPv4 only, so an IPv6
+/// address that is an IPv4 one in disguise (`::ffff:a.b.c.d`) is judged as the
+/// IPv4 address it reaches: a mirror could name a blocked one that way.
+pub(super) fn address_refused(
+    ip: std::net::IpAddr,
+    filter: Option<&crate::network::kad::ip_filter::SharedIpFilter>,
+    banned: Option<&super::super::upload::SharedBannedIps>,
+) -> bool {
+    let std::net::IpAddr::V4(v4) = ip.to_canonical() else {
+        return false;
+    };
+    filter.is_some_and(|filter| filter.read().unwrap_or_else(|e| e.into_inner()).is_blocked(v4))
+        || banned.is_some_and(|banned| banned.read().unwrap_or_else(|e| e.into_inner()).contains(&v4))
+}
+
 /// How a request that did not fail ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fetched {
@@ -208,17 +223,7 @@ impl WebWorker {
     /// Whether the IP filter or the ban list refuses `ip`, as they would a
     /// peer at that address. Both are IPv4 only.
     fn address_refused(&self, ip: std::net::IpAddr) -> bool {
-        let std::net::IpAddr::V4(v4) = ip else {
-            return false;
-        };
-        if let Some(filter) = &self.ip_filter {
-            if filter.read().unwrap_or_else(|e| e.into_inner()).is_blocked(v4) {
-                return true;
-            }
-        }
-        self.banned_ips
-            .as_ref()
-            .is_some_and(|banned| banned.read().unwrap_or_else(|e| e.into_inner()).contains(&v4))
+        address_refused(ip, self.ip_filter.as_ref(), self.banned_ips.as_ref())
     }
 
     /// Shown in the source list: host as the address, the URL as the name.
@@ -928,12 +933,26 @@ fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ahead, is_encoded, join_range, parse_content_range, pick, read_on, split_point, without_ranges, PartTracker,
+        address_refused, ahead, is_encoded, join_range, parse_content_range, pick, read_on, split_point, without_ranges, PartTracker,
         PUBLISHED_AHEAD, WRITE_CHUNK,
     };
     use reqwest::header::HeaderValue;
 
     const BLOCK: u64 = WRITE_CHUNK as u64;
+
+    /// An IPv4 address written as an IPv6 one is still that address.
+    #[test]
+    fn a_banned_address_is_refused_in_its_ipv6_spelling_too() {
+        let banned: crate::network::ed2k::upload::SharedBannedIps = std::sync::Arc::new(
+            std::sync::RwLock::new(std::collections::HashSet::from([std::net::Ipv4Addr::new(9, 9, 9, 9)])),
+        );
+        let refused = |ip: &str| address_refused(ip.parse().unwrap(), None, Some(&banned));
+        assert!(refused("9.9.9.9"));
+        assert!(refused("::ffff:9.9.9.9"));
+        assert!(!refused("::ffff:9.9.9.8"));
+        assert!(!refused("2606:4700::1111"));
+        assert!(!address_refused("::ffff:9.9.9.9".parse().unwrap(), None, None));
+    }
 
     #[test]
     fn requested_ranges_are_cut_out_of_the_gaps() {

@@ -45,6 +45,15 @@ pub struct DirectoryMeasure {
     pub complete: bool,
 }
 
+/// Whether an entry a folder listed may still be there though looking at it
+/// failed with `error`. A file deleted meanwhile is gone; one whose folder is
+/// not found either is on a share or drive that went away, which Windows
+/// reports the same way.
+fn may_still_be_there(entry: &Path, error: &std::io::Error) -> bool {
+    error.kind() != std::io::ErrorKind::NotFound
+        || !entry.parent().is_some_and(|folder| folder.try_exists().unwrap_or(false))
+}
+
 #[derive(Debug, Default)]
 pub struct DiscoveryResult {
     pub files: Vec<FileInfo>,
@@ -65,8 +74,10 @@ pub struct DiscoveryResult {
     /// Normalized path after which the next bounded scan should continue.
     /// `None` means this page reached the end of the folder.
     pub next_cursor: Option<String>,
-    /// Subfolders that could not be listed. What they hold is unknown, not
-    /// gone: rows under them must not be reconciled away against this page.
+    /// Folders that could not be listed to the end, the scanned folder itself
+    /// among them, and entries that could not be looked at. What is there is
+    /// unknown, not gone: rows at or under them must not be reconciled away
+    /// against this page.
     pub unreadable: Vec<String>,
 }
 
@@ -957,7 +968,8 @@ impl FileIndexer {
         let enqueue_children = |directory: &Path,
                                 pending: &mut BTreeMap<String, (std::path::PathBuf, bool)>,
                                 dropped_floor: &mut Option<String>,
-                                saw_before_cursor: &mut bool|
+                                saw_before_cursor: &mut bool,
+                                unreadable: &mut Vec<String>|
          -> bool {
             let entries = match std::fs::read_dir(directory) {
                 Ok(entries) => entries,
@@ -973,7 +985,10 @@ impl FileIndexer {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
+                        // Nothing more comes after an error, so the rest of
+                        // the folder went unseen.
                         warn!("Failed to enumerate {}: {error}", directory.display());
+                        unreadable.push(directory.to_string_lossy().into_owned());
                         continue;
                     }
                 };
@@ -982,6 +997,9 @@ impl FileIndexer {
                     Ok(file_type) => file_type,
                     Err(error) => {
                         warn!("Failed to inspect {}: {error}", entry_path.display());
+                        if may_still_be_there(&entry_path, &error) {
+                            unreadable.push(entry_path.to_string_lossy().into_owned());
+                        }
                         continue;
                     }
                 };
@@ -1050,9 +1068,14 @@ impl FileIndexer {
             }
             true
         };
-        let mut frontier_trimmed =
-            !enqueue_children(path, &mut pending, &mut dropped_floor, &mut saw_before_cursor);
         let mut unreadable = Vec::new();
+        let mut frontier_trimmed = !enqueue_children(
+            path,
+            &mut pending,
+            &mut dropped_floor,
+            &mut saw_before_cursor,
+            &mut unreadable,
+        );
         let mut stopped_at_gap = false;
         // The last entry this page dealt with, emitted or not. Where a page
         // stops at the gap, its cursor: an emitted file alone cannot be, as a
@@ -1085,6 +1108,7 @@ impl FileIndexer {
                     &mut pending,
                     &mut dropped_floor,
                     &mut saw_before_cursor,
+                    &mut unreadable,
                 ) {
                     unreadable.push(entry_path.to_string_lossy().into_owned());
                 }
@@ -1121,6 +1145,12 @@ impl FileIndexer {
                 }
                 Err(error) => {
                     warn!("Failed to discover {}: {error}", entry_path.display());
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| may_still_be_there(&entry_path, error))
+                    {
+                        unreadable.push(entry_path.to_string_lossy().into_owned());
+                    }
                 }
             }
             last_processed = Some(key);
@@ -1992,6 +2022,19 @@ mod tests {
             assert!(matches!(scoped, ScopedDiscovery::Found { partial: true, .. }));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only a file its folder no longer has is gone: a share that dropped
+    /// answers "not found" for the file and for its folder alike.
+    #[test]
+    fn an_entry_is_gone_only_while_its_folder_answers() {
+        use std::io::{Error, ErrorKind};
+        let tree = scratch_tree("still-there");
+        let not_found = Error::from(ErrorKind::NotFound);
+        assert!(!may_still_be_there(&tree.join("deleted.bin"), &not_found));
+        assert!(may_still_be_there(&tree.join("no-such-share").join("a.bin"), &not_found));
+        assert!(may_still_be_there(&tree.join("locked.bin"), &Error::from(ErrorKind::PermissionDenied)));
+        let _ = std::fs::remove_dir_all(&tree);
     }
 
     #[test]

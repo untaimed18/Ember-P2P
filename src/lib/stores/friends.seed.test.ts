@@ -19,7 +19,8 @@ const api = vi.hoisted(() => ({
   isFriendDiscoverable: vi.fn(),
   isIdentityOnlineElsewhere: vi.fn(),
 }));
-vi.mock('$lib/api/friends', () => ({ ...api, parseChatAttachment: () => null }));
+const dismissFileOffer = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock('$lib/api/friends', () => ({ ...api, dismissFileOffer, parseChatAttachment: () => null }));
 
 const startDownload = vi.hoisted(() => vi.fn());
 vi.mock('$lib/api/transfers', () => ({ startDownload }));
@@ -213,6 +214,22 @@ describe('file offers', () => {
     fire('ember:file-offer', { user_hash: B, file_hash: FILE, file_name: 'b.mkv', file_size: 1 });
 
     expect(get(fileOffers).map((o) => o.friends_only)).toEqual([true, false]);
+  });
+
+  it('drops an offer dismissed in another window, or all of one friend\'s, without passing it on', async () => {
+    await initFriendsStore();
+    fileOffers.set([]);
+    dismissFileOffer.mockClear();
+    const other = 'f'.repeat(32);
+    for (const [user_hash, file_hash] of [[A, FILE], [A, other], [B, FILE]]) {
+      fire('ember:file-offer', { user_hash, file_hash, file_name: 'a.mkv', file_size: 1 });
+    }
+
+    fire('ember:file-offer-dismissed', { user_hash: A, file_hash: FILE });
+    expect(get(fileOffers).map((o) => [o.user_hash, o.file_hash])).toEqual([[A, other], [B, FILE]]);
+    fire('ember:file-offer-dismissed', { user_hash: A, file_hash: null });
+    expect(get(fileOffers).map((o) => o.user_hash)).toEqual([B]);
+    expect(dismissFileOffer).not.toHaveBeenCalled();
   });
 
   it('starts one download however many surfaces ask at once', async () => {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 
 use tracing::debug;
@@ -7,10 +7,14 @@ use super::messages::{PublishEntry, SearchResultEntry};
 use super::types::*;
 
 const MAX_ENTRIES_PER_KEY: usize = 1000;
+/// eMule's `KADEMLIAMAXINDEX`, the files one keyword may hold there and so the
+/// scale every publisher reads a keyword's load on. Ours holds fewer, but its
+/// own cap as the scale would call a keyword full at 2% of that.
+const KEYWORD_LOAD_FILES: usize = 50_000;
 const MAX_TOTAL_ENTRIES: usize = 50_000;
 const MAX_TOTAL_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 /// Shares of [`MAX_TOTAL_RETAINED_BYTES`] reserved from the record types that
-/// carry no per-publisher byte budget and are never evicted.
+/// carry no per-publisher byte budget and are never evicted for another type.
 ///
 /// All three types draw on one byte cap, but only keyword records are charged to
 /// a publisher (`keyword_publisher_usage`) and only keyword records can be shed
@@ -27,10 +31,19 @@ const MAX_SOURCE_RETAINED_BYTES: usize = MAX_TOTAL_RETAINED_BYTES / 2;
 /// *count* cap is reached with the source byte share still half empty, and at
 /// that point every keyword and notes publish is refused. Eviction cannot save
 /// them either, because `evict_keyword_bytes` only sheds keyword entries and
-/// source records are never evicted at all — so the store-wide lockout the byte
+/// source records only ever replace each other — so the store-wide lockout the byte
 /// share was added to prevent stayed reachable through the count instead, for
 /// the five hours a source record lives.
 const MAX_SOURCE_TOTAL_ENTRIES: usize = MAX_TOTAL_ENTRIES / 2;
+/// Source records, and bytes of them, one address may hold across every file.
+///
+/// `MAX_SOURCES_PER_IP` bounds one file's bucket, and an in-tolerance target is
+/// free to pick, so by itself it let one address take the whole source share
+/// for the five hours a record lives. We store sources only for the hashes near
+/// our own ID, a small part of any library, so 1,000 is far past what one
+/// publisher places here, or the users behind one shared address.
+const MAX_SOURCE_ENTRIES_PER_IP: usize = 1_000;
+const MAX_SOURCE_BYTES_PER_IP: usize = 2 * 1024 * 1024;
 const MAX_NOTES_RETAINED_BYTES: usize = MAX_TOTAL_RETAINED_BYTES / 8;
 const MAX_RETAINED_BYTES_PER_KEY: usize = 4 * 1024 * 1024;
 const MAX_RETAINED_BYTES_PER_PUBLISHER_PER_KEY: usize = 2 * 1024 * 1024;
@@ -92,9 +105,10 @@ pub struct StoredEntry {
     pub ttl_secs: i64,
     /// The KAD ID of the node that published this entry (used for dedup).
     pub source_id: KadId,
-    /// Source address of the packet that stored this keyword entry, i.e. the
-    /// `keyword_publisher_usage` record its bytes are charged to. Source and
-    /// notes entries take no part in that index and leave this `None`.
+    /// Source address of the packet that stored this entry, i.e. the
+    /// `keyword_publisher_usage` record, or for a source entry the
+    /// `source_usage` one, its bytes are charged to. Notes entries take no part
+    /// in either index; theirs only tells one publisher's notes from another's.
     publisher_ip: Option<std::net::Ipv4Addr>,
     retained_bytes: usize,
 }
@@ -218,6 +232,57 @@ struct PublisherUsage {
     targets: HashMap<KadId, usize>,
 }
 
+/// What the source index holds, in total and by publishing address, so a
+/// publish is priced without walking every bucket. Every path that adds or
+/// removes a source entry goes through [`Self::add`] / [`Self::remove`], and
+/// `cleanup_expired` rebuilds it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SourceUsage {
+    entries: usize,
+    bytes: usize,
+    /// (entries, bytes) by [`StoredEntry::publisher_ip`].
+    by_ip: HashMap<std::net::Ipv4Addr, (usize, usize)>,
+}
+
+impl SourceUsage {
+    fn add(&mut self, entry: &StoredEntry) {
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(entry.retained_bytes);
+        if let Some(ip) = entry.publisher_ip {
+            let held = self.by_ip.entry(ip).or_default();
+            held.0 += 1;
+            held.1 = held.1.saturating_add(entry.retained_bytes);
+        }
+    }
+
+    fn remove(&mut self, entry: &StoredEntry) {
+        self.entries = self.entries.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(entry.retained_bytes);
+        let Some(ip) = entry.publisher_ip else {
+            return;
+        };
+        if let Some(held) = self.by_ip.get_mut(&ip) {
+            held.0 = held.0.saturating_sub(1);
+            held.1 = held.1.saturating_sub(entry.retained_bytes);
+            if held.0 == 0 {
+                self.by_ip.remove(&ip);
+            }
+        }
+    }
+
+    fn held_by(&self, ip: std::net::Ipv4Addr) -> (usize, usize) {
+        self.by_ip.get(&ip).copied().unwrap_or_default()
+    }
+
+    fn recount(buckets: &HashMap<KadId, Vec<StoredEntry>>) -> Self {
+        let mut usage = Self::default();
+        for entry in buckets.values().flatten() {
+            usage.add(entry);
+        }
+        usage
+    }
+}
+
 /// Fold a stored keyword entry into its publisher's global usage.
 /// `freed_bytes` is the size of the entry it replaced, if any.
 fn publisher_usage_add(
@@ -314,6 +379,7 @@ pub struct DhtStore {
     /// Running hint at the publisher holding the most keyword bytes; the
     /// eviction target when the global byte cap is reached.
     heaviest_keyword_publisher: Option<PublisherKey>,
+    source_usage: SourceUsage,
     local_id: KadId,
 }
 
@@ -327,6 +393,7 @@ impl DhtStore {
             total_retained_bytes: 0,
             keyword_publisher_usage: HashMap::new(),
             heaviest_keyword_publisher: None,
+            source_usage: SourceUsage::default(),
             local_id: KadId::zero(),
         }
     }
@@ -357,6 +424,18 @@ impl DhtStore {
     /// global per-publisher budget is charged to it (see `PublisherKey`).
     /// `None` means the caller has no address to charge — tests only, the
     /// publish handler always has one.
+    ///
+    /// Returns the load to answer with. A keyword publish is always answered,
+    /// even when nothing of it was stored: told that a busy node failed, the
+    /// publisher would spread a popular keyword over ever more nodes
+    /// (KademliaUDPListener.cpp:1377-1388).
+    ///
+    /// The load is how many files the keyword has here on eMule's scale
+    /// (`CIndexed::AddKeyword`, Indexed.cpp:462-517), or 100 when the store as
+    /// a whole had no room (Indexed.cpp:436-440). An entry refused by a
+    /// keyword's or a publisher's own cap does not raise it: those caps are
+    /// ours, far below eMule's, and an average above 20 stops the publisher
+    /// offering the keyword to anybody for up to a week (Search.cpp:160-166).
     pub fn store_keyword_entries(
         &mut self,
         target: &KadId,
@@ -403,6 +482,7 @@ impl DhtStore {
                 .count()
         });
         let mut eviction_budget = MAX_KEYWORD_EVICTIONS_PER_PUBLISH;
+        let mut no_room = false;
 
         for entry in entries {
             // eMule `CIndexed::AddKeyword` rejects a keyword entry outright
@@ -559,6 +639,7 @@ impl DhtStore {
                     .saturating_add(entry_bytes)
                     > MAX_TOTAL_RETAINED_BYTES
                 {
+                    no_room = true;
                     continue;
                 }
                 bucket[pos].tags = tags;
@@ -617,6 +698,7 @@ impl DhtStore {
                     || self.total_retained_bytes.saturating_add(entry_bytes)
                         > MAX_TOTAL_RETAINED_BYTES
                 {
+                    no_room = true;
                     continue;
                 }
                 bucket.push(StoredEntry {
@@ -662,7 +744,19 @@ impl DhtStore {
             self.keyword_entries.remove(target);
         }
 
-        self.compute_load()
+        if no_room {
+            return 100;
+        }
+        // One file can have several entries here, one per publisher, where
+        // eMule merges them. It counts before adding, hence without the last.
+        let files: HashSet<KadId> = self
+            .keyword_entries
+            .get(target)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.id)
+            .collect();
+        index_load(files.len().saturating_sub(1), KEYWORD_LOAD_FILES)
     }
 
     /// Free keyword bytes by shedding the publisher currently holding the
@@ -774,6 +868,14 @@ impl DhtStore {
         Some(bytes)
     }
 
+    /// Index a source, and return the load to answer with, or `None` when it
+    /// was refused: eMule then sends nothing (KademliaUDPListener.cpp:
+    /// 1521-1544), and any answer would count as one more node holding it.
+    ///
+    /// A file with all the sources it may have loses its oldest to the new one
+    /// and answers 100 (`CIndexed::AddSources`, Indexed.cpp:579-587). Every
+    /// limit of the publishing address is checked before that, so an address
+    /// with its few entries here displaces nobody else's with more.
     pub fn store_source_entry(
         &mut self,
         target: &KadId,
@@ -781,16 +883,15 @@ impl DhtStore {
         mut tags: Vec<KadTag>,
         sender_ip: std::net::Ipv4Addr,
         sender_port: u16,
-    ) -> u8 {
+    ) -> Option<u8> {
         // eMule `Process_KADEMLIA2_PUBLISH_SOURCE_REQ` + `CIndexed::AddSources`
         // only index a source once it forms a usable record: it must carry a
         // `TAG_SOURCETYPE` (which sets eMule's `m_bSource`) and a non-zero TCP
         // port (`TAG_SOURCEPORT`, eMule's `m_uTCPPort`). Records missing either
         // are dropped by eMule, so storing them here would let us serve
         // unconnectable / malformed sources back to eMule peers. We reject the
-        // same cases (returning the current bucket load without indexing). The
-        // UDP port may still fall back to the packet's source port below,
-        // mirroring eMule initialising `m_uUDPPort = uUDPPort` before reading
+        // same cases. The UDP port may still fall back to the packet's source
+        // port below, mirroring eMule initialising `m_uUDPPort = uUDPPort` before reading
         // the optional `TAG_SOURCEUPORT`.
         let has_source_type = tags
             .iter()
@@ -799,44 +900,50 @@ impl DhtStore {
             matches!(&t.name, TagName::Id(TAG_SOURCEPORT)) && t.as_uint().is_some_and(|p| p > 0)
         });
         if !has_source_type || !has_tcp_port {
-            return self.compute_load();
+            return None;
         }
 
-        // `MAX_SOURCES_PER_IP` bounds one bucket, and the number of buckets is
-        // not bounded — an in-tolerance target is free to pick — so it is not a
-        // global per-publisher budget. Source records are never evicted and live
-        // for five hours, so without a share of the byte cap one address could
-        // take all of it and deny every keyword and notes publish too. Summed on
-        // demand for the same reason the notes share is.
-        let source_bytes_all: usize = self
-            .source_entries
-            .values()
-            .map(|bucket| retained_bytes(bucket))
-            .sum();
-        let source_count_all: usize = self.source_entries.values().map(Vec::len).sum();
-
+        // Source records are never evicted for another file's or type's sake and
+        // live for five hours, so without a share of the byte cap they could
+        // take all of it and deny every keyword and notes publish too, and
+        // without a share of that per address
+        // (`MAX_SOURCE_ENTRIES_PER_IP`) one publisher could deny the rest.
+        let usage = &mut self.source_usage;
         let bucket = self.source_entries.entry(*target).or_default();
         let now = chrono::Utc::now().timestamp();
 
         let len_before = bucket.len();
         let bytes_before = retained_bytes(bucket);
-        bucket.retain(|e| !e.is_expired(now));
+        bucket.retain(|e| {
+            let live = !e.is_expired(now);
+            if !live {
+                usage.remove(e);
+            }
+            live
+        });
         let removed = len_before - bucket.len();
         let pruned_bytes = bytes_before.saturating_sub(retained_bytes(bucket));
-        let source_bytes_now = source_bytes_all.saturating_sub(pruned_bytes);
-        let source_count_now = source_count_all.saturating_sub(removed);
         self.total_count = self.total_count.saturating_sub(removed);
         self.total_retained_bytes = self.total_retained_bytes.saturating_sub(pruned_bytes);
         let existing_pos = bucket.iter().position(|entry| entry.id == sender_id);
+        let held = bucket.len();
+        let full = existing_pos.is_none() && held >= MAX_ENTRIES_PER_KEY;
+        // The entry this one takes the place of: the same source's own, or the
+        // oldest of a full file. Either way the counts below stay as they are.
+        let outgoing_pos = existing_pos.or_else(|| {
+            if !full {
+                return None;
+            }
+            (0..bucket.len()).min_by_key(|&pos| bucket[pos].stored_at)
+        });
 
-        if existing_pos.is_none()
+        if outgoing_pos.is_none()
             && (self.total_count >= MAX_TOTAL_ENTRIES
-                || source_count_now >= MAX_SOURCE_TOTAL_ENTRIES
-                || bucket.len() >= MAX_ENTRIES_PER_KEY)
+                || usage.entries >= MAX_SOURCE_TOTAL_ENTRIES)
         {
             // Don't leave behind an empty `target -> Vec::new()` key for a
-            // brand-new target that got rejected outright by the global/
-            // per-key cap — see the matching comment in
+            // brand-new target that got rejected outright by the global
+            // caps — see the matching comment in
             // `store_keyword_entries` for why this otherwise allows
             // unbounded HashMap key growth that bypasses both caps (the
             // minimum-field gate above makes this path slightly more
@@ -845,7 +952,7 @@ impl DhtStore {
             if bucket.is_empty() {
                 self.source_entries.remove(target);
             }
-            return self.compute_load();
+            return None;
         }
 
         const MAX_SOURCES_PER_IP: usize = 3;
@@ -861,7 +968,7 @@ impl DhtStore {
             })
             .count();
         if ip_count >= MAX_SOURCES_PER_IP {
-            return self.compute_load();
+            return None;
         }
 
         // Always override source IP with the actual packet sender IP to prevent spoofing.
@@ -899,16 +1006,26 @@ impl DhtStore {
             if bucket.is_empty() {
                 self.source_entries.remove(target);
             }
-            return self.compute_load();
+            return None;
         };
-        let old_bytes = existing_pos
+        let old_bytes = outgoing_pos
             .map(|pos| bucket[pos].retained_bytes)
             .unwrap_or(0);
-        if retained_bytes(bucket)
-            .saturating_sub(old_bytes)
-            .saturating_add(entry_bytes)
-            > MAX_RETAINED_BYTES_PER_KEY
-            || source_bytes_now
+        // What this address holds besides the entry being replaced, which may
+        // have been charged to another one.
+        let (mut ip_entries, mut ip_bytes) = usage.held_by(sender_ip);
+        if outgoing_pos.is_some_and(|pos| bucket[pos].publisher_ip == Some(sender_ip)) {
+            ip_entries = ip_entries.saturating_sub(1);
+            ip_bytes = ip_bytes.saturating_sub(old_bytes);
+        }
+        if ip_entries >= MAX_SOURCE_ENTRIES_PER_IP
+            || ip_bytes.saturating_add(entry_bytes) > MAX_SOURCE_BYTES_PER_IP
+            || retained_bytes(bucket)
+                .saturating_sub(old_bytes)
+                .saturating_add(entry_bytes)
+                > MAX_RETAINED_BYTES_PER_KEY
+            || usage
+                .bytes
                 .saturating_sub(old_bytes)
                 .saturating_add(entry_bytes)
                 > MAX_SOURCE_RETAINED_BYTES
@@ -921,7 +1038,7 @@ impl DhtStore {
             if bucket.is_empty() {
                 self.source_entries.remove(target);
             }
-            return self.compute_load();
+            return None;
         }
         let stored = StoredEntry {
             id: sender_id,
@@ -929,21 +1046,27 @@ impl DhtStore {
             stored_at: now,
             ttl_secs: SOURCE_TTL_SECS,
             source_id: sender_id,
-            publisher_ip: None,
+            publisher_ip: Some(sender_ip),
             retained_bytes: entry_bytes,
         };
+        usage.add(&stored);
         if let Some(pos) = existing_pos {
+            usage.remove(&bucket[pos]);
             bucket[pos] = stored;
         } else {
+            if let Some(pos) = outgoing_pos {
+                usage.remove(&bucket.remove(pos));
+            } else {
+                self.total_count += 1;
+            }
             bucket.push(stored);
-            self.total_count += 1;
         }
         self.total_retained_bytes = self
             .total_retained_bytes
             .saturating_sub(old_bytes)
             .saturating_add(entry_bytes);
 
-        self.compute_load()
+        Some(index_load(held, MAX_ENTRIES_PER_KEY))
     }
 
     #[cfg(test)]
@@ -1006,7 +1129,21 @@ impl DhtStore {
         Self::search_page(self.source_entries.get(target), start, limit, predicate)
     }
 
-    pub fn store_notes_entry(&mut self, target: &KadId, sender_id: KadId, tags: Vec<KadTag>) -> u8 {
+    /// Index a note, and return the load to answer with, or `None` when it was
+    /// refused and goes unanswered (KademliaUDPListener.cpp:1736-1747).
+    ///
+    /// As in `CIndexed::AddNotes` (Indexed.cpp:630-677), an address has one
+    /// note on a file, its next one taking that one's place, and a full file
+    /// loses its oldest note to a new one and answers 100. The first keeps the
+    /// second from letting one address push out everybody else's.
+    /// `sender_ip` is `None` in tests only, as for keywords.
+    pub fn store_notes_entry(
+        &mut self,
+        target: &KadId,
+        sender_id: KadId,
+        tags: Vec<KadTag>,
+        sender_ip: Option<std::net::Ipv4Addr>,
+    ) -> Option<u8> {
         // Mirror `store_source_entry`'s minimum-field gate: a note with
         // neither a non-empty comment (TAG_DESCRIPTION) nor a non-zero
         // rating (TAG_FILERATING) carries nothing worth serving back to
@@ -1022,7 +1159,7 @@ impl DhtStore {
                 && matches!(&t.value, TagValue::Uint8(r) if *r > 0)
         });
         if !has_comment && !has_rating {
-            return self.compute_load();
+            return None;
         }
 
         // Notes get their own share of the store rather than competing for the
@@ -1032,9 +1169,9 @@ impl DhtStore {
         // search tolerance, so one peer can mint a fresh entry *and* a fresh
         // bucket per packet; the per-target `MAX_NOTES_PER_FILE` bounds neither.
         // Unlike keywords (`keyword_publisher_usage`) and sources
-        // (`MAX_SOURCES_PER_IP`), notes have no publisher accounting to charge,
-        // and a note entry carries no publisher tag to count one from. Until it
-        // does, this at least keeps the damage inside the notes budget: filling
+        // (`source_usage`), notes have no publisher accounting to charge
+        // across files. Until they
+        // do, this at least keeps the damage inside the notes budget: filling
         // it denies further notes, where filling the shared cap used to refuse
         // every new source record and start evicting honest keyword entries.
         //
@@ -1047,9 +1184,9 @@ impl DhtStore {
         // wrong dimension when the binding limit is bytes: a note may carry up
         // to `MAX_RETAINED_BYTES_PER_ENTRY`, so a few hundred fat notes reach
         // the shared byte cap while the count fence is still an order of
-        // magnitude away. Notes are never evicted and live for a day, so that
-        // refused every new source record and left keyword eviction with only
-        // keyword bytes to shed — the store-wide lockout this share prevents.
+        // magnitude away. Notes only ever make way for another on their own
+        // file and live for a day, so that refused every new source record and
+        // left keyword eviction with only keyword bytes to shed — the store-wide lockout this share prevents.
         let notes_bytes_all: usize = self
             .notes_entries
             .values()
@@ -1067,12 +1204,27 @@ impl DhtStore {
         let notes_bytes_now = notes_bytes_all.saturating_sub(pruned_bytes);
         self.total_count = self.total_count.saturating_sub(removed);
         self.total_retained_bytes = self.total_retained_bytes.saturating_sub(pruned_bytes);
-        let existing_pos = bucket.iter().position(|entry| entry.id == sender_id);
+        let existing_pos = bucket
+            .iter()
+            .position(|entry| entry.id == sender_id)
+            .or_else(|| {
+                bucket
+                    .iter()
+                    .position(|entry| sender_ip.is_some() && entry.publisher_ip == sender_ip)
+            });
+        let held = bucket.len();
+        let full = existing_pos.is_none() && held >= MAX_NOTES_PER_FILE;
+        // See `store_source_entry`.
+        let outgoing_pos = existing_pos.or_else(|| {
+            if !full {
+                return None;
+            }
+            (0..bucket.len()).min_by_key(|&pos| bucket[pos].stored_at)
+        });
 
-        if existing_pos.is_none()
+        if outgoing_pos.is_none()
             && (self.total_count >= MAX_TOTAL_ENTRIES
-                || notes_total.saturating_sub(removed) >= MAX_NOTES_TOTAL_ENTRIES
-                || bucket.len() >= MAX_NOTES_PER_FILE)
+                || notes_total.saturating_sub(removed) >= MAX_NOTES_TOTAL_ENTRIES)
         {
             // See the matching comment in `store_keyword_entries`/
             // `store_source_entry`: don't leave an empty bucket key behind
@@ -1080,16 +1232,16 @@ impl DhtStore {
             if bucket.is_empty() {
                 self.notes_entries.remove(target);
             }
-            return self.compute_load();
+            return None;
         }
 
         let Some((tags, entry_bytes)) = normalize_and_size_tags(tags) else {
             if bucket.is_empty() {
                 self.notes_entries.remove(target);
             }
-            return self.compute_load();
+            return None;
         };
-        let old_bytes = existing_pos
+        let old_bytes = outgoing_pos
             .map(|pos| bucket[pos].retained_bytes)
             .unwrap_or(0);
         if retained_bytes(bucket)
@@ -1109,7 +1261,7 @@ impl DhtStore {
             if bucket.is_empty() {
                 self.notes_entries.remove(target);
             }
-            return self.compute_load();
+            return None;
         }
         let stored = StoredEntry {
             id: sender_id,
@@ -1117,21 +1269,25 @@ impl DhtStore {
             stored_at: now,
             ttl_secs: NOTES_TTL_SECS,
             source_id: sender_id,
-            publisher_ip: None,
+            publisher_ip: sender_ip,
             retained_bytes: entry_bytes,
         };
         if let Some(pos) = existing_pos {
             bucket[pos] = stored;
         } else {
+            if let Some(pos) = outgoing_pos {
+                bucket.remove(pos);
+            } else {
+                self.total_count += 1;
+            }
             bucket.push(stored);
-            self.total_count += 1;
         }
         self.total_retained_bytes = self
             .total_retained_bytes
             .saturating_sub(old_bytes)
             .saturating_add(entry_bytes);
 
-        self.compute_load()
+        Some(index_load(held, MAX_NOTES_PER_FILE))
     }
 
     #[cfg(test)]
@@ -1166,6 +1322,7 @@ impl DhtStore {
             entries.retain(|e| !e.is_expired(now));
         }
         self.source_entries.retain(|_, v| !v.is_empty());
+        self.source_usage = SourceUsage::recount(&self.source_entries);
 
         for entries in self.notes_entries.values_mut() {
             entries.retain(|e| !e.is_expired(now));
@@ -1217,20 +1374,17 @@ impl DhtStore {
             );
         }
     }
+}
 
-    /// Returns a 0-100 load percentage suitable for the KADEMLIA2_PUBLISH_RES
-    /// `byLoad` field. K16: eMule 0.50a's `CIndexed::SendPublishResponse`
-    /// computes this as `(m_uTotalIndexLoad * 100) / m_uMaxIndexLoad`,
-    /// i.e. a straight percentage capped at 100 — which is what this does.
-    /// Peers that treat load ≥ 100 as "skip this node for now" work
-    /// correctly against us because we never emit values above 100 here;
-    /// our receive-side handlers also treat `load >= 100` as an
-    /// informational bucket-full signal (see PublishRes handling).
-    fn compute_load(&self) -> u8 {
-        let ratio = (self.total_count as f64 / MAX_TOTAL_ENTRIES as f64)
-            .max(self.total_retained_bytes as f64 / MAX_TOTAL_RETAINED_BYTES as f64);
-        (ratio * 100.0).min(100.0) as u8
+/// K16: the load eMule answers a publish with, for a keyword or file that held
+/// `held` entries before it and may hold `capacity`: 1 for the first, then a
+/// percentage (Indexed.cpp:456, 505, 548, 565, 596, 626, 643, 673). About that
+/// one keyword or file, never about how full the store is.
+fn index_load(held: usize, capacity: usize) -> u8 {
+    if held == 0 {
+        return 1;
     }
+    (held * 100 / capacity).min(100) as u8
 }
 
 #[cfg(test)]
@@ -1299,6 +1453,60 @@ mod keyword_store_tests {
         let mut target = [0u8; 16];
         target[..2].copy_from_slice(&index.to_le_bytes());
         KadId(target)
+    }
+
+    /// Above 20 on average, an eMule publisher drops the keyword for days, so
+    /// one at our own caps on a healthy store must stay well below.
+    #[test]
+    fn a_busy_keyword_on_a_healthy_store_never_reports_above_twenty() {
+        let mut store = DhtStore::new();
+        let target = KadId([0x11; 16]);
+        let publish = |store: &mut DhtStore, n: u8, batch: std::ops::Range<u16>| {
+            let batch = batch.map(entry).collect();
+            store.store_keyword_entries(&target, batch, &KadId([n; 16]), None)
+        };
+        let per_sender = MAX_KEYWORD_ENTRIES_PER_SENDER as u16;
+        let senders = (MAX_ENTRIES_PER_KEY / MAX_KEYWORD_ENTRIES_PER_SENDER) as u8;
+        assert_eq!(publish(&mut store, 0, 0..1), 1, "the first file");
+        for n in 0..senders {
+            let first = u16::from(n) * per_sender;
+            // Five past what one publisher may have here.
+            assert!(publish(&mut store, n, first..first + per_sender + 5) <= 20);
+        }
+        let first = u16::from(senders) * per_sender;
+        assert!(publish(&mut store, 0xF0, first..first + per_sender) <= 20);
+        assert_eq!(store.keyword_entries[&target].len(), MAX_ENTRIES_PER_KEY);
+        assert_eq!(publish(&mut store, 0xF1, 5000..5001), 1, "999 before the last, of 50,000");
+        assert_eq!(store.keyword_entries[&target].len(), MAX_ENTRIES_PER_KEY);
+    }
+
+    /// The load is the keyword's own: many publishers of one file are one
+    /// file, and what else the store holds does not count.
+    #[test]
+    fn a_keywords_load_counts_its_own_files() {
+        let mut store = DhtStore::new();
+        for key in 0..20 {
+            let batch = (0..MAX_KEYWORD_ENTRIES_PER_SENDER as u16).map(entry).collect();
+            store.store_keyword_entries(&numbered_target(key), batch, &KadId([key as u8; 16]), None);
+        }
+        let target = KadId([0x11; 16]);
+        for n in 0..100 {
+            let load = store.store_keyword_entries(&target, vec![entry(1)], &KadId([n; 16]), None);
+            assert_eq!(load, 1);
+        }
+        assert_eq!(index_load(1_000, KEYWORD_LOAD_FILES), 2);
+        assert_eq!(index_load(KEYWORD_LOAD_FILES, KEYWORD_LOAD_FILES), 100);
+    }
+
+    #[test]
+    fn a_keyword_the_whole_store_has_no_room_for_is_answered_as_full() {
+        let mut store = DhtStore::new();
+        // Full of records no keyword publish may evict.
+        store.total_count = MAX_TOTAL_ENTRIES;
+        let target = KadId([0x11; 16]);
+        let load = store.store_keyword_entries(&target, vec![entry(1)], &KadId([0x22; 16]), None);
+        assert_eq!(load, 100);
+        assert!(store.keyword_entries.is_empty());
     }
 
     /// Every other keyword cap is per key, so a publisher could spread its
@@ -2049,6 +2257,142 @@ mod source_store_tests {
         KadId([0x22; 16])
     }
 
+    fn source_tags() -> Vec<KadTag> {
+        vec![
+            id_tag(TAG_SOURCETYPE, TagValue::Uint8(1)),
+            id_tag(TAG_SOURCEPORT, TagValue::Uint16(4662)),
+        ]
+    }
+
+    fn numbered(index: usize) -> KadId {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        KadId(id)
+    }
+
+    /// The per-file cap leaves the number of files open, so one address
+    /// spreading over them is held by its total, and only that address is.
+    #[test]
+    fn one_address_cannot_fill_the_source_share_across_files() {
+        let mut store = DhtStore::new();
+        let (greedy, other) = (Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8));
+        for i in 0..MAX_SOURCE_ENTRIES_PER_IP + 10 {
+            store.store_source_entry(&numbered(i), sender(), source_tags(), greedy, 5000);
+        }
+        assert_eq!(store.source_usage.held_by(greedy).0, MAX_SOURCE_ENTRIES_PER_IP);
+        let refused = numbered(MAX_SOURCE_ENTRIES_PER_IP + 1);
+        assert!(!store.source_entries.contains_key(&refused), "no empty bucket is left");
+
+        store.store_source_entry(&numbered(0), sender(), source_tags(), greedy, 6000);
+        let refreshed = &store.search_sources(&numbered(0))[0];
+        assert!(
+            refreshed.tags.iter().any(|t| matches!(t.name, TagName::Id(TAG_SOURCEUPORT))
+                && t.as_uint() == Some(6000)),
+            "a refresh takes no new slot"
+        );
+        store.store_source_entry(&refused, sender(), source_tags(), other, 5000);
+        assert_eq!(store.search_sources(&refused).len(), 1);
+        assert_eq!(store.source_usage, SourceUsage::recount(&store.source_entries));
+    }
+
+    /// `count` sources of `target()`, each from an address of its own and one
+    /// second younger than the last.
+    fn fill_sources(store: &mut DhtStore, count: usize) {
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..count {
+            let ip = Ipv4Addr::from(0x5100_0000 + i as u32);
+            let load = store.store_source_entry(&target(), numbered(i), source_tags(), ip, 5000);
+            assert_eq!(load, Some(if i == 0 { 1 } else { (i * 100 / MAX_ENTRIES_PER_KEY) as u8 }));
+        }
+        for (i, entry) in store.source_entries.get_mut(&target()).unwrap().iter_mut().enumerate() {
+            entry.stored_at = now - (count - i) as i64;
+        }
+    }
+
+    #[test]
+    fn a_full_file_replaces_its_oldest_source_and_answers_full() {
+        let mut store = DhtStore::new();
+        fill_sources(&mut store, MAX_ENTRIES_PER_KEY);
+        // The first is refreshed, which leaves the second the oldest.
+        let first_ip = Ipv4Addr::from(0x5100_0000);
+        let refreshed = store.store_source_entry(&target(), numbered(0), source_tags(), first_ip, 5000);
+        assert_eq!(refreshed, Some(100), "eMule reports the file's own count, full or not");
+
+        let newcomer = Ipv4Addr::new(1, 2, 3, 4);
+        let load = store.store_source_entry(&target(), sender(), source_tags(), newcomer, 5000);
+        assert_eq!(load, Some(100));
+        let bucket = &store.source_entries[&target()];
+        assert_eq!(bucket.len(), MAX_ENTRIES_PER_KEY);
+        assert!(bucket.iter().any(|entry| entry.id == sender()));
+        assert!(bucket.iter().any(|entry| entry.id == numbered(0)));
+        assert!(bucket.iter().all(|entry| entry.id != numbered(1)));
+        assert_eq!(store.total_count, MAX_ENTRIES_PER_KEY);
+        assert_eq!(store.source_usage, SourceUsage::recount(&store.source_entries));
+        assert_eq!(store.source_usage.bytes, store.total_retained_bytes);
+    }
+
+    #[test]
+    fn one_address_cannot_flush_a_full_file() {
+        let mut store = DhtStore::new();
+        fill_sources(&mut store, MAX_ENTRIES_PER_KEY);
+        let greedy = Ipv4Addr::new(1, 2, 3, 4);
+        let answered = (0..50)
+            .filter(|i| {
+                store
+                    .store_source_entry(&target(), numbered(5000 + i), source_tags(), greedy, 5000)
+                    .is_some()
+            })
+            .count();
+        assert_eq!(answered, 3, "refused past its share, and unanswered");
+        let bucket = &store.source_entries[&target()];
+        assert_eq!(bucket.iter().filter(|e| e.publisher_ip != Some(greedy)).count(), bucket.len() - 3);
+    }
+
+    #[test]
+    fn a_source_publish_that_is_not_stored_is_not_answered() {
+        let mut store = DhtStore::new();
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        let no_type = vec![id_tag(TAG_SOURCEPORT, TagValue::Uint16(4662))];
+        assert_eq!(store.store_source_entry(&target(), sender(), no_type, ip, 5000), None);
+        store.total_count = MAX_TOTAL_ENTRIES;
+        assert_eq!(store.store_source_entry(&target(), sender(), source_tags(), ip, 5000), None);
+        assert!(store.source_entries.is_empty());
+    }
+
+    #[test]
+    fn source_usage_stays_exact_across_replace_and_expiry() {
+        let mut store = DhtStore::new();
+        let (first, second) = (Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8));
+        store.store_source_entry(&target(), sender(), source_tags(), first, 5000);
+        store.store_source_entry(&target(), numbered(1), source_tags(), first, 5000);
+        assert_eq!(store.source_usage.held_by(first).0, 2);
+
+        // The same source from a new address moves between the two.
+        let mut larger = source_tags();
+        larger.push(id_tag(TAG_FILESIZE, TagValue::Uint64(1000)));
+        store.store_source_entry(&target(), sender(), larger, second, 5000);
+        assert_eq!(store.source_usage.held_by(first).0, 1);
+        assert_eq!(store.source_usage.held_by(second).0, 1);
+        assert_eq!(store.source_usage, SourceUsage::recount(&store.source_entries));
+
+        // Lapsed entries leave on the next publish to their file...
+        for entry in store.source_entries.get_mut(&target()).unwrap() {
+            entry.stored_at = 0;
+        }
+        store.store_source_entry(&target(), numbered(2), source_tags(), second, 5000);
+        assert_eq!(store.source_usage.entries, 1);
+        assert_eq!(store.source_usage.held_by(first), (0, 0));
+        assert_eq!(store.source_usage, SourceUsage::recount(&store.source_entries));
+        assert_eq!(store.source_usage.bytes, store.total_retained_bytes);
+
+        // ...and otherwise with the sweep.
+        for entry in store.source_entries.get_mut(&target()).unwrap() {
+            entry.stored_at = 0;
+        }
+        store.cleanup_expired();
+        assert_eq!(store.source_usage, SourceUsage::default());
+    }
+
     #[test]
     fn rejects_source_publish_without_source_type() {
         let mut store = DhtStore::new();
@@ -2174,7 +2518,7 @@ mod notes_store_tests {
     fn rejects_empty_note_with_no_comment_or_rating() {
         let mut store = DhtStore::new();
         let tags = vec![id_tag(TAG_FILERATING, TagValue::Uint8(0))];
-        store.store_notes_entry(&target(), sender(), tags);
+        store.store_notes_entry(&target(), sender(), tags, None);
         assert!(
             store.search_notes(&target()).is_empty(),
             "a note with no comment and a zero rating must not be indexed"
@@ -2185,7 +2529,7 @@ mod notes_store_tests {
     fn rejects_note_with_empty_comment_string() {
         let mut store = DhtStore::new();
         let tags = vec![id_tag(TAG_DESCRIPTION, TagValue::String(String::new()))];
-        store.store_notes_entry(&target(), sender(), tags);
+        store.store_notes_entry(&target(), sender(), tags, None);
         assert!(
             store.search_notes(&target()).is_empty(),
             "an empty-string comment must not be treated as meaningful content"
@@ -2199,15 +2543,45 @@ mod notes_store_tests {
             TAG_DESCRIPTION,
             TagValue::String("great file".to_string()),
         )];
-        store.store_notes_entry(&target(), sender(), tags);
+        store.store_notes_entry(&target(), sender(), tags, None);
         assert_eq!(store.search_notes(&target()).len(), 1);
+    }
+
+    #[test]
+    fn an_address_has_one_note_a_file_and_a_full_file_drops_its_oldest() {
+        let mut store = DhtStore::new();
+        let rated = || vec![id_tag(TAG_FILERATING, TagValue::Uint8(5))];
+        let id = |n: usize| KadId([n as u8; 16]);
+        let ip = |n: usize| Some(std::net::Ipv4Addr::new(81, 2, 69, n as u8));
+        for n in 0..MAX_NOTES_PER_FILE {
+            let load = store.store_notes_entry(&target(), id(n), rated(), ip(n));
+            assert_eq!(load, Some(if n == 0 { 1 } else { (n * 100 / MAX_NOTES_PER_FILE) as u8 }));
+        }
+        let now = chrono::Utc::now().timestamp();
+        for (n, entry) in store.notes_entries.get_mut(&target()).unwrap().iter_mut().enumerate() {
+            entry.stored_at = now - (MAX_NOTES_PER_FILE - n) as i64;
+        }
+        assert_eq!(store.store_notes_entry(&target(), id(200), rated(), ip(200)), Some(100));
+        // The same address under fresh ids only replaces its own.
+        for n in 201..220 {
+            assert_eq!(store.store_notes_entry(&target(), id(n), rated(), ip(200)), Some(100));
+        }
+        let bucket = &store.notes_entries[&target()];
+        assert_eq!(bucket.len(), MAX_NOTES_PER_FILE);
+        assert!(bucket.iter().all(|entry| entry.id != id(0)), "the oldest went");
+        assert!(bucket.iter().any(|entry| entry.id == id(1)), "and no other");
+        assert!(bucket.iter().any(|entry| entry.id == id(219)));
+        assert_eq!(store.total_count, MAX_NOTES_PER_FILE);
+        assert_eq!(store.total_retained_bytes, retained_bytes(bucket));
+
+        assert_eq!(store.store_notes_entry(&target(), id(230), Vec::new(), ip(230)), None);
     }
 
     #[test]
     fn accepts_note_with_nonzero_rating() {
         let mut store = DhtStore::new();
         let tags = vec![id_tag(TAG_FILERATING, TagValue::Uint8(5))];
-        store.store_notes_entry(&target(), sender(), tags);
+        store.store_notes_entry(&target(), sender(), tags, None);
         assert_eq!(store.search_notes(&target()).len(), 1);
     }
 }

@@ -35,6 +35,7 @@ struct WebFile {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     root: Option<PathBuf>,
+    hosts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,6 +78,10 @@ pub struct Config {
     pub web_root: PathBuf,
     pub listen: SocketAddr,
     pub tls: Option<Tls>,
+    /// The names the web interface answers to, beside addresses and names
+    /// only a local network has. `None` learns them from sign-ins
+    /// (`auth::Auth::learn_hosts`).
+    pub hosts: Option<Vec<String>>,
     pub folders: Folders,
 }
 
@@ -145,6 +150,14 @@ fn resolve(
         (None, None) => None,
         _ => return Err("Give both a TLS certificate and its key, or neither".to_string()),
     };
+    let hosts = var("EMBERD_HOSTS")
+        .map(|v| {
+            let names = v.to_string_lossy().into_owned();
+            names.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_string).collect::<Vec<_>>()
+        })
+        .or(file.web.hosts)
+        .map(|names| names.iter().map(|name| parse_host(name)).collect::<Result<Vec<_>, _>>())
+        .transpose()?;
     let resource_dir = var_path("EMBERD_RESOURCE_DIR")
         .or(file.resource_dir)
         .unwrap_or_else(default_resource_dir);
@@ -165,6 +178,7 @@ fn resolve(
         web_root,
         listen,
         tls,
+        hosts,
         folders,
     };
     check_folders(&config)?;
@@ -179,6 +193,31 @@ fn parse_listen(text: &str) -> Result<SocketAddr, String> {
     }
     text.parse::<SocketAddr>()
         .map_err(|_| format!("\"{text}\" is not an address to listen on, such as 127.0.0.1:4711"))
+}
+
+/// The name in a `Host` header or a `web.hosts` entry, as names are compared:
+/// lower case, with no port, final dot or IPv6 brackets.
+pub(super) fn host_name(host: &str) -> String {
+    let host = host.trim();
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => match host.rsplit_once(':') {
+            // More than one colon is an IPv6 address without its brackets.
+            Some((name, _)) if !name.contains(':') => name,
+            _ => host,
+        },
+    };
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+/// A `web.hosts` entry: `ember.example.com`, its port allowed and ignored.
+pub(super) fn parse_host(text: &str) -> Result<String, String> {
+    let name = host_name(text);
+    let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+    if text.contains('/') || !(plain || name.parse::<IpAddr>().is_ok()) {
+        return Err(format!("\"{text}\" is not a host name for web.hosts, such as ember.example.com"));
+    }
+    Ok(name)
 }
 
 /// Beside the program, where a plain download unpacks everything, unless a
@@ -317,6 +356,31 @@ mod tests {
     fn a_bare_port_listens_on_this_computer() {
         assert_eq!(parse_listen("8080").unwrap(), SocketAddr::new(DEFAULT_LISTEN.ip(), 8080));
         assert!(parse_listen("somewhere").is_err());
+    }
+
+    #[test]
+    fn host_names_compare_without_port_case_or_brackets() {
+        assert_eq!(host_name("Ember.Example.com:8443"), "ember.example.com");
+        assert_eq!(host_name("ember.example.com."), "ember.example.com");
+        assert_eq!(host_name("[::1]:4711"), "::1");
+        assert_eq!(host_name("fe80::1"), "fe80::1");
+        assert_eq!(host_name("192.168.1.5:4711"), "192.168.1.5");
+    }
+
+    #[test]
+    fn the_hosts_come_from_the_file_or_the_environment() {
+        let hosts = |text: &str, env: &[(&str, &str)]| resolve(file(text), None, &with_env(env)).map(|c| c.hosts);
+        assert_eq!(hosts("", &[]), Ok(None), "learned, unless told");
+        assert_eq!(hosts("[web]\nhosts = []", &[]), Ok(Some(Vec::new())), "none but the local ones");
+        let named = "[web]\nhosts = [\"Ember.example.com:443\"]";
+        assert_eq!(hosts(named, &[]), Ok(Some(vec!["ember.example.com".to_string()])));
+        assert_eq!(
+            hosts(named, &[("EMBERD_HOSTS", "a.example, b.example")]),
+            Ok(Some(vec!["a.example".to_string(), "b.example".to_string()]))
+        );
+        for wrong in ["https://ember.example.com", "*.example.com", ""] {
+            assert!(hosts(&format!("[web]\nhosts = [\"{wrong}\"]"), &[]).is_err(), "{wrong:?}");
+        }
     }
 
     /// The file the tarball and the .deb install as /etc/emberd/emberd.toml: a

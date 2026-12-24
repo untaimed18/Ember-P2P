@@ -426,6 +426,32 @@ type (#172). These wait:
   could let the two clients talk. A conversation first (eMule Qt discussion
   #91 and the specification), not a commitment to implement it.
 
+## 10. Requested in Channels, planned for 1.10.0
+
+Asked for in Ember's own channel on December 23 and 24, 2026. The extension
+list first: it is the smaller of the two and touches no downloads.
+
+- **Extensions that are never shared.** One box in Settings, such as
+  `nfo|txt|url`, separated by `|` as asked. The indexer already leaves out
+  Ember's own files and other programs' unfinished ones by name
+  (`is_excluded_share_file_name`), and the watcher asks the same question, so
+  the list belongs there. To settle: files shared already must be withdrawn as
+  soon as their extension is added, and offered again when it is taken off,
+  with their own sharing choices intact; whether a finished download of a listed
+  type still shows in the Library as unshared; and that running downloads,
+  which upload their finished parts, are not affected. Never deletes a file.
+- **Separate folders for temporary and completed downloads**, as eMule has:
+  unfinished files on a fast drive, finished ones on a large one. Both are
+  fixed today, as `Temp` and `Downloads` inside the download folder.
+  `storage::part_folders` already keeps a download where it started when the
+  folder changes, which is most of what a move needs. To settle: finishing
+  across drives, which copies rather than renames, so a full disk or a crash
+  part-way must leave the download whole; free space checked on both drives;
+  approval of each folder; category folders, which are inside the download
+  folder; the eMule import and its undo; and `emberd`'s config and Docker
+  volumes. *When:* with a test period of its own, since a mistake here costs
+  downloads.
+
 ## Considered and dropped
 
 Taken off the plan, with why, so they are not added back without a new reason.

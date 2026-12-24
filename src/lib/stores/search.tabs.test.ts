@@ -15,12 +15,19 @@ vi.mock('$app/environment', () => ({ dev: false, browser: false }));
 const {
   MAX_SEARCH_TABS,
   appendSearchResults,
+  armSearchCompletionFallback,
+  clearSearchTimeoutForRequest,
   flushPendingSearchResults,
+  forgetSettledRequest,
   initSearchStore,
+  oneResultPerHash,
   openSearchTab,
   patchSearchTabByRequestId,
   patchSpamFlagByHash,
+  searchInvokeSettled,
   searchTabs,
+  searchTimeouts,
+  stripDisplayControls,
 } = await import('$lib/stores/search');
 
 function row(hash: string, size = 100, origin = 'KAD'): SearchResult {
@@ -160,6 +167,71 @@ describe('updates for a request no tab owns', () => {
   it('still notify for the tab that owns the request', () => {
     const { requestId } = openSearchTab('live', 'global');
     expect(notifications(() => appendSearchResults(requestId, [row('hit')]))).toBe(1);
+  });
+});
+
+describe('the completion fallback', () => {
+  const searching = (requestId: number) =>
+    get(searchTabs).find((t) => t.requestId === requestId)?.isSearching;
+
+  it('ends a search whose completion never arrived', () => {
+    const { requestId } = openSearchTab('dropped', 'kad');
+    searchInvokeSettled.add(requestId);
+    armSearchCompletionFallback(requestId, 'kad');
+    vi.advanceTimersByTime(5_000);
+    expect(searching(requestId)).toBe(false);
+    expect(searchTimeouts.has(requestId)).toBe(false);
+    expect(searchInvokeSettled.has(requestId)).toBe(false);
+  });
+
+  it('armed again for Search More, replaces the one the first run left', () => {
+    const { requestId } = finishedTab('continued', 1);
+    armSearchCompletionFallback(requestId, 'global');
+    vi.advanceTimersByTime(590_000);
+    // Search More keeps the request id.
+    patchSearchTabByRequestId(requestId, (t) => ({ ...t, isSearching: true }));
+    armSearchCompletionFallback(requestId, 'global');
+    vi.advanceTimersByTime(20_000);
+    expect(searching(requestId)).toBe(true);
+    clearSearchTimeoutForRequest(requestId);
+  });
+
+  it('keeps the settled flag while a timer is armed', () => {
+    searchInvokeSettled.add(7);
+    armSearchCompletionFallback(7, 'global');
+    forgetSettledRequest(7);
+    expect(searchInvokeSettled.has(7)).toBe(true);
+    clearSearchTimeoutForRequest(7);
+    forgetSettledRequest(7);
+    expect(searchInvokeSettled.has(7)).toBe(false);
+  });
+});
+
+describe('one result per hash', () => {
+  const variant = (hash: string, size: number) => ({ ...row(hash, size), size_variant: true });
+
+  it("gives a size variant's place to the file's own row, whichever is listed first", () => {
+    const own = row('aa', 700);
+    const fake = variant('aa', 9_999);
+    const other = row('bb');
+    expect(oneResultPerHash([fake, other, own])).toEqual([own, other]);
+    expect(oneResultPerHash([own, fake])).toEqual([own]);
+  });
+
+  it('keeps a variant picked without its file', () => {
+    const fake = variant('aa', 9_999);
+    expect(oneResultPerHash([fake, row('bb')])[0]).toBe(fake);
+  });
+
+  it('keeps every row still waiting on its hash', () => {
+    expect(oneResultPerHash([row(''), row('')])).toHaveLength(2);
+  });
+});
+
+describe('peer-supplied text', () => {
+  it('loses direction overrides and invisible characters, and nothing else', () => {
+    expect(stripDisplayControls('Art\u202Eist\u200B \u00e9\u4e2d')).toBe('Artist \u00e9\u4e2d');
+    expect(stripDisplayControls(undefined)).toBe('');
   });
 });
 

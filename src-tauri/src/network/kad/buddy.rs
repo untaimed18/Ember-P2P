@@ -7,6 +7,8 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info};
 
 use super::firewall::FirewallStatus;
+use super::protection::RefillBucket;
+use super::publish::kad_id_to_md4_bytes;
 use super::types::KadId;
 use crate::network::ed2k::tcp_obfuscation::{self, Rc4Reader, Rc4Writer};
 
@@ -22,7 +24,23 @@ const OP_EMULEINFO: u8 = 0x01;
 const OP_EMULEINFOANSWER: u8 = 0x02;
 
 const BUDDY_EVENT_CHANNEL_SIZE: usize = 32;
-const REASK_CALLBACK_BUDGET_PER_SESSION: u32 = 16;
+/// Callback budgets of one buddy link: a burst, and what refills it a second.
+///
+/// A link lasts for days, so budgets that only counted down left a firewalled
+/// client unreachable for the rest of it once a few dozen peers had called.
+/// These still hold a malicious buddy or requester to a few packets a minute.
+///
+/// Callbacks and reasks we relay to the client we serve: 32, then six a minute.
+const SERVING_CALLBACK_BURST: f64 = 32.0;
+const SERVING_CALLBACK_PER_SEC: f64 = 0.1;
+/// Callbacks our own buddy may have us answer: 64, then twelve a minute, so a
+/// buddy relaying at the rate above is never the one refused.
+const CALLBACK_BURST: f64 = 64.0;
+const CALLBACK_PER_SEC: f64 = 0.2;
+/// Reask callbacks, which carry no check token: 16, then six a minute. A
+/// queued peer reasks once in 29 minutes, so that serves over 170 of them.
+const REASK_CALLBACK_BURST: f64 = 16.0;
+const REASK_CALLBACK_PER_SEC: f64 = 0.1;
 const MAX_PENDING_BUDDY_HASHES: usize = 512;
 /// Only the firewalled side pings. eMule does so every 10 minutes
 /// (`SetLastBuddyPingPongTime`, `UpdownClient.h`), and answers a ping only
@@ -76,7 +94,8 @@ pub enum BuddyEvent {
     ReaskCallback {
         dest_ip: Ipv4Addr,
         dest_port: u16,
-        file_hash: [u8; 16],
+        /// The downloader's `OP_REASKFILEPING` payload.
+        reask: Vec<u8>,
     },
     Disconnected,
 }
@@ -191,7 +210,7 @@ pub struct BuddyManager {
 
     serving_buddy_for: Option<KadId>,
     serving_callback_check: Option<KadId>,
-    serving_callback_budget: u32,
+    serving_callback_budget: RefillBucket,
     serving_writer: Option<BuddyWriteQueue>,
     serving_reader_handle: Option<tokio::task::JoinHandle<()>>,
 
@@ -227,7 +246,7 @@ impl BuddyManager {
             buddy_pongs_promptly: false,
             serving_buddy_for: None,
             serving_callback_check: None,
-            serving_callback_budget: 0,
+            serving_callback_budget: serving_callback_bucket(),
             serving_writer: None,
             serving_reader_handle: None,
             pending_buddy_hashes,
@@ -567,7 +586,7 @@ impl BuddyManager {
 
         self.serving_buddy_for = Some(requester_id);
         self.serving_callback_check = Some(callback_check);
-        self.serving_callback_budget = 32;
+        self.serving_callback_budget = serving_callback_bucket();
         self.serving_writer = Some(BuddyWriteQueue::spawn(writer, Some(event_tx)));
         self.serving_reader_handle = Some(handle);
         info!("Now serving as buddy for {}", requester_id);
@@ -698,8 +717,9 @@ impl BuddyManager {
             );
             return false;
         }
-        if self.serving_callback_budget == 0 {
-            debug!("Rejecting CallbackReq relay: per-session budget exhausted");
+        // Charged only once the relay is queued, below.
+        if !self.serving_callback_budget.has(1.0, Instant::now()) {
+            debug!("Rejecting CallbackReq relay: callback budget exhausted");
             return false;
         }
 
@@ -711,7 +731,7 @@ impl BuddyManager {
         let pkt = build_emule_packet(OP_CALLBACK, &payload);
         match self.enqueue_serving(pkt) {
             Enqueue::Queued => {
-                self.serving_callback_budget -= 1;
+                self.serving_callback_budget.try_take(1.0, Instant::now());
                 true
             }
             Enqueue::Busy => {
@@ -725,43 +745,41 @@ impl BuddyManager {
         }
     }
 
-    /// Forward a buddy-relayed UDP reask callback to our own TCP buddy.
+    /// Pass a downloader's `OP_REASKCALLBACKUDP` on to the firewalled client we
+    /// serve, as `OP_REASKCALLBACKTCP`. `payload` is the datagram's, buddy id
+    /// first; `from_ip`:`from_port` is where the client is to answer.
     ///
-    /// This is the Low-ID-recipient half of the eMule buddy-relay-reask
-    /// flow (matches `CClientUDPSocket::ProcessPacket` case
-    /// `OP_REASKCALLBACKUDP` in the reference eMule client): another
-    /// peer's buddy just sent us an `OP_REASKCALLBACKUDP` over UDP
-    /// targeting our `buddy_id`, and we need to turn around and relay
-    /// it to our buddy as `OP_REASKCALLBACKTCP` so our buddy can send
-    /// the actual UDP reask to the original requester's destination.
-    ///
-    /// `sender_ip` / `sender_port` identify the upstream relay buddy
-    /// (i.e. the other Low-ID peer's buddy) and are placed at the
-    /// head of the forwarded payload so the receiving (our own) buddy
-    /// knows where to direct its outbound UDP reask. `trailing` is
-    /// the tail of the original `OP_REASKCALLBACKUDP` payload after
-    /// the 16-byte `buddy_id` header (typically a 16-byte file hash;
-    /// any extended tail is forwarded as-is).
-    ///
-    /// Returns `false` (and drops the buddy connection) when the writer
-    /// is gone. A full queue drops this reask without tearing the
-    /// session down — the peer will re-ask.
-    pub async fn forward_reask_callback(
-        &mut self,
-        sender_ip: Ipv4Addr,
-        sender_port: u16,
-        trailing: &[u8],
-    ) -> bool {
-        let mut payload = Vec::with_capacity(6 + trailing.len());
-        payload.extend_from_slice(&u32::from(sender_ip).to_le_bytes());
-        payload.extend_from_slice(&sender_port.to_le_bytes());
-        payload.extend_from_slice(trailing);
-        let pkt = build_emule_packet(OP_REASKCALLBACKTCP, &payload);
-        match self.enqueue_buddy(pkt) {
-            Enqueue::Queued | Enqueue::Busy => true,
+    /// Shares the budget and the writer queue of [`Self::send_callback_relay`],
+    /// so a flood of either kind costs the client no more than one would, and
+    /// a full queue drops the reask: the peer will ask again.
+    pub fn send_reask_relay(&mut self, from_ip: Ipv4Addr, from_port: u16, payload: &[u8]) -> bool {
+        let Some(check_id) = self.serving_callback_check else {
+            debug!("Ignoring OP_REASKCALLBACKUDP from {from_ip}: not serving as buddy");
+            return false;
+        };
+        // eMule wants a byte past the id, as an id alone asks nothing.
+        // `check_id` came in a KAD packet; see `build_reask_callback_udp` for
+        // why the two differ in byte order.
+        if payload.len() < 17 || payload[..16] != kad_id_to_md4_bytes(&check_id) || from_port == 0 {
+            debug!("Ignoring OP_REASKCALLBACKUDP from {from_ip}: not for the client we serve");
+            return false;
+        }
+        if !self.serving_callback_budget.has(1.0, Instant::now()) {
+            debug!("Dropping OP_REASKCALLBACKUDP from {from_ip}: callback budget exhausted");
+            return false;
+        }
+        let relayed = reask_callback_payload(from_ip, from_port, &payload[16..]);
+        match self.enqueue_serving(build_emule_packet(OP_REASKCALLBACKTCP, &relayed)) {
+            Enqueue::Queued => {
+                self.serving_callback_budget.try_take(1.0, Instant::now());
+                true
+            }
+            Enqueue::Busy => {
+                debug!("Dropping OP_REASKCALLBACKUDP from {from_ip}: serving writer is backed up");
+                false
+            }
             Enqueue::Dead => {
-                debug!("Failed to forward OP_REASKCALLBACKUDP: buddy writer is gone");
-                self.disconnect_buddy().await;
+                self.disconnect_serving();
                 false
             }
         }
@@ -818,7 +836,6 @@ impl BuddyManager {
         // stale token behind would let a later relay path validate against a
         // peer we are no longer serving.
         self.serving_callback_check = None;
-        self.serving_callback_budget = 0;
         info!("Stopped serving as buddy");
     }
 
@@ -829,6 +846,23 @@ impl BuddyManager {
     pub fn serving_for(&self) -> Option<&KadId> {
         self.serving_buddy_for.as_ref()
     }
+}
+
+/// `OP_REASKCALLBACKTCP` payload: where to answer, then the reask.
+///
+/// eMule pokes `sin_addr.s_addr` in as it stands (ClientUDPSocket.cpp:256), so
+/// the address goes out in network order. `OP_CALLBACK` carries KAD's
+/// host-order address instead and has it the other way round.
+fn reask_callback_payload(ip: Ipv4Addr, port: u16, reask: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(6 + reask.len());
+    payload.extend_from_slice(&ip.octets());
+    payload.extend_from_slice(&port.to_le_bytes());
+    payload.extend_from_slice(reask);
+    payload
+}
+
+fn serving_callback_bucket() -> RefillBucket {
+    RefillBucket::full(SERVING_CALLBACK_BURST, SERVING_CALLBACK_PER_SEC, Instant::now())
 }
 
 /// Outgoing buddy handshake: we send Hello, read HelloAnswer, then exchange EmuleInfo.
@@ -935,9 +969,9 @@ async fn run_buddy_reader(
     idle_timeout: std::time::Duration,
 ) {
     let mut reader = reader;
-    // K9: per-session OP_REASKCALLBACKTCP budget. A legit buddy using
-    // queue reasks for our downloads should need only a handful of these; a
-    // malicious buddy trying to reflect UDP traffic runs out quickly. Keep this
+    // K9: OP_REASKCALLBACKTCP budget. A legit buddy passing on the reasks of
+    // peers in our upload queue needs only a handful of these at once; a
+    // malicious one trying to reflect UDP traffic runs out quickly. Keep this
     // lower than the authenticated OP_CALLBACK budget because this eMule wire
     // opcode has no check token.
     //
@@ -946,8 +980,9 @@ async fn run_buddy_reader(
     // still buddy-provided. Keep a separate generous budget and apply the same
     // destination safety gate used for reask callbacks so a compromised buddy
     // cannot steer us at loopback/private/reserved hosts.
-    let mut callback_budget: u32 = 64;
-    let mut reask_callback_budget: u32 = REASK_CALLBACK_BUDGET_PER_SESSION;
+    let mut callback_budget = RefillBucket::full(CALLBACK_BURST, CALLBACK_PER_SEC, Instant::now());
+    let mut reask_callback_budget =
+        RefillBucket::full(REASK_CALLBACK_BURST, REASK_CALLBACK_PER_SEC, Instant::now());
     loop {
         let read_result =
             match tokio::time::timeout(idle_timeout, read_ed2k_packet(&mut reader)).await {
@@ -992,19 +1027,15 @@ async fn run_buddy_reader(
                                             dest_ip, dest_port
                                         );
                                         None
-                                    } else if callback_budget == 0 {
-                                        debug!(
-                                            "Rejecting OP_CALLBACK: per-session budget exhausted"
-                                        );
+                                    } else if !callback_budget.try_take(1.0, Instant::now()) {
+                                        debug!("Rejecting OP_CALLBACK: callback budget exhausted");
                                         None
                                     } else {
-                                        callback_budget -= 1;
                                         debug!(
-                                            "Received OP_CALLBACK: {}:{} file={} (budget remaining {})",
+                                            "Received OP_CALLBACK: {}:{} file={}",
                                             dest_ip,
                                             dest_port,
-                                            hex::encode(file_hash),
-                                            callback_budget
+                                            hex::encode(file_hash)
                                         );
                                         Some(BuddyEvent::Callback {
                                             file_hash,
@@ -1023,10 +1054,12 @@ async fn run_buddy_reader(
                         }
                     }
                     (OP_EMULEPROT, OP_REASKCALLBACKTCP) => {
-                        // OP_REASKCALLBACKTCP: [ip:4][port:2][file_hash:16] = 22 bytes.
+                        // OP_REASKCALLBACKTCP: [ip:4][port:2][file_hash:16]
+                        // and the reask's extended info, if any. See
+                        // `reask_callback_payload` for the byte order.
                         //
-                        // K9: this opcode tells us to direct a UDP reask at
-                        // `dest_ip:dest_port` on our buddy's behalf. Unlike
+                        // K9: this opcode has us answer a queued peer over UDP
+                        // at `dest_ip:dest_port` on our buddy's word. Unlike
                         // OP_CALLBACK it has no cryptographic check token
                         // in the wire format. A malicious buddy could use it
                         // to reflect UDP traffic at arbitrary hosts. Three
@@ -1039,32 +1072,28 @@ async fn run_buddy_reader(
                         //      `reask_callback_budget` so a flood of these
                         //      can't amplify our egress.
                         if payload.len() >= 22 {
-                            let ip_bytes = [payload[0], payload[1], payload[2], payload[3]];
-                            let dest_ip = Ipv4Addr::from(u32::from_le_bytes(ip_bytes));
+                            let dest_ip =
+                                Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
                             let dest_port = u16::from_le_bytes([payload[4], payload[5]]);
-                            let mut file_hash = [0u8; 16];
-                            file_hash.copy_from_slice(&payload[6..22]);
+                            let reask = payload[6..].to_vec();
                             if dest_port == 0 || crate::security::is_special_use_v4(dest_ip) {
                                 debug!(
                                     "Rejecting OP_REASKCALLBACKTCP: bad dest {}:{}",
                                     dest_ip, dest_port
                                 );
                                 None
-                            } else if reask_callback_budget == 0 {
-                                debug!(
-                                    "Rejecting OP_REASKCALLBACKTCP: per-session budget exhausted"
-                                );
+                            } else if !reask_callback_budget.try_take(1.0, Instant::now()) {
+                                debug!("Rejecting OP_REASKCALLBACKTCP: reask budget exhausted");
                                 None
                             } else {
-                                reask_callback_budget -= 1;
                                 debug!(
-                                    "Received OP_REASKCALLBACKTCP: {}:{} hash={} (budget remaining {})",
-                                    dest_ip, dest_port, hex::encode(file_hash), reask_callback_budget
+                                    "Received OP_REASKCALLBACKTCP: {}:{} hash={}",
+                                    dest_ip, dest_port, hex::encode(&reask[..16])
                                 );
                                 Some(BuddyEvent::ReaskCallback {
                                     dest_ip,
                                     dest_port,
-                                    file_hash,
+                                    reask,
                                 })
                             }
                         } else {
@@ -1386,6 +1415,111 @@ mod tests {
 
         mgr.note_buddy_pong();
         assert!(mgr.buddy_ping_due(now + Duration::from_secs(60)));
+    }
+
+    /// A buddy link outlives any fixed count of callbacks, so a spent budget
+    /// has to come back with time.
+    #[tokio::test]
+    async fn a_spent_serving_callback_budget_refills() {
+        let mut mgr = test_manager();
+        // Held open so the writer task keeps running.
+        let (_client, server) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let check = KadId([0x11; 16]);
+        assert!(mgr
+            .accept_buddy_connection(KadId([0x22; 16]), check, Box::new(reader), Box::new(writer))
+            .is_some());
+        let relay = |mgr: &mut BuddyManager| {
+            mgr.send_callback_relay(&check, Ipv4Addr::new(203, 0, 113, 1), 4662, [0xAB; 16])
+        };
+
+        assert!(mgr
+            .serving_callback_budget
+            .try_take(SERVING_CALLBACK_BURST, Instant::now()));
+        assert!(!relay(&mut mgr), "the burst is spent");
+
+        mgr.serving_callback_budget
+            .advance_for_test(Duration::from_secs(11));
+        assert!(relay(&mut mgr), "and one more is earned every ten seconds");
+        assert!(!relay(&mut mgr));
+        mgr.disconnect_serving();
+    }
+
+    /// The relay byte for byte as eMule has it (ClientUDPSocket.cpp:244-270),
+    /// from the downloader's datagram to the firewalled client's answer
+    /// address, and nothing for a reask that is not our client's.
+    #[tokio::test]
+    async fn a_reask_is_relayed_to_the_client_we_serve_and_read_back() {
+        let mut mgr = test_manager();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let check = KadId(std::array::from_fn(|i| i as u8));
+        // The same id as eMule's `ToByteArray` writes it.
+        let wire_id = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
+        let from = Ipv4Addr::new(81, 2, 69, 7);
+        let mut reask = vec![0xAB; 16];
+        reask.extend_from_slice(&[0, 0, 9, 0]);
+        let datagram = crate::network::ed2k::messages::build_reask_callback_udp(&wire_id, &reask);
+        assert_eq!(datagram[..2], [0xC5, 0x94]);
+        assert_eq!(datagram[2..18], wire_id);
+        assert_eq!(datagram[18..], reask);
+
+        assert!(!mgr.send_reask_relay(from, 4672, &datagram[2..]), "serving nobody");
+        assert!(mgr
+            .accept_buddy_connection(KadId([0x22; 16]), check, Box::new(reader), Box::new(writer))
+            .is_some());
+        let mut other = datagram[2..].to_vec();
+        other[0] ^= 1;
+        assert!(!mgr.send_reask_relay(from, 4672, &other), "another client's id");
+        assert!(!mgr.send_reask_relay(from, 4672, &datagram[2..18]), "an id alone");
+        assert!(mgr.send_reask_relay(from, 4672, &datagram[2..]));
+
+        let mut frame = vec![0u8; 5 + 1 + 6 + reask.len()];
+        client.read_exact(&mut frame).await.unwrap();
+        let mut expected = vec![0xC5, 27, 0, 0, 0, 0x9A, 81, 2, 69, 7, 0x40, 0x12];
+        expected.extend_from_slice(&reask);
+        assert_eq!(frame, expected);
+
+        let (mut buddy, ours) = tokio::io::duplex(4096);
+        let (event_tx, mut event_rx) = mpsc::channel(BUDDY_EVENT_CHANNEL_SIZE);
+        let handle = tokio::spawn(run_buddy_reader(
+            Box::new(ours),
+            event_tx,
+            Some(check),
+            Duration::from_secs(5),
+        ));
+        buddy.write_all(&frame).await.unwrap();
+        match event_rx.recv().await {
+            Some(BuddyEvent::ReaskCallback { dest_ip, dest_port, reask: got }) => {
+                assert_eq!((dest_ip, dest_port), (from, 4672));
+                assert_eq!(got, reask);
+            }
+            other => panic!("expected the relayed reask, got {other:?}"),
+        }
+        handle.abort();
+        mgr.disconnect_serving();
+    }
+
+    /// Reasks and callbacks draw on one budget, so neither adds to what a
+    /// flood can push at the client.
+    #[tokio::test]
+    async fn relayed_reasks_spend_the_serving_callback_budget() {
+        let mut mgr = test_manager();
+        let (_client, server) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let check = KadId([0x11; 16]);
+        assert!(mgr
+            .accept_buddy_connection(KadId([0x22; 16]), check, Box::new(reader), Box::new(writer))
+            .is_some());
+        let mut payload = vec![0x11; 16];
+        payload.extend_from_slice(&[0xAB; 16]);
+        assert!(mgr
+            .serving_callback_budget
+            .try_take(SERVING_CALLBACK_BURST - 1.0, Instant::now()));
+        assert!(mgr.send_reask_relay(Ipv4Addr::new(81, 2, 69, 7), 4672, &payload));
+        assert!(!mgr.send_reask_relay(Ipv4Addr::new(81, 2, 69, 7), 4672, &payload));
+        assert!(!mgr.send_callback_relay(&check, Ipv4Addr::new(81, 2, 69, 7), 4662, [0xAB; 16]));
+        mgr.disconnect_serving();
     }
 
     /// Serving as a buddy used to `.await` `OP_CALLBACK` on the network

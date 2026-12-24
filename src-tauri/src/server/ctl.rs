@@ -24,6 +24,8 @@ Usage:
   emberd ctl search [--type TYPE] [--method METHOD] [--limit N] WORDS...
                                        Search, and print what was found as
                                        ed2k:// links to add
+  emberd ctl allow-host NAME           Open the web interface by this public
+                                       name too, such as a reverse proxy's
 
 An ID is a download's id as `list` shows it, or the start of it, or the start
 of the file's eD2K hash. TYPE is audio, video, image, program, document,
@@ -53,6 +55,7 @@ enum Action {
     Stop(Vec<String>),
     Cancel(Vec<String>),
     Search { words: String, method: String, file_type: Option<String>, limit: usize },
+    AllowHost(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -133,6 +136,10 @@ fn parse(args: &[String]) -> Result<Ctl, String> {
             }
             Action::Search { words: rest.join(" "), method, file_type, limit }
         }
+        "allow-host" => match rest.as_slice() {
+            [name] => Action::AllowHost(name.clone()),
+            _ => return Err("allow-host needs one name, such as ember.example.com".into()),
+        },
         other => return Err(format!("unknown command \"{other}\"")),
     };
     Ok(Ctl { action, config, socket, json })
@@ -228,7 +235,12 @@ trait Ask {
     /// A command, as the web pages invoke it: its value, or the English of
     /// the coded error it was refused with.
     fn invoke(&self, command: &str, args: Value) -> Result<Value, String> {
-        let (status, body) = self.request("POST", &format!("/api/invoke/{command}"), &args)?;
+        self.post(&format!("/api/invoke/{command}"), &args)
+    }
+
+    /// What `path` answers a request to do something with, or its refusal.
+    fn post(&self, path: &str, args: &Value) -> Result<Value, String> {
+        let (status, body) = self.request("POST", path, args)?;
         let reply: Value = serde_json::from_slice(&body)
             .map_err(|_| format!("emberd answered {status} with something that is not JSON"))?;
         if let Some(error) = reply.get("error") {
@@ -373,7 +385,18 @@ fn execute(ctl: &Ctl, emberd: &impl Ask) -> Result<(), String> {
             |s| !matches!(s, "completed" | "completing"),
         ),
         Action::Search { words, method, file_type, limit } => search(emberd, words, method, file_type.as_deref(), *limit, ctl.json),
+        Action::AllowHost(name) => allow_host(emberd, name, ctl.json),
     }
+}
+
+fn allow_host(emberd: &impl Ask, name: &str, as_json: bool) -> Result<(), String> {
+    let allowed = emberd.post("/api/host", &json!({ "name": name }))?;
+    if as_json {
+        print_json(&json!({ "allowed": allowed }));
+    } else {
+        println!("The web interface answers to {}", allowed.as_str().unwrap_or(name));
+    }
+    Ok(())
 }
 
 fn print_json(value: &Value) {
@@ -871,6 +894,20 @@ mod tests {
         assert_eq!(cancels.len(), 1, "a finished download is left as it is: {cancels:?}");
         assert_eq!(cancels[0].0, "cancel_transfers_batch");
         assert_eq!(cancels[0].1, json!({ "transferIds": ["t1"] }));
+    }
+
+    #[test]
+    fn allowing_a_name_asks_for_that_name() {
+        let ctl = parse(&args(&["allow-host", "ember.example.com"])).unwrap();
+        assert_eq!(ctl.action, Action::AllowHost("ember.example.com".into()));
+        assert!(parse(&args(&["allow-host"])).is_err());
+        assert!(parse(&args(&["allow-host", "a.example", "b.example"])).is_err());
+        let fake = Fake {
+            asked: RefCell::new(Vec::new()),
+            answer: Box::new(|_, body| json!({ "ok": body["name"] })),
+        };
+        execute(&ctl, &fake).unwrap();
+        assert_eq!(fake.asked.borrow()[0], ("/api/host".to_string(), json!({ "name": "ember.example.com" })));
     }
 
     #[test]

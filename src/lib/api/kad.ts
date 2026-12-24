@@ -11,6 +11,12 @@ export async function getNetworkStats(): Promise<NetworkStats> {
   return invoke('get_network_stats');
 }
 
+/** The errors that stopped the network this session, for a page that was not
+ *  listening when `network-fatal-error` fired. Reading does not clear them. */
+export async function getNetworkFatalErrors(): Promise<string[]> {
+  return invoke('get_network_fatal_errors');
+}
+
 export async function banPeer(peerId: string): Promise<void> {
   return invoke('ban_peer', { peerId });
 }

@@ -4904,11 +4904,11 @@ fn ember_keyword_results_dedup_counts_distinct_publishers() {
     assert_eq!(b.file.complete_sources, 1);
 }
 
-/// The probe is a disk read awaited from the network task, so what it selects
-/// is the whole cost. Two properties: an already-probed file is never read
-/// again — the durable "found nothing" marker is pointless otherwise — and one
-/// tick cannot read more than [`MEDIA_PROBES_PER_TICK`] files however many are
-/// due.
+/// The probe reads the disk the transfers use, on the blocking pool, so what is
+/// selected for it is the whole cost. Two properties: an already-probed file is
+/// never read again — the durable "found nothing" marker is pointless otherwise
+/// — and one tick cannot start more than [`MEDIA_PROBES_PER_TICK`] reads however
+/// many files are due.
 #[test]
 fn a_media_probe_reads_each_file_once_and_only_a_slice_per_tick() {
     let due: Vec<([u8; 16], u64, String, [u8; 32], String)> = (0..20u8)

@@ -86,6 +86,48 @@ describe('friend unread badge', () => {
   });
 });
 
+describe('chats marked read in any window', () => {
+  const marked = (chats: unknown) => handlers.get('ember:chats-marked-read')?.({ payload: { chats } });
+
+  it('clears the messages it covered, without passing it on', () => {
+    chat({ id: 7, message: 'hi', timestamp: 1000 });
+    chat({ id: 8, message: 'yo', timestamp: 1001 });
+    chat({ id: 9, message: 'hey', timestamp: 1002 }, OTHER);
+    marked([{ user_hash: FRIEND, up_to: 8, left: 0 }]);
+
+    expect(get(unreadCounts).has(FRIEND)).toBe(false);
+    expect(get(unreadCounts).get(OTHER)).toBe(1);
+    expect(emitted).toEqual([]);
+  });
+
+  it('keeps the badge of a message newer than the read', () => {
+    chat({ id: 7, message: 'hi', timestamp: 1000 });
+    chat({ id: 8, message: 'after', timestamp: 1001 });
+    marked([{ user_hash: FRIEND, up_to: 7, left: 0 }]);
+    expect(get(unreadCounts).get(FRIEND)).toBe(1);
+
+    // Still known as unread by its id, so the read that covers it clears it.
+    marked([{ user_hash: FRIEND, up_to: 8, left: 0 }]);
+    expect(get(unreadCounts).has(FRIEND)).toBe(false);
+  });
+
+  it('counts what the backend left unread beside what came later', () => {
+    chat({ id: 7, message: 'fleeting', timestamp: 1000 });
+    chat({ id: 8, message: 'after', timestamp: 1001 });
+    marked([
+      { user_hash: FRIEND, up_to: 7, left: 1 },
+      { user_hash: 'not-a-hash', up_to: 7, left: 3 },
+    ]);
+    expect(get(unreadCounts)).toEqual(new Map([[FRIEND, 2]]));
+  });
+
+  it('clears everything when the read could not say how far it reached', () => {
+    chat({ id: 7, message: 'hi', timestamp: 1000 });
+    marked([{ user_hash: FRIEND, up_to: null, left: 0 }]);
+    expect(get(unreadCounts).has(FRIEND)).toBe(false);
+  });
+});
+
 describe('mark all as read', () => {
   it('clears what was read and keeps what is left, in both windows', async () => {
     chat({ id: 7, message: 'hi', timestamp: 1000 });

@@ -1448,6 +1448,7 @@ pub async fn offer_file_to_friend(
 
 #[ember_macros::command]
 pub async fn mark_messages_read(
+    app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     friend_hash: String,
 ) -> Result<Vec<ChatExpiryInfo>, String> {
@@ -1460,7 +1461,20 @@ pub async fn mark_messages_read(
     let marked_hash = friend_hash.clone();
     // Reading is what starts a received message's disappearing timer, so the
     // timers this started go back to the view that read them.
-    let started = tokio::task::spawn_blocking(move || db.mark_messages_read(&marked_hash))
+    let (started, up_to) = tokio::task::spawn_blocking(move || {
+        let started = db.mark_messages_read(&marked_hash)?;
+        // The newest row this covered. One stored since is still unread, and
+        // its badge must stand.
+        let up_to = db.get_chat_messages(&marked_hash, 8, None).ok().map(|rows| {
+            rows.iter()
+                .filter(|row| row.direction == "received" && !row.read)
+                .map(|row| row.id - 1)
+                .min()
+                .or_else(|| rows.first().map(|row| row.id))
+                .unwrap_or(0)
+        });
+        Ok::<_, anyhow::Error>((started, up_to))
+    })
         .await
         .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
         .map_err(|e| {
@@ -1470,6 +1484,11 @@ pub async fn mark_messages_read(
                 e,
             )
         })?;
+    // Every window and browser tab counts unread for itself.
+    let _ = app.emit(
+        "ember:chats-marked-read",
+        serde_json::json!({ "chats": [{ "user_hash": friend_hash, "up_to": up_to, "left": 0 }] }),
+    );
     let send_receipt = {
         let cfg = state.config.read().await;
         cfg.settings.read_receipts_with(&eh)
@@ -1481,6 +1500,29 @@ pub async fn mark_messages_read(
         .into_iter()
         .map(|(id, expires_at)| ChatExpiryInfo { id, expires_at })
         .collect())
+}
+
+/// Tell every window and browser tab that a friend's file offer was accepted
+/// or dismissed in one of them, or, with no `file_hash`, that all of that
+/// friend's offers went. Offers live only in the pages, each of which collects
+/// them from the same event, so there is nothing to change here.
+#[ember_macros::command]
+pub async fn dismiss_file_offer(
+    app: crate::host::AppHandle,
+    user_hash: String,
+    file_hash: Option<String>,
+) -> Result<(), String> {
+    let user_hash = user_hash.to_lowercase();
+    parse_user_hash(&user_hash)?;
+    let file_hash = file_hash.map(|hash| hash.to_lowercase());
+    if let Some(hash) = &file_hash {
+        parse_file_hash(hash)?;
+    }
+    let _ = app.emit(
+        "ember:file-offer-dismissed",
+        serde_json::json!({ "user_hash": user_hash, "file_hash": file_hash }),
+    );
+    Ok(())
 }
 
 /// Tell a friend we are (or have stopped) composing. Live only; ignored if
@@ -1529,10 +1571,15 @@ pub async fn get_unread_message_counts(
 /// is what it reports.
 #[ember_macros::command]
 pub async fn mark_all_chats_read(
+    app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
 ) -> Result<Vec<(String, i64, i64)>, String> {
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || db.mark_all_chats_read())
+    let (before, left) = tokio::task::spawn_blocking(move || {
+        let before = db.unread_message_counts()?;
+        let left = db.mark_all_chats_read()?;
+        Ok::<_, anyhow::Error>((before, left))
+    })
         .await
         .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
         .map_err(|e| {
@@ -1541,7 +1588,22 @@ pub async fn mark_all_chats_read(
                 "Failed to mark messages read",
                 e,
             )
+        })?;
+    // As `mark_messages_read` does, for every conversation that had any.
+    let chats: Vec<serde_json::Value> = before
+        .iter()
+        .map(|(hash, _, newest)| {
+            let (count, newest_left) = left
+                .iter()
+                .find(|(other, _, _)| other == hash)
+                .map_or((0, 0), |(_, count, newest)| (*count, *newest));
+            serde_json::json!({ "user_hash": hash, "up_to": (*newest).max(newest_left), "left": count })
         })
+        .collect();
+    if !chats.is_empty() {
+        let _ = app.emit("ember:chats-marked-read", serde_json::json!({ "chats": chats }));
+    }
+    Ok(left)
 }
 
 #[ember_macros::command]

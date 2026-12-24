@@ -801,15 +801,62 @@ fn staged_claim_is_an_upgrade(staged_epoch: u64, staged: &Version, running: &str
 /// treated exactly like bytes off the network: nothing is executed on the
 /// strength of having written it earlier.
 fn verified_installer_path(app: &AppHandle, claim: &HandoffClaim) -> Result<PathBuf> {
+    hold_verified_installer(app, claim).map(|held| held.path)
+}
+
+/// A staged installer that has been checked, and open since before it was, so
+/// that what was checked is what is at `path` for as long as this is kept.
+struct HeldInstaller {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+/// Open `path` so that nothing can write to it, replace it or move it, or the
+/// folders it is in, while it stays open. Windows only; elsewhere no staged
+/// installer is ever run.
+fn open_unchanging(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Readers only. Windows Installer opens a package that way itself.
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
+/// Have the next process this one starts keep `file` open too, for as long as
+/// it runs: `Command` lets a child inherit every handle marked for it.
+#[cfg(windows)]
+fn hand_to_child(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    // SAFETY: the handle is open for as long as `file` is borrowed.
+    if unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn hand_to_child(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// [`verified_installer_path`], keeping the file open and unchanging.
+fn hold_verified_installer(app: &AppHandle, claim: &HandoffClaim) -> Result<HeldInstaller> {
     let path = pending_dir(app)?.join(installer_name(&claim.version.to_string(), claim.kind));
-    let bytes = std::fs::read(&path).context("the staged installer is no longer present")?;
+    let mut file = open_unchanging(&path).context("the staged installer is gone or in use")?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).context("failed to read the staged installer")?;
     let actual = hex::encode(Sha256::digest(&bytes));
     if actual != claim.sha256 {
         bail!("the staged installer no longer matches its signed hash");
     }
     let config = embedded_updater_config()?;
     verify_minisign(&bytes, claim.signature.as_bytes(), &config.public_key)?;
-    Ok(path)
+    Ok(HeldInstaller { path, file })
 }
 
 fn load_rollback_state(path: &Path) -> Result<Option<RollbackState>> {
@@ -1181,7 +1228,7 @@ async fn secure_check(app: &AppHandle) -> Result<Option<(UpdateInfo, PendingUpda
     // proxy URL and with it any credentials the proxy carries.
     let final_proxy = system_proxy_for(&manifest_response.final_url)?;
     // Read here, where it can fail: the plugin's client builder cannot.
-    let local_ip = crate::net_bind::local_addr(0)?.ip();
+    let route = crate::net_bind::http_route()?;
     let builder = app.updater_builder();
     let builder = match pinned_target {
         Some(target) => builder.target(target),
@@ -1207,7 +1254,7 @@ async fn secure_check(app: &AppHandle) -> Result<Option<(UpdateInfo, PendingUpda
                 .redirect(RedirectPolicy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT);
-            let builder = if local_ip.is_unspecified() { builder } else { builder.local_address(local_ip) };
+            let builder = route.apply(builder);
             match &final_proxy {
                 Some(proxy) => builder.proxy(proxy.clone()),
                 None => builder.resolve_to_addrs(&final_host, &final_addresses),
@@ -2239,7 +2286,13 @@ pub async fn secure_updater_run_saved_installer(
     // the updater plugin's own install uses `ShellExecuteW` — so that change has
     // to come with a switch to `ShellExecuteW` here. The MSI branch is unaffected
     // either way: `msiexec` elevates through the Windows Installer service.
-    let installer = verified_installer_path(&app, &claim).map_err(|error| {
+    //
+    // That service is also why the file stays open from here on. It installs
+    // as administrator whatever is at the path once someone has answered the
+    // prompt, which can be minutes after this process is gone, so a program
+    // running as the user could have put its own package there meanwhile. The
+    // handle passes to `msiexec`, which keeps it for as long as it runs.
+    let installer = hold_verified_installer(&app, &claim).map_err(|error| {
         tracing::warn!("Refusing to run the staged installer: {error:#}");
         mark_session_running(&app);
         coded(
@@ -2254,12 +2307,14 @@ pub async fn secure_updater_run_saved_installer(
         // planted-binary hazard under the same local-write attacker this whole
         // path is being careful about.
         let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        std::process::Command::new(PathBuf::from(system_root).join(r"System32\msiexec.exe"))
-            .arg("/i")
-            .arg(&installer)
-            .spawn()
+        hand_to_child(&installer.file).and_then(|()| {
+            std::process::Command::new(PathBuf::from(system_root).join(r"System32\msiexec.exe"))
+                .arg("/i")
+                .arg(&installer.path)
+                .spawn()
+        })
     } else {
-        std::process::Command::new(&installer).spawn()
+        std::process::Command::new(&installer.path).spawn()
     };
 
     match spawned {
@@ -2326,6 +2381,37 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             socket.shutdown().await.unwrap();
         });
         Url::parse(&format!("http://{address}/fixture")).unwrap()
+    }
+
+    /// From its check until the installer is done with it, and after Ember has
+    /// gone, a staged package can be read and nothing else.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_installer_stays_as_it_was_checked_while_its_child_runs() {
+        let dir = std::env::temp_dir().join(format!("ember-held-installer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("Ember.msi");
+        std::fs::write(&path, b"checked").unwrap();
+        let unchanging = |when: &str| {
+            assert_eq!(std::fs::read(&path).unwrap(), b"checked", "{when}");
+            assert!(std::fs::write(&path, b"swapped").is_err(), "{when}: written");
+            assert!(std::fs::remove_file(&path).is_err(), "{when}: removed");
+            assert!(std::fs::rename(&dir, dir.with_extension("x")).is_err(), "{when}: folder moved");
+        };
+
+        let held = open_unchanging(&path).unwrap();
+        unchanging("while Ember holds it");
+        hand_to_child(&held).unwrap();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(held);
+        unchanging("while only the child does");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

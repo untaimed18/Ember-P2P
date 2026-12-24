@@ -24,6 +24,7 @@ import {
   parseArtifactPaths,
 } from "./harden-update-manifest.mjs";
 import {
+  actionUses,
   verifyEmberDhtVersion,
   verifyReleasePolicy,
   verifySecurityEpoch,
@@ -1108,6 +1109,66 @@ test("workflow policy rejects mutable action references", () => {
     );
   } finally {
     rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("an action is checked however its key is written", () => {
+  const sha = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+  const good = { action: "actions/checkout", ref: sha, comment: "v7.0.1" };
+  for (const line of [
+    `        uses: actions/checkout@${sha} # v7.0.1`,
+    `      - uses: actions/checkout@${sha} # v7.0.1`,
+    `      -   uses: actions/checkout@${sha}   # v7.0.1  `,
+  ]) {
+    assert.deepEqual(actionUses(line), { actions: [good], unread: [] }, line);
+  }
+  assert.equal(actionUses("      - uses: evil/action@main").actions[0].ref, "main");
+  assert.equal(actionUses(`uses: a/b/path@${sha} # v1`).actions[0].action, "a/b/path");
+  for (const text of [
+    `      - "uses": evil/action@main`,
+    `      - 'uses' : evil/action@main`,
+    `      - uses: "evil/action@main"`,
+    `      - { uses: evil/action@main }`,
+    `      - {name: x, uses: evil/action@main}`,
+    `      - {"uses": evil/action@main}`,
+    `      - uses:\n          evil/action@main`,
+    `      - uses: >-\n          evil/action@main`,
+    `      - uses : evil/action@main`,
+    `      - ? uses\n        : evil/action@main`,
+    `      - uses: docker://alpine:latest`,
+    `      - uses: ./.github/actions/local`,
+    `      - uses: *anchor`,
+  ]) {
+    assert.deepEqual(actionUses(text), { actions: [], unread: [1] }, text);
+  }
+  for (const text of [
+    "# uses: evil/action@main",
+    "      # an action uses: a tag",
+    "    # what `check-linux` uses, as a container: GitHub",
+    '      - run: |\n          echo "uses: evil/action@main"\n          uses: not a key',
+    "      - name: What this uses",
+    "      - reuses: something",
+  ]) {
+    assert.deepEqual(actionUses(text), { actions: [], unread: [] }, text);
+  }
+  // A script ends where its indentation does.
+  assert.equal(
+    actionUses("      - run: |\n          true\n      - uses: evil/action@main").actions.length,
+    1,
+  );
+});
+
+test("a mutable reference opening a step fails the workflow policy", () => {
+  for (const [step, expected] of [
+    ["      - uses: evil/action@main\n", /evil\/action is not pinned to a full lowercase commit SHA/],
+    ['      - "uses": evil/action@main\n', /release\.yml:\d+: write it as "uses: owner\/action@/],
+  ]) {
+    const fixture = tamperedWorkflow("    steps:\n", `    steps:\n${step}`);
+    try {
+      assert.throws(() => verifyWorkflow({ root: fixture }), expected);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
   }
 });
 

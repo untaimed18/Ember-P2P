@@ -148,8 +148,8 @@ pub(super) enum LibraryWork {
         request_id: [u8; 16],
         answer: LibraryAnswer,
     },
-    /// A file readied for a member's fetch.
-    Offer { offer: OutgoingXferOffer },
+    /// A file readied for a member's fetch, and the library folders it is in.
+    Offer { offer: OutgoingXferOffer, folders: Vec<String> },
     /// A file that could not be readied.
     Refuse {
         channel_id: [u8; 16],
@@ -183,8 +183,10 @@ pub(super) struct LibraryState {
     fetch_rates: HashMap<([u8; 16], [u8; 32]), VecDeque<Instant>>,
     /// Fetches being readied, by transfer id, with the member each is for.
     preparing: HashMap<[u8; 16], ([u8; 16], [u8; 32])>,
-    /// Transfers we are sending out of a library: the room, and the file.
-    serving: HashMap<[u8; 16], ([u8; 16], std::path::PathBuf)>,
+    /// Transfers we are sending out of a library: the room, and the library
+    /// folders the file is in, found when it was readied so that nothing here
+    /// has to resolve a path.
+    serving: HashMap<[u8; 16], ([u8; 16], Vec<String>)>,
     upkeep_at: Option<Instant>,
     work_tx: mpsc::UnboundedSender<LibraryWork>,
     work_rx: mpsc::UnboundedReceiver<LibraryWork>,
@@ -207,6 +209,20 @@ impl LibraryState {
             work_tx,
             work_rx,
         }
+    }
+
+    /// Transfers out of the room's library that `library`, as it now stands,
+    /// no longer serves.
+    fn no_longer_served(
+        &self,
+        channel_id: [u8; 16],
+        library: &crate::sharing::room_library::RoomLibrary,
+    ) -> Vec<[u8; 16]> {
+        self.serving
+            .iter()
+            .filter(|(_, (room, folders))| *room == channel_id && !library.serves_from(folders))
+            .map(|(xfer_id, _)| *xfer_id)
+            .collect()
     }
 
     /// Queue a fetch: the transfer id it will arrive under, and whether it is
@@ -640,16 +656,20 @@ async fn on_request(
                         .ok_or(FetchRefusal::Gone)?;
                     // Cached for the QUIC stream that serves it, as an offer
                     // the user makes is.
-                    let tree = ember::attach_stream::hash_for_serving(&path).map_err(|_| FetchRefusal::Failed)?;
+                    let (tree, stamp) =
+                        ember::xfer::read_stamped(&path, || ember::attach_stream::hash_for_serving(&path))
+                            .map_err(|_| FetchRefusal::Failed)?;
                     if tree.file_size != size {
                         return Err(FetchRefusal::Gone);
                     }
-                    Ok((path, name, tree.root_hash))
+                    // Last, so it is the library as it stands after the hash.
+                    let folders = crate::sharing::room_library::get(&room).folders_holding(&path);
+                    Ok((path, name, tree.root_hash, stamp, folders))
                 })
                 .await
                 .unwrap_or(Err(FetchRefusal::Failed));
                 let _ = work.send(match readied {
-                    Ok((path, name, root)) => LibraryWork::Offer {
+                    Ok((path, name, root, stamp, folders)) => LibraryWork::Offer {
                         offer: OutgoingXferOffer {
                             channel_id,
                             peer: sender,
@@ -658,7 +678,9 @@ async fn on_request(
                             name,
                             size,
                             root,
+                            stamp,
                         },
+                        folders,
                     },
                     Err(reason) => LibraryWork::Refuse { channel_id, peer: sender, xfer_id, reason },
                 });
@@ -789,14 +811,7 @@ pub(super) async fn library_changed(
     if library.open {
         state.room_library.note_announced(channel_id, sent, Instant::now());
     }
-    let stopped: Vec<[u8; 16]> = state
-        .room_library
-        .serving
-        .iter()
-        .filter(|(_, (room, path))| *room == channel_id && !library.serves(path))
-        .map(|(xfer_id, _)| *xfer_id)
-        .collect();
-    for xfer_id in stopped {
+    for xfer_id in state.room_library.no_longer_served(channel_id, &library) {
         state.room_library.serving.remove(&xfer_id);
         let Some(send) = state.xfer_send.remove(&xfer_id) else {
             continue;
@@ -1079,14 +1094,14 @@ async fn apply_work(
                 send_answer(socket, state, db, channel_id, peer, xfer_id, &LibraryAnswer::Refused(reason)).await;
             }
         }
-        LibraryWork::Offer { offer } => {
+        LibraryWork::Offer { offer, folders } => {
             let (channel_id, peer, xfer_id) = (offer.channel_id, offer.peer, offer.xfer_id);
             state.room_library.preparing.remove(&xfer_id);
             // Asked again now the file is ready: the library may have closed,
             // lost the file's folder, the member been banned, or we left,
             // while it was hashed.
             let room = cached_channel_view(state, db, channel_id).map(|view| view.row);
-            let still = crate::sharing::room_library::get(&hex::encode(channel_id)).serves(&offer.path)
+            let still = crate::sharing::room_library::get(&hex::encode(channel_id)).serves_from(&folders)
                 && room.is_some_and(|row| room_allows_library(state, db, &row, channel_id))
                 && channel_member_on_roster(state, db, channel_id, &peer);
             if !still {
@@ -1094,11 +1109,10 @@ async fn apply_work(
                 send_answer(socket, state, db, channel_id, peer, xfer_id, &gone).await;
                 return;
             }
-            let path = offer.path.clone();
             let (tx, _rx) = oneshot::channel();
             match start_xfer_offer(socket, state, db, app_handle, offer, tx).await {
                 Ok(()) => {
-                    state.room_library.serving.insert(xfer_id, (channel_id, path));
+                    state.room_library.serving.insert(xfer_id, (channel_id, folders));
                 }
                 Err(error) => {
                     let reason = if error.contains("channels_xfer_busy") {
@@ -1167,6 +1181,26 @@ mod tests {
 
     fn queued(library: &mut LibraryState, file: u8, now: Instant) -> [u8; 16] {
         library.queue(request(file), id(file), now).unwrap().0
+    }
+
+    /// A library that changed stops only what none of its folders holds any
+    /// more, and only in its own room; one that closed stops everything.
+    #[test]
+    fn a_changed_library_stops_only_what_it_no_longer_holds() {
+        let mut state = LibraryState::new();
+        let folders = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        state.serving.insert(id(1), (ROOM, folders(&["/a"])));
+        state.serving.insert(id(2), (ROOM, folders(&["/a", "/b"])));
+        state.serving.insert(id(3), (OTHER_ROOM, folders(&["/a"])));
+        let mut library =
+            crate::sharing::room_library::RoomLibrary { open: true, folders: folders(&["/a", "/b"]) };
+        assert!(state.no_longer_served(ROOM, &library).is_empty());
+        library.folders = folders(&["/b"]);
+        assert_eq!(state.no_longer_served(ROOM, &library), vec![id(1)]);
+        library.open = false;
+        let mut stopped = state.no_longer_served(ROOM, &library);
+        stopped.sort();
+        assert_eq!(stopped, vec![id(1), id(2)]);
     }
 
     #[test]

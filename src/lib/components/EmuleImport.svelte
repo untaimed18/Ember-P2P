@@ -6,10 +6,12 @@
   import { isServer } from '$lib/runtime';
   import { plural } from '$lib/plural';
   import { formatDateTime, formatSize } from '$lib/utils';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import ToggleSwitch from './ToggleSwitch.svelte';
   import {
     detectEmuleInstalls,
     discardEmuleImport,
+    forgetEmuleReturn,
     getEmuleImportReport,
     pendingEmuleImport,
     pickEmuleFolder,
@@ -22,7 +24,9 @@
     type EmuleInstall,
     type EmulePreview,
     type EmuleStageProgress,
+    type EmuleWaitingReturn,
   } from '$lib/api/emuleImport';
+  import { carryChoices, defaultChoices, type EmuleListChoices } from './emuleImportChoices';
 
   /**
    * One import UI for both places it is offered.
@@ -78,7 +82,11 @@
   let progress: EmuleStageProgress | null = $state(null);
   let staged = $state(false);
   let pending = $state(false);
-  let report: EmuleImportReport | null = $state(null);
+  let report = $state<EmuleImportReport | null>(null);
+  let waiting = $derived(report?.waiting ?? []);
+  let returning = $state(false);
+  let forgetOpen = $state(false);
+  let forgetting = $state<EmuleWaitingReturn | null>(null);
   let unlistenProgress: UnlistenFn | null = null;
 
   const importableFolder = (status: string) => status === 'ready' || status === 'drive_root';
@@ -153,6 +161,28 @@
     group?.querySelector<HTMLElement>(`[data-choice="${next ? 'import' : 'fresh'}"]`)?.focus();
   }
 
+  function showChoices(choices: EmuleListChoices) {
+    folderChoice = choices.folders;
+    folderFlat = choices.flat;
+    downloadChoice = choices.downloads;
+  }
+
+  /**
+   * Wizard: read the same eMule folder again, keeping every choice, and hand
+   * back the selection as it now stands. A preview can be staged only once, so
+   * staging again after a discard needs a new one. `onpreview` is not called:
+   * the steps it filled in are the user's by now.
+   */
+  export async function reread(): Promise<EmuleImportSelection | null> {
+    const before = preview;
+    if (!before) return null;
+    const result = await previewEmuleImport(before.source.id);
+    const choices = { folders: folderChoice, flat: folderFlat, downloads: downloadChoice };
+    showChoices(carryChoices(before, choices, result));
+    preview = result;
+    return currentSelection();
+  }
+
   async function load(install: EmuleInstall) {
     reading = true;
     error = '';
@@ -162,11 +192,9 @@
       // flagged by peers whenever both run. Kept through a re-read.
       if (preview?.source.id !== result.source.id) wantIdentity = false;
       preview = result;
-      // A whole drive is left for the user to tick, knowing what it means;
-      // ticking it also brings up the native confirmation when staging.
-      folderChoice = result.shared_folders.map((f) => f.status === 'ready');
-      folderFlat = result.shared_folders.map(() => false);
-      downloadChoice = result.downloads.map((d) => d.status === 'ready');
+      // Ticking a whole drive also brings up the native confirmation when
+      // staging.
+      showChoices(defaultChoices(result));
       wantIpfilter = result.ipfilter;
       importChosen = mode === 'wizard' && !declined;
       onpreview?.(result);
@@ -239,6 +267,7 @@
       pending = true;
       // Its downloads have moved, so this preview cannot be staged again.
       preview = null;
+      await loadReport();
     } catch (e) {
       error = translateError(e, m.emule_import_stage_failed());
     } finally {
@@ -255,6 +284,41 @@
       staged = false;
     } catch (e) {
       error = translateError(e);
+    }
+    await loadReport();
+  }
+
+  async function loadReport() {
+    report = await getEmuleImportReport(false).catch(() => report);
+  }
+
+  /** Discarding tries the waiting downloads again. Only with nothing staged:
+   *  it would cancel that import. */
+  async function retryReturns() {
+    if (returning || staging) return;
+    returning = true;
+    try {
+      pending = await pendingEmuleImport();
+      if (!pending) await discard();
+    } catch (e) {
+      error = translateError(e);
+    } finally {
+      returning = false;
+    }
+  }
+
+  async function forgetReturn() {
+    const download = forgetting;
+    if (!download || returning || staging) return;
+    returning = true;
+    error = '';
+    try {
+      await forgetEmuleReturn(download.id);
+    } catch (e) {
+      error = translateError(e);
+    } finally {
+      await loadReport();
+      returning = false;
     }
   }
 
@@ -344,6 +408,18 @@
   });
 </script>
 
+<ConfirmDialog
+  bind:open={forgetOpen}
+  title={m.emule_import_return_forget_title()}
+  message={m.emule_import_return_forget_message({
+    name: forgetting?.file_name ?? '',
+    file: forgetting?.staged_file ?? '',
+  })}
+  confirmLabel={m.emule_import_return_forget()}
+  danger={true}
+  onconfirm={forgetReturn}
+/>
+
 <div class="emule-import" class:settings={mode === 'settings'}>
   {#if mode === 'settings' && pending}
     <div class="notice" role="status">
@@ -353,6 +429,38 @@
         <button type="button" class="action-btn primary" onclick={() => onrestart?.()}>{m.settings_restart_now()}</button>
         <button type="button" class="action-btn danger" onclick={discard}>{m.emule_import_discard()}</button>
       </div>
+    </div>
+  {/if}
+  {#if mode === 'settings' && waiting.length > 0}
+    <div class="notice" role="status">
+      <span class="notice-title">{m.emule_import_downloads_title()}</span>
+      <span class="hint">{m.emule_import_returns_waiting()}</span>
+      <ul class="item-list">
+        {#each waiting as download (download.id)}
+          <li class="report-row">
+            <span class="item-name">{download.file_name}</span>
+            <span class="item-meta mono">{download.staged_in} → {download.returns_to}</span>
+            {#if !pending}
+              <button
+                type="button"
+                class="action-btn"
+                aria-label={m.emule_import_return_forget_aria({ name: download.file_name })}
+                disabled={returning || staging}
+                onclick={() => { forgetting = download; forgetOpen = true; }}
+              >
+                {m.emule_import_return_forget()}
+              </button>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+      {#if !pending}
+        <div class="action-row">
+          <button type="button" class="action-btn" onclick={retryReturns} disabled={returning || staging}>
+            {m.emule_import_check_again()}
+          </button>
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -807,7 +915,7 @@
     {/if}
   {/if}
 
-  {#if mode === 'settings' && report}
+  {#if mode === 'settings' && report && report.items.length > 0}
     <div class="group">
       <h4 class="subsection-title">
         {m.emule_import_report_heading({ when: formatDateTime(report.applied_at) })}

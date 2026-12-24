@@ -30,9 +30,10 @@ pub(super) fn antileech_set_patterns(
         let pattern = pattern.trim();
         pattern.is_empty() || pattern.starts_with('#')
     });
-    let enabled = state.antileech.read().enabled();
+    // What the user chose, not whether the list being replaced could run.
+    let requested = state.antileech.read().requested();
     let (replacement, errors) =
-        crate::security::antileech::AntiLeechFilter::from_patterns(patterns, enabled);
+        crate::security::antileech::AntiLeechFilter::from_patterns(patterns, requested);
     if !explicitly_empty && replacement.pattern_count() == 0 {
         return Err(
             "Every anti-leech pattern was invalid; the current filter was preserved".into(),
@@ -59,8 +60,8 @@ pub(super) fn antileech_set_enabled(state: &NetworkState, enabled: bool) -> Resu
 pub(super) fn antileech_reset_defaults(
     state: &NetworkState,
 ) -> Result<crate::types::AntiLeechSnapshot, String> {
-    let was_enabled = state.antileech.read().enabled();
-    let defaults = crate::security::antileech::AntiLeechFilter::with_defaults(was_enabled);
+    let requested = state.antileech.read().requested();
+    let defaults = crate::security::antileech::AntiLeechFilter::with_defaults(requested);
     {
         let mut f = state.antileech.write();
         *f = defaults;
@@ -150,7 +151,7 @@ pub(super) fn apply_network_settings(
         let mut load_ready = true;
         if new_settings.ip_filter_enabled && !state.ip_filter.has_loaded_ranges() {
             let default_path = state.data_dir.join("ipfilter.dat");
-            if default_path.exists() {
+            if !ipfilter_dat_is_absent(&default_path) {
                 // Realistic lists take 150ms–2s; parse on the blocking pool.
                 needs_ipfilter_load = true;
                 load_ready = false;

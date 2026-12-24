@@ -34,6 +34,9 @@ export function browseFolderOptions(files: readonly { folder?: string }[]): Brow
     for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
       const order = compareFileNames(pa[i], pb[i]);
       if (order !== 0) return order;
+      // Names that differ only in case or accents compare equal, and are still
+      // two folders: without an order between them their insides would mix.
+      if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
     }
     return pa.length - pb.length;
   });

@@ -979,6 +979,17 @@ impl PartTracker {
         self.all_complete() && self.in_progress_part_count() == 0
     }
 
+    /// Whether a peer holding `parts` has none we still miss, for eMule's
+    /// `DS_NONEEDEDPARTS`. `false` when that cannot be told: an empty map is a
+    /// complete source, one shorter than the file is not about it, and a file
+    /// with nothing missing may yet fail verification.
+    pub fn needs_none_of(&self, parts: &[bool]) -> bool {
+        !parts.is_empty()
+            && parts.len() >= self.part_count
+            && !self.all_complete()
+            && !(0..self.part_count).any(|i| parts[i] && !self.is_part_complete(i))
+    }
+
     pub fn completed_count(&self) -> usize {
         (0..self.part_count)
             .filter(|&i| self.is_part_complete(i))
@@ -1663,7 +1674,10 @@ impl PartTracker {
             }
             merged.push((s, e));
         }
-        self.gaps = merged;
+        // Down to the cap in one pass, before the verified bits are read: left
+        // to the first write, `fill_range` merged one gap per pass over the
+        // whole list, under the tracker lock every source waits on.
+        self.gaps = coalesce_gaps(merged, MAX_GAP_ENTRIES);
 
         // Restore Ember-private per-part verified bitmap. Any bit that
         // refers to a part that is currently incomplete is dropped — a part
@@ -1680,7 +1694,20 @@ impl PartTracker {
         // `is_range_safe_to_serve`. After restore, `load` also drops
         // verified/complete state for parts that extend past the on-disk
         // `.part` length so a truncated file cannot be served as verified.
-        if let Some(bytes) = verified_bitmap_bytes {
+        //
+        // The bits say each part matched its hash, so they mean nothing
+        // without a hashset that comes to this file's hash: Ember only ever
+        // sets one against such a set. Dropped, the parts are hashed again
+        // once a hashset is there.
+        let vouched_for = verified_bitmap_bytes.is_some()
+            && super::transfer::verify_hashset(&self.file_hash, &self.part_hashes, self.file_size);
+        if verified_bitmap_bytes.is_some() && !vouched_for {
+            tracing::debug!(
+                "part.met marks parts verified without a hashset for {}; dropping the marks",
+                hex::encode(self.file_hash)
+            );
+        }
+        if let Some(bytes) = verified_bitmap_bytes.filter(|_| vouched_for) {
             self.part_verified = vec![false; self.part_count];
             for i in 0..self.part_count {
                 let byte = bytes.get(i / 8).copied().unwrap_or(0);
@@ -2071,6 +2098,87 @@ pub struct PartMetSummary {
     pub paused: bool,
 }
 
+/// Reduce sorted, disjoint `gaps` to at most `max` by re-opening the shortest
+/// filled runs between them, all in one pass: the cheapest bytes to fetch
+/// again, as [`PartTracker::fill_range`] picks them one at a time.
+fn coalesce_gaps(gaps: Vec<(u64, u64)>, max: usize) -> Vec<(u64, u64)> {
+    let max = max.max(1);
+    if gaps.len() <= max {
+        return gaps;
+    }
+    let to_merge = gaps.len() - max;
+    let run_before = |i: usize| gaps[i].0.saturating_sub(gaps[i - 1].1);
+    let mut runs: Vec<u64> = (1..gaps.len()).map(run_before).collect();
+    // `to_merge` is from 1 to `gaps.len() - 1`, the number of runs.
+    let longest_merged = *runs.select_nth_unstable(to_merge - 1).1;
+    let shorter = runs.iter().filter(|&&run| run < longest_merged).count();
+    let mut ties = to_merge.saturating_sub(shorter);
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(max);
+    for (i, &(start, end)) in gaps.iter().enumerate() {
+        let run = if i == 0 { u64::MAX } else { run_before(i) };
+        let merge = run < longest_merged || (run == longest_merged && ties > 0);
+        if merge && run == longest_merged {
+            ties -= 1;
+        }
+        if !merge {
+            out.push((start, end));
+        } else if let Some(last) = out.last_mut() {
+            last.1 = last.1.max(end);
+        }
+    }
+    out
+}
+
+/// `data`, an eMule-format `.part.met` from outside Ember, without the marks
+/// only Ember may set: which parts it has checked. `None` when it has none.
+/// Everything else is kept as it is, the tag that says how gap ends are to be
+/// read included.
+pub fn without_verified_marks(data: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    let version = *data.first().ok_or_else(|| anyhow::anyhow!("empty part.met"))?;
+    if !(version == PARTFILE_VERSION || version == PARTFILE_VERSION_LARGEFILE) {
+        return Ok(None);
+    }
+    let (hash_at, has_hashset) = part_met_hash_layout(data, version)?;
+    let mut cursor = Cursor::new(data);
+    cursor.set_position(hash_at + 16);
+    let part_hash_count = if has_hashset {
+        cursor.read_u16::<LittleEndian>()? as u64
+    } else {
+        0
+    };
+    let count_at = cursor.position() + part_hash_count * 16;
+    if count_at > data.len() as u64 {
+        anyhow::bail!("truncated part hashes in part.met");
+    }
+    cursor.set_position(count_at);
+    let tag_count = cursor.read_u32::<LittleEndian>()?;
+    let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
+    for _ in 0..tag_count {
+        let start = cursor.position() as usize;
+        if start >= data.len() {
+            break;
+        }
+        // The loader reads no further than a tag it cannot, either.
+        let Ok(tag) = read_emule_tag(&mut cursor, version == PARTFILE_VERSION_LARGEFILE) else {
+            break;
+        };
+        if matches!(tag, MetTag::VerifiedBitmap(_)) {
+            marks.push(start..cursor.position() as usize);
+        }
+    }
+    if marks.is_empty() {
+        return Ok(None);
+    }
+    let mut out = data.to_vec();
+    let left = tag_count.saturating_sub(marks.len() as u32);
+    let count_at = count_at as usize;
+    out[count_at..count_at + 4].copy_from_slice(&left.to_le_bytes());
+    for mark in marks.into_iter().rev() {
+        out.drain(mark);
+    }
+    Ok(Some(out))
+}
+
 /// Read the header and identity tags of an eMule-format `.part.met`.
 pub fn summarize_part_met(data: &[u8]) -> anyhow::Result<PartMetSummary> {
     let version = *data.first().ok_or_else(|| anyhow::anyhow!("empty part.met"))?;
@@ -2339,6 +2447,22 @@ fn write_gap_tag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a UDP answer's part map says about a peer we wait for.
+    #[test]
+    fn a_peer_is_not_needed_only_when_it_lacks_every_missing_part() {
+        let mut tracker = PartTracker::new(PARTSIZE * 3, Path::new("needed.part"));
+        tracker.mark_complete(0);
+        assert!(tracker.needs_none_of(&[true, false, false]));
+        assert!(tracker.needs_none_of(&[true, false, false, true]), "the phantom last part");
+        assert!(tracker.needs_none_of(&[false, false, false]));
+        assert!(!tracker.needs_none_of(&[true, true, false]));
+        assert!(!tracker.needs_none_of(&[]), "a complete source");
+        assert!(!tracker.needs_none_of(&[true, false]), "not this file's map");
+        tracker.mark_complete(1);
+        tracker.mark_complete(2);
+        assert!(!tracker.needs_none_of(&[true, true, true]), "a part may still fail its hash");
+    }
 
     /// Every path that withdraws a verified bit has to advance the global
     /// epoch, because a partial-file upload session may be serving that part
@@ -2853,7 +2977,9 @@ mod tests {
         let part_path = temp_part_path("verified-roundtrip");
         let file_size = PARTSIZE * 3 + 123; // 4 parts: 3 full + a short tail
         let mut tracker = PartTracker::new(file_size, &part_path);
-        tracker.set_file_hash([0x11; 16]);
+        let (file_hash, part_hashes) = unique_test_hashset(file_size);
+        tracker.set_file_hash(file_hash);
+        tracker.set_part_hashes(part_hashes);
         tracker.set_file_name("seed.bin");
 
         // Part 0: complete + verified. Part 1: complete but NOT verified.
@@ -2905,6 +3031,101 @@ mod tests {
         hash
     }
 
+    /// A file hash no other test uses, and one MD4 per part that comes to it,
+    /// for a `file_size` of two parts or more.
+    fn unique_test_hashset(file_size: u64) -> ([u8; 16], Vec<[u8; 16]>) {
+        use digest::Digest;
+        let parts: Vec<[u8; 16]> =
+            (0..file_size.div_ceil(PARTSIZE)).map(|_| unique_test_hash()).collect();
+        let stored = super::super::hash::ed2k_known_met_hashset(&parts, file_size);
+        let file_hash = md4::Md4::digest(stored.concat()).into();
+        (file_hash, parts)
+    }
+
+    /// Verified bits are Ember's word that a part matched its hash. A sidecar
+    /// with no hashset, or one that does not come to the file's hash, has
+    /// nothing to give that word on.
+    #[test]
+    fn verified_bits_need_a_hashset_that_comes_to_the_file_hash() {
+        let file_size = PARTSIZE * 3;
+        let (file_hash, part_hashes) = unique_test_hashset(file_size);
+        let mut forged = part_hashes.clone();
+        forged[2] = [0x66; 16];
+        for (label, hashes, kept) in [
+            ("bits-genuine", part_hashes, true),
+            ("bits-forged", forged, false),
+            ("bits-none", Vec::new(), false),
+        ] {
+            let part_path = temp_part_path(label);
+            let mut tracker = PartTracker::new(file_size, &part_path);
+            tracker.set_file_hash(file_hash);
+            tracker.set_part_hashes(hashes);
+            tracker.fill_range(0, PARTSIZE);
+            tracker.set_part_verified(0);
+            tracker.save();
+
+            let reloaded = PartTracker::new_with_identity(file_size, &part_path, file_hash);
+            assert!(reloaded.is_part_complete(0), "{label}: the bytes stay");
+            assert_eq!(reloaded.is_part_verified(0), kept, "{label}");
+            let _ = std::fs::remove_file(part_path.with_extension("part.met"));
+        }
+    }
+
+    #[test]
+    fn an_imported_part_met_loses_its_verified_marks_and_nothing_else() {
+        let (part_path, tracker) = saved_two_verified_parts("strip-marks");
+        let met_path = part_path.with_extension("part.met");
+        let marked = std::fs::read(&met_path).unwrap();
+        let stripped = without_verified_marks(&marked).unwrap().expect("it has marks");
+        assert!(stripped.len() < marked.len());
+        assert!(without_verified_marks(&stripped).unwrap().is_none());
+
+        std::fs::write(&met_path, &stripped).unwrap();
+        let reloaded = PartTracker::new(tracker.file_size, &part_path);
+        assert_eq!(reloaded.verified_parts(), vec![false; 3]);
+        assert_eq!(reloaded.gap_list(), tracker.gap_list());
+        assert_eq!(reloaded.part_hashes(), tracker.part_hashes());
+        assert!(without_verified_marks(&[]).is_err());
+        let _ = std::fs::remove_file(&met_path);
+    }
+
+    #[test]
+    fn coalescing_reopens_the_shortest_runs_at_once() {
+        // Runs between the gaps: 5, 1, 9, 1.
+        let gaps = vec![(0, 10), (15, 20), (21, 30), (39, 40), (41, 50)];
+        assert_eq!(coalesce_gaps(gaps.clone(), 5), gaps);
+        assert_eq!(coalesce_gaps(gaps.clone(), 4), vec![(0, 10), (15, 30), (39, 40), (41, 50)]);
+        assert_eq!(coalesce_gaps(gaps.clone(), 3), vec![(0, 10), (15, 30), (39, 50)]);
+        assert_eq!(coalesce_gaps(gaps.clone(), 2), vec![(0, 30), (39, 50)]);
+        assert_eq!(coalesce_gaps(gaps, 1), vec![(0, 50)]);
+    }
+
+    /// A sidecar from elsewhere may hold more gaps than Ember keeps. They are
+    /// brought under the cap as it loads, never by claiming a missing byte.
+    #[test]
+    fn a_part_met_with_too_many_gaps_loads_under_the_cap() {
+        let part_path = temp_part_path("many-gaps");
+        let count = 3 * MAX_GAP_ENTRIES as u64;
+        let file_size = 4 * count;
+        let mut tracker = PartTracker::new(file_size, &part_path);
+        tracker.gaps = (0..count).map(|i| (4 * i, 4 * i + 2)).collect();
+        let missing = tracker.gaps.clone();
+        tracker.save();
+
+        let reloaded = PartTracker::new(file_size, &part_path);
+        assert_eq!(reloaded.gap_list().len(), MAX_GAP_ENTRIES);
+        assert!(reloaded.gap_list().windows(2).all(|pair| pair[0].1 < pair[1].0));
+        let mut held = reloaded.gap_list().iter();
+        let mut current = held.next().unwrap();
+        for (start, end) in missing {
+            while current.1 < end {
+                current = held.next().expect("every missing range is still a gap");
+            }
+            assert!(current.0 <= start, "{start}..{end} was lost");
+        }
+        let _ = std::fs::remove_file(part_path.with_extension("part.met"));
+    }
+
     /// Two verified, complete parts (plus a missing third, since a sidecar
     /// with no gaps reloads as an unverified completion candidate) saved to
     /// disk, returned with the live tracker still holding that state.
@@ -2912,7 +3133,9 @@ mod tests {
         let part_path = temp_part_path(name);
         let file_size = PARTSIZE * 3;
         let mut tracker = PartTracker::new(file_size, &part_path);
-        tracker.set_file_hash(unique_test_hash());
+        let (file_hash, part_hashes) = unique_test_hashset(file_size);
+        tracker.set_file_hash(file_hash);
+        tracker.set_part_hashes(part_hashes);
         tracker.fill_range(0, 2 * PARTSIZE);
         tracker.set_part_verified(0);
         tracker.set_part_verified(1);

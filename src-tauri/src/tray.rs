@@ -189,7 +189,7 @@ pub fn take_changed() -> bool {
 
 /// Bidirectional embeddings, overrides and isolates: format characters rather
 /// than controls to Rust, but they reorder the text around them all the same.
-fn is_bidi_control(c: char) -> bool {
+pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
@@ -254,14 +254,18 @@ pub struct SentLabels {
     pub alt_speed: String,
     pub cancel_exit: String,
     pub cancel_sleep: String,
+    /// Not the tray's: what Windows says while a sign-out waits for Ember.
+    pub saving_reason: String,
 }
 
-/// The tray menu's labels in the frontend's language. `cancel_update` carries
+/// The tray menu's labels in the frontend's language, and the sign-out message
+/// ([`crate::session_end::set_saving_reason`]). `cancel_update` carries
 /// `{time}` where the countdown goes.
 #[tauri::command]
 pub fn set_tray_labels(window: tauri::WebviewWindow, labels: SentLabels) -> Result<(), String> {
     crate::commands::chat_window::require_main_window(&window)?;
     store(accept(&labels));
+    crate::session_end::set_saving_reason(&labels.saving_reason);
     Ok(())
 }
 

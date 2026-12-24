@@ -407,7 +407,7 @@ function runExpressions(source) {
   const lines = source.split(/\r?\n/);
   let block = -1;
   lines.forEach((line, index) => {
-    const run = line.match(/^(\s*)(?:- )?run:[ \t]*(.*)$/);
+    const run = line.match(/^(\s*)(?:-\s+)?["']?run["']?\s*:[ \t]*(.*)$/);
     if (run) {
       if (run[2].includes("${{")) found.push(index + 1);
       block = /^[|>]/.test(run[2]) ? run[1].length : -1;
@@ -423,19 +423,62 @@ function runExpressions(source) {
   return found;
 }
 
+/**
+ * Every `uses` key in a workflow: `actions` for those written the one way this
+ * policy reads, `unread` for the lines of any written another way.
+ *
+ * YAML has many spellings of the same key: `- uses:` opening a step, quotes
+ * around the key or the value, `{ uses: … }`, the value on the next line. A
+ * pattern for one of them passed over the rest in silence, a mutable tag in
+ * any of them included, so whatever looks like the key and does not read is
+ * reported rather than skipped. That takes in `docker://` images and local
+ * `./` actions, which name no commit. Comments and the text of `run: |`
+ * scripts are not keys.
+ */
+export function actionUses(source) {
+  const actions = [];
+  const unread = [];
+  let scriptColumn = -1;
+  source.split(/\r?\n/).forEach((line, index) => {
+    const text = line.trim();
+    if (!text) return;
+    if (scriptColumn >= 0) {
+      if (line.length - line.trimStart().length > scriptColumn) return;
+      scriptColumn = -1;
+    }
+    if (text.startsWith("#")) return;
+    const script = line.match(/^(\s*(?:-\s+)?)["']?run["']?\s*:\s*[|>][-+\d]*\s*(?:#.*)?$/);
+    if (script) {
+      scriptColumn = script[1].length;
+      return;
+    }
+    const code = line.replace(/\s#.*$/, "");
+    if (!/(?:^|[\s{,?-])(["']?)uses\1\s*(?::(?:\s|$)|$)/.test(code)) return;
+    const read = line.match(
+      /^\s*(?:-\s+)?uses:\s+([A-Za-z0-9][\w.-]*(?:\/[\w.-]+)+)@([^\s#'"]+)(?:\s+#\s*(.*?))?\s*$/,
+    );
+    if (read) actions.push({ action: read[1], ref: read[2], comment: read[3] });
+    else if (/["']?uses["']?\s*:|\?\s*["']?uses/.test(code)) unread.push(index + 1);
+  });
+  return { actions, unread };
+}
+
 export function verifyWorkflow({ root = scriptRoot } = {}) {
   const errors = [];
   let actions = 0;
 
   for (const { path, source } of workflowFiles(root)) {
-    const actionLines = [
-      ...source.matchAll(/^\s*uses:\s*([^@\s]+)@([^\s#]+)(?:\s+#\s*(.+))?$/gm),
-    ];
+    const { actions: actionLines, unread } = actionUses(source);
     if (actionLines.length === 0) {
       errors.push(`${path} has no actions to verify`);
     }
+    for (const line of unread) {
+      errors.push(
+        `${path}:${line}: write it as "uses: owner/action@<full commit SHA> # version", unquoted and on one line, so that its pin can be checked`,
+      );
+    }
     actions += actionLines.length;
-    for (const [, action, ref, comment] of actionLines) {
+    for (const { action, ref, comment } of actionLines) {
       if (!/^[0-9a-f]{40}$/.test(ref)) {
         errors.push(
           `${path}: ${action} is not pinned to a full lowercase commit SHA (got ${ref})`,
@@ -449,7 +492,7 @@ export function verifyWorkflow({ root = scriptRoot } = {}) {
     }
 
     const checkoutCount = actionLines.filter(
-      ([, action]) => action === "actions/checkout",
+      ({ action }) => action === "actions/checkout",
     ).length;
     const noCredentialCount = (
       source.match(/^\s*persist-credentials:\s*false\s*$/gm) ?? []

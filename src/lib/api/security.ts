@@ -111,7 +111,7 @@ export async function setIpFilterAutoUpdate(enabled: boolean): Promise<void> {
  * `pickAndImportIpfilterFile` (local file). Used for corporate / alternate
  * ipfilter distributions that aren't covered by the bundled default.
  * The backend validates the URL (DNS resolved, public-IP only, host
- * pinned), caps the response at 50 MiB, auto-extracts zip archives,
+ * pinned), caps the response at 128 MiB, auto-extracts zip archives,
  * atomically writes to `ipfilter.dat`, and re-enables the filter.
  *
  * Returns a structured live-apply outcome; errors are reserved for download,

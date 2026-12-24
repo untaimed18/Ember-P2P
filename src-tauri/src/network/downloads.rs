@@ -904,6 +904,15 @@ pub(super) fn may_start_download_worker(mgr: &TransferManager, transfer_id: &str
     })
 }
 
+/// Whether `pending` is a download that is running but for want of sources,
+/// rather than one held back by a pause or by Max concurrent downloads.
+/// Those keep a pending entry too, for the sources found meanwhile.
+pub(super) fn pending_download_may_run(mgr: &TransferManager, pending: &PendingDownload) -> bool {
+    !pending.control.is_paused()
+        && !pending.control.is_cancelled()
+        && may_start_download_worker(mgr, &pending.transfer_id)
+}
+
 pub(super) async fn try_start_pending_download_from_known_sources(
     state: &mut NetworkState,
     transfer_id: &str,
@@ -1512,6 +1521,45 @@ mod disk_space_probe_tests {
             browsable: None,
             friend_hash: None,
         }
+    }
+
+    /// A KAD search that found a source started the download whatever it was
+    /// waiting for: queued ones ran past the cap, and one added paused read
+    /// Active with nothing behind it.
+    #[test]
+    fn a_queued_or_paused_download_may_not_run_on_the_sources_it_finds() {
+        let mut mgr = TransferManager::new(1);
+        let pending = |id: &str, control: Arc<TransferControl>| PendingDownload {
+            transfer_id: id.to_string(),
+            file_hash: "0".repeat(32),
+            file_name: format!("{id}.bin"),
+            file_size: 1,
+            expected_aich: None,
+            control,
+            search_count: 0,
+            last_search_at: None,
+            priority: 1,
+        };
+        assert!(mgr.enqueue(download_row("runs", TransferStatus::Searching, 1, 0)));
+        assert!(!mgr.enqueue(download_row("queued", TransferStatus::Searching, 1, 0)));
+        assert!(!mgr.enqueue(download_row("paused", TransferStatus::Paused, 1, 0)));
+
+        assert!(pending_download_may_run(&mgr, &pending("runs", TransferControl::new())));
+        assert!(
+            !pending_download_may_run(&mgr, &pending("queued", TransferControl::new())),
+            "over Max concurrent downloads"
+        );
+        // Added paused: the control is paused but was never cancelled.
+        let paused = TransferControl::new();
+        paused.pause();
+        assert!(!pending_download_may_run(&mgr, &pending("paused", paused)));
+        // Paused in the moment between its row and its control.
+        let stopping = TransferControl::new();
+        stopping.pause();
+        assert!(!pending_download_may_run(&mgr, &pending("runs", stopping)));
+        let cancelled = TransferControl::new();
+        cancelled.cancel();
+        assert!(!pending_download_may_run(&mgr, &pending("runs", cancelled)));
     }
 
     /// Part files are sparse, so a running download has not taken the space

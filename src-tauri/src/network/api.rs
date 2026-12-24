@@ -777,6 +777,15 @@ pub enum NetworkCommand {
     /// tick: a rotation has just been committed, and members behind the
     /// room's key check invites against the commitment it brings.
     PublishOwnedChannelSettings,
+    /// Hand out key records of an owned private room's current epoch, each
+    /// with the member it is sealed to: a committed rotation's, or an
+    /// unbanned member's. One command for all of them, so those the publish
+    /// table has no room for are queued rather than lost.
+    HandOutChannelKeyRecords {
+        channel_id: [u8; 16],
+        epoch: i64,
+        records: Vec<([u8; 32], crate::network::ember::dht::publish::SignedRecord)>,
+    },
     /// Announce our arrival or departure on the live mesh right now.
     ///
     /// The DHT record this pairs with takes a republish interval to be written
@@ -784,9 +793,14 @@ pub enum NetworkCommand {
     /// something the rest of the room learns about minutes later. This is the
     /// same fact, signed the same way, taking the path the room's own chat
     /// takes.
+    ///
+    /// `done` is answered once the notice has been handed to our neighbors,
+    /// and dropped when there was none to send, for a caller about to delete
+    /// the key and roster it needs.
     AnnounceChannelPresence {
         channel_id: [u8; 16],
         departed: bool,
+        done: Option<oneshot::Sender<()>>,
     },
     /// Which room the user is looking at, if any. Raises that room's presence
     /// cadence and lowers the previous one back to the resting rate.
@@ -794,8 +808,8 @@ pub enum NetworkCommand {
         channel_id: Option<[u8; 16]>,
     },
     /// Ember Transfer: offer one file to one channel member. The file is
-    /// already hashed by the caller, so the network task never blocks on a
-    /// 100 MB read.
+    /// already hashed and stamped by the caller, so the network task never
+    /// blocks on a 100 MB read, or on opening it.
     OfferChannelTransfer {
         channel_id: [u8; 16],
         peer: [u8; 32],
@@ -804,6 +818,7 @@ pub enum NetworkCommand {
         name: String,
         size: u64,
         root: [u8; 32],
+        stamp: crate::network::ember::xfer::SourceStamp,
         tx: oneshot::Sender<Result<(), String>>,
     },
     /// Answer an offer that is waiting on the user. `download_folder` comes

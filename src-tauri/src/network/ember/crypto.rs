@@ -117,26 +117,6 @@ impl Blake3FileHasher {
     }
 }
 
-/// Streaming BLAKE3 of a file that is already open, from the start.
-///
-/// The completion paths verify against a handle whose identity has already been
-/// checked, so reopening by path there would hand the check a different file
-/// than the one being finalised.
-pub fn blake3_hash_open_file(file: &mut std::fs::File) -> anyhow::Result<[u8; 32]> {
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Blake3FileHasher::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize())
-}
-
 // --- Friend-chat end-to-end encryption -------------------------------
 //
 // Friend chat (`OP_EMBER_CHAT_MSG`) is encrypted with an AEAD key derived

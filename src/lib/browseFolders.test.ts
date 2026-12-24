@@ -21,6 +21,13 @@ describe('browseFolderOptions', () => {
     ]);
   });
 
+  it('keeps folders whose names differ only in case apart, each with its own inside', () => {
+    const files = [{ folder: 'music/A' }, { folder: 'Music/B' }, { folder: 'music/C' }, { folder: 'Music/D' }];
+    expect(browseFolderOptions(files).map((o) => o.path)).toEqual([
+      'Music', 'Music/B', 'Music/D', 'music', 'music/A', 'music/C',
+    ]);
+  });
+
   it('is empty when the friend shows no folders', () => {
     expect(browseFolderOptions([{}, { folder: '' }])).toEqual([]);
   });

@@ -1208,6 +1208,10 @@ pub type SharedBannedHashes = Arc<std::sync::RwLock<std::collections::HashSet<[u
 pub struct FriendsOnlySnapshot {
     ready: bool,
     hashes: std::collections::HashSet<[u8; 16]>,
+    /// What the user has unshared. Apart from `hashes`, since it says nothing
+    /// about a partial: downloading a file unshared once still shares it as it
+    /// comes in. And nobody gets the complete file, friends included.
+    unshared: Arc<crate::storage::share_intent::DeniedHashes>,
 }
 
 pub type SharedFriendsOnlyHashes = Arc<std::sync::RwLock<FriendsOnlySnapshot>>;
@@ -1223,10 +1227,39 @@ pub fn replace_friends_only_hashes(
     }
 }
 
-pub fn mark_friends_only_snapshot_ready(dest: &SharedFriendsOnlyHashes) {
+pub fn replace_unshared_hashes(
+    dest: &SharedFriendsOnlyHashes,
+    unshared: Arc<crate::storage::share_intent::DeniedHashes>,
+) {
+    dest.write().unwrap_or_else(|poisoned| poisoned.into_inner()).unshared = unshared;
+}
+
+pub(crate) fn unshared_snapshot_contains(set: &SharedFriendsOnlyHashes, hash: &[u8; 16]) -> bool {
+    set.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unshared
+        .contains(hash)
+}
+
+/// Whether the snapshot can tell the unshared files from the shared ones.
+pub(crate) fn unshared_snapshot_is_settled(set: &SharedFriendsOnlyHashes) -> bool {
+    !set.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unshared
+        .is_everything()
+}
+
+/// Whether the Library offers the complete file of `row` to anyone. The row
+/// alone does not say: it is changed before the unshare or share it shows has
+/// been recorded, and put back if that is reported as failed.
+fn row_is_offered(row: &crate::types::FileInfo, hash: &[u8; 16], set: &SharedFriendsOnlyHashes) -> bool {
+    row.shared && !unshared_snapshot_contains(set, hash)
+}
+
+pub fn set_friends_only_snapshot_ready(dest: &SharedFriendsOnlyHashes, ready: bool) {
     match dest.write() {
-        Ok(mut snap) => snap.ready = true,
-        Err(poisoned) => poisoned.into_inner().ready = true,
+        Ok(mut snap) => snap.ready = ready,
+        Err(poisoned) => poisoned.into_inner().ready = ready,
     }
 }
 
@@ -1238,10 +1271,17 @@ pub(crate) fn friends_only_snapshot_contains(set: &SharedFriendsOnlyHashes, hash
 }
 
 pub(crate) fn friends_only_snapshot_ready(set: &SharedFriendsOnlyHashes) -> bool {
-    match set.read() {
+    let ready = match set.read() {
         Ok(s) => s.ready,
         Err(poisoned) => poisoned.into_inner().ready,
-    }
+    };
+    snapshot_is_usable(ready, crate::storage::known_files::unread_at_startup())
+}
+
+/// The startup scan can find known.met unreadable after the network has read
+/// it. Its rows then carry no restrictions, so what was ready no longer is.
+fn snapshot_is_usable(ready: bool, unread_at_startup: bool) -> bool {
+    ready && !unread_at_startup
 }
 
 /// known.met's records, snapshotted for the upload listener, which cannot read
@@ -1765,6 +1805,9 @@ const MAX_CONNECTIONS_PER_IP: usize = 3;
 /// still-queued entries (via [`QueueEntry::last_ip`]), so a peer cannot
 /// churn connections with rotating user-hashes to dilute the queue.
 pub(crate) const MAX_QUEUE_ENTRIES_PER_IP: usize = 3;
+/// [`MAX_QUEUE_ENTRIES_PER_IP`] for the waiters that came through one peer
+/// relay. Wider, since a relay stands in for several peers at once.
+const MAX_QUEUE_ENTRIES_PER_RELAY: usize = 2 * MAX_QUEUE_ENTRIES_PER_IP;
 // The listener's connection ceiling is not a constant here. It is
 // `AppSettings::max_connections` — eMule's `maxconnections`, gating accepts
 // through `CListenSocket::TooManySockets` (`ListenSocket.cpp:2181`) — and it is
@@ -1812,16 +1855,68 @@ fn is_relayed_session_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 0)
 }
 
-/// The peer relay each live relayed session came through, by its stand-in.
+/// The peer relay each relayed session came through, by its stand-in: every
+/// live session's, and an ended one's until [`forget_ended_relayed_sessions`]
+/// finds no waiting row left at it.
 ///
 /// Any QUIC peer can open a stream as a relay, so the stand-in alone would
-/// hand it a fresh identity on every stream. What has to outlast a reconnect,
-/// the uncached-hash budget, is charged to the relay instead, and the relay's
-/// address is held to [`MAX_CONNECTIONS_PER_IP`] as it was before stand-ins.
-/// The rendezvous server relay arrives from `0.0.0.0` with a ticket for a
-/// known friend, so it is in neither.
-static RELAYED_VIA: parking_lot::RwLock<Option<HashMap<IpAddr, IpAddr>>> =
+/// hand it a fresh identity on every stream. What has to outlast a reconnect
+/// (the uncached-hash budget, the abuse counters, its waiting rows) is charged
+/// to the relay instead, and the relay's address is held to
+/// [`MAX_CONNECTIONS_PER_IP`] as it was before stand-ins. The rendezvous
+/// server relay arrives from `0.0.0.0` with a ticket for a known friend, so it
+/// is in neither.
+static RELAYED_VIA: parking_lot::RwLock<Option<HashMap<IpAddr, RelayedVia>>> =
     parking_lot::RwLock::new(None);
+
+struct RelayedVia {
+    relay: IpAddr,
+    live: bool,
+    /// The session ran into an abuse limit and is to be closed. Its stand-in
+    /// names nobody, so there is no address to ban for it.
+    cut: bool,
+}
+
+/// The peer relay behind a relayed session's stand-in address. `None` for a
+/// direct address, and for a friend's session through the rendezvous relay.
+fn relay_behind(ip: IpAddr) -> Option<IpAddr> {
+    if !is_relayed_session_ip(ip) {
+        return None;
+    }
+    RELAYED_VIA.read().as_ref()?.get(&ip).map(|via| via.relay)
+}
+
+/// Mark the peer-relayed session at `stand_in` to be closed.
+fn cut_relayed_session(stand_in: IpAddr) {
+    if let Some(via) = RELAYED_VIA.write().as_mut().and_then(|map| map.get_mut(&stand_in)) {
+        via.cut = true;
+    }
+}
+
+fn relayed_session_cut(ip: IpAddr) -> bool {
+    is_relayed_session_ip(ip)
+        && RELAYED_VIA
+            .read()
+            .as_ref()
+            .and_then(|map| map.get(&ip))
+            .is_some_and(|via| via.cut)
+}
+
+/// Drop what [`RELAYED_VIA`] holds for sessions that have ended and left no
+/// row on the waiting list.
+fn forget_ended_relayed_sessions(queue: &[QueueEntry]) {
+    if let Some(map) = RELAYED_VIA.write().as_mut() {
+        retain_live_or_waiting(map, queue);
+    }
+}
+
+fn retain_live_or_waiting(map: &mut HashMap<IpAddr, RelayedVia>, queue: &[QueueEntry]) {
+    if map.values().all(|via| via.live) {
+        return;
+    }
+    let waiting: HashSet<IpAddr> = queue.iter().filter_map(|e| e.last_ip).collect();
+    map.retain(|stand_in, via| via.live || waiting.contains(stand_in));
+}
 
 /// A relayed session's place in its relay's per-address count and in
 /// [`RELAYED_VIA`], given up with the session.
@@ -1850,7 +1945,14 @@ impl RelayedAdmission {
         RELAYED_VIA
             .write()
             .get_or_insert_with(HashMap::new)
-            .insert(stand_in, relay);
+            .insert(
+                stand_in,
+                RelayedVia {
+                    relay,
+                    live: true,
+                    cut: false,
+                },
+            );
         Some(Self {
             per_ip: per_ip.clone(),
             relay,
@@ -1870,8 +1972,12 @@ impl Drop for RelayedAdmission {
                 }
             }
         }
-        if let Some(map) = RELAYED_VIA.write().as_mut() {
-            map.remove(&self.stand_in);
+        // Kept, not removed: a row this session leaves waiting still counts
+        // against its relay. See `forget_ended_relayed_sessions`.
+        if let Some(via) =
+            RELAYED_VIA.write().as_mut().and_then(|map| map.get_mut(&self.stand_in))
+        {
+            via.live = false;
         }
     }
 }
@@ -1879,14 +1985,7 @@ impl Drop for RelayedAdmission {
 /// The address budgets that must survive a reconnect are kept under: the
 /// relay's for a session that came through a peer relay, its own otherwise.
 fn budget_ip(ip: IpAddr) -> IpAddr {
-    if !is_relayed_session_ip(ip) {
-        return ip;
-    }
-    RELAYED_VIA
-        .read()
-        .as_ref()
-        .and_then(|map| map.get(&ip).copied())
-        .unwrap_or(ip)
+    relay_behind(ip).unwrap_or(ip)
 }
 
 /// Where an `AddRequestCount` ban lands. A relayed session's stand-in names
@@ -1965,30 +2064,44 @@ fn relayed_session_proves_hash(
         || noise_ember_hash.is_some_and(|eh| cm.ember_identity_proven_for(user_hash, &eh))
 }
 
-/// eMule's `cSameIP` cap (`CUploadQueue::AddClientToQueue`) for a new waiter
-/// at `ip`. Each relayed session has an address of its own, so relayed rows
-/// are held to one shared, larger bound instead.
+/// eMule's `cSameIP` cap (`CUploadQueue::AddClientToQueue`) for a waiter new
+/// to `ip`. Each relayed session has an address of its own, so its row counts
+/// against the peer relay it came through, and a friend's through the
+/// rendezvous relay, which names no address, against an allowance of their
+/// own. One pool for both let whoever opened streams as a relay fill it and
+/// turn every other relayed waiter away, friends included.
 fn queue_ip_cap_reached(queue: &[QueueEntry], identity: &QueueIdentity, ip: IpAddr) -> bool {
     let relayed = is_relayed_session_ip(ip);
+    let relays = RELAYED_VIA.read();
+    let via = |stand_in: &IpAddr| relays.as_ref().and_then(|map| map.get(stand_in)).map(|via| via.relay);
+    let relay = if relayed { via(&ip) } else { None };
     let same = queue
         .iter()
         .filter(|e| {
             e.identity != *identity
                 && e.last_ip.is_some_and(|row_ip| {
                     if relayed {
-                        is_relayed_session_ip(row_ip)
+                        is_relayed_session_ip(row_ip) && via(&row_ip) == relay
                     } else {
                         row_ip == ip
                     }
                 })
         })
         .count();
-    let cap = if relayed {
-        MAX_RELAYED_SESSIONS * MAX_QUEUE_ENTRIES_PER_IP
-    } else {
-        MAX_QUEUE_ENTRIES_PER_IP
+    let cap = match (relayed, relay) {
+        (false, _) => MAX_QUEUE_ENTRIES_PER_IP,
+        (true, Some(_)) => MAX_QUEUE_ENTRIES_PER_RELAY,
+        (true, None) => MAX_FRIEND_RELAYED_SESSIONS * MAX_QUEUE_ENTRIES_PER_IP,
     };
     same >= cap
+}
+
+/// [`queue_ip_cap_reached`] for a waiting row a session would take over: only
+/// one that comes from another address adds to this one. Whoever it belongs to:
+/// rows of proven identities, queued a few at a time at one address and moved
+/// to a second, would otherwise pile up there without end.
+fn row_move_over_ip_cap(queue: &[QueueEntry], row: &QueueEntry, ip: IpAddr) -> bool {
+    row.last_ip != Some(ip) && queue_ip_cap_reached(queue, &row.identity, ip)
 }
 
 /// Maximum number of peers waiting in the upload queue — eMule's
@@ -2443,7 +2556,52 @@ fn session_may_inherit_seniority(
     peer_addr: SocketAddr,
     proven_ember_pubkey: Option<[u8; 32]>,
 ) -> bool {
-    entry.last_ip == Some(peer_addr.ip()) || proven_key_matches_row(entry, proven_ember_pubkey)
+    entry.last_ip == Some(peer_addr.ip())
+        // A relayed session's address is new every time; its relay's is not.
+        || relay_behind(peer_addr.ip())
+            .is_some_and(|relay| entry.last_ip.and_then(relay_behind) == Some(relay))
+        || proven_key_matches_row(entry, proven_ember_pubkey)
+}
+
+/// Whether this session proved the SecIdent key a session holding the row
+/// proved. Either is `None` without a verified signature.
+fn secident_key_matches_row(entry: &QueueEntry, session_key: Option<[u8; 32]>) -> bool {
+    matches!((session_key, entry.secident_key), (Some(session), Some(row)) if session == row)
+}
+
+fn secident_fingerprint(key: &[u8]) -> [u8; 32] {
+    *blake3::hash(key).as_bytes()
+}
+
+/// The key to label a row with that this session takes: the one it proved, or
+/// the one its user hash is verified with at this address, where nobody is
+/// challenged again. The second is no proof of the session's own: it only says
+/// whose wait the row is, and must never be taken for the session's key.
+fn row_secident_label(
+    cm: &CreditManager,
+    user_hash: &[u8; 16],
+    peer_addr: SocketAddr,
+    session_key: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    session_key.or_else(|| {
+        cm.proven_key_pinned_at(user_hash, CreditManager::ident_ip_of(peer_addr))
+            .map(secident_fingerprint)
+    })
+}
+
+/// Note the SecIdent key a session proved on the row it holds.
+fn note_row_secident_key(
+    queue: &mut [QueueEntry],
+    identity: &QueueIdentity,
+    peer_addr: SocketAddr,
+    session_key: Option<[u8; 32]>,
+) {
+    let row = queue
+        .iter_mut()
+        .find(|e| e.identity == *identity && e.current_addr == Some(peer_addr));
+    if let (Some(row), Some(_)) = (row, session_key) {
+        row.secident_key = session_key;
+    }
 }
 
 /// After this identity has been granted a slot, keep its waiting-list row
@@ -2575,6 +2733,92 @@ fn local_connect_failure(e: &std::io::Error) -> bool {
             | ErrorKind::AddrNotAvailable
             | ErrorKind::AddrInUse
     ) || e.raw_os_error() == Some(NO_BUFFERS)
+        || crate::net_bind::never_sent(e)
+}
+
+/// See `misses_are_final`.
+fn misses_are_final_when(catalog_ready: bool, library_loading: bool) -> bool {
+    catalog_ready && !library_loading
+}
+
+/// Whether a file request is held for the Library to load. Not for a catalog
+/// startup could not read: no miss is final then, but not for want of time, and
+/// every peer would sit the wait out for nothing all session.
+fn may_wait_for_library(slot_active: bool, waited: bool, misses_final: bool, catalog_unread: bool) -> bool {
+    !slot_active && !waited && !misses_final && !catalog_unread
+}
+
+/// How long a file request waits for a startup that is still loading the
+/// Library. Short of the 20 s an Ember downloader and the 40 s an eMule one
+/// wait for the answer.
+const LIBRARY_LOADING_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// `resolve`, tried again for up to `wait` while a miss is not final. The
+/// flag says whether a miss that comes back is.
+async fn resolve_while_loading<T, F>(
+    final_now: impl Fn() -> bool,
+    mut resolve: impl FnMut() -> F,
+    wait: std::time::Duration,
+) -> (Option<T>, bool)
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        // Read before looking: a load that ends in between would make a miss
+        // final that was looked up in half a Library.
+        let is_final = final_now();
+        let found = resolve().await;
+        if found.is_some() || is_final || tokio::time::Instant::now() >= deadline {
+            return (found, is_final);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Why an address may not be dialled to serve the peer there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServeDialRefusal {
+    /// The address is banned, or blocked by the IP filter.
+    Address(&'static str),
+    /// Nothing can be told of any address now: a list is unreadable, or the
+    /// filter's is still being read.
+    NotNow(&'static str),
+}
+
+/// Whether the peer at `ip`, who came to us for a file, may be dialled to serve
+/// it. The rule is the listener's, a friend's address included, since the dial
+/// only carries on what let the peer in: a ban always holds, and the filter
+/// when it applies to incoming connections. Dials to a friend that we start
+/// ourselves answer to more; see `friend_connect::friend_dial_refusal`.
+pub(crate) fn serve_dial_refusal(
+    ip: IpAddr,
+    filter_incoming: bool,
+    filter: &SharedIpFilter,
+    banned: &SharedBannedIps,
+) -> Option<ServeDialRefusal> {
+    let IpAddr::V4(v4) = ip.to_canonical() else {
+        return None;
+    };
+    let Ok(banned) = banned.read() else {
+        return Some(ServeDialRefusal::NotNow("the ban list cannot be read"));
+    };
+    if banned.contains(&v4) {
+        return Some(ServeDialRefusal::Address("banned"));
+    }
+    if !filter_incoming {
+        return None;
+    }
+    let Ok(snap) = filter.read() else {
+        return Some(ServeDialRefusal::NotNow("the IP filter cannot be read"));
+    };
+    if !snap.is_blocked(v4) {
+        None
+    } else if snap.enabled && !snap.ranges_ready {
+        Some(ServeDialRefusal::NotNow("the IP filter is still loading"))
+    } else {
+        Some(ServeDialRefusal::Address("blocked by the IP filter"))
+    }
 }
 
 /// Whether a dial's outcome was [`PeerNotReached`].
@@ -2981,6 +3225,12 @@ pub(crate) struct QueueEntry {
     /// The Ember feature bits the session that last bound this row advertised,
     /// kept for the push-grant dial, which runs once that session is gone.
     pub(crate) ember_features: u32,
+    /// Fingerprint of the SecIdent key a session holding this row proved, which
+    /// lets its holder take the wait to another address, as eMule's
+    /// `GetSecureWaitStartTime` does for an identified client. The key rather
+    /// than the fact: a user hash nobody has proved yet goes to the first key
+    /// presented for it, which must not collect the wait of whoever queued.
+    pub(crate) secident_key: Option<[u8; 32]>,
 }
 
 impl QueueEntry {
@@ -3102,6 +3352,7 @@ fn queue_entry_from_hello(
         client_software: client_software_from_caps(hello_caps),
         credit_ip,
         ember_features: hello_caps.ember_features,
+        secident_key: None,
     }
 }
 
@@ -3957,6 +4208,9 @@ struct UploadHandler {
     udp_fw_check_tx: tokio::sync::mpsc::Sender<UdpFirewallCheckRequest>,
     /// eMule-style abuse tracking: per-IP request counts for auto-ban
     abuse_tracker: Arc<tokio::sync::Mutex<AbuseTracker>>,
+    /// The same counts for peers that came through a peer relay, by the
+    /// relay's address. See [`RELAY_ABUSE_LIMITS`].
+    relay_abuse: parking_lot::Mutex<AbuseTracker>,
     /// In-memory AICH hash cache: file_hash_hex -> (AICHRecoveryHashSet, last_access)
     aich_cache: Arc<tokio::sync::Mutex<AichCache>>,
     /// In-memory MD4 part-hash cache for `OP_HASHSETREQ`: file_hash_hex ->
@@ -4650,7 +4904,34 @@ struct AbuseTracker {
     /// (request_count, first_request_time, last_request_time, banned_until)
     entries: HashMap<std::net::IpAddr, AbuseEntry>,
     last_cleanup: std::time::Instant,
+    limits: AbuseLimits,
 }
+
+/// What one [`AbuseTracker`] tolerates from an address, and for how long it
+/// refuses one that went past it.
+#[derive(Clone, Copy)]
+struct AbuseLimits {
+    requests_per_window: u32,
+    unservable_hashes: usize,
+    ban: std::time::Duration,
+}
+
+/// For an address that is the peer's own.
+const PEER_ABUSE_LIMITS: AbuseLimits = AbuseLimits {
+    requests_per_window: MAX_REQUESTS_PER_WINDOW,
+    unservable_hashes: MAX_FILE_NOT_FOUND as usize,
+    ban: std::time::Duration::from_secs(BAN_DURATION_SECS),
+};
+
+/// For a peer relay, counted for what arrives through it. Several peers share
+/// one and need not know each other, so it takes more, and costs less: its
+/// relayed streams are refused for a while, and the address is never banned
+/// (see [`UploadHandler::record_abuse`]).
+const RELAY_ABUSE_LIMITS: AbuseLimits = AbuseLimits {
+    requests_per_window: 2 * MAX_REQUESTS_PER_WINDOW,
+    unservable_hashes: MAX_CONNECTIONS_PER_IP * MAX_FILE_NOT_FOUND as usize,
+    ban: std::time::Duration::from_secs(600),
+};
 
 struct AbuseEntry {
     request_count: u32,
@@ -4715,9 +4996,14 @@ const MAX_FILE_NOT_FOUND: u32 = 10;
 
 impl AbuseTracker {
     fn new() -> Self {
+        Self::with_limits(PEER_ABUSE_LIMITS)
+    }
+
+    fn with_limits(limits: AbuseLimits) -> Self {
         Self {
             entries: HashMap::new(),
             last_cleanup: std::time::Instant::now(),
+            limits,
         }
     }
 
@@ -4828,6 +5114,7 @@ impl AbuseTracker {
         let now = std::time::Instant::now();
         self.maybe_cleanup(now);
 
+        let limits = self.limits;
         let entry = Self::live_entry(&mut self.entries, ip, now);
 
         if let Some(until) = entry.banned_until {
@@ -4842,8 +5129,8 @@ impl AbuseTracker {
 
         entry.request_count += 1;
 
-        if entry.request_count > MAX_REQUESTS_PER_WINDOW {
-            entry.banned_until = Some(now + std::time::Duration::from_secs(BAN_DURATION_SECS));
+        if entry.request_count > limits.requests_per_window {
+            entry.banned_until = Some(now + limits.ban);
             tracing::warn!(
                 "Auto-banned {ip}: {} requests in {}s window",
                 entry.request_count,
@@ -4861,6 +5148,7 @@ impl AbuseTracker {
         let ip = Self::normalize_ip(&ip);
         let now = std::time::Instant::now();
         self.maybe_cleanup(now);
+        let limits = self.limits;
         let entry = Self::live_entry(&mut self.entries, ip, now);
 
         if let Some(until) = entry.banned_until {
@@ -4879,8 +5167,8 @@ impl AbuseTracker {
         }
         entry.fnf_hashes.push(file_hash);
 
-        if entry.fnf_hashes.len() > MAX_FILE_NOT_FOUND as usize {
-            entry.banned_until = Some(now + std::time::Duration::from_secs(BAN_DURATION_SECS));
+        if entry.fnf_hashes.len() > limits.unservable_hashes {
+            entry.banned_until = Some(now + limits.ban);
             tracing::warn!(
                 "Auto-banned {ip}: {} distinct unservable file requests (hash probing)",
                 entry.fnf_hashes.len()
@@ -5588,8 +5876,9 @@ pub(crate) async fn purge_queue_rows_for_banned_hash(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UdpReasker {
     /// Its row, at this 1-based rank. `user_hash` is the row's, when it has
-    /// one, for keying an obfuscated reply.
-    Queued { rank: u16, user_hash: Option<[u8; 16]> },
+    /// one, for keying an obfuscated reply, and `wants_crypt` whether its
+    /// Hello offered the crypt layer (`ShouldReceiveCryptUDPPackets`).
+    Queued { rank: u16, user_hash: Option<[u8; 16]>, wants_crypt: bool },
     /// A row whose user hash is banned. It has been dropped, and the peer gets
     /// no answer at all.
     Banned,
@@ -5681,6 +5970,44 @@ async fn udp_queue_rank_with_bans(
     UdpReasker::Queued {
         rank,
         user_hash: (target.user_hash != [0u8; 16]).then_some(target.user_hash),
+        wants_crypt: target.crypt_options & 0x01 != 0,
+    }
+}
+
+/// Pause between accepts while the listener keeps failing. Out of descriptors
+/// or buffers, `accept` fails again at once for as long as a connection is
+/// waiting, which spun this loop and wrote a warning each time round.
+#[derive(Default)]
+struct AcceptBackoff {
+    delay: std::time::Duration,
+    paused_until: Option<tokio::time::Instant>,
+}
+
+impl AcceptBackoff {
+    const FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// The pause a failed accept calls for, now running. `None` when the
+    /// error is about that one connection and says nothing of the next.
+    fn note_failure(
+        &mut self,
+        kind: std::io::ErrorKind,
+        now: tokio::time::Instant,
+    ) -> Option<std::time::Duration> {
+        use std::io::ErrorKind;
+        if matches!(
+            kind,
+            ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
+        ) {
+            return None;
+        }
+        self.delay = if self.delay.is_zero() {
+            Self::FIRST
+        } else {
+            (self.delay * 2).min(Self::LONGEST)
+        };
+        self.paused_until = Some(now + self.delay);
+        Some(self.delay)
     }
 }
 
@@ -5854,6 +6181,7 @@ pub async fn start_upload_server(
         kad_callback_tx,
         udp_fw_check_tx,
         abuse_tracker: Arc::new(tokio::sync::Mutex::new(AbuseTracker::new())),
+        relay_abuse: parking_lot::Mutex::new(AbuseTracker::with_limits(RELAY_ABUSE_LIMITS)),
         aich_cache: Arc::new(tokio::sync::Mutex::new(AichCache::new())),
         part_hash_cache: Arc::new(tokio::sync::Mutex::new(PartHashCache::new())),
         uncached_hash_jobs: Arc::new(tokio::sync::Semaphore::new(
@@ -5900,8 +6228,10 @@ pub async fn start_upload_server(
     let mut inbound_stream_closed = false;
     let mut download_handover_rx = super::peer_sessions::accept_download_handovers();
     let mut download_handover_closed = false;
+    let mut accept_backoff = AcceptBackoff::default();
 
     loop {
+        let accept_paused_until = accept_backoff.paused_until;
         tokio::select! {
             // Fair (unbiased) polling across the three arms. A `biased;` order
             // here polled `accept()` first every iteration, so under sustained
@@ -5910,9 +6240,17 @@ pub async fn start_upload_server(
             // drives queue upkeep and the callback-serve arm is a firewalled
             // node's ONLY upload route. Random-order polling lets every ready
             // arm make progress; the OS backlog still buffers pending accepts.
-            accepted = listener.accept() => {
+            //
+            // Accepting alone is paused while it keeps failing.
+            _ = tokio::time::sleep_until(
+                accept_paused_until.unwrap_or_else(tokio::time::Instant::now)
+            ), if accept_paused_until.is_some() => {
+                accept_backoff.paused_until = None;
+            }
+            accepted = listener.accept(), if accept_paused_until.is_none() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
+                        accept_backoff = AcceptBackoff::default();
                         let server = server.clone();
 
                         // Extract IPv4 from both native V4 and V6-mapped-V4 (::ffff:x.x.x.x).
@@ -6125,7 +6463,16 @@ pub async fn start_upload_server(
                         });
                     }
                     Err(e) => {
-                        warn!("TCP accept error: {e}");
+                        let first = accept_backoff.delay.is_zero();
+                        match accept_backoff.note_failure(e.kind(), tokio::time::Instant::now()) {
+                            None => debug!("TCP accept: a connection went before it was accepted: {e}"),
+                            Some(_) if first => {
+                                warn!("TCP accept error: {e}; pausing accepts until it clears");
+                            }
+                            Some(delay) => {
+                                debug!("TCP accept still failing ({e}); next try in {delay:?}");
+                            }
+                        }
                     }
                 }
             }
@@ -6364,6 +6711,10 @@ pub async fn start_upload_server(
                 );
                 let relay_ip = req.peer_addr.ip();
                 let relayed_admission = if relayed && !relay_ip.is_unspecified() {
+                    if server.relay_abuse.lock().is_banned(&relay_ip) {
+                        debug!("Dropping relayed stream via {relay_ip}: that relay is past its abuse limits");
+                        continue;
+                    }
                     match RelayedAdmission::admit(
                         &server.ip_connection_counts,
                         relay_ip,
@@ -6504,6 +6855,10 @@ impl UploadHandler {
     ///
     /// Never over a relay. A relay operator forwards sessions as a favour to
     /// friends, and a file would turn that into carrying gigabytes for them.
+    ///
+    /// False when the peer was turned away or never finished asking, which the
+    /// caller counts against it. A feed answering "busy" or "not ours" is not
+    /// that: followers are expected to come back.
     async fn serve_file_stream(
         &self,
         first: u8,
@@ -6512,11 +6867,11 @@ impl UploadHandler {
         peer: super::secure_stream::SecurePeerIdentity,
         relayed: bool,
         deadline: tokio::time::Instant,
-    ) -> anyhow::Result<()> {
+    ) -> bool {
         use crate::network::ember::{attach, attach_tcp, relay};
         if relayed {
             debug!("Refusing a file stream over a relayed session");
-            return Ok(());
+            return false;
         }
         let mut header = [0u8; 7];
         header[0] = first;
@@ -6526,7 +6881,7 @@ impl UploadHandler {
                 tokio::time::timeout_at(deadline, reader.read_exact(&mut header[1..])).await,
                 Ok(Ok(_))
             ) {
-                return Ok(());
+                return false;
             }
             let served = relay::serve_feed_stream(
                 &mut reader,
@@ -6538,15 +6893,16 @@ impl UploadHandler {
                 false,
             )
             .await;
+            let understood = served.is_ok();
             if let Ok(Some(xfer_id)) = served {
                 if attach_tcp::tcp_stream_delivered(&mut reader, &mut writer).await {
                     crate::network::feed_direct::note_downloaded(&xfer_id, peer.ember_hash);
                 }
             }
-            return Ok(());
+            return understood;
         }
         let Some(serve) = self.file_stream_serve.clone() else {
-            return Ok(());
+            return false;
         };
         // Only friends are ever granted a chat attachment, and the secure
         // stream has already proven who this is. Refuse a stranger before
@@ -6555,13 +6911,13 @@ impl UploadHandler {
             && !self.friend_hashes.read().await.contains(&peer.ember_hash)
         {
             debug!("Refusing a chat attachment stream from a non-friend");
-            return Ok(());
+            return false;
         }
         if !matches!(
             tokio::time::timeout_at(deadline, reader.read_exact(&mut header[1..])).await,
             Ok(Ok(_))
         ) {
-            return Ok(());
+            return false;
         }
         if first == attach::ATTACH_STREAM_MSG_TYPE {
             let Some((served, progress)) = relay::serve_chat_attachment_stream(
@@ -6577,7 +6933,7 @@ impl UploadHandler {
             )
             .await
             else {
-                return Ok(());
+                return false;
             };
             let delivered =
                 served.is_ok() && attach_tcp::tcp_stream_delivered(&mut reader, &mut writer).await;
@@ -6598,8 +6954,10 @@ impl UploadHandler {
             if served.is_ok() {
                 let _ = attach_tcp::tcp_stream_delivered(&mut reader, &mut writer).await;
             }
+            // Nothing sent: no live grant of ours is this member's.
+            return matches!(served, Ok(sent) if sent > 0);
         }
-        Ok(())
+        true
     }
 
     fn advertised_tcp_port(&self) -> u16 {
@@ -6666,6 +7024,7 @@ impl UploadHandler {
         current_file_hash: Option<[u8; 16]>,
         queue_join_time: std::time::Instant,
         credit_peer_ip: u32,
+        secident_key: Option<[u8; 32]>,
     ) -> bool {
         // Same PoP gate as the initial queue-insertion
         // site: re-admitting after session-expire
@@ -6684,6 +7043,14 @@ impl UploadHandler {
         let cm = self.credit_manager.read().await;
         let idx_snap = self.local_index.read().await;
         let mut queue = self.upload_queue.lock().await;
+        // As at the insertion site: moving a row here from another address
+        // counts as adding one to this address.
+        if queue
+            .iter()
+            .any(|e| e.identity == *queue_identity && row_move_over_ip_cap(&queue, e, peer_addr.ip()))
+        {
+            return false;
+        }
         if let Some(entry) = queue.iter_mut().find(|e| e.identity == *queue_identity) {
             // Same live-session bind as the initial
             // queue-insertion site: while this session
@@ -6702,14 +7069,19 @@ impl UploadHandler {
                 peer_addr,
                 hello_caps.tcp_port,
                 proven_session_ember_pubkey(secure_v2_authenticated, hello_caps),
-            ) {
+            ) && !secident_key_matches_row(entry, secident_key)
+            {
                 return false;
             }
             let same_session = bound_addr == Some(peer_addr);
             if !same_session {
                 entry.is_friend_slot = false;
                 entry.ember_verified = false;
+                entry.secident_key = row_secident_label(&cm, &peer_user_hash, peer_addr, secident_key);
             }
+            // Earned by a wait that is over, whoever's it was: `join_time`
+            // restarts below.
+            entry.add_next_connect = false;
             entry.current_addr = Some(peer_addr);
             entry.last_ip = Some(peer_addr.ip());
             entry.credit_ip = credit_peer_ip;
@@ -6826,7 +7198,50 @@ impl UploadHandler {
     /// download cancelled here, a file deleted or unshared, or one now
     /// restricted, which the peer is told alike.
     async fn upload_file_gone(&self, file_hash: &[u8; 16], peer: PeerFileAccess) -> bool {
-        friends_only_snapshot_ready(&self.friends_only_hashes) && self.resolve_upload_file(file_hash, peer).await.is_none()
+        self.misses_are_final() && self.resolve_upload_file(file_hash, peer).await.is_none()
+    }
+
+    /// Whether a file we cannot find is one we do not have. Not while startup
+    /// is still loading the friends-only catalog, or putting last session's
+    /// files back in the Library index.
+    fn misses_are_final(&self) -> bool {
+        misses_are_final_when(
+            friends_only_snapshot_ready(&self.friends_only_hashes),
+            crate::commands::sharing::startup_library_loading(),
+        )
+    }
+
+    /// [`Self::resolve_upload_file`] for a peer's file request, and whether a
+    /// miss may be answered with `OP_FILEREQANSNOFIL`.
+    ///
+    /// Not while the Library is loading: eMule gives a source that says so up
+    /// for the file for 45 minutes (`CPartFile::m_DeadSourceList`), and Ember
+    /// for the rest of its run. One that says nothing, or hangs up, it leaves
+    /// alone for 15 (`CUpDownClient::Disconnected`, from `DS_CONNECTED`), so
+    /// nothing is said; and since that still costs the peer a wait, the request
+    /// is held first for as long as it waits for an answer. Once a session,
+    /// and never for one we are sending to, whose slot would stall with it.
+    async fn resolve_requested_file(
+        &self,
+        file_hash: &[u8; 16],
+        peer: PeerFileAccess,
+        slot_active: bool,
+        waited: &mut bool,
+    ) -> (Option<ResolvedUploadFile>, bool) {
+        let may_wait = may_wait_for_library(
+            slot_active,
+            *waited,
+            self.misses_are_final(),
+            crate::storage::known_files::unread_at_startup(),
+        );
+        *waited |= may_wait;
+        let wait = if may_wait { LIBRARY_LOADING_WAIT } else { std::time::Duration::ZERO };
+        resolve_while_loading(
+            || self.misses_are_final(),
+            move || self.resolve_upload_file(file_hash, peer),
+            wait,
+        )
+        .await
     }
 
     /// Charge a file request we could not serve — answered with
@@ -6835,7 +7250,8 @@ impl UploadHandler {
     /// (see `AbuseTracker::record_file_not_found`).
     /// Nothing is charged while the friends-only catalog is still loading:
     /// every indexed file is refused to strangers alike until it lands, so
-    /// those misses say nothing about the asker.
+    /// those misses say nothing about the asker. Nor while the Library index
+    /// is, when peers queued since last session ask for files not back in it.
     ///
     /// Nor for anything a mutual friend asks on a session that proved it
     /// (secure v2). The exemption has to cover every miss, not just
@@ -6849,7 +7265,7 @@ impl UploadHandler {
         peer: PeerFileAccess,
         file_hash: [u8; 16],
     ) {
-        if !friends_only_snapshot_ready(&self.friends_only_hashes) {
+        if !self.misses_are_final() {
             return;
         }
         if mutual_friend_access(
@@ -6863,10 +7279,8 @@ impl UploadHandler {
             return;
         }
         let banned = self
-            .abuse_tracker
-            .lock()
-            .await
-            .record_file_not_found(peer_ip, file_hash);
+            .record_abuse(peer_ip, |tracker, ip| tracker.record_file_not_found(ip, file_hash))
+            .await;
         if banned {
             self.emit_auto_ban(peer_ip, "excessive file-not-found requests (hash probing)")
                 .await;
@@ -6900,7 +7314,7 @@ impl UploadHandler {
                 // Break out (instead of returning) so an in-progress download of
                 // the same hash can still fall through to the transfer-manager
                 // branch below — `shared` only governs completed, indexed files.
-                if !file.shared {
+                if !row_is_offered(&file, file_hash, &self.friends_only_hashes) {
                     tracing::debug!("Rejecting resolve for unshared file: {}", hash_hex);
                     break 'shared;
                 }
@@ -7152,7 +7566,9 @@ impl UploadHandler {
             let index = self.local_index.read().await;
             index
                 .get_by_hash(&hash_hex)
-                .is_some_and(|f| f.is_public_listable())
+                .is_some_and(|f| {
+                    f.is_public_listable() && row_is_offered(f, file_hash, &self.friends_only_hashes)
+                })
         };
         if self.hash_is_friends_only(file_hash).await {
             return mutual_friend_access(
@@ -7239,6 +7655,7 @@ impl UploadHandler {
                     }
                     let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash).is_some_and(|h| {
                         friends_only_snapshot_contains(&self.friends_only_hashes, &h)
+                            || unshared_snapshot_contains(&self.friends_only_hashes, &h)
                     });
                     !friends_only_from_sources(snapshot_hit, snapshot_ready, Some(f.friends_only))
                 })
@@ -7270,8 +7687,10 @@ impl UploadHandler {
                 if !f.is_friend_visible() {
                     return false;
                 }
-                let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash)
-                    .is_some_and(|h| friends_only_snapshot_contains(&self.friends_only_hashes, &h));
+                let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash).is_some_and(|h| {
+                    friends_only_snapshot_contains(&self.friends_only_hashes, &h)
+                        || unshared_snapshot_contains(&self.friends_only_hashes, &h)
+                });
                 !friends_only_from_sources(snapshot_hit, snapshot_ready, Some(f.friends_only))
             })
             .take(MAX_BROWSE_ANSWER_FILES)
@@ -7390,6 +7809,7 @@ impl UploadHandler {
         let hashes: Vec<[u8; 16]> = {
             let queue = self.upload_queue.lock().await;
             QUEUE_WAITING.store(queue.len(), std::sync::atomic::Ordering::Relaxed);
+            forget_ended_relayed_sessions(&queue);
             if queue.is_empty() {
                 return;
             }
@@ -7637,13 +8057,40 @@ impl UploadHandler {
     /// that a peer hammering them inside one connection is still accounted for
     /// — `AbuseTracker`'s ordinary counting is per connection.
     async fn note_abusive_request(&self, ip: std::net::IpAddr) {
-        let banned = {
-            let mut tracker = self.abuse_tracker.lock().await;
-            tracker.record_abusive_request(ip)
-        };
+        let banned = self
+            .record_abuse(ip, |tracker, ip| tracker.record_abusive_request(ip))
+            .await;
         if banned {
             self.emit_auto_ban(ip, "excessive hash/index requests").await;
         }
+    }
+
+    /// Charge a secure stream that ended before it became a session: the
+    /// handshake failed, or it asked for something it is not given. Those
+    /// return before the per-connection count, so without this one address
+    /// could make us do the handshake as fast as it could dial.
+    async fn note_refused_secure_stream(&self, ip: std::net::IpAddr) {
+        let banned = self
+            .record_abuse(ip, |tracker, ip| tracker.record_abusive_request(ip))
+            .await;
+        if banned {
+            self.emit_auto_ban(ip, "excessive refused secure streams").await;
+        }
+    }
+
+    /// Run `count` for the session at `ip` against the address answerable for
+    /// it: its own, or the peer relay it came through. Counted at a relayed
+    /// session's stand-in, every new stream started from nothing. Returns what
+    /// `count` does, whether that address is past its limit.
+    async fn record_abuse(
+        &self,
+        ip: std::net::IpAddr,
+        count: impl FnOnce(&mut AbuseTracker, std::net::IpAddr) -> bool,
+    ) -> bool {
+        if let Some(relay) = relay_behind(ip) {
+            return count(&mut self.relay_abuse.lock(), relay);
+        }
+        count(&mut *self.abuse_tracker.lock().await, ip)
     }
 
     /// One of the [`MAX_CONCURRENT_UNCACHED_HASH_JOBS`] places, without
@@ -7708,8 +8155,11 @@ impl UploadHandler {
 
     async fn emit_auto_ban(&self, ip: std::net::IpAddr, reason: &str) {
         // A relayed session's stand-in address names nobody; banning it
-        // would only persist a dead entry.
+        // would only persist a dead entry, and its relay may be innocent. So
+        // only this session is closed. New streams through the relay are
+        // refused at admission while `relay_abuse` holds it past its limit.
         if is_relayed_session_ip(ip) {
+            cut_relayed_session(ip);
             return;
         }
         let v4 = match ip {
@@ -7741,6 +8191,9 @@ impl UploadHandler {
     /// ban now tears the live transfer down promptly. Matches the accept
     /// loop's fail-closed policy: a poisoned lock is treated as "banned".
     fn peer_is_banned(&self, user_hash: &[u8; 16], peer_addr: &SocketAddr) -> bool {
+        if relayed_session_cut(peer_addr.ip()) {
+            return true;
+        }
         if *user_hash != [0u8; 16] {
             match self.banned_hashes.read() {
                 Ok(set) => {
@@ -8047,27 +8500,25 @@ impl UploadHandler {
         let push_grant_file_hash = req.push_grant_file_hash;
         let push_grant_accepted = req.push_grant_accepted;
         let peer_hash = req.user_hash.filter(|h| *h != [0u8; 16]);
-        // A waiter was filtered when it connected in, but a push-grant dials an
+        // A waiter was let in when it connected, but a push-grant dials an
         // address remembered since, possibly from the last session and before
-        // the filter was updated. Fail closed as the inbound check does.
-        if push_grant_file_hash.is_some()
-            && self
-                .filter_incoming_connections
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
-                // A poisoned lock still refuses, but says nothing about the
-                // peer, so it is not a reason to drop the waiter.
-                let Ok(snap) = self.shared_ip_filter.read() else {
-                    anyhow::bail!("connect_and_serve {peer_addr}: the IP filter cannot be read");
-                };
-                let blocked = snap.is_blocked(v4);
-                drop(snap);
-                if blocked {
-                    return Err(PeerNotReached(format!(
-                        "connect_and_serve {peer_addr}: blocked by the IP filter"
-                    ))
-                    .into());
+        // the lists were updated.
+        if push_grant_file_hash.is_some() || req.secure_friend_ember_hash.is_some() {
+            match serve_dial_refusal(
+                peer_addr.ip(),
+                self.filter_incoming_connections
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                &self.shared_ip_filter,
+                &self.banned_ips,
+            ) {
+                None => {}
+                Some(ServeDialRefusal::Address(why)) => {
+                    return Err(PeerNotReached(format!("connect_and_serve {peer_addr}: {why}")).into());
+                }
+                // Says nothing about the peer, so it is no reason to drop the
+                // waiter, which backs off instead.
+                Some(ServeDialRefusal::NotNow(why)) => {
+                    anyhow::bail!("connect_and_serve {peer_addr}: {why}");
                 }
             }
         }
@@ -8514,14 +8965,17 @@ impl UploadHandler {
                         Ok(Ok(byte)) => byte,
                         Ok(Err(e)) if is_connection_closed(&e) => {
                             info!("Secure connection from {peer_addr} closed immediately");
+                            self.note_refused_secure_stream(peer_addr.ip()).await;
                             return Ok(());
                         }
                         Ok(Err(e)) => {
                             info!("Secure connection read failed from {peer_addr}: {e}");
+                            self.note_refused_secure_stream(peer_addr.ip()).await;
                             return Ok(());
                         }
                         Err(_) => {
                             info!("Timeout waiting for the first packet from secure peer {peer_addr}");
+                            self.note_refused_secure_stream(peer_addr.ip()).await;
                             return Ok(());
                         }
                     };
@@ -8534,7 +8988,7 @@ impl UploadHandler {
                         if let Some(socket) = socket {
                             let _ = socket.set_send_buffer_size(FILE_STREAM_SEND_BUFFER_BYTES);
                         }
-                        return self
+                        if !self
                             .serve_file_stream(
                                 first,
                                 boxed_reader,
@@ -8543,7 +8997,11 @@ impl UploadHandler {
                                 relayed,
                                 deadline,
                             )
-                            .await;
+                            .await
+                        {
+                            self.note_refused_secure_stream(peer_addr.ip()).await;
+                        }
+                        return Ok(());
                     }
                     drop(socket);
                     (
@@ -8587,7 +9045,15 @@ impl UploadHandler {
                             ),
                         )
                         .await
-                        .map_err(|_| anyhow::anyhow!("secure-stream negotiation timed out"))??;
+                        .map_err(|_| anyhow::anyhow!("secure-stream negotiation timed out"))
+                        .and_then(|negotiated| negotiated);
+                        let secure = match secure {
+                            Ok(secure) => secure,
+                            Err(e) => {
+                                self.note_refused_secure_stream(peer_addr.ip()).await;
+                                return Err(e);
+                            }
+                        };
                         // Continue as a stream secured before it got here, so
                         // the first inner byte is checked for a chat
                         // attachment or room transfer as it is there.
@@ -8612,7 +9078,7 @@ impl UploadHandler {
                     }
                 };
 
-                let (proto, opcode, hd) = match tokio::time::timeout_at(
+                let hello = tokio::time::timeout_at(
                     preauth_deadline.expect("inbound streams have a pre-auth deadline"),
                     async {
                         if let Some(first) = first_inner_byte {
@@ -8622,8 +9088,13 @@ impl UploadHandler {
                         }
                     },
                 )
-                .await
+                .await;
+                if secure_v2_peer.is_some()
+                    && !matches!(&hello, Ok(Ok((OP_EDONKEYHEADER, OP_HELLO, _))))
                 {
+                    self.note_refused_secure_stream(peer_addr.ip()).await;
+                }
+                let (proto, opcode, hd) = match hello {
                     Ok(Ok(pkt)) => pkt,
                     Ok(Err(e)) if is_connection_closed(&e) => {
                         info!("Punch/relay-adopted connection from {peer_addr} closed immediately");
@@ -8746,7 +9217,15 @@ impl UploadHandler {
                         ),
                     )
                     .await
-                    .map_err(|_| anyhow::anyhow!("secure-stream negotiation timed out"))??;
+                    .map_err(|_| anyhow::anyhow!("secure-stream negotiation timed out"))
+                    .and_then(|negotiated| negotiated);
+                    let secure = match secure {
+                        Ok(secure) => secure,
+                        Err(e) => {
+                            self.note_refused_secure_stream(peer_addr.ip()).await;
+                            return Err(e);
+                        }
+                    };
                     return Box::pin(self.run_session(
                         peer_addr,
                         ConnInit::InboundStream {
@@ -9704,9 +10183,9 @@ impl UploadHandler {
         // outbound callback serves: we dialed this peer, so it never made an
         // inbound request that should count against a rate limit.
         if !outbound {
-            let mut tracker = self.abuse_tracker.lock().await;
-            let banned = tracker.record_request(peer_addr.ip());
-            drop(tracker);
+            let banned = self
+                .record_abuse(peer_addr.ip(), |tracker, ip| tracker.record_request(ip))
+                .await;
             if banned {
                 self.emit_auto_ban(peer_addr.ip(), "excessive upload requests (rate limit)")
                     .await;
@@ -9812,6 +10291,10 @@ impl UploadHandler {
         // `CreditManager::note_session_bound_ember`).
         let mut session_bound_ember: Option<[u8; 16]> = None;
         let mut secident_verified_here = false;
+        // Fingerprint of the SecIdent key this session proved it holds; see
+        // `QueueEntry::secident_key`.
+        let mut session_secident_key: Option<[u8; 32]> = None;
+        let mut waited_for_library = false;
         // Our key-link challenge to this peer, the ones we answer, and a
         // proof waiting for its user hash's first proven SecIdent key
         // (`super::key_link`). A verified proof ties the user hash to the
@@ -11450,6 +11933,14 @@ impl UploadHandler {
                             }
                             cm.proven_public_key(&peer_user_hash).map(<[u8]>::to_vec)
                         };
+                        session_secident_key =
+                            proven_key.as_deref().map(secident_fingerprint);
+                        note_row_secident_key(
+                            &mut self.upload_queue.lock().await,
+                            &queue_identity,
+                            peer_addr,
+                            session_secident_key,
+                        );
                         // A key-link proof that came before this user hash
                         // had a proven key is checked against it now.
                         if let Some(signer) = proven_key.and_then(|key| {
@@ -11527,7 +12018,15 @@ impl UploadHandler {
                         }
                         current_file_hash = Some(hash);
 
-                        if let Some(file) = self.resolve_upload_file(&hash, PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }).await {
+                        let (found, miss_is_final) = self
+                            .resolve_requested_file(
+                                &hash,
+                                PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated },
+                                slot_guard.is_active(),
+                                &mut waited_for_library,
+                            )
+                            .await;
+                        if let Some(file) = found {
                             // Adopt the peer-named hash into its queue row only
                             // after confirming we will actually serve that file
                             // to this peer — eMule likewise sets `reqfile` only
@@ -11629,6 +12128,10 @@ impl UploadHandler {
                                 .await;
 
                             total_size = file.size;
+                        } else if !miss_is_final {
+                            debug!("Not answering {peer_addr} for {}: the Library is still loading", hex::encode(hash));
+                            current_file_hash = None;
+                            total_size = 0;
                         } else {
                             write_packet_async(
                                 &mut writer,
@@ -11663,7 +12166,15 @@ impl UploadHandler {
                         current_file_hash = requested;
                     }
                     if let Some(hash) = requested {
-                        if let Some(file) = self.resolve_upload_file(&hash, PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }).await {
+                        let (found, miss_is_final) = self
+                            .resolve_requested_file(
+                                &hash,
+                                PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated },
+                                slot_guard.is_active(),
+                                &mut waited_for_library,
+                            )
+                            .await;
+                        if let Some(file) = found {
                             // eMule ProcessExtendedInfo: bytes after the 16-byte
                             // hash carry the downloader's advertised part status
                             // (ExtendedRequests v1+ — partcount u16 + bitmap).
@@ -11693,6 +12204,12 @@ impl UploadHandler {
                                 &resp,
                             )
                             .await?;
+                        } else if !miss_is_final {
+                            debug!("Not answering {peer_addr} for {}: the Library is still loading", hex::encode(hash));
+                            if !slot_guard.is_active() {
+                                current_file_hash = None;
+                                total_size = 0;
+                            }
                         } else {
                             write_packet_async(
                                 &mut writer,
@@ -11881,7 +12398,8 @@ impl UploadHandler {
                                     peer_addr,
                                     hello_caps.tcp_port,
                                     proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                                ) {
+                                ) || secident_key_matches_row(&queue[pos], session_secident_key)
+                                {
                                     removed_queue_entry = Some(queue.remove(pos));
                                     true
                                 } else {
@@ -11892,10 +12410,19 @@ impl UploadHandler {
                         };
                         if queue.is_empty() {
                             true
-                        } else if own_row.is_some_and(|pos| queue[pos].add_next_connect) {
+                        } else if own_row.is_some_and(|pos| {
+                            queue[pos].add_next_connect
+                                && (session_may_inherit_seniority(
+                                    &queue[pos],
+                                    peer_addr,
+                                    proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
+                                ) || secident_key_matches_row(&queue[pos], session_secident_key))
+                        }) {
                             // eMule m_bAddNextConnect: this reconnecting peer was flagged
                             // (it would have won while disconnected), so grant it the next
                             // slot ahead of normal scoring and drop its queue entry. The
+                            // turn is the wait's, so it takes what inheriting the wait
+                            // does: the user hash alone is replayable. The
                             // shared `slot_guard.try_activate` below still gates on a free
                             // slot, so this cannot over-grant.
                             take_own_row(&mut queue)
@@ -11942,7 +12469,21 @@ impl UploadHandler {
                                     take_own_row(&mut queue)
                                 }
                                 Some(_) => false,
-                                None => true,
+                                None => {
+                                    // This turn uses up the peer's own wait. Left
+                                    // behind, its row was flagged for the next
+                                    // slot too, on seniority already spent.
+                                    if own_row.is_some_and(|pos| {
+                                        session_may_inherit_seniority(
+                                            &queue[pos],
+                                            peer_addr,
+                                            proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
+                                        ) || secident_key_matches_row(&queue[pos], session_secident_key)
+                                    }) {
+                                        take_own_row(&mut queue);
+                                    }
+                                    true
+                                }
                             }
                         }
                     };
@@ -11961,7 +12502,8 @@ impl UploadHandler {
                             &removed,
                             peer_addr,
                             proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                        ) {
+                        ) || secident_key_matches_row(&removed, session_secident_key)
+                        {
                             queue_join_time = removed.join_time;
                             queue_join_inherited = true;
                         } else {
@@ -12028,7 +12570,27 @@ impl UploadHandler {
                                 peer_addr,
                                 hello_caps.tcp_port,
                                 proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                            ) {
+                            ) && !secident_key_matches_row(&queue[pos], session_secident_key)
+                            {
+                                drop(queue);
+                                drop(idx_snap);
+                                drop(cm);
+                                break;
+                            }
+                            let may_inherit = session_may_inherit_seniority(
+                                &queue[pos],
+                                peer_addr,
+                                proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
+                            ) || secident_key_matches_row(&queue[pos], session_secident_key);
+                            // Taking a row over from another address adds one to
+                            // this address, so it is capped as a new row is.
+                            // Uncapped, one address holding other waiters' user
+                            // hashes could restart every wait on the list.
+                            if row_move_over_ip_cap(&queue, &queue[pos], peer_addr.ip()) {
+                                debug!(
+                                    "Per-IP upload-queue cap reached for {}; not moving a waiting row to it",
+                                    peer_addr.ip(),
+                                );
                                 drop(queue);
                                 drop(idx_snap);
                                 drop(cm);
@@ -12038,17 +12600,16 @@ impl UploadHandler {
                             if !same_session {
                                 queue[pos].is_friend_slot = false;
                                 queue[pos].ember_verified = false;
+                                queue[pos].secident_key = None;
                             }
-                            if !session_may_inherit_seniority(
-                                &queue[pos],
-                                peer_addr,
-                                proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                            ) {
+                            if !may_inherit {
                                 warn!(
                                     "Queue row reclaimed by {peer_addr} from a new address without \
                                      Ember verification; restarting its wait"
                                 );
                                 queue[pos].join_time = std::time::Instant::now();
+                                // Won by the wait just restarted.
+                                queue[pos].add_next_connect = false;
                             }
                             queue_join_time = queue[pos].join_time;
                             queue_join_inherited = false;
@@ -12229,6 +12790,8 @@ impl UploadHandler {
                                 &queue_identity, my_score, join_time,
                             )
                         };
+                        let label = row_secident_label(&cm, &peer_user_hash, peer_addr, session_secident_key);
+                        note_row_secident_key(&mut queue, &queue_identity, peer_addr, label);
                         drop(queue);
                         drop(idx_snap);
                         drop(cm);
@@ -12499,9 +13062,22 @@ impl UploadHandler {
                                 current_file_hash,
                                 queue_join_time,
                                 credit_peer_ip,
+                                session_secident_key,
                             )
                             .await
                         {
+                            let label = row_secident_label(
+                                &*self.credit_manager.read().await,
+                                &peer_user_hash,
+                                peer_addr,
+                                session_secident_key,
+                            );
+                            note_row_secident_key(
+                                &mut self.upload_queue.lock().await,
+                                &queue_identity,
+                                peer_addr,
+                                label,
+                            );
                             queued_identity = Some(queue_identity.clone());
                         } else {
                             debug!("Upload queue full re-admitting {peer_addr} after its slot ended");
@@ -13710,10 +14286,23 @@ impl UploadHandler {
                                 current_file_hash,
                                 queue_join_time,
                                 credit_peer_ip,
+                                session_secident_key,
                             )
                             .await;
 
                         if re_queued {
+                            let label = row_secident_label(
+                                &*self.credit_manager.read().await,
+                                &peer_user_hash,
+                                peer_addr,
+                                session_secident_key,
+                            );
+                            note_row_secident_key(
+                                &mut self.upload_queue.lock().await,
+                                &queue_identity,
+                                peer_addr,
+                                label,
+                            );
                             // Re-arm the promotion poller now that we've confirmed
                             // a queue entry exists to promote it from.
                             queued_identity = Some(queue_identity.clone());
@@ -14108,6 +14697,9 @@ impl UploadHandler {
                                 warn!("Failed to compute hashset: {e}");
                             }
                         }
+                    } else {
+                        // Silence tells the asker as much as a refusal does.
+                        self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, req_hash).await;
                     }
                 }
 
@@ -14129,6 +14721,7 @@ impl UploadHandler {
                                     &file_ident.md4_hash,
                                 )
                                 .await?;
+                                self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, file_ident.md4_hash).await;
                                 continue;
                             }
                             let request_md4 = (options & 0x01) != 0;
@@ -14312,6 +14905,8 @@ impl UploadHandler {
                                 )
                                 .await?;
                             }
+                        } else {
+                            self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, file_ident.md4_hash).await;
                         }
                     }
                 }
@@ -14326,7 +14921,15 @@ impl UploadHandler {
                     ) {
                         Ok(mpreq) => {
                             let hash_hex = hex::encode(mpreq.file_hash);
-                            if let Some(file) = self.resolve_upload_file(&mpreq.file_hash, PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }).await {
+                            let (found, miss_is_final) = self
+                                .resolve_requested_file(
+                                    &mpreq.file_hash,
+                                    PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated },
+                                    slot_guard.is_active(),
+                                    &mut waited_for_library,
+                                )
+                                .await;
+                            if let Some(file) = found {
                             let local_ident = FileIdentifier {
                                 md4_hash: mpreq.file_hash,
                                 file_size: Some(file.size),
@@ -14514,6 +15117,8 @@ impl UploadHandler {
                                         self.sx_overhead.record_upload((6 + resp.len()) as u64);
                                     }
                                 }
+                            } else if !miss_is_final {
+                                debug!("Not answering {peer_addr} for {hash_hex}: the Library is still loading");
                             } else {
                                 write_packet_async(
                                     &mut writer,
@@ -14604,7 +15209,8 @@ impl UploadHandler {
                     let internal_udp_port = u16::from_le_bytes([payload[0], payload[1]]);
                     let external_udp_port = u16::from_le_bytes([payload[2], payload[3]]);
                     let receiver_udp_key = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                    if let std::net::IpAddr::V4(peer_ip) = peer_addr.ip() {
+                    // A relayed session has no address of the peer's to test.
+                    if let Some(std::net::IpAddr::V4(peer_ip)) = attach_addr.map(|a| a.ip()) {
                         let _ = self.udp_fw_check_tx.send(UdpFirewallCheckRequest {
                             peer_ip,
                             internal_udp_port,
@@ -14763,6 +15369,7 @@ impl UploadHandler {
                             // disconnects.
                             write_packet_async(&mut writer, OP_EMULEPROT, OP_AICHANSWER, &req_hash)
                                 .await?;
+                            self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, req_hash).await;
                         }
                     }
                 }
@@ -14783,20 +15390,23 @@ impl UploadHandler {
                             )
                             .await?;
                         }
+                    } else {
+                        self.note_unservable_file_request(peer_addr.ip(), PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }, req_hash).await;
                     }
                 }
 
                 // eMule Public IP exchange: respond with the peer's IP
+                // — unless it came through a relay, when the address here is a
+                // stand-in it would take for its own public one.
+                (OP_EMULEPROT, OP_PUBLICIP_REQ) if attach_addr.is_none() => {
+                    debug!("Not answering OP_PUBLICIP_REQ on a relayed session");
+                }
                 (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
-                    let ip_bytes = match peer_addr.ip() {
-                        IpAddr::V4(v4) => u32::from_be_bytes(v4.octets()),
-                        _ => 0,
-                    };
                     write_packet_async(
                         &mut writer,
                         OP_EMULEPROT,
                         OP_PUBLICIP_ANSWER,
-                        &ip_bytes.to_le_bytes(),
+                        &public_ip_answer(peer_addr.ip()),
                     ).await?;
                     debug!("Sent OP_PUBLICIP_ANSWER ({}) to {peer_addr}", peer_addr.ip());
                 }
@@ -16207,6 +16817,15 @@ fn parse_request_parts_i64(payload: &[u8]) -> anyhow::Result<Vec<(u64, u64)>> {
     Ok(offsets)
 }
 
+/// `OP_PUBLICIP_ANSWER`'s payload: the octets in order, as eMule writes its
+/// network-order address. Zero for a peer with no IPv4 address.
+fn public_ip_answer(ip: IpAddr) -> [u8; 4] {
+    match ip {
+        IpAddr::V4(v4) => v4.octets(),
+        IpAddr::V6(_) => [0; 4],
+    }
+}
+
 fn parse_aich_root_hash(hex_str: &str) -> Option<[u8; 20]> {
     let bytes = hex::decode(hex_str).ok()?;
     if bytes.len() != 20 {
@@ -16638,6 +17257,17 @@ fn is_connection_closed(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
+mod public_ip_answer_tests {
+    use super::*;
+
+    #[test]
+    fn the_public_ip_answer_keeps_the_octets_in_order() {
+        assert_eq!(public_ip_answer(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))), [203, 0, 113, 7]);
+        assert_eq!(public_ip_answer(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)), [0; 4]);
+    }
+}
+
+#[cfg(test)]
 mod unique_served_tests {
     use super::*;
 
@@ -16935,7 +17565,7 @@ mod friends_only_snapshot_tests {
             !friends_only_snapshot_contains(&set, &[0xCD; 16]),
             "unrelated hashes stay unrestricted"
         );
-        mark_friends_only_snapshot_ready(&set);
+        set_friends_only_snapshot_ready(&set, true);
         assert!(friends_only_snapshot_ready(&set));
         replace_friends_only_hashes(&set, std::iter::empty());
         assert!(
@@ -16946,6 +17576,33 @@ mod friends_only_snapshot_tests {
             friends_only_snapshot_ready(&set),
             "clearing hashes must not un-ready the snapshot"
         );
+    }
+
+    #[test]
+    fn a_catalog_found_unreadable_at_startup_unreadies_the_snapshot() {
+        assert!(snapshot_is_usable(true, false));
+        assert!(!snapshot_is_usable(true, true));
+        assert!(!snapshot_is_usable(false, false));
+    }
+
+    #[test]
+    fn an_unshared_file_is_offered_to_nobody_and_its_partial_is_not_restricted() {
+        let set: SharedFriendsOnlyHashes = Arc::new(std::sync::RwLock::new(Default::default()));
+        set_friends_only_snapshot_ready(&set, true);
+        let hash = [0xB1u8; 16];
+        let row: crate::types::FileInfo = serde_json::from_value(serde_json::json!({
+            "id": "row", "name": "a.bin", "path": "/a.bin", "size": 1,
+            "hash": hex::encode(hash), "extension": "bin", "modified_at": 0,
+        }))
+        .unwrap();
+        assert!(row.shared && row_is_offered(&row, &hash, &set));
+
+        replace_unshared_hashes(&set, crate::storage::share_intent::DeniedHashes::of(&[hash]));
+        assert!(!row_is_offered(&row, &hash, &set), "the row still says shared");
+        assert!(!friends_only_snapshot_contains(&set, &hash), "or a new download would be held back");
+
+        replace_unshared_hashes(&set, Default::default());
+        assert!(row_is_offered(&row, &hash, &set), "shared again");
     }
 
     #[test]
@@ -18749,6 +19406,7 @@ mod abuse_and_seniority_tests {
             client_software: String::new(),
             credit_ip: last_ip.map_or(0, queue_row_credit_ip),
             ember_features: 0,
+            secident_key: None,
         }
     }
 
@@ -19281,6 +19939,145 @@ mod abuse_and_seniority_tests {
         assert!(!dropped_after_unreached_dial(&someone_else, &silent.identity, dialed_at));
     }
 
+    /// Peers asking for last session's files before the index held them again
+    /// were counted as probing for hashes, and banned.
+    #[test]
+    fn a_miss_counts_only_once_catalog_and_library_are_loaded() {
+        assert!(misses_are_final_when(true, false));
+        assert!(!misses_are_final_when(true, true));
+        assert!(!misses_are_final_when(false, false));
+
+        assert!(may_wait_for_library(false, false, false, false));
+        assert!(!may_wait_for_library(false, false, false, true), "the catalog will not load");
+        assert!(!may_wait_for_library(false, false, true, false));
+        assert!(!may_wait_for_library(true, false, false, false), "a slot would stall");
+        assert!(!may_wait_for_library(false, true, false, false), "once a session");
+    }
+
+    /// A file asked for before startup has it back in the Library was refused
+    /// as missing, and we were given up as its source.
+    #[tokio::test]
+    async fn a_request_waits_for_the_library_and_a_miss_while_it_loads_is_not_final() {
+        use std::cell::Cell;
+        let secs = std::time::Duration::from_secs;
+        let looks = Cell::new(0);
+        let load_ends_after = |n: i32| {
+            looks.set(0);
+            let looks = &looks;
+            (
+                move || looks.get() >= n,
+                move || {
+                    looks.set(looks.get() + 1);
+                    let found = (looks.get() > n).then_some("file");
+                    async move { found }
+                },
+            )
+        };
+        let (done, look) = load_ends_after(1);
+        assert_eq!(resolve_while_loading(done, look, secs(12)).await, (Some("file"), true));
+        let (done, look) = load_ends_after(1_000);
+        assert_eq!(resolve_while_loading(done, look, secs(1)).await, (None, false), "still loading");
+        let (done, look) = load_ends_after(1_000);
+        assert_eq!(resolve_while_loading(done, look, secs(0)).await, (None, false));
+        assert_eq!(looks.get(), 1, "not waited for");
+        assert_eq!(
+            resolve_while_loading(|| true, || async { None::<&str> }, secs(12)).await,
+            (None, true),
+            "gone for good"
+        );
+    }
+
+    /// A user hash is anyone's to repeat, and one nobody has proved goes to the
+    /// first key presented for it; only the key the waiter itself proved
+    /// carries its wait to another address.
+    #[test]
+    fn a_wait_follows_the_secident_key_its_waiter_proved() {
+        let (key, other) = ([0x41u8; 32], [0x42u8; 32]);
+        let here = addr("81.2.69.7");
+        let mut queue = vec![waiter("81.2.69.7", 4672)];
+        let identity = queue[0].identity.clone();
+        queue[0].current_addr = Some(here);
+
+        note_row_secident_key(&mut queue, &identity, here, None);
+        assert!(!secident_key_matches_row(&queue[0], Some(key)), "never proved by the waiter");
+        assert!(!secident_key_matches_row(&queue[0], None));
+        note_row_secident_key(&mut queue, &identity, addr("81.2.69.8"), Some(other));
+        assert_eq!(queue[0].secident_key, None, "a session that does not hold the row");
+
+        note_row_secident_key(&mut queue, &identity, here, Some(key));
+        queue[0].current_addr = None;
+        assert!(!session_may_inherit_seniority(&queue[0], addr("81.2.69.8"), None));
+        assert!(secident_key_matches_row(&queue[0], Some(key)));
+        assert!(!secident_key_matches_row(&queue[0], Some(other)));
+        assert!(!secident_key_matches_row(&queue[0], None), "a copied hash with no signature");
+    }
+
+    /// A peer verified at its address is not challenged there again, so its
+    /// next session proves nothing itself, and the row it took over lost its
+    /// key.
+    #[test]
+    fn an_unchallenged_reconnect_labels_its_row_without_proving_anything() {
+        let user = [7u8; 16];
+        let (here, elsewhere) = (addr("81.2.69.7"), addr("81.2.69.8"));
+        let mut cm = CreditManager::new();
+        assert!(cm.set_public_key(user, vec![0x51; 80]));
+        assert_eq!(row_secident_label(&cm, &user, here, None), None, "not verified yet");
+        cm.set_ident_state(user, crate::network::ed2k::credits::IdentState::Verified);
+        cm.check_identity_ip(user, CreditManager::ident_ip_of(here));
+
+        let label = row_secident_label(&cm, &user, here, None);
+        assert_eq!(label, Some(secident_fingerprint(&[0x51; 80])));
+        assert_eq!(row_secident_label(&cm, &user, elsewhere, None), None, "a copied hash elsewhere");
+        let own = Some([0x52u8; 32]);
+        assert_eq!(row_secident_label(&cm, &user, here, own), own);
+
+        let mut row = waiter("81.2.69.7", 4672);
+        row.secident_key = label;
+        assert!(!secident_key_matches_row(&row, None), "a copied hash at the same address gains nothing");
+        assert!(secident_key_matches_row(&row, label), "the key's holder keeps the wait anywhere");
+    }
+
+    /// A dial that serves a peer follows the listener's rule. Held to the
+    /// filter whatever the listener did, a friend at a filtered address lost
+    /// the queue place a stranger there would have kept.
+    #[test]
+    fn a_serve_dial_follows_the_rule_the_peer_was_let_in_by() {
+        use crate::network::kad::ip_filter::IpFilter;
+        let at = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let banned: SharedBannedIps =
+            Arc::new(std::sync::RwLock::new([std::net::Ipv4Addr::new(81, 2, 69, 7)].into()));
+        let listed = IpFilter::new(true, false).create_shared_snapshot();
+        {
+            let mut snap = listed.write().unwrap();
+            let ip = u32::from(std::net::Ipv4Addr::new(81, 2, 69, 8));
+            snap.ranges = vec![(ip, ip)];
+            snap.range_hits = vec![std::sync::atomic::AtomicU64::new(0)];
+            snap.ranges_ready = true;
+        }
+        let loading = IpFilter::new(true, false).create_shared_snapshot();
+
+        assert_eq!(serve_dial_refusal(at("81.2.69.8"), false, &listed, &banned), None, "let in as it was");
+        assert!(matches!(
+            serve_dial_refusal(at("81.2.69.8"), true, &listed, &banned),
+            Some(ServeDialRefusal::Address(_))
+        ));
+        assert_eq!(serve_dial_refusal(at("81.2.69.9"), true, &listed, &banned), None);
+        for filter_incoming in [false, true] {
+            for ip in ["81.2.69.7", "::ffff:81.2.69.7"] {
+                assert!(matches!(
+                    serve_dial_refusal(at(ip), filter_incoming, &loading, &banned),
+                    Some(ServeDialRefusal::Address(_))
+                ));
+            }
+        }
+        // A list still being read costs nobody their place.
+        assert_eq!(serve_dial_refusal(at("81.2.69.9"), false, &loading, &banned), None);
+        assert!(matches!(
+            serve_dial_refusal(at("81.2.69.9"), true, &loading, &banned),
+            Some(ServeDialRefusal::NotNow(_))
+        ));
+    }
+
     /// A connect that fails on our side, with no network or nothing to dial
     /// from, says nothing about the waiter; one the peer's side refused does.
     #[test]
@@ -19461,9 +20258,15 @@ mod abuse_and_seniority_tests {
     async fn a_queued_udp_reasker_gets_its_rank_and_user_hash() {
         let (queue, cm, idx) = udp_rank_inputs(vec![waiter("203.0.113.7", 4672)]);
         let from: IpAddr = "203.0.113.7".parse().unwrap();
-        let found =
-            udp_queue_rank_with_bans(&queue, &cm, &idx, from, 4672, &[1u8; 16], |_| false).await;
-        assert_eq!(found, UdpReasker::Queued { rank: 1, user_hash: Some([7u8; 16]) });
+        for (crypt_options, wants_crypt) in [(0, false), (0x03, true)] {
+            queue.lock().await[0].crypt_options = crypt_options;
+            let found =
+                udp_queue_rank_with_bans(&queue, &cm, &idx, from, 4672, &[1u8; 16], |_| false).await;
+            assert_eq!(
+                found,
+                UdpReasker::Queued { rank: 1, user_hash: Some([7u8; 16]), wants_crypt }
+            );
+        }
         let stranger: IpAddr = "198.51.100.1".parse().unwrap();
         let found =
             udp_queue_rank_with_bans(&queue, &cm, &idx, stranger, 4672, &[1u8; 16], |_| false)
@@ -19521,27 +20324,74 @@ mod abuse_and_seniority_tests {
 
         drop(held);
         assert!(!per_ip.lock().contains_key(&relay), "ending the sessions frees the relay");
-        assert_eq!(budget_ip(first), first, "and forgets the stand-in");
+        assert_eq!(budget_ip(first), relay, "but its rows may still be waiting");
         let direct: IpAddr = "81.2.69.7".parse().unwrap();
         assert_eq!(budget_ip(direct), direct);
     }
 
     #[test]
-    fn relayed_waiters_share_one_wider_queue_cap_instead_of_the_relays_ip() {
-        let relayed_row = |n: u8| {
-            let mut e = queue_entry(Some(relayed_session_addr().ip()), None);
-            e.identity = QueueIdentity::UserHash([n; 16]);
-            e.user_hash = [n; 16];
-            e
+    fn an_ended_relayed_session_is_forgotten_once_no_row_waits_at_it() {
+        let relay: IpAddr = "81.2.69.60".parse().unwrap();
+        let [live, waiting, gone] = [(); 3].map(|()| relayed_session_addr().ip());
+        let mut map: HashMap<IpAddr, RelayedVia> = [(live, true), (waiting, false), (gone, false)]
+            .into_iter()
+            .map(|(stand_in, live)| (stand_in, RelayedVia { relay, live, cut: false }))
+            .collect();
+        retain_live_or_waiting(&mut map, &[relayed_row(1, waiting)]);
+        assert!(map.contains_key(&live) && map.contains_key(&waiting));
+        assert!(!map.contains_key(&gone));
+    }
+
+    fn relayed_row(n: u8, stand_in: IpAddr) -> QueueEntry {
+        let mut e = queue_entry(Some(stand_in), None);
+        e.identity = QueueIdentity::UserHash([n; 16]);
+        e.user_hash = [n; 16];
+        e
+    }
+
+    /// One address opening streams as a relay used to fill the pool every
+    /// relayed waiter shared, friends on the rendezvous relay included.
+    #[test]
+    fn one_peer_relay_cannot_take_the_queue_places_of_others_or_of_friends() {
+        let per_ip = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let relay: IpAddr = "81.2.69.30".parse().unwrap();
+        let through = |relay: IpAddr| {
+            let stand_in = relayed_session_addr().ip();
+            (RelayedAdmission::admit(&per_ip, relay, stand_in).expect("under the cap"), stand_in)
         };
+        // Each session ends before the next, as a client churning streams does.
+        let queue: Vec<QueueEntry> = (0..MAX_QUEUE_ENTRIES_PER_RELAY as u8)
+            .map(|n| relayed_row(n, through(relay).1))
+            .collect();
+        let newcomer = QueueIdentity::UserHash([200u8; 16]);
+
+        let (_same, same_ip) = through(relay);
+        assert!(queue_ip_cap_reached(&queue, &newcomer, same_ip), "ended sessions still count");
+        assert!(!queue_ip_cap_reached(&queue[1..], &newcomer, same_ip));
+        assert!(
+            !queue_ip_cap_reached(&queue, &queue[0].identity, same_ip),
+            "a waiter's own row does not count against it"
+        );
+        let (_other, other_ip) = through("81.2.69.31".parse().unwrap());
+        assert!(!queue_ip_cap_reached(&queue, &newcomer, other_ip));
+        let friend_ip = relayed_session_addr().ip();
+        assert!(!queue_ip_cap_reached(&queue, &newcomer, friend_ip));
+    }
+
+    /// The rendezvous relay names no address, so friends share an allowance.
+    #[test]
+    fn friends_on_the_rendezvous_relay_share_an_allowance_of_their_own() {
         let newcomer = QueueIdentity::UserHash([200u8; 16]);
         let ip = relayed_session_addr().ip();
-        let mut queue: Vec<QueueEntry> = (0..MAX_QUEUE_ENTRIES_PER_IP as u8).map(relayed_row).collect();
-        assert!(!queue_ip_cap_reached(&queue, &newcomer, ip), "three relayed friends are not one IP");
-        queue = (0..(MAX_RELAYED_SESSIONS * MAX_QUEUE_ENTRIES_PER_IP) as u8)
-            .map(relayed_row)
-            .collect();
-        assert!(queue_ip_cap_reached(&queue, &newcomer, ip));
+        let friends = |n: usize| -> Vec<QueueEntry> {
+            (0..n as u8).map(|n| relayed_row(n, relayed_session_addr().ip())).collect()
+        };
+        assert!(
+            !queue_ip_cap_reached(&friends(MAX_QUEUE_ENTRIES_PER_IP), &newcomer, ip),
+            "three relayed friends are not one IP"
+        );
+        let full = friends(MAX_FRIEND_RELAYED_SESSIONS * MAX_QUEUE_ENTRIES_PER_IP);
+        assert!(queue_ip_cap_reached(&full, &newcomer, ip));
 
         let direct: Vec<QueueEntry> = (0..MAX_QUEUE_ENTRIES_PER_IP as u8)
             .map(|n| {
@@ -19552,6 +20402,98 @@ mod abuse_and_seniority_tests {
             .collect();
         assert!(queue_ip_cap_reached(&direct, &newcomer, "81.2.69.7".parse().unwrap()));
         assert!(!queue_ip_cap_reached(&direct, &newcomer, "81.2.69.8".parse().unwrap()));
+    }
+
+    /// Taking a waiting row over from another address is held to the cap of
+    /// the address it moves to; the row's own address is not.
+    #[test]
+    fn moving_waiting_rows_to_one_address_is_capped() {
+        let thief: IpAddr = "81.2.69.40".parse().unwrap();
+        let victim = waiter("81.2.69.41", 4672);
+        let mut queue = vec![victim.clone()];
+        for n in 100..100 + MAX_QUEUE_ENTRIES_PER_IP as u8 {
+            let mut taken = waiter("81.2.69.40", 4672);
+            taken.identity = QueueIdentity::UserHash([n; 16]);
+            queue.push(taken);
+        }
+        let from = |ip: IpAddr| SocketAddr::new(ip, 50_000);
+        assert!(!session_may_inherit_seniority(&victim, from(thief), None));
+        assert!(queue_ip_cap_reached(&queue, &victim.identity, thief));
+        assert!(row_move_over_ip_cap(&queue, &victim, thief), "proven or not");
+        assert!(!row_move_over_ip_cap(&queue, &victim, "81.2.69.42".parse().unwrap()), "room there");
+        assert!(!row_move_over_ip_cap(&queue, &queue[1], thief), "a row already there is not moved");
+        assert!(session_may_inherit_seniority(&victim, from("81.2.69.41".parse().unwrap()), None));
+    }
+
+    /// Each relayed session is recorded at an address of its own, so for a peer
+    /// that proves no key, coming back through the same relay is what coming
+    /// back from the same address is for a direct one.
+    #[test]
+    fn a_relayed_waiter_keeps_its_wait_only_through_the_same_relay() {
+        let per_ip = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let through = |relay: &str| {
+            let addr = relayed_session_addr();
+            let held = RelayedAdmission::admit(&per_ip, relay.parse().unwrap(), addr.ip());
+            (held.expect("under the cap"), addr)
+        };
+        let (_first, first) = through("81.2.69.70");
+        let row = queue_entry(Some(first.ip()), None);
+        let (_again, again) = through("81.2.69.70");
+        assert!(session_may_inherit_seniority(&row, again, None));
+        let (_other, other) = through("81.2.69.71");
+        assert!(!session_may_inherit_seniority(&row, other, None));
+        let friend = relayed_session_addr();
+        let friend_row = queue_entry(Some(relayed_session_addr().ip()), None);
+        assert!(
+            !session_may_inherit_seniority(&friend_row, friend, None),
+            "the rendezvous relay names no address to go by"
+        );
+    }
+
+    #[test]
+    fn a_session_past_an_abuse_limit_is_cut_and_its_relay_is_not_banned_for_good() {
+        let per_ip = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let relay: IpAddr = "81.2.69.50".parse().unwrap();
+        let (offender, bystander) = (relayed_session_addr().ip(), relayed_session_addr().ip());
+        let _held = [offender, bystander]
+            .map(|stand_in| RelayedAdmission::admit(&per_ip, relay, stand_in).unwrap());
+        cut_relayed_session(offender);
+        assert!(relayed_session_cut(offender));
+        assert!(!relayed_session_cut(bystander), "others through the relay go on");
+        assert!(!relayed_session_cut(relay), "a direct address is never cut");
+
+        assert_eq!(relay_behind(offender), Some(relay));
+        assert_eq!(relay_behind(relay), None);
+        assert_eq!(relay_behind(relayed_session_addr().ip()), None, "a friend's relay names nobody");
+    }
+
+    #[test]
+    fn a_relay_is_allowed_more_and_refused_for_less_time_than_a_peer() {
+        let relay: IpAddr = "81.2.69.51".parse().unwrap();
+        let mut tracker = AbuseTracker::with_limits(RELAY_ABUSE_LIMITS);
+        let allowed = MAX_CONNECTIONS_PER_IP * MAX_FILE_NOT_FOUND as usize;
+        for n in 0..allowed as u8 {
+            assert!(!tracker.record_file_not_found(relay, [n; 16]));
+        }
+        assert!(tracker.record_file_not_found(relay, [0xEE; 16]));
+        let until = tracker.entries[&relay].banned_until.unwrap();
+        assert!(until <= std::time::Instant::now() + RELAY_ABUSE_LIMITS.ban);
+        assert!(RELAY_ABUSE_LIMITS.ban < PEER_ABUSE_LIMITS.ban);
+    }
+
+    #[test]
+    fn failing_accepts_back_off_up_to_a_second_and_one_lost_connection_does_not() {
+        use std::io::ErrorKind;
+        let now = tokio::time::Instant::now();
+        let mut backoff = AcceptBackoff::default();
+        assert_eq!(backoff.note_failure(ErrorKind::ConnectionAborted, now), None);
+        assert!(backoff.paused_until.is_none());
+        assert_eq!(backoff.note_failure(ErrorKind::Other, now), Some(AcceptBackoff::FIRST));
+        assert_eq!(backoff.paused_until, Some(now + AcceptBackoff::FIRST));
+        for _ in 0..10 {
+            backoff.note_failure(ErrorKind::Other, now);
+        }
+        assert_eq!(backoff.delay, AcceptBackoff::LONGEST);
     }
 
     #[test]

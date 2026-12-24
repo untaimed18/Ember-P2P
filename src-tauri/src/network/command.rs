@@ -200,6 +200,58 @@ pub(super) fn write_known_record(
     });
 }
 
+/// The denials a reconcile records for content known.met has no record of:
+/// every hash with an unshared row, `unshared` being those rows. That is how
+/// an unshare made while the file was still hashing reaches the share intent.
+///
+/// Not where another copy is `shared` and the unshared ones are only what
+/// their folder's list leaves out (not `chosen`): the list withholds a path,
+/// and one denial would withhold the content everywhere. Any other unshared
+/// row is somebody's choice and denies the hash, whatever its copies say.
+///
+/// This only adds denials. One already in the share intent, as an unshare of
+/// hashed content is from the moment it is accepted, stays and decides the
+/// record (`effective_shared` in [`write_known_record`]) even while a row
+/// still says shared.
+fn denied_by_rows(
+    unshared: Vec<([u8; 16], String)>,
+    shared: &HashSet<[u8; 16]>,
+    chosen: impl Fn(&str) -> bool,
+) -> Vec<([u8; 16], bool)> {
+    let denied: HashSet<[u8; 16]> = unshared
+        .into_iter()
+        .filter(|(hash, path)| !shared.contains(hash) || chosen(path))
+        .map(|(hash, _)| hash)
+        .collect();
+    denied.into_iter().map(|hash| (hash, false)).collect()
+}
+
+/// Whether an unshared Library row at a path is somebody's choice, rather than
+/// only left out of its partly shared folder's list. The user's are any file
+/// the list alone offers, one they unshared from such a folder
+/// (`withheld_folder_files`), and one unshared while it was hashing.
+fn unshared_by_choice(settings: &AppSettings) -> impl Fn(&str) -> bool {
+    use crate::sharing::indexer::{allowlist_permits, AllowlistOffers};
+    let lists = AllowlistOffers::new(&settings.pending_folder_allowlists);
+    let by_user: HashSet<String> = settings
+        .withheld_folder_files
+        .values()
+        .flatten()
+        .chain(
+            settings
+                .pending_share_states
+                .iter()
+                .filter(|(_, shared)| !**shared)
+                .map(|(path, _)| path),
+        )
+        .cloned()
+        .collect();
+    move |path: &str| {
+        lists.offers(path)
+            || allowlist_permits(&by_user, &crate::search::index::normalize_path_key(path))
+    }
+}
+
 /// Transfer ids whose `.part` existed at the last probe, for the reconcile's
 /// OP_OFFERFILES change check and the offer drain's partial files. The probe
 /// runs on the blocking pool after they read this, so each sees the previous
@@ -1818,6 +1870,7 @@ async fn handle_command_inner(
                                     || known_files
                                         .find_by_hash(&raw)
                                         .is_some_and(|r| r.friends_only)
+                                    || known_files.is_withheld(&raw)
                             };
                             if !restricted {
                                 state.publish_manager.add_file(PublishableFile {
@@ -2435,6 +2488,7 @@ async fn handle_command_inner(
                             || known_files
                                 .find_by_hash(&raw)
                                 .is_some_and(|r| r.friends_only)
+                            || known_files.is_withheld(&raw)
                             || !known_files.is_authoritative()
                     };
                     if !restricted {
@@ -2528,6 +2582,18 @@ async fn handle_command_inner(
             comment,
             tx,
         } => {
+            // Refused rather than kept for later: the note would name a file
+            // the user has taken off the open network.
+            if !known_files.is_authoritative() {
+                let _ = tx.send(Err("Your library is still loading; retry shortly".to_string()));
+                return;
+            }
+            if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager).await {
+                let _ = tx.send(Err(
+                    "This file is not shared publicly, so its note was not published".to_string()
+                ));
+                return;
+            }
             let closest = state
                 .routing_table
                 .find_closest_prefer_verified(&file_hash, SEARCH_INITIAL_CONTACTS);
@@ -2760,7 +2826,8 @@ async fn handle_command_inner(
                     let ban_db = db.clone();
                     let ban_peer = peer_id_hex.clone();
                     let ban_ips = ips_to_ban.clone();
-                    let persisted = tokio::task::spawn_blocking(move || {
+                    // On the ban writer, behind any automatic ban still queued.
+                    let persisted = run_ban_write(move || {
                         for ip in ban_ips {
                             if let Err(e) = ban_db.add_banned_peer_address(&ban_peer, ip) {
                                 warn!("Failed to persist banned IP {ip} for peer {ban_peer}: {e}");
@@ -2794,8 +2861,9 @@ async fn handle_command_inner(
             {
                 let unban_db = db.clone();
                 let unban_peer = peer_id_hex.clone();
-                let cleared =
-                    tokio::task::spawn_blocking(move || unban_db.unban_peer(&unban_peer)).await;
+                // On the ban writer, so a ban address captured from a live
+                // session and still queued lands before this, not after.
+                let cleared = run_ban_write(move || unban_db.unban_peer(&unban_peer)).await;
                 match cleared {
                     Ok(Err(e)) => {
                         warn!("Failed to clear the persisted ban for {peer_id_hex}: {e}")
@@ -2807,12 +2875,14 @@ async fn handle_command_inner(
             if let Some(kad_id) = KadId::from_hex(&peer_id_hex) {
                 if let Some(contact) = state.routing_table.get_contact(&kad_id) {
                     state.banned_ips.remove(&contact.ip);
-                    if let Err(e) = db.unban_ip(contact.ip) {
-                        warn!(
-                            "Failed to clear persisted IP ban for {} (peer {peer_id_hex}): {e}",
-                            contact.ip
-                        );
-                    }
+                    let (db, ip, peer_id_hex) = (db.clone(), contact.ip, peer_id_hex.clone());
+                    queue_ban_write(move || {
+                        if let Err(e) = db.unban_ip(ip) {
+                            warn!(
+                                "Failed to clear persisted IP ban for {ip} (peer {peer_id_hex}): {e}"
+                            );
+                        }
+                    });
                 }
             }
             match db.get_peer_addresses(&peer_id_hex) {
@@ -2822,11 +2892,14 @@ async fn handle_command_inner(
                             if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                                 state.banned_ips.remove(&ip);
                                 // Also clear any persistent auto-ban for this IP.
-                                if let Err(e) = db.unban_ip(ip) {
-                                    warn!(
-                                        "Failed to clear persisted IP ban for {ip} (peer {peer_id_hex}): {e}"
-                                    );
-                                }
+                                let (db, peer_id_hex) = (db.clone(), peer_id_hex.clone());
+                                queue_ban_write(move || {
+                                    if let Err(e) = db.unban_ip(ip) {
+                                        warn!(
+                                            "Failed to clear persisted IP ban for {ip} (peer {peer_id_hex}): {e}"
+                                        );
+                                    }
+                                });
                                 // Soften IP-reputation so the next scored
                                 // event cannot immediately re-arm an IP ban.
                                 let _ = state.reputation.clear_ip_ban(ip);
@@ -3813,9 +3886,17 @@ async fn handle_command_inner(
             maybe_publish_channel_settings(socket, state, db, settings).await;
         }
 
+        NetworkCommand::HandOutChannelKeyRecords { channel_id, epoch, records } => {
+            queue_urgent_epoch_records(state, channel_id, epoch, records);
+            if settings.ember_native_enabled {
+                drain_channel_epoch_handouts(socket, state, db).await;
+            }
+        }
+
         NetworkCommand::AnnounceChannelPresence {
             channel_id,
             departed,
+            done,
         } => {
             state.channel_roster_cache = None;
             state.channel_view_cache.remove(&channel_id);
@@ -3824,6 +3905,9 @@ async fn handle_command_inner(
             }
             let now = chrono::Utc::now().timestamp();
             flood_channel_presence_beacon(socket, state, db, channel_id, departed, now).await;
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
         }
 
         NetworkCommand::SetChannelFocus { channel_id } => {
@@ -3878,6 +3962,7 @@ async fn handle_command_inner(
             name,
             size,
             root,
+            stamp,
             tx,
         } => {
             if !settings.ember_native_enabled {
@@ -3887,7 +3972,7 @@ async fn handle_command_inner(
                 )));
                 return;
             }
-            let offer = OutgoingXferOffer { channel_id, peer, xfer_id, path, name, size, root };
+            let offer = OutgoingXferOffer { channel_id, peer, xfer_id, path, name, size, root, stamp };
             let _ = start_xfer_offer(socket, state, db, app_handle, offer, tx).await;
         }
 
@@ -4467,189 +4552,11 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::ReloadIpFilter { path, tx } => {
-            // Validate imports from a private staged copy, then atomically
-            // persist compatible startup bytes. This keeps startup and the
-            // live filter coherent even if an external source file is
-            // replaced while an import is in progress.
-            //
-            // IMPORTANT: leave `state.ip_filter` in place for the entire
-            // await. The network `select!` still drains UDP/TCP while we
-            // wait, so swapping in an empty placeholder would fail-open
-            // for every packet that arrives mid-reload. Load into a
-            // fresh filter on the side and only replace on success; on
-            // I/O failure or task panic keep the previous ranges.
-            let default_path = state.data_dir.join("ipfilter.dat");
-            if path == default_path {
-                // The download/import commands write ipfilter.dat themselves
-                // and then send this. An edit save still queued holds the
-                // list being replaced and would land over theirs.
-                supersede_queued_ipfilter_saves();
-            }
-            let enabled = state.ip_filter.is_enabled();
-            let block_private = state.ip_filter.blocks_private();
-            let load_path = default_path.clone();
-            let loaded = tokio::task::spawn_blocking(move || -> Result<IpFilter, String> {
-                const MAX_IMPORTED_IPFILTER_BYTES: u64 = 50 * 1024 * 1024;
-                let mut staged_path = None;
-                let mut staged_bytes = None;
-                let mut imported_p2b = false;
-                let parse_path = if path != load_path {
-                    // Defense in depth: `pick_and_import_ipfilter_file` (the
-                    // only caller that can supply an arbitrary local path,
-                    // and only one the user picked in the OS dialog)
-                    // enforces this same limit before sending this
-                    // command, but a `path` != `default_path` can in
-                    // principle reach this handler from any future
-                    // caller too. Stat-and-reject here so this command
-                    // can never be tricked into copying an unbounded
-                    // file into ipfilter.dat regardless of caller.
-                    match std::fs::metadata(&path) {
-                        Ok(meta) if meta.len() > MAX_IMPORTED_IPFILTER_BYTES => {
-                            warn!(
-                                "Refusing to import IP filter from {:?}: {} bytes exceeds the {} MiB cap",
-                                path,
-                                meta.len(),
-                                MAX_IMPORTED_IPFILTER_BYTES / (1024 * 1024)
-                            );
-                            return Err(format!(
-                                "Imported IP filter exceeds the {} MiB limit",
-                                MAX_IMPORTED_IPFILTER_BYTES / (1024 * 1024)
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            warn!("Failed to stat IP filter import path {:?}: {}", path, e);
-                            return Err(format!("Failed to read imported IP filter: {e}"));
-                        }
-                    }
-                    let bytes = std::fs::read(&path)
-                        .map_err(|error| format!("Failed to read imported IP filter: {error}"))?;
-                    if bytes.len() as u64 > MAX_IMPORTED_IPFILTER_BYTES {
-                        return Err(format!(
-                            "Imported IP filter exceeds the {} MiB limit",
-                            MAX_IMPORTED_IPFILTER_BYTES / (1024 * 1024)
-                        ));
-                    }
-                    let extension = path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .map(|extension| extension.to_ascii_lowercase());
-                    let extension = match extension.as_deref() {
-                        Some("p2b") => "p2b",
-                        Some("p2p") => "p2p",
-                        _ => "dat",
-                    };
-                    imported_p2b = extension == "p2b";
-                    let staged = load_path.with_file_name(format!(
-                        ".ipfilter-stage-{}-{}.{}",
-                        std::process::id(),
-                        uuid::Uuid::new_v4(),
-                        extension
-                    ));
-                    crate::security::atomic_write(&staged, &bytes, false).map_err(|error| {
-                        format!("Failed to stage imported IP filter: {error}")
-                    })?;
-                    staged_path = Some(staged.clone());
-                    staged_bytes = Some(bytes);
-                    staged
-                } else {
-                    path.clone()
-                };
-                let mut fresh = IpFilter::new(enabled, block_private);
-                let range_count = match fresh.load_from_file(&parse_path) {
-                    Some(n @ 1..) => n,
-                    Some(0) => {
-                        if let Some(staged) = staged_path.as_ref() {
-                            let _ = std::fs::remove_file(staged);
-                        }
-                        warn!(
-                            "ReloadIpFilter: refusing zero-range filter from {:?}; keeping the previous filter",
-                            path
-                        );
-                        return Err("IP filter contains no valid ranges".into());
-                    }
-                    None => {
-                        if let Some(staged) = staged_path.as_ref() {
-                            let _ = std::fs::remove_file(staged);
-                        }
-                        warn!(
-                            "ReloadIpFilter: failed to read {path:?}; keeping the previous filter"
-                        );
-                        return Err("Failed to parse IP filter".into());
-                    }
-                };
-                // The user's own additions and removals outlive the list they
-                // were made on (`storage::ipfilter_edits`).
-                let edits = crate::storage::ipfilter_edits::load(
-                    load_path.parent().unwrap_or(std::path::Path::new(".")),
-                );
-                if !edits.is_empty() {
-                    edits.apply(&mut fresh);
-                }
-                if let (Some(staged), Some(bytes)) = (staged_path, staged_bytes) {
-                    // `ipfilter.dat` is always loaded as text on startup.
-                    // Preserve `.p2p` text verbatim, but convert `.p2b`
-                    // binary input into canonical eMule text before it
-                    // replaces that stable path. With edits re-applied the
-                    // list on disk has to carry them too.
-                    let persisted_bytes = if imported_p2b || !edits.is_empty() {
-                        fresh.canonical_dat_bytes()
-                    } else {
-                        bytes
-                    };
-                    let persist_result =
-                        write_ipfilter_dat_superseding(&load_path, &persisted_bytes);
-                    let _ = std::fs::remove_file(&staged);
-                    if let Err(error) = persist_result {
-                        warn!("Failed to persist IP filter to {:?}: {}", load_path, error);
-                        return Err(format!("Failed to persist imported IP filter: {error}"));
-                    }
-                    info!("Persisted imported IP filter to {:?}", load_path);
-                } else if !edits.is_empty() {
-                    // A downloaded list was written to ipfilter.dat before
-                    // this reload; rewrite it with the edits in, or the next
-                    // start would load the list without them.
-                    if let Err(error) =
-                        write_ipfilter_dat_superseding(&load_path, &fresh.canonical_dat_bytes())
-                    {
-                        warn!("Could not save the IP filter with your edits re-applied: {error}");
-                    }
-                }
-                info!("ReloadIpFilter: parsed {range_count} ranges from {path:?}");
-                Ok(fresh)
-            })
-            .await;
-            let result = match loaded {
-                Ok(Ok(fresh)) => {
-                    state.ip_filter = fresh;
-                    state.ip_filter.mark_ranges_ready();
-                    state
-                        .ip_filter
-                        .update_shared_snapshot(&state.shared_ip_filter);
-                    state.routing_table.evict_filtered_contacts();
-                    info!(
-                        "Reloaded IP filter: {} ranges",
-                        state.ip_filter.range_count(),
-                    );
-                    if settings.filter_servers_by_ip {
-                        apply_server_ip_filter(state, shared_server_addr, app_handle, true).await;
-                    }
-                    Ok(())
-                }
-                Ok(Err(error)) => {
-                    // Keep previous ranges — load/copy failed closed.
-                    Err(error)
-                }
-                Err(e) => {
-                    error!(
-                        "ReloadIpFilter background task panicked: {e}; keeping the previous filter"
-                    );
-                    Err("IP filter reload task failed".into())
-                }
-            };
-            if let Some(tx) = tx {
-                let _ = tx.send(result);
-            }
+            // Read and parsed off the loop, up to 128 MiB of it. The live
+            // filter stays in place until the new list is swapped in
+            // (`on_ip_filter_loaded`), which is also when `tx` is answered;
+            // on failure it stays for good.
+            request_ipfilter_reload(state, path, tx);
         }
 
         NetworkCommand::GetIpFilterStats {
@@ -4675,20 +4582,11 @@ async fn handle_command_inner(
         } => {
             if let (Ok(start), Ok(end)) = (start_ip.parse::<Ipv4Addr>(), end_ip.parse::<Ipv4Addr>())
             {
-                ensure_ipfilter_loaded(state).await;
-                {
-                    let data_dir = state.data_dir.clone();
-                    let (s, e, d) = (u32::from(start), u32::from(end), description.clone());
-                    tokio::task::spawn_blocking(move || {
-                        crate::storage::ipfilter_edits::update(&data_dir, |edits| edits.record_add(s, e, d))
-                    });
-                }
-                state.ip_filter.add_range(start, end, description);
+                add_ipfilter_range(state, start, end, description);
                 state
                     .ip_filter
                     .update_shared_snapshot(&state.shared_ip_filter);
                 state.routing_table.evict_filtered_contacts();
-                spawn_save_ipfilter_dat(&state.ip_filter, state.data_dir.join("ipfilter.dat"));
                 info!(
                     "Added IP filter range {start_ip} - {end_ip}, total ranges: {}",
                     state.ip_filter.range_count()
@@ -4708,31 +4606,21 @@ async fn handle_command_inner(
             end_ip,
             tx,
         } => {
-            ensure_ipfilter_loaded(state).await;
-            let removed = state.ip_filter.remove_range(&start_ip, &end_ip);
-            if removed {
-                if let (Ok(start), Ok(end)) = (start_ip.parse::<Ipv4Addr>(), end_ip.parse::<Ipv4Addr>()) {
-                    let data_dir = state.data_dir.clone();
-                    let (s, e) = (u32::from(start), u32::from(end));
-                    tokio::task::spawn_blocking(move || {
-                        crate::storage::ipfilter_edits::update(&data_dir, |edits| edits.record_remove(s, e))
-                    });
-                }
+            if remove_ipfilter_range(state, &start_ip, &end_ip, tx) {
                 state
                     .ip_filter
                     .update_shared_snapshot(&state.shared_ip_filter);
-                spawn_save_ipfilter_dat(&state.ip_filter, state.data_dir.join("ipfilter.dat"));
                 info!(
                     "Removed IP filter range {start_ip} - {end_ip}, total ranges: {}",
                     state.ip_filter.range_count()
                 );
             } else {
-                debug!("RemoveIpRange: no matching range {start_ip} - {end_ip}");
+                debug!("RemoveIpRange: no matching range {start_ip} - {end_ip}, or the list is still loading");
             }
-            let _ = tx.send(removed);
         }
 
         NetworkCommand::SetIpFilterEnabled { enabled } => {
+            // Enabling closes the filter until its ranges are known to be in.
             state.ip_filter.set_enabled(enabled);
             // Boot only reads ipfilter.dat when the filter is already
             // enabled, so a session that started disabled has an empty
@@ -4740,75 +4628,21 @@ async fn handle_command_inner(
             // runtime would "enable" a filter that blocks nothing but
             // private/special IPs — the persisted ranges would only take
             // effect after a manual re-import or a restart-while-enabled.
-            // Load the persisted file now (only when we have no ranges, so
-            // a Reload/import that already populated them isn't re-read).
-            //
-            // Keep the live filter in place during the await so UDP/TCP
-            // arms don't see an empty placeholder if the load task panics.
             // Keyed on "have we read the file", not "is the list empty". A
             // single manual range added while the filter was off used to make
             // the count non-zero and skip this load entirely, so enabling the
             // filter armed it with essentially nothing.
-            let mut load_ready = true;
-            if enabled && !state.ip_filter.has_loaded_ranges() {
-                let default_path = state.data_dir.join("ipfilter.dat");
-                if default_path.exists() {
-                    let block_private = state.ip_filter.blocks_private();
-                    let loaded = tokio::task::spawn_blocking(move || {
-                        let mut fresh = IpFilter::new(true, block_private);
-                        match fresh.load_from_file(&default_path) {
-                            Some(n @ 1..) => {
-                                info!(
-                                    "SetIpFilterEnabled: parsed {n} ranges from {default_path:?}"
-                                );
-                                Some(fresh)
-                            }
-                            // Rows that all permit: a list that blocks nothing.
-                            Some(0) if fresh.has_permit_ranges() => Some(fresh),
-                            Some(0) => {
-                                fresh.mark_ranges_not_ready();
-                                warn!(
-                                    "ipfilter.dat contained no valid ranges while enabling the filter; leaving fail-closed until a successful reload"
-                                );
-                                None
-                            }
-                            None => {
-                                warn!(
-                                    "Failed to read ipfilter.dat while enabling the filter; leaving fail-closed until a successful reload"
-                                );
-                                None
-                            }
-                        }
-                    })
-                    .await;
-                    match loaded {
-                        Ok(Some(fresh)) => {
-                            state.ip_filter = fresh;
-                            info!(
-                                "Loaded {} IP filter entries on enable",
-                                state.ip_filter.range_count()
-                            );
-                        }
-                        Ok(None) => {
-                            load_ready = false;
-                        }
-                        Err(e) => {
-                            error!(
-                                "SetIpFilterEnabled load task panicked: {e}; keeping previous filter"
-                            );
-                            load_ready = false;
-                        }
-                    }
-                }
-            }
-            // Clear fail-closed only after a successful load or intentional empty/absent.
-            if enabled && load_ready {
+            //
+            // The file is read off the loop; until it is in, or for good if
+            // it cannot be read, the filter stays fail-closed.
+            let ready = enabled && ensure_ipfilter_loading(state);
+            if ready {
                 state.ip_filter.mark_ranges_ready();
             }
             state
                 .ip_filter
                 .update_shared_snapshot(&state.shared_ip_filter);
-            if enabled {
+            if ready {
                 state.routing_table.evict_filtered_contacts();
                 apply_server_ip_filter(
                     state,
@@ -5044,6 +4878,23 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::RecheckFirewall { tx } => {
+            // Before the check starts, not after: one with nobody to ask still
+            // stamps its start, which put off the automatic check for an hour
+            // on a node that had only just begun to find contacts.
+            const RECHECK_REQUESTS: usize = 4;
+            const RECHECK_CANDIDATES: usize = 16;
+            let candidates: Vec<KadContact> = state
+                .routing_table
+                .all_contacts()
+                .filter(|contact| contact.verified && !contact.is_dead())
+                .take(RECHECK_CANDIDATES)
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                let _ = tx.send(Err("No verified contacts available for firewall recheck".to_string()));
+                return;
+            }
+
             info!("Rechecking firewall status");
             state.firewall_checks_sent = 0;
 
@@ -5058,16 +4909,6 @@ async fn handle_command_inner(
             // automatic check asked the same contact moments ago, so a held
             // one is passed over for the next contact rather than waited on as
             // if it had gone.
-            const RECHECK_REQUESTS: usize = 4;
-            const RECHECK_CANDIDATES: usize = 16;
-            let candidates: Vec<KadContact> = state
-                .routing_table
-                .all_contacts()
-                .filter(|contact| contact.verified && !contact.is_dead())
-                .take(RECHECK_CANDIDATES)
-                .cloned()
-                .collect();
-
             let fw_tcp_port = advertised_tcp_port(state);
             let mut tried = 0usize;
             for contact in &candidates {
@@ -5375,38 +5216,24 @@ async fn handle_command_inner(
                 // the whole batch for every file hashed since the scan began.
                 if known_files.find_by_hash(&hash).is_some() {
                     parsed.push(hash);
-                }
-            }
-            if !parsed.is_empty() {
-                let before = known_files.clone();
-                for hash in parsed {
-                    if let Some(record) = known_files.find_by_hash_mut(&hash) {
-                        record.upload_priority = priority;
-                    }
-                }
-                known_files.mark_dirty();
-                // A Library command must not report a priority change as
-                // durable merely because it was queued for the 120s periodic
-                // writer. Serialize an immediate snapshot save with that
-                // writer so a restart immediately after the IPC reply keeps
-                // the state the UI displayed.
-                let ownership = state.known_met_save_lock.clone().lock_owned().await;
-                let known_path = state.data_dir.join("known.met");
-                let mut snapshot = known_files.clone();
-                let save_result = tokio::task::spawn_blocking(move || {
-                    let _ownership = ownership;
-                    snapshot.save(&known_path)
-                })
-                .await
-                .map_err(|e| format!("known.met priority save task failed: {e}"))
-                .and_then(|result| result.map_err(|e| e.to_string()));
-                if let Err(e) = save_result {
-                    *known_files = before;
-                    let _ = tx.send(Err(format!("Failed to persist upload priority: {e}")));
+                } else if let Some(reason) =
+                    known_files.refuses_unrecorded(&state.data_dir.join("known.met"))
+                {
+                    // Not such a file, perhaps: known.met was not read, so it
+                    // may have a record this copy does not know of, and the
+                    // next start would bring the old priority back.
+                    let _ = tx.send(Err(reason.to_string()));
                     return;
                 }
             }
-            let _ = tx.send(Ok(()));
+            // A Library command must not report a priority change as durable
+            // merely because it was queued for the 120s periodic writer. The
+            // loop starts a save for it on its next pass and answers when that
+            // lands, so a restart right after the IPC reply keeps the state
+            // the UI displayed.
+            state
+                .catalog_commits
+                .commit_priority(known_files, &parsed, priority, tx);
         }
 
         NetworkCommand::SetFilesShared { updates, origin, tx } => {
@@ -5440,130 +5267,99 @@ async fn handle_command_inner(
                 let _ = tx.send(Err(error));
                 return;
             }
-            let before = known_files.clone();
-            let mut recorded = false;
+            // The share intent first, for both directions: the loop waits for
+            // this small fsync'd write, then the known.met save runs off it.
+            //
+            // Unsharing: the denial outranks a record that still says shared,
+            // so the file is off the network from here on, crash or not.
+            // Re-sharing: known.met still says unshared, and the startup
+            // migration re-derives a denial from every such record, so a crash
+            // before it is saved leaves the file unshared. The other way round
+            // it stayed so for good: known.met dropped the flag while the
+            // store still denied the hash, `effective_shared` consults
+            // `denied` first, and that migration only ever inserts denials,
+            // with no surface anywhere explaining the difference.
+            //
+            // The live record follows the same rule (`CatalogCommits`):
+            // unshared at once, shared only once known.met holds it.
+            let mut unshare: HashMap<[u8; 16], bool> = HashMap::with_capacity(parsed.len());
             for (hash, shared) in &parsed {
-                if let Some(record) = known_files.find_by_hash_mut(hash) {
-                    record.is_shared = *shared;
-                    recorded = true;
-                }
+                *unshare.entry(*hash).or_default() |= !shared;
             }
-            if !parsed.is_empty() {
-                if recorded {
-                    known_files.mark_dirty();
-                }
-                // Ordered by restrictiveness rather than by file, because the
-                // two stores are only consistent if a crash between them leaves
-                // the pair no *less* restrictive than either of them says.
-                //
-                // Unsharing is self-healing in any order: `share_intent`'s
-                // migration re-derives a denial from every `!is_shared` record,
-                // so a crash after known.met lands simply reinstates it.
-                // Re-sharing was not. known.met dropped the unshared flag while
-                // share_intent.json still denied the hash, `effective_shared`
-                // consults `denied` first, and the migration loop only ever
-                // *inserts* denials — never clears one. The file stayed
-                // unshared permanently while the Library showed it as shared,
-                // with no surface anywhere explaining the difference.
-                //
-                // So: allows first, known.met second, denials last. A crash at
-                // any point leaves the file unshared and re-derivable rather
-                // than stuck.
-                //
-                // A *failed* known.met save is the one case that needs undoing
-                // rather than re-deriving: `effective_shared` consults
-                // `explicit_allow` ahead of the catalog value, so an allow that
-                // landed while the catalog write failed would leave the file
-                // shared against a catalog that says otherwise — less
-                // restrictive than either store, which is exactly what this
-                // ordering exists to prevent.
-                let (allows, denies): (Vec<_>, Vec<_>) =
-                    parsed.iter().copied().partition(|(_, shared)| *shared);
-                if !allows.is_empty() {
-                    if let Err(e) = crate::storage::share_intent::set_explicit_batch(&allows) {
-                        *known_files = before;
-                        let _ = tx.send(Err(format!(
-                            "Failed to persist independent share intent: {e}"
-                        )));
-                        return;
-                    }
-                }
-                // See SetUploadPriorities: persist before acknowledging so
-                // share/unshare cannot appear successful and then revert on
-                // the next application start.
-                let save_result = if recorded {
-                    let ownership = state.known_met_save_lock.clone().lock_owned().await;
-                    let known_path = state.data_dir.join("known.met");
-                    let mut snapshot = known_files.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _ownership = ownership;
-                        snapshot.save(&known_path)
-                    })
-                    .await
-                    .map_err(|e| format!("known.met share-state save task failed: {e}"))
-                    .and_then(|result| result.map_err(|e| e.to_string()))
-                } else {
-                    Ok(())
-                };
-                if let Err(e) = save_result {
-                    // Withdraw only the allows that made a previously unshared
-                    // file shared. An allow for a file the catalog already had
-                    // as shared agrees with the state we are reverting to, so
-                    // denying it would be a surprise unshare rather than a
-                    // rollback.
-                    let strays: Vec<([u8; 16], bool)> = allows
-                        .iter()
-                        .filter(|(hash, _)| !before.find_by_hash(hash).is_some_and(|r| r.is_shared))
-                        .map(|(hash, _)| (*hash, false))
-                        .collect();
-                    if !strays.is_empty() {
-                        if let Err(rollback_error) =
-                            crate::storage::share_intent::set_explicit_batch_from(
-                                &strays,
-                                crate::storage::share_intent::UnshareOrigin::Unknown,
-                            )
-                        {
-                            error!(
-                                "Failed to withdraw share intent after a known.met save failure; \
-                                 {} file(s) may remain shared until the next launch: {rollback_error}",
-                                strays.len()
-                            );
-                        }
-                    }
-                    *known_files = before;
-                    let _ = tx.send(Err(format!("Failed to persist file sharing state: {e}")));
+            if unshare.is_empty() {
+                let _ = tx.send(Ok(0));
+                return;
+            }
+            // A share of a file with no record while known.met is unread: the
+            // record there may say unshared, and would undo this at the next
+            // start. Refused before anything changes. An unshare is not, since
+            // the share intent alone keeps it.
+            if unshare.values().all(|unshare| !unshare)
+                && unshare.keys().any(|hash| known_files.find_by_hash(hash).is_none())
+            {
+                if let Some(reason) = known_files.refuses_unrecorded(&state.data_dir.join("known.met")) {
+                    let _ = tx.send(Err(reason.to_string()));
                     return;
                 }
-                if !denies.is_empty() {
-                    if let Err(e) =
-                        crate::storage::share_intent::set_explicit_batch_from(&denies, origin)
-                    {
-                        *known_files = before.clone();
-                        let ownership = state.known_met_save_lock.clone().lock_owned().await;
-                        let known_path = state.data_dir.join("known.met");
-                        let mut rollback = before;
-                        let rollback_result = tokio::task::spawn_blocking(move || {
-                            let _ownership = ownership;
-                            rollback.save(&known_path)
-                        })
-                        .await;
-                        let detail = match rollback_result {
-                            Ok(Ok(())) => e.to_string(),
-                            Ok(Err(rollback_error)) => {
-                                format!("{e}; known.met rollback failed: {rollback_error}")
-                            }
-                            Err(rollback_error) => {
-                                format!("{e}; known.met rollback task failed: {rollback_error}")
-                            }
-                        };
-                        let _ = tx.send(Err(format!(
-                            "Failed to persist independent share intent: {detail}"
-                        )));
-                        return;
-                    }
+            }
+            let intent: Vec<([u8; 16], bool)> =
+                unshare.iter().map(|(hash, unshare)| (*hash, !unshare)).collect();
+            let written = tokio::task::spawn_blocking(move || {
+                crate::storage::share_intent::set_explicit_batch_recording(&intent, origin)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()));
+            let prior = match written {
+                Ok(write) => PriorIntents::from(write),
+                Err(e) => {
+                    let _ = tx.send(Err(format!(
+                        "Failed to persist independent share intent: {e}"
+                    )));
+                    return;
+                }
+            };
+            let unshared: HashSet<[u8; 16]> = unshare
+                .iter()
+                .filter(|(_, unshare)| **unshare)
+                .map(|(hash, _)| *hash)
+                .collect();
+            let count = parsed.len();
+            let recorded = unshare.keys().any(|hash| known_files.find_by_hash(hash).is_some());
+            let answer_now = if recorded {
+                // See SetUploadPriorities: answered once saved, so
+                // share/unshare cannot appear successful and then revert on
+                // the next start.
+                state.catalog_commits.commit_scope(
+                    known_files,
+                    ShareScope::Shared,
+                    &unshare,
+                    prior,
+                    Some(origin),
+                    CommitReply::Shared { tx, count },
+                );
+                None
+            } else {
+                Some(tx)
+            };
+            // Once, and only now: the share intent no longer denies a share
+            // the commit above marks as unsettled, and its Library rows
+            // already say public, so the upload listener must not see the one
+            // without the other. Nothing is awaited since the intent was
+            // written, so an unshare is in force there no later for it.
+            sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
+            // Off the network from here on, not from the caller's reconcile
+            // once this is saved: the KAD tick runs every 2 s.
+            if !unshared.is_empty() {
+                withdraw_from_open_network(state, known_files, &unshared);
+                let mut sm = source_manager.write().await;
+                for hash in &unshared {
+                    sm.remove_file(hash);
                 }
             }
-            let _ = tx.send(Ok(parsed.len()));
+            if let Some(tx) = answer_now {
+                let _ = tx.send(Ok(count));
+            }
         }
 
         NetworkCommand::OfferFileToFriend {
@@ -5582,7 +5378,7 @@ async fn handle_command_inner(
             let entry = {
                 let idx = local_index.read().await;
                 idx.get_by_hash(&hash_hex)
-                    .filter(|f| f.is_friend_visible())
+                    .filter(|f| f.is_friend_visible() && !known_files.is_denied(&file_hash))
                     .map(|f| (f.name.clone(), f.size, f.ember_file_hash.clone()))
             };
             let Some((file_name, file_size, ember_hex)) = entry else {
@@ -5754,96 +5550,79 @@ async fn handle_command_inner(
             // caller's pending intents). A lift it cannot record fails here,
             // before known.met changes: left behind, the intent's entry would
             // put the restriction straight back at the next reconcile.
-            let intent_updates = parsed.clone();
+            let mut restrict: HashMap<[u8; 16], bool> = HashMap::with_capacity(parsed.len());
+            for (hash, friends_only) in &parsed {
+                *restrict.entry(*hash).or_default() |= *friends_only;
+            }
+            // As for a share above: the unread record may be restricted.
+            if restrict.values().all(|friends_only| !friends_only)
+                && restrict.keys().any(|hash| known_files.find_by_hash(hash).is_none())
+            {
+                if let Some(reason) = known_files.refuses_unrecorded(&state.data_dir.join("known.met")) {
+                    let _ = tx.send(Err(reason.to_string()));
+                    return;
+                }
+            }
+            let intent_updates: Vec<([u8; 16], bool)> =
+                restrict.iter().map(|(hash, on)| (*hash, *on)).collect();
             let intent_result = tokio::task::spawn_blocking(move || {
-                let previous: Vec<([u8; 16], bool)> = intent_updates
-                    .iter()
-                    .map(|(hash, _)| (*hash, crate::storage::share_intent::is_friends_only(hash)))
-                    .collect();
-                crate::storage::share_intent::set_friends_only_batch(&intent_updates)
-                    .map(|_| previous)
+                crate::storage::share_intent::set_friends_only_recording(&intent_updates)
             })
             .await
             .map_err(|e| e.to_string())
             .and_then(|result| result.map_err(|e| e.to_string()));
-            let intent_previous = match intent_result {
-                Ok(previous) => Some(previous),
-                Err(e) if parsed.iter().any(|(_, friends_only)| !friends_only) => {
+            let prior = match intent_result {
+                Ok(write) => PriorIntents::from(write),
+                Err(e) if restrict.values().any(|friends_only| !friends_only) => {
                     let _ = tx.send(Err(format!("Failed to persist file share scope: {e}")));
                     return;
                 }
                 Err(e) => {
                     warn!("Could not record friends-only choices in the share intent: {e}");
-                    None
+                    PriorIntents::Unwritten
                 }
             };
-            let before = known_files.clone();
-            let mut unrecorded = Vec::new();
-            for (hash, friends_only) in &parsed {
-                if let Some(record) = known_files.find_by_hash_mut(hash) {
-                    record.friends_only = *friends_only;
-                } else {
-                    unrecorded.push(hex::encode(hash));
-                }
-            }
+            let unrecorded: Vec<String> = restrict
+                .keys()
+                .filter(|hash| known_files.find_by_hash(hash).is_none())
+                .map(hex::encode)
+                .collect();
             // Nothing to save when no hash had a record.
-            if parsed.len() > unrecorded.len() {
-                known_files.mark_dirty();
-                // Persist before acknowledging, exactly as SetFilesShared
-                // does. Restricting a file to friends is a privacy decision:
+            let answer_now = if restrict.len() > unrecorded.len() {
+                // Answered once saved, exactly as SetFilesShared is.
+                // Restricting a file to friends is a privacy decision:
                 // reporting success and then losing it on the next start
-                // would silently republish the file to the open network.
-                let ownership = state.known_met_save_lock.clone().lock_owned().await;
-                let known_path = state.data_dir.join("known.met");
-                let mut snapshot = known_files.clone();
-                let save_result = tokio::task::spawn_blocking(move || {
-                    let _ownership = ownership;
-                    snapshot.save_reporting(&known_path)
-                })
-                .await
-                .map_err(|e| format!("known.met share-scope save task failed: {e}"))
-                .and_then(|result| result.map_err(|e| e.to_string()));
-                match save_result {
-                    Err(e) => {
-                        *known_files = before;
-                        // The caller rolls its rows back on this error, so the
-                        // intent goes back too, or it would bring the change
-                        // the user was told failed back at the next reconcile.
-                        if let Some(previous) = intent_previous {
-                            let restored = tokio::task::spawn_blocking(move || {
-                                crate::storage::share_intent::set_friends_only_batch(&previous)
-                            })
-                            .await;
-                            if !matches!(restored, Ok(Ok(_))) {
-                                warn!("Could not roll back friends-only choices in the share intent");
-                            }
-                        }
-                        let _ = tx.send(Err(format!("Failed to persist file share scope: {e}")));
-                        return;
-                    }
-                    // Declined (known.met not loaded yet, or unreadable past a
-                    // prefix): the change holds in memory, and the caller's
-                    // pending intents are all that carry it to the next start.
-                    Ok(false) => {
-                        unrecorded = parsed.iter().map(|(hash, _)| hex::encode(hash)).collect();
-                    }
-                    Ok(true) => {}
-                }
-            }
-            let restricted: HashSet<[u8; 16]> = parsed
+                // would silently republish the file to the open network. The
+                // restriction holds from here on; a lift reaches the live
+                // record only when it is saved.
+                state.catalog_commits.commit_scope(
+                    known_files,
+                    ShareScope::FriendsOnly,
+                    &restrict,
+                    prior,
+                    None,
+                    CommitReply::FriendsOnly { tx, unrecorded },
+                );
+                None
+            } else {
+                Some((tx, unrecorded))
+            };
+            let restricted: HashSet<[u8; 16]> = restrict
                 .iter()
-                .filter(|(_, friends_only)| *friends_only)
+                .filter(|(_, friends_only)| **friends_only)
                 .map(|(hash, _)| *hash)
                 .collect();
             if !restricted.is_empty() {
-                retract_ember_publish(state, known_files, &restricted);
+                withdraw_from_open_network(state, known_files, &restricted);
                 let mut sm = source_manager.write().await;
                 for hash in &restricted {
                     sm.remove_file(hash);
                 }
             }
             sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
-            let _ = tx.send(Ok(unrecorded));
+            if let Some((tx, unrecorded)) = answer_now {
+                let _ = tx.send(Ok(unrecorded));
+            }
         }
 
         NetworkCommand::UnpublishEmberFiles { file_hashes, tx } => {
@@ -5892,7 +5671,10 @@ async fn handle_command_inner(
             // share the user makes in between must win over it.
             let intent_ticket = crate::storage::share_intent::write_ticket();
             let mut index_hashes: HashSet<[u8; 16]> = HashSet::new();
-            let mut independent_denies: Vec<([u8; 16], bool)> = Vec::new();
+            // Of content with no record yet: the unshared rows, and the hashes
+            // of the shared ones.
+            let mut new_unshared: Vec<([u8; 16], String)> = Vec::new();
+            let mut new_shared: HashSet<[u8; 16]> = HashSet::new();
             let mut drifted = Vec::new();
             {
                 let index = local_index.read().await;
@@ -5902,14 +5684,36 @@ async fn handle_command_inner(
                         continue;
                     }
                     index_hashes.insert(fh);
-                    if !f.shared && known_files.find_by_hash(&fh).is_none() {
-                        independent_denies.push((fh, false));
+                    if known_files.find_by_hash(&fh).is_none() {
+                        if f.shared {
+                            new_shared.insert(fh);
+                        } else {
+                            new_unshared.push((fh, f.path.clone()));
+                        }
                     }
                     if known_record_drifted(known_files, &fh, f) {
                         drifted.push((fh, f.clone()));
                     }
                 }
             }
+            let independent_denies: Vec<([u8; 16], bool)> =
+                if new_unshared.iter().any(|(hash, _)| new_shared.contains(hash)) {
+                    // By the settings as saved: a list a command has changed
+                    // is not in the loop's own copy yet.
+                    let config = app_handle
+                        .try_state::<crate::app_state::AppState>()
+                        .map(|state| state.config.clone());
+                    let live = match config {
+                        Some(config) => Some(config.read().await.settings.clone()),
+                        None => None,
+                    };
+                    let chosen = unshared_by_choice(live.as_ref().unwrap_or(settings));
+                    // A new record takes the flag of the first row written.
+                    drifted.sort_by_key(|(_, f)| !f.shared);
+                    denied_by_rows(new_unshared, &new_shared, chosen)
+                } else {
+                    denied_by_rows(new_unshared, &new_shared, |_| true)
+                };
             // Applied to the records below directly rather than read back
             // through `effective_shared`, so the rewrite of share_intent.json
             // (fsync'd, and `global()` can wait on the startup migration) can
@@ -5943,10 +5747,42 @@ async fn handle_command_inner(
                     state.ember_keyword_publish_unix.remove(&fh);
                 }
             }
+            // A lift that failed is withheld until its caller has put the row
+            // back, which this pass sees.
+            if state.catalog_commits.has_failed_lifts() {
+                let public: HashSet<[u8; 16]> = local_index
+                    .read()
+                    .await
+                    .all_files()
+                    .iter()
+                    .filter(|f| f.is_public_listable())
+                    .filter_map(|f| parse_ed2k_hash16(&f.hash))
+                    .collect();
+                state.catalog_commits.forget_reverted_lifts(known_files, &public);
+            }
             // Index friends_only can OR onto a known.met record here; the
             // upload listener reads the snapshot, not this list.
             sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
             or_index_friends_only_from_known(local_index, known_files).await;
+            // An unshare that stands though its caller reported it as failed
+            // has had its rows put back to shared. Nothing is offered by them,
+            // but the Library should not say otherwise.
+            if state.catalog_commits.has_standing_unshares() {
+                let shared_rows: HashSet<[u8; 16]> = local_index
+                    .read()
+                    .await
+                    .all_files()
+                    .iter()
+                    .filter(|f| f.shared)
+                    .filter_map(|f| parse_ed2k_hash16(&f.hash))
+                    .collect();
+                let standing = state.catalog_commits.take_standing_unshares(known_files, &shared_rows);
+                let changed = unshare_library_rows(local_index, &standing).await;
+                if changed > 0 {
+                    info!("{changed} Library row(s) set unshared, as recorded, after a change that was given up on");
+                    announce_library_rows_changed(app_handle);
+                }
+            }
             // Until known.met is absorbed, kad_may_advertise_* is false for
             // every hash. Reconciling anyway would retain([]) — wiping a
             // first-publish that landed in the same session.
@@ -6258,6 +6094,8 @@ async fn handle_command_inner(
                     let file_name = transfer.file_name.clone();
                     let file_size = transfer.total_size;
                     let expected_aich = transfer.expected_aich.clone();
+                    let expected_hash = parse_ed2k_hash16(&transfer.file_hash)
+                        .ok_or_else(|| "Invalid transfer hash".to_string())?;
                     let tid = transfer.id.clone();
                     drop(mgr_guard);
 
@@ -6277,10 +6115,20 @@ async fn handle_command_inner(
                     let file_name_for_preview = file_name.clone();
 
                     tokio::task::spawn_blocking(move || {
-                        let tracker =
-                            ed2k::part_tracker::PartTracker::new(file_size, &part_path);
+                        // Bound to this download's own hash: a sidecar that
+                        // describes another file, or whose hashset does not
+                        // come to that hash, vouches for no part.
+                        let tracker = ed2k::part_tracker::PartTracker::new_with_identity(
+                            file_size,
+                            &part_path,
+                            expected_hash,
+                        );
                         let completed_bytes = tracker.completed_bytes();
-                        let has_part_hashes = !tracker.part_hashes().is_empty();
+                        let has_part_hashes = ed2k::transfer::verify_hashset(
+                            &expected_hash,
+                            tracker.part_hashes(),
+                            file_size,
+                        );
                         let verified_complete_parts = tracker.verified_parts();
                         let part_size = ed2k::hash::PARTSIZE;
 
@@ -6652,13 +6500,17 @@ async fn handle_command_inner(
                                             // next chat attempt skips the
                                             // multi-second TCP timeout against
                                             // the same address and goes straight
-                                            // to rendezvous.
-                                            let hash_hex_clear = hex::encode(friend_eh);
-                                            let db_for_clear = db3.clone();
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                db_for_clear.clear_friend_address(&hash_hex_clear)
-                                            })
-                                            .await;
+                                            // to rendezvous. One the IP filter, a ban or
+                                            // a missing network interface kept us from
+                                            // dialling was never tried.
+                                            if !ed2k::friend_connect::friend_dial_was_refused(&e) {
+                                                let hash_hex_clear = hex::encode(friend_eh);
+                                                let db_for_clear = db3.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    db_for_clear.clear_friend_address(&hash_hex_clear)
+                                                })
+                                                .await;
+                                            }
                                         }
                                     }
                                     // Always release the outbound-task slot
@@ -7032,12 +6884,15 @@ async fn handle_command_inner(
                                             // jumps straight to rendezvous
                                             // instead of paying for the same
                                             // dial timeout. Same rationale as
-                                            // the chat path above.
-                                            let hash_hex_clear = hex::encode(friend_eh);
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                db3.clear_friend_address(&hash_hex_clear)
-                                            })
-                                            .await;
+                                            // the chat path above, and the same
+                                            // exception.
+                                            if !ed2k::friend_connect::friend_dial_was_refused(&e) {
+                                                let hash_hex_clear = hex::encode(friend_eh);
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    db3.clear_friend_address(&hash_hex_clear)
+                                                })
+                                                .await;
+                                            }
                                         }
                                     }
                                     // Always release the outbound-task slot
@@ -7630,6 +7485,93 @@ mod friends_only_offer_tests {
 #[cfg(test)]
 mod reconcile_helper_tests {
     use super::*;
+
+    fn library_row(hash: [u8; 16], path: &str, shared: bool) -> FileInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": path, "name": "a.bin", "path": path, "size": 1,
+            "hash": hex::encode(hash), "extension": "bin", "modified_at": 0,
+            "shared": shared,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_copy_its_folders_list_leaves_out_does_not_deny_the_shared_one() {
+        let (listed, by_user, alone) = ([0xD1; 16], [0xD2; 16], [0xD3; 16]);
+        let rows = vec![
+            (listed, "listed/left-out.bin".to_string()),
+            (by_user, "listed/left-out.bin".to_string()),
+            (by_user, "whole/unshared-while-hashing.bin".to_string()),
+            (alone, "listed/left-out.bin".to_string()),
+        ];
+        let chosen = |path: &str| path.starts_with("whole/");
+        let denied: HashSet<_> =
+            denied_by_rows(rows, &HashSet::from([listed, by_user]), chosen).into_iter().collect();
+        assert_eq!(
+            denied,
+            HashSet::from([(by_user, false), (alone, false)]),
+            "the user's unshare stands over a shared copy, and a file with none is denied as before"
+        );
+    }
+
+    /// A partly shared folder holds files its list never named beside ones the
+    /// user took off it; only the first are no choice of theirs.
+    #[test]
+    fn a_file_the_user_took_off_a_list_is_unshared_by_choice() {
+        let key = crate::search::index::normalize_path_key;
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = std::env::temp_dir().join("ember-listed").to_string_lossy().into_owned();
+        let at = |name: &str| format!("{root}{sep}{name}");
+        let settings = AppSettings {
+            pending_folder_allowlists: HashMap::from([(key(&root), vec![key(&at("listed.bin"))])]),
+            withheld_folder_files: HashMap::from([(key(&root), vec![key(&at("taken-off.bin"))])]),
+            pending_share_states: HashMap::from([
+                (key(&at("hashing.bin")), false),
+                (key(&at("wanted.bin")), true),
+            ]),
+            ..AppSettings::default()
+        };
+        let chosen = unshared_by_choice(&settings);
+        assert!(!chosen(&at("never-named.bin")));
+        assert!(!chosen(&at("wanted.bin")));
+        for name in ["listed.bin", "taken-off.bin", "hashing.bin"] {
+            assert!(chosen(&at(name)), "{name}");
+        }
+        assert!(chosen(&format!("{root}-elsewhere{sep}any.bin")), "no list has a say there");
+    }
+
+    #[test]
+    fn a_users_denial_outlasts_a_row_that_still_says_shared() {
+        let _lock = crate::storage::share_intent::test_store_lock();
+        crate::storage::share_intent::clear_force_unshared_for_tests();
+        let base = std::env::temp_dir().join(format!(
+            "ember-stale-row-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let store = crate::storage::share_intent::initialize(&base).unwrap();
+        let (unshared, mixed) = ([0xD4; 16], [0xD5; 16]);
+        store.set_explicit_batch(&[(unshared, false)]).unwrap();
+
+        // The row is behind the unshare, so the reconcile adds no denial.
+        assert!(denied_by_rows(Vec::new(), &HashSet::from([unshared]), |_| true).is_empty());
+        let mut known = KnownFileList::new();
+        let mut fresh = HashMap::new();
+        write_known_record(&mut known, unshared, &library_row(unshared, "/a.bin", true), &mut fresh, false);
+        assert!(!known.find_by_hash(&unshared).unwrap().is_shared);
+        assert_eq!(
+            store.unshare_origin(&unshared),
+            Some(crate::storage::share_intent::UnshareOrigin::User)
+        );
+
+        // Without one, the shared copy written first makes the record's flag.
+        for (path, shared) in [("/b.bin", true), ("/list/b.bin", false)] {
+            write_known_record(&mut known, mixed, &library_row(mixed, path, shared), &mut fresh, false);
+        }
+        assert!(known.find_by_hash(&mixed).unwrap().is_shared);
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn cancel_deletes_the_part_met_in_the_earlier_folder_its_part_is_in() {

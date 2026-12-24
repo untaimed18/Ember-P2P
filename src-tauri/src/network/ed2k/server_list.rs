@@ -47,6 +47,9 @@ const MAX_SERVER_TAG_NAME_LEN: usize = 256;
 const MAX_SERVER_TAG_STR_LEN: usize = 4096;
 const MAX_SERVER_MET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SERVER_LIST_ENTRIES: usize = 5_000;
+/// Servers one login may add to the list, however many `OP_SERVERLIST` packets
+/// the server sends. One full packet, which is more than there are servers.
+const MAX_PUSHED_SERVERS_PER_SESSION: usize = 255;
 const ST_UDPFLAGS: u8 = 0x92;
 const ST_UDPKEY: u8 = 0x95;
 const ST_UDPKEYIP: u8 = 0x96;
@@ -523,12 +526,16 @@ fn is_placeholder_server_name(name: &str, entry_ip: &str) -> bool {
 
 pub struct ServerList {
     servers: Vec<ServerEntry>,
+    /// Servers added from `OP_SERVERLIST` since the last login, held to
+    /// [`MAX_PUSHED_SERVERS_PER_SESSION`].
+    pushed_this_session: usize,
 }
 
 impl ServerList {
     pub fn new() -> Self {
         Self {
             servers: Vec::new(),
+            pushed_this_session: 0,
         }
     }
 
@@ -631,8 +638,14 @@ impl ServerList {
         AddServerOutcome::Added
     }
 
-    /// Parse an OP_SERVERLIST packet payload (count + IP/port pairs) from a connected server.
-    /// Returns the list of (ip_string, port) pairs discovered.
+    /// Add the servers in an OP_SERVERLIST payload (count + IP/port pairs) from
+    /// the connected server. Returns how many were added.
+    ///
+    /// What it names is only its word, and every client of a server gets the
+    /// same list, so naming one address under many ports aimed all of them at
+    /// it. An address already listed is therefore not added again under
+    /// another port, a login adds a bounded number, and one added here is sent
+    /// status pings alone until it answers one.
     pub fn add_from_server_list_packet(
         &mut self,
         payload: &[u8],
@@ -674,10 +687,26 @@ impl ServerList {
                 continue;
             }
             let mut entry = ServerEntry::new(ip.to_string(), port);
+            if self.servers.iter().any(|s| s.ip == entry.ip) {
+                duplicate += 1;
+                continue;
+            }
+            if self.pushed_this_session >= MAX_PUSHED_SERVERS_PER_SESSION {
+                at_capacity += 1;
+                continue;
+            }
             entry.name = ip.to_string();
             entry.priority = ServerPriority::Low;
+            // Not a server until it answers as one: held out of searches and
+            // source queries (`is_eligible_udp_server`) like one that stopped
+            // answering, until `record_udp_reply` clears this. Status pings
+            // go out regardless.
+            entry.udp_consecutive_failures = crate::network::sources::MAX_UDP_CONSECUTIVE_FAILURES;
             match self.add_filtered(entry, filter_by_ip, ip_filter) {
-                AddServerOutcome::Added => added += 1,
+                AddServerOutcome::Added => {
+                    added += 1;
+                    self.pushed_this_session += 1;
+                }
                 AddServerOutcome::Filtered => filtered += 1,
                 AddServerOutcome::Duplicate => duplicate += 1,
                 AddServerOutcome::AtCapacity => at_capacity += 1,
@@ -827,7 +856,9 @@ impl ServerList {
         }
     }
 
+    /// Record a completed login to `ip:port`.
     pub fn record_success(&mut self, ip: &str, port: u16) {
+        self.pushed_this_session = 0;
         if let Some(entry) = self
             .servers
             .iter_mut()
@@ -1854,6 +1885,70 @@ mod tests {
                 .collect();
             assert_eq!(added, vec![("8.8.8.8", 4661)]);
         }
+    }
+
+    fn server_list_push(servers: &[([u8; 4], u16)]) -> Vec<u8> {
+        let mut payload = vec![servers.len() as u8];
+        for (octets, port) in servers {
+            payload.extend_from_slice(octets);
+            payload.extend_from_slice(&port.to_le_bytes());
+        }
+        payload
+    }
+
+    /// A server could name one address under thousands of ports and have
+    /// every client it had ping, search and query all of them.
+    #[test]
+    fn a_server_list_push_adds_an_address_once() {
+        let mut filter = crate::network::kad::ip_filter::IpFilter::new(false, false);
+        let mut list = ServerList::new();
+        list.add(ServerEntry::new("8.8.4.4".into(), 4661));
+        let push = server_list_push(&[
+            ([8, 8, 8, 8], 4661),
+            ([8, 8, 8, 8], 4662),
+            ([8, 8, 4, 4], 5000),
+            ([9, 9, 9, 9], 4661),
+        ]);
+        assert_eq!(list.add_from_server_list_packet(&push, true, &mut filter), 2);
+        let listed: Vec<_> = list.servers().iter().map(|s| (s.ip.as_str(), s.port)).collect();
+        assert_eq!(listed, vec![("8.8.4.4", 4661), ("8.8.8.8", 4661), ("9.9.9.9", 4661)]);
+    }
+
+    #[test]
+    fn one_login_adds_a_bounded_number_of_servers() {
+        let mut filter = crate::network::kad::ip_filter::IpFilter::new(false, false);
+        let mut list = ServerList::new();
+        let page = |net: u8| -> Vec<u8> {
+            let servers: Vec<_> = (0..200u8).map(|n| ([45, net, 1, n], 4661)).collect();
+            server_list_push(&servers)
+        };
+        assert_eq!(list.add_from_server_list_packet(&page(1), true, &mut filter), 200);
+        assert_eq!(
+            list.add_from_server_list_packet(&page(2), true, &mut filter),
+            MAX_PUSHED_SERVERS_PER_SESSION - 200
+        );
+        assert_eq!(list.add_from_server_list_packet(&page(3), true, &mut filter), 0);
+        list.record_success("45.1.1.1", 4661);
+        assert_eq!(list.add_from_server_list_packet(&page(3), true, &mut filter), 200);
+    }
+
+    /// A pushed server is pinged but not queried until it answers; one the
+    /// user added or imported is queried from the start, as eMule does.
+    #[test]
+    fn a_pushed_server_is_queried_only_once_it_has_answered() {
+        use crate::network::sources::MAX_UDP_CONSECUTIVE_FAILURES;
+        let mut filter = crate::network::kad::ip_filter::IpFilter::new(false, false);
+        let mut list = ServerList::new();
+        list.add_from_server_list_packet(&server_list_push(&[([8, 8, 8, 8], 4661)]), true, &mut filter);
+        let pushed = list.find_by_addr("8.8.8.8", 4661).unwrap();
+        assert!(pushed.udp_consecutive_failures >= MAX_UDP_CONSECUTIVE_FAILURES);
+        assert!(crate::network::ed2k::server_udp::status_ping_due(pushed, 1));
+
+        list.record_udp_reply("8.8.8.8", 4661);
+        assert_eq!(list.find_by_addr("8.8.8.8", 4661).unwrap().udp_consecutive_failures, 0);
+
+        list.add_filtered(ServerEntry::new("9.9.9.9".into(), 4661), true, &mut filter);
+        assert_eq!(list.find_by_addr("9.9.9.9", 4661).unwrap().udp_consecutive_failures, 0);
     }
 
     #[test]

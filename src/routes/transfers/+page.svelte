@@ -12,7 +12,7 @@
   import {
     addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder, setCategorySharing,
   } from '$lib/categorySettings';
-  import { transfers, transfersLoaded, forgetTransfer, markDownloadRemoved, clearDownloadRemoved, holdDownloadRemoved, setLocalCategory, setLocalFileName, IDLE_STATUSES, effectiveUploadSpeed, resumableFailedDownloads } from '$lib/stores/transfers';
+  import { transfers, transfersLoaded, forgetTransfer, markDownloadRemoved, clearDownloadRemoved, holdDownloadRemoved, setLocalCategory, setLocalFileName, IDLE_STATUSES, effectiveUploadSpeed, resumableFailedDownloads, splitConfirmedCancel, hiddenColumnsToSave } from '$lib/stores/transfers';
   import { removeToast, setToastMessage, toastsFor } from '$lib/stores/toast';
   const { addActionToast, toastError, toastSuccess, toastWarning } = toastsFor('downloads');
   import { holdPendingCancel, releasePendingCancel } from '$lib/stores/pendingCancels';
@@ -2458,8 +2458,8 @@
     );
   });
 
-  // Upload and known-peer rows each keep one Tab stop per table: the row last
-  // focused, else the first one drawn.
+  // Upload, queue, known-peer and source rows each keep one Tab stop per table:
+  // the row last focused, else the first one drawn.
   let ulFocusId = $state<string | null>(null);
   let knownFocusHash = $state<string | null>(null);
   let ulTabStopId = $derived(
@@ -2472,14 +2472,26 @@
       ? knownFocusHash
       : (displayedKnownClients[0]?.user_hash ?? null),
   );
+  let queueFocusKey = $state<string | null>(null);
+  let queueTabStopKey = $derived.by(() => {
+    const keys = windowedQueueClients.map(queueRowKey);
+    return queueFocusKey && keys.includes(queueFocusKey) ? queueFocusKey : (keys[0] ?? null);
+  });
+  /** Shared by the sources drawer and the Download Clients tab, which list the
+   *  same sources; each has its own Tab stop (`tabStopSource`). */
+  let sourceFocusKey = $state<string | null>(null);
+  function tabStopSource(rows: SourceInfo[]): string | null {
+    if (sourceFocusKey && rows.some((s) => sourceRowKey(s) === sourceFocusKey)) return sourceFocusKey;
+    return rows[0] ? sourceRowKey(rows[0]) : null;
+  }
   let knownCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
   /** Where focus was when the Menu key opened the known-peer menu, handed
-   *  back when Escape closes it. */
+   *  back when Escape closes it or one of its items is picked. */
   let knownCtxReturnFocus: HTMLElement | null = null;
 
-  /** Arrow keys between the rows of the upload and known-peer tables, and the
-   *  Menu key or Shift+F10 for the focused row's menu: Ban, Unban and Add
-   *  Friend live only there. */
+  /** Arrow keys between the rows of the upload, queue, known-peer and source
+   *  tables, and the Menu key or Shift+F10 for the focused row's menu: Browse,
+   *  Ban, Unban and Add Friend live only there. */
   function onBottomRowKeydown(
     e: KeyboardEvent & { currentTarget: HTMLElement },
     index: number,
@@ -2539,6 +2551,38 @@
     onKnownCtx(e, kc);
     knownCtxReturnFocus = row;
     void tick().then(() => knownCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])')?.focus());
+  }
+
+  function focusQueueRow(index: number) {
+    const q = filteredUploadQueueClients[index];
+    if (!q) return;
+    const key = queueRowKey(q);
+    queueFocusKey = key;
+    queueWindow.reveal(index, queueTableEl?.tHead?.getBoundingClientRect().height ?? 0);
+    void tick().then(() => {
+      queueTableEl?.querySelector<HTMLElement>(`tr[data-queue-key="${CSS.escape(key)}"]`)?.focus();
+    });
+  }
+
+  function openQueueMenuFromKey(e: MouseEvent, q: UploadQueueClient, row: HTMLElement) {
+    onQueueCtx(e, q);
+    queueCtxReturnFocus = row;
+  }
+
+  /** Focus one of the source rows `rows` drawn in `table`. */
+  function focusSourceRow(rows: SourceInfo[], table: HTMLTableElement | undefined, index: number) {
+    const src = rows[index];
+    if (!src) return;
+    const key = sourceRowKey(src);
+    sourceFocusKey = key;
+    void tick().then(() => {
+      table?.querySelector<HTMLElement>(`tr[data-source-key="${CSS.escape(key)}"]`)?.focus();
+    });
+  }
+
+  function openSourceMenuFromKey(e: MouseEvent, t: Transfer, src: SourceInfo, row: HTMLElement) {
+    onSourceCtx(e, t, src);
+    sourceCtxReturnFocus = row;
   }
 
   // Removed `filteredCompletedUploads`, `filteredFailedUploads`,
@@ -2849,6 +2893,16 @@
       }
     }
     lastClickedDlId = t.id;
+  }
+
+  function onDlCheckClick(e: MouseEvent & { currentTarget: HTMLInputElement }, t: Transfer) {
+    e.stopPropagation();
+    toggleDlCheck(t, e.shiftKey);
+    // A Shift range only adds, so a ticked box Shift-clicked stays ticked in
+    // state while the browser has already unticked it, and the binding writes
+    // nothing when the value has not changed. Put the box back to what state
+    // says, or bulk Cancel would act on a row that looks unticked.
+    e.currentTarget.checked = checkedDlIdSet.has(t.id);
   }
 
   let allVisibleDlChecked = $derived(
@@ -3471,7 +3525,7 @@
 
   function openNewCategory(t: Transfer) {
     const targets = categoryTargets(t);
-    closeCtx();
+    closeCtxAndRefocus();
     categoriesDialog = { open: true, assignIds: targets.map((x) => x.id) };
   }
 
@@ -3508,8 +3562,8 @@
 
   let ctxMenuEl: HTMLDivElement | undefined = $state(undefined);
   /** Where focus was when the Menu key opened the row menu, handed back when
-   *  Escape closes it. Not on other closes: a click has put focus where it
-   *  wants. */
+   *  Escape closes it or one of its items is picked. Not on other closes: a
+   *  click has put focus where it wants. */
   let ctxReturnFocus: HTMLElement | null = null;
 
   /** The downloads waiting in the queue when the menu opened; `null` until
@@ -3571,12 +3625,24 @@
   /// Menu for one row of a download's sources drawer or Download Clients tab.
   let sourceCtxMenu: { x: number; y: number; transfer: Transfer; source: SourceInfo } | null = $state(null);
   let sourceCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
+  /** As `ctxReturnFocus`, for this menu. */
+  let sourceCtxReturnFocus: HTMLElement | null = null;
   function closeSourceCtx() { sourceCtxMenu = null; }
+  function closeSourceCtxAndRefocus() {
+    refocusFromMenu(sourceCtxMenuEl, sourceCtxReturnFocus);
+    closeSourceCtx();
+  }
 
   /// Menu for one row of the Upload Queue table.
   let queueCtxMenu: { x: number; y: number; client: UploadQueueClient } | null = $state(null);
   let queueCtxMenuEl: HTMLDivElement | undefined = $state(undefined);
+  /** As `ctxReturnFocus`, for this menu. */
+  let queueCtxReturnFocus: HTMLElement | null = null;
   function closeQueueCtx() { queueCtxMenu = null; }
+  function closeQueueCtxAndRefocus() {
+    refocusFromMenu(queueCtxMenuEl, queueCtxReturnFocus);
+    closeQueueCtx();
+  }
 
   function sourceRowKey(src: SourceInfo): string {
     return `${src.ip}:${src.port}`;
@@ -3595,6 +3661,7 @@
     closePaneCtx();
     closeUploadsPaneCtx();
     sourceCtxMenu = { x: e.clientX, y: e.clientY, transfer: t, source: src };
+    sourceCtxReturnFocus = null;
     void tick().then(() => (sourceCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])') ?? sourceCtxMenuEl)?.focus());
   }
 
@@ -3607,6 +3674,7 @@
     closePaneCtx();
     closeUploadsPaneCtx();
     queueCtxMenu = { x: e.clientX, y: e.clientY, client };
+    queueCtxReturnFocus = null;
     void tick().then(() => (queueCtxMenuEl?.querySelector<HTMLElement>('.ctx-item:not([disabled])') ?? queueCtxMenuEl)?.focus());
   }
 
@@ -3673,7 +3741,7 @@
   }
 
   function browseSourceFiles(t: Transfer, src: SourceInfo) {
-    closeSourceCtx();
+    closeSourceCtxAndRefocus();
     const friend = mutualFriendFor(src.friend_hash);
     if (friend) { openFriendBrowse(friend); return; }
     const hash = userHashHex(src.user_hash);
@@ -3689,7 +3757,7 @@
   }
 
   function browseUploadPeer(t: Transfer) {
-    closeCtx();
+    closeCtxAndRefocus();
     const friend = mutualFriendFor(t.friend_hash);
     if (friend) { openFriendBrowse(friend); return; }
     const { ip, port } = splitHostPort(t.peer_id);
@@ -3704,7 +3772,7 @@
   }
 
   function browseQueuePeer(q: UploadQueueClient) {
-    closeQueueCtx();
+    closeQueueCtxAndRefocus();
     const friend = mutualFriendFor(q.friend_hash);
     if (friend) { openFriendBrowse(friend); return; }
     if (peerBrowseBlocker(q.browsable, q.friend_hash, q.user_hash || undefined, q.peer_ip, q.peer_port)) return;
@@ -3718,7 +3786,7 @@
   }
 
   function browseKnownPeer(kc: KnownClient) {
-    closeKnownCtx();
+    closeKnownCtxAndRefocus();
     const friend = mutualFriendFor(kc.friend_hash);
     if (friend) { openFriendBrowse(friend); return; }
     const ip = kc.last_known_ip ?? '';
@@ -3824,8 +3892,11 @@
     fileDetailsGen += 1;
   }
 
+  // Keyed on the dialog being open, not only on the element: the binding stays
+  // set through the closing fade, and a background still inert then turned away
+  // the focus handed back below.
   $effect(() => {
-    if (!fileDetailsOverlayEl) return;
+    if (!fileDetailsId || !fileDetailsOverlayEl) return;
     return inertBackground(fileDetailsOverlayEl);
   });
 
@@ -3920,6 +3991,23 @@
 
   function closeCtx() { ctxMenu = null; ctxSubs.open(null); }
 
+  /** Before `menuEl` closes on one of its own items: hand focus back to where
+   *  the Menu key found it, rather than let it go with the item. A dialog the
+   *  item opens then takes that as its opener, and returns focus there. */
+  function refocusFromMenu(menuEl: HTMLElement | undefined, returnTo: HTMLElement | null) {
+    if (returnTo?.isConnected && menuEl?.contains(document.activeElement)) {
+      returnTo.focus({ preventScroll: true });
+    }
+  }
+  function closeCtxAndRefocus() {
+    refocusFromMenu(ctxMenuEl, ctxReturnFocus);
+    closeCtx();
+  }
+  function closeKnownCtxAndRefocus() {
+    refocusFromMenu(knownCtxMenuEl, knownCtxReturnFocus);
+    closeKnownCtx();
+  }
+
   // --- Sharing finished downloads ---
   /** Whether each finished download the menu acts on is shared, by path, as
    *  the Library has it; `null` until asked. A file the Library does not hold
@@ -3949,7 +4037,7 @@
   });
 
   async function setFinishedShared(paths: string[], share: boolean, names: Map<string, string>) {
-    closeCtx();
+    closeCtxAndRefocus();
     try {
       const count = share ? await shareLibraryFiles(paths) : await batchUnshare(paths);
       if (count === 0) return;
@@ -4015,7 +4103,7 @@
   async function knownCtxAction(action: string) {
     if (!knownCtxMenu) return;
     const kc = knownCtxMenu.client;
-    closeKnownCtx();
+    closeKnownCtxAndRefocus();
     try {
       switch (action) {
         case 'copy_user_hash':
@@ -4070,7 +4158,7 @@
     const targets = ctxTargets.length > 1 ? ctxTargets : [t];
     const multi = targets.length > 1;
     const queued = ctxQueuedIds;
-    closeCtx();
+    closeCtxAndRefocus();
     try {
       switch (action) {
         case 'pause':
@@ -5433,9 +5521,19 @@
     safeSetItem(COLUMN_STORAGE_KEYS[table], JSON.stringify(columnWidths[table]));
   }
 
+  /** The hidden columns of `table` as they are saved: see `hiddenColumnsToSave`. */
+  function savedHiddenColumns(table: TableKey): string[] {
+    return hiddenColumnsToSave(
+      getOrderedColumnKeys(table).filter((key) => key !== getFixedColumnKey(table)),
+      hiddenColumns[table],
+      table === 'downloads' ? preAutoCompactHidden : null,
+    );
+  }
+
   function syncAdvancedDlState() {
     showAdvancedDlCols = DOWNLOAD_ADVANCED_COLUMN_KEYS.every((key) => !isColumnHidden('downloads', key));
-    safeSetItem('transfers-advanced-cols', showAdvancedDlCols ? '1' : '0');
+    const saved = savedHiddenColumns('downloads');
+    safeSetItem('transfers-advanced-cols', DOWNLOAD_ADVANCED_COLUMN_KEYS.some((key) => saved.includes(key)) ? '0' : '1');
   }
 
   function loadStoredColumnWidths() {
@@ -5457,10 +5555,7 @@
   }
 
   function persistColumnSetup(table: TableKey) {
-    safeSetItem(
-      COLUMN_HIDDEN_STORAGE_KEYS[table],
-      JSON.stringify(getOrderedColumns(table).filter((column) => isColumnHidden(table, column.key)).map((column) => column.key)),
-    );
+    safeSetItem(COLUMN_HIDDEN_STORAGE_KEYS[table], JSON.stringify(savedHiddenColumns(table)));
     safeSetItem(COLUMN_ORDER_STORAGE_KEYS[table], JSON.stringify(getOrderedColumnKeys(table)));
     if (table === 'downloads') syncAdvancedDlState();
   }
@@ -5518,9 +5613,9 @@
 
   /** Snapshot of download column visibility before viewport auto-compact.
    *  Restored when the window grows again. Cleared only when the user
-   *  overrides auto-compact (advanced-column toggle / advanced preset /
-   *  reset layout) so a later widen keeps their choice. Edits to
-   *  non-advanced columns while narrow are merged into the snapshot. */
+   *  overrides auto-compact (Compact / Full, or reset layout) so a later
+   *  widen keeps their choice. Single columns shown or hidden while narrow
+   *  are merged into the snapshot. */
   let preAutoCompactHidden: Record<string, boolean> | null = null;
 
   function applyViewportDownloadCompact() {
@@ -5550,14 +5645,10 @@
     if (!canToggleColumn(table, columnKey)) return;
     const nextHidden = !isColumnHidden(table, columnKey);
     hiddenColumns[table][columnKey] = nextHidden;
+    // Kept when the pre-narrow layout comes back, which is also what is saved.
+    // One advanced column shown while narrow must not hide the rest for good.
     if (table === 'downloads' && preAutoCompactHidden) {
-      if ((DOWNLOAD_ADVANCED_COLUMN_KEYS as readonly string[]).includes(columnKey)) {
-        // User overrode auto-compact — keep their choice on widen.
-        preAutoCompactHidden = null;
-      } else {
-        // Keep non-advanced edits when restoring the pre-narrow layout.
-        preAutoCompactHidden = { ...preAutoCompactHidden, [columnKey]: nextHidden };
-      }
+      preAutoCompactHidden = { ...preAutoCompactHidden, [columnKey]: nextHidden };
     }
     persistColumnSetup(table);
   }
@@ -5566,7 +5657,9 @@
     if (table === 'downloads') preAutoCompactHidden = null;
     hiddenColumns[table] = createDefaultHidden(TABLE_COLUMNS[table]);
     columnOrder[table] = createDefaultOrder(TABLE_COLUMNS[table]);
+    columnWidths[table] = createDefaultWidths(TABLE_COLUMNS[table]);
     persistColumnSetup(table);
+    persistColumnWidths(table);
   }
 
   function getColumnMenuTitle(table: TableKey): string {
@@ -6183,8 +6276,8 @@
       e.stopPropagation();
     }
     else if (paneCtxMenu) { closePaneCtx(); e.preventDefault(); e.stopPropagation(); }
-    else if (sourceCtxMenu) { closeSourceCtx(); e.preventDefault(); e.stopPropagation(); }
-    else if (queueCtxMenu) { closeQueueCtx(); e.preventDefault(); e.stopPropagation(); }
+    else if (sourceCtxMenu) { closeSourceCtxAndRefocus(); e.preventDefault(); e.stopPropagation(); }
+    else if (queueCtxMenu) { closeQueueCtxAndRefocus(); e.preventDefault(); e.stopPropagation(); }
     else if (uploadsPaneCtxMenu) { closeUploadsPaneCtx(); e.preventDefault(); e.stopPropagation(); }
     else if (knownCtxMenu) {
       const returnTo = knownCtxReturnFocus;
@@ -6247,10 +6340,13 @@
   // chat dock has the keyboard; File Details is this page's own and keeps F2.
   if (target?.closest('.chat-dock')) return;
   if ([...document.querySelectorAll('[aria-modal="true"]')].some((el) => el !== fileDetailsOverlayEl)) return;
-  // An upload or known-peer row has the keyboard: the download keys below
-  // would act on a list the user is not in.
-  if (target?.closest('.uploads-pane tbody')) return;
+  // The bottom pane (its rows, tabs, headers or empty space) or a row of a
+  // sources drawer has the keyboard: the download keys below would act on a
+  // list the user is not in. Pasting links acts on no list, so it works from
+  // there too.
+  const onOtherRow = !!target?.closest('.uploads-pane, tr[data-source-key]');
   if (e.key === 'F2') {
+    if (onOtherRow) return;
     const t = fileDetailsId
       ? (fileDetailsTransfer && canRename(fileDetailsTransfer) ? fileDetailsTransfer : null)
       : selectedTransfer
@@ -6284,7 +6380,7 @@
     void pasteLinksFromClipboard();
     return;
   }
-  if (filteredSelectableDownloads.length === 0) return;
+  if (onOtherRow || filteredSelectableDownloads.length === 0) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && isShortcutLetter(e, 'a')) {
     e.preventDefault();
     // Select all is the header box's job done from the keyboard: it ticks.
@@ -6664,7 +6760,7 @@
                 <input
                   type="checkbox"
                   checked={checkedDlIdSet.has(t.id)}
-                  onclick={(e) => { e.stopPropagation(); toggleDlCheck(t, e.shiftKey); }}
+                  onclick={(e) => onDlCheckClick(e, t)}
                   aria-label={m.transfers_select_row({ name: t.file_name })}
                 />
               </td>
@@ -6793,9 +6889,14 @@
                     </span>
                   </td>
                 </tr>
-                {#each visibleSources as src (src.ip + ':' + src.port)}
+                {@const drawerTabStop = tabStopSource(visibleSources)}
+                {#each visibleSources as src, i (src.ip + ':' + src.port)}
                   <tr
                     class="source-child-row src-{src.status}"
+                    data-source-key={sourceRowKey(src)}
+                    tabindex={drawerTabStop === sourceRowKey(src) ? 0 : -1}
+                    onfocus={() => (sourceFocusKey = sourceRowKey(src))}
+                    onkeydown={(e) => onBottomRowKeydown(e, i, visibleSources.length, (at) => focusSourceRow(visibleSources, downloadTableEl, at), (ev) => openSourceMenuFromKey(ev, t, src, e.currentTarget))}
                     class:source-ctx-target={sourceCtxMenu != null && sourceCtxMenu.transfer.id === t.id && sourceRowKey(sourceCtxMenu.source) === sourceRowKey(src)}
                     oncontextmenu={(e) => onSourceCtx(e, t, src)}
                   >
@@ -6829,7 +6930,8 @@
                     </td>
                   </tr>
                 {/each}
-                {#if failedCount > 0}
+                <!-- A paused download lists them, as Paused; none are hidden. -->
+                {#if failedCount > 0 && !transferPaused}
                   <tr class="source-child-row src-failed-summary">
                     <td class="source-child-cell" colspan={dlColCount}>
                       <span class="source-indent source-failed-note">{plural(failedCount, { one: () => m.transfers_failed_sources_hidden_one({ count: failedCount }), oneShowsCount: true, other: () => m.transfers_failed_sources_hidden_other({ count: failedCount }) })}</span>
@@ -6874,7 +6976,7 @@
                   <input
                     type="checkbox"
                     checked={checkedDlIdSet.has(t.id)}
-                    onclick={(e) => { e.stopPropagation(); toggleDlCheck(t, e.shiftKey); }}
+                    onclick={(e) => onDlCheckClick(e, t)}
                     aria-label={m.transfers_select_row({ name: t.file_name })}
                   />
                 </td>
@@ -7511,6 +7613,10 @@
                 class="ul-row queue-row win-row"
                 class:row-alt={((queueWindow.start + i) & 1) === 1}
                 class:ctx-target={queueCtxMenu != null && queueRowKey(queueCtxMenu.client) === queueRowKey(q)}
+                data-queue-key={queueRowKey(q)}
+                tabindex={queueTabStopKey === queueRowKey(q) ? 0 : -1}
+                onfocus={() => (queueFocusKey = queueRowKey(q))}
+                onkeydown={(e) => onBottomRowKeydown(e, queueWindow.start + i, filteredUploadQueueClients.length, focusQueueRow, (ev) => openQueueMenuFromKey(ev, q, e.currentTarget))}
                 oncontextmenu={(e) => onQueueCtx(e, q)}
               >
                 {#each visibleQueueColumns as column (column.key)}
@@ -7905,9 +8011,14 @@
               {@const clientParent = allDownloads.find((d) => d.id === expandedTransferId)}
               {@const clientPaused = expandedTransferPaused}
               {@const clientSources = expandedSourceSummary.clientSources}
-              {#each clientSources as src (src.ip + ':' + src.port)}
+              {@const clientTabStop = tabStopSource(clientSources)}
+              {#each clientSources as src, i (src.ip + ':' + src.port)}
                 <tr
                   class="client-row"
+                  data-source-key={sourceRowKey(src)}
+                  tabindex={clientTabStop === sourceRowKey(src) ? 0 : -1}
+                  onfocus={() => (sourceFocusKey = sourceRowKey(src))}
+                  onkeydown={(e) => onBottomRowKeydown(e, i, clientSources.length, (at) => focusSourceRow(clientSources, clientsTableEl, at), (ev) => { if (clientParent) openSourceMenuFromKey(ev, clientParent, src, e.currentTarget); })}
                   class:ctx-target={sourceCtxMenu != null && clientParent != null && sourceCtxMenu.transfer.id === clientParent.id && sourceRowKey(sourceCtxMenu.source) === sourceRowKey(src)}
                   oncontextmenu={(e) => { if (clientParent) onSourceCtx(e, clientParent, src); }}
                 >
@@ -8397,9 +8508,9 @@
         <button class="ctx-item" role="menuitem" onclick={() => ctxAction('resume')}>{m.common_resume()}</button>
       {/if}
       <div class="ctx-sep" role="separator"></div>
-      <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtx(); openFileDetails(t); }}>{m.transfers_ctx_file_details()}</button>
+      <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtxAndRefocus(); openFileDetails(t); }}>{m.transfers_ctx_file_details()}</button>
       {#if canRename(ctxTransfer)}
-        <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtx(); openRename(t); }}>{m.transfers_ctx_rename()}</button>
+        <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtxAndRefocus(); openRename(t); }}>{m.transfers_ctx_rename()}</button>
       {/if}
       <div class="ctx-sep" role="separator"></div>
       {#if !isServer}
@@ -8501,9 +8612,9 @@
         <button class="ctx-item" role="menuitem" onclick={() => ctxAction('open_location')}>{m.transfers_ctx_open_location()}</button>
       {/if}
       <div class="ctx-sep" role="separator"></div>
-      <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtx(); openFileDetails(t); }}>{m.transfers_ctx_file_details()}</button>
+      <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtxAndRefocus(); openFileDetails(t); }}>{m.transfers_ctx_file_details()}</button>
       {#if canRename(ctxTransfer)}
-        <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtx(); openRename(t); }}>{m.transfers_ctx_rename()}</button>
+        <button class="ctx-item" role="menuitem" onclick={() => { const t = ctxTransfer!; closeCtxAndRefocus(); openRename(t); }}>{m.transfers_ctx_rename()}</button>
       {/if}
       <!-- A finished download's file moves to the folder of the category
            picked here, so a download that finished before it could be
@@ -8639,12 +8750,10 @@
   danger={true}
   onconfirm={async () => {
     const id = confirmCancel.id;
-    // Re-read: a download can finish while the dialog is open, and the
-    // backend still cancels a finished row, recording it in the download
-    // history as cancelled over its completed entry. It leaves the list as
-    // a finished row in a batch cancel does.
-    if ($transfers.some((x) => x.id === id && isFinished(x))) discardWithUndo([], [id]);
-    else discardWithUndo([id], []);
+    // Re-read: a download can complete while the dialog is open. One that
+    // failed meanwhile is still cancelled; see `splitConfirmedCancel`.
+    const { cancel, remove } = splitConfirmedCancel([id], $transfers);
+    discardWithUndo(cancel, remove);
     focusDownloadRowAfterDialog(focusedDlId);
   }}
 />
@@ -8713,15 +8822,11 @@
     : m.transfers_confirm_batch_cancel_label()}
   danger={true}
   onconfirm={async () => {
-    // As for a single cancel: rows that finished while the dialog was open
+    // As for a single cancel: rows that completed while the dialog was open
     // are removed from the list like the finished rows already in it, not
     // cancelled.
-    const finishedNow = new Set($transfers.filter((x) => isFinished(x)).map((x) => x.id));
-    const ids = confirmBatchCancel.ids.filter((id) => !finishedNow.has(id));
-    const removeIds = [
-      ...confirmBatchCancel.removeIds,
-      ...confirmBatchCancel.ids.filter((id) => finishedNow.has(id)),
-    ];
+    const { cancel: ids, remove } = splitConfirmedCancel(confirmBatchCancel.ids, $transfers);
+    const removeIds = [...confirmBatchCancel.removeIds, ...remove];
     if (ids.length > 0 || removeIds.length > 0) discardWithUndo(ids, removeIds);
     void deleteFinished(confirmBatchCancel.deleteIds);
     checkedDownloadIds = [];
@@ -9981,11 +10086,13 @@
   }
   .transfer-table tbody tr.dl-row.focused:focus-visible,
   .transfer-table tbody tr.ul-row:focus-visible,
+  .transfer-table tbody tr.source-child-row:focus-visible,
   .transfer-table tbody tr.client-row:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
   .transfer-table tbody tr.ul-row:focus:not(:focus-visible),
+  .transfer-table tbody tr.source-child-row:focus:not(:focus-visible),
   .transfer-table tbody tr.client-row:focus:not(:focus-visible) {
     outline: none;
   }

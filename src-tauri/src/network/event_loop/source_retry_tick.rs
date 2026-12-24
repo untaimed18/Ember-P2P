@@ -16,6 +16,31 @@ fn tick_due(at: std::time::Instant, now: std::time::Instant, interval: std::time
     now.saturating_duration_since(at) + TICK_SLACK >= interval
 }
 
+/// Whether a peer called back now could not be asked for `file_hash`.
+fn callback_would_be_wasted(
+    transfer_id: &str,
+    user_hash: Option<[u8; 16]>,
+    ip: Ipv4Addr,
+    port: u16,
+    file_hash: &[u8; 16],
+) -> bool {
+    use ed2k::peer_sessions::{is_busy, queued_for_other_file, upload_request_wait};
+    is_busy(user_hash, ip, port)
+        || ed2k::multi_source::has_live_session(transfer_id, user_hash, ip)
+        || upload_request_wait(user_hash, ip, &[port], file_hash).is_some()
+        || queued_for_other_file(user_hash, ip, &[port], file_hash).is_some()
+}
+
+/// List every source of `pfs` that may connect to us to grant a slot.
+fn index_queued_sources(index: &mut upload_server::ReconnectIndex, pfs: &ed2k::sources::PerFileSourceList) {
+    for src in pfs.sources.iter().filter(|src| src.holds_queue_place()) {
+        index
+            .entry(src.ip)
+            .or_default()
+            .push((pfs.file_hash, upload_server::reconnect_user_hash(src.source_user_hash)));
+    }
+}
+
 /// Count a running search on its file's clock when whoever started it did not.
 /// The opening ask for a sourceless download and the post-bootstrap burst only
 /// count theirs on `PendingDownload::search_count`, which paces the other legs;
@@ -70,7 +95,7 @@ pub(in crate::network) async fn on_source_retry_tick(
     let server_connected = state.server_connected;
 
     // Path B: refresh the inbound reconnect index from the current
-    // OnQueue source set of live downloads, so an uploader that
+    // queued source set of live downloads, so an uploader that
     // connects back to grant a slot (HighID push-grant) is
     // recognised on the upload path and its stream diverted into
     // the waiting download. Rebuilt wholesale each tick (~5s) so
@@ -83,20 +108,7 @@ pub(in crate::network) async fn on_source_retry_tick(
             if !is_live {
                 continue;
             }
-            for src in &pfs.sources {
-                if matches!(
-                    src.state,
-                    ed2k::sources::DownloadSourceState::OnQueue { .. }
-                ) {
-                    idx_map
-                        .entry(src.ip)
-                        .or_default()
-                        .push((
-                            pfs.file_hash,
-                            upload_server::reconnect_user_hash(src.source_user_hash),
-                        ));
-                }
-            }
+            index_queued_sources(&mut idx_map, pfs);
         }
         if let Ok(mut guard) = upload_server::reconnect_index().write() {
             *guard = idx_map;
@@ -173,6 +185,16 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
+    // A firewalled peer due a reask cannot be dialled for it. Nothing it is
+    // asked to do reaches us while we are firewalled ourselves.
+    if !state.firewalled {
+        for (tid, pfs) in &mut state.per_file_sources {
+            if state.pending_downloads.contains_key(tid) || state.active_source_senders.contains_key(tid) {
+                pfs.recall_firewalled(|hash, ip| ed2k::multi_source::has_live_session(tid, hash, ip));
+            }
+        }
+    }
+
     // eMule-style: re-send KAD CallbackReq on the short callback
     // cadence (KAD_CALLBACK_REASK_SECS) for sources still in
     // WaitCallbackKad state that haven't connected back yet.
@@ -199,6 +221,14 @@ pub(in crate::network) async fn on_source_retry_tick(
             }
             for src in &pfs.sources {
                 if !src.kad_callback_reask_due() {
+                    continue;
+                }
+                // Nothing to call it back for yet: it is connected, asked
+                // lately, or has us queued for another download, which its
+                // answer would be turned away for. A browse asks something else.
+                if !src.browse_callback_requested
+                    && callback_would_be_wasted(tid, src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash)
+                {
                     continue;
                 }
                 let (Some(buddy_ip), Some(buddy_port), Some(buddy_hash)) = (
@@ -285,6 +315,11 @@ pub(in crate::network) async fn on_source_retry_tick(
             }
             for src in &pfs.sources {
                 if !src.ember_callback_reask_due(reask_now_ts) {
+                    continue;
+                }
+                if !src.browse_callback_requested
+                    && callback_would_be_wasted(tid, src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash)
+                {
                     continue;
                 }
                 let (Some(buddy_ip), Some(buddy_port), Some(buddy_noise), Some(buddy_node_id), Some(publisher_id), Some(callback_token)) = (
@@ -1600,9 +1635,40 @@ pub(in crate::network) async fn on_source_retry_tick(
                     }
                     // Not gated on the source-exchange cooldown — see
                     // the note above this pass.
-                    let addr = SocketAddr::new(ip.into(), udp_port);
-                    let mut pkt = vec![OP_EMULEPROT, ed2k::messages::OP_REASKFILEPING];
-                    pkt.extend_from_slice(&reask_payload);
+                    //
+                    // A firewalled source hears no datagram of ours, so its
+                    // buddy passes the reask on (`UDPReaskForDownload`,
+                    // DownloadClient.cpp:1610-1634). The source answers us
+                    // itself, hence only while we can be reached, and the
+                    // answer is awaited from its own address below.
+                    let buddy = pfs
+                        .kad_reask_buddy(*orig_ip, *orig_tcp)
+                        .filter(|(buddy_ip, _, _)| {
+                            !state.firewalled
+                                && !crate::security::is_special_use_v4(*buddy_ip)
+                                && !state.ip_filter.is_blocked_readonly(*buddy_ip)
+                                && !state.banned_ips.contains(buddy_ip)
+                        });
+                    if buddy.is_none() && pfs.is_called_back_at(*orig_ip, *orig_tcp) {
+                        // It would not hear us. `recall_firewalled` has it
+                        // called back once the reask is overdue.
+                        pfs.mark_udp_reask_sent(*orig_ip, *orig_tcp);
+                        continue;
+                    }
+                    let (addr, pkt) = match buddy {
+                        Some((buddy_ip, buddy_port, buddy_id)) => (
+                            SocketAddr::new(buddy_ip.into(), buddy_port),
+                            ed2k::messages::build_reask_callback_udp(
+                                &kad_id_to_md4_bytes(&KadId(buddy_id)),
+                                &reask_payload,
+                            ),
+                        ),
+                        None => {
+                            let mut pkt = vec![OP_EMULEPROT, ed2k::messages::OP_REASKFILEPING];
+                            pkt.extend_from_slice(&reask_payload);
+                            (SocketAddr::new(ip.into(), udp_port), pkt)
+                        }
+                    };
                     // Bump last_udp_reask so this entry isn't "due" again
                     // until the next full FILEREASKTIME window — without
                     // this the 5s timer pings the same peer every tick
@@ -1613,9 +1679,14 @@ pub(in crate::network) async fn on_source_retry_tick(
                         pfs.mark_udp_reask_sent(ip, tcp_port);
                     }
                     sm.mark_asked(&pfs.file_hash, ip, tcp_port);
-                    state
-                        .pending_udp_reasks
-                        .insert((ip, udp_port), (pfs.file_hash, now_ts));
+                    state.pending_udp_reasks.insert(
+                        (ip, udp_port),
+                        crate::network::state::PendingUdpReask {
+                            file_hash: pfs.file_hash,
+                            sent_at: now_ts,
+                            relayed: buddy.is_some(),
+                        },
+                    );
                     to_send.push((addr, pkt));
                     sent_this_tick.insert((ip, tcp_port));
                     pfs_sent += 1;
@@ -1630,6 +1701,13 @@ pub(in crate::network) async fn on_source_retry_tick(
         for (addr, pkt) in &to_send {
             let _ = udp_socket.send_to(pkt, *addr).await;
         }
+    }
+
+    // After the UDP pass, so a source just reasked that way is left to answer.
+    let redialed =
+        redial_due_active_sources(state, transfer_manager, source_manager, a4af_shared, tick_now).await;
+    if redialed > 0 {
+        debug!("Handed {redialed} source(s) due a reask back to running downloads");
     }
 
     // Second pass: for remaining pending downloads, start new Kad + server searches.
@@ -2178,8 +2256,11 @@ pub(in crate::network) async fn on_source_retry_tick(
 
 #[cfg(test)]
 mod tests {
-    use super::{adopt_running_kad_source_searches, tick_due, SearchId};
+    use super::{
+        adopt_running_kad_source_searches, ed2k, index_queued_sources, tick_due, upload_server, SearchId,
+    };
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::time::{Duration, Instant};
 
     /// A search another path started counts on its file's clock, so the
@@ -2204,6 +2285,34 @@ mod tests {
         assert_eq!(clocks["counted"], (t0, 3), "a counted search is left alone");
         assert_eq!(clocks["unreached"], (later, 1));
         assert_eq!(clocks["opening"], (later, 1));
+    }
+
+    /// An uploader connecting back to grant a slot finds its download whether
+    /// our own reask is waiting, handed to the worker or being dialled, and
+    /// not once the dial has shown otherwise.
+    #[test]
+    fn an_uploader_calling_back_is_recognised_while_we_reask_it() {
+        let ip = Ipv4Addr::new(203, 0, 113, 9);
+        let (file, user) = ([0x5A; 16], [0x5B; 16]);
+        let mut pfs = ed2k::sources::PerFileSourceList::new(file, 400);
+        assert!(pfs.add_source_with_identity(ip, 4662, 4672, Some(user)));
+        let matched = |pfs: &ed2k::sources::PerFileSourceList| {
+            let mut index = upload_server::ReconnectIndex::new();
+            index_queued_sources(&mut index, pfs);
+            index.get(&ip).and_then(|entries| {
+                assert_eq!(entries.len(), 1, "listed once");
+                upload_server::path_b_divert_file(entries, user)
+            })
+        };
+        assert_eq!(matched(&pfs), None, "never queued");
+        pfs.set_on_queue(ip, 4662, Some(3), None);
+        assert_eq!(matched(&pfs), Some(file));
+        pfs.claim_for_inject(ip, 4662);
+        assert_eq!(matched(&pfs), Some(file), "handed over");
+        pfs.set_connecting(ip, 4662, None);
+        assert_eq!(matched(&pfs), Some(file), "being dialled");
+        pfs.set_failed_with_penalty(ip, 4662, 1, None);
+        assert_eq!(matched(&pfs), None);
     }
 
     #[test]

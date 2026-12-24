@@ -111,8 +111,10 @@
   let displayName = $derived(name.trim() || opened.self_name || shortId);
 
   let nameTooLong = $derived(friendNameTooLong(name));
+  // Only while it is asked for: with files off the size is hidden and not
+  // saved, so a bad one left there must not hold Save back.
   let autoMbValid = $derived(
-    autoChoice !== 'up_to' || (Number.isInteger(autoMb) && autoMb >= 1 && autoMb <= FRIEND_AUTO_ACCEPT_MAX_MB),
+    !filesOn || autoChoice !== 'up_to' || (Number.isInteger(autoMb) && autoMb >= 1 && autoMb <= FRIEND_AUTO_ACCEPT_MAX_MB),
   );
 
   /** How many choices differ from the defaults, as the form stands. */

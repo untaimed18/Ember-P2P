@@ -158,9 +158,15 @@ const BACKUP_EXTENSION: &str = "emberbackup";
 
 /// Per-entry and whole-archive ceilings on what a restore will unpack. The
 /// declared sizes in a zip's central directory are attacker-controlled, so
-/// these are enforced against the bytes actually read.
+/// these are enforced against the bytes actually read. An export is held to
+/// the same ceilings, so it never writes a backup a restore would refuse.
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The database holds years of chat and history, and is streamed both ways
+/// rather than held in memory, so it gets a ceiling of its own.
+const MAX_DATABASE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Under the 4 GiB emberd takes as an uploaded backup, encryption included,
+/// and under what a zip entry holds without zip64.
+const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024 - 16 * 1024 * 1024;
 
 /// A file the backup carries.
 #[derive(Debug)]
@@ -176,6 +182,16 @@ struct BackupFile {
     /// the extra list, so a file added since 1.7.5 goes there and an older
     /// Ember restores the backup without it instead of rejecting the backup.
     listed_apart: bool,
+}
+
+impl BackupFile {
+    fn max_bytes(&self) -> u64 {
+        if self.database {
+            MAX_DATABASE_BYTES
+        } else {
+            MAX_ENTRY_BYTES
+        }
+    }
 }
 
 const fn plain(name: &'static str) -> BackupFile {
@@ -873,6 +889,47 @@ fn temp_dir_in(data_dir: &Path, tag: &str) -> Result<PathBuf, String> {
     ))
 }
 
+fn too_large_to_back_up(name: &str, size: u64) -> String {
+    coded_ctx(
+        "backup_export_failed",
+        format!("{name} is too large to back up"),
+        format!("{size} bytes"),
+    )
+}
+
+/// Add the file at `path` to the archive as `spec`, without holding it in
+/// memory.
+fn stream_into_archive(
+    zip: &mut zip::ZipWriter<std::fs::File>,
+    options: zip::write::SimpleFileOptions,
+    spec: &BackupFile,
+    path: &Path,
+) -> Result<ManifestEntry, String> {
+    let read_error = |e: std::io::Error| {
+        coded_ctx("backup_export_failed", format!("Failed to read {}", spec.name), e)
+    };
+    let source = std::fs::File::open(path).map_err(read_error)?;
+    let size = source.metadata().map_err(read_error)?.len();
+    if size > spec.max_bytes() {
+        return Err(too_large_to_back_up(spec.name, size));
+    }
+    zip.start_file(spec.name, options)
+        .map_err(|e| coded_ctx("backup_export_failed", "Failed to add a file", e))?;
+    let mut sink = HashingWriter {
+        inner: zip,
+        hasher: blake3::Hasher::new(),
+        written: 0,
+    };
+    std::io::copy(&mut source.take(size), &mut sink)
+        .map_err(|e| coded_ctx("backup_export_failed", "Failed to add a file", e))?;
+    Ok(ManifestEntry {
+        name: spec.name.to_string(),
+        size: sink.written,
+        blake3: sink.hasher.finalize().to_hex().to_string(),
+        rewrap: spec.secret,
+    })
+}
+
 /// Build the plaintext zip: `manifest.json` plus one entry per present file,
 /// and the app window's preferences when there are any. Also returns the
 /// files left out because they could not be read.
@@ -893,18 +950,18 @@ fn build_archive(
     let mut entries = Vec::new();
     let mut extra_entries = Vec::new();
     let mut skipped = Vec::new();
+    let mut total = 0u64;
     for spec in BACKUP_FILES {
-        let bytes = if spec.database {
+        let entry = if spec.database {
             let snapshot = scratch.join("ember.db.snapshot");
             db.snapshot_to(&snapshot).map_err(|e| {
                 coded_ctx("backup_export_failed", "Failed to snapshot the database", e)
             })?;
-            let bytes = std::fs::read(&snapshot)
-                .map_err(|e| coded_ctx("backup_export_failed", "Failed to read the snapshot", e))?;
+            let entry = stream_into_archive(&mut zip, options, spec, &snapshot)?;
             let _ = std::fs::remove_file(&snapshot);
-            Zeroizing::new(bytes)
+            entry
         } else {
-            match std::fs::read(data_dir.join(spec.name)) {
+            let bytes = match std::fs::read(data_dir.join(spec.name)) {
                 Ok(raw) if spec.secret => {
                     // Unwrap here or the restored file is unreadable to any
                     // other Windows account, which is the whole point of the
@@ -944,25 +1001,26 @@ fn build_archive(
                         e,
                     ))
                 }
+            };
+            let size = bytes.len() as u64;
+            if size > spec.max_bytes() {
+                return Err(too_large_to_back_up(spec.name, size));
+            }
+            zip.start_file(spec.name, options)
+                .map_err(|e| coded_ctx("backup_export_failed", "Failed to add a file", e))?;
+            zip.write_all(&bytes)
+                .map_err(|e| coded_ctx("backup_export_failed", "Failed to add a file", e))?;
+            ManifestEntry {
+                name: spec.name.to_string(),
+                size,
+                blake3: blake3::hash(&bytes).to_hex().to_string(),
+                rewrap: spec.secret,
             }
         };
-        if bytes.len() as u64 > MAX_ENTRY_BYTES {
-            return Err(coded_ctx(
-                "backup_export_failed",
-                format!("{} is too large to back up", spec.name),
-                format!("{} bytes", bytes.len()),
-            ));
+        total = total.saturating_add(entry.size);
+        if total > MAX_TOTAL_BYTES {
+            return Err(too_large_to_back_up("The profile", total));
         }
-        zip.start_file(spec.name, options)
-            .map_err(|e| coded_ctx("backup_export_failed", "Failed to add a file", e))?;
-        zip.write_all(&bytes)
-            .map_err(|e| coded_ctx("backup_export_failed", "Failed to add a file", e))?;
-        let entry = ManifestEntry {
-            name: spec.name.to_string(),
-            size: bytes.len() as u64,
-            blake3: blake3::hash(&bytes).to_hex().to_string(),
-            rewrap: spec.secret,
-        };
         if spec.listed_apart {
             extra_entries.push(entry);
         } else {
@@ -1007,8 +1065,18 @@ fn build_archive(
         .map_err(|e| coded_ctx("backup_export_failed", "Failed to write the manifest", e))?;
     zip.write_all(&manifest_json)
         .map_err(|e| coded_ctx("backup_export_failed", "Failed to write the manifest", e))?;
-    zip.finish()
+    let archive = zip
+        .finish()
         .map_err(|e| coded_ctx("backup_export_failed", "Failed to finish the archive", e))?;
+    // What a restore unpacks first; files that do not compress take a little
+    // more room zipped than they do on disk.
+    let archive_size = archive
+        .metadata()
+        .map_err(|e| coded_ctx("backup_export_failed", "Failed to finish the archive", e))?
+        .len();
+    if archive_size > MAX_TOTAL_BYTES {
+        return Err(too_large_to_back_up("The profile", archive_size));
+    }
     Ok((zip_path, manifest, skipped))
 }
 
@@ -1579,12 +1647,16 @@ fn read_archive(
                 &entry.name,
             ));
         }
-        if entry.size > MAX_ENTRY_BYTES {
+        if entry.size > spec.max_bytes() {
             return Err(coded_ctx(
                 "backup_corrupt_archive",
                 "The backup contains a file that is too large",
                 &entry.name,
             ));
+        }
+        total = total.saturating_add(entry.size);
+        if total > MAX_TOTAL_BYTES {
+            return Err(coded("backup_corrupt_archive", "The backup is too large"));
         }
         let mut zipped = archive.by_name(&entry.name).map_err(|e| {
             coded_ctx(
@@ -1608,9 +1680,10 @@ fn read_archive(
             hasher: blake3::Hasher::new(),
             written: 0,
         };
-        // Cap the bytes actually decompressed: the declared size above is
-        // metadata the archive controls, and deflate keeps going regardless.
-        std::io::copy(&mut (&mut zipped).take(MAX_ENTRY_BYTES + 1), &mut sink).map_err(|e| {
+        // Cap the bytes actually decompressed at the size declared, which the
+        // ceilings above were checked against: deflate keeps going regardless,
+        // and one byte over is enough to fail the comparison below.
+        std::io::copy(&mut (&mut zipped).take(entry.size + 1), &mut sink).map_err(|e| {
             coded_ctx(
                 "backup_corrupt_archive",
                 format!("Failed to read {}", entry.name),
@@ -1618,17 +1691,6 @@ fn read_archive(
             )
         })?;
         sink.flush().map_err(unpack_error)?;
-        if sink.written > MAX_ENTRY_BYTES {
-            return Err(coded_ctx(
-                "backup_corrupt_archive",
-                "The backup contains a file that is too large",
-                &entry.name,
-            ));
-        }
-        total = total.saturating_add(sink.written);
-        if total > MAX_TOTAL_BYTES {
-            return Err(coded("backup_corrupt_archive", "The backup is too large"));
-        }
         if sink.written != entry.size || sink.hasher.finalize().to_hex().to_string() != entry.blake3
         {
             return Err(coded_ctx(
@@ -4740,6 +4802,47 @@ mod tests {
         let err = read_archive(&zip_path, &dir.join("entries")).unwrap_err();
         assert!(err.contains("backup_corrupt_archive"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the declared size is unpacked, plus the byte that gives a larger
+    /// entry away, however far it would go on decompressing.
+    #[test]
+    fn an_entry_larger_than_declared_is_cut_off_and_refused() {
+        let dir = scratch("archive-understated");
+        let bomb = vec![0u8; 4 * 1024 * 1024];
+        let packed: &[(&str, &[u8])] = &[("ember.db", &bomb)];
+        let claimed: &[(&str, &[u8])] = &[("ember.db", b"small")];
+        let zip_path = write_archive(&dir, packed, &manifest_for(claimed));
+
+        let err = read_archive(&zip_path, &dir.join("entries")).unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        let unpacked = std::fs::metadata(dir.join("entries").join("ember.db")).unwrap().len();
+        assert_eq!(unpacked, 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The database may be larger than any other file, up to a ceiling of its
+    /// own, and all the files together are held to the total.
+    #[test]
+    fn declared_sizes_are_held_to_each_files_ceiling_and_the_total() {
+        let refusal = |sizes: &[(&str, u64)]| {
+            let dir = scratch("archive-ceilings");
+            let entries: Vec<(&str, &[u8])> =
+                sizes.iter().map(|(name, _)| (*name, &b"x"[..])).collect();
+            let mut manifest = manifest_for(&entries);
+            for (file, (_, size)) in manifest.files.iter_mut().zip(sizes) {
+                file.size = *size;
+            }
+            let zip_path = write_archive(&dir, &entries, &manifest);
+            let err = read_archive(&zip_path, &dir.join("entries")).unwrap_err();
+            let _ = std::fs::remove_dir_all(&dir);
+            err
+        };
+        assert!(refusal(&[("known.met", MAX_ENTRY_BYTES + 1)]).contains("too large"));
+        assert!(refusal(&[("ember.db", MAX_DATABASE_BYTES + 1)]).contains("too large"));
+        let err = refusal(&[("ember.db", MAX_ENTRY_BYTES + 1)]);
+        assert!(err.contains("checksum"), "within the database's ceiling: {err}");
+        const { assert!(MAX_DATABASE_BYTES + MAX_ENTRY_BYTES <= MAX_TOTAL_BYTES) };
     }
 
     #[test]

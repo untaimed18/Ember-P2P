@@ -198,6 +198,12 @@ export async function markMessagesRead(friendHash: string): Promise<ChatExpiry[]
   return invoke('mark_messages_read', { friendHash });
 }
 
+/** Tell every window and browser tab that one of a friend's file offers, or
+ *  with no `fileHash` all of them, is no longer pending. */
+export async function dismissFileOffer(userHash: string, fileHash?: string): Promise<void> {
+  return invoke('dismiss_file_offer', { userHash, fileHash: fileHash ?? null });
+}
+
 /** Delete the whole conversation with a friend from this computer. */
 export async function deleteChatHistory(userHashHex: string): Promise<void> {
   return invoke('delete_chat_history', { userHashHex });

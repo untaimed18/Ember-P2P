@@ -26,6 +26,7 @@ const ROUTES = new Set([
   '/library',
   '/friends',
   '/channels',
+  '/feeds',
   '/servers',
   '/kad',
   '/kad-network',

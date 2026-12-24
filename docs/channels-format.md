@@ -1395,9 +1395,11 @@ A republish or a leave counts as landed when any form it sent stored
 always goes out as v2 (every rotated epoch is at least 1), and from 1.7.5 to
 1.7.8 went out as v1 too. `SignedRecord::channel_presence_forms` and `channel_key_epoch_forms`
 build the forms; rotation, the owner's renewal
-(`republish_channel_key_epoch`, whose key read, DH and seals run on the
-blocking pool, `seal_epoch_records`) and an unban's re-seal
-(`reseal_current_epoch_to_member`) publish the same ones.
+(`queue_channel_key_epoch`, whose key read, DH and seals run on the
+blocking pool, `seal_epoch_records_to`) and an unban's re-seal publish the
+same ones. They are queued per room rather than published at once, and
+started a few at a time as the publish table has room
+(`drain_channel_epoch_handouts`).
 
 **What the transition gives away.** A key-epoch record's v2 and v1 copies
 went out together, stamped the same second and carrying the same envelope,
@@ -1741,9 +1743,15 @@ and is deleted at startup; a feed of ours published with one is published
 again, sealed.
 The list is shared hidden by its publisher and by every follower holding it,
 under the name `ember-feed-list`:
-served to whoever asks for its hash, with Ember source records, and never in
-the Library, a browse answer, a keyword record, KAD or a server. Its source
-records go out ahead of the library's, so a publisher with a large library
+served to whoever asks for its hash, and never in the Library, a browse
+answer, a keyword record, KAD or a server. Its publisher announces it with an
+Ember source record. A follower does so only while "Share files from this
+feed" is on for the feed, since the record shows that its identity, at its
+address, follows it; builds before this announced the list of every feed
+followed. Turned off, no more records go out, and those other nodes hold lapse
+within six hours. The publisher counts its followers by these records, so the
+count is a minimum: followers that do not share the feed's files are not seen.
+These source records go out ahead of the library's, so a publisher with a large library
 behind a firewall is found as a source of a new list within one publishing
 pass. A follower connected to the publisher as a friend also asks the friend
 directly. A fetch is given up after 30 minutes with no byte and no source
@@ -1902,7 +1910,8 @@ and has the BLAKE3 the list names; the table is rebuilt each minute and on
 every publish or delete, one rebuild at a time. Each request is checked
 again as an eMule upload is: the file must still be shared with everyone in
 the Library (when the Library can be read without waiting), not friends-only
-by `known.met`, and it is opened through the approved-root layer, inside a
+by `known.met`, not recorded as unshared (the Library can be behind that
+record), and it is opened through the approved-root layer, inside a
 shared or download folder and not through a link out of them. It answers `1`
 to an id it does not serve or a file that fails these, and `3` to one that
 cannot be opened there. A file whose chunk list is not cached is hashed for followers
@@ -1965,24 +1974,32 @@ and a routable IPv4.
 **Connecting.** In order, stopping at the first that works:
 
 1. *Direct:* the registered address and TCP port, as the feed stream's
-   secure TCP carrier, pinned to the publisher's node id.
+   secure TCP carrier, pinned to the publisher's node id. An address the
+   follower's IP filter, ban list or "Block private IPs" refuses is not
+   dialled, here or after a punch, and the next way is tried.
 2. *Hole punch:* the follower first registers presence for the publisher
    alone, under the pairwise capability their keys share (so the
    publisher's reply is admitted), then `POST /v4/punch/register` under the
    feed's capability. A publisher answers a punch from a non-friend only
    when its capability is one of its own feeds', only from an IP-bound
    (v4) registration whose proof verifies, at most 6 a minute and 2 from
-   one follower: it
+   one follower, and only toward an address its listeners would take a
+   connection from: never a banned one, nor, with "filter incoming
+   connections" on, one the IP filter blocks. While the filter's list is
+   still loading it leaves such a punch unacknowledged for its next poll.
+   Otherwise it
    acknowledges it, registers a reply to the follower, and dials it to open
    its NAT. The follower dials QUIC pinned to the publisher at the address
    the reply names, and the publisher's accept loop serves the feed stream.
 3. *Server relay:* an offer under the feed's capability whose sealed
    envelope names the purpose `feed-list`. The publisher accepts it only
    for one of its own feeds' capabilities, at most 2 at once
-   (`MAX_FEED_RELAY_SESSIONS`), runs the secure handshake as the responder
-   over the relay, and serves the feed stream for lists only, for at most
-   2 minutes. A 1.7.5 publisher drops an unknown purpose. Items never cross
-   the server relay.
+   (`MAX_FEED_RELAY_SESSIONS`) and one per follower, runs the secure
+   handshake as the responder over the relay, and serves the feed stream for
+   lists only, for at most 2 minutes. A follower that has not joined,
+   finished the handshake and asked within 30 seconds
+   (`FEED_RELAY_REQUEST_WAIT`) loses its session. A 1.7.5 publisher
+   drops an unknown purpose. Items never cross the server relay.
 
 Whichever connects, the follower asks for the list on the feed stream,
 checks the chunk list against the BLAKE3 the head names and every chunk

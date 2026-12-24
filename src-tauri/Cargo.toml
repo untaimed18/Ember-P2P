@@ -1,6 +1,6 @@
 [package]
 name = "ember"
-version = "1.9.0"
+version = "1.9.1"
 description = "A decentralized P2P file sharing application"
 authors = ["untaimed18"]
 license = "GPL-3.0-only"
@@ -297,6 +297,9 @@ windows-sys = { version = "0.61", features = [
     # `RegGetValueW`, to tell a missing launch-at-sign-in `Run` value from one
     # the user disabled in Task Manager (see `src/login_launch.rs`).
     "Win32_System_Registry",
+    # `ShutdownBlockReasonCreate`, so a sign-out waits for the final saves
+    # (see `src/session_end.rs`).
+    "Win32_System_Shutdown",
     # `GetTickCount` and `GetLastInputInfo`, for how long the user has been
     # idle before friends see them as Away (see `src/idle.rs`).
     "Win32_System_SystemInformation",

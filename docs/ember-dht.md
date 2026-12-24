@@ -623,8 +623,11 @@ minute.
   stops pushing it. A copy it declines because it holds it is stamped as
   replicated, as the same copy sent whole is when it replaces the storer's:
   that is what keeps one holder's round of replication from being repeated by
-  every other holder in the same interval. Built without it, 1.8.3 storers
-  replicated every record they held every interval.
+  every other holder in the same interval. It stands in for the storer's own
+  replication for at most four intervals (`MAX_DEFERRED_INTERVALS`), since
+  anyone can name a copy the storer holds and nothing shows they replicated
+  it; the storer then takes its own turn. Built without the stamp, 1.8.3
+  storers replicated every record they held every interval.
 - **Cost to the storer.** An offer costs a hash lookup per entry and one frame
   signature, not two Ed25519 checks per record, so it is charged to the lookup
   budget, not the STORE budget. What it asks for is charged as any batch.

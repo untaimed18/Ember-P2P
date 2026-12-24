@@ -23,7 +23,7 @@ use crate::network::ember::crypto;
 use crate::network::{EmberPublishPending, EmberPublishResult, NetworkCommand};
 use crate::storage::database::{
     CachedChannel, ChannelEditOutcome, ChannelReplyLookup, ChannelReplyParent, Database,
-    StoredChannel, StoredChannelMember,
+    OwnerEditCommit, StoredChannel, StoredChannelMember,
 };
 #[cfg(feature = "desktop")]
 use tauri_plugin_dialog::DialogExt;
@@ -1161,6 +1161,7 @@ pub async fn create_channel(
         .try_send(NetworkCommand::AnnounceChannelPresence {
             channel_id: ident.channel_id,
             departed: false,
+            done: None,
         });
 
     let invite = ChannelInvite {
@@ -1620,6 +1621,7 @@ async fn publish_join_presence(state: &AppState, invite: &ChannelInvite, usernam
         .try_send(NetworkCommand::AnnounceChannelPresence {
             channel_id: invite.channel_id,
             departed: false,
+            done: None,
         });
 }
 
@@ -1674,6 +1676,7 @@ pub(crate) async fn step_out_of_room(state: &AppState, channel_id: &str) -> Resu
                 .try_send(NetworkCommand::AnnounceChannelPresence {
                     channel_id: id,
                     departed: true,
+                    done: None,
                 });
         }
     }
@@ -1824,16 +1827,28 @@ async fn retire_deleted_room(state: &AppState, owned: &OwnedChannel) -> Result<(
     // sealed with. The DHT notice the tombstone leaves owed is the one that
     // is retried until it lands.
     // Queued with room to wait for, not dropped on a full queue: it is the
-    // only word the members online now get.
+    // only word the members online now get. Then waited on, since it is sealed
+    // and addressed from the key and roster the purge below takes; the delete
+    // goes ahead whether or not it went out in time.
     if owned.row.in_room_now() {
-        let _ = crate::commands::errors::bounded_send(
+        let (done, sent) = tokio::sync::oneshot::channel();
+        let queued = crate::commands::errors::bounded_send(
             &state.network_tx,
             NetworkCommand::AnnounceChannelPresence {
                 channel_id: owned.channel_id,
                 departed: true,
+                done: Some(done),
             },
         )
         .await;
+        if queued.is_ok() {
+            let _ = crate::commands::errors::await_reply(
+                sent,
+                "network_busy",
+                "The network task is unavailable",
+            )
+            .await;
+        }
     }
     let db = state.db.clone();
     let id = channel_id.clone();
@@ -2937,16 +2952,24 @@ pub async fn send_channel_message(
 
 #[ember_macros::command]
 pub async fn mark_channel_messages_read(
+    app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     channel_id: String,
 ) -> Result<(), String> {
     require_ember(&state).await?;
     let channel_id = parse_channel_id(&channel_id)?;
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&channel_id))
+    let id = channel_id.clone();
+    let up_to = tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("channels_read_failed", "Could not mark read", e))?;
+    // Every window and browser tab counts unread for itself. A line past
+    // `up_to` was stored since, and its badge must stand.
+    let _ = app.emit(
+        "ember:channel-marked-read",
+        serde_json::json!({ "channel_id": channel_id, "up_to": up_to }),
+    );
     Ok(())
 }
 
@@ -3199,7 +3222,21 @@ async fn commit_channel_moderation(
     bans: &[[u8; 32]],
     mods: &[[u8; 32]],
 ) -> Result<(), String> {
-    commit_channel_moderation_with(state, owned, topic, welcome, bans, mods, PinFit::Shed).await
+    commit_channel_moderation_with(state, owned, topic, welcome, bans, mods, &[], PinFit::Shed).await
+}
+
+/// [`commit_channel_moderation`] for an edit that lifts `lifted`'s ban.
+#[allow(clippy::too_many_arguments)]
+async fn commit_channel_unban(
+    state: &AppState,
+    owned: &OwnedChannel,
+    topic: &str,
+    welcome: &str,
+    bans: &[[u8; 32]],
+    mods: &[[u8; 32]],
+    lifted: [u8; 32],
+) -> Result<(), String> {
+    commit_channel_moderation_with(state, owned, topic, welcome, bans, mods, &[lifted], PinFit::Shed).await
 }
 
 /// What a commit does with pins the record has no room for.
@@ -3386,6 +3423,7 @@ async fn refuse_owner_edit_during_return(state: &AppState, channel_id: &str, rot
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_channel_moderation_with(
     state: &AppState,
     owned: &OwnedChannel,
@@ -3393,9 +3431,52 @@ async fn commit_channel_moderation_with(
     welcome: &str,
     bans: &[[u8; 32]],
     mods: &[[u8; 32]],
+    lifting: &[[u8; 32]],
     pin_fit: PinFit,
 ) -> Result<(), String> {
     refuse_owner_edit_during_return(state, &owned.row.channel_id, false).await?;
+    // A moderator's ban arrives on the network task, which this lock does not
+    // hold back, so one can land after `bans` was read. A snapshot without it
+    // would lift it for the whole room; it is taken in and the edit made again.
+    let mut bans = bans.to_vec();
+    for _ in 0..UNSEEN_BAN_TRIES {
+        let unseen =
+            try_commit_channel_moderation(state, owned, topic, welcome, &bans, mods, lifting, pin_fit).await?;
+        if unseen.is_empty() {
+            return Ok(());
+        }
+        bans.extend(unseen);
+        if bans.len() > CHANNEL_BAN_LIST_MAX {
+            return Err(coded_ctx(
+                "channels_ban_list_full",
+                format!("Ban list is full (max {CHANNEL_BAN_LIST_MAX})"),
+                CHANNEL_BAN_LIST_MAX,
+            ));
+        }
+    }
+    Err(coded(
+        "channels_owner_reading",
+        "This room's bans are changing right now. Try again in a moment.",
+    ))
+}
+
+/// How often an owner edit is made again for bans that landed while it was.
+const UNSEEN_BAN_TRIES: usize = 4;
+
+/// Make the edit of [`commit_channel_moderation_with`] once. Returns the bans
+/// in force that neither `bans` nor `lifting` names, in which case nothing was
+/// changed; none when the edit was made.
+#[allow(clippy::too_many_arguments)]
+async fn try_commit_channel_moderation(
+    state: &AppState,
+    owned: &OwnedChannel,
+    topic: &str,
+    welcome: &str,
+    bans: &[[u8; 32]],
+    mods: &[[u8; 32]],
+    lifting: &[[u8; 32]],
+    pin_fit: PinFit,
+) -> Result<Vec<[u8; 32]>, String> {
     let private = owned.row.visibility == CHANNEL_KIND_PRIVATE;
     let our_pk = state.identity.ed25519_public_key;
     let tail = owner_moderation_tail(state, owned).await;
@@ -3432,8 +3513,9 @@ async fn commit_channel_moderation_with(
     let welcome_s = welcome.to_string();
     let bans_v = bans.to_vec();
     let mods_v = mods.to_vec();
-    let stamped = tokio::task::spawn_blocking(move || {
-        db.commit_owner_channel_moderation(
+    let lifting_v = lifting.to_vec();
+    let committed = tokio::task::spawn_blocking(move || {
+        db.commit_owner_channel_edit(
             &id,
             &crate::storage::database::ModerationSnapshot {
                 topic: &topic_s,
@@ -3456,14 +3538,17 @@ async fn commit_channel_moderation_with(
                 pinned_msg_ids: &tail_pins,
                 language: tail_language,
             },
+            &lifting_v,
             chrono::Utc::now().timestamp(),
         )
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
     .map_err(|e| coded_ctx("channels_moderation_failed", "Failed to save room info", e))?;
-    let Some(stamp) = stamped else {
-        return Err(coded("channels_not_found", "Channel not found"));
+    let stamp = match committed {
+        OwnerEditCommit::Stamped(stamp) => stamp,
+        OwnerEditCommit::UnseenBans(unseen) => return Ok(unseen),
+        OwnerEditCommit::NoRoom => return Err(coded("channels_not_found", "Channel not found")),
     };
     // Signed again at the stamp the edit was stored under. Nothing about the
     // size depends on it, so this fits exactly as the check above found.
@@ -3479,7 +3564,7 @@ async fn commit_channel_moderation_with(
         &owned.ident.signing_key,
         stamp,
     ) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     // So a snapshot another device of ours signs in the same second is ordered
     // against this one as members order the two.
@@ -3502,7 +3587,7 @@ async fn commit_channel_moderation_with(
              keep the previous record until the next owner republish"
         );
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 async fn load_banned_pubkeys(
@@ -3907,7 +3992,7 @@ async fn rotate_channel_key(
         channel::epoch_blind(&our_seed, &state.identity.ed25519_public_key, &owned.channel_id),
     ) {
         let sealed = channel::seal_channel_key_epoch(&wrap, &owned.channel_id, next_epoch, &secret);
-        records.extend(SignedRecord::channel_key_epoch_forms(
+        let forms = SignedRecord::channel_key_epoch_forms(
             owned.channel_id,
             owned.ident.pubkey,
             &state.identity.ed25519_public_key,
@@ -3916,7 +4001,8 @@ async fn rotate_channel_key(
             &blind,
             &sealed,
             &owned.ident.signing_key,
-        ));
+        );
+        records.extend(forms.into_iter().map(|record| (state.identity.ed25519_public_key, record)));
     }
     for member in members {
         // Banned members are the point of rotating, and we already hold the key
@@ -3941,7 +4027,7 @@ async fn rotate_channel_key(
         };
         let sealed =
             channel::seal_channel_key_epoch(&wrap, &owned.channel_id, next_epoch, &secret);
-        records.extend(SignedRecord::channel_key_epoch_forms(
+        let forms = SignedRecord::channel_key_epoch_forms(
             owned.channel_id,
             owned.ident.pubkey,
             &member_pk,
@@ -3950,7 +4036,8 @@ async fn rotate_channel_key(
             &blind,
             &sealed,
             &owned.ident.signing_key,
-        ));
+        );
+        records.extend(forms.into_iter().map(|record| (member_pk, record)));
     }
     Ok(Some(RotatedKey {
         epoch: next_epoch,
@@ -3970,7 +4057,8 @@ fn next_rotation_epoch(row: &crate::storage::database::StoredChannel) -> i64 {
 /// us and to each member still entitled to it.
 struct RotatedKey {
     epoch: i64,
-    records: Vec<SignedRecord>,
+    /// Each with the member it is sealed to.
+    records: Vec<([u8; 32], SignedRecord)>,
 }
 
 /// Mint a new content key and publish the snapshot that announces it.
@@ -4041,18 +4129,34 @@ async fn hand_out_rotated_key(state: &AppState, owned: &OwnedChannel, rotated: R
     // everywhere for minutes. The walk still starts; a member who cannot find
     // their record re-asks every minute, and the owner republishes moderation
     // on a timer.
-    for record in rotated.records {
-        if let Err(e) = queue_signed_record(state, record).await {
-            tracing::warn!(
-                channel_id = %owned.row.channel_id,
-                error = %e,
-                "could not queue a rotated channel key"
-            );
-        }
-    }
+    //
+    // All in one command: a large room's records outnumber the network's
+    // publish slots, and sent one by one those past them were dropped with
+    // nobody told. The network task keeps what does not fit and sends it as
+    // slots free.
+    hand_out_key_records(state, owned, rotated.epoch, rotated.records).await;
     let _ = state
         .network_tx
         .try_send(NetworkCommand::PublishOwnedChannelSettings);
+}
+
+/// Give the network task key records of `epoch` to send, each with the member
+/// it is sealed to. Should it not take them, the owner's next pass seals the
+/// epoch again.
+async fn hand_out_key_records(
+    state: &AppState,
+    owned: &OwnedChannel,
+    epoch: i64,
+    records: Vec<([u8; 32], SignedRecord)>,
+) {
+    let command = NetworkCommand::HandOutChannelKeyRecords { channel_id: owned.channel_id, epoch, records };
+    if let Err(e) = crate::commands::errors::bounded_send(&state.network_tx, command).await {
+        tracing::warn!(
+            channel_id = %owned.row.channel_id,
+            error = %e,
+            "could not hand out the key records of epoch {epoch}"
+        );
+    }
 }
 
 /// Take a rotation back off after the snapshot that would have announced it
@@ -4127,7 +4231,7 @@ async fn reseal_current_epoch_to_member(
     let sealed = channel::seal_channel_key_epoch(&wrap, &owned.channel_id, epoch, &secret);
     // Queued rather than awaited, exactly as rotation does: the member re-asks
     // every minute until they find it, so a slow walk costs nothing but time.
-    for record in SignedRecord::channel_key_epoch_forms(
+    let forms = SignedRecord::channel_key_epoch_forms(
         owned.channel_id,
         owned.ident.pubkey,
         &member_pk,
@@ -4136,16 +4240,8 @@ async fn reseal_current_epoch_to_member(
         &blind,
         &sealed,
         &owned.ident.signing_key,
-    ) {
-        if let Err(e) = queue_signed_record(state, record).await {
-            tracing::warn!(
-                channel_id = %owned.row.channel_id,
-                member = %hex::encode(member_pk),
-                error = %e,
-                "could not queue the current room key for an unbanned member"
-            );
-        }
-    }
+    );
+    hand_out_key_records(state, owned, epoch, forms.into_iter().map(|record| (member_pk, record)).collect()).await;
     Ok(())
 }
 
@@ -4551,6 +4647,7 @@ pub async fn set_channel_message_pinned(
         &owned.row.welcome,
         &bans,
         &mods,
+        &[],
         if pinned { PinFit::Require } else { PinFit::Shed },
     )
     .await?;
@@ -5208,13 +5305,14 @@ pub async fn unban_channel_member(
         let mut bans = load_banned_pubkeys(&state, &channel_id).await?;
         let mods = load_moderator_pubkeys(&state, &channel_id).await?;
         bans.retain(|existing| existing != &pk);
-        commit_channel_moderation(
+        commit_channel_unban(
             &state,
             &owned,
             &owned.row.topic,
             &owned.row.welcome,
             &bans,
             &mods,
+            pk,
         )
         .await?;
         // Only after the snapshot that drops them from the ban list. The other
@@ -5291,13 +5389,14 @@ pub async fn add_channel_moderator(
         }
         mods.push(pk);
     }
-    commit_channel_moderation(
+    commit_channel_unban(
         &state,
         &owned,
         &owned.row.topic,
         &owned.row.welcome,
         &bans,
         &mods,
+        pk,
     )
     .await?;
     // Appointing lifts a ban, so it owes what lifting one does: the ban may
@@ -7082,19 +7181,30 @@ async fn offer_channel_transfer_from(
         }
         // Cached for the QUIC stream that will serve it, so a 2 GiB file is
         // read once here rather than again when the recipient connects.
-        let tree = crate::network::ember::attach_stream::hash_for_serving(&canonical)
-            .map_err(|e| coded_ctx("channels_xfer_failed", "Could not read that file", e))?;
+        use crate::network::ember::xfer::{read_stamped, OfferPrepareError};
+        let (tree, stamp) = read_stamped(&canonical, || {
+            crate::network::ember::attach_stream::hash_for_serving(&canonical)
+        })
+        .map_err(|e| match e {
+            OfferPrepareError::Changed => coded(
+                "channels_xfer_source_changed",
+                "The file changed or was moved before it could be offered",
+            ),
+            OfferPrepareError::Unreadable(e) => {
+                coded_ctx("channels_xfer_failed", "Could not read that file", e)
+            }
+        })?;
         if tree.file_size != meta.len() {
             return Err(coded(
                 "channels_xfer_failed",
                 "That file changed while it was being prepared",
             ));
         }
-        Ok((canonical, name, meta.len(), tree))
+        Ok((canonical, name, meta.len(), tree, stamp))
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))??;
-    let (canonical, name, size, tree) = prepared;
+    let (canonical, name, size, tree, stamp) = prepared;
 
     let mut channel_id_bytes = [0u8; 16];
     hex::decode_to_slice(&channel_id, &mut channel_id_bytes)
@@ -7112,6 +7222,7 @@ async fn offer_channel_transfer_from(
             name,
             size,
             root: tree.root_hash,
+            stamp,
             tx,
         })
         .map_err(|_| coded("channels_xfer_failed", "Network is busy"))?;

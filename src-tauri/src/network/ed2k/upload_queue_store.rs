@@ -209,6 +209,7 @@ fn from_saved(
         credit_ip: super::upload::queue_row_credit_ip(saved.last_ip),
         // Unverified, so never dialled securely; the next session refills it.
         ember_features: 0,
+        secident_key: None,
     })
 }
 
@@ -535,6 +536,7 @@ mod tests {
                 IpAddr::V6(_) => [0; 4],
             }),
             ember_features: 0,
+            secident_key: None,
         }
     }
 

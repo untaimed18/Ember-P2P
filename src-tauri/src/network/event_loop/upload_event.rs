@@ -938,11 +938,13 @@ pub(in crate::network) async fn on_upload_event(
 
     if let UploadEventKind::EmberFriendDecline { ember_hash: decline_hash } = event.kind {
         let hash_hex = hex::encode(decline_hash);
-        // Only a row they have never accepted. `decline_friend_request`
-        // is written to refuse a mutual friendship outright, so this
-        // cannot become a way to remove yourself from somebody
-        // else's friend list — and if they accepted a moment ago,
-        // there is nothing one-sided left to delete.
+        // Only a row they have never accepted is deleted.
+        // `decline_friend_request` is written to refuse a mutual
+        // friendship outright, and to keep a former friend's row and
+        // conversation, so this cannot become a way to remove yourself
+        // from somebody else's friend list — and if they accepted a
+        // moment ago, there is nothing one-sided left to delete.
+        use crate::storage::database::FriendDeclineOutcome;
         let db_decline = db.clone();
         let h_decline = hash_hex.clone();
         match tokio::task::spawn_blocking(move || {
@@ -950,7 +952,29 @@ pub(in crate::network) async fn on_upload_event(
         })
         .await
         {
-            Ok(Ok(true)) => {
+            // A friend once: as when they remove us, below. They stay listed
+            // with the conversation, without what being mutual gave them.
+            Ok(Ok(FriendDeclineOutcome::Kept(failed))) => {
+                info!("Friend request to former friend {hash_hex} was declined; keeping the conversation");
+                mutual_friend_hashes.write().await.remove(&decline_hash);
+                crate::network::friends::forget_friend_network_state(
+                    state,
+                    settings,
+                    app_handle,
+                    upload_queue_handle,
+                    transfer_manager,
+                    decline_hash,
+                    "Friend request was declined",
+                )
+                .await;
+                let failed: Vec<(i64, String)> = failed.into_iter().map(|id| (id, hash_hex.clone())).collect();
+                emit_chat_delivery_failed(app_handle, &failed);
+                let _ = app_handle.emit(
+                    "ember:friend-removed-you",
+                    serde_json::json!({ "user_hash": hash_hex }),
+                );
+            }
+            Ok(Ok(FriendDeclineOutcome::Removed)) => {
                 info!("Friend request to {hash_hex} was declined");
                 // We added them, which granted them friend access
                 // to this node; their refusal ends that. Dropping
@@ -994,7 +1018,7 @@ pub(in crate::network) async fn on_upload_event(
             // Nothing one-sided on file: they accepted first, or we
             // had already removed them. Either way the decline has
             // nothing to act on and is not worth telling anyone.
-            Ok(Ok(false)) => {
+            Ok(Ok(FriendDeclineOutcome::NotPending)) => {
                 debug!("Ignoring a decline from {hash_hex} with no pending request")
             }
             Ok(Err(e)) => warn!("Failed to clear declined request to {hash_hex}: {e}"),
@@ -1348,7 +1372,7 @@ pub(in crate::network) async fn on_upload_event(
             // or a large library would still answer with an arbitrary thousand.
             let mut visible: Vec<&FileInfo> = files
                 .iter()
-                .filter(|f| f.is_friend_visible())
+                .filter(|f| f.is_friend_visible() && !known_files.is_denied_hex(&f.hash))
                 .filter(|f| filter.as_ref().is_none_or(|filter| filter.admits(&f.name, f.size, &f.hash)))
                 .collect();
             visible.sort_by_key(|f| std::cmp::Reverse(f.modified_at));
@@ -1875,6 +1899,29 @@ pub(in crate::network) async fn on_upload_event(
         )
         .await;
 
+        // An address `connect_and_serve` would not dial. Said now, so the
+        // friend gives the source up to its next attempt rather than wait
+        // for a dial that never comes, and without starting the cooldown
+        // another method would run into.
+        if status == ed2k::messages::XFER_STATUS_ACCEPTED
+            && request.method == ed2k::messages::EmberXferMethod::ConnectBack
+        {
+            let dial_addr = SocketAddr::new(xfer_peer_addr.ip(), request.tcp_port);
+            if let Some(refusal) = upload_server::serve_dial_refusal(
+                dial_addr.ip(),
+                settings.filter_incoming_connections,
+                &state.shared_ip_filter,
+                shared_banned_ips,
+            ) {
+                debug!("Not connecting back to a friend at {dial_addr}: {refusal:?}");
+                status = match refusal {
+                    upload_server::ServeDialRefusal::Address(_) => ed2k::messages::XFER_STATUS_DECLINED_METHOD,
+                    upload_server::ServeDialRefusal::NotNow(_) => ed2k::messages::XFER_STATUS_DECLINED_RATE_LIMITED,
+                };
+                state.friend_xfer_inbound_last.remove(&xfer_eh);
+            }
+        }
+
         // Enqueue the dial *before* acking, so an accept is never
         // sent for a connect-back that never happens: the friend
         // would then park its source waiting on us for the full
@@ -2117,9 +2164,12 @@ pub(in crate::network) async fn on_upload_event(
                 }
                 if let Some(uh) = user_hash {
                     let peer_id_hex = hex::encode(uh);
-                    if let Err(e) = db.add_banned_peer_address(&peer_id_hex, *ip) {
-                        warn!("Failed to record captured ban IP {ip} for peer {peer_id_hex}: {e}");
-                    }
+                    let (db, ip) = (db.clone(), *ip);
+                    queue_ban_write(move || {
+                        if let Err(e) = db.add_banned_peer_address(&peer_id_hex, ip) {
+                            warn!("Failed to record captured ban IP {ip} for peer {peer_id_hex}: {e}");
+                        }
+                    });
                 }
             } else {
                 // Abuse / AddRequestCount: a timing heuristic, so it

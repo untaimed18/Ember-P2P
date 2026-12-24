@@ -23,6 +23,16 @@ describe('opening a link from emberd', () => {
     expect(tab.location.replace).toHaveBeenCalledTimes(1);
   });
 
+  it('hands a composed e-mail to the mail program instead of a blank tab', async () => {
+    const tab = { opener: {} as unknown, location: { replace: vi.fn() }, close: vi.fn() };
+    const location = { href: 'http://server/friends' };
+    vi.stubGlobal('window', { open: () => tab, location });
+    await openInNewTab(Promise.resolve('mailto:?subject=Ember&body=Hello'));
+    expect(location.href).toBe('mailto:?subject=Ember&body=Hello');
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    expect(tab.location.replace).not.toHaveBeenCalled();
+  });
+
   it('still opens the address when the browser blocked the early tab', async () => {
     const open = vi.fn<(url?: string, target?: string, features?: string) => null>(() => null);
     vi.stubGlobal('window', { open });

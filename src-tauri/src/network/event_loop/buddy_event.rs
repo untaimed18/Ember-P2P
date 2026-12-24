@@ -25,6 +25,9 @@ pub(in crate::network) async fn on_buddy_event(
     ed25519_pubkey: [u8; 32],
     ed25519_secret_key: [u8; 32],
     connect_serve_tx: &mpsc::Sender<upload_server::ConnectServeRequest>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    upload_queue: &upload_server::UploadQueueRef,
+    known_files: &KnownFileList,
 ) {
     match event {
         Some(BuddyEvent::PingReceived) => {
@@ -302,65 +305,36 @@ pub(in crate::network) async fn on_buddy_event(
                 }
             }
         }
-        Some(BuddyEvent::ReaskCallback { dest_ip, dest_port, file_hash }) => {
-            let hash_hex = hex::encode(file_hash);
-            let pending_match = state
-                .pending_downloads
-                .iter()
-                .find(|(_, pd)| pd.file_hash == hash_hex)
-                .map(|(tid, pd)| (tid.clone(), pd.file_size));
-            let (pending_tid, file_size) = match pending_match {
-                Some((tid, fs)) => (Some(tid), fs),
-                None => {
-                    let mgr = transfer_manager.read().await;
-                    (
-                        None,
-                        mgr.active.values().chain(mgr.queue.iter())
-                            .find(|t| t.file_hash == hash_hex)
-                            .map(|t| t.total_size)
-                            .unwrap_or(0),
-                    )
-                }
-            };
-            let serveable_parts = match pending_tid.as_deref() {
-                Some(tid) => udp_reask_serveable_parts(state, tid).await,
-                None => None,
-            };
-            let complete_sources = state.per_file_sources.values()
-                .find(|pfs| pfs.file_hash == file_hash)
-                .map(|pfs| pfs.complete_source_count())
-                .unwrap_or(0);
-            let addr = SocketAddr::new(dest_ip.into(), dest_port);
-            let Some(reask_payload) = ed2k::messages::build_reask_file_ping(
-                &file_hash,
-                file_size,
-                complete_sources,
-                serveable_parts.as_deref(),
-            ) else {
-                warn!("Skipping buddy UDP reask: file exceeds standard ED2K wire part-count limit");
-                return;
-            };
-            let mut pkt = vec![OP_EMULEPROT, ed2k::messages::OP_REASKFILEPING];
-            pkt.extend_from_slice(&reask_payload);
-            // Register like the source-timer senders do: an answer to
-            // a reask that is not in this map is dropped as
-            // unsolicited by both reply branches. Not sent while the
-            // peer still owes an answer about another file; see
-            // `udp_reask_awaits_other_file`.
-            let now_ts = std::time::Instant::now();
-            if crate::network::state::udp_reask_awaits_other_file(
-                &state.pending_udp_reasks,
-                (dest_ip, dest_port),
-                &file_hash,
-                now_ts,
-            ) {
+        Some(BuddyEvent::ReaskCallback { dest_ip, dest_port, reask }) => {
+            // A peer queued on us asks after its place through our buddy, as
+            // it cannot reach us over UDP itself. buddy.rs has refused bad
+            // addresses and holds the buddy to its budget; the filter and the
+            // bans are checked here, as a direct reask's are on arrival.
+            if state.ip_filter.is_blocked_readonly(dest_ip) || state.banned_ips.contains(&dest_ip) {
+                debug!("Ignoring relayed reask for {dest_ip}:{dest_port}: blocked or banned");
                 return;
             }
-            state
-                .pending_udp_reasks
-                .insert((dest_ip, dest_port), (file_hash, now_ts));
-            let _ = udp_socket.send_to(&pkt, addr).await;
-            debug!("Sent UDP reask to {}:{} via buddy relay for file {}", dest_ip, dest_port, hash_hex);
+            let reask = match ed2k::messages::parse_reask_file_ping(&reask) {
+                Ok(reask) => reask,
+                Err(e) => {
+                    debug!("Ignoring malformed relayed reask for {dest_ip}:{dest_port}: {e}");
+                    return;
+                }
+            };
+            crate::network::udp::answer_reask_file_ping(
+                udp_socket,
+                SocketAddr::new(dest_ip.into(), dest_port),
+                &reask,
+                crate::network::udp::ReaskVia::Buddy,
+                state,
+                local_index,
+                settings,
+                upload_queue,
+                credit_manager,
+                transfer_manager,
+                known_files,
+            )
+            .await;
         }
         Some(BuddyEvent::Disconnected) | None => {
             // Retire the receiver unconditionally, and only ask the

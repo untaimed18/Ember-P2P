@@ -31,6 +31,264 @@ pub struct FriendSessionHandle {
     pub session_id: u64,
 }
 
+/// The IP filter and ban list every dial we start to a friend is held to, and
+/// every one to a room member for a file or to a feed's publisher, as the
+/// shared handles the eD2K listener reads. A dial or punch that serves what the
+/// other end asked for follows `upload::serve_dial_refusal` instead.
+/// Process-wide because those dials start from all over, most of them in tasks
+/// that hold no other network state.
+struct FriendDialPolicy {
+    ip_filter: crate::network::kad::ip_filter::SharedIpFilter,
+    banned_ips: super::upload::SharedBannedIps,
+}
+
+static FRIEND_DIAL_POLICY: std::sync::RwLock<Option<FriendDialPolicy>> = std::sync::RwLock::new(None);
+
+/// Hold friend dials to these lists from now on. Called as the network starts,
+/// before it can dial anyone, so one started again puts its own handles in
+/// place of the last one's. A filter still being read refuses every address
+/// until it is done.
+pub(crate) fn install_friend_dial_policy(
+    ip_filter: &crate::network::kad::ip_filter::SharedIpFilter,
+    banned_ips: &super::upload::SharedBannedIps,
+) {
+    *FRIEND_DIAL_POLICY.write().unwrap_or_else(|p| p.into_inner()) = Some(FriendDialPolicy {
+        ip_filter: ip_filter.clone(),
+        banned_ips: banned_ips.clone(),
+    });
+}
+
+/// [`super::upload::serve_dial_refusal`] over the same lists, for tasks that
+/// hold neither: a punch toward someone who asked us to serve them, which only
+/// opens the way for a connection our listeners would take.
+pub(crate) fn serve_punch_refusal(
+    addr: SocketAddr,
+    filter_incoming: bool,
+) -> Option<super::upload::ServeDialRefusal> {
+    #[cfg(test)]
+    if let Some(refusal) = test_dial_policy::serve_refusal(addr, filter_incoming) {
+        return refusal;
+    }
+    let policy = FRIEND_DIAL_POLICY.read().unwrap_or_else(|p| p.into_inner());
+    policy.as_ref()?.serve_refusal(addr, filter_incoming)
+}
+
+/// Why a friend may not be dialled at `addr`, or `None` when they may. `None`
+/// too for an IPv6 address, which neither list can name, and before the
+/// network has started.
+///
+/// A friend is not exempt: the listener turns their connection away from a
+/// banned address whoever they are, and from a filtered one when it filters
+/// incoming connections at all, while outbound ones are always filtered (see
+/// `AppSettings::filter_incoming_connections`). "Block private IPs" is the one
+/// part that does not apply, as for a friend's DHT contact
+/// (`ember_ip_verdict`): it is there for addresses strangers hand us, and
+/// would cut off a friend on the same LAN. A relayed session has no address to
+/// judge and stays open to them in both directions.
+pub(crate) fn friend_dial_refusal(addr: SocketAddr) -> Option<&'static str> {
+    dial_refusal(addr, friend_ip_refusal)
+}
+
+/// [`friend_dial_refusal`] for a room member or a feed's publisher. They are a
+/// stranger, so "Block
+/// private IPs" holds for them as well. That costs no member on the LAN
+/// anything they had: with it on, the overlay's routing table refuses their
+/// address, and a transfer has no direct session to take one from.
+pub(crate) fn member_dial_refusal(addr: SocketAddr) -> Option<&'static str> {
+    dial_refusal(addr, member_ip_refusal)
+}
+
+/// What an IP filter and a ban list have against an address.
+type IpJudge = fn(
+    std::net::Ipv4Addr,
+    &crate::network::kad::ip_filter::IpFilterSnapshot,
+    &std::collections::HashSet<std::net::Ipv4Addr>,
+) -> Option<&'static str>;
+
+fn dial_refusal(addr: SocketAddr, judge: IpJudge) -> Option<&'static str> {
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped()?,
+    };
+    #[cfg(test)]
+    if let Some(refusal) = test_dial_policy::refusal(ip, judge) {
+        return refusal;
+    }
+    let policy = FRIEND_DIAL_POLICY.read().unwrap_or_else(|p| p.into_inner());
+    let policy = policy.as_ref()?;
+    policy.refusal(ip, judge)
+}
+
+impl FriendDialPolicy {
+    fn serve_refusal(&self, addr: SocketAddr, filter_incoming: bool) -> Option<super::upload::ServeDialRefusal> {
+        super::upload::serve_dial_refusal(addr.ip(), filter_incoming, &self.ip_filter, &self.banned_ips)
+    }
+
+    fn refusal(&self, ip: std::net::Ipv4Addr, judge: IpJudge) -> Option<&'static str> {
+        // Unreadable reads as a refusal, as at the listener: a panic elsewhere
+        // must not switch either list off.
+        let Ok(filter) = self.ip_filter.read() else {
+            return Some("the IP filter is unreadable");
+        };
+        let Ok(banned) = self.banned_ips.read() else {
+            return Some("the ban list is unreadable");
+        };
+        judge(ip, &filter, &banned)
+    }
+}
+
+/// A dial policy for the current test thread alone. The process-wide one would
+/// refuse the loopback dials of every other test running beside it.
+#[cfg(test)]
+pub(crate) mod test_dial_policy {
+    use super::*;
+    use crate::network::kad::ip_filter::{IpFilterSnapshot, SharedIpFilter};
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::AtomicU64;
+
+    thread_local! {
+        static POLICY: std::cell::RefCell<Option<FriendDialPolicy>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Takes the policy away again when dropped.
+    pub(crate) struct Installed(());
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            POLICY.with(|p| *p.borrow_mut() = None);
+        }
+    }
+
+    /// Hold this thread's friend dials to a ban list of `banned` and a filter
+    /// that is off.
+    pub(crate) fn ban(banned: &[Ipv4Addr]) -> Installed {
+        install(banned, None, true)
+    }
+
+    /// A ban list of `banned`, and a filter with `range` as its one range, off
+    /// without one.
+    pub(crate) fn install(
+        banned: &[Ipv4Addr],
+        range: Option<(Ipv4Addr, Ipv4Addr)>,
+        block_private: bool,
+    ) -> Installed {
+        let ip_filter: SharedIpFilter = Arc::new(std::sync::RwLock::new(IpFilterSnapshot {
+            ranges: range.iter().map(|&(a, b)| (u32::from(a), u32::from(b))).collect(),
+            range_hits: range.iter().map(|_| AtomicU64::new(0)).collect(),
+            enabled: range.is_some(),
+            block_private,
+            ranges_ready: true,
+            hit_counter: AtomicU64::new(0),
+            special_hit_counter: AtomicU64::new(0),
+        }));
+        let banned_ips = Arc::new(std::sync::RwLock::new(banned.iter().copied().collect()));
+        POLICY.with(|p| *p.borrow_mut() = Some(FriendDialPolicy { ip_filter, banned_ips }));
+        Installed(())
+    }
+
+    pub(super) fn serve_refusal(
+        addr: SocketAddr,
+        filter_incoming: bool,
+    ) -> Option<Option<crate::network::ed2k::upload::ServeDialRefusal>> {
+        POLICY.with(|p| p.borrow().as_ref().map(|policy| policy.serve_refusal(addr, filter_incoming)))
+    }
+
+    /// The filter's list is being read again.
+    pub(crate) fn set_filter_loading(loading: bool) {
+        POLICY.with(|p| {
+            if let Some(policy) = p.borrow().as_ref() {
+                let mut filter = policy.ip_filter.write().unwrap();
+                filter.enabled = true;
+                filter.ranges_ready = !loading;
+            }
+        });
+    }
+
+    pub(super) fn refusal(ip: Ipv4Addr, judge: IpJudge) -> Option<Option<&'static str>> {
+        POLICY.with(|p| p.borrow().as_ref().map(|policy| policy.refusal(ip, judge)))
+    }
+}
+
+fn member_ip_refusal(
+    ip: std::net::Ipv4Addr,
+    filter: &crate::network::kad::ip_filter::IpFilterSnapshot,
+    banned: &std::collections::HashSet<std::net::Ipv4Addr>,
+) -> Option<&'static str> {
+    if banned.contains(&ip) {
+        return Some("the address is banned");
+    }
+    filter.is_blocked(ip).then_some("the address is blocked by the IP filter")
+}
+
+fn friend_ip_refusal(
+    ip: std::net::Ipv4Addr,
+    filter: &crate::network::kad::ip_filter::IpFilterSnapshot,
+    banned: &std::collections::HashSet<std::net::Ipv4Addr>,
+) -> Option<&'static str> {
+    if banned.contains(&ip) {
+        return Some("the address is banned");
+    }
+    let filtered = if filter.block_private && crate::security::is_lan_or_cgnat_v4(ip) {
+        // `is_blocked` less the private-IP rule: the list's own ranges, and
+        // everything until the list has been read.
+        let ip = u32::from(ip);
+        filter.enabled
+            && (!filter.ranges_ready
+                || filter.ranges.iter().any(|&(start, end)| (start..=end).contains(&ip)))
+    } else {
+        filter.is_blocked(ip)
+    };
+    filtered.then_some("the address is blocked by the IP filter")
+}
+
+/// A friend's address we never dialled: the IP filter or the ban list refused
+/// it, or the network interface Ember is set to use was not there. Unlike a
+/// failed dial, it says nothing about whether the friend is there.
+#[derive(Debug, Clone)]
+struct FriendDialRefused(String);
+
+impl std::fmt::Display for FriendDialRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not dialling the friend: {}", self.0)
+    }
+}
+
+impl std::error::Error for FriendDialRefused {}
+
+/// Refuse a dial [`friend_dial_refusal`] does not allow.
+pub(crate) fn check_friend_dial(addr: SocketAddr) -> anyhow::Result<()> {
+    match friend_dial_refusal(addr) {
+        Some(reason) => Err(FriendDialRefused(reason.to_string()).into()),
+        None => Ok(()),
+    }
+}
+
+/// A failed connect to a friend, a [`FriendDialRefused`] when it was stopped
+/// before anything was sent.
+fn friend_connect_error(error: std::io::Error) -> anyhow::Error {
+    if crate::net_bind::never_sent(&error) {
+        FriendDialRefused(error.to_string()).into()
+    } else {
+        error.into()
+    }
+}
+
+/// Whether `err`, from [`connect_friend_with_fallback`], comes of an address
+/// that was never dialled, whatever became of the fallbacks after it. Such an
+/// address is not known to be dead. Asking [`friend_dial_refusal`] again
+/// afterwards is no substitute: the filter may have finished loading since.
+pub(crate) fn friend_dial_was_refused(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<FriendDialRefused>().is_some()
+}
+
+/// `err`, still saying that the direct dial was refused if it was.
+fn keep_dial_refusal(err: anyhow::Error, refused: Option<FriendDialRefused>) -> anyhow::Error {
+    match refused {
+        Some(refused) => anyhow::Error::new(refused).context(format!("{err:#}")),
+        None => err,
+    }
+}
+
 /// Bounds on the withdrawal courier. Shorter than a friend dial's 15s: nothing
 /// waits on the result, an unreachable peer is retried on the next sweep, and
 /// these attempts run in bursts when several requests are cancelled at once.
@@ -76,9 +334,11 @@ pub async fn open_and_run_friend_session(
     ed25519_pubkey: Option<[u8; 32]>,
     ed25519_secret_key: Option<[u8; 32]>,
 ) -> anyhow::Result<FriendSessionHandle> {
+    check_friend_dial(addr)?;
     let stream = tokio::time::timeout(std::time::Duration::from_secs(15), crate::net_bind::tcp_connect(addr))
         .await
-        .map_err(|_| anyhow::anyhow!("TCP connect timeout"))??;
+        .map_err(|_| anyhow::anyhow!("TCP connect timeout"))?
+        .map_err(friend_connect_error)?;
     super::multi_source::tune_peer_stream(&stream);
 
     let (raw_r, raw_w) = stream.into_split();
@@ -251,6 +511,7 @@ async fn send_friend_request_verdict(
     let our_sk =
         ed25519_secret_key.ok_or_else(|| anyhow::anyhow!(secure_stream::UPGRADE_REQUIRED_ERROR))?;
 
+    check_friend_dial(addr)?;
     let stream = tokio::time::timeout(RETRACTION_DIAL_TIMEOUT, crate::net_bind::tcp_connect(addr))
         .await
         .map_err(|_| anyhow::anyhow!("TCP connect timeout"))??;
@@ -1405,6 +1666,9 @@ const FRIEND_PUNCH_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// hole-punch attempt, after the TCP-first attempt above has already had a
 /// chance to fail — see [`crate::network::ember::nat::FriendNatContext`]'s
 /// doc comment for why that matters.
+///
+/// [`friend_dial_was_refused`] tells from the error whether `addr` was dialled
+/// at all.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_friend_with_fallback(
     addr: SocketAddr,
@@ -1445,6 +1709,7 @@ pub async fn connect_friend_with_fallback(
         Ok(handle) => return Ok(handle),
         Err(e) => e,
     };
+    let refused = tcp_err.downcast_ref::<FriendDialRefused>().cloned();
 
     if rendezvous_url.is_empty() {
         return Err(tcp_err);
@@ -1527,6 +1792,7 @@ pub async fn connect_friend_with_fallback(
                 ed25519_secret_key,
             )
             .await
+            .map_err(|e| keep_dial_refusal(e, refused))
         }
         Ok(FallbackTransport::Relay(ws_stream)) => {
             info!(
@@ -1557,16 +1823,18 @@ pub async fn connect_friend_with_fallback(
                 ed25519_secret_key,
             )
             .await
+            .map_err(|e| keep_dial_refusal(e, refused))
         }
         Err(e) => {
             debug!(
                 "Friend NAT fallback to {} failed: {e}",
                 hex::encode(expected_ember_hash)
             );
-            Err(anyhow::anyhow!(
+            let failed = anyhow::anyhow!(
                 "all connection methods failed for friend {}: tcp={tcp_err}; fallback={e}",
                 hex::encode(expected_ember_hash)
-            ))
+            );
+            Err(keep_dial_refusal(failed, refused))
         }
     }
 }
@@ -2255,6 +2523,10 @@ async fn try_complete_friend_punch(
         return Err("punch target is not routable".to_string());
     }
     let peer_addr = SocketAddr::new(ip, info.port);
+    if let Some(reason) = friend_dial_refusal(peer_addr) {
+        ack_observed_punch(rendezvous_url, &our_ember_hash, &info, secret_key).await;
+        return Err(format!("not punching to {peer_addr}: {reason}"));
+    }
     debug!("Friend punch: signed peer at {peer_addr} reports NAT {peer_nat:?}");
     // Pin to the friend's node id rather than accepting any Ed25519
     // cert: `info.from_id` was matched against
@@ -2440,6 +2712,120 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
+
+    /// A friend's address answers to the ban list and the filter's ranges like
+    /// any other, but not to "Block private IPs", or one on the same LAN could
+    /// not be reached.
+    #[test]
+    fn a_friend_is_held_to_the_filter_and_bans_but_not_to_the_private_ip_rule() {
+        use crate::network::kad::ip_filter::IpFilterSnapshot;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::AtomicU64;
+        let filter = |enabled, block_private, ranges_ready, ranges: &[(Ipv4Addr, Ipv4Addr)]| IpFilterSnapshot {
+            ranges: ranges.iter().map(|&(a, b)| (u32::from(a), u32::from(b))).collect(),
+            range_hits: ranges.iter().map(|_| AtomicU64::new(0)).collect(),
+            enabled,
+            block_private,
+            ranges_ready,
+            hit_counter: AtomicU64::new(0),
+            special_hit_counter: AtomicU64::new(0),
+        };
+        let listed = Ipv4Addr::new(8, 8, 8, 8);
+        let public = Ipv4Addr::new(9, 9, 9, 9);
+        let lan = Ipv4Addr::new(192, 168, 1, 20);
+        let none = std::collections::HashSet::new();
+
+        let on = filter(true, true, true, &[(listed, listed)]);
+        assert!(friend_ip_refusal(listed, &on, &none).is_some());
+        assert_eq!(friend_ip_refusal(public, &on, &none), None);
+        assert_eq!(friend_ip_refusal(lan, &on, &none), None, "a friend on the LAN");
+
+        let lan_listed = filter(true, true, true, &[(lan, lan)]);
+        assert!(friend_ip_refusal(lan, &lan_listed, &none).is_some(), "the user's own range holds");
+
+        let off = filter(false, true, true, &[(listed, listed)]);
+        assert_eq!(friend_ip_refusal(listed, &off, &none), None);
+
+        let loading = filter(true, true, false, &[]);
+        assert!(friend_ip_refusal(public, &loading, &none).is_some());
+        assert!(friend_ip_refusal(lan, &loading, &none).is_some());
+
+        let banned = [public, lan].into_iter().collect();
+        assert!(friend_ip_refusal(public, &off, &banned).is_some());
+        assert!(friend_ip_refusal(lan, &off, &banned).is_some());
+    }
+
+    async fn connect_without_rendezvous(addr: SocketAddr) -> anyhow::Error {
+        let (ul_tx, _ul_rx) = tokio::sync::mpsc::channel(8);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect_friend_with_fallback(
+                addr,
+                [0x11; 16],
+                [0x22; 16],
+                [0x33; 16],
+                "tester".to_string(),
+                0,
+                4662,
+                4672,
+                false,
+                Arc::new(RwLock::new(std::collections::HashMap::new())),
+                ul_tx,
+                Arc::new(RwLock::new(std::collections::HashSet::new())),
+                None,
+                None,
+                String::new(),
+                crate::network::ember::nat::new_shared_friend_nat_context(),
+            ),
+        )
+        .await
+        .expect("must not hang")
+        .err()
+        .expect("nobody is there")
+    }
+
+    /// The caller forgets an address that failed. It asked the policy again to
+    /// tell a refusal apart, and a filter that had finished loading by then
+    /// lost a friend an address nobody had dialled.
+    #[tokio::test]
+    async fn a_refused_dial_stays_told_apart_from_a_failed_one_when_the_policy_changes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let policy = test_dial_policy::ban(&[std::net::Ipv4Addr::LOCALHOST]);
+        let refused = connect_without_rendezvous(addr).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err(),
+            "never dialled"
+        );
+        drop(policy);
+        assert_eq!(friend_dial_refusal(addr), None);
+        assert!(friend_dial_was_refused(&refused));
+
+        drop(listener);
+        assert!(!friend_dial_was_refused(&connect_without_rendezvous(addr).await));
+    }
+
+    /// With the chosen network interface gone nothing is sent, and the friend's
+    /// address was forgotten all the same. The system's own `AddrNotAvailable`
+    /// is a dial that was tried.
+    #[test]
+    fn a_dial_the_interface_binding_stopped_was_never_made() {
+        let away = || std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+        assert!(friend_dial_was_refused(&friend_connect_error(crate::net_bind::unsent(away()))));
+        assert!(!friend_dial_was_refused(&friend_connect_error(away())));
+    }
+
+    /// Nor may a fallback that failed in its own way hide the refusal, or the
+    /// text callers read out of its error.
+    #[test]
+    fn a_failed_fallback_keeps_the_refusal_before_it() {
+        let failed = || anyhow::anyhow!(secure_stream::UPGRADE_REQUIRED_ERROR);
+        let kept = keep_dial_refusal(failed(), Some(FriendDialRefused("the address is banned".to_string())));
+        assert!(friend_dial_was_refused(&kept));
+        assert_eq!(kept.to_string(), failed().to_string());
+        assert!(!friend_dial_was_refused(&keep_dial_refusal(failed(), None)));
+    }
 
     /// With an empty `rendezvous_url`, `connect_friend_with_fallback` must
     /// behave exactly like the old TCP-only `open_and_run_friend_session`

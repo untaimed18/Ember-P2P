@@ -32,6 +32,8 @@ use crate::network::ember::crypto::{
     derive_feed_presence_capability, derive_pairwise_presence_capability, node_id_from_ed25519_bytes,
     pairwise_capability_epoch,
 };
+use crate::network::ed2k::friend_connect::{member_dial_refusal, serve_punch_refusal};
+use crate::network::ed2k::upload::ServeDialRefusal;
 use crate::network::ember::{attach_stream, attach_tcp, relay};
 use crate::network::rendezvous;
 
@@ -51,6 +53,10 @@ const MAX_FEED_RELAY_SESSIONS: usize = 2;
 
 /// How long a relayed list session may run in all.
 const FEED_RELAY_SESSION_MAX: Duration = Duration::from_secs(120);
+
+/// How long a follower on the relay has to join it, finish the handshake and
+/// ask. It joins after us, on its next look at the ticket.
+const FEED_RELAY_REQUEST_WAIT: Duration = Duration::from_secs(30);
 
 /// How long the publisher's answer to a request may take.
 const STATUS_WAIT: Duration = Duration::from_secs(60);
@@ -193,28 +199,30 @@ fn take_punch_slot(follower: [u8; 16]) -> bool {
     true
 }
 
-/// One of the [`MAX_FEED_RELAY_SESSIONS`], while held.
-pub struct RelaySlot(());
+/// One of the [`MAX_FEED_RELAY_SESSIONS`], while held, and the follower it
+/// serves.
+pub struct RelaySlot(String);
 
-static RELAY_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The followers being served over the relay now, by hashed id.
+static RELAY_SESSIONS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
 impl Drop for RelaySlot {
     fn drop(&mut self) {
-        RELAY_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        RELAY_SESSIONS.lock().retain(|held| *held != self.0);
     }
 }
 
-/// A slot to serve a relayed list in, or `None` while all are taken.
-// Rust 1.99 deprecates `fetch_update` for `try_update`, which is newer than
-// this crate's `rust-version`.
-#[allow(deprecated)]
-pub fn relay_slot() -> Option<RelaySlot> {
-    RELAY_SESSIONS
-        .fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |held| {
-            (held < MAX_FEED_RELAY_SESSIONS).then_some(held + 1)
-        })
-        .ok()
-        .map(|_| RelaySlot(()))
+/// A slot to serve `follower` (the hashed id its ticket is signed under) a
+/// relayed list in, or `None` while all are taken or it has one already: one
+/// follower would otherwise hold every slot.
+pub fn relay_slot(follower: &str) -> Option<RelaySlot> {
+    let follower = follower.to_ascii_lowercase();
+    let mut held = RELAY_SESSIONS.lock();
+    if held.len() >= MAX_FEED_RELAY_SESSIONS || held.contains(&follower) {
+        return None;
+    }
+    held.push(follower.clone());
+    Some(RelaySlot(follower))
 }
 
 /// What the punch responder needs to answer a follower's feed punch.
@@ -227,6 +235,9 @@ pub struct PunchResponder {
     pub quic_port: u16,
     pub nat_type: u8,
     pub external_ip: Option<IpAddr>,
+    /// `AppSettings::filter_incoming_connections`, which the follower's own
+    /// connection to us is judged by.
+    pub filter_incoming: bool,
 }
 
 /// Answer `info`, a punch whose capability is the presence of our feed: a
@@ -234,7 +245,10 @@ pub struct PunchResponder {
 /// acknowledged; then registered back, so the follower learns where to dial,
 /// and dialled toward, which opens our NAT to its dial. Its connection lands
 /// in the QUIC accept loop, which serves the feed stream to anyone.
-pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo) {
+///
+/// `false` for one left unacknowledged, to be answered from the next poll: its
+/// address cannot be judged while the IP filter is being read.
+pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo) -> bool {
     let ack = |info: &relay::PunchInfo| {
         let info = info.clone();
         let (url, hash, secret) = (responder.rendezvous_url.clone(), responder.our_hash, responder.our_secret);
@@ -248,7 +262,7 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
         Ok(protocol) => protocol,
         Err(e) => {
             debug!("Feed punch: protocol probe failed: {e}");
-            return;
+            return true;
         }
     };
     // The follower's key comes from its signed registration, which only an
@@ -257,15 +271,15 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
         || relay::verify_punch_register_proof(&info, protocol).is_err()
     {
         ack(&info).await;
-        return;
+        return true;
     }
     let Some(follower) = node_id_from_ed25519_bytes(&info.from_pubkey) else {
         ack(&info).await;
-        return;
+        return true;
     };
     let Ok(ip) = info.ip.parse::<IpAddr>() else {
         ack(&info).await;
-        return;
+        return true;
     };
     let routable = match ip {
         IpAddr::V4(v4) => !crate::security::is_special_use_v4(v4),
@@ -273,12 +287,18 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
     };
     let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&responder.our_secret).verifying_key().to_bytes();
     let ours = own_feed_for_capability(&our_pubkey, info.epoch, &info.capability).is_some();
-    if !ours || !routable || info.port == 0 || !take_punch_slot(follower) {
+    let follower_addr = SocketAddr::new(ip, info.port);
+    // By the listener's rule: the follower's own connection is what is served.
+    let refusal = serve_punch_refusal(follower_addr, responder.filter_incoming);
+    if ours && routable && info.port != 0 && matches!(refusal, Some(ServeDialRefusal::NotNow(_))) {
+        debug!("Feed punch: {follower_addr} waits for the next poll: {refusal:?}");
+        return false;
+    }
+    if !ours || !routable || info.port == 0 || refusal.is_some() || !take_punch_slot(follower) {
         ack(&info).await;
-        return;
+        return true;
     }
     ack(&info).await;
-    let follower_addr = SocketAddr::new(ip, info.port);
     debug!("Feed punch: answering a follower at {follower_addr}");
     let reciprocate = async {
         let Some(external_ip) = responder.external_ip else {
@@ -319,6 +339,7 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
         }
     };
     tokio::join!(reciprocate, dial);
+    true
 }
 
 /// Serve the list a follower asks for over a relayed `ws`, as the feed's
@@ -333,19 +354,27 @@ pub async fn serve_relayed_list(
 ) {
     let session = async {
         let (reader, writer) = tokio::io::split(ws);
-        let mut reader = tokio::io::BufReader::new(reader);
-        let first = reader.read_u8().await?;
-        let mut parts = crate::network::ed2k::secure_stream::accept_after_first(
-            Box::new(reader),
-            Box::new(writer),
-            first,
-            our_hash,
-            our_pubkey,
-            our_secret,
-        )
-        .await?;
-        let mut header = [0u8; 7];
-        parts.reader.read_exact(&mut header).await?;
+        // Bounded apart from the session, so one that joins and says nothing
+        // does not keep a slot for the whole of it.
+        let asked = async {
+            let mut reader = tokio::io::BufReader::new(reader);
+            let first = reader.read_u8().await?;
+            let mut parts = crate::network::ed2k::secure_stream::accept_after_first(
+                Box::new(reader),
+                Box::new(writer),
+                first,
+                our_hash,
+                our_pubkey,
+                our_secret,
+            )
+            .await?;
+            let mut header = [0u8; 7];
+            parts.reader.read_exact(&mut header).await?;
+            anyhow::Ok((parts, header))
+        };
+        let (mut parts, header) = tokio::time::timeout(FEED_RELAY_REQUEST_WAIT, asked)
+            .await
+            .map_err(|_| anyhow::anyhow!("nothing was asked for in time"))??;
         if header[0] != FEED_STREAM_MSG_TYPE {
             anyhow::bail!("a relayed feed session asked for something other than a feed stream");
         }
@@ -464,7 +493,17 @@ pub async fn fetch_list(ctx: &ReachContext, target: &ListTarget) -> Result<(Vec<
     relayed(ctx, target, publisher_hash).await.map(|bytes| (bytes, ReachedBy::Relay))
 }
 
+/// Refuse a publisher's address the IP filter or the ban list has, as the
+/// downloads of its items do.
+fn check_publisher_dial(addr: SocketAddr) -> Result<(), String> {
+    match member_dial_refusal(addr) {
+        Some(reason) => Err(format!("not dialling the publisher: {reason}")),
+        None => Ok(()),
+    }
+}
+
 async fn direct(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16], addr: SocketAddr) -> Result<Vec<u8>, String> {
+    check_publisher_dial(addr)?;
     let mut parts = tokio::time::timeout(
         DIAL_TIMEOUT,
         attach_tcp::dial_secure(addr, ctx.our_hash, ctx.our_pubkey, ctx.our_secret, publisher_hash),
@@ -597,6 +636,7 @@ async fn punch_publisher(
         let (Some(addr), true) = (addr, expected == Some(info.capability)) else {
             continue;
         };
+        check_publisher_dial(addr)?;
         let (cert, key) = crate::network::ember::quic::generate_self_signed_cert(&ctx.our_secret).map_err(|e| e.to_string())?;
         let conn = tokio::time::timeout(
             DIAL_TIMEOUT,
@@ -725,6 +765,31 @@ mod tests {
         assert_eq!(own_feed_for_capability(&publisher, 100, &capability), None, "no longer ours");
     }
 
+    /// A feed's list was fetched from wherever the publisher was registered,
+    /// whatever the filter and the ban list said of it.
+    #[tokio::test]
+    async fn a_publisher_at_a_banned_address_is_not_dialled() {
+        use crate::network::ed2k::friend_connect::test_dial_policy;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = ReachContext {
+            rendezvous_url: String::new(),
+            our_hash: [1; 16],
+            our_pubkey: [2; 32],
+            our_secret: [3; 32],
+            external_ip: None,
+            tcp_port: 0,
+            nat: crate::network::ember::nat::new_shared_friend_nat_context(),
+        };
+        let target = ListTarget { publisher: [4; 32], salt: [5; 16], ed2k: [6; 16], blake3: [7; 32], size: 1 };
+        let _policy = test_dial_policy::ban(&[Ipv4Addr::LOCALHOST]);
+        assert!(direct(&ctx, &target, [8; 16], addr).await.unwrap_err().contains("banned"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            "never dialled"
+        );
+    }
+
     #[test]
     fn a_feed_capability_is_none_of_the_intro_capabilities() {
         let publisher = [9u8; 32];
@@ -746,9 +811,14 @@ mod tests {
 
     #[test]
     fn relay_sessions_are_capped_and_given_back() {
-        let held: Vec<_> = (0..MAX_FEED_RELAY_SESSIONS).map(|_| relay_slot().expect("room")).collect();
-        assert!(relay_slot().is_none());
-        drop(held);
-        assert!(relay_slot().is_some());
+        let first = relay_slot("ab").expect("room");
+        assert!(relay_slot("AB").is_none(), "one follower, one slot");
+        let rest: Vec<_> = (1..MAX_FEED_RELAY_SESSIONS)
+            .map(|n| relay_slot(&n.to_string()).expect("room"))
+            .collect();
+        assert!(relay_slot("cd").is_none(), "all taken");
+        drop(first);
+        assert!(relay_slot("ab").is_some());
+        drop(rest);
     }
 }
