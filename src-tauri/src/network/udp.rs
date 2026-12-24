@@ -749,6 +749,12 @@ pub(super) async fn handle_udp_packet_inner(
                     debug!(
                         "Answered UDP reask from {from} for {hash_hex}: file available, rank={rank}"
                     );
+                } else if crate::commands::sharing::startup_library_loading() {
+                    // The catalog is in but the library is not, so a file we
+                    // share may only not be listed yet. Silent for the reason
+                    // given above, and for every miss alike, so it does not
+                    // tell a restricted file from an absent one.
+                    debug!("UDP reask from {from} for {hash_hex}: library not loaded; not answering");
                 } else {
                     let resp = vec![OP_EMULEPROT, ed2k::messages::OP_FILENOTFOUND_UDP];
                     let _ = socket.send_to(&resp, from).await;

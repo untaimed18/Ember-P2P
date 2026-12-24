@@ -1536,6 +1536,9 @@ async fn space_outbound_dial() {
 enum LivePeerId {
     Hash([u8; 16]),
     Ip(String),
+    /// Not connected yet, perhaps: a task that set out to dial this address
+    /// and has not ended. Keeps a second one from queueing up behind it.
+    Dialling(String, u16),
 }
 
 fn live_peer_id(user_hash: &[u8; 16], peer_ip: &str) -> LivePeerId {
@@ -2558,6 +2561,22 @@ fn disk_full_hit(flag: &AtomicBool) -> bool {
     flag.load(Ordering::Relaxed)
 }
 
+/// Resolves once a source task has found the disk full.
+async fn wait_for_disk_full(flag: &AtomicBool) {
+    while !disk_full_hit(flag) {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Resolves once there is nothing left for a retry round to do: the file is
+/// complete, by a stream adopted or a source dialled between rounds, or the
+/// disk is full.
+async fn wait_for_rounds_moot(tracker: &Arc<RwLock<PartTracker>>, disk_full: &AtomicBool) {
+    while !disk_full_hit(disk_full) && !tracker.read().await.all_complete_and_settled() {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 fn disk_full_error() -> anyhow::Error {
     anyhow::anyhow!("stage:insufficient_disk disk write failed")
 }
@@ -2756,6 +2775,86 @@ fn peer_lacks_file(outcomes: &SharedSourceOutcomes, ip: &str, port: u16) -> bool
         .unwrap_or_else(|p| p.into_inner())
         .no_file
         .contains(&(ip.to_string(), port))
+}
+
+/// Whether a source handed over while the run's other sources are at work may
+/// be dialled there and then. The gates of a retry round: the peer shares the
+/// file, its redial cooldown is over, and it was not sent an upload request
+/// within `MIN_REQUESTTIME`. One turned away here is remembered for a round.
+fn may_dial_on_arrival(
+    history: &HashMap<(String, u16), (std::time::Instant, CooldownKind)>,
+    outcomes: &SharedSourceOutcomes,
+    source: &DownloadSource,
+    file_hash: &[u8; 16],
+) -> bool {
+    let key = (source.peer_ip.clone(), source.peer_port);
+    // Not taken into the history before the next round starts.
+    let earned = {
+        let outcomes = outcomes.lock().unwrap_or_else(|p| p.into_inner());
+        if outcomes.no_file.contains(&key) {
+            return false;
+        }
+        outcomes.cooldowns.get(&key).copied()
+    };
+    let cooled = history
+        .get(&key)
+        .is_none_or(|(at, kind)| at.elapsed() >= earned.unwrap_or(*kind).cooldown());
+    cooled
+        && source.peer_ip.parse::<Ipv4Addr>().is_ok_and(|ip| {
+            peer_sessions::upload_request_wait(source.peer_user_hash, ip, &[source.peer_port], file_hash)
+                .is_none()
+        })
+}
+
+/// Tell the network loop that a source it handed over is not being dialled, so
+/// that it is offered again in a minute; unsaid, its row reads as on its way
+/// to a dial. One that lacks the file is not wanted back.
+async fn release_handed_over(
+    event_tx: &mpsc::Sender<DownloadEvent>,
+    transfer_id: &str,
+    outcomes: &SharedSourceOutcomes,
+    source: &DownloadSource,
+) {
+    if peer_lacks_file(outcomes, &source.peer_ip, source.peer_port) {
+        return;
+    }
+    let _ = event_tx
+        .send(DownloadEvent::SourceDetail {
+            transfer_id: transfer_id.to_string(),
+            ip: source.peer_ip.clone(),
+            port: source.peer_port,
+            status: "parts_busy".to_string(),
+            queue_rank: None,
+            speed: 0,
+            transferred: 0,
+            client_software: String::new(),
+            peer_name: String::new(),
+            failure_kind: None,
+            available_parts: None,
+            total_parts: None,
+            country_code: None,
+        })
+        .await;
+}
+
+/// Take a source handed over while the run's other sources are at work: `Some`
+/// when it is to be dialled now, otherwise it is given back. Remembered for
+/// the rounds either way.
+async fn take_handed_over(
+    source: DownloadSource,
+    injected: &mut Vec<DownloadSource>,
+    history: &HashMap<(String, u16), (std::time::Instant, CooldownKind)>,
+    outcomes: &SharedSourceOutcomes,
+    file_hash: &[u8; 16],
+    event_tx: &mpsc::Sender<DownloadEvent>,
+    transfer_id: &str,
+) -> Option<DownloadSource> {
+    remember_injected_source(injected, source.clone());
+    if may_dial_on_arrival(history, outcomes, &source, file_hash) {
+        return Some(source);
+    }
+    release_handed_over(event_tx, transfer_id, outcomes, &source).await;
+    None
 }
 
 /// Outcome of an in-session re-queue attempt after `OP_OUTOFPARTREQS`.
@@ -4694,7 +4793,7 @@ impl MultiSourceDownload {
         let retry_round_min_interval =
             std::time::Duration::from_secs(RETRY_ROUND_MIN_INTERVAL_SECS);
 
-        let mut max_retry_rounds = self.ed2k_limits.multisource_retry_rounds;
+        let max_retry_rounds = self.ed2k_limits.multisource_retry_rounds;
         let mut source_dial_history: HashMap<(String, u16), (std::time::Instant, CooldownKind)> =
             HashMap::new();
         {
@@ -4725,6 +4824,13 @@ impl MultiSourceDownload {
         // aggregator was already awaited above and is closed by now.
         let mut adopted_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut pending_established: Vec<EstablishedSource> = Vec::new();
+        // Sources handed over while a round's sources run, to be dialled the
+        // same way: a round can last as long as its steadiest source, and kept
+        // for the next one they went unasked for hours.
+        let mut pending_dials: Vec<DownloadSource> = Vec::new();
+        // Sources handed over between rounds, until the next round's
+        // assignment shows which of them it dials.
+        let mut awaiting_round: Vec<DownloadSource> = Vec::new();
         let (adopt_progress_tx, adopt_progress_rx) = mpsc::channel::<(usize, i64)>(256);
         let adopt_agg = tokio::spawn(forward_progress(
             adopt_progress_rx,
@@ -4736,13 +4842,17 @@ impl MultiSourceDownload {
         ));
 
         // Adopts every stream in `pending_established`: at the top of each retry
-        // round, and as soon as one arrives while a round's sources run.
+        // round, and as soon as one arrives while a round's sources run. Dials
+        // every source in `pending_dials` likewise.
         macro_rules! adopt_pending_callbacks {
             ($round:expr) => {
-                for es in std::mem::take(&mut pending_established) {
-                    let source = es.source;
-                    let stream = es.stream;
-
+                let arrivals: Vec<(DownloadSource, Option<EstablishedStream>)> =
+                    std::mem::take(&mut pending_established)
+                        .into_iter()
+                        .map(|es| (es.source, Some(es.stream)))
+                        .chain(std::mem::take(&mut pending_dials).into_iter().map(|source| (source, None)))
+                        .collect();
+                for (source, stream) in arrivals {
                     // Assign a part exactly like the active-phase arm: pick the
                     // best needed part this peer can serve. If none is assignable
                     // (everything already complete / in-progress in endgame) the
@@ -4762,7 +4872,7 @@ impl MultiSourceDownload {
                     };
                     if parts.is_empty() {
                         debug!(
-                            "Adopted callback {}:{} has no assignable parts; dropping stream",
+                            "Arrived source {}:{} has no assignable parts; letting it go",
                             source.peer_ip, source.peer_port,
                         );
                         let _ = event_tx
@@ -4809,9 +4919,15 @@ impl MultiSourceDownload {
                         .write()
                         .await
                         .add_source(&source.available_parts);
+                    if stream.is_none() {
+                        let key = (source.peer_ip.clone(), source.peer_port);
+                        let kind = source_dial_history.get(&key).map_or(CooldownKind::Unknown, |e| e.1);
+                        source_dial_history.insert(key, (std::time::Instant::now(), kind));
+                    }
                     info!(
-                        "Retry round {}: adopting inbound callback stream {}:{} (idx {src_idx})",
+                        "Retry round {}: {} {}:{} (idx {src_idx})",
                         $round,
+                        if stream.is_some() { "adopting inbound callback stream" } else { "dialling handed-over source" },
                         source.peer_ip,
                         source.peer_port,
                     );
@@ -4891,7 +5007,7 @@ impl MultiSourceDownload {
                                 a_sx_oh,
                                 a_epx_oh,
                                 a_file_req_oh,
-                                Some(stream),
+                                stream,
                                 a_missing_parts,
                                 Some(src_drop_tx),
                                 &sem,
@@ -4905,7 +5021,7 @@ impl MultiSourceDownload {
                             let err_str = e.to_string();
                             if super::transfer::should_emit_source_failed(&err_str) {
                                 warn!(
-                                    "Adopted callback source {} ({}) failed: {e:#}",
+                                    "Adopted or handed-over source {} ({}) failed: {e:#}",
                                     src_idx, fail_ip
                                 );
                                 let _ = fail_etx
@@ -4936,25 +5052,23 @@ impl MultiSourceDownload {
         }
 
         // Rounds are over once the budget is spent or nothing is left for
-        // them to do. The wait that follows can start one more, for a peer
-        // that arrives during it.
+        // them to do. A peer that arrives during the waits that follow is
+        // dialled there, beside whatever they wait for.
         let mut rounds_over = false;
         loop {
             if rounds_over || retry_round >= max_retry_rounds {
-                // A peer this run has not known before, arrived since the
-                // rounds ran out.
-                let mut fresh_source = false;
-
                 // Mirrors outlast the peers' retry rounds: a file only a
                 // mirror has is still downloading here. Waited for only while
                 // one is fetching, not while all of them rest out a backoff,
                 // and with the peers' channels still read: a callback stream
-                // is adopted as in the rounds, and a new peer ends the wait
-                // and gets a round, rather than being left unread behind a
-                // mirror.
+                // is adopted and a source handed over is dialled as in the
+                // rounds, new or not. Neither ends the wait: a round of its
+                // own would come only after every stream and dial already
+                // going, which can be hours.
                 loop {
                     if web_working.load(Ordering::Relaxed) == 0
                         || web_handles.iter().all(|h| h.is_finished())
+                        || disk_full_hit(&disk_full)
                         || tracker.read().await.all_complete_and_settled()
                     {
                         break;
@@ -4982,20 +5096,20 @@ impl MultiSourceDownload {
                             }
                         } => {
                             match new_src {
-                                // Only a new peer ends the wait. Ending it for
-                                // one we had stopped the mirrors with nobody
-                                // else to ask, and the download was re-queued
-                                // in the middle of a fetch.
                                 Some(source) => {
-                                    let from = format!("{}:{}", source.peer_ip, source.peer_port);
-                                    if remember_new_source(&known_sources, &mut injected_sources, source) {
-                                        info!(
-                                            "Download {}: a new peer {from} arrived while mirrors were fetching",
-                                            self.transfer_id
-                                        );
-                                        fresh_source = true;
-                                        break;
-                                    }
+                                    pending_dials.extend(
+                                        take_handed_over(
+                                            source,
+                                            &mut injected_sources,
+                                            &source_dial_history,
+                                            &source_outcomes,
+                                            &self.file_hash,
+                                            &event_tx,
+                                            &self.transfer_id,
+                                        )
+                                        .await,
+                                    );
+                                    adopt_pending_callbacks!(retry_round);
                                 }
                                 None => post_phase_new_source_rx = None,
                             }
@@ -5008,10 +5122,18 @@ impl MultiSourceDownload {
                 // streams and taking new peers while they do.
                 adopt_pending_callbacks!(retry_round);
                 loop {
-                    let mut arrived: Option<EstablishedSource> = None;
+                    let mut arrived = false;
                     tokio::select! {
                         // See the initial-phase abort above, and the retry round's wait.
                         _ = wait_for_sources_unless_settled(&tracker, &adopted_handles) => break,
+                        // The others may be waiting in queues, with nothing to
+                        // write that would tell them.
+                        _ = wait_for_disk_full(&disk_full) => {
+                            for h in &adopted_handles {
+                                h.abort();
+                            }
+                            break;
+                        }
                         new_est = async {
                             match post_phase_new_established_rx.as_mut() {
                                 Some(rx) => rx.recv().await,
@@ -5019,7 +5141,10 @@ impl MultiSourceDownload {
                             }
                         } => {
                             match new_est {
-                                Some(es) => arrived = Some(es),
+                                Some(es) => {
+                                    pending_established.push(es);
+                                    arrived = true;
+                                }
                                 None => post_phase_new_established_rx = None,
                             }
                         }
@@ -5031,30 +5156,27 @@ impl MultiSourceDownload {
                         } => {
                             match new_src {
                                 Some(source) => {
-                                    fresh_source |=
-                                        remember_new_source(&known_sources, &mut injected_sources, source);
+                                    pending_dials.extend(
+                                        take_handed_over(
+                                            source,
+                                            &mut injected_sources,
+                                            &source_dial_history,
+                                            &source_outcomes,
+                                            &self.file_hash,
+                                            &event_tx,
+                                            &self.transfer_id,
+                                        )
+                                        .await,
+                                    );
+                                    arrived = true;
                                 }
                                 None => post_phase_new_source_rx = None,
                             }
                         }
                     }
-                    if let Some(es) = arrived {
-                        pending_established.push(es);
+                    if arrived {
                         adopt_pending_callbacks!(retry_round);
                     }
-                }
-                if fresh_source
-                    && !self.control.is_cancelled()
-                    && !disk_full_hit(&disk_full)
-                    && !tracker.read().await.all_complete()
-                {
-                    info!(
-                        "Download {}: a new peer arrived after the retry rounds; giving it a round",
-                        self.transfer_id
-                    );
-                    rounds_over = false;
-                    max_retry_rounds = max_retry_rounds.max(retry_round + 1);
-                    continue;
                 }
                 break;
             }
@@ -5104,6 +5226,7 @@ impl MultiSourceDownload {
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
+                        _ = wait_for_rounds_moot(&tracker, &disk_full) => {}
                         _ = self.control.wait_cancelled() => {
                             for handle in adopted_handles.drain(..) {
                                 let _ = handle.await;
@@ -5113,7 +5236,9 @@ impl MultiSourceDownload {
                             anyhow::bail!("cancelled by user");
                         }
                     }
-                    check_control(&self.control).await?;
+                    // Back through the checks above: the file may be complete,
+                    // the disk full or the download paused by now.
+                    continue;
                 }
             }
 
@@ -5133,6 +5258,7 @@ impl MultiSourceDownload {
                                 source.peer_ip,
                                 source.peer_port
                             );
+                            awaiting_round.push(source.clone());
                             remember_injected_source(&mut injected_sources, source);
                         }
                         Err(mpsc::error::TryRecvError::Empty) => break,
@@ -5241,6 +5367,12 @@ impl MultiSourceDownload {
             // process-wide record gates dials alongside `source_dial_history`.
             let file_hash = self.file_hash;
             let reask_wait = |s: &DownloadSource| -> std::time::Duration {
+                // Its last dial is still going, as one made between rounds can
+                // be; assigned again it would only use up the round.
+                let dialling = LivePeerId::Dialling(s.peer_ip.clone(), s.peer_port);
+                if is_live_peer(&self.transfer_id, &dialling) {
+                    return std::time::Duration::from_secs(60);
+                }
                 s.peer_ip
                     .parse::<Ipv4Addr>()
                     .ok()
@@ -5336,6 +5468,16 @@ impl MultiSourceDownload {
                 let chosen = candidates[next_source_cursor % candidates.len()];
                 next_source_cursor = next_source_cursor.wrapping_add(1);
                 retry_assignments[chosen].push(part_idx);
+            }
+            // The rest of those handed over since the last assignment: still
+            // cooling down, or with more sources than parts to go round.
+            for source in std::mem::take(&mut awaiting_round) {
+                let assigned = all_sources.iter().zip(&retry_assignments).any(|(s, parts)| {
+                    !parts.is_empty() && s.peer_ip == source.peer_ip && s.peer_port == source.peer_port
+                });
+                if !assigned {
+                    release_handed_over(&event_tx, &self.transfer_id, &source_outcomes, &source).await;
+                }
             }
 
             // If the cooldown filter left us with nothing to dial, sleep
@@ -5441,6 +5583,7 @@ impl MultiSourceDownload {
                                 anyhow::bail!("cancelled by user");
                             }
                             _ = tokio::time::sleep(slice) => {}
+                            _ = wait_for_rounds_moot(&tracker, &disk_full) => {}
                             new_src = async {
                                 match post_phase_new_source_rx.as_mut() {
                                     Some(rx) => rx.recv().await,
@@ -5456,6 +5599,7 @@ impl MultiSourceDownload {
                                             source.peer_ip,
                                             source.peer_port,
                                         );
+                                        awaiting_round.push(source.clone());
                                         remember_injected_source(&mut injected_sources, source);
                                     }
                                     None => {
@@ -5727,6 +5871,12 @@ impl MultiSourceDownload {
             loop {
                 tokio::select! {
                     _ = wait_for_sources_unless_settled(&tracker, &retry_handles) => break,
+                    _ = wait_for_disk_full(&disk_full) => {
+                        for h in &retry_handles {
+                            h.abort();
+                        }
+                        break;
+                    }
                     new_est = async {
                         match post_phase_new_established_rx.as_mut() {
                             Some(rx) => rx.recv().await,
@@ -5749,7 +5899,19 @@ impl MultiSourceDownload {
                     } => {
                         match new_src {
                             Some(source) => {
-                                remember_injected_source(&mut injected_sources, source);
+                                pending_dials.extend(
+                                    take_handed_over(
+                                        source,
+                                        &mut injected_sources,
+                                        &source_dial_history,
+                                        &source_outcomes,
+                                        &self.file_hash,
+                                        &event_tx,
+                                        &self.transfer_id,
+                                    )
+                                    .await,
+                                );
+                                adopt_pending_callbacks!(retry_round);
                             }
                             None => post_phase_new_source_rx = None,
                         }
@@ -6947,6 +7109,7 @@ async fn download_parts_from_source(
     // peer that connected to us hanging until it gave up.
     let mut _source_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
     let mut peer_session: Option<peer_sessions::PeerSession> = None;
+    let mut _dialling: Option<LivePeerGuard> = None;
     let friend_connect_back = pre_established.as_ref().and_then(|es| es.friend_connect_back);
 
     if let Some(es) = pre_established {
@@ -7034,6 +7197,13 @@ async fn download_parts_from_source(
         }
         hello_caps = caps;
     } else {
+        // The task already dialling this address reports for the row; any other
+        // skip below gives the row back, in case it was handed to us.
+        let dial_id = LivePeerId::Dialling(source.peer_ip.clone(), source.peer_port);
+        if is_live_peer(&transfer_id, &dial_id) {
+            debug!("Source {} ({}) skip dial: already being dialled", _src_idx, addr);
+            return Ok(SessionEnd::Finished);
+        }
         // Skip dialing a peer we already hold a live connection to by another
         // route, before spending a global connection slot or a dial-pacing
         // token on it. The clearest win: a LowID source adopted via a
@@ -7048,7 +7218,7 @@ async fn download_parts_from_source(
                 "Source {} ({}) skip dial: already connected to this peer via another route",
                 _src_idx, addr,
             );
-            // Never emitted "connecting" for this route — nothing to clear.
+            emit_source!("parts_busy", None, 0u64);
             return Ok(SessionEnd::Finished);
         }
         // Same admissibility gate as SX registration / network inject:
@@ -7061,6 +7231,9 @@ async fn download_parts_from_source(
                     "Source {} ({}) skip dial: filtered, banned, or self",
                     _src_idx, addr,
                 );
+                // Not offered again while it stays so: the network loop asks
+                // the same of an address before it hands one over.
+                emit_source!("parts_busy", None, 0u64);
                 return Ok(SessionEnd::Finished);
             }
         } else {
@@ -7086,6 +7259,7 @@ async fn download_parts_from_source(
                 addr,
                 hex::encode(other),
             );
+            emit_source!("parts_busy", None, 0u64);
             return Ok(SessionEnd::Finished);
         }
         let stored_ember = stored_ember_identity(&credit_mgr, source.peer_user_hash).await;
@@ -7117,6 +7291,7 @@ async fn download_parts_from_source(
                 addr,
                 wait.as_secs(),
             );
+            emit_source!("parts_busy", None, 0u64);
             return Ok(SessionEnd::Finished);
         }
         // eMule gives each peer one socket. Dialing while another session
@@ -7127,8 +7302,14 @@ async fn download_parts_from_source(
                 "Source {} ({}) skip dial: a connection with this peer is already open",
                 _src_idx, addr,
             );
+            emit_source!("parts_busy", None, 0u64);
             return Ok(SessionEnd::Finished);
         }
+        if !claim_live_peer(&transfer_id, dial_id.clone()) {
+            debug!("Source {} ({}) skip dial: already being dialled", _src_idx, addr);
+            return Ok(SessionEnd::Finished);
+        }
+        _dialling = Some(LivePeerGuard { transfer_id: transfer_id.clone(), id: dial_id });
         emit_source!("connecting", None, 0u64);
         // Global connection cap + dial pacing apply to outbound dials only:
         // a machine-wide slot (eMule's `maxconnections`) once the "New
@@ -8270,7 +8451,9 @@ async fn download_parts_from_source(
                     addr,
                     hex::encode(other),
                 );
-                emit_source!("parts_busy", None, 0u64);
+                // Not `parts_busy`, which is for a source not dialled: this
+                // one was, so its row reads as connecting and would stay so.
+                emit_source!("duplicate", None, 0u64);
                 return Ok(SessionEnd::Finished);
             }
         }
@@ -13154,18 +13337,6 @@ fn remember_injected_source(injected: &mut Vec<DownloadSource>, source: Download
     true
 }
 
-/// [`remember_injected_source`], and whether the peer is one this run has not
-/// had before: neither in the list yet nor among `known`, which the sources
-/// the download started with are in from the start.
-fn remember_new_source(
-    known: &HashSet<(String, u16)>,
-    injected: &mut Vec<DownloadSource>,
-    source: DownloadSource,
-) -> bool {
-    let had = known.contains(&(source.peer_ip.clone(), source.peer_port));
-    remember_injected_source(injected, source) && !had
-}
-
 /// Pick the next part to pre-pipeline for this source, applying the
 /// same two-stage selection (strict, then relaxed) as the post-part
 /// dynamic-extend path. Returns `None` when there's nothing useful to
@@ -14351,23 +14522,111 @@ mod tests {
         assert_eq!(budget.sem.available_permits(), *budget.size.lock().unwrap());
     }
 
-    /// A peer the run already has, whether it started with it or was handed it
-    /// later, is not new and must not end the wait for a mirror.
-    #[test]
-    fn only_a_peer_the_run_has_not_had_counts_as_new() {
-        let source = |ip: &str| DownloadSource {
-            peer_ip: ip.to_string(),
+    /// A source handed over while others are at work is dialled, whether or not
+    /// the run has met it, or given back: never kept without a word.
+    #[tokio::test]
+    async fn a_source_handed_over_is_dialled_or_given_back() {
+        let source = DownloadSource {
+            peer_ip: "203.0.113.90".to_string(),
             peer_port: 4662,
             available_parts: Vec::new(),
             peer_user_hash: None,
             peer_connect_options: None,
         };
-        let known: HashSet<(String, u16)> = [("10.0.0.1".to_string(), 4662)].into_iter().collect();
+        let key = (source.peer_ip.clone(), source.peer_port);
+        let file = [0x90; 16];
+        let outcomes: SharedSourceOutcomes = Default::default();
+        let mut history = HashMap::new();
         let mut injected = Vec::new();
-        assert!(!remember_new_source(&known, &mut injected, source("10.0.0.1")), "started with");
-        assert!(remember_new_source(&known, &mut injected, source("10.0.0.2")));
-        assert!(!remember_new_source(&known, &mut injected, source("10.0.0.2")), "handed over again");
-        assert_eq!(injected.len(), 2, "both are kept for a later round");
+        let (tx, mut rx) = mpsc::channel(4);
+
+        let taken =
+            take_handed_over(source.clone(), &mut injected, &history, &outcomes, &file, &tx, "t").await;
+        assert!(taken.is_some(), "a peer never dialled");
+        assert!(rx.try_recv().is_err(), "its dial reports for it");
+
+        history.insert(key.clone(), (std::time::Instant::now(), CooldownKind::Unknown));
+        let taken =
+            take_handed_over(source.clone(), &mut injected, &history, &outcomes, &file, &tx, "t").await;
+        assert!(taken.is_none(), "dialled just now");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DownloadEvent::SourceDetail { ip, port: 4662, status, .. })
+                if ip == "203.0.113.90" && status == "parts_busy"
+        ));
+        assert_eq!(injected.len(), 1, "remembered once for the rounds");
+
+        outcomes.lock().unwrap().no_file.insert(key);
+        let taken = take_handed_over(source, &mut injected, &history, &outcomes, &file, &tx, "t").await;
+        assert!(taken.is_none());
+        assert!(rx.try_recv().is_err(), "one without the file is not asked for again");
+    }
+
+    /// A file completed between rounds, or a full disk, ends the sleep before
+    /// the next one.
+    #[tokio::test]
+    async fn a_sleep_between_rounds_ends_when_there_is_nothing_left_to_do() {
+        let path = std::env::temp_dir().join(format!("ember-rounds-moot-{}.part", std::process::id()));
+        let tracker = Arc::new(RwLock::new(PartTracker::new(1000, &path)));
+        let full = AtomicBool::new(false);
+        let short = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, wait_for_rounds_moot(&tracker, &full)).await.is_err());
+        full.store(true, Ordering::Relaxed);
+        assert!(tokio::time::timeout(short, wait_for_rounds_moot(&tracker, &full)).await.is_ok());
+        assert!(tokio::time::timeout(short, wait_for_disk_full(&full)).await.is_ok());
+        full.store(false, Ordering::Relaxed);
+        tracker.write().await.mark_complete(0);
+        assert!(tokio::time::timeout(short, wait_for_rounds_moot(&tracker, &full)).await.is_ok());
+    }
+
+    /// A source handed over in the middle of a round is dialled then, not when
+    /// the round's steadiest source is done, but no sooner than a round would.
+    #[test]
+    fn a_source_handed_over_mid_round_is_dialled_once_its_cooldown_is_over() {
+        let source = DownloadSource {
+            peer_ip: "203.0.113.88".to_string(),
+            peer_port: 4662,
+            available_parts: Vec::new(),
+            peer_user_hash: None,
+            peer_connect_options: None,
+        };
+        let file = [0x88; 16];
+        let key = (source.peer_ip.clone(), source.peer_port);
+        let outcomes: SharedSourceOutcomes = Default::default();
+        let mut history = HashMap::new();
+        assert!(may_dial_on_arrival(&history, &outcomes, &source, &file), "never dialled");
+
+        history.insert(key.clone(), (std::time::Instant::now(), CooldownKind::Unknown));
+        assert!(!may_dial_on_arrival(&history, &outcomes, &source, &file), "dialled just now");
+
+        let ago = |kind: CooldownKind| std::time::Instant::now().checked_sub(kind.cooldown());
+        let (Some(unknown), Some(queued)) = (ago(CooldownKind::Unknown), ago(CooldownKind::Queued)) else {
+            return;
+        };
+        history.insert(key.clone(), (unknown, CooldownKind::Unknown));
+        assert!(may_dial_on_arrival(&history, &outcomes, &source, &file));
+        outcomes.lock().unwrap().cooldowns.insert(key.clone(), CooldownKind::Queued);
+        assert!(!may_dial_on_arrival(&history, &outcomes, &source, &file), "it queued us since");
+        history.insert(key.clone(), (queued, CooldownKind::Unknown));
+        assert!(may_dial_on_arrival(&history, &outcomes, &source, &file));
+
+        outcomes.lock().unwrap().no_file.insert(key);
+        assert!(!may_dial_on_arrival(&history, &outcomes, &source, &file), "it lacks the file");
+    }
+
+    /// Two tasks for one address, the first still waiting for a slot: the
+    /// second must see it and leave.
+    #[test]
+    fn an_address_being_dialled_is_not_dialled_twice() {
+        let tid = "dialling-once-test";
+        let id = || LivePeerId::Dialling("203.0.113.89".to_string(), 4662);
+        assert!(claim_live_peer(tid, id()));
+        let guard = LivePeerGuard { transfer_id: tid.to_string(), id: id() };
+        assert!(!claim_live_peer(tid, id()));
+        assert!(!has_live_session(tid, None, Ipv4Addr::new(203, 0, 113, 89)), "not a session yet");
+        drop(guard);
+        assert!(claim_live_peer(tid, id()), "free again once the first has ended");
+        release_live_peer(tid, &id());
     }
 
     #[test]

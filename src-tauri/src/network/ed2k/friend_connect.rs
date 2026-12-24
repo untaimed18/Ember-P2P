@@ -31,9 +31,10 @@ pub struct FriendSessionHandle {
     pub session_id: u64,
 }
 
-/// The IP filter and ban list every dial to a friend is held to, and every one
-/// to a room member for a file or to the other end of a feed, as the shared
-/// handles the eD2K listener reads.
+/// The IP filter and ban list every dial we start to a friend is held to, and
+/// every one to a room member for a file or to the other end of a feed, as the
+/// shared handles the eD2K listener reads. A dial that serves a friend's own
+/// request follows `upload::serve_dial_refusal` instead.
 /// Process-wide because those dials start from all over, most of them in tasks
 /// that hold no other network state.
 struct FriendDialPolicy {

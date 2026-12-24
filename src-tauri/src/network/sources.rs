@@ -420,8 +420,9 @@ fn active_redial_candidates(
         .sources
         .iter()
         .filter(|s| {
-            matches!(s.state, S::Connecting)
-                && s.state_changed.elapsed().as_secs() < ACTIVE_REDIAL_CONNECTING_SECS
+            s.recently_handed_over()
+                || (matches!(s.state, S::Connecting)
+                    && s.state_changed.elapsed().as_secs() < ACTIVE_REDIAL_CONNECTING_SECS)
         })
         .count();
     if connecting >= MAX_ACTIVE_REDIALS_CONNECTING {
@@ -436,11 +437,14 @@ fn active_redial_candidates(
                 S::New | S::OnQueue { .. } | S::Failed | S::Unreachable | S::NoneNeededParts
             ) && !s.ip.is_unspecified()
                 && s.tcp_port != 0
+                && !s.recently_handed_over()
                 && s.can_try_tcp()
                 && pfs.held_source_due(s.ip, s.tcp_port) == Some(true)
         })
         .collect();
-    due.sort_by_key(|s| s.last_asked);
+    // Those the worker was offered and did not dial go behind the rest, or a
+    // few it keeps declining would take every place each time.
+    due.sort_by_key(|s| (s.last_handed_over(), s.last_asked));
     due.into_iter()
         .map(|s| (s.ip, s.tcp_port, s.udp_port, s.source_user_hash))
         .collect()
@@ -1727,6 +1731,27 @@ mod worker_offer_tests {
             return;
         };
         assert_eq!(picked(&pfs), [ip(6), ip(2), ip(1)]);
+
+        // Handed over, a queued source is not picked again on the next tick.
+        let mut pfs = pfs;
+        pfs.claim_for_inject(ip(1), 4662);
+        assert_eq!(picked(&pfs), [ip(6), ip(2)]);
+
+        // One the worker let go undialled is, once its minute is over.
+        pfs.claim_for_inject(ip(2), 4662);
+        pfs.set_parts_busy(ip(2), 4662, None);
+        assert_eq!(picked(&pfs), [ip(6)]);
+        let Some(minute_ago) = pfs.sources[1].last_asked.checked_sub(std::time::Duration::from_secs(61)) else {
+            return;
+        };
+        pfs.sources[1].last_asked = minute_ago;
+        assert_eq!(picked(&pfs), [ip(6), ip(2)]);
+
+        // A queued one it did not dial is offered again, after the others.
+        pfs.sources[0].lapse_hand_over_for_test();
+        if pfs.sources[0].last_handed_over().is_some() {
+            assert_eq!(picked(&pfs), [ip(6), ip(2), ip(1)]);
+        }
     }
 
     /// `time_until_reask` calls a row that has been connecting or downloading

@@ -16,6 +16,16 @@ fn tick_due(at: std::time::Instant, now: std::time::Instant, interval: std::time
     now.saturating_duration_since(at) + TICK_SLACK >= interval
 }
 
+/// List every source of `pfs` that may connect to us to grant a slot.
+fn index_queued_sources(index: &mut upload_server::ReconnectIndex, pfs: &ed2k::sources::PerFileSourceList) {
+    for src in pfs.sources.iter().filter(|src| src.holds_queue_place()) {
+        index
+            .entry(src.ip)
+            .or_default()
+            .push((pfs.file_hash, upload_server::reconnect_user_hash(src.source_user_hash)));
+    }
+}
+
 /// Count a running search on its file's clock when whoever started it did not.
 /// The opening ask for a sourceless download and the post-bootstrap burst only
 /// count theirs on `PendingDownload::search_count`, which paces the other legs;
@@ -70,7 +80,7 @@ pub(in crate::network) async fn on_source_retry_tick(
     let server_connected = state.server_connected;
 
     // Path B: refresh the inbound reconnect index from the current
-    // OnQueue source set of live downloads, so an uploader that
+    // queued source set of live downloads, so an uploader that
     // connects back to grant a slot (HighID push-grant) is
     // recognised on the upload path and its stream diverted into
     // the waiting download. Rebuilt wholesale each tick (~5s) so
@@ -83,20 +93,7 @@ pub(in crate::network) async fn on_source_retry_tick(
             if !is_live {
                 continue;
             }
-            for src in &pfs.sources {
-                if matches!(
-                    src.state,
-                    ed2k::sources::DownloadSourceState::OnQueue { .. }
-                ) {
-                    idx_map
-                        .entry(src.ip)
-                        .or_default()
-                        .push((
-                            pfs.file_hash,
-                            upload_server::reconnect_user_hash(src.source_user_hash),
-                        ));
-                }
-            }
+            index_queued_sources(&mut idx_map, pfs);
         }
         if let Ok(mut guard) = upload_server::reconnect_index().write() {
             *guard = idx_map;
@@ -2185,8 +2182,11 @@ pub(in crate::network) async fn on_source_retry_tick(
 
 #[cfg(test)]
 mod tests {
-    use super::{adopt_running_kad_source_searches, tick_due, SearchId};
+    use super::{
+        adopt_running_kad_source_searches, ed2k, index_queued_sources, tick_due, upload_server, SearchId,
+    };
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::time::{Duration, Instant};
 
     /// A search another path started counts on its file's clock, so the
@@ -2211,6 +2211,34 @@ mod tests {
         assert_eq!(clocks["counted"], (t0, 3), "a counted search is left alone");
         assert_eq!(clocks["unreached"], (later, 1));
         assert_eq!(clocks["opening"], (later, 1));
+    }
+
+    /// An uploader connecting back to grant a slot finds its download whether
+    /// our own reask is waiting, handed to the worker or being dialled, and
+    /// not once the dial has shown otherwise.
+    #[test]
+    fn an_uploader_calling_back_is_recognised_while_we_reask_it() {
+        let ip = Ipv4Addr::new(203, 0, 113, 9);
+        let (file, user) = ([0x5A; 16], [0x5B; 16]);
+        let mut pfs = ed2k::sources::PerFileSourceList::new(file, 400);
+        assert!(pfs.add_source_with_identity(ip, 4662, 4672, Some(user)));
+        let matched = |pfs: &ed2k::sources::PerFileSourceList| {
+            let mut index = upload_server::ReconnectIndex::new();
+            index_queued_sources(&mut index, pfs);
+            index.get(&ip).and_then(|entries| {
+                assert_eq!(entries.len(), 1, "listed once");
+                upload_server::path_b_divert_file(entries, user)
+            })
+        };
+        assert_eq!(matched(&pfs), None, "never queued");
+        pfs.set_on_queue(ip, 4662, Some(3), None);
+        assert_eq!(matched(&pfs), Some(file));
+        pfs.claim_for_inject(ip, 4662);
+        assert_eq!(matched(&pfs), Some(file), "handed over");
+        pfs.set_connecting(ip, 4662, None);
+        assert_eq!(matched(&pfs), Some(file), "being dialled");
+        pfs.set_failed_with_penalty(ip, 4662, 1, None);
+        assert_eq!(matched(&pfs), None);
     }
 
     #[test]

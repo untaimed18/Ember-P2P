@@ -291,6 +291,12 @@ pub struct DownloadSourceEntry {
     /// firewalled source — even when the row is already `OnQueue` rather than
     /// `WaitCallbackKad`. Cleared as soon as the sweep sends the callback.
     pub browse_callback_requested: bool,
+    /// When a running worker was last handed this row, until it reports a dial
+    /// or lets the row go; see [`PerFileSourceList::claim_for_inject`].
+    handed_over_at: Option<Instant>,
+    /// The dial a `Connecting` row is on began from the peer's queue, where we
+    /// keep our place until the peer says otherwise.
+    dialled_from_queue: bool,
 }
 
 /// How often one source may be asked early because a resume found it was
@@ -327,7 +333,40 @@ impl DownloadSourceEntry {
             sending_at_pause: false,
             last_pause_redial: None,
             browse_callback_requested: false,
+            handed_over_at: None,
+            dialled_from_queue: false,
         }
+    }
+
+    /// Whether the peer has us in its upload queue as far as we know: waiting
+    /// there, or dialling it again from there. It may connect to us at any
+    /// moment to grant the slot, and forgets us unless it is asked again.
+    pub fn holds_queue_place(&self) -> bool {
+        match self.state {
+            DownloadSourceState::OnQueue { .. } => true,
+            DownloadSourceState::Connecting => self.dialled_from_queue,
+            _ => false,
+        }
+    }
+
+    /// Whether a worker was handed this row and has yet to say what became of
+    /// it. Lapses, since a worker may let a source go without a word.
+    pub fn recently_handed_over(&self) -> bool {
+        self.handed_over_at
+            .is_some_and(|at| at.elapsed().as_secs() < Self::CONNECTING_WATCHDOG_SECS)
+    }
+
+    /// When a worker was last handed this row without dialling it since.
+    pub fn last_handed_over(&self) -> Option<Instant> {
+        self.handed_over_at
+    }
+
+    /// As if the last hand-over were long enough ago to have lapsed.
+    #[cfg(test)]
+    pub(crate) fn lapse_hand_over_for_test(&mut self) {
+        self.handed_over_at = self
+            .handed_over_at
+            .and_then(|at| at.checked_sub(Duration::from_secs(Self::CONNECTING_WATCHDOG_SECS + 1)));
     }
 
     /// Shift `last_asked` so [`Self::time_until_reask`] returns 0 immediately.
@@ -536,6 +575,8 @@ impl DownloadSourceEntry {
     /// Only a source that has us queued: `CPartFile::Process` calls
     /// `UDPReaskForDownload` from its `DS_ONQUEUE` case alone. A failed source
     /// has no queue entry to keep, and is retried over TCP on its own timer.
+    /// One we are dialling counts, for a dial that waits so long for a
+    /// connection slot that our place would lapse meanwhile.
     ///
     /// Not gated on `udp_port`: rows from server answers, source exchange and
     /// A4AF are created without one, and the port the peer's Hello carried is
@@ -550,7 +591,7 @@ impl DownloadSourceEntry {
         let last = self.last_asked.max(self.last_udp_reask);
         let elapsed = last.elapsed().as_secs();
         let threshold = (FILEREASKTIME_SECS - 120).max(0) as u64;
-        matches!(self.state, DownloadSourceState::OnQueue { .. }) && elapsed >= threshold
+        self.holds_queue_place() && elapsed >= threshold
     }
 }
 
@@ -890,6 +931,8 @@ impl PerFileSourceList {
     /// pass `None` with no change in behaviour.
     pub fn set_connecting(&mut self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) {
         if let Some(s) = self.find_mut(ip, port, user_hash) {
+            s.dialled_from_queue = s.holds_queue_place();
+            s.handed_over_at = None;
             s.state = DownloadSourceState::Connecting;
             s.last_asked = Instant::now();
             s.state_changed = Instant::now();
@@ -903,8 +946,18 @@ impl PerFileSourceList {
     /// worker may never dial it, and a row reset from `Connecting` would then
     /// sit out a whole reask interval without having been asked. A row never
     /// asked at all is armed instead, since its creation stamp is not an ask.
+    ///
+    /// A row in the peer's queue stays there until the worker reports that it
+    /// is dialling. Moved out on the hand-over, it was no longer recognised
+    /// when the peer connected to grant the slot, nor reasked over UDP, for as
+    /// long as the worker took to get to it.
     pub fn claim_for_inject(&mut self, ip: Ipv4Addr, port: u16) {
         if let Some(s) = self.find_mut(ip, port, None) {
+            s.handed_over_at = Some(Instant::now());
+            if s.holds_queue_place() {
+                return;
+            }
+            s.dialled_from_queue = false;
             if matches!(s.state, DownloadSourceState::New) {
                 s.last_asked = Instant::now()
                     .checked_sub(Duration::from_secs(FILEREASKTIME_SECS as u64 + 1))
@@ -974,6 +1027,14 @@ impl PerFileSourceList {
     pub fn clear_duplicate_route(&mut self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) {
         const DUPLICATE_ROUTE_REASK_SECS: u64 = 60;
         if let Some(s) = self.find_mut(ip, port, user_hash) {
+            // Our place in its queue is untouched by a dial we did not make.
+            if s.holds_queue_place() {
+                if matches!(s.state, DownloadSourceState::Connecting) {
+                    s.state = DownloadSourceState::OnQueue { rank: None };
+                    s.state_changed = Instant::now();
+                }
+                return;
+            }
             if matches!(
                 s.state,
                 DownloadSourceState::Connecting | DownloadSourceState::Downloading
@@ -1004,12 +1065,30 @@ impl PerFileSourceList {
         }
     }
 
-    /// Soft-drop when the multi-source worker could not assign a part yet
-    /// (all parts in-progress/done). Keeps the peer in the list but makes it
+    /// Soft-drop when the multi-source worker is not dialling a source it was
+    /// handed: it could not assign a part yet (all parts in-progress/done), or
+    /// may not ask the peer yet. Keeps the peer in the list but makes it
     /// eligible for re-inject after ~60s — not a peer fault, so no fail_count.
+    ///
+    /// Only for a row handed over, or never asked. Any other keeps its state
+    /// and its timer: a task is on it, or it has settled since.
     pub fn set_parts_busy(&mut self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) {
         const PARTS_BUSY_REASK_SECS: u64 = 60;
         if let Some(s) = self.find_mut(ip, port, user_hash) {
+            if s.handed_over_at.is_none() && !matches!(s.state, DownloadSourceState::New) {
+                return;
+            }
+            // Its place in the peer's queue is untouched too. Offered again
+            // once the hand-over lapses.
+            if s.holds_queue_place() {
+                if matches!(s.state, DownloadSourceState::Connecting) {
+                    s.state = DownloadSourceState::OnQueue { rank: None };
+                    s.state_changed = Instant::now();
+                }
+                s.handed_over_at = Some(Instant::now());
+                return;
+            }
+            s.handed_over_at = None;
             s.state = DownloadSourceState::Failed;
             s.state_changed = Instant::now();
             // Arm so `time_until_reask` returns ~PARTS_BUSY_REASK_SECS, not
@@ -1028,7 +1107,7 @@ impl PerFileSourceList {
         self.sources
             .iter()
             .find(|s| s.ip == ip && s.tcp_port == tcp_port)
-            .is_some_and(|s| s.time_until_reask() == 0)
+            .is_some_and(|s| s.time_until_reask() == 0 && !s.recently_handed_over())
     }
 
     /// Snapshot of dialable HighID sources for seeding a new worker (pause→resume).
@@ -1714,11 +1793,16 @@ impl PerFileSourceList {
     /// permanently unreachable on retry/resume.
     pub fn reset_active_states(&mut self) {
         for s in &mut self.sources {
+            s.handed_over_at = None;
             if matches!(
                 s.state,
                 DownloadSourceState::Connecting | DownloadSourceState::Downloading
             ) {
-                s.state = DownloadSourceState::Failed;
+                s.state = if s.holds_queue_place() {
+                    DownloadSourceState::OnQueue { rank: None }
+                } else {
+                    DownloadSourceState::Failed
+                };
                 s.state_changed = std::time::Instant::now();
             }
         }
@@ -1731,7 +1815,12 @@ impl PerFileSourceList {
     pub fn pause_active_states(&mut self) {
         let now = Instant::now();
         for s in &mut self.sources {
+            s.handed_over_at = None;
             match s.state {
+                DownloadSourceState::Connecting if s.dialled_from_queue => {
+                    s.state = DownloadSourceState::OnQueue { rank: None };
+                    s.state_changed = now;
+                }
                 DownloadSourceState::Downloading => {
                     s.state = DownloadSourceState::OnQueue { rank: None };
                     s.state_changed = now;
@@ -6668,6 +6757,95 @@ mod tests {
         assert_eq!(pfs.sources[0].time_until_reask(), 0);
         assert_eq!(pfs.sources[1].time_until_reask(), 0, "never asked, so not benched");
         assert!(pfs.sources[1].can_try_tcp());
+    }
+
+    /// A queued source handed to a worker that is busy with others for hours
+    /// read `Connecting` all that time: its reasks stopped, and the uploader
+    /// forgot us.
+    #[test]
+    fn a_queued_source_keeps_its_place_until_and_while_it_is_dialled() {
+        let ip = Ipv4Addr::new(198, 51, 100, 21);
+        let mut pfs = PerFileSourceList::new([0x7F; 16], MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(ip, 4662, 4672));
+        pfs.set_on_queue(ip, 4662, Some(9), None);
+        let overdue = |pfs: &mut PerFileSourceList| {
+            let at = Instant::now() - Duration::from_secs(FILEREASKTIME_SECS as u64 + 5);
+            pfs.sources[0].last_asked = at;
+            pfs.sources[0].last_udp_reask = at;
+        };
+        overdue(&mut pfs);
+        assert!(pfs.is_eligible_for_reinject(ip, 4662));
+
+        pfs.claim_for_inject(ip, 4662);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { rank: Some(9) }));
+        assert!(pfs.sources[0].needs_udp_reask());
+        assert!(!pfs.is_eligible_for_reinject(ip, 4662), "not handed over again at once");
+        pfs.sources[0].handed_over_at =
+            Some(Instant::now() - Duration::from_secs(DownloadSourceEntry::CONNECTING_WATCHDOG_SECS));
+        assert!(pfs.is_eligible_for_reinject(ip, 4662), "a worker that said nothing");
+
+        pfs.set_connecting(ip, 4662, None);
+        assert!(pfs.sources[0].holds_queue_place());
+        assert!(!pfs.sources[0].needs_udp_reask(), "being asked over TCP");
+        assert!(!pfs.is_eligible_for_reinject(ip, 4662), "being dialled");
+        overdue(&mut pfs);
+        assert!(pfs.sources[0].needs_udp_reask(), "a dial still waiting for its slot");
+
+        // A dial that was not made leaves it queued.
+        pfs.clear_duplicate_route(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { .. }));
+        pfs.set_parts_busy(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { .. }));
+        pfs.set_connecting(ip, 4662, None);
+        pfs.reset_active_states();
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { .. }));
+
+        // One that was made and failed does not, and is not taken for queued
+        // when it is dialled again.
+        pfs.set_connecting(ip, 4662, None);
+        pfs.set_failed_with_penalty(ip, 4662, 1, None);
+        assert!(!pfs.sources[0].holds_queue_place());
+        pfs.set_connecting(ip, 4662, None);
+        assert!(!pfs.sources[0].holds_queue_place());
+    }
+
+    /// A source the worker would not dial stayed `Connecting`, which nothing
+    /// but a rediscovery takes up again.
+    #[test]
+    fn a_source_let_go_undialled_is_offered_again_in_a_minute() {
+        let ip = Ipv4Addr::new(198, 51, 100, 22);
+        let mut pfs = PerFileSourceList::new([0x80; 16], MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(ip, 4662, 0));
+        pfs.set_failed_with_penalty(ip, 4662, 1, None);
+        let overdue = Instant::now() - Duration::from_secs(FILEREASKTIME_SECS as u64 + 5);
+        pfs.sources[0].last_asked = overdue;
+
+        pfs.claim_for_inject(ip, 4662);
+        assert_eq!(pfs.held_source_due(ip, 4662), None, "with the worker");
+        pfs.set_parts_busy(ip, 4662, None);
+        assert_eq!(pfs.held_source_due(ip, 4662), Some(false));
+        assert!((1..=60).contains(&pfs.sources[0].time_until_reask()));
+        assert!(pfs.sources[0].can_try_tcp());
+        assert!(!pfs.sources[0].recently_handed_over());
+        assert_eq!(pfs.sources[0].fail_count, 1, "no fault of the peer's");
+
+        // Said of a row a task is on, or that waits out its timer, it changes
+        // nothing.
+        pfs.set_connecting(ip, 4662, None);
+        pfs.set_parts_busy(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::Connecting));
+        pfs.set_none_needed_parts(ip, 4662, None);
+        pfs.set_parts_busy(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::NoneNeededParts));
+
+        // A place in the peer's queue is kept, with its own reask timer.
+        pfs.set_on_queue(ip, 4662, Some(4), None);
+        pfs.sources[0].last_asked = overdue;
+        pfs.claim_for_inject(ip, 4662);
+        pfs.set_parts_busy(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::OnQueue { rank: Some(4) }));
+        assert_eq!(pfs.sources[0].last_asked, overdue);
+        assert!(!pfs.is_eligible_for_reinject(ip, 4662), "not at once");
     }
 
     #[test]

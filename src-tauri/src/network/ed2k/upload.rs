@@ -2687,22 +2687,54 @@ fn local_connect_failure(e: &std::io::Error) -> bool {
         || crate::net_bind::never_sent(e)
 }
 
-/// Why a secure dial to a friend at `peer_addr` may not be made, as every other
-/// friend dial is judged. [`PeerNotReached`] when it is about the address,
-/// which drops a push-grant's waiter. While `filter` is still being read it
-/// refuses everyone, so the waiter then keeps its place and only backs off.
-fn secure_friend_dial_refused(
-    peer_addr: SocketAddr,
-    filter: &crate::network::kad::ip_filter::SharedIpFilter,
-) -> Option<anyhow::Error> {
-    let refused = super::friend_connect::check_friend_dial(peer_addr).err()?;
-    let why = format!("connect_and_serve {peer_addr}: {refused}");
-    let filter_settled = filter.read().is_ok_and(|snap| !snap.enabled || snap.ranges_ready);
-    Some(if filter_settled {
-        PeerNotReached(why).into()
+/// See `misses_are_final`.
+fn misses_are_final_when(catalog_ready: bool, library_loading: bool) -> bool {
+    catalog_ready && !library_loading
+}
+
+/// Why an address may not be dialled to serve the peer there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServeDialRefusal {
+    /// The address is banned, or blocked by the IP filter.
+    Address(&'static str),
+    /// Nothing can be told of any address now: a list is unreadable, or the
+    /// filter's is still being read.
+    NotNow(&'static str),
+}
+
+/// Whether the peer at `ip`, who came to us for a file, may be dialled to serve
+/// it. The rule is the listener's, a friend's address included, since the dial
+/// only carries on what let the peer in: a ban always holds, and the filter
+/// when it applies to incoming connections. Dials to a friend that we start
+/// ourselves answer to more; see `friend_connect::friend_dial_refusal`.
+pub(crate) fn serve_dial_refusal(
+    ip: IpAddr,
+    filter_incoming: bool,
+    filter: &SharedIpFilter,
+    banned: &SharedBannedIps,
+) -> Option<ServeDialRefusal> {
+    let IpAddr::V4(v4) = ip.to_canonical() else {
+        return None;
+    };
+    let Ok(banned) = banned.read() else {
+        return Some(ServeDialRefusal::NotNow("the ban list cannot be read"));
+    };
+    if banned.contains(&v4) {
+        return Some(ServeDialRefusal::Address("banned"));
+    }
+    if !filter_incoming {
+        return None;
+    }
+    let Ok(snap) = filter.read() else {
+        return Some(ServeDialRefusal::NotNow("the IP filter cannot be read"));
+    };
+    if !snap.is_blocked(v4) {
+        None
+    } else if snap.enabled && !snap.ranges_ready {
+        Some(ServeDialRefusal::NotNow("the IP filter is still loading"))
     } else {
-        anyhow::anyhow!(why)
-    })
+        Some(ServeDialRefusal::Address("blocked by the IP filter"))
+    }
 }
 
 /// Whether a dial's outcome was [`PeerNotReached`].
@@ -7075,7 +7107,17 @@ impl UploadHandler {
     /// download cancelled here, a file deleted or unshared, or one now
     /// restricted, which the peer is told alike.
     async fn upload_file_gone(&self, file_hash: &[u8; 16], peer: PeerFileAccess) -> bool {
-        friends_only_snapshot_ready(&self.friends_only_hashes) && self.resolve_upload_file(file_hash, peer).await.is_none()
+        self.misses_are_final() && self.resolve_upload_file(file_hash, peer).await.is_none()
+    }
+
+    /// Whether a file we cannot find is one we do not have. Not while startup
+    /// is still loading the friends-only catalog, or putting last session's
+    /// files back in the Library index.
+    fn misses_are_final(&self) -> bool {
+        misses_are_final_when(
+            friends_only_snapshot_ready(&self.friends_only_hashes),
+            crate::commands::sharing::startup_library_loading(),
+        )
     }
 
     /// Charge a file request we could not serve — answered with
@@ -7084,7 +7126,8 @@ impl UploadHandler {
     /// (see `AbuseTracker::record_file_not_found`).
     /// Nothing is charged while the friends-only catalog is still loading:
     /// every indexed file is refused to strangers alike until it lands, so
-    /// those misses say nothing about the asker.
+    /// those misses say nothing about the asker. Nor while the Library index
+    /// is, when peers queued since last session ask for files not back in it.
     ///
     /// Nor for anything a mutual friend asks on a session that proved it
     /// (secure v2). The exemption has to cover every miss, not just
@@ -7098,7 +7141,7 @@ impl UploadHandler {
         peer: PeerFileAccess,
         file_hash: [u8; 16],
     ) {
-        if !friends_only_snapshot_ready(&self.friends_only_hashes) {
+        if !self.misses_are_final() {
             return;
         }
         if mutual_friend_access(
@@ -8333,31 +8376,25 @@ impl UploadHandler {
         let push_grant_file_hash = req.push_grant_file_hash;
         let push_grant_accepted = req.push_grant_accepted;
         let peer_hash = req.user_hash.filter(|h| *h != [0u8; 16]);
-        // A waiter was filtered when it connected in, but a push-grant dials an
+        // A waiter was let in when it connected, but a push-grant dials an
         // address remembered since, possibly from the last session and before
-        // the filter was updated. Fail closed as the inbound check does.
-        if req.secure_friend_ember_hash.is_some() {
-            if let Some(refused) = secure_friend_dial_refused(peer_addr, &self.shared_ip_filter) {
-                return Err(refused);
-            }
-        } else if push_grant_file_hash.is_some()
-            && self
-                .filter_incoming_connections
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
-                // A poisoned lock still refuses, but says nothing about the
-                // peer, so it is not a reason to drop the waiter.
-                let Ok(snap) = self.shared_ip_filter.read() else {
-                    anyhow::bail!("connect_and_serve {peer_addr}: the IP filter cannot be read");
-                };
-                let blocked = snap.is_blocked(v4);
-                drop(snap);
-                if blocked {
-                    return Err(PeerNotReached(format!(
-                        "connect_and_serve {peer_addr}: blocked by the IP filter"
-                    ))
-                    .into());
+        // the lists were updated.
+        if push_grant_file_hash.is_some() || req.secure_friend_ember_hash.is_some() {
+            match serve_dial_refusal(
+                peer_addr.ip(),
+                self.filter_incoming_connections
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                &self.shared_ip_filter,
+                &self.banned_ips,
+            ) {
+                None => {}
+                Some(ServeDialRefusal::Address(why)) => {
+                    return Err(PeerNotReached(format!("connect_and_serve {peer_addr}: {why}")).into());
+                }
+                // Says nothing about the peer, so it is no reason to drop the
+                // waiter, which backs off instead.
+                Some(ServeDialRefusal::NotNow(why)) => {
+                    anyhow::bail!("connect_and_serve {peer_addr}: {why}");
                 }
             }
         }
@@ -19699,24 +19736,54 @@ mod abuse_and_seniority_tests {
         assert!(!dropped_after_unreached_dial(&someone_else, &silent.identity, dialed_at));
     }
 
-    /// A secure friend dial went to a banned or filtered address, whether it
-    /// was a push-grant or the friend's own request. One refused gives up its
-    /// waiter, unless the filter was only still being read.
+    /// Peers asking for last session's files before the index held them again
+    /// were counted as probing for hashes, and banned.
     #[test]
-    fn a_secure_friend_dial_is_held_to_the_filter_and_bans() {
-        use crate::network::ed2k::friend_connect::test_dial_policy;
-        let filter = crate::network::kad::ip_filter::IpFilter::new(false, true).create_shared_snapshot();
-        let banned = std::net::Ipv4Addr::new(81, 2, 69, 7);
-        let _policy = test_dial_policy::ban(&[banned]);
-        assert!(secure_friend_dial_refused(addr("81.2.69.8"), &filter).is_none());
-        assert!(secure_friend_dial_refused(addr("192.168.1.20"), &filter).is_none(), "a friend on the LAN");
+    fn a_miss_counts_only_once_catalog_and_library_are_loaded() {
+        assert!(misses_are_final_when(true, false));
+        assert!(!misses_are_final_when(true, true));
+        assert!(!misses_are_final_when(false, false));
+    }
 
-        let refused = secure_friend_dial_refused(addr("81.2.69.7"), &filter).expect("banned");
-        assert!(peer_not_reached(&Err(refused)));
+    /// A dial that serves a peer follows the listener's rule. Held to the
+    /// filter whatever the listener did, a friend at a filtered address lost
+    /// the queue place a stranger there would have kept.
+    #[test]
+    fn a_serve_dial_follows_the_rule_the_peer_was_let_in_by() {
+        use crate::network::kad::ip_filter::IpFilter;
+        let at = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let banned: SharedBannedIps =
+            Arc::new(std::sync::RwLock::new([std::net::Ipv4Addr::new(81, 2, 69, 7)].into()));
+        let listed = IpFilter::new(true, false).create_shared_snapshot();
+        {
+            let mut snap = listed.write().unwrap();
+            let ip = u32::from(std::net::Ipv4Addr::new(81, 2, 69, 8));
+            snap.ranges = vec![(ip, ip)];
+            snap.range_hits = vec![std::sync::atomic::AtomicU64::new(0)];
+            snap.ranges_ready = true;
+        }
+        let loading = IpFilter::new(true, false).create_shared_snapshot();
 
-        let loading = crate::network::kad::ip_filter::IpFilter::new(true, true).create_shared_snapshot();
-        let refused = secure_friend_dial_refused(addr("81.2.69.7"), &loading).expect("still refused");
-        assert!(!peer_not_reached(&Err(refused)), "the waiter keeps its place");
+        assert_eq!(serve_dial_refusal(at("81.2.69.8"), false, &listed, &banned), None, "let in as it was");
+        assert!(matches!(
+            serve_dial_refusal(at("81.2.69.8"), true, &listed, &banned),
+            Some(ServeDialRefusal::Address(_))
+        ));
+        assert_eq!(serve_dial_refusal(at("81.2.69.9"), true, &listed, &banned), None);
+        for filter_incoming in [false, true] {
+            for ip in ["81.2.69.7", "::ffff:81.2.69.7"] {
+                assert!(matches!(
+                    serve_dial_refusal(at(ip), filter_incoming, &loading, &banned),
+                    Some(ServeDialRefusal::Address(_))
+                ));
+            }
+        }
+        // A list still being read costs nobody their place.
+        assert_eq!(serve_dial_refusal(at("81.2.69.9"), false, &loading, &banned), None);
+        assert!(matches!(
+            serve_dial_refusal(at("81.2.69.9"), true, &loading, &banned),
+            Some(ServeDialRefusal::NotNow(_))
+        ));
     }
 
     /// A connect that fails on our side, with no network or nothing to dial

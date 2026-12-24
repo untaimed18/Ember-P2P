@@ -476,6 +476,25 @@ fn search_requester(state: &NetworkState, addr: SocketAddr, valid_receiver_key: 
     }
 }
 
+/// `results` in the order to send them, `pick` being any number.
+///
+/// They are stored oldest first, so an answer held to a few datagrams was the
+/// same oldest few every time, and a newer source of a popular file was never
+/// named to anybody who could not prove their address. Starting anywhere, one
+/// searcher asking again, or asking the next node, is told of others.
+fn search_answer_order(
+    results: &[kad::messages::SearchResultEntry],
+    requester: SearchRequester,
+    pick: usize,
+) -> impl Iterator<Item = &kad::messages::SearchResultEntry> {
+    let start = match requester {
+        SearchRequester::Unproven => pick % results.len().max(1),
+        SearchRequester::VerifiedContact | SearchRequester::Keyed => 0,
+    };
+    let (before, from) = results.split_at(start);
+    from.iter().chain(before)
+}
+
 /// Answer a search request with `results`, as many datagrams of them as the
 /// requester's evidence of its address and the reply budgets allow.
 ///
@@ -504,7 +523,7 @@ pub(super) async fn send_kad_search_results(
     let mut batch: Vec<kad::messages::SearchResultEntry> = Vec::new();
     let mut batch_est_size: usize = HEADER_OVERHEAD;
 
-    for entry in results {
+    for entry in search_answer_order(results, requester, rand::random::<usize>()) {
         // Sized exactly: a batch over the fragment ceiling that does not
         // compress under it fails `encode_packet` and is lost whole, so an
         // underpriced entry (a stored blob tag, a long tag name) would let one
@@ -1148,6 +1167,28 @@ pub(super) async fn write_ed2k_packet_simple(
     writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod search_answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_capped_answer_can_start_at_any_result_and_leaves_none_out() {
+        let results: Vec<_> = (1..=5u8)
+            .map(|n| kad::messages::SearchResultEntry { id: KadId([n; 16]), tags: Vec::new() })
+            .collect();
+        let order = |requester, pick| -> Vec<u8> {
+            search_answer_order(&results, requester, pick).map(|entry| entry.id.0[0]).collect()
+        };
+        assert_eq!(order(SearchRequester::Unproven, 0), [1, 2, 3, 4, 5]);
+        assert_eq!(order(SearchRequester::Unproven, 3), [4, 5, 1, 2, 3]);
+        assert_eq!(order(SearchRequester::Unproven, 9), [5, 1, 2, 3, 4]);
+        // Told everything, and pages of it, so in the stored order.
+        assert_eq!(order(SearchRequester::VerifiedContact, 3), [1, 2, 3, 4, 5]);
+        assert_eq!(order(SearchRequester::Keyed, 3), [1, 2, 3, 4, 5]);
+        assert_eq!(search_answer_order(&[], SearchRequester::Unproven, 7).count(), 0);
+    }
 }
 
 #[cfg(test)]

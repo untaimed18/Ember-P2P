@@ -1899,17 +1899,25 @@ pub(in crate::network) async fn on_upload_event(
         )
         .await;
 
-        // An address the IP filter or a ban keeps us from dialling. Said
-        // now, so the friend gives the source up to its next attempt
-        // rather than wait for a dial that never comes, and without
-        // starting the cooldown another method would run into.
+        // An address `connect_and_serve` would not dial. Said now, so the
+        // friend gives the source up to its next attempt rather than wait
+        // for a dial that never comes, and without starting the cooldown
+        // another method would run into.
         if status == ed2k::messages::XFER_STATUS_ACCEPTED
             && request.method == ed2k::messages::EmberXferMethod::ConnectBack
         {
             let dial_addr = SocketAddr::new(xfer_peer_addr.ip(), request.tcp_port);
-            if let Some(reason) = ed2k::friend_connect::friend_dial_refusal(dial_addr) {
-                debug!("Not connecting back to a friend at {dial_addr}: {reason}");
-                status = ed2k::messages::XFER_STATUS_DECLINED_METHOD;
+            if let Some(refusal) = upload_server::serve_dial_refusal(
+                dial_addr.ip(),
+                settings.filter_incoming_connections,
+                &state.shared_ip_filter,
+                shared_banned_ips,
+            ) {
+                debug!("Not connecting back to a friend at {dial_addr}: {refusal:?}");
+                status = match refusal {
+                    upload_server::ServeDialRefusal::Address(_) => ed2k::messages::XFER_STATUS_DECLINED_METHOD,
+                    upload_server::ServeDialRefusal::NotNow(_) => ed2k::messages::XFER_STATUS_DECLINED_RATE_LIMITED,
+                };
                 state.friend_xfer_inbound_last.remove(&xfer_eh);
             }
         }
