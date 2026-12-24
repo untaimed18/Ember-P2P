@@ -2491,6 +2491,12 @@
     });
   }
 
+  /** To the line the reader just sent, wherever a jump was still taking them. */
+  function scrollToOwnLine() {
+    endLanding();
+    scrollToBottom();
+  }
+
   /** The current `land`; moving it on ends that one. */
   let landing = 0;
   /** While the rows are still growing. The unread divider can cross the view
@@ -2518,11 +2524,14 @@
    */
   function land(target: (box: HTMLElement) => number | null) {
     const run = ++landing;
-    const until = performance.now() + LANDING_MS;
+    // Counted from the first frame: drawing hundreds of rows can take a slow
+    // computer longer than the landing is allowed.
+    let until = 0;
     let still = 0;
     settling = true;
     const step = () => {
       if (run !== landing) return;
+      until ||= performance.now() + LANDING_MS;
       const box = messagesContainerEl;
       const to = box ? target(box) : null;
       if (!box || to === null || performance.now() >= until) {
@@ -2565,9 +2574,11 @@
   }
 
   function landAtBottom() {
-    // Not over a jump to a message, which a search hit can ask for on opening.
-    land((box) => (focusing || focusedId !== null ? null : box.scrollHeight));
+    land((box) => box.scrollHeight);
   }
+
+  /** The way to the unread divider has begun, but not yet the scroll to it. */
+  let heading = false;
 
   /** The scroll position with what `selector` finds in the middle of the
    *  transcript, or from its top when it is taller than the pane. */
@@ -2589,6 +2600,7 @@
   function centerOn(selector: string) {
     endLanding();
     requestAnimationFrame(() => {
+      heading = false;
       const box = messagesContainerEl;
       const el = box?.querySelector<HTMLElement>(selector);
       if (!box || !el) return;
@@ -2668,12 +2680,14 @@
 
   async function jumpToFirstUnread() {
     endLanding();
+    heading = true;
     if (unreadMarkerId !== null) {
       ensureMessageMounted(unreadMarkerId);
       await tick();
     }
     const divider = messagesContainerEl?.querySelector<HTMLElement>('.conv-unread-divider');
     if (!divider) {
+      heading = false;
       unreadDividerAbove = false;
       return;
     }
@@ -2840,7 +2854,10 @@
     scrolledAway = !pinned;
     if (pinned) {
       missedWhileAway = false;
-      if (mountedTailCount > RENDER_WINDOW_INITIAL + 40) {
+      // Not with a jump under way: still at the bottom, it would drop the very
+      // line just drawn to be jumped to.
+      const jumping = settling || heading || focusing || focusedId !== null;
+      if (!jumping && mountedTailCount > RENDER_WINDOW_INITIAL + 40) {
         mountedTailCount = RENDER_WINDOW_INITIAL;
       }
     } else if (
@@ -2930,6 +2947,7 @@
   let unreadAhead = $derived(unreadMarkerId !== null && !unreadDividerSeen && !unreadDividerAbove);
 
   function jumpToLatest() {
+    endLanding();
     // To the first of them rather than past them. Once the divider has been on
     // screen the next press goes the rest of the way.
     const box = messagesContainerEl;
@@ -3023,7 +3041,7 @@
       // attachment list when their chat is next opened.
       if (sentOne && friendHash === friend) {
         upsertAttachment(sentOne);
-        scrollToBottom();
+        scrollToOwnLine();
       }
     } catch (e) {
       toastError(translateError(e));
@@ -3189,7 +3207,7 @@
         next[existing] = { ...next[existing], delivery: 'delivered', expires_at: earlyExpiresAt };
         messages = next;
       }
-      scrollToBottom();
+      scrollToOwnLine();
     }
   }
 
@@ -3387,7 +3405,7 @@
           }
           if (reply && replyTarget?.msgId === reply.msgId) replyTarget = null;
           if (inputText === raw) inputText = '';
-          scrollToBottom();
+          scrollToOwnLine();
           if (waitSecs > 0) {
             nextSendAt = Date.now() + waitSecs * 1000;
             slowModeNow = Date.now();
@@ -3593,10 +3611,10 @@
     if (refocus && back?.isConnected) back.focus();
   }
 
-  /** Close first, then act: an action that opens a dialog or the editor must
-   *  not have the menu's focus return land on top of it. */
+  /** Close and give focus back first, then act: a reply, the editor or a dialog
+   *  takes it from there, and a dialog returns it to where it found it. */
   function fromMessageMenu(action: () => void) {
-    closeMessageMenu();
+    closeMessageMenu(true);
     action();
   }
 
