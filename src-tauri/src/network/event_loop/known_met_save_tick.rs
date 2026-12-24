@@ -6,7 +6,7 @@
 //! wait together for the next save.
 
 use super::*;
-use crate::storage::known_files::{KnownFileRecord, UnsettledLifts};
+use crate::storage::known_files::{KnownFileRecord, UnsettledLifts, NOT_WRITTEN};
 use crate::storage::share_intent::{self, ExplicitMark, RecordedWrite, UnshareOrigin};
 
 type FileHash = [u8; 16];
@@ -138,8 +138,10 @@ impl CommitReply {
 
     /// `written` is false for a save known.met declined (it is not loaded
     /// yet, or unreadable past a prefix): the change holds in memory, and the
-    /// friends-only caller keeps its pending intents for every hash. Returns
-    /// whether the caller was still there to hear it.
+    /// friends-only caller keeps its pending intents for every hash. What
+    /// would be lost is reported as failed instead
+    /// ([`CatalogCommit::lost_if_unsaved`]). Returns whether the caller was
+    /// still there to hear it.
     fn saved(self, written: bool, kind: &CommitKind) -> bool {
         match self {
             Self::Priority(tx) => tx.send(Ok(())).is_ok(),
@@ -183,6 +185,32 @@ impl CatalogCommit {
         match &self.kind {
             CommitKind::Scope(commit) if commit.scope == scope => commit.changes.get(hash),
             _ => None,
+        }
+    }
+
+    /// Whether the next start would undo this if known.met is not written: a
+    /// priority is kept nowhere else, and a record that still says unshared or
+    /// friends-only puts that back over the share intent. A restriction stands
+    /// in the share intent.
+    fn lost_if_unsaved(&self) -> bool {
+        match &self.kind {
+            CommitKind::Priority { .. } => true,
+            CommitKind::Scope(commit) => {
+                commit.changes.iter().any(|(hash, change)| commit.lifts(hash, change))
+            }
+        }
+    }
+
+    /// The files this restricts.
+    fn restrictions(&self) -> HashSet<(ShareScope, FileHash)> {
+        match &self.kind {
+            CommitKind::Priority { .. } => HashSet::new(),
+            CommitKind::Scope(commit) => commit
+                .changes
+                .iter()
+                .filter(|(_, change)| change.restrict)
+                .map(|(hash, _)| (commit.scope, *hash))
+                .collect(),
         }
     }
 
@@ -329,7 +357,14 @@ pub(in crate::network) struct CatalogCommits {
     /// next reconcile that sees it corrects.
     standing_unshares: HashMap<FileHash, std::time::Instant>,
     reconcile_due: bool,
+    /// Since when commands have waited for known.met to be loaded.
+    waiting_for_catalog: Option<std::time::Instant>,
 }
+
+/// How long commands wait at startup for known.met to be loaded, before which
+/// no save can take them. Half of what their callers wait for an answer
+/// (`CMD_REPLY_TIMEOUT`), which leaves time for the save.
+const CATALOG_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a [`CatalogCommits::standing_unshares`] entry waits for its rows
 /// to be put back, which the caller does as soon as it has given up.
@@ -338,6 +373,21 @@ const STANDING_UNSHARE_WAIT: std::time::Duration = std::time::Duration::from_sec
 impl CatalogCommits {
     pub(in crate::network) fn has_queued(&self) -> bool {
         !self.queued.is_empty()
+    }
+
+    /// Whether the waiting commands should wait on for `known_path` to be
+    /// loaded, rather than have their save declined.
+    fn await_catalog(&mut self, known_files: &KnownFileList, known_path: &std::path::Path) -> bool {
+        if self.queued.is_empty()
+            || known_files.was_read_in_full()
+            || matches!(known_path.try_exists(), Ok(false))
+        {
+            return false;
+        }
+        self.waiting_for_catalog
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            < CATALOG_LOAD_WAIT
     }
 
     /// Whether what is published has to be reconciled after a change that did
@@ -523,7 +573,7 @@ impl CatalogCommits {
         self.publish_unsettled(known_files);
         SavePlan {
             lifts: self.landing_lifts(),
-            restores: self.restores(|change| change.revoked),
+            restores: self.restores(|_, _, change| change.revoked),
         }
     }
 
@@ -545,7 +595,40 @@ impl CatalogCommits {
 
     /// The save landed (or was declined, `!written`). `restricted` are the
     /// lifts the share intent restricts again ([`restricted_by_intent`]).
+    /// A declined save fails the commands it would lose
+    /// ([`CatalogCommit::lost_if_unsaved`]), whose intents
+    /// [`Self::declined_restores`] puts back.
     pub(in crate::network) fn settle_saved(
+        &mut self,
+        known_files: &mut KnownFileList,
+        written: bool,
+        restricted: &HashSet<(ShareScope, FileHash)>,
+    ) {
+        if written {
+            self.settle_standing(known_files, true, restricted);
+            return;
+        }
+        // One at a time, with those after it waiting as later commands do.
+        let declined = self.in_flight.len();
+        let mut all = std::mem::take(&mut self.in_flight);
+        all.append(&mut self.queued);
+        self.queued = all;
+        for _ in 0..declined {
+            let commit = self.queued.remove(0);
+            let lost = commit.lost_if_unsaved();
+            // A restriction in it stands, as the share intent has it.
+            let kept = commit.restrictions();
+            self.in_flight.push(commit);
+            if lost {
+                self.settle_failed(known_files, &kept, NOT_WRITTEN);
+            } else {
+                self.settle_standing(known_files, false, restricted);
+            }
+        }
+    }
+
+    /// [`Self::settle_saved`] for commands whose change stands.
+    fn settle_standing(
         &mut self,
         known_files: &mut KnownFileList,
         written: bool,
@@ -635,19 +718,28 @@ impl CatalogCommits {
 
     /// The share-intent entries to undo once the save in flight has failed.
     fn intent_restores(&self) -> Vec<IntentRestore> {
-        self.restores(|change| !change.revoked && !(change.restrict && change.conflicted))
+        self.restores(|_, _, change| !change.revoked && !(change.restrict && change.conflicted))
+    }
+
+    /// The share-intent entries to undo once the save in flight was declined:
+    /// those of the lifts it fails.
+    fn declined_restores(&self) -> Vec<IntentRestore> {
+        self.restores(|commit, hash, change| commit.lifts(hash, change))
     }
 
     /// What the intents of the `chosen` changes in flight go back to, where no
     /// later command has touched them.
-    fn restores(&self, chosen: impl Fn(&ScopeChange) -> bool) -> Vec<IntentRestore> {
+    fn restores(
+        &self,
+        chosen: impl Fn(&ScopeCommit, &FileHash, &ScopeChange) -> bool,
+    ) -> Vec<IntentRestore> {
         let mut restores = Vec::new();
         for (at, commit) in self.in_flight.iter().enumerate() {
             let CommitKind::Scope(commit) = &commit.kind else {
                 continue;
             };
             let undone = commit.changes.iter().filter(|&(hash, change)| {
-                chosen(change)
+                chosen(commit, hash, change)
                     && !self.in_flight[at + 1..]
                         .iter()
                         .chain(&self.queued)
@@ -803,7 +895,11 @@ pub(in crate::network) async fn finish_known_met_save(
                 known_files.mark_saved_if_generation(result.generation);
             } else {
                 known_files.mark_save_failed();
-                warn!("known.met save was declined, or its companion known_paths.dat was not durable; will retry");
+                warn!("known.met save was declined; will retry");
+                let restores = commits.declined_restores();
+                if !restores.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || restore_intents(restores)).await;
+                }
             }
             let lifts = commits.landing_lifts();
             let restricted = if lifts.is_empty() {
@@ -884,6 +980,11 @@ pub(in crate::network) fn start_known_met_save(
     if *known_met_save_in_flight {
         return;
     }
+    // Declined now, a command would be answered as failed that the same save
+    // a moment later takes. The loop asks again on every pass.
+    if state.catalog_commits.await_catalog(known_files, &state.data_dir.join("known.met")) {
+        return;
+    }
     if !state.catalog_commits.has_queued()
         && (!known_files.is_dirty()
             || !(known_files.is_authoritative() || !state.data_dir.join("known.met").exists()))
@@ -907,14 +1008,21 @@ pub(in crate::network) fn start_known_met_save(
     *known_met_save_in_flight = true;
     *known_met_save_started_at = Some(tokio::time::Instant::now());
     tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || {
+        // Whether known.met was written, and whether its companion
+        // known_paths.dat was too.
+        let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
             let _ownership = ownership;
             plan.prepare(&mut snapshot);
-            snapshot.save(&known_path).map(|_| !snapshot.is_dirty())
+            let written = snapshot.save_reporting(&known_path)?;
+            Ok((written, !snapshot.is_dirty()))
         })
         .await
         .map_err(|e| anyhow::anyhow!("known.met save task failed: {e}"))
         .and_then(|r| r);
+        // The commands are saved once known.met is. The catalog stays dirty
+        // until both are: no generation it reaches is this one.
+        let generation = if matches!(saved, Ok((_, true))) { generation } else { u64::MAX };
+        let result = saved.map(|(written, _)| written);
         let _ = tx.send(KnownMetSaveResult { generation, result });
     });
 }
@@ -1277,6 +1385,101 @@ mod tests {
         commits.settle_saved(&mut known, false, &unrestricted());
         assert!(known.find_by_hash(&A).unwrap().friends_only);
         assert_eq!(rx.try_recv().unwrap(), Ok(vec![hex::encode(A)]));
+    }
+
+    /// known.met still says what it did, and the next start goes by it.
+    #[test]
+    fn a_declined_save_fails_a_priority_and_a_share() {
+        let (mut commits, mut known) = (CatalogCommits::default(), catalog());
+        known.find_by_hash_mut(&A).unwrap().is_shared = false;
+        let denied = ExplicitMark::Denied(UnshareOrigin::User);
+        let mut priority_reply = set_priority(&mut commits, &mut known, &[A], 3);
+        let mut share = set_shared(&mut commits, &mut known, A, true, denied);
+        commits.begin_save(&mut known);
+        let restores = commits.declined_restores();
+        assert!(matches!(&restores[..], [IntentRestore::Shared(marks, _)]
+            if marks[..] == [(A, denied)]));
+        commits.settle_saved(&mut known, false, &unrestricted());
+        assert!(priority_reply.try_recv().unwrap().is_err());
+        assert!(share.try_recv().unwrap().is_err());
+        assert_eq!(priority(&known, A), 1);
+        assert!(!shared(&known, A) && known.is_withheld(&A) && commits.has_failed_lifts());
+        assert!(!commits.has_queued());
+    }
+
+    /// The share intent keeps an unshare, and nothing is lost of a share of
+    /// what is shared already.
+    #[test]
+    fn a_declined_save_leaves_an_unshare_standing() {
+        let (mut commits, mut known) = (CatalogCommits::default(), catalog());
+        let mut unshare = set_shared(&mut commits, &mut known, A, false, ExplicitMark::Unset);
+        let mut again = set_shared(&mut commits, &mut known, B, true, ExplicitMark::Allowed);
+        commits.begin_save(&mut known);
+        assert!(commits.declined_restores().is_empty());
+        commits.settle_saved(&mut known, false, &unrestricted());
+        assert_eq!(unshare.try_recv().unwrap(), Ok(1));
+        assert_eq!(again.try_recv().unwrap(), Ok(1));
+        assert!(!shared(&known, A) && shared(&known, B));
+    }
+
+    /// Of an unshare and a share of one file in a declined save, the later
+    /// decides, and either way it ends unshared.
+    #[test]
+    fn a_declined_save_never_lifts_an_unshare_made_beside_a_share() {
+        let denied = ExplicitMark::Denied(UnshareOrigin::User);
+        for share_first in [true, false] {
+            let (mut commits, mut known) = (CatalogCommits::default(), catalog());
+            known.find_by_hash_mut(&A).unwrap().is_shared = !share_first;
+            let (mut share, mut unshare);
+            if share_first {
+                share = set_shared(&mut commits, &mut known, A, true, denied);
+                unshare = set_shared(&mut commits, &mut known, A, false, ExplicitMark::Allowed);
+            } else {
+                unshare = set_shared(&mut commits, &mut known, A, false, ExplicitMark::Unset);
+                share = set_shared(&mut commits, &mut known, A, true, denied);
+            }
+            commits.begin_save(&mut known);
+            assert_eq!(commits.declined_restores().is_empty(), share_first, "a later unshare is not undone");
+            commits.settle_saved(&mut known, false, &unrestricted());
+            assert!(share.try_recv().unwrap().is_err());
+            assert_eq!(unshare.try_recv().unwrap(), Ok(1));
+            assert!(!shared(&known, A), "share first: {share_first}");
+        }
+    }
+
+    /// known.met still keeps the file to friends, and the next start with it.
+    #[test]
+    fn a_declined_save_fails_a_lift_of_friends_only() {
+        let (mut commits, mut known) = (CatalogCommits::default(), catalog());
+        known.find_by_hash_mut(&A).unwrap().friends_only = true;
+        let (tx, mut rx) = oneshot::channel();
+        commits.commit_scope(
+            &mut known,
+            ShareScope::FriendsOnly,
+            &HashMap::from([(A, false)]),
+            PriorIntents::FriendsOnly(HashMap::from([(A, true)]), 0),
+            None,
+            CommitReply::FriendsOnly { tx, unrecorded: Vec::new() },
+        );
+        commits.begin_save(&mut known);
+        let restores = commits.declined_restores();
+        assert!(matches!(&restores[..], [IntentRestore::FriendsOnly(choices, _)]
+            if choices[..] == [(A, true)]));
+        commits.settle_saved(&mut known, false, &unrestricted());
+        assert!(rx.try_recv().unwrap().unwrap_err().contains("restart Ember"));
+        assert!(known.find_by_hash(&A).unwrap().friends_only && known.is_withheld(&A));
+    }
+
+    #[test]
+    fn commands_wait_for_a_catalog_that_is_still_loading() {
+        let (mut commits, mut known) = (CatalogCommits::default(), catalog());
+        let here = std::env::temp_dir();
+        assert!(!commits.await_catalog(&known, &here), "nothing waits");
+        let _reply = set_priority(&mut commits, &mut known, &[A], 2);
+        assert!(!commits.await_catalog(&known, &here.join("ember-no-such-known.met")), "a first run");
+        assert!(commits.await_catalog(&known, &here));
+        known.mark_authoritative_for_tests();
+        assert!(!commits.await_catalog(&known, &here), "loaded");
     }
 
     #[test]

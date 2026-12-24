@@ -269,6 +269,9 @@ struct FileClaimEntry {
     queued: bool,
     /// Set once the connection ended with us still on the peer's queue.
     lingers_until: Option<Instant>,
+    /// Kept once already on an answer that does not show us on the queue; see
+    /// [`renew_queued_file`].
+    kept_unconfirmed: bool,
 }
 
 impl FileClaimEntry {
@@ -387,9 +390,54 @@ pub fn claim_file(
             file: file_hash,
             queued: true,
             lingers_until: None,
+            kept_unconfirmed: false,
         },
     );
     PeerFileClaim { id }
+}
+
+/// The peer answered a UDP reask for `file_hash`, which keeps the place an
+/// ended connection left there for another [`QUEUED_FILE_LINGER`]: the answer
+/// puts our next TCP ask off by as much, and the place lapsed in between, so
+/// another download asked the peer and moved our one entry in its queue.
+///
+/// `confirmed` for a queue rank. A full queue (`OP_QUEUEFULL`) is what eMule
+/// answers when it cannot find us in it, so that keeps a place only once
+/// before a rank or a new connection has to show it is still there.
+pub fn renew_queued_file(
+    user_hash: Option<[u8; 16]>,
+    ip: Ipv4Addr,
+    ports: &[u16],
+    file_hash: &[u8; 16],
+    confirmed: bool,
+) {
+    let user_hash = known_hash(user_hash);
+    let now = Instant::now();
+    let mut claims = file_claims();
+    if other_file_at(&claims, now, user_hash, ip, ports, file_hash).is_some() {
+        return;
+    }
+    for entry in claims.entries.values_mut() {
+        if entry.lingers_until.is_none() || entry.file != *file_hash || !entry.matches(user_hash, ip, ports) {
+            continue;
+        }
+        if !confirmed && std::mem::replace(&mut entry.kept_unconfirmed, true) {
+            continue;
+        }
+        if confirmed {
+            entry.kept_unconfirmed = false;
+        }
+        entry.lingers_until = Some(now + QUEUED_FILE_LINGER);
+    }
+}
+
+/// Forgets the place an ended connection left at this peer for `file_hash`,
+/// once the peer says it does not have the file.
+pub fn release_queued_file(user_hash: Option<[u8; 16]>, ip: Ipv4Addr, ports: &[u16], file_hash: &[u8; 16]) {
+    let user_hash = known_hash(user_hash);
+    file_claims().entries.retain(|_, e| {
+        e.lingers_until.is_none() || e.file != *file_hash || !e.matches(user_hash, ip, ports)
+    });
 }
 
 /// Forgets every place held for `file_hash`, once its download is over or
@@ -1005,6 +1053,44 @@ mod tests {
         release_file_claims(&a);
         drop(closing);
         assert_eq!(queued_for_other_file(None, peer(54), &[4662], &b), None);
+    }
+
+    /// The place ran out 29 minutes after the connection, reasked over UDP
+    /// since or not, and a second download then took it.
+    #[test]
+    fn an_answered_udp_reask_keeps_the_place_and_a_missing_file_ends_it() {
+        let (a, b) = ([0xA5u8; 16], [0xB6u8; 16]);
+        let later = |secs: u64| Instant::now() + Duration::from_secs(secs);
+        let held_at = |at: Instant| other_file_at(&file_claims(), at, None, peer(55), &[4662], &b);
+        let age = || {
+            for entry in file_claims().entries.values_mut().filter(|e| e.file == a) {
+                entry.lingers_until = Some(later(120));
+            }
+        };
+        drop(claim_file(None, peer(55), &[4662], a));
+        age();
+        assert_eq!(held_at(later(600)), None);
+        renew_queued_file(None, peer(55), &[4662], &b, true);
+        renew_queued_file(None, peer(56), &[4662], &a, true);
+        assert_eq!(held_at(later(600)), None, "another file's answer, or another peer's");
+
+        renew_queued_file(None, peer(55), &[4662], &a, true);
+        assert_eq!(held_at(later(600)), Some(a));
+
+        // A full queue does not show us on it: good for one interval only.
+        age();
+        renew_queued_file(None, peer(55), &[4662], &a, false);
+        assert_eq!(held_at(later(600)), Some(a));
+        age();
+        renew_queued_file(None, peer(55), &[4662], &a, false);
+        assert_eq!(held_at(later(600)), None);
+        renew_queued_file(None, peer(55), &[4662], &a, true);
+        assert_eq!(held_at(later(600)), Some(a));
+
+        release_queued_file(None, peer(55), &[4662], &a);
+        assert_eq!(held_at(Instant::now()), None);
+        renew_queued_file(None, peer(55), &[4662], &a, true);
+        assert_eq!(held_at(Instant::now()), None, "nothing left to renew");
     }
 
     #[test]

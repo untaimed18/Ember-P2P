@@ -7952,6 +7952,13 @@ pub async fn batch_share(
 /// over its friends-only intents.
 static FRIENDS_SCOPE_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether a friends-only restriction just lifted may still be in known.met:
+/// the network had no record of the `unrecorded` hashes, in a session whose
+/// startup could not read the file.
+fn lift_may_not_last(unrecorded: &[String], unread_at_startup: bool) -> bool {
+    unread_at_startup && !unrecorded.is_empty()
+}
+
 /// Restrict a batch of files to mutual friends, or return them to the open
 /// network. Returns the count of files actually flipped.
 ///
@@ -8038,12 +8045,30 @@ pub async fn set_files_friends_only(
                 warn!("Could not drop {} friends-only intents known.met now holds: {e}", saved.len());
             }
         } else {
-            if let Err(e) =
-                persist_friends_only_states(&state.network_tx, &mutation.hashes, false).await
-            {
+            let unrecorded =
+                match persist_friends_only_states(&state.network_tx, &mutation.hashes, false).await {
+                    Ok(unrecorded) => unrecorded,
+                    Err(e) => {
+                        rollback_index_mutation(&state, undo).await;
+                        settle_failed_share_change(&state.network_tx, &mutation.hashes, true).await;
+                        return Err(e);
+                    }
+                };
+            // No record means nothing restricts the file there, unless the
+            // file was never read: it may, and the next start goes by it.
+            if lift_may_not_last(&unrecorded, crate::storage::known_files::unread_at_startup()) {
                 rollback_index_mutation(&state, undo).await;
+                if let Err(undo_error) =
+                    persist_friends_only_states(&state.network_tx, &mutation.hashes, true).await
+                {
+                    warn!("Could not restore the friends-only restriction: {undo_error}");
+                }
                 settle_failed_share_change(&state.network_tx, &mutation.hashes, true).await;
-                return Err(e);
+                return Err(coded_ctx(
+                    "sharing_persist_scope_failed",
+                    "Failed to persist file share scope",
+                    crate::storage::known_files::NOT_WRITTEN,
+                ));
             }
             let mut lift = mutation.pending_paths.clone();
             lift.extend(mutation.hashed_paths.iter().cloned());
@@ -11484,6 +11509,16 @@ mod tests {
 
     /// Restricting a file that is still hashing is held by settings until the
     /// hash lands, so a restart in between brings it back restricted.
+    /// A file hashed moments ago has no record either, and is lifted; only an
+    /// unread known.met may hold a restriction the network does not know of.
+    #[test]
+    fn a_lift_without_a_record_fails_only_when_known_met_was_not_read() {
+        let unrecorded = ["ab".repeat(16)];
+        assert!(lift_may_not_last(&unrecorded, true));
+        assert!(!lift_may_not_last(&unrecorded, false));
+        assert!(!lift_may_not_last(&[], true));
+    }
+
     #[test]
     fn a_pending_friends_only_intent_restricts_the_rediscovered_file() {
         let path = "C:/L/hashing.bin";

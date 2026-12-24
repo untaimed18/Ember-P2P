@@ -2096,6 +2096,14 @@ fn queue_ip_cap_reached(queue: &[QueueEntry], identity: &QueueIdentity, ip: IpAd
     same >= cap
 }
 
+/// [`queue_ip_cap_reached`] for a waiting row a session would take over: only
+/// one that comes from another address adds to this one. Whoever it belongs to:
+/// rows of proven identities, queued a few at a time at one address and moved
+/// to a second, would otherwise pile up there without end.
+fn row_move_over_ip_cap(queue: &[QueueEntry], row: &QueueEntry, ip: IpAddr) -> bool {
+    row.last_ip != Some(ip) && queue_ip_cap_reached(queue, &row.identity, ip)
+}
+
 /// Maximum number of peers waiting in the upload queue — eMule's
 /// `thePrefs.GetQueueSize()`, whose default is `QueueSizePref` 50 × 100
 /// (`Preferences.cpp:2173-2174`).
@@ -2555,6 +2563,47 @@ fn session_may_inherit_seniority(
         || proven_key_matches_row(entry, proven_ember_pubkey)
 }
 
+/// Whether this session proved the SecIdent key a session holding the row
+/// proved. Either is `None` without a verified signature.
+fn secident_key_matches_row(entry: &QueueEntry, session_key: Option<[u8; 32]>) -> bool {
+    matches!((session_key, entry.secident_key), (Some(session), Some(row)) if session == row)
+}
+
+fn secident_fingerprint(key: &[u8]) -> [u8; 32] {
+    *blake3::hash(key).as_bytes()
+}
+
+/// The key to label a row with that this session takes: the one it proved, or
+/// the one its user hash is verified with at this address, where nobody is
+/// challenged again. The second is no proof of the session's own: it only says
+/// whose wait the row is, and must never be taken for the session's key.
+fn row_secident_label(
+    cm: &CreditManager,
+    user_hash: &[u8; 16],
+    peer_addr: SocketAddr,
+    session_key: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    session_key.or_else(|| {
+        cm.proven_key_pinned_at(user_hash, CreditManager::ident_ip_of(peer_addr))
+            .map(secident_fingerprint)
+    })
+}
+
+/// Note the SecIdent key a session proved on the row it holds.
+fn note_row_secident_key(
+    queue: &mut [QueueEntry],
+    identity: &QueueIdentity,
+    peer_addr: SocketAddr,
+    session_key: Option<[u8; 32]>,
+) {
+    let row = queue
+        .iter_mut()
+        .find(|e| e.identity == *identity && e.current_addr == Some(peer_addr));
+    if let (Some(row), Some(_)) = (row, session_key) {
+        row.secident_key = session_key;
+    }
+}
+
 /// After this identity has been granted a slot, keep its waiting-list row
 /// only when a *different IP* still owns the bind (hash collision / spoof).
 /// Same IP with a mismatched advertised port is a NAT rebind of the peer
@@ -2690,6 +2739,41 @@ fn local_connect_failure(e: &std::io::Error) -> bool {
 /// See `misses_are_final`.
 fn misses_are_final_when(catalog_ready: bool, library_loading: bool) -> bool {
     catalog_ready && !library_loading
+}
+
+/// Whether a file request is held for the Library to load. Not for a catalog
+/// startup could not read: no miss is final then, but not for want of time, and
+/// every peer would sit the wait out for nothing all session.
+fn may_wait_for_library(slot_active: bool, waited: bool, misses_final: bool, catalog_unread: bool) -> bool {
+    !slot_active && !waited && !misses_final && !catalog_unread
+}
+
+/// How long a file request waits for a startup that is still loading the
+/// Library. Short of the 20 s an Ember downloader and the 40 s an eMule one
+/// wait for the answer.
+const LIBRARY_LOADING_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// `resolve`, tried again for up to `wait` while a miss is not final. The
+/// flag says whether a miss that comes back is.
+async fn resolve_while_loading<T, F>(
+    final_now: impl Fn() -> bool,
+    mut resolve: impl FnMut() -> F,
+    wait: std::time::Duration,
+) -> (Option<T>, bool)
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        // Read before looking: a load that ends in between would make a miss
+        // final that was looked up in half a Library.
+        let is_final = final_now();
+        let found = resolve().await;
+        if found.is_some() || is_final || tokio::time::Instant::now() >= deadline {
+            return (found, is_final);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 /// Why an address may not be dialled to serve the peer there.
@@ -3141,6 +3225,12 @@ pub(crate) struct QueueEntry {
     /// The Ember feature bits the session that last bound this row advertised,
     /// kept for the push-grant dial, which runs once that session is gone.
     pub(crate) ember_features: u32,
+    /// Fingerprint of the SecIdent key a session holding this row proved, which
+    /// lets its holder take the wait to another address, as eMule's
+    /// `GetSecureWaitStartTime` does for an identified client. The key rather
+    /// than the fact: a user hash nobody has proved yet goes to the first key
+    /// presented for it, which must not collect the wait of whoever queued.
+    pub(crate) secident_key: Option<[u8; 32]>,
 }
 
 impl QueueEntry {
@@ -3262,6 +3352,7 @@ fn queue_entry_from_hello(
         client_software: client_software_from_caps(hello_caps),
         credit_ip,
         ember_features: hello_caps.ember_features,
+        secident_key: None,
     }
 }
 
@@ -5785,8 +5876,9 @@ pub(crate) async fn purge_queue_rows_for_banned_hash(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UdpReasker {
     /// Its row, at this 1-based rank. `user_hash` is the row's, when it has
-    /// one, for keying an obfuscated reply.
-    Queued { rank: u16, user_hash: Option<[u8; 16]> },
+    /// one, for keying an obfuscated reply, and `wants_crypt` whether its
+    /// Hello offered the crypt layer (`ShouldReceiveCryptUDPPackets`).
+    Queued { rank: u16, user_hash: Option<[u8; 16]>, wants_crypt: bool },
     /// A row whose user hash is banned. It has been dropped, and the peer gets
     /// no answer at all.
     Banned,
@@ -5878,6 +5970,7 @@ async fn udp_queue_rank_with_bans(
     UdpReasker::Queued {
         rank,
         user_hash: (target.user_hash != [0u8; 16]).then_some(target.user_hash),
+        wants_crypt: target.crypt_options & 0x01 != 0,
     }
 }
 
@@ -6931,6 +7024,7 @@ impl UploadHandler {
         current_file_hash: Option<[u8; 16]>,
         queue_join_time: std::time::Instant,
         credit_peer_ip: u32,
+        secident_key: Option<[u8; 32]>,
     ) -> bool {
         // Same PoP gate as the initial queue-insertion
         // site: re-admitting after session-expire
@@ -6951,15 +7045,10 @@ impl UploadHandler {
         let mut queue = self.upload_queue.lock().await;
         // As at the insertion site: moving a row here from another address
         // counts as adding one to this address.
-        let moves_row_here = queue.iter().any(|e| {
-            e.identity == *queue_identity
-                && !session_may_inherit_seniority(
-                    e,
-                    peer_addr,
-                    proven_session_ember_pubkey(secure_v2_authenticated, hello_caps),
-                )
-        });
-        if moves_row_here && queue_ip_cap_reached(&queue, queue_identity, peer_addr.ip()) {
+        if queue
+            .iter()
+            .any(|e| e.identity == *queue_identity && row_move_over_ip_cap(&queue, e, peer_addr.ip()))
+        {
             return false;
         }
         if let Some(entry) = queue.iter_mut().find(|e| e.identity == *queue_identity) {
@@ -6980,13 +7069,15 @@ impl UploadHandler {
                 peer_addr,
                 hello_caps.tcp_port,
                 proven_session_ember_pubkey(secure_v2_authenticated, hello_caps),
-            ) {
+            ) && !secident_key_matches_row(entry, secident_key)
+            {
                 return false;
             }
             let same_session = bound_addr == Some(peer_addr);
             if !same_session {
                 entry.is_friend_slot = false;
                 entry.ember_verified = false;
+                entry.secident_key = row_secident_label(&cm, &peer_user_hash, peer_addr, secident_key);
             }
             // Earned by a wait that is over, whoever's it was: `join_time`
             // restarts below.
@@ -7118,6 +7209,39 @@ impl UploadHandler {
             friends_only_snapshot_ready(&self.friends_only_hashes),
             crate::commands::sharing::startup_library_loading(),
         )
+    }
+
+    /// [`Self::resolve_upload_file`] for a peer's file request, and whether a
+    /// miss may be answered with `OP_FILEREQANSNOFIL`.
+    ///
+    /// Not while the Library is loading: eMule gives a source that says so up
+    /// for the file for 45 minutes (`CPartFile::m_DeadSourceList`), and Ember
+    /// for the rest of its run. One that says nothing, or hangs up, it leaves
+    /// alone for 15 (`CUpDownClient::Disconnected`, from `DS_CONNECTED`), so
+    /// nothing is said; and since that still costs the peer a wait, the request
+    /// is held first for as long as it waits for an answer. Once a session,
+    /// and never for one we are sending to, whose slot would stall with it.
+    async fn resolve_requested_file(
+        &self,
+        file_hash: &[u8; 16],
+        peer: PeerFileAccess,
+        slot_active: bool,
+        waited: &mut bool,
+    ) -> (Option<ResolvedUploadFile>, bool) {
+        let may_wait = may_wait_for_library(
+            slot_active,
+            *waited,
+            self.misses_are_final(),
+            crate::storage::known_files::unread_at_startup(),
+        );
+        *waited |= may_wait;
+        let wait = if may_wait { LIBRARY_LOADING_WAIT } else { std::time::Duration::ZERO };
+        resolve_while_loading(
+            || self.misses_are_final(),
+            move || self.resolve_upload_file(file_hash, peer),
+            wait,
+        )
+        .await
     }
 
     /// Charge a file request we could not serve — answered with
@@ -10167,6 +10291,10 @@ impl UploadHandler {
         // `CreditManager::note_session_bound_ember`).
         let mut session_bound_ember: Option<[u8; 16]> = None;
         let mut secident_verified_here = false;
+        // Fingerprint of the SecIdent key this session proved it holds; see
+        // `QueueEntry::secident_key`.
+        let mut session_secident_key: Option<[u8; 32]> = None;
+        let mut waited_for_library = false;
         // Our key-link challenge to this peer, the ones we answer, and a
         // proof waiting for its user hash's first proven SecIdent key
         // (`super::key_link`). A verified proof ties the user hash to the
@@ -11805,6 +11933,14 @@ impl UploadHandler {
                             }
                             cm.proven_public_key(&peer_user_hash).map(<[u8]>::to_vec)
                         };
+                        session_secident_key =
+                            proven_key.as_deref().map(secident_fingerprint);
+                        note_row_secident_key(
+                            &mut self.upload_queue.lock().await,
+                            &queue_identity,
+                            peer_addr,
+                            session_secident_key,
+                        );
                         // A key-link proof that came before this user hash
                         // had a proven key is checked against it now.
                         if let Some(signer) = proven_key.and_then(|key| {
@@ -11882,7 +12018,15 @@ impl UploadHandler {
                         }
                         current_file_hash = Some(hash);
 
-                        if let Some(file) = self.resolve_upload_file(&hash, PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }).await {
+                        let (found, miss_is_final) = self
+                            .resolve_requested_file(
+                                &hash,
+                                PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated },
+                                slot_guard.is_active(),
+                                &mut waited_for_library,
+                            )
+                            .await;
+                        if let Some(file) = found {
                             // Adopt the peer-named hash into its queue row only
                             // after confirming we will actually serve that file
                             // to this peer — eMule likewise sets `reqfile` only
@@ -11984,6 +12128,10 @@ impl UploadHandler {
                                 .await;
 
                             total_size = file.size;
+                        } else if !miss_is_final {
+                            debug!("Not answering {peer_addr} for {}: the Library is still loading", hex::encode(hash));
+                            current_file_hash = None;
+                            total_size = 0;
                         } else {
                             write_packet_async(
                                 &mut writer,
@@ -12018,7 +12166,15 @@ impl UploadHandler {
                         current_file_hash = requested;
                     }
                     if let Some(hash) = requested {
-                        if let Some(file) = self.resolve_upload_file(&hash, PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }).await {
+                        let (found, miss_is_final) = self
+                            .resolve_requested_file(
+                                &hash,
+                                PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated },
+                                slot_guard.is_active(),
+                                &mut waited_for_library,
+                            )
+                            .await;
+                        if let Some(file) = found {
                             // eMule ProcessExtendedInfo: bytes after the 16-byte
                             // hash carry the downloader's advertised part status
                             // (ExtendedRequests v1+ — partcount u16 + bitmap).
@@ -12048,6 +12204,12 @@ impl UploadHandler {
                                 &resp,
                             )
                             .await?;
+                        } else if !miss_is_final {
+                            debug!("Not answering {peer_addr} for {}: the Library is still loading", hex::encode(hash));
+                            if !slot_guard.is_active() {
+                                current_file_hash = None;
+                                total_size = 0;
+                            }
                         } else {
                             write_packet_async(
                                 &mut writer,
@@ -12236,7 +12398,8 @@ impl UploadHandler {
                                     peer_addr,
                                     hello_caps.tcp_port,
                                     proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                                ) {
+                                ) || secident_key_matches_row(&queue[pos], session_secident_key)
+                                {
                                     removed_queue_entry = Some(queue.remove(pos));
                                     true
                                 } else {
@@ -12249,11 +12412,11 @@ impl UploadHandler {
                             true
                         } else if own_row.is_some_and(|pos| {
                             queue[pos].add_next_connect
-                                && session_may_inherit_seniority(
+                                && (session_may_inherit_seniority(
                                     &queue[pos],
                                     peer_addr,
                                     proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                                )
+                                ) || secident_key_matches_row(&queue[pos], session_secident_key))
                         }) {
                             // eMule m_bAddNextConnect: this reconnecting peer was flagged
                             // (it would have won while disconnected), so grant it the next
@@ -12315,7 +12478,7 @@ impl UploadHandler {
                                             &queue[pos],
                                             peer_addr,
                                             proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                                        )
+                                        ) || secident_key_matches_row(&queue[pos], session_secident_key)
                                     }) {
                                         take_own_row(&mut queue);
                                     }
@@ -12339,7 +12502,8 @@ impl UploadHandler {
                             &removed,
                             peer_addr,
                             proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                        ) {
+                        ) || secident_key_matches_row(&removed, session_secident_key)
+                        {
                             queue_join_time = removed.join_time;
                             queue_join_inherited = true;
                         } else {
@@ -12406,7 +12570,8 @@ impl UploadHandler {
                                 peer_addr,
                                 hello_caps.tcp_port,
                                 proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                            ) {
+                            ) && !secident_key_matches_row(&queue[pos], session_secident_key)
+                            {
                                 drop(queue);
                                 drop(idx_snap);
                                 drop(cm);
@@ -12416,14 +12581,12 @@ impl UploadHandler {
                                 &queue[pos],
                                 peer_addr,
                                 proven_session_ember_pubkey(secure_v2_authenticated, &hello_caps),
-                            );
+                            ) || secident_key_matches_row(&queue[pos], session_secident_key);
                             // Taking a row over from another address adds one to
                             // this address, so it is capped as a new row is.
                             // Uncapped, one address holding other waiters' user
                             // hashes could restart every wait on the list.
-                            if !may_inherit
-                                && queue_ip_cap_reached(&queue, &queue_identity, peer_addr.ip())
-                            {
+                            if row_move_over_ip_cap(&queue, &queue[pos], peer_addr.ip()) {
                                 debug!(
                                     "Per-IP upload-queue cap reached for {}; not moving a waiting row to it",
                                     peer_addr.ip(),
@@ -12437,6 +12600,7 @@ impl UploadHandler {
                             if !same_session {
                                 queue[pos].is_friend_slot = false;
                                 queue[pos].ember_verified = false;
+                                queue[pos].secident_key = None;
                             }
                             if !may_inherit {
                                 warn!(
@@ -12626,6 +12790,8 @@ impl UploadHandler {
                                 &queue_identity, my_score, join_time,
                             )
                         };
+                        let label = row_secident_label(&cm, &peer_user_hash, peer_addr, session_secident_key);
+                        note_row_secident_key(&mut queue, &queue_identity, peer_addr, label);
                         drop(queue);
                         drop(idx_snap);
                         drop(cm);
@@ -12896,9 +13062,22 @@ impl UploadHandler {
                                 current_file_hash,
                                 queue_join_time,
                                 credit_peer_ip,
+                                session_secident_key,
                             )
                             .await
                         {
+                            let label = row_secident_label(
+                                &*self.credit_manager.read().await,
+                                &peer_user_hash,
+                                peer_addr,
+                                session_secident_key,
+                            );
+                            note_row_secident_key(
+                                &mut self.upload_queue.lock().await,
+                                &queue_identity,
+                                peer_addr,
+                                label,
+                            );
                             queued_identity = Some(queue_identity.clone());
                         } else {
                             debug!("Upload queue full re-admitting {peer_addr} after its slot ended");
@@ -14107,10 +14286,23 @@ impl UploadHandler {
                                 current_file_hash,
                                 queue_join_time,
                                 credit_peer_ip,
+                                session_secident_key,
                             )
                             .await;
 
                         if re_queued {
+                            let label = row_secident_label(
+                                &*self.credit_manager.read().await,
+                                &peer_user_hash,
+                                peer_addr,
+                                session_secident_key,
+                            );
+                            note_row_secident_key(
+                                &mut self.upload_queue.lock().await,
+                                &queue_identity,
+                                peer_addr,
+                                label,
+                            );
                             // Re-arm the promotion poller now that we've confirmed
                             // a queue entry exists to promote it from.
                             queued_identity = Some(queue_identity.clone());
@@ -14729,7 +14921,15 @@ impl UploadHandler {
                     ) {
                         Ok(mpreq) => {
                             let hash_hex = hex::encode(mpreq.file_hash);
-                            if let Some(file) = self.resolve_upload_file(&mpreq.file_hash, PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated }).await {
+                            let (found, miss_is_final) = self
+                                .resolve_requested_file(
+                                    &mpreq.file_hash,
+                                    PeerFileAccess { ember_hash: peer_ember_hash, secure_v2_authenticated },
+                                    slot_guard.is_active(),
+                                    &mut waited_for_library,
+                                )
+                                .await;
+                            if let Some(file) = found {
                             let local_ident = FileIdentifier {
                                 md4_hash: mpreq.file_hash,
                                 file_size: Some(file.size),
@@ -14917,6 +15117,8 @@ impl UploadHandler {
                                         self.sx_overhead.record_upload((6 + resp.len()) as u64);
                                     }
                                 }
+                            } else if !miss_is_final {
+                                debug!("Not answering {peer_addr} for {hash_hex}: the Library is still loading");
                             } else {
                                 write_packet_async(
                                     &mut writer,
@@ -19204,6 +19406,7 @@ mod abuse_and_seniority_tests {
             client_software: String::new(),
             credit_ip: last_ip.map_or(0, queue_row_credit_ip),
             ember_features: 0,
+            secident_key: None,
         }
     }
 
@@ -19743,6 +19946,95 @@ mod abuse_and_seniority_tests {
         assert!(misses_are_final_when(true, false));
         assert!(!misses_are_final_when(true, true));
         assert!(!misses_are_final_when(false, false));
+
+        assert!(may_wait_for_library(false, false, false, false));
+        assert!(!may_wait_for_library(false, false, false, true), "the catalog will not load");
+        assert!(!may_wait_for_library(false, false, true, false));
+        assert!(!may_wait_for_library(true, false, false, false), "a slot would stall");
+        assert!(!may_wait_for_library(false, true, false, false), "once a session");
+    }
+
+    /// A file asked for before startup has it back in the Library was refused
+    /// as missing, and we were given up as its source.
+    #[tokio::test]
+    async fn a_request_waits_for_the_library_and_a_miss_while_it_loads_is_not_final() {
+        use std::cell::Cell;
+        let secs = std::time::Duration::from_secs;
+        let looks = Cell::new(0);
+        let load_ends_after = |n: i32| {
+            looks.set(0);
+            let looks = &looks;
+            (
+                move || looks.get() >= n,
+                move || {
+                    looks.set(looks.get() + 1);
+                    let found = (looks.get() > n).then_some("file");
+                    async move { found }
+                },
+            )
+        };
+        let (done, look) = load_ends_after(1);
+        assert_eq!(resolve_while_loading(done, look, secs(12)).await, (Some("file"), true));
+        let (done, look) = load_ends_after(1_000);
+        assert_eq!(resolve_while_loading(done, look, secs(1)).await, (None, false), "still loading");
+        let (done, look) = load_ends_after(1_000);
+        assert_eq!(resolve_while_loading(done, look, secs(0)).await, (None, false));
+        assert_eq!(looks.get(), 1, "not waited for");
+        assert_eq!(
+            resolve_while_loading(|| true, || async { None::<&str> }, secs(12)).await,
+            (None, true),
+            "gone for good"
+        );
+    }
+
+    /// A user hash is anyone's to repeat, and one nobody has proved goes to the
+    /// first key presented for it; only the key the waiter itself proved
+    /// carries its wait to another address.
+    #[test]
+    fn a_wait_follows_the_secident_key_its_waiter_proved() {
+        let (key, other) = ([0x41u8; 32], [0x42u8; 32]);
+        let here = addr("81.2.69.7");
+        let mut queue = vec![waiter("81.2.69.7", 4672)];
+        let identity = queue[0].identity.clone();
+        queue[0].current_addr = Some(here);
+
+        note_row_secident_key(&mut queue, &identity, here, None);
+        assert!(!secident_key_matches_row(&queue[0], Some(key)), "never proved by the waiter");
+        assert!(!secident_key_matches_row(&queue[0], None));
+        note_row_secident_key(&mut queue, &identity, addr("81.2.69.8"), Some(other));
+        assert_eq!(queue[0].secident_key, None, "a session that does not hold the row");
+
+        note_row_secident_key(&mut queue, &identity, here, Some(key));
+        queue[0].current_addr = None;
+        assert!(!session_may_inherit_seniority(&queue[0], addr("81.2.69.8"), None));
+        assert!(secident_key_matches_row(&queue[0], Some(key)));
+        assert!(!secident_key_matches_row(&queue[0], Some(other)));
+        assert!(!secident_key_matches_row(&queue[0], None), "a copied hash with no signature");
+    }
+
+    /// A peer verified at its address is not challenged there again, so its
+    /// next session proves nothing itself, and the row it took over lost its
+    /// key.
+    #[test]
+    fn an_unchallenged_reconnect_labels_its_row_without_proving_anything() {
+        let user = [7u8; 16];
+        let (here, elsewhere) = (addr("81.2.69.7"), addr("81.2.69.8"));
+        let mut cm = CreditManager::new();
+        assert!(cm.set_public_key(user, vec![0x51; 80]));
+        assert_eq!(row_secident_label(&cm, &user, here, None), None, "not verified yet");
+        cm.set_ident_state(user, crate::network::ed2k::credits::IdentState::Verified);
+        cm.check_identity_ip(user, CreditManager::ident_ip_of(here));
+
+        let label = row_secident_label(&cm, &user, here, None);
+        assert_eq!(label, Some(secident_fingerprint(&[0x51; 80])));
+        assert_eq!(row_secident_label(&cm, &user, elsewhere, None), None, "a copied hash elsewhere");
+        let own = Some([0x52u8; 32]);
+        assert_eq!(row_secident_label(&cm, &user, here, own), own);
+
+        let mut row = waiter("81.2.69.7", 4672);
+        row.secident_key = label;
+        assert!(!secident_key_matches_row(&row, None), "a copied hash at the same address gains nothing");
+        assert!(secident_key_matches_row(&row, label), "the key's holder keeps the wait anywhere");
     }
 
     /// A dial that serves a peer follows the listener's rule. Held to the
@@ -19966,9 +20258,15 @@ mod abuse_and_seniority_tests {
     async fn a_queued_udp_reasker_gets_its_rank_and_user_hash() {
         let (queue, cm, idx) = udp_rank_inputs(vec![waiter("203.0.113.7", 4672)]);
         let from: IpAddr = "203.0.113.7".parse().unwrap();
-        let found =
-            udp_queue_rank_with_bans(&queue, &cm, &idx, from, 4672, &[1u8; 16], |_| false).await;
-        assert_eq!(found, UdpReasker::Queued { rank: 1, user_hash: Some([7u8; 16]) });
+        for (crypt_options, wants_crypt) in [(0, false), (0x03, true)] {
+            queue.lock().await[0].crypt_options = crypt_options;
+            let found =
+                udp_queue_rank_with_bans(&queue, &cm, &idx, from, 4672, &[1u8; 16], |_| false).await;
+            assert_eq!(
+                found,
+                UdpReasker::Queued { rank: 1, user_hash: Some([7u8; 16]), wants_crypt }
+            );
+        }
         let stranger: IpAddr = "198.51.100.1".parse().unwrap();
         let found =
             udp_queue_rank_with_bans(&queue, &cm, &idx, stranger, 4672, &[1u8; 16], |_| false)
@@ -20121,6 +20419,9 @@ mod abuse_and_seniority_tests {
         let from = |ip: IpAddr| SocketAddr::new(ip, 50_000);
         assert!(!session_may_inherit_seniority(&victim, from(thief), None));
         assert!(queue_ip_cap_reached(&queue, &victim.identity, thief));
+        assert!(row_move_over_ip_cap(&queue, &victim, thief), "proven or not");
+        assert!(!row_move_over_ip_cap(&queue, &victim, "81.2.69.42".parse().unwrap()), "room there");
+        assert!(!row_move_over_ip_cap(&queue, &queue[1], thief), "a row already there is not moved");
         assert!(session_may_inherit_seniority(&victim, from("81.2.69.41".parse().unwrap()), None));
     }
 

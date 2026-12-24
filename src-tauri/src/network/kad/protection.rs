@@ -132,28 +132,46 @@ pub enum SearchRequester {
     Keyed,
 }
 
+/// What a search request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchAnswer {
+    Keyword,
+    Source,
+    Note,
+}
+
 impl SearchRequester {
     /// Datagrams one request may draw.
     ///
     /// An ordinary page is about 18 and a keyword page with long tags up to 60,
     /// so a proven requester is held only by the byte budgets. An unproven one
-    /// gets the first four, some 80 results: stock eMule often searches a node
-    /// it has just learned of with no key to echo, and asks several nodes, so
-    /// a short answer from each still serves it.
-    pub fn max_datagrams(self) -> usize {
-        match self {
-            SearchRequester::Unproven => 4,
-            SearchRequester::VerifiedContact | SearchRequester::Keyed => usize::MAX,
+    /// gets less: stock eMule often searches a node it has just learned of
+    /// with no key to echo, and asks several nodes, so a short answer from
+    /// each still serves it. Four datagrams hold some 80 sources. Keyword
+    /// results run 150-250 bytes, so four held only 20-35 of up to 300, and
+    /// they get twelve, some 60-100.
+    ///
+    /// Twelve full datagrams are 17 KB for a request of 20 bytes, about 850
+    /// times what a forger spends (360 times counting IP and UDP headers).
+    /// eMule sends the whole page to anybody, 35-60 datagrams. What bounds
+    /// reflection here is not that ratio but the budgets below: a victim gets
+    /// 34 KB and then 3 KB a second however many requests are forged in its
+    /// name, and all victims together 1 MB and then 128 KB a second.
+    pub fn max_datagrams(self, answer: SearchAnswer) -> usize {
+        match (self, answer) {
+            (SearchRequester::Unproven, SearchAnswer::Keyword) => 12,
+            (SearchRequester::Unproven, SearchAnswer::Source | SearchAnswer::Note) => 4,
+            (SearchRequester::VerifiedContact | SearchRequester::Keyed, _) => usize::MAX,
         }
     }
 
     /// Reply bytes one address may draw: the burst, and what refills it a
     /// second. Proven, three of the largest pages (60 full datagrams, 85 KB)
     /// at once and an ordinary one (25 KB) every second and a half after.
-    /// Unproven, two capped answers at once and one every six seconds.
+    /// Unproven, two capped keyword answers at once and one every six seconds.
     fn per_ip_budget(self) -> (f64, f64) {
         match self {
-            SearchRequester::Unproven => (12.0 * 1024.0, 1024.0),
+            SearchRequester::Unproven => (34.0 * 1024.0, 3.0 * 1024.0),
             SearchRequester::VerifiedContact | SearchRequester::Keyed => {
                 (256.0 * 1024.0, 16.0 * 1024.0)
             }
@@ -162,9 +180,13 @@ impl SearchRequester {
 
     /// The same across every address. A class has its own, so forged requests
     /// spend nothing that a better-proven requester draws on.
+    ///
+    /// The unproven one is what a flood of forged requests can cost our own
+    /// uplink, about 1 Mbit/s, and answers seven full keyword searches a
+    /// second. Raised less than the per-address budget for that reason.
     fn global_budget(self) -> (f64, f64) {
         match self {
-            SearchRequester::Unproven => (512.0 * 1024.0, 64.0 * 1024.0),
+            SearchRequester::Unproven => (1024.0 * 1024.0, 128.0 * 1024.0),
             SearchRequester::VerifiedContact => (1024.0 * 1024.0, 128.0 * 1024.0),
             SearchRequester::Keyed => (2048.0 * 1024.0, 256.0 * 1024.0),
         }
@@ -1805,8 +1827,9 @@ mod kad_protection_tests {
                 .count()
         };
         let unproven = sent(&mut budgets, SearchRequester::Unproven, now);
-        assert!(unproven >= SearchRequester::Unproven.max_datagrams());
-        assert!(unproven <= 2 * SearchRequester::Unproven.max_datagrams());
+        let capped = SearchRequester::Unproven.max_datagrams(SearchAnswer::Keyword);
+        assert!(unproven >= capped);
+        assert!(unproven <= 2 * capped);
         for requester in [SearchRequester::VerifiedContact, SearchRequester::Keyed] {
             let burst = sent(&mut budgets, requester, now);
             assert!(burst >= 2 * 60, "forged requests spent none of it: {burst}");
@@ -1817,6 +1840,20 @@ mod kad_protection_tests {
             sent(&mut budgets, SearchRequester::Keyed, later) >= 18,
             "and refills by an ordinary page"
         );
+    }
+
+    /// Keyword results are larger than sources, so only they get the longer
+    /// answer, and a proven requester is told everything either way.
+    #[test]
+    fn only_keyword_answers_get_the_longer_unproven_allowance() {
+        let unproven = |answer| SearchRequester::Unproven.max_datagrams(answer);
+        assert_eq!(unproven(SearchAnswer::Keyword), 12);
+        assert_eq!(unproven(SearchAnswer::Source), 4);
+        assert_eq!(unproven(SearchAnswer::Note), 4);
+        for answer in [SearchAnswer::Keyword, SearchAnswer::Source, SearchAnswer::Note] {
+            assert_eq!(SearchRequester::VerifiedContact.max_datagrams(answer), usize::MAX);
+            assert_eq!(SearchRequester::Keyed.max_datagrams(answer), usize::MAX);
+        }
     }
 
     /// Many forged sources share one total, which leaves the proven ones theirs.

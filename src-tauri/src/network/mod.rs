@@ -1100,7 +1100,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         pending_note_publishes: HashMap::new(),
         published_notes: HashMap::new(),
         notes_publish_cursor: None,
-        overloaded_nodes: HashMap::new(),
         flood_protection: FloodProtection::new(),
         kad_outbound: parking_lot::Mutex::new(kad::outbound::KadOutboundGovernor::new()),
         legacy_challenges: LegacyChallengeTracker::new(),
@@ -2692,8 +2691,20 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 }
             }
             let filter = read_startup_ipfilter(&ipfilter_path, ipf_enabled, ipf_block_private);
-            let known_files =
-                known_before_start.unwrap_or_else(|| KnownFileList::load(&known_met_path));
+            let known_files = match known_before_start {
+                Some(known) if known.was_read_in_full() => known,
+                // One that could not be read then may be readable by now.
+                unread => {
+                    let loaded = KnownFileList::load_at_startup(&known_met_path);
+                    match unread {
+                        Some(mut known) => {
+                            known.absorb_missing_from(loaded);
+                            known
+                        }
+                        None => loaded,
+                    }
+                }
+            };
             info!("Loaded {} known files", known_files.file_count());
 
             let known2 = match ed2k::aich::Known2Store::open(&known2_met_path) {
@@ -3761,6 +3772,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     &local_index,
                     &settings,
                     &app_handle,
+                    &known_files,
+                    &transfer_manager,
                 ))
                 .catch_unwind()
                 .await;
@@ -4330,6 +4343,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     ed25519_pubkey,
                     ed25519_secret_key,
                     &connect_serve_tx,
+                    &local_index,
+                    &upload_queue_handle,
+                    &known_files,
                 )
                 .await;
             }
@@ -4355,9 +4371,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                         // See the outgoing-buddy arm above: the receiver has to
                         // be retired even when the manager has already stopped
                         // serving, or the closed channel spins this arm at
-                        // 100% CPU. `send_pong_to_serving` and
-                        // `send_callback_relay` both disconnect on a dead
-                        // writer, so that ordering is the common case rather
+                        // 100% CPU. `send_pong_to_serving` and the relay
+                        // senders all disconnect on a dead writer, so that ordering is the common case rather
                         // than a corner.
                         if state.buddy_manager.is_serving() {
                             state.buddy_manager.disconnect_serving();

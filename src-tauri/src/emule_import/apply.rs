@@ -471,7 +471,9 @@ fn apply_ipfilter(data_dir: &Path, pending: &Path, backup: &Path) -> anyhow::Res
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("eMule's ipfilter.dat has no ranges Ember can read"))?;
     back_up(&path, backup)?;
-    crate::security::atomic_write(&path, &std::fs::read(&staged)?, false)?;
+    let list = std::fs::read(&staged)?;
+    let list = crate::network::kad::ip_filter::fit_for_older_versions(&list);
+    crate::security::atomic_write(&path, &list, false)?;
     // The user's own list, which the automatic updates must not replace.
     crate::ipfilter_update::note_installed(data_dir, false);
     Ok(ranges as u64)
@@ -1479,6 +1481,33 @@ mod tests {
         let record = crate::ipfilter_update::read_record(&data);
         assert!(!record.from_default);
         assert!(record.updated_at > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Ember 1.9.0 blocks everyone over a list larger than it reads.
+    #[test]
+    fn an_imported_ip_filter_is_kept_within_what_older_versions_read() {
+        const OLDER_LIMIT: usize = 50 * 1024 * 1024;
+        let root = scratch("ipfilter-large");
+        let (data, pending) = (root.join("data"), root.join("pending"));
+        for dir in [&data, &pending] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let description = "d".repeat(8000);
+        let rows = OLDER_LIMIT / description.len() + 1;
+        let mut list = String::new();
+        for n in 0..rows {
+            // Every other /24, so that none merge.
+            let net = std::net::Ipv4Addr::from(0x0100_0000 + n as u32 * 512);
+            list.push_str(&format!("{net} - {net} , 000 , {description}\n"));
+        }
+        assert!(list.len() > OLDER_LIMIT);
+        std::fs::write(pending.join("ipfilter.dat"), &list).unwrap();
+        assert_eq!(apply_ipfilter(&data, &pending, &root.join("backup")).unwrap(), rows as u64);
+        let stored = data.join("ipfilter.dat");
+        assert!(std::fs::metadata(&stored).unwrap().len() <= OLDER_LIMIT as u64);
+        let mut filter = crate::network::kad::ip_filter::IpFilter::new(true, false);
+        assert_eq!(filter.load_from_file(&stored), Some(rows));
         let _ = std::fs::remove_dir_all(&root);
     }
 

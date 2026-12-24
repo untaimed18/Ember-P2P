@@ -57,10 +57,6 @@ pub(in crate::network) async fn on_flood_cleanup_tick(
         state.peer_nicknames.retain(|id, _| current_contacts.contains(id));
     }
 
-    // Expire overloaded node entries after 10 minutes
-    let now = crate::network::monotonic_secs();
-    state.overloaded_nodes.retain(|_, &mut ts| now - ts < 600);
-
     // Expire online_friends entries not seen in 5 minutes, but only
     // when no live Ember session is still fresh. Keepalives refresh
     // `EmberSessionHandle`, not this map, so a healthy idle session

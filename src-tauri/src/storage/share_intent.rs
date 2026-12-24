@@ -839,12 +839,16 @@ fn read_persisted(path: &Path) -> io::Result<PersistedShareIntent> {
 
 fn absorb_known_catalog(data_dir: &Path, state: &mut PersistedShareIntent) {
     let known_path = data_dir.join("known.met");
-    // `load_checked` restores a parked replace backup itself, but only after
-    // the existence probe below. Probing first would read a restored catalog
-    // as missing and, with `catalog_seen`, persist fail-closed for good.
-    crate::security::recover_interrupted_replace(&known_path);
-    let known_existed = known_path.exists();
-    match crate::storage::known_files::KnownFileList::load_checked(&known_path) {
+    // The records alone: everything here goes by hash, and a path index held
+    // by another program is no reason to go without them.
+    let loaded = crate::storage::known_files::KnownFileList::load_records(&known_path);
+    // Asked after the load, which goes on trying to restore a parked replace
+    // backup. Asked before, a catalog it restored would read as missing and,
+    // with `catalog_seen`, persist fail-closed for good. One still parked is
+    // there all the same.
+    let known_existed = known_path.exists()
+        || crate::security::interrupted_replace_backup_exists(&known_path);
+    match loaded {
         Ok(known) if known_existed => {
             state.catalog_seen = true;
             for record in known.all_records().filter(|record| !record.is_shared) {
@@ -1562,6 +1566,59 @@ mod tests {
         pending.disarm();
         writer.join().unwrap();
         assert!(base.join("known.met").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The unshares are in known.met itself, so they are taken in, and sharing
+    /// does not fail closed, though its path index cannot be read.
+    #[test]
+    fn an_unreadable_path_index_does_not_fail_closed() {
+        let _lock = test_store_lock();
+        let base = temp_base("index-unreadable");
+        let hash = [0x6e; 16];
+        save_catalog_with_unshared(&base, hash);
+        let index = base.join("known_paths.dat");
+        std::fs::remove_file(&index).ok();
+        std::fs::create_dir(&index).unwrap();
+        let store = initialize(&base).unwrap();
+        assert!(!store.is_fail_closed());
+        assert!(!store.effective_shared(&hash, true));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A scanner holding the parked catalog at launch must not turn sharing
+    /// off for good, unless its unshares were never taken in here.
+    #[cfg(windows)]
+    #[test]
+    fn a_parked_catalog_that_is_held_does_not_fail_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = test_store_lock();
+        let park_and_hold = |base: &Path| {
+            let bak = base.join("known.met.ember-replace-bak");
+            std::fs::rename(base.join("known.met"), &bak).unwrap();
+            // Shared for reading only, so not for a rename.
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&bak).unwrap()
+        };
+        let hash = [0x6c; 16];
+        let base = temp_base("parked-held");
+        save_catalog_with_unshared(&base, hash);
+        initialize(&base).unwrap();
+        let held = park_and_hold(&base);
+        let store = initialize(&base).unwrap();
+        assert!(!store.is_fail_closed());
+        assert!(!store.effective_shared(&hash, true), "what it held already stands");
+        assert!(store.effective_shared(&[0x6d; 16], true));
+        drop(held);
+        let store = initialize(&base).unwrap();
+        assert!(!store.is_fail_closed() && !store.effective_shared(&hash, true));
+        let _ = std::fs::remove_dir_all(base);
+
+        let base = temp_base("parked-unseen");
+        save_catalog_with_unshared(&base, hash);
+        std::fs::remove_file(base.join(STATE_FILE)).ok();
+        let held = park_and_hold(&base);
+        assert!(initialize(&base).unwrap().is_fail_closed(), "its unshares are known nowhere else");
+        drop(held);
         let _ = std::fs::remove_dir_all(base);
     }
 

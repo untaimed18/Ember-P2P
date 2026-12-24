@@ -142,6 +142,7 @@ fn aich_recovery_candidate<'a>(
 ) -> Option<&'a ed2k::sources::DownloadSourceEntry> {
     let askable = pfs.sources.iter().filter(|s| {
         !failed_ips.contains(&s.ip)
+            && !s.is_called_back()
             && matches!(
                 s.state,
                 ed2k::sources::DownloadSourceState::OnQueue { .. }
@@ -1786,12 +1787,17 @@ pub(in crate::network) async fn on_download_event(
                                 Some(SourceFailureKind::InsufficientDisk) => 0,
                                 None => 1,
                             };
+                            // It lacks the file, so we wait for it there no more.
+                            if matches!(failure_kind, Some(SourceFailureKind::Permanent)) {
+                                ed2k::peer_sessions::release_queued_file(None, v4, &[port], &pfs.file_hash);
+                            }
                             pfs.set_failed_with_penalty(v4, port, penalty, None);
                         }
                     }
                     "no_needed_parts" => pfs.set_none_needed_parts(v4, port, None),
                     "parts_busy" => pfs.set_parts_busy(v4, port, None),
                     "duplicate" => pfs.clear_duplicate_route(v4, port, None),
+                    "not_asked" => pfs.set_not_asked(v4, port, None),
                     "too_many_conns" => pfs.set_too_many_conns(v4, port, None),
                     _ => {}
                 }

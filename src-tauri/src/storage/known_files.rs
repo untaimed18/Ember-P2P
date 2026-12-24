@@ -254,13 +254,26 @@ pub(crate) struct CatalogUnreadable(std::io::Error);
 /// Set when the startup scan could not read `known.met`.
 static UNREAD_AT_STARTUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Told to the user of a change known.met did not take.
+pub(crate) const NOT_WRITTEN: &str = "Ember's record of your files (known.met, or its index known_paths.dat) could not be read at startup, so it is not being changed; restart Ember and try again";
+
+/// Told to the user of a change to a file the catalog may hold, while the
+/// network task has yet to read it.
+const NOT_READ_YET: &str = "Ember is still reading its record of your files (known.met); try again in a minute";
+
+/// How long a load at launch goes on trying a catalog another program holds.
+const STARTUP_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The startup scan resolved the Library without the catalog. The network task
 /// reads the file separately and may well succeed a moment later, but the scan
 /// could not carry the unshared and friends-only choices of a file edited
 /// since, whose new hash nothing else knows, so its row says public. No copy of
 /// the catalog counts as authoritative for the rest of the session: nothing is
 /// published from it, uploads go to friends alone, and the file is not written
-/// over. The next launch scans with it.
+/// over: with this session's records in it, the next launch would find such a
+/// file under its new hash, unrestricted, and never look for the old record.
+/// A change only known.met could keep fails with [`NOT_WRITTEN`]. The next
+/// launch scans with it.
 pub(crate) fn note_unread_at_startup() {
     UNREAD_AT_STARTUP.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -350,6 +363,24 @@ struct KnownPathEntry {
     path: String,
     size: u64,
     modified_at: i64,
+}
+
+/// Where a file with a restriction was, by a path index that is not of this
+/// known.met; see [`KnownFileList::carried_paths`].
+#[derive(Debug, Clone)]
+struct CarriedPath {
+    hash: [u8; 16],
+    path: String,
+    /// What the share intent says of `hash`, where known.met has no record of
+    /// it any more.
+    stand_in: Option<KnownFileRecord>,
+}
+
+/// Whether the share intent keeps `hash` from the open network. Waits for the
+/// store to be ready.
+fn intent_restricts(hash: &[u8; 16]) -> bool {
+    use crate::storage::share_intent;
+    share_intent::is_friends_only(hash) || !share_intent::effective_shared(hash, true)
 }
 
 /// Copy-on-write map behind [`KnownFileList`], so the periodic save can take
@@ -506,6 +537,12 @@ pub struct KnownFileList {
     /// billion comparisons. A count rather than the paths themselves keeps
     /// the table flat, so unsharing it after a snapshot is one allocation.
     path_refs: Arc<HashMap<[u8; 16], u32>>,
+    /// Paths of restricted files from a known_paths.dat that is not of this
+    /// known.met, as a crash between writing the two leaves it. Never matched
+    /// to a file, which may have changed since: only [`Self::record_at_path`]
+    /// answers from here, so that an edited file keeps its restriction. Each
+    /// is kept, across saves too, until its path is indexed or forgotten.
+    carried_paths: CowMap<Arc<str>, CarriedPath>,
     dirty: bool,
     dirty_generation: u64,
     authoritative: bool,
@@ -600,6 +637,7 @@ impl KnownFileList {
             files: CowMap::new(),
             path_index: CowMap::new(),
             path_refs: Arc::new(HashMap::new()),
+            carried_paths: CowMap::new(),
             dirty: false,
             dirty_generation: 0,
             authoritative: false,
@@ -684,7 +722,9 @@ impl KnownFileList {
         let mut repoint = HashSet::new();
         for path in paths {
             let key = normalize_path_key(path);
+            let carried = self.carried_paths.remove(key.as_str()).is_some();
             let Some(entry) = self.path_index.remove(key.as_str()) else {
+                forgotten += usize::from(carried);
                 continue;
             };
             self.release_path_ref(&entry.hash);
@@ -746,13 +786,15 @@ impl KnownFileList {
     fn known_paths_under(&self, root: &str, keep_roots: &[String]) -> Vec<String> {
         self.path_index
             .values()
-            .filter(|entry| {
-                crate::security::path_within_dir(&entry.path, root)
+            .map(|entry| &entry.path)
+            .chain(self.carried_paths.values().map(|carried| &carried.path))
+            .filter(|path| {
+                crate::security::path_within_dir(path, root)
                     && !keep_roots
                         .iter()
-                        .any(|keep| crate::security::path_within_dir(&entry.path, keep))
+                        .any(|keep| crate::security::path_within_dir(path, keep))
             })
-            .map(|entry| entry.path.clone())
+            .cloned()
             .collect()
     }
 
@@ -760,7 +802,9 @@ impl KnownFileList {
     /// cannot drift out of step with it.
     fn index_path(&mut self, key: impl Into<Arc<str>>, entry: KnownPathEntry) {
         let hash = entry.hash;
-        if let Some(previous) = self.path_index.insert(key.into(), entry) {
+        let key: Arc<str> = key.into();
+        self.carried_paths.remove(&*key);
+        if let Some(previous) = self.path_index.insert(key, entry) {
             if previous.hash != hash {
                 self.release_path_ref(&previous.hash);
             } else {
@@ -898,6 +942,11 @@ impl KnownFileList {
                 self.index_path(path_key, entry);
             }
         }
+        for (path_key, carried) in other.carried_paths.into_owned() {
+            if !self.path_index.contains_key(&*path_key) && !self.carried_paths.contains_key(&*path_key) {
+                self.carried_paths.insert(path_key, carried);
+            }
+        }
         // Absorbing a catalog that was actually read off disk is what makes
         // this list safe to write back.
         self.authoritative |= other.authoritative;
@@ -939,40 +988,77 @@ impl KnownFileList {
     /// is a valid empty first-run catalog; read/size/parse failures are
     /// returned so callers can fail closed instead of treating corruption as
     /// an authoritative empty share policy.
+    ///
+    /// So is a path index that is there but cannot be read just now: without
+    /// it a file edited since is not known for the one that was unshared or
+    /// kept to friends, and comes up public, and the next save would replace
+    /// the index for good. One that is absent or damaged is no more to be had
+    /// by trying later, and one that is not this catalog's still says which
+    /// paths were restricted ([`Self::carried_paths`]).
     pub fn load_checked(path: &Path) -> anyhow::Result<Self> {
+        let mut list = Self::load_records(path)?;
+        if list.files.is_empty() {
+            return Ok(list);
+        }
+        let index = path.with_file_name("known_paths.dat");
+        let data = crate::storage::config::retry_read(|| {
+            crate::security::recover_interrupted_replace(&index);
+            match std::fs::read(&index) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && crate::security::interrupted_replace_backup_exists(&index) =>
+                {
+                    Err(std::io::Error::other("an interrupted save of it could not be restored"))
+                }
+                read => read,
+            }
+        });
+        match data {
+            Ok(data) => list.load_path_index(&index, &data),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CatalogUnreadable(std::io::Error::new(
+                    error.kind(),
+                    format!("its path index known_paths.dat could not be read: {error}"),
+                ))
+                .into())
+            }
+        }
+        Ok(list)
+    }
+
+    /// [`Self::load_checked`] without the paths of the files, for a caller
+    /// that goes by hash alone.
+    pub(crate) fn load_records(path: &Path) -> anyhow::Result<Self> {
         let mut list = Self::new();
-        crate::security::recover_interrupted_replace(path);
-        let meta = match crate::storage::config::retry_read(|| std::fs::metadata(path)) {
+        let meta = match crate::storage::config::retry_read(|| {
+            // Missing is only a real answer when nothing is parked beside it.
+            // The restore merely *attempts* the rename and logs a failure, so
+            // an interrupted atomic replace whose restore then failed — an AV
+            // scanner or indexer holding the name, the same condition that
+            // pushed the write onto the replace fallback in the first place —
+            // looks exactly like a first run.
+            //
+            // Calling it one is the silent reset every other arm refuses: the
+            // next save would restore the real catalog and at once overwrite
+            // it with this empty one. Nor is it damage, which turns sharing
+            // off for good: the catalog is whole, and only held just now.
+            crate::security::recover_interrupted_replace(path);
+            match std::fs::metadata(path) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && crate::security::interrupted_replace_backup_exists(path) =>
+                {
+                    Err(std::io::Error::other(
+                        "an interrupted save left it as known.met.ember-replace-bak, which could \
+                         not be renamed back. If that keeps happening, rename it to known.met",
+                    ))
+                }
+                meta => meta,
+            }
+        }) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Missing is only a real answer when nothing is parked beside
-                // it. `recover_interrupted_replace` above merely *attempts* the
-                // restore and logs a failure rather than reporting one, so an
-                // interrupted atomic replace whose restore then failed — an AV
-                // scanner or indexer holding the name, the same condition that
-                // pushed the write onto the replace fallback in the first place
-                // — arrives here looking exactly like a first run.
-                //
-                // Calling it one is the silent reset every other arm refuses,
-                // and worse than elsewhere: `atomic_write` retries the restore
-                // on the next save, so it would recover the real catalog and
-                // then immediately overwrite it with this empty one, consuming
-                // the backup in the process. Every ed2k hash, per-part MD4
-                // hashset, AICH root and Ember digest for the whole library,
-                // gone, with a full re-hash to rebuild them.
-                //
-                // `identity.rs` and `credits.rs` both guard this exact case by
-                // name; this is the third file that needed it.
-                if crate::security::interrupted_replace_backup_exists(path) {
-                    anyhow::bail!(
-                        "known.met is missing but {}.ember-replace-bak is parked beside it, so an \
-                         interrupted save could not be restored. Refusing to treat this as a first \
-                         run, because doing so would overwrite the recovered catalog with an empty \
-                         one. To recover, rename the .ember-replace-bak file back to known.met; to \
-                         reset deliberately, delete it.",
-                        path.display()
-                    );
-                }
                 // No file and nothing parked: a genuine first run, and the
                 // empty catalog it produces is authoritative.
                 list.authoritative = true;
@@ -991,7 +1077,6 @@ impl KnownFileList {
         // verdict has to survive rather than being overwritten here.
         list.authoritative = true;
         list.parse_known_met(&data, true)?;
-        list.load_path_index(&path.with_file_name("known_paths.dat"));
         Ok(list)
     }
 
@@ -999,7 +1084,31 @@ impl KnownFileList {
     /// the damaged catalog, but the independent share-intent store is notified
     /// before an empty in-memory list is returned.
     pub fn load(path: &Path) -> Self {
-        match Self::load_checked(path) {
+        Self::settle_load(path, Self::load_checked(path))
+    }
+
+    /// [`Self::load`] for a load at launch, which costs the session its
+    /// publishing if it fails: a program holding known.met or its path index
+    /// gets a few seconds to let go. Blocking.
+    pub fn load_at_startup(path: &Path) -> Self {
+        Self::load_waiting(path, STARTUP_LOAD_WAIT)
+    }
+
+    fn load_waiting(path: &Path, wait: std::time::Duration) -> Self {
+        let started = std::time::Instant::now();
+        loop {
+            let loaded = Self::load_checked(path);
+            let held = loaded.as_ref().is_err_and(|error| error.is::<CatalogUnreadable>());
+            if !held || started.elapsed() >= wait {
+                return Self::settle_load(path, loaded);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// What [`Self::load`] makes of the outcome of [`Self::load_checked`].
+    fn settle_load(path: &Path, loaded: anyhow::Result<Self>) -> Self {
+        match loaded {
             Ok(mut list) => {
                 if !path.exists() {
                     if let Err(error) = crate::storage::share_intent::note_catalog_missing() {
@@ -1043,12 +1152,9 @@ impl KnownFileList {
                 // and after a failed quarantine the damaged file is the only
                 // copy of those hashes left.
                 //
-                // `!path.exists()` is deliberately *not* enough on its own any
-                // more. `load_checked` now refuses a missing catalog with a
-                // parked `.ember-replace-bak`, and that refusal arrives here as
-                // an `Err` on a path that does not exist — so without this the
-                // list would be marked authoritative and the very overwrite
-                // that check exists to prevent would happen one layer down.
+                // `!path.exists()` is deliberately *not* enough on its own: with
+                // a `.ember-replace-bak` parked beside it, the catalog is still
+                // there, and the next save would restore and overwrite it.
                 let parked = crate::security::interrupted_replace_backup_exists(path);
                 // A catalog that is merely too large to read is not corrupt —
                 // every record in it is valid, it just exceeded the read
@@ -1591,9 +1697,54 @@ impl KnownFileList {
     /// The record last stored for `path`, whatever its size and modified time
     /// now are. Not an identity (the bytes may have changed since); for what
     /// the user decided about the file at that path.
+    ///
+    /// Of a path known only from an index that is not of this catalog
+    /// ([`Self::carried_paths`]) it may be the wrong record, and only ever a
+    /// restricted one: use it to narrow what is shared, never to widen it.
     pub fn record_at_path(&self, path: &str) -> Option<&KnownFileRecord> {
-        let entry = self.path_index.get(normalize_path_key(path).as_str())?;
-        self.files.get(&entry.hash)
+        let key = normalize_path_key(path);
+        if let Some(entry) = self.path_index.get(key.as_str()) {
+            return self.files.get(&entry.hash);
+        }
+        let carried = self.carried_paths.get(key.as_str())?;
+        self.files.get(&carried.hash).or(carried.stand_in.as_ref())
+    }
+
+    /// Keep where `entry` says a file was in [`Self::carried_paths`], if that
+    /// file is restricted.
+    fn carry_path(&mut self, entry: KnownPathEntry) {
+        let key = normalize_path_key(&entry.path);
+        let record = self.files.get(&entry.hash);
+        let restricted = record.is_some_and(|record| !record.is_shared || record.friends_only)
+            || intent_restricts(&entry.hash);
+        if !restricted || self.path_index.contains_key(key.as_str()) {
+            return;
+        }
+        let stand_in = record.is_none().then(|| KnownFileRecord {
+            file_hash: entry.hash,
+            part_hashes: Vec::new(),
+            file_name: String::new(),
+            file_size: 0,
+            file_path: String::new(),
+            aich_hash: String::new(),
+            ember_file_hash: String::new(),
+            modified_at: 0,
+            all_time_transferred: 0,
+            all_time_requested: 0,
+            all_time_accepted: 0,
+            upload_priority: 0,
+            last_publish_src: 0,
+            last_shared: 0,
+            is_shared: crate::storage::share_intent::effective_shared(&entry.hash, true),
+            friends_only: crate::storage::share_intent::is_friends_only(&entry.hash),
+            complete_sources: 0,
+            last_ember_source_publish: 0,
+            last_ember_keyword_publish: 0,
+            media: None,
+            media_scanned: false,
+        });
+        self.carried_paths
+            .insert(key.into(), CarriedPath { hash: entry.hash, path: entry.path, stand_in });
     }
 
     /// Of files this catalog did not match, how many it holds a record for
@@ -1937,6 +2088,17 @@ impl KnownFileList {
         self.authoritative
     }
 
+    /// Why a change to a file this copy has no record of cannot be promised:
+    /// the catalog at `path` was not read and may hold one, which the next
+    /// launch goes by. `None` where no record means there is none.
+    pub fn refuses_unrecorded(&self, path: &Path) -> Option<&'static str> {
+        if unread_at_startup() {
+            return Some(NOT_WRITTEN);
+        }
+        let there = path.exists() || crate::security::interrupted_replace_backup_exists(path);
+        (!self.authoritative && there).then_some(NOT_READ_YET)
+    }
+
     #[cfg(test)]
     pub fn mark_authoritative_for_tests(&mut self) {
         self.authoritative = true;
@@ -1991,7 +2153,14 @@ impl KnownFileList {
     fn prune_unreferenced(&mut self, known_met: &Path) {
         let mut plain: Vec<([u8; 16], i64)> = Vec::new();
         let mut restricted: Vec<([u8; 16], i64)> = Vec::new();
-        for (hash, record) in self.files.iter().filter(|(hash, _)| !self.path_refs.contains_key(*hash)) {
+        // Restricted, and still where a file is looked up by its path.
+        let carried: HashSet<[u8; 16]> =
+            self.carried_paths.values().map(|carried| carried.hash).collect();
+        for (hash, record) in self
+            .files
+            .iter()
+            .filter(|(hash, _)| !self.path_refs.contains_key(*hash) && !carried.contains(*hash))
+        {
             let entry = (*hash, record.modified_at);
             if record.friends_only {
                 restricted.push(entry);
@@ -2065,7 +2234,12 @@ impl KnownFileList {
         // since long before this; known.met is the far more expensive file to
         // rebuild, because every byte of it has to be re-hashed.
         // Not `exists()`, which also says no to a file it could not look at.
-        if !self.is_authoritative() && !matches!(path.try_exists(), Ok(false)) {
+        // One parked by an interrupted replace is on disk too: the write below
+        // would restore it and then overwrite it.
+        if !self.is_authoritative()
+            && (!matches!(path.try_exists(), Ok(false))
+                || crate::security::interrupted_replace_backup_exists(path))
+        {
             warn!(
                 "Skipping known.met save: the on-disk catalog was never loaded, so writing {} \
                  record(s) now would discard it",
@@ -2399,16 +2573,12 @@ impl KnownFileList {
 
     /// Load a companion path index so files can be matched by exact path
     /// after restart (the eMule known.met format only stores filenames).
-    fn load_path_index(&mut self, path: &Path) {
-        crate::security::recover_interrupted_replace(path);
-        let data = match std::fs::read(path) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
+    /// `data` is what the file at `path` holds.
+    fn load_path_index(&mut self, path: &Path, data: &[u8]) {
         if data.len() < 9 {
             return;
         }
-        let mut cur = Cursor::new(&data[..]);
+        let mut cur = Cursor::new(data);
         let mut magic = [0u8; 4];
         if cur.read_exact(&mut magic).is_err() || &magic != b"NXPI" {
             return;
@@ -2422,6 +2592,7 @@ impl KnownFileList {
         // stores path-local size/mtime, allowing multiple physical copies of
         // one hash to skip rehashing independently. Version 1 (no mtime) is
         // still accepted for backward compatibility with older installs.
+        let mut paired = true;
         if version == 2 || version == 3 {
             let expected_mtime = match cur.read_u64::<LittleEndian>() {
                 Ok(m) => m,
@@ -2430,9 +2601,9 @@ impl KnownFileList {
             let actual_mtime = mtime_ns(&path.with_file_name("known.met")).unwrap_or(0);
             if expected_mtime != actual_mtime {
                 warn!(
-                    "known_paths.dat mtime tag does not match known.met (expected {expected_mtime}, got {actual_mtime}); discarding stale path index"
+                    "known_paths.dat mtime tag does not match known.met (expected {expected_mtime}, got {actual_mtime}); using it only to keep unshared and friends-only files so"
                 );
-                return;
+                paired = false;
             }
         } else if version != 1 {
             return;
@@ -2463,6 +2634,11 @@ impl KnownFileList {
         // Parse into a temporary collection first. A truncated/corrupt tail
         // must discard this rebuildable cache wholesale, not leave a silently
         // shortened path index that looks successfully loaded.
+        //
+        // Of an index that is not this catalog's, and of a path saved from
+        // one (`save_path_index`, with no size or time), only the restriction
+        // counts, whether or not the content still has a record.
+        let carry_only = |size: u64, modified_at: i64| !paired || (size == 0 && modified_at == 0);
         let mut mappings = Vec::with_capacity(count.min(self.files.len()));
         for mapping_index in 0..count {
             let path_len = match cur.read_u16::<LittleEndian>() {
@@ -2536,7 +2712,7 @@ impl KnownFileList {
                     return;
                 }
             };
-            if !fp.is_empty() && self.files.contains_key(&hash) {
+            if !fp.is_empty() && (self.files.contains_key(&hash) || carry_only(size, modified_at)) {
                 mappings.push(KnownPathEntry {
                     hash,
                     path: fp,
@@ -2555,6 +2731,10 @@ impl KnownFileList {
 
         let mut loaded = 0usize;
         for entry in mappings {
+            if carry_only(entry.size, entry.modified_at) {
+                self.carry_path(entry);
+                continue;
+            }
             if let Some(record) = self.files.get_mut(&entry.hash) {
                 if record.file_path.is_empty() {
                     record.file_path = entry.path.clone();
@@ -2569,7 +2749,7 @@ impl KnownFileList {
     }
 
     fn save_path_index(&self, path: &Path, known_mtime_ns: u64) -> anyhow::Result<()> {
-        if self.path_index.is_empty() {
+        if self.path_index.is_empty() && self.carried_paths.is_empty() {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2577,11 +2757,27 @@ impl KnownFileList {
             }
             return Ok(());
         }
-        let mut buf = Vec::with_capacity(17 + self.path_index.len() * 56);
+        // Never so many that the whole index would be refused when read back.
+        let carried = self
+            .carried_paths
+            .len()
+            .min(MAX_KNOWN_PATH_MAPPINGS.saturating_sub(self.path_index.len()));
+        let mut buf = Vec::with_capacity(17 + (self.path_index.len() + carried) * 56);
         buf.write_all(b"NXPI")?;
         buf.write_u8(3)?;
         buf.write_u64::<LittleEndian>(known_mtime_ns)?;
-        buf.write_u32::<LittleEndian>(self.path_index.len() as u32)?;
+        buf.write_u32::<LittleEndian>((self.path_index.len() + carried) as u32)?;
+        // With no size or time, which no shared file has, so that none is ever
+        // matched to one (`load_path_index`).
+        for entry in self.carried_paths.values().take(carried) {
+            let pb = entry.path.as_bytes();
+            let len = pb.len().min(u16::MAX as usize);
+            buf.write_u16::<LittleEndian>(len as u16)?;
+            buf.write_all(&pb[..len])?;
+            buf.write_all(&entry.hash)?;
+            buf.write_u64::<LittleEndian>(0)?;
+            buf.write_i64::<LittleEndian>(0)?;
+        }
         for (norm_key, entry) in self.path_index.iter() {
             // Persist the original-case physical path and its own metadata,
             // not the content record's canonical path/mtime.
@@ -4618,6 +4814,249 @@ mod tests {
             "an absorbed catalog is authoritative and must write through"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-known-{label}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// known.met without its paths does not say which file was unshared once
+    /// that file has changed, so an index that is there but cannot be read
+    /// makes the catalog unreadable, and neither is written over. A folder in
+    /// its place stands in for a file another program holds.
+    #[test]
+    fn an_index_that_cannot_be_read_makes_the_catalog_unreadable() {
+        let dir = scratch_dir("index-unreadable");
+        let path = dir.join("known.met");
+        let index = dir.join("known_paths.dat");
+        let mut on_disk = KnownFileList::new();
+        on_disk.add_or_update(sample_record());
+        assert!(on_disk.save_reporting(&path).unwrap());
+        let (catalog, paths) = (std::fs::read(&path).unwrap(), std::fs::read(&index).unwrap());
+
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let error = KnownFileList::load_checked(&path).err().unwrap();
+        assert!(error.is::<CatalogUnreadable>(), "{error}");
+        assert!(error.to_string().contains("known_paths.dat"), "{error}");
+        assert_eq!(KnownFileList::load_records(&path).unwrap().file_count(), 1);
+        let mut session = KnownFileList::load(&path);
+        assert!(!session.was_read_in_full());
+        session.add_or_update(sample_record());
+        assert!(!session.save_reporting(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), catalog);
+        assert!(index.is_dir());
+
+        // Readable again, it still names the file.
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, &paths).unwrap();
+        let read = KnownFileList::load_checked(&path).unwrap();
+        assert!(read.record_at_path(&sample_record().file_path).is_some());
+
+        // One that is not there, or not this catalog's, is done without.
+        std::fs::write(&index, b"not an index").unwrap();
+        assert!(KnownFileList::load_checked(&path).unwrap().was_read_in_full());
+        std::fs::remove_file(&index).unwrap();
+        assert!(KnownFileList::load_checked(&path).unwrap().was_read_in_full());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Make the index beside `path` one of another known.met, as a crash
+    /// between the two writes leaves it.
+    fn unpair_index(path: &Path) {
+        let index = path.with_file_name("known_paths.dat");
+        let mut bytes = std::fs::read(&index).unwrap();
+        bytes[5] ^= 0xFF;
+        std::fs::write(&index, bytes).unwrap();
+    }
+
+    /// An index left behind by a crash says which path was unshared, and
+    /// nothing else: it matches no file, outlives the next save for a file
+    /// that save did not see, and gives way to what the user does since.
+    #[test]
+    fn an_index_of_another_catalog_only_carries_restrictions() {
+        let _lock = crate::storage::share_intent::test_store_lock();
+        let dir = scratch_dir("unpaired");
+        let path = dir.join("known.met");
+        let mut unshared = sample_record();
+        unshared.is_shared = false;
+        let at = unshared.file_path.clone();
+        let mut on_disk = KnownFileList::new();
+        on_disk.add_or_update(unshared);
+        assert!(on_disk.save_reporting(&path).unwrap());
+        unpair_index(&path);
+
+        let mut read = KnownFileList::load_checked(&path).unwrap();
+        assert!(read.path_index.is_empty() && read.path_refs.is_empty(), "nothing to match by");
+        assert!(read.find_by_hash(&[0x42; 16]).unwrap().file_path.is_empty());
+        assert!(!read.record_at_path(&at).unwrap().is_shared);
+
+        // Saved without the file being seen: a drive not plugged in, say.
+        let mut other = sample_record();
+        other.file_hash = [0x43; 16];
+        other.file_path = "C:/Library/other.mkv".into();
+        read.add_or_update(other);
+        assert!(read.save_reporting(&path).unwrap());
+        let mut read = KnownFileList::load_checked(&path).unwrap();
+        assert_eq!(read.path_index.len(), 1, "only the file that was seen");
+        assert!(!read.record_at_path(&at).unwrap().is_shared);
+        let mut network = KnownFileList::new();
+        network.absorb_missing_from(read.snapshot());
+        assert!(network.record_at_path(&at).is_some(), "absorbed with the rest");
+        assert_eq!(network.forget_paths_under("C:/Library", &[]), 2);
+        assert!(network.record_at_path(&at).is_none(), "forgotten with its folder");
+
+        // Another file there since, which the user shares: that stands.
+        let mut shared = sample_record();
+        shared.file_hash = [0x44; 16];
+        read.add_or_update(shared);
+        assert!(read.record_at_path(&at).unwrap().is_shared);
+        assert!(read.save_reporting(&path).unwrap());
+        let read = KnownFileList::load_checked(&path).unwrap();
+        assert!(read.record_at_path(&at).unwrap().is_shared);
+        assert!(read.carried_paths.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The catalog written before the crash may have replaced the record the
+    /// old index names; the share intent still knows what it was.
+    #[test]
+    fn a_carried_path_without_a_record_goes_by_the_share_intent() {
+        let _lock = crate::storage::share_intent::test_store_lock();
+        let dir = scratch_dir("unpaired-intent");
+        let path = dir.join("known.met");
+        let index = dir.join("known_paths.dat");
+        let intent = crate::storage::share_intent::initialize(&dir).unwrap();
+        let (unshared, public) = (sample_record(), {
+            let mut record = sample_record();
+            record.file_hash = [0x45; 16];
+            record.file_path = "C:/Library/public.mkv".into();
+            record
+        });
+        intent.set_explicit_batch(&[(unshared.file_hash, false)]).unwrap();
+        let mut before = KnownFileList::new();
+        before.add_or_update(unshared.clone());
+        before.add_or_update(public.clone());
+        assert!(before.save_reporting(&path).unwrap());
+        let old_index = std::fs::read(&index).unwrap();
+
+        let mut after = KnownFileList::new();
+        after.mark_authoritative_for_tests();
+        let mut only = sample_record();
+        only.file_hash = [0x46; 16];
+        only.file_path = "C:/Library/new.mkv".into();
+        after.add_or_update(only);
+        assert!(after.save_reporting(&path).unwrap());
+        std::fs::write(&index, old_index).unwrap();
+        unpair_index(&path);
+
+        let mut read = KnownFileList::load_checked(&path).unwrap();
+        assert!(read.find_by_hash(&unshared.file_hash).is_none());
+        assert!(!read.record_at_path(&unshared.file_path).unwrap().is_shared);
+        assert!(read.record_at_path(&public.file_path).is_none(), "nothing to keep of it");
+        assert!(read.save_reporting(&path).unwrap());
+        let read = KnownFileList::load_checked(&path).unwrap();
+        assert!(!read.record_at_path(&unshared.file_path).unwrap().is_shared, "nor lost by a save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program holding either file at launch is waited for, and only then.
+    #[test]
+    fn a_load_at_startup_waits_for_a_held_index() {
+        let dir = scratch_dir("startup-wait");
+        let path = dir.join("known.met");
+        let index = dir.join("known_paths.dat");
+        let mut on_disk = KnownFileList::new();
+        on_disk.add_or_update(sample_record());
+        assert!(on_disk.save_reporting(&path).unwrap());
+        let paths = std::fs::read(&index).unwrap();
+        // A folder in its place stands in for a file another program holds.
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        assert!(!KnownFileList::load_waiting(&path, std::time::Duration::ZERO).was_read_in_full());
+
+        let released = index.clone();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            std::fs::remove_dir(&released).unwrap();
+        });
+        let read = KnownFileList::load_waiting(&path, std::time::Duration::from_secs(30));
+        holder.join().unwrap();
+        assert!(read.was_read_in_full());
+        assert_eq!(read.file_count(), 1);
+
+        std::fs::write(&index, paths).unwrap();
+        let started = std::time::Instant::now();
+        assert!(KnownFileList::load_at_startup(&path).was_read_in_full());
+        assert!(started.elapsed() < STARTUP_LOAD_WAIT, "no wait when nothing holds them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No record means nothing until the file that may hold one was read.
+    #[test]
+    fn a_change_to_an_unknown_file_waits_for_the_catalog() {
+        let dir = std::env::temp_dir().join(format!("ember-known-unread-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known.met");
+        let mut list = KnownFileList::new();
+        assert!(list.refuses_unrecorded(&path).is_none(), "a first run has no record to miss");
+        std::fs::write(&path, b"unread").unwrap();
+        assert!(list.refuses_unrecorded(&path).is_some());
+        std::fs::rename(&path, dir.join("known.met.ember-replace-bak")).unwrap();
+        assert!(list.refuses_unrecorded(&path).is_some(), "parked is still there");
+        list.mark_authoritative_for_tests();
+        assert!(list.refuses_unrecorded(&path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The parked backup is the catalog: a list that never read it must not
+    /// take the missing file for leave to write.
+    #[test]
+    fn a_parked_catalog_is_not_saved_over() {
+        let dir = scratch_dir("parked-save");
+        let path = dir.join("known.met");
+        let mut on_disk = KnownFileList::new();
+        on_disk.add_or_update(sample_record());
+        assert!(on_disk.save_reporting(&path).unwrap());
+        let bak = path.with_file_name("known.met.ember-replace-bak");
+        std::fs::rename(&path, &bak).unwrap();
+
+        let mut placeholder = KnownFileList::new();
+        let mut other = sample_record();
+        other.file_hash = [0x44; 16];
+        placeholder.add_or_update(other);
+        assert!(!placeholder.save_reporting(&path).unwrap());
+        assert!(KnownFileList::load_checked(&path).unwrap().find_by_hash(&[0x42; 16]).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Held by a scanner, the parked backup cannot be renamed back. That is a
+    /// catalog out of reach for now, not a damaged one.
+    #[cfg(windows)]
+    #[test]
+    fn a_parked_catalog_that_is_held_is_unreadable_rather_than_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch_dir("parked-held");
+        let path = dir.join("known.met");
+        let mut on_disk = KnownFileList::new();
+        on_disk.add_or_update(sample_record());
+        assert!(on_disk.save_reporting(&path).unwrap());
+        let bak = path.with_file_name("known.met.ember-replace-bak");
+        std::fs::rename(&path, &bak).unwrap();
+
+        // Shared for reading only, so not for a rename.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&bak).unwrap();
+        let error = KnownFileList::load_checked(&path).err().unwrap();
+        assert!(error.is::<CatalogUnreadable>(), "{error}");
+        drop(held);
+        assert_eq!(KnownFileList::load_checked(&path).unwrap().file_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

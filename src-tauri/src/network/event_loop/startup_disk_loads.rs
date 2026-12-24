@@ -20,6 +20,78 @@ fn notify_catalog_unreadable(app_handle: &crate::host::AppHandle) {
     });
 }
 
+/// The catalog being tried again after the load at startup failed, where the
+/// startup scan could read it: its rows carry every restriction, so only the
+/// network's own copy is missing. Set at most once a launch.
+static LATE_CATALOG: std::sync::Mutex<Option<tokio::task::JoinHandle<Option<KnownFileList>>>> =
+    std::sync::Mutex::new(None);
+
+/// How often, and how many times, it is tried before the user is told.
+const LATE_CATALOG_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const LATE_CATALOG_TRIES: u32 = 12;
+
+/// Read the catalog once whatever holds it lets go. `None` when it still did
+/// not after `tries`, or the trouble is not one that passes.
+async fn load_catalog_late(
+    known_path: std::path::PathBuf,
+    every: std::time::Duration,
+    tries: u32,
+) -> Option<KnownFileList> {
+    for _ in 0..tries {
+        tokio::time::sleep(every).await;
+        let known_path = known_path.clone();
+        match tokio::task::spawn_blocking(move || KnownFileList::load_checked(&known_path)).await {
+            Ok(Ok(known)) => return known.was_read_in_full().then_some(known),
+            Ok(Err(e)) if e.is::<crate::storage::known_files::CatalogUnreadable>() => {
+                debug!("Still no catalog: {e}");
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Take in a catalog read only after `why`, and offer what waited for it.
+#[allow(clippy::too_many_arguments)]
+async fn adopt_late_catalog(
+    state: &mut NetworkState,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    app_handle: &crate::host::AppHandle,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    known_files: &mut KnownFileList,
+    shared_friends_only_hashes: &upload_server::SharedFriendsOnlyHashes,
+    loaded: KnownFileList,
+    why: &str,
+) {
+    known_files.absorb_missing_from(loaded);
+    if !known_files.is_authoritative() {
+        notify_catalog_unreadable(app_handle);
+    }
+    sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);
+    upload_server::publish_known_records(&state.known_records_shared, known_files);
+    or_index_friends_only_from_known(local_index, known_files).await;
+    let shared_n = publish_kad_completes_from_index(state, local_index, known_files).await;
+    let partial_n =
+        publish_kad_partials_from_transfers(state, transfer_manager, local_index, known_files).await;
+    if shared_n + partial_n as usize > 0 {
+        state.first_publish_done = true;
+    }
+    state.request_offer_files = true;
+    hydrate_ember_publish_schedule(
+        known_files,
+        state.ember_source_address.since,
+        &mut state.ember_source_publish_at,
+        &mut state.ember_source_publish_unix,
+        &mut state.ember_keyword_publish_at,
+        &mut state.ember_keyword_publish_unix,
+        &mut state.ember_published_sources,
+    );
+    info!(
+        "Recovered known.met after {why}: {shared_n} public shares + {partial_n} partial \
+         downloads registered"
+    );
+}
+
 /// If this session lost the catalog (damaged and set aside, or gone after it
 /// had been seen), sharing now fails closed: nothing is offered unless the
 /// user shared it themselves, which otherwise looked like a Library emptied
@@ -61,6 +133,35 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
     deferred_disk_loads: &mut Option<tokio::task::JoinHandle<DeferredDiskLoads>>,
     known_met_ready: &mut bool,
 ) {
+    let late = {
+        let mut slot = LATE_CATALOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|handle| handle.is_finished()) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(handle) = late {
+        match handle.await.ok().flatten() {
+            Some(loaded) => {
+                adopt_late_catalog(
+                    state,
+                    local_index,
+                    app_handle,
+                    transfer_manager,
+                    known_files,
+                    shared_friends_only_hashes,
+                    loaded,
+                    "another program let go of it",
+                )
+                .await;
+            }
+            None => {
+                error!("known.met still cannot be read; nothing is shared publicly this session");
+                notify_catalog_unreadable(app_handle);
+            }
+        }
+    }
     if let Some(handle) = deferred_disk_loads.as_mut() {
         if handle.is_finished() {
             match deferred_disk_loads.take().unwrap().await {
@@ -107,10 +208,20 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
                     upload_server::publish_known_records(&state.known_records_shared, known_files);
                     or_index_friends_only_from_known(local_index, known_files).await;
                     *known_met_ready = true;
-                    if !known_files.is_authoritative() {
+                    if known_files.is_authoritative() {
+                        notify_catalog_reset_if_lost(app_handle);
+                    } else if crate::storage::known_files::unread_at_startup() {
+                        // The scan went without it too, which reading it now
+                        // would not mend.
                         notify_catalog_unreadable(app_handle);
                     } else {
-                        notify_catalog_reset_if_lost(app_handle);
+                        warn!("known.met could not be read for the network; trying again for a minute");
+                        let late = tokio::spawn(load_catalog_late(
+                            state.data_dir.join("known.met"),
+                            LATE_CATALOG_EVERY,
+                            LATE_CATALOG_TRIES,
+                        ));
+                        *LATE_CATALOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(late);
                     }
                     // Startup scan often finishes (and no-ops AnnounceFiles)
                     // against the placeholder catalog a few hundred ms
@@ -194,41 +305,17 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
                     .await
                     {
                         Ok(Ok(loaded)) => {
-                            known_files.absorb_missing_from(loaded);
-                            if !known_files.is_authoritative() {
-                                notify_catalog_unreadable(app_handle);
-                            }
-                            sync_shared_friends_only_hashes(
-                                shared_friends_only_hashes,
-                                known_files,
-                            );
-                            upload_server::publish_known_records(
-                                &state.known_records_shared,
-                                known_files,
-                            );
-                            or_index_friends_only_from_known(local_index, known_files).await;
-                            let shared_n = publish_kad_completes_from_index(
+                            adopt_late_catalog(
                                 state,
                                 local_index,
-                                known_files,
-                            )
-                            .await;
-                            let partial_n = publish_kad_partials_from_transfers(
-                                state,
+                                app_handle,
                                 transfer_manager,
-                                local_index,
                                 known_files,
+                                shared_friends_only_hashes,
+                                loaded,
+                                "the deferred load panicked",
                             )
                             .await;
-                            if shared_n + partial_n as usize > 0 {
-                                state.first_publish_done = true;
-                            }
-                            state.request_offer_files = true;
-                            info!(
-                                "Recovered known.met after the deferred load panicked: \
-                                 {shared_n} public shares + {partial_n} partial downloads \
-                                 registered; sharing stays enabled"
-                            );
                         }
                         Ok(Err(load_err)) => {
                             error!(
@@ -264,6 +351,27 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tried again while it is held, and given up on when it stays so.
+    #[tokio::test]
+    async fn a_catalog_held_at_startup_is_read_once_it_is_let_go() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-late-catalog-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        // A folder in its place stands in for a file another program holds.
+        let known_path = dir.join("known.met");
+        std::fs::create_dir_all(&known_path).unwrap();
+        let every = std::time::Duration::from_millis(1);
+        assert!(load_catalog_late(known_path.clone(), every, 1).await.is_none());
+
+        let late = tokio::spawn(load_catalog_late(known_path.clone(), every, 60));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::remove_dir(&known_path).unwrap();
+        assert!(late.await.unwrap().is_some_and(|known| known.was_read_in_full()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_filter_turned_on_during_startup_stays_closed_when_its_list_cannot_be_read() {

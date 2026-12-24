@@ -1102,7 +1102,7 @@ pub(in crate::network) async fn on_search_poll_tick(
                             if is_new {
                                 state.ember_payload_dirty = true;
                             }
-                            pfs.set_kad_callback_buddy(
+                            if !pfs.set_kad_callback_buddy(
                                 cb_src.ip,
                                 cb_src.tcp_port,
                                 buddy_ip,
@@ -1110,7 +1110,9 @@ pub(in crate::network) async fn on_search_poll_tick(
                                 buddy_hash.0,
                                 cb_src.source_user_hash,
                                 is_new,
-                            );
+                            ) {
+                                continue;
+                            }
                             if we_are_unreachable {
                                 let broker_started = if !cb_src.is_ember_capable {
                                     debug!(
@@ -1729,7 +1731,6 @@ pub(in crate::network) async fn on_search_poll_tick(
                 let candidates: Vec<kad::types::KadContact> = search.closest.iter()
                     .filter(|c| {
                         !search.store_sent.contains(&c.id)
-                            && !state.overloaded_nodes.contains_key(&c.ip)
                             && search.responded_during_lookup.contains(&c.id)
                             && kad::search::within_search_tolerance_pub(&search.target, &c.id)
                     })
@@ -1782,7 +1783,6 @@ pub(in crate::network) async fn on_search_poll_tick(
                 let candidates: Vec<&kad::types::KadContact> = search.closest.iter()
                     .filter(|c| {
                         !already_published.contains(&c.id)
-                            && !state.overloaded_nodes.contains_key(&c.ip)
                             && responded.contains(&c.id)
                             && kad::search::within_search_tolerance_pub(&search.target, &c.id)
                     })
@@ -1880,7 +1880,6 @@ pub(in crate::network) async fn on_search_poll_tick(
                 // remotely and weakens note availability.
                 for contact in search.closest.iter()
                     .filter(|c| !already_published.contains(&c.id)
-                        && !state.overloaded_nodes.contains_key(&c.ip)
                         && search.responded_during_lookup.contains(&c.id)
                         && kad::search::within_search_tolerance_pub(&search.target, &c.id))
                     .take(remaining) {

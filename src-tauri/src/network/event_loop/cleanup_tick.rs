@@ -518,8 +518,8 @@ pub(in crate::network) async fn on_cleanup_tick(
             // clearing the whole table preserves correlation for
             // every reask sent in roughly the last reask cycle.
             let now = std::time::Instant::now();
-            state.pending_udp_reasks.retain(|_, (_, sent_at)| {
-                !crate::network::state::udp_reask_unanswered(*sent_at, now)
+            state.pending_udp_reasks.retain(|_, reask| {
+                !crate::network::state::udp_reask_unanswered(reask.sent_at, now)
             });
             // Pathological fallback: if a flood of reasks was sent
             // inside the same age window and age-based eviction

@@ -17,8 +17,8 @@
 //!
 //! UTF-8, one regex per line. A line starting with `#` is a comment; a `#`
 //! later in a line is part of the pattern. A file from before
-//! [`FORMAT_MARKER`] may also carry a note after a pattern (`VeryCD # why`),
-//! which is still left off. Blank lines are ignored. Patterns are
+//! [`FORMAT_MARKER`] may also carry a note after a pattern (`VeryCD #why`,
+//! `VeryCD# why`), which is still left off. Blank lines are ignored. Patterns are
 //! Rust-flavour regex (the `regex` crate's syntax) with case-insensitive
 //! matching enabled implicitly (the leading `(?i)` is added if absent).
 //!
@@ -73,23 +73,69 @@ const FORMAT_MARKER: &str = "# ember-antileech-format: 2";
 /// The pattern on one line of the file, empty for a comment. `marked` is
 /// whether the file carries [`FORMAT_MARKER`].
 ///
-/// In an older file only a `#` standing alone between spaces starts a note:
-/// that is how one is written after a pattern, and leaves a `#` inside a
-/// pattern to it.
+/// In an older file a `#` with a space before it starts a note, and so does
+/// one with a space only after it unless hardly anything comes before (`C# x`).
+/// One with text on both sides, or ending the line, may as well belong to the
+/// pattern and is left to it: a pattern cut short can block clients it was
+/// never meant for, where one read whole at worst blocks none. For the same
+/// reason no note is taken off that leaves something other than a working
+/// pattern of its own, as in `BadMod| # why` or `Bad[ #]Mod`.
 fn pattern_on_line(line: &str, marked: bool) -> &str {
     let line = line.trim();
     if line.starts_with('#') {
         return "";
     }
-    if marked {
+    if marked || !line.contains('#') {
         return line;
     }
-    let note = line.char_indices().find(|&(at, c)| {
-        c == '#'
-            && line[..at].ends_with(char::is_whitespace)
-            && line[at + 1..].chars().next().is_none_or(char::is_whitespace)
-    });
-    note.map_or(line, |(at, _)| line[..at].trim_end())
+    for (at, _) in line.match_indices('#') {
+        let pattern = line[..at].trim_end();
+        let spaced = line[..at].ends_with(char::is_whitespace);
+        let begins_note = spaced
+            || (line[at + 1..].starts_with(char::is_whitespace) && pattern.chars().count() >= 3);
+        if begins_note && stands_alone(pattern) {
+            if !spaced {
+                warn!("AntiLeech: reading {line:?} as the pattern {pattern:?} and a note");
+            }
+            return pattern;
+        }
+    }
+    if blocks_everyone(line) {
+        warn!("AntiLeech: leaving out {line:?}, which would match every client");
+        return "";
+    }
+    warn!(
+        "AntiLeech: reading the `#` in {line:?} as part of the pattern; if it begins a note, \
+         remove the note in Settings"
+    );
+    line
+}
+
+/// Whether `pattern` can be used without the note after it.
+fn stands_alone(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && pattern.len() <= MAX_PATTERN_LEN
+        && compile_pattern(pattern).is_ok()
+        && !blocks_everyone(pattern)
+}
+
+/// Whether `pattern` matches any client there is, going by a few that have
+/// little in common.
+fn blocks_everyone(pattern: &str) -> bool {
+    const UNRELATED_CLIENTS: &[&str] =
+        &["eMule 0.50", "aMule 2.3.3", "MLDonkey 3.1.6", "Shareaza 2.7.10.2", "Hydranode 0.3.1"];
+    pattern.len() <= MAX_PATTERN_LEN
+        && compile_pattern(pattern).is_ok_and(|pattern| {
+            pattern.is_match("") || UNRELATED_CLIENTS.iter().all(|client| pattern.is_match(client))
+        })
+}
+
+fn compile_pattern(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
 }
 
 /// Memory budget passed to the `regex` crate when compiling a pattern.
@@ -269,12 +315,7 @@ impl AntiLeechFilter {
             // standalone with an explicit `size_limit` so a pathological
             // regex that would compile to a multi-MB DFA is rejected
             // here instead of slowing the upload hot path.
-            let compile_result = regex::RegexBuilder::new(pat)
-                .case_insensitive(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .dfa_size_limit(REGEX_SIZE_LIMIT)
-                .build();
-            match compile_result {
+            match compile_pattern(pat) {
                 Ok(_) => accepted.push(pat.clone()),
                 Err(e) => errors.push((pat.clone(), e)),
             }
@@ -736,6 +777,37 @@ MagicMule
         assert_eq!(older.patterns(), ["BadMod|#spam", "VeryCD", "xMule"]);
         assert!(older.check("eMule 0.50").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A note in a file from before the marker comes off however it was
+    /// written, unless what is left is no pattern of its own.
+    #[test]
+    fn a_note_in_an_older_file_comes_off_only_where_a_pattern_is_left() {
+        for (line, pattern) in [
+            ("VeryCD #credit gaming", "VeryCD"),
+            ("VeryCD\t# credit gaming", "VeryCD"),
+            ("VeryCD# note", "VeryCD"),
+            ("BadMod|#spam # note", "BadMod|#spam"),
+            ("Bad[ #]Mod # note", "Bad[ #]Mod"),
+            // Part of the pattern, or not to be told from it.
+            ("BadMod|#spam", "BadMod|#spam"),
+            ("VeryCD#note", "VeryCD#note"),
+            ("Bad[ #]Mod", "Bad[ #]Mod"),
+            ("C#", "C#"),
+            ("C# client", "C# client"),
+            // What is left would match everyone.
+            ("BadMod| # why", "BadMod| # why"),
+            (".* # everyone", ".* # everyone"),
+            ("e # everyone", "e # everyone"),
+            ("BadMod|| # why", ""),
+            ("# VeryCD", ""),
+        ] {
+            assert_eq!(pattern_on_line(line, false), pattern, "{line}");
+            assert!(pattern.is_empty() || !blocks_everyone(pattern), "{line}");
+            if !line.starts_with('#') {
+                assert_eq!(pattern_on_line(line, true), line, "a marked file is read as it is");
+            }
+        }
     }
 
     /// A list that cannot run leaves the filter turned on for the next one.

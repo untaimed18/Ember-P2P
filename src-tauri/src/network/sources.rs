@@ -553,7 +553,7 @@ pub(super) async fn redial_due_active_sources(
                 && state
                     .pending_udp_reasks
                     .get(&(ip, udp_port))
-                    .is_some_and(|(_, sent_at)| !crate::network::state::udp_reask_unanswered(*sent_at, now));
+                    .is_some_and(|reask| !crate::network::state::udp_reask_unanswered(reask.sent_at, now));
             if udp_reask_open
                 || ed2k::multi_source::has_live_session(tid, user_hash, ip)
                 || ed2k::peer_sessions::is_busy(user_hash, ip, port)

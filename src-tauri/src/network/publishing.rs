@@ -167,6 +167,107 @@ pub(super) fn hash16_has_public_copy(
         .is_some_and(|f| !f.friends_only)
 }
 
+/// Whether our note on `hash` may go out to KAD: it names the file, its size
+/// and its hash, under our KAD id.
+///
+/// eMule publishes notes only from its shared list (SharedFileList.cpp:
+/// 1439-1452), so for a file we hold it takes a public share or a public
+/// download. That also covers a file whose folder left the library: the
+/// catalog still knows it, and nothing says it is shared. A note on a file we
+/// never had says nothing of our library and is allowed. Until the catalog and
+/// the share intent are in, we cannot tell which is which, and none is.
+pub(super) fn kad_note_may_publish<'a>(
+    hash: &[u8; 16],
+    local_index: &crate::search::index::LocalIndex,
+    known_files: &KnownFileList,
+    transfers: impl IntoIterator<Item = &'a Transfer>,
+) -> bool {
+    if !known_files.is_authoritative()
+        || known_files.is_denied(hash)
+        || hash16_is_friends_only(hash, local_index, known_files)
+        || crate::storage::share_intent::friends_only_hashes_if_ready().contains(hash)
+    {
+        return false;
+    }
+    let mut held = known_files.find_by_hash(hash).is_some()
+        || crate::sharing::feed_files::hidden_share(hash).is_some();
+    let mut public = false;
+    let hex = hex::encode(hash);
+    let upper = hex.to_ascii_uppercase();
+    for row in local_index.files_with_hash(&hex).chain(local_index.files_with_hash(&upper)) {
+        if row.friends_only {
+            return false;
+        }
+        held = true;
+        public |= row.shared;
+    }
+    for transfer in transfers {
+        if transfer.direction != TransferDirection::Download
+            || !transfer.file_hash.eq_ignore_ascii_case(&hex)
+        {
+            continue;
+        }
+        let completed = matches!(transfer.status, TransferStatus::Completed);
+        // Once complete, the friend's restriction is on the record above, and
+        // may have been lifted there since.
+        if (transfer.friends_only && !completed)
+            || crate::sharing::feed_files::is_internal_fetch(&transfer.id)
+            || crate::sharing::feed_downloads::is_private(&transfer.id)
+        {
+            return false;
+        }
+        public |= !completed && !matches!(transfer.status, TransferStatus::Failed);
+    }
+    public || !held
+}
+
+/// [`kad_note_may_publish`] by the state as it is now.
+pub(super) async fn kad_note_may_publish_now(
+    file_hash: &KadId,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &KnownFileList,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+) -> bool {
+    let hash = kad_id_to_md4_bytes(file_hash);
+    let hex = hex::encode(hash);
+    let transfers: Vec<Transfer> = {
+        let mgr = transfer_manager.read().await;
+        mgr.active
+            .values()
+            .chain(mgr.queue.iter())
+            .filter(|transfer| transfer.file_hash.eq_ignore_ascii_case(&hex))
+            .cloned()
+            .collect()
+    };
+    let index = local_index.read().await;
+    kad_note_may_publish(&hash, &index, known_files, &transfers)
+}
+
+/// The running store searches for notes on any of `kad_ids`.
+pub(super) fn note_searches_for(
+    pending: &HashMap<SearchId, PendingNotePublish>,
+    kad_ids: &HashSet<KadId>,
+) -> Vec<SearchId> {
+    pending
+        .iter()
+        .filter(|(_, note)| kad_ids.contains(&note.file_hash))
+        .map(|(sid, _)| *sid)
+        .collect()
+}
+
+/// End store searches before they are done. Their packets go out from the
+/// pending maps as the walk finds nodes, so nothing more is sent.
+pub(super) fn stop_store_searches(state: &mut NetworkState, stores: Vec<SearchId>) {
+    for sid in stores {
+        state.store_source_searches.remove(&sid);
+        state.store_keyword_searches.remove(&sid);
+        state.pending_note_publishes.remove(&sid);
+        if let Some(removed) = state.search_manager.remove(&sid) {
+            state.routing_table.release_contacts_in_use(&removed.in_use_ids);
+        }
+    }
+}
+
 /// Register active/queued public downloads for KAD source publish. No-ops
 /// until known.met is authoritative so a disk-only friends-only hash is not
 /// advertised in the startup window.
@@ -351,6 +452,9 @@ pub(super) fn collect_known_friends_only_hashes(known_files: &KnownFileList) -> 
 /// take an offer back; the offers still queued are checked again as they go
 /// out, and what was offered stays in `offered_ed2k_hashes`, so sharing it
 /// again is not a republish.
+///
+/// Our notes on the files stay in `published_notes`, held back by
+/// [`kad_note_may_publish`] for as long as the files are.
 pub(super) fn withdraw_from_open_network(
     state: &mut NetworkState,
     known_files: &mut KnownFileList,
@@ -378,14 +482,9 @@ pub(super) fn withdraw_from_open_network(
                 .filter(|(_, batch)| batch.file_hashes.iter().any(|hash| kad_ids.contains(hash)))
                 .map(|(sid, _)| *sid),
         )
+        .chain(note_searches_for(&state.pending_note_publishes, &kad_ids))
         .collect();
-    for sid in stores {
-        state.store_source_searches.remove(&sid);
-        state.store_keyword_searches.remove(&sid);
-        if let Some(removed) = state.search_manager.remove(&sid) {
-            state.routing_table.release_contacts_in_use(&removed.in_use_ids);
-        }
-    }
+    stop_store_searches(state, stores);
     retract_ember_publish(state, known_files, hashes);
     state.ember_payload_dirty = true;
     if state.server_connected {
@@ -899,6 +998,95 @@ mod known_friends_only_snapshot_tests {
             !transfer_may_advertise_partial(&known, &restricted, &download_of(hash, false)),
             "known.met restrictions still apply to unflagged transfers"
         );
+    }
+
+    #[test]
+    fn a_note_waits_for_the_catalog_and_the_share_intent() {
+        let (hash, index) = ([0x61; 16], LocalIndex::new());
+        let mut known = KnownFileList::new();
+        assert!(!kad_note_may_publish(&hash, &index, &known, []), "catalog not read yet");
+        known.mark_authoritative_for_tests();
+        known.set_denied_for_tests(crate::storage::share_intent::DeniedHashes::everything());
+        assert!(!kad_note_may_publish(&hash, &index, &known, []), "share intent not settled");
+        known.set_denied_for_tests(Default::default());
+        assert!(kad_note_may_publish(&hash, &index, &known, []), "a file we never had");
+    }
+
+    /// The note names the file, so it follows the file off the open network
+    /// and back.
+    #[test]
+    fn a_note_goes_out_only_while_the_file_is_public() {
+        let hash = [0x62; 16];
+        let mut known = KnownFileList::new();
+        known.mark_authoritative_for_tests();
+        known.add_or_update(rec(hash, false, "/a.bin"));
+        let index_of = |shared: bool, friends_only: bool| {
+            let mut row = public_share(&hex::encode(hash));
+            row.shared = shared;
+            row.friends_only = friends_only;
+            let mut index = LocalIndex::new();
+            index.add_file(row);
+            index
+        };
+        let public = index_of(true, false);
+        assert!(kad_note_may_publish(&hash, &public, &known, []));
+        assert!(!kad_note_may_publish(&hash, &index_of(true, true), &known, []), "friends-only row");
+        assert!(!kad_note_may_publish(&hash, &index_of(false, false), &known, []), "unshared row");
+        assert!(
+            !kad_note_may_publish(&hash, &LocalIndex::new(), &known, []),
+            "its folder left the library"
+        );
+
+        known.set_denied_for_tests(crate::storage::share_intent::DeniedHashes::of(&[hash]));
+        assert!(!kad_note_may_publish(&hash, &public, &known, []), "denied over a public row");
+        known.set_denied_for_tests(Default::default());
+        known.set_unsettled_lifts(crate::storage::known_files::UnsettledLifts {
+            shared: HashSet::from([hash]),
+            ..Default::default()
+        });
+        assert!(!kad_note_may_publish(&hash, &public, &known, []), "withheld until saved");
+        known.set_unsettled_lifts(Default::default());
+        known.find_by_hash_mut(&hash).unwrap().friends_only = true;
+        assert!(!kad_note_may_publish(&hash, &public, &known, []), "friends-only record");
+        known.find_by_hash_mut(&hash).unwrap().friends_only = false;
+        assert!(kad_note_may_publish(&hash, &public, &known, []), "public again");
+    }
+
+    #[test]
+    fn a_note_on_a_restricted_download_stays_home() {
+        let hash = [0x63; 16];
+        let index = LocalIndex::new();
+        let mut known = KnownFileList::new();
+        known.mark_authoritative_for_tests();
+        assert!(kad_note_may_publish(&hash, &index, &known, &[download_of(hash, false)]));
+        assert!(!kad_note_may_publish(&hash, &index, &known, &[download_of(hash, true)]));
+        assert!(
+            kad_note_may_publish(&hash, &index, &known, &[download_of([0x64; 16], true)]),
+            "another file's download has no say"
+        );
+        known.add_or_update(rec(hash, false, "/a.bin"));
+        assert!(
+            kad_note_may_publish(&hash, &index, &known, &[download_of(hash, false)]),
+            "a public download shares it"
+        );
+    }
+
+    #[test]
+    fn withdrawing_files_picks_only_their_running_note_searches() {
+        let note = |n: u8| {
+            let file_hash = KadId([n; 16]);
+            PendingNotePublish {
+                file_hash,
+                rating: 5,
+                comment: String::new(),
+                file_name: None,
+                file_size: None,
+                message: build_publish_notes_message(KadId([9; 16]), file_hash, None, None, None, 5, ""),
+            }
+        };
+        let pending = HashMap::from([(SearchId(1), note(1)), (SearchId(2), note(2))]);
+        assert_eq!(note_searches_for(&pending, &HashSet::from([KadId([2; 16])])), [SearchId(2)]);
+        assert!(note_searches_for(&pending, &HashSet::from([KadId([3; 16])])).is_empty());
     }
 
     /// A download from a feed is private: its partial goes nowhere.

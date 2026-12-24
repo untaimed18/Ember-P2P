@@ -595,7 +595,9 @@ pub(in crate::network) async fn save_on_shutdown(
             let writer = tokio::task::spawn_blocking(move || {
                 let _ownership = ownership;
                 plan.prepare(&mut snapshot);
-                snapshot.save(&known_path).map(|_| !snapshot.is_dirty())
+                // The commands are saved once known.met is, whatever became of
+                // its companion known_paths.dat.
+                snapshot.save_reporting(&known_path)
             });
             let write_deadline =
                 shutdown_phase_deadline(shutdown_deadline, std::time::Duration::from_secs(5));

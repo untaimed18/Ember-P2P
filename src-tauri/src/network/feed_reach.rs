@@ -32,7 +32,8 @@ use crate::network::ember::crypto::{
     derive_feed_presence_capability, derive_pairwise_presence_capability, node_id_from_ed25519_bytes,
     pairwise_capability_epoch,
 };
-use crate::network::ed2k::friend_connect::member_dial_refusal;
+use crate::network::ed2k::friend_connect::{member_dial_refusal, serve_punch_refusal};
+use crate::network::ed2k::upload::ServeDialRefusal;
 use crate::network::ember::{attach_stream, attach_tcp, relay};
 use crate::network::rendezvous;
 
@@ -234,6 +235,9 @@ pub struct PunchResponder {
     pub quic_port: u16,
     pub nat_type: u8,
     pub external_ip: Option<IpAddr>,
+    /// `AppSettings::filter_incoming_connections`, which the follower's own
+    /// connection to us is judged by.
+    pub filter_incoming: bool,
 }
 
 /// Answer `info`, a punch whose capability is the presence of our feed: a
@@ -241,7 +245,10 @@ pub struct PunchResponder {
 /// acknowledged; then registered back, so the follower learns where to dial,
 /// and dialled toward, which opens our NAT to its dial. Its connection lands
 /// in the QUIC accept loop, which serves the feed stream to anyone.
-pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo) {
+///
+/// `false` for one left unacknowledged, to be answered from the next poll: its
+/// address cannot be judged while the IP filter is being read.
+pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo) -> bool {
     let ack = |info: &relay::PunchInfo| {
         let info = info.clone();
         let (url, hash, secret) = (responder.rendezvous_url.clone(), responder.our_hash, responder.our_secret);
@@ -255,7 +262,7 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
         Ok(protocol) => protocol,
         Err(e) => {
             debug!("Feed punch: protocol probe failed: {e}");
-            return;
+            return true;
         }
     };
     // The follower's key comes from its signed registration, which only an
@@ -264,15 +271,15 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
         || relay::verify_punch_register_proof(&info, protocol).is_err()
     {
         ack(&info).await;
-        return;
+        return true;
     }
     let Some(follower) = node_id_from_ed25519_bytes(&info.from_pubkey) else {
         ack(&info).await;
-        return;
+        return true;
     };
     let Ok(ip) = info.ip.parse::<IpAddr>() else {
         ack(&info).await;
-        return;
+        return true;
     };
     let routable = match ip {
         IpAddr::V4(v4) => !crate::security::is_special_use_v4(v4),
@@ -281,14 +288,15 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
     let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&responder.our_secret).verifying_key().to_bytes();
     let ours = own_feed_for_capability(&our_pubkey, info.epoch, &info.capability).is_some();
     let follower_addr = SocketAddr::new(ip, info.port);
-    if !ours
-        || !routable
-        || info.port == 0
-        || member_dial_refusal(follower_addr).is_some()
-        || !take_punch_slot(follower)
-    {
+    // By the listener's rule: the follower's own connection is what is served.
+    let refusal = serve_punch_refusal(follower_addr, responder.filter_incoming);
+    if ours && routable && info.port != 0 && matches!(refusal, Some(ServeDialRefusal::NotNow(_))) {
+        debug!("Feed punch: {follower_addr} waits for the next poll: {refusal:?}");
+        return false;
+    }
+    if !ours || !routable || info.port == 0 || refusal.is_some() || !take_punch_slot(follower) {
         ack(&info).await;
-        return;
+        return true;
     }
     ack(&info).await;
     debug!("Feed punch: answering a follower at {follower_addr}");
@@ -331,6 +339,7 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
         }
     };
     tokio::join!(reciprocate, dial);
+    true
 }
 
 /// Serve the list a follower asks for over a relayed `ws`, as the feed's

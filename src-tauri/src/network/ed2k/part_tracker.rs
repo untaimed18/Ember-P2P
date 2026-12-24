@@ -979,6 +979,17 @@ impl PartTracker {
         self.all_complete() && self.in_progress_part_count() == 0
     }
 
+    /// Whether a peer holding `parts` has none we still miss, for eMule's
+    /// `DS_NONEEDEDPARTS`. `false` when that cannot be told: an empty map is a
+    /// complete source, one shorter than the file is not about it, and a file
+    /// with nothing missing may yet fail verification.
+    pub fn needs_none_of(&self, parts: &[bool]) -> bool {
+        !parts.is_empty()
+            && parts.len() >= self.part_count
+            && !self.all_complete()
+            && !(0..self.part_count).any(|i| parts[i] && !self.is_part_complete(i))
+    }
+
     pub fn completed_count(&self) -> usize {
         (0..self.part_count)
             .filter(|&i| self.is_part_complete(i))
@@ -2436,6 +2447,22 @@ fn write_gap_tag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a UDP answer's part map says about a peer we wait for.
+    #[test]
+    fn a_peer_is_not_needed_only_when_it_lacks_every_missing_part() {
+        let mut tracker = PartTracker::new(PARTSIZE * 3, Path::new("needed.part"));
+        tracker.mark_complete(0);
+        assert!(tracker.needs_none_of(&[true, false, false]));
+        assert!(tracker.needs_none_of(&[true, false, false, true]), "the phantom last part");
+        assert!(tracker.needs_none_of(&[false, false, false]));
+        assert!(!tracker.needs_none_of(&[true, true, false]));
+        assert!(!tracker.needs_none_of(&[]), "a complete source");
+        assert!(!tracker.needs_none_of(&[true, false]), "not this file's map");
+        tracker.mark_complete(1);
+        tracker.mark_complete(2);
+        assert!(!tracker.needs_none_of(&[true, true, true]), "a part may still fail its hash");
+    }
 
     /// Every path that withdraws a verified bit has to advance the global
     /// epoch, because a partial-file upload session may be serving that part

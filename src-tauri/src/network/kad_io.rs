@@ -5,7 +5,7 @@
 //! way `command.rs` does.
 
 use super::*;
-use super::kad::protection::SearchRequester;
+use super::kad::protection::{SearchAnswer, SearchRequester};
 
 pub(super) const FIREWALL_REQ_COOLDOWN_SECS: i64 = 60;
 pub(super) const MAX_FIREWALL_REQ_COOLDOWN_ENTRIES: usize = 4096;
@@ -505,6 +505,7 @@ pub(super) async fn send_kad_search_results(
     socket: &UdpSocket,
     addr: SocketAddr,
     state: &mut NetworkState,
+    answer: SearchAnswer,
     sender_id: KadId,
     target: KadId,
     results: &[kad::messages::SearchResultEntry],
@@ -515,7 +516,7 @@ pub(super) async fn send_kad_search_results(
         return;
     }
     let requester = search_requester(state, addr, valid_receiver_key);
-    let max_datagrams = requester.max_datagrams();
+    let max_datagrams = requester.max_datagrams(answer);
     let mut sent = 0usize;
 
     const HEADER_OVERHEAD: usize = 50;

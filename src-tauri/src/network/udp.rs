@@ -4,6 +4,7 @@
 //! way `command.rs` does.
 
 use super::*;
+use super::kad::protection::SearchAnswer;
 use super::kad::search::SEARCH_RESULT_PAGE_SIZE;
 
 /// Serveable-parts bitmaps for downloads answering UDP reasks without a live
@@ -379,6 +380,288 @@ fn client_udp_reply(
     }
 }
 
+/// How a reask reached us, which settles whether its answer is obfuscated.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ReaskVia {
+    /// `OP_REASKFILEPING` from the downloader itself.
+    Direct { obfuscated: bool },
+    /// `OP_REASKCALLBACKTCP` from our buddy, on the downloader's behalf.
+    Buddy,
+}
+
+/// Answer the downloader at `from` about its place in our upload queue:
+/// `OP_REASKACK`, `OP_FILENOTFOUND`, `OP_QUEUEFULL` or silence.
+///
+/// eMule answers a relayed reask exactly as a direct one (ListenSocket.cpp:
+/// 1768-1870, ClientUDPSocket.cpp:271-370), so both come here and neither
+/// can tell a stranger more about a file than the other would. `from` is the
+/// buddy's word when `via` says so; the caller has vetted the address.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn answer_reask_file_ping(
+    socket: &UdpSocket,
+    from: SocketAddr,
+    reask: &ed2k::messages::ReaskFilePing,
+    via: ReaskVia,
+    state: &NetworkState,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    settings: &AppSettings,
+    upload_queue: &ed2k::upload::UploadQueueRef,
+    credit_manager: &Arc<RwLock<CreditManager>>,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    known_files: &KnownFileList,
+) {
+    let file_hash = reask.file_hash;
+    let hash_hex = hex::encode(file_hash);
+
+    // Both inputs report "public" before the deferred known.met load
+    // lands: hashing seeds index rows with `friends_only: false`,
+    // and `find_by_hash` on the unabsorbed catalog returns `None`.
+    // So an unauthenticated prober that knew the hash could get an
+    // `OP_REASKACK` — file size, and for the enhanced form the whole
+    // parts bitmap — confirming we hold a friends-only file. Fail
+    // closed until the catalog is authoritative, matching the
+    // partial branch below and the TCP serve path's
+    // `!snapshot_ready` rule — closed means silent, not
+    // `OP_FILENOTFOUND`: eMule answers that with `AddDeadSource` +
+    // `RemoveSource` (DownloadClient.cpp:1309-1327), so every peer
+    // queued on us would drop us while the catalog loads, while an
+    // unanswered reask is simply retried.
+    if !known_files.is_authoritative() {
+        debug!("UDP reask from {from} for {hash_hex}: file catalog not loaded; not answering");
+        return;
+    }
+    let restricted = {
+        let idx = local_index.read().await;
+        idx.get_by_hash(&hash_hex).is_some_and(|f| f.friends_only)
+            || known_files
+                .find_by_hash(&file_hash)
+                .is_some_and(|r| r.friends_only)
+            || known_files.is_withheld(&file_hash)
+    };
+    let local_file = {
+        let idx = local_index.read().await;
+        // UDP carries no authenticated peer identity, so this can
+        // only ever answer for public files. Index presence alone
+        // used to be enough, which confirmed possession of both
+        // unshared and friends-only files to any prober.
+        // A complete file's part status is eMule's u16 `0`
+        // (`IsPartFile() ? WritePartStatus : WriteUInt16(0)`),
+        // which `build_reask_ack` writes for an empty bitmap.
+        if restricted {
+            None
+        } else {
+            idx.get_by_hash(&hash_hex)
+                .filter(|file| {
+                    file.is_public_listable() && !known_files.is_denied(&file_hash)
+                })
+                .map(|file| (file.size, Vec::new()))
+                // A feed's list is served to anyone, unlisted.
+                .or_else(|| {
+                    crate::sharing::feed_files::hidden_share(&file_hash)
+                        .map(|share| (share.size, Vec::new()))
+                })
+        }
+    };
+    let partial_candidate = if local_file.is_none()
+        && !restricted
+        && known_files.is_authoritative()
+    {
+        let mgr = transfer_manager.read().await;
+        mgr.active.values().chain(mgr.queue.iter()).find_map(|t| {
+            if t.direction != TransferDirection::Download
+                || t.file_hash != hash_hex
+                || t.friends_only
+                || crate::sharing::feed_downloads::is_private(&t.id)
+                || matches!(
+                    t.status,
+                    TransferStatus::Completed | TransferStatus::Failed
+                )
+            {
+                return None;
+            }
+            Some((t.id.clone(), t.total_size))
+        })
+    } else {
+        None
+    };
+    let partial_file = if let Some((transfer_id, total_size)) = partial_candidate {
+        // Before the read, so a clear that lands during it leaves
+        // the cached copy already stale.
+        let epoch = ed2k::part_tracker::verification_epoch();
+        // An active download already holds its tracker in memory, so
+        // ask that first. Nothing on this path touches the disk: the
+        // recv arm drains up to 20 datagrams per turn before it
+        // returns to `select!`, and anyone who knows a hash we
+        // advertise as partial can send them.
+        match udp_reask_serveable_parts(state, &transfer_id).await {
+            Some(parts) => {
+                remember_reask_parts(&transfer_id, total_size, epoch, Some(&parts));
+                Some((total_size, parts))
+            }
+            // Paused or queued: no live tracker, so answer from the
+            // cached bitmap and refresh it on the blocking pool.
+            None => {
+                let lookup = cached_reask_parts(&transfer_id, total_size);
+                if !matches!(lookup, CachedReaskParts::Fresh(_)) {
+                    spawn_reask_parts_refresh(
+                        transfer_id.clone(),
+                        total_size,
+                        settings.download_folders().part_paths(&transfer_id),
+                    );
+                }
+                match lookup {
+                    CachedReaskParts::Fresh(parts)
+                    | CachedReaskParts::Aging(parts) => {
+                        parts.map(|parts| (total_size, parts))
+                    }
+                    // Silence rather than a guess: a wrong "not
+                    // found" makes the peer drop us as a source,
+                    // while an unanswered reask is simply retried.
+                    CachedReaskParts::Unknown => {
+                        debug!(
+                            "UDP reask from {from} for {hash_hex}: no cached part map yet; not answering"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let file_state = local_file.or(partial_file);
+
+    if let Some((file_size, available_parts)) = file_state {
+        let queue_rank = ed2k::upload::udp_queue_rank_for_peer(
+            upload_queue,
+            credit_manager,
+            local_index,
+            from.ip(),
+            from.port(),
+            &file_hash,
+        )
+        .await;
+        // No row for this peer means it is not on our queue — it was
+        // purged at `MAX_PURGEQUEUETIME`, refused at the per-IP cap,
+        // or never admitted. eMule answers that case with silence,
+        // and the silence is load-bearing: `ClientUDPSocket.cpp:295`
+        // says "Don't answer him ... Force him to establish a TCP
+        // connection", because the peer's UDP ask timing out is the
+        // only thing that sends it back to TCP where it can re-enter
+        // the queue.
+        //
+        // Answering anyway with a rank was the bug. `u16::MAX` is
+        // not a "not queued" sentinel to the peer — `UDPReaskACK`
+        // (`DownloadClient.cpp:1302`) clears its pending flag,
+        // stores 65535 as a real position and stamps
+        // `SetLastAskedTime()`, so a stock eMule parks in
+        // `DS_ONQUEUE` believing it holds a place and will not
+        // reconnect for another `FILEREASKTIME` — 29 minutes, then
+        // the same again, forever. eMule never encodes "not queued"
+        // as a rank in either direction: `GetWaitingPosition`
+        // returns 0 for an absent client and `SendRankingInfo`
+        // refuses to transmit a zero rank.
+        let (rank, encrypt_for) = match queue_rank {
+            // eMule obfuscates its answer to a client it knows wants
+            // that (`ShouldReceiveCryptUDPPackets`), keyed on the
+            // client's user hash; one that obfuscated its ask does.
+            // A relayed ask never says, so there the row decides.
+            ed2k::upload::UdpReasker::Queued { rank, user_hash, wants_crypt } => {
+                let encrypt = match via {
+                    ReaskVia::Direct { obfuscated } => obfuscated,
+                    ReaskVia::Buddy => wants_crypt,
+                };
+                (Some(rank), user_hash.filter(|_| encrypt))
+            }
+            // A banned peer is not on the queue, and gets less than
+            // one that is merely absent: not even `OP_QUEUEFULL`.
+            ed2k::upload::UdpReasker::Banned => {
+                debug!("UDP reask from {from} for {hash_hex}: user hash banned; row dropped");
+                return;
+            }
+            ed2k::upload::UdpReasker::NotQueued => (None, None),
+        };
+        let Some(rank) = rank else {
+            // The one thing eMule does say, and only when its queue
+            // is nearly full, so the peer learns not to keep asking.
+            if upload_queue.lock().await.len() + ed2k::upload::QUEUE_FULL_HEADROOM
+                > ed2k::upload::MAX_UPLOAD_QUEUE_SIZE
+            {
+                let resp = vec![OP_EMULEPROT, ed2k::messages::OP_QUEUEFULL_UDP];
+                let _ = socket.send_to(&resp, from).await;
+                debug!("UDP reask from {from} for {hash_hex}: not queued, queue full");
+            } else {
+                debug!(
+                    "UDP reask from {from} for {hash_hex}: not on our queue; \
+                     staying silent so it reconnects over TCP"
+                );
+            }
+            return;
+        };
+        let enhanced = reask.completed_parts.is_some();
+        let Some(ack_payload) = ed2k::messages::build_reask_ack(
+            file_size,
+            Some(rank),
+            enhanced.then_some(available_parts.as_slice()),
+        ) else {
+            let resp = vec![OP_EMULEPROT, ed2k::messages::OP_FILENOTFOUND_UDP];
+            let resp = client_udp_reply(
+                resp,
+                encrypt_for,
+                state.external_ip,
+                state.obfuscation_enabled,
+            );
+            let _ = socket.send_to(&resp, from).await;
+            debug!("Refused UDP reask from {from} for oversized {hash_hex}");
+            return;
+        };
+        let mut resp = vec![OP_EMULEPROT, ed2k::messages::OP_REASKACK];
+        resp.extend_from_slice(&ack_payload);
+        let resp = client_udp_reply(
+            resp,
+            encrypt_for,
+            state.external_ip,
+            state.obfuscation_enabled,
+        );
+        let _ = socket.send_to(&resp, from).await;
+        debug!(
+            "Answered UDP reask from {from} for {hash_hex}: file available, rank={rank}"
+        );
+    } else if crate::commands::sharing::startup_library_loading() {
+        // The catalog is in but the library is not, so a file we
+        // share may only not be listed yet. Silent for the reason
+        // given above, and for every miss alike, so it does not
+        // tell a restricted file from an absent one.
+        debug!("UDP reask from {from} for {hash_hex}: library not loaded; not answering");
+    } else {
+        let resp = vec![OP_EMULEPROT, ed2k::messages::OP_FILENOTFOUND_UDP];
+        let _ = socket.send_to(&resp, from).await;
+        ed2k::upload::note_reask_file_not_found();
+        debug!("Answered UDP reask from {from} for {hash_hex}: file not found");
+    }
+}
+
+/// Whether we index what `from` publishes under `target`. When not, the publish
+/// gets no answer at all.
+///
+/// K14: eMule returns without a word both while it is UDP-firewalled, when
+/// searchers could not reach the entry, and for a target outside its
+/// tolerance (KademliaUDPListener.cpp:1275-1290, 1406-1420, 1669-1684). A
+/// `PublishRes` is no way to refuse: whatever its load, the publisher counts
+/// it as one more node holding the entry (SearchManager.cpp:569), and a high
+/// load averaged over a keyword's answers stops it publishing that keyword
+/// anywhere for days (Search.cpp:160-166).
+fn takes_publish(udp_firewalled: bool, store: &DhtStore, target: &KadId, from: SocketAddr) -> bool {
+    if udp_firewalled {
+        return false;
+    }
+    let ours = store.is_within_tolerance_for(target, from_ip_v4(from));
+    if !ours {
+        debug!("Publish for {target} from {from} ignored: outside tolerance zone");
+    }
+    ours
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_udp_packet_inner(
     socket: &UdpSocket,
@@ -536,231 +819,20 @@ pub(super) async fn handle_udp_packet_inner(
                         return;
                     }
                 };
-                let file_hash = reask.file_hash;
-                let hash_hex = hex::encode(file_hash);
-
-                // Both inputs report "public" before the deferred known.met load
-                // lands: hashing seeds index rows with `friends_only: false`,
-                // and `find_by_hash` on the unabsorbed catalog returns `None`.
-                // So an unauthenticated prober that knew the hash could get an
-                // `OP_REASKACK` — file size, and for the enhanced form the whole
-                // parts bitmap — confirming we hold a friends-only file. Fail
-                // closed until the catalog is authoritative, matching the
-                // partial branch below and the TCP serve path's
-                // `!snapshot_ready` rule — closed means silent, not
-                // `OP_FILENOTFOUND`: eMule answers that with `AddDeadSource` +
-                // `RemoveSource` (DownloadClient.cpp:1309-1327), so every peer
-                // queued on us would drop us while the catalog loads, while an
-                // unanswered reask is simply retried.
-                if !known_files.is_authoritative() {
-                    debug!("UDP reask from {from} for {hash_hex}: file catalog not loaded; not answering");
-                    return;
-                }
-                let restricted = {
-                    let idx = local_index.read().await;
-                    idx.get_by_hash(&hash_hex).is_some_and(|f| f.friends_only)
-                        || known_files
-                            .find_by_hash(&file_hash)
-                            .is_some_and(|r| r.friends_only)
-                        || known_files.is_withheld(&file_hash)
-                };
-                let local_file = {
-                    let idx = local_index.read().await;
-                    // UDP carries no authenticated peer identity, so this can
-                    // only ever answer for public files. Index presence alone
-                    // used to be enough, which confirmed possession of both
-                    // unshared and friends-only files to any prober.
-                    // A complete file's part status is eMule's u16 `0`
-                    // (`IsPartFile() ? WritePartStatus : WriteUInt16(0)`),
-                    // which `build_reask_ack` writes for an empty bitmap.
-                    if restricted {
-                        None
-                    } else {
-                        idx.get_by_hash(&hash_hex)
-                            .filter(|file| {
-                                file.is_public_listable() && !known_files.is_denied(&file_hash)
-                            })
-                            .map(|file| (file.size, Vec::new()))
-                            // A feed's list is served to anyone, unlisted.
-                            .or_else(|| {
-                                crate::sharing::feed_files::hidden_share(&file_hash)
-                                    .map(|share| (share.size, Vec::new()))
-                            })
-                    }
-                };
-                let partial_candidate = if local_file.is_none()
-                    && !restricted
-                    && known_files.is_authoritative()
-                {
-                    let mgr = transfer_manager.read().await;
-                    mgr.active.values().chain(mgr.queue.iter()).find_map(|t| {
-                        if t.direction != TransferDirection::Download
-                            || t.file_hash != hash_hex
-                            || t.friends_only
-                            || crate::sharing::feed_downloads::is_private(&t.id)
-                            || matches!(
-                                t.status,
-                                TransferStatus::Completed | TransferStatus::Failed
-                            )
-                        {
-                            return None;
-                        }
-                        Some((t.id.clone(), t.total_size))
-                    })
-                } else {
-                    None
-                };
-                let partial_file = if let Some((transfer_id, total_size)) = partial_candidate {
-                    // Before the read, so a clear that lands during it leaves
-                    // the cached copy already stale.
-                    let epoch = ed2k::part_tracker::verification_epoch();
-                    // An active download already holds its tracker in memory, so
-                    // ask that first. Nothing on this path touches the disk: the
-                    // recv arm drains up to 20 datagrams per turn before it
-                    // returns to `select!`, and anyone who knows a hash we
-                    // advertise as partial can send them.
-                    match udp_reask_serveable_parts(state, &transfer_id).await {
-                        Some(parts) => {
-                            remember_reask_parts(&transfer_id, total_size, epoch, Some(&parts));
-                            Some((total_size, parts))
-                        }
-                        // Paused or queued: no live tracker, so answer from the
-                        // cached bitmap and refresh it on the blocking pool.
-                        None => {
-                            let lookup = cached_reask_parts(&transfer_id, total_size);
-                            if !matches!(lookup, CachedReaskParts::Fresh(_)) {
-                                spawn_reask_parts_refresh(
-                                    transfer_id.clone(),
-                                    total_size,
-                                    settings.download_folders().part_paths(&transfer_id),
-                                );
-                            }
-                            match lookup {
-                                CachedReaskParts::Fresh(parts)
-                                | CachedReaskParts::Aging(parts) => {
-                                    parts.map(|parts| (total_size, parts))
-                                }
-                                // Silence rather than a guess: a wrong "not
-                                // found" makes the peer drop us as a source,
-                                // while an unanswered reask is simply retried.
-                                CachedReaskParts::Unknown => {
-                                    debug!(
-                                        "UDP reask from {from} for {hash_hex}: no cached part map yet; not answering"
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    None
-                };
-                let file_state = local_file.or(partial_file);
-
-                if let Some((file_size, available_parts)) = file_state {
-                    let queue_rank = ed2k::upload::udp_queue_rank_for_peer(
-                        upload_queue,
-                        credit_manager,
-                        local_index,
-                        from.ip(),
-                        from.port(),
-                        &file_hash,
-                    )
-                    .await;
-                    // No row for this peer means it is not on our queue — it was
-                    // purged at `MAX_PURGEQUEUETIME`, refused at the per-IP cap,
-                    // or never admitted. eMule answers that case with silence,
-                    // and the silence is load-bearing: `ClientUDPSocket.cpp:295`
-                    // says "Don't answer him ... Force him to establish a TCP
-                    // connection", because the peer's UDP ask timing out is the
-                    // only thing that sends it back to TCP where it can re-enter
-                    // the queue.
-                    //
-                    // Answering anyway with a rank was the bug. `u16::MAX` is
-                    // not a "not queued" sentinel to the peer — `UDPReaskACK`
-                    // (`DownloadClient.cpp:1302`) clears its pending flag,
-                    // stores 65535 as a real position and stamps
-                    // `SetLastAskedTime()`, so a stock eMule parks in
-                    // `DS_ONQUEUE` believing it holds a place and will not
-                    // reconnect for another `FILEREASKTIME` — 29 minutes, then
-                    // the same again, forever. eMule never encodes "not queued"
-                    // as a rank in either direction: `GetWaitingPosition`
-                    // returns 0 for an absent client and `SendRankingInfo`
-                    // refuses to transmit a zero rank.
-                    let (rank, row_user_hash) = match queue_rank {
-                        ed2k::upload::UdpReasker::Queued { rank, user_hash } => {
-                            (Some(rank), user_hash)
-                        }
-                        // A banned peer is not on the queue, and gets less than
-                        // one that is merely absent: not even `OP_QUEUEFULL`.
-                        ed2k::upload::UdpReasker::Banned => {
-                            debug!("UDP reask from {from} for {hash_hex}: user hash banned; row dropped");
-                            return;
-                        }
-                        ed2k::upload::UdpReasker::NotQueued => (None, None),
-                    };
-                    // eMule obfuscates its answer to a client it knows wants
-                    // that (`ShouldReceiveCryptUDPPackets`), keyed on the
-                    // client's user hash; one that obfuscated its ask does.
-                    let encrypt_for = row_user_hash.filter(|_| request_obfuscated);
-                    let Some(rank) = rank else {
-                        // The one thing eMule does say, and only when its queue
-                        // is nearly full, so the peer learns not to keep asking.
-                        if upload_queue.lock().await.len() + ed2k::upload::QUEUE_FULL_HEADROOM
-                            > ed2k::upload::MAX_UPLOAD_QUEUE_SIZE
-                        {
-                            let resp = vec![OP_EMULEPROT, ed2k::messages::OP_QUEUEFULL_UDP];
-                            let _ = socket.send_to(&resp, from).await;
-                            debug!("UDP reask from {from} for {hash_hex}: not queued, queue full");
-                        } else {
-                            debug!(
-                                "UDP reask from {from} for {hash_hex}: not on our queue; \
-                                 staying silent so it reconnects over TCP"
-                            );
-                        }
-                        return;
-                    };
-                    let enhanced = reask.completed_parts.is_some();
-                    let Some(ack_payload) = ed2k::messages::build_reask_ack(
-                        file_size,
-                        Some(rank),
-                        enhanced.then_some(available_parts.as_slice()),
-                    ) else {
-                        let resp = vec![OP_EMULEPROT, ed2k::messages::OP_FILENOTFOUND_UDP];
-                        let resp = client_udp_reply(
-                            resp,
-                            encrypt_for,
-                            state.external_ip,
-                            state.obfuscation_enabled,
-                        );
-                        let _ = socket.send_to(&resp, from).await;
-                        debug!("Refused UDP reask from {from} for oversized {hash_hex}");
-                        return;
-                    };
-                    let mut resp = vec![OP_EMULEPROT, ed2k::messages::OP_REASKACK];
-                    resp.extend_from_slice(&ack_payload);
-                    let resp = client_udp_reply(
-                        resp,
-                        encrypt_for,
-                        state.external_ip,
-                        state.obfuscation_enabled,
-                    );
-                    let _ = socket.send_to(&resp, from).await;
-                    debug!(
-                        "Answered UDP reask from {from} for {hash_hex}: file available, rank={rank}"
-                    );
-                } else if crate::commands::sharing::startup_library_loading() {
-                    // The catalog is in but the library is not, so a file we
-                    // share may only not be listed yet. Silent for the reason
-                    // given above, and for every miss alike, so it does not
-                    // tell a restricted file from an absent one.
-                    debug!("UDP reask from {from} for {hash_hex}: library not loaded; not answering");
-                } else {
-                    let resp = vec![OP_EMULEPROT, ed2k::messages::OP_FILENOTFOUND_UDP];
-                    let _ = socket.send_to(&resp, from).await;
-                    ed2k::upload::note_reask_file_not_found();
-                    debug!("Answered UDP reask from {from} for {hash_hex}: file not found");
-                }
+                answer_reask_file_ping(
+                    socket,
+                    from,
+                    &reask,
+                    ReaskVia::Direct { obfuscated: request_obfuscated },
+                    state,
+                    local_index,
+                    settings,
+                    upload_queue,
+                    credit_manager,
+                    transfer_manager,
+                    known_files,
+                )
+                .await;
                 return;
             }
 
@@ -781,15 +853,50 @@ pub(super) async fn handle_udp_packet_inner(
                     IpAddr::V6(v6) => v6.to_ipv4_mapped(),
                 };
                 if let Some(v4) = v4_opt {
-                    if let Some((file_hash, _)) =
-                        state.pending_udp_reasks.remove(&(v4, from.port()))
-                    {
-                        if let Some(pfs) = state
+                    // The port we hold the source under, which `from` need not have.
+                    if let Some((udp_port, file_hash)) = crate::network::state::take_udp_reask(
+                        &mut state.pending_udp_reasks,
+                        v4,
+                        from.port(),
+                        std::time::Instant::now(),
+                    ) {
+                        if let Some((transfer_id, pfs)) = state
                             .per_file_sources
-                            .values_mut()
-                            .find(|pfs| pfs.file_hash == file_hash)
+                            .iter_mut()
+                            .find(|(_, pfs)| pfs.file_hash == file_hash)
                         {
-                            pfs.apply_udp_reask_ack(v4, from.port(), ack.rank, ack.available_parts);
+                            // As eMule's `ProcessFileStatus` does for a UDP
+                            // answer. Not waited for: a tracker in use leaves it
+                            // to the next answer.
+                            let tracker = state.tracker_registry.lock().get(transfer_id).cloned();
+                            let nothing_needed = ack.available_parts.as_deref().is_some_and(|parts| {
+                                tracker
+                                    .as_ref()
+                                    .and_then(|tracker| tracker.try_read().ok())
+                                    .is_some_and(|tracker| tracker.needs_none_of(parts))
+                            });
+                            pfs.apply_udp_reask_ack(v4, udp_port, ack.rank, ack.available_parts);
+                            let answered: Vec<(u16, Option<[u8; 16]>)> = pfs
+                                .sources
+                                .iter()
+                                .filter(|s| s.ip == v4 && s.udp_port == udp_port)
+                                .map(|s| (s.tcp_port, s.source_user_hash))
+                                .collect();
+                            for (tcp_port, user_hash) in answered {
+                                if nothing_needed {
+                                    // Its queue is free for another download.
+                                    pfs.set_none_needed_parts(v4, tcp_port, None);
+                                    ed2k::peer_sessions::release_queued_file(user_hash, v4, &[tcp_port], &file_hash);
+                                } else {
+                                    ed2k::peer_sessions::renew_queued_file(
+                                        user_hash,
+                                        v4,
+                                        &[tcp_port],
+                                        &file_hash,
+                                        true,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -817,8 +924,12 @@ pub(super) async fn handle_udp_packet_inner(
                     // of our files), demoting healthy sources on unrelated files
                     // and discarding queue ranks we had just learned. It also made
                     // a single unsolicited or source-spoofed datagram authoritative.
-                    let Some((file_hash, _)) = state.pending_udp_reasks.remove(&(v4, from.port()))
-                    else {
+                    let Some((udp_port, file_hash)) = crate::network::state::take_udp_reask(
+                        &mut state.pending_udp_reasks,
+                        v4,
+                        from.port(),
+                        std::time::Instant::now(),
+                    ) else {
                         debug!(
                             "Ignoring unsolicited UDP reask negative response (opcode 0x{opcode:02X}) from {from}"
                         );
@@ -834,7 +945,7 @@ pub(super) async fn handle_udp_packet_inner(
                         .find(|pfs| pfs.file_hash == file_hash)
                     {
                         for src in &mut pfs.sources {
-                            if src.ip == v4 && src.udp_port == from.port() {
+                            if src.ip == v4 && src.udp_port == udp_port {
                                 if !tcp_ports.contains(&src.tcp_port) {
                                     tcp_ports.push(src.tcp_port);
                                 }
@@ -849,7 +960,20 @@ pub(super) async fn handle_udp_packet_inner(
                                         ed2k::sources::DownloadSourceState::OnQueue { rank: None };
                                     src.state_changed = now;
                                     src.last_asked = now;
+                                    ed2k::peer_sessions::renew_queued_file(
+                                        src.source_user_hash,
+                                        v4,
+                                        &[src.tcp_port],
+                                        &file_hash,
+                                        false,
+                                    );
                                 } else {
+                                    ed2k::peer_sessions::release_queued_file(
+                                        src.source_user_hash,
+                                        v4,
+                                        &[src.tcp_port],
+                                        &file_hash,
+                                    );
                                     src.state = ed2k::sources::DownloadSourceState::Failed;
                                     src.state_changed = std::time::Instant::now();
                                     src.fail_count += 1;
@@ -878,7 +1002,7 @@ pub(super) async fn handle_udp_packet_inner(
                             .find(|pfs| pfs.file_hash == file_hash)
                         {
                             pfs.sources
-                                .retain(|src| !(src.ip == v4 && src.udp_port == from.port()));
+                                .retain(|src| !(src.ip == v4 && src.udp_port == udp_port));
                         }
                         for tcp_port in tcp_ports {
                             state
@@ -902,100 +1026,26 @@ pub(super) async fn handle_udp_packet_inner(
                 return;
             }
 
-            // eMule OP_REASKCALLBACKUDP (0x94): we are a Low-ID client
-            // and some other peer's buddy has sent us a UDP packet
-            // addressed to our buddy_id, asking us to relay a reask
-            // through our own buddy over TCP. This is the UDP half of
-            // the buddy-relay-reask flow; its TCP sibling
-            // OP_REASKCALLBACKTCP is handled in
-            // `kad::buddy::run_buddy_reader`, which sends a direct UDP
-            // reask to the destination once we (acting as a buddy)
-            // receive it.
+            // eMule OP_REASKCALLBACKUDP (ClientUDPSocket.cpp:244-270): a peer
+            // queued on the firewalled client we serve as buddy cannot reach
+            // it over UDP, so it asks us to pass its reask on over TCP.
             //
-            // Wire format (matches eMule's CClientUDPSocket::ProcessPacket
-            // case OP_REASKCALLBACKUDP):
-            //   [our_buddy_id:16][trailing payload (>= 1 byte; the
-            //    canonical shape is a 16-byte file_hash)]
+            //   [buddy id:16][the reask: file hash:16, then its extended info]
             //
-            // Outbound TCP payload we emit as OP_REASKCALLBACKTCP to
-            // our buddy:
-            //   [sender_ip:4][sender_port:2][trailing]
-            //
-            // Previously this path was a silent no-op: Low-ID peers
-            // whose reasks were relayed through *their* buddy to us
-            // got no answer at all and silently dropped off our
-            // buddy-accessible queues.
-            //
-            // Security layering (defense in depth; the `buddy_id`
-            // match is the primary gate):
-            //   1. We only act on this opcode when we have an active
-            //      buddy of our own — otherwise there is no TCP path
-            //      to forward to, and accepting the packet would
-            //      accomplish nothing except burn CPU.
-            //   2. The first 16 bytes must match our buddy's KadID.
-            //      Matching the 128-bit ID effectively requires the
-            //      sender to either be our legitimate buddy-pair
-            //      participant or to have observed our Kad traffic —
-            //      it's not brute-forceable and rejects random
-            //      scanning traffic.
-            //   3. Special-use / private / loopback sources are
-            //      refused (matches the `is_special_use_v4` policy
-            //      used elsewhere in this file).
-            //   4. Per-source rate limiting via `flood_protection`
-            //      caps how fast a single IP can fan UDP→TCP
-            //      amplification through our buddy connection — a
-            //      single stray flooder cannot saturate the buddy
-            //      writer.
+            // Only a reask carrying our client's id is relayed. The id is in
+            // that client's published source records, so it is no secret, and
+            // the serving link's budget is what holds down a flood; the
+            // per-source limit above has been charged already.
             if header == OP_EMULEPROT && opcode == ed2k::messages::OP_REASKCALLBACKUDP {
-                if payload.len() < 17 {
-                    debug!(
-                        "OP_REASKCALLBACKUDP from {from} too short ({} bytes, need >= 17)",
-                        payload.len()
-                    );
-                    return;
-                }
-                if state.buddy_manager.state() != BuddyState::Connected {
-                    debug!("OP_REASKCALLBACKUDP from {from} ignored: we have no active buddy to forward through");
-                    return;
-                }
-                let our_buddy_id = match state.buddy_manager.buddy_id() {
-                    Some(id) => *id,
-                    None => {
-                        debug!("OP_REASKCALLBACKUDP from {from} ignored: buddy connected but buddy_id unknown");
-                        return;
-                    }
-                };
-                if payload[..16] != our_buddy_id.0 {
-                    debug!("OP_REASKCALLBACKUDP from {from} rejected: buddy_id mismatch");
-                    return;
-                }
                 if crate::security::is_special_use_v4(from_ipv4) {
                     debug!("OP_REASKCALLBACKUDP from {from} rejected: special-use source IP");
                     return;
                 }
-                // The common eD2K UDP ingress gate above already applied
-                // per-source flood protection for this opcode. Do not charge
-                // the packet twice here; the remaining gates are semantic.
-                let trailing = &payload[16..];
-                let forwarded = state
+                if state
                     .buddy_manager
-                    .forward_reask_callback(from_ipv4, from.port(), trailing)
-                    .await;
-                if forwarded {
-                    // On successful forward the buddy TCP connection has
-                    // taken responsibility for relaying; drop the local
-                    // buddy-info snapshot only if the forward failed and
-                    // `forward_reask_callback` already torn down.
-                    debug!(
-                        "Forwarded OP_REASKCALLBACKUDP from {from} to buddy as OP_REASKCALLBACKTCP ({} trailing bytes)",
-                        trailing.len()
-                    );
-                } else {
-                    // `forward_reask_callback` already disconnected on
-                    // write/timeout; clear shared state so the rest of
-                    // the network task observes the disconnection.
-                    state.buddy_event_rx = None;
-                    *state.shared_buddy_info.write().await = None;
+                    .send_reask_relay(from_ipv4, from.port(), payload)
+                {
+                    debug!("Relayed OP_REASKCALLBACKUDP from {from} to the client we serve as buddy");
                 }
                 return;
             }
@@ -2382,13 +2432,9 @@ pub(super) async fn handle_udp_packet_inner(
                     .await;
                 }
             }
-            if load >= 100 {
-                if let std::net::IpAddr::V4(ipv4) = from.ip() {
-                    let now = crate::network::monotonic_secs();
-                    state.overloaded_nodes.insert(ipv4, now);
-                    info!("Node {from} reported full load, will avoid publishing to it for 10 min");
-                }
-            } else if load > 80 {
+            // About this one keyword or file, not the node, which is asked
+            // about others as before. A keyword's own backoff is above.
+            if load > 80 {
                 debug!("High DHT load ({load}) from {from} for target {target}");
             }
         }
@@ -2534,6 +2580,7 @@ pub(super) async fn handle_udp_packet_inner(
                     socket,
                     from,
                     state,
+                    SearchAnswer::Keyword,
                     local_id,
                     target,
                     &page,
@@ -2563,6 +2610,7 @@ pub(super) async fn handle_udp_packet_inner(
                     socket,
                     from,
                     state,
+                    SearchAnswer::Source,
                     local_id,
                     target,
                     &page,
@@ -2574,51 +2622,7 @@ pub(super) async fn handle_udp_packet_inner(
         }
 
         KadMessage::PublishKeyReq { target, entries } => {
-            if state.udp_firewalled {
-                // K14: we can't be a reliable DHT storage node while
-                // firewalled, but silently dropping publishes makes the
-                // publisher retry us forever. Send an explicit reject
-                // with load=100 so they mark us "done" and move on.
-                let res = KadMessage::PublishRes {
-                    target,
-                    load: 100,
-                    request_ack: false,
-                };
-                if let Ok(packet) = messages::encode_packet(&res) {
-                    let _ = send_kad_response(
-                        socket,
-                        &packet,
-                        from,
-                        state,
-                        None,
-                        packet_sender_udp_key,
-                    )
-                    .await;
-                }
-                return;
-            }
-            if !state
-                .dht_store
-                .is_within_tolerance_for(&target, from_ip_v4(from))
-            {
-                debug!("PublishKeyReq for {target} rejected - outside tolerance zone");
-                let res = KadMessage::PublishRes {
-                    target,
-                    load: 100,
-                    request_ack: false,
-                };
-                if let Ok(packet) = messages::encode_packet(&res) {
-                    let _ = send_kad_response(
-                        socket,
-                        &packet,
-                        from,
-                        state,
-                        None,
-                        packet_sender_udp_key,
-                    )
-                    .await;
-                }
-            } else {
+            if takes_publish(state.udp_firewalled, &state.dht_store, &target, from) {
                 // Keyword publishes have no wire client hash; account by a
                 // stable (ip,port)-derived publisher id for per-sender caps.
                 // The global per-publisher budget is charged to the source
@@ -2654,62 +2658,25 @@ pub(super) async fn handle_udp_packet_inner(
             sender_id,
             tags,
         } => {
-            if state.udp_firewalled {
-                // K14: see PublishKeyReq for the rationale; also emit a
-                // reject PublishRes so the publisher stops retrying us.
-                let res = KadMessage::PublishRes {
-                    target,
-                    load: 100,
-                    request_ack: false,
-                };
-                if let Ok(packet) = messages::encode_packet(&res) {
-                    let _ = send_kad_response(
-                        socket,
-                        &packet,
-                        from,
-                        state,
-                        Some(&sender_id),
-                        packet_sender_udp_key,
-                    )
-                    .await;
-                }
-                return;
-            }
             // eMule stores the wire client hash as m_uSourceID. Keep IP
             // overwrite / per-IP caps in store_source_entry for anti-Sybil.
-            if !state
-                .dht_store
-                .is_within_tolerance_for(&target, from_ip_v4(from))
-            {
-                debug!("PublishSourceReq for {target} rejected - outside tolerance zone");
-                let res = KadMessage::PublishRes {
-                    target,
-                    load: 100,
-                    request_ack: false,
-                };
-                if let Ok(packet) = messages::encode_packet(&res) {
-                    let _ = send_kad_response(
-                        socket,
-                        &packet,
-                        from,
-                        state,
-                        Some(&sender_id),
-                        packet_sender_udp_key,
-                    )
-                    .await;
-                }
-            } else {
+            if takes_publish(state.udp_firewalled, &state.dht_store, &target, from) {
                 let sender_ip = match from.ip() {
                     std::net::IpAddr::V4(v4) => v4,
                     _ => return,
                 };
-                let load = state.dht_store.store_source_entry(
+                // A refused source gets no answer, as in eMule: any answer
+                // tells the publisher it is stored here.
+                let Some(load) = state.dht_store.store_source_entry(
                     &target,
                     sender_id,
                     tags,
                     sender_ip,
                     from.port(),
-                );
+                ) else {
+                    debug!("PublishSourceReq for {target} from {from} refused; not answering");
+                    return;
+                };
                 let res = KadMessage::PublishRes {
                     target,
                     load,
@@ -2734,51 +2701,12 @@ pub(super) async fn handle_udp_packet_inner(
             sender_id,
             ref tags,
         } => {
-            if state.udp_firewalled {
-                // K14: emit a reject PublishRes so the publisher stops.
-                let res = KadMessage::PublishRes {
-                    target,
-                    load: 100,
-                    request_ack: false,
-                };
-                if let Ok(packet) = messages::encode_packet(&res) {
-                    let _ = send_kad_response(
-                        socket,
-                        &packet,
-                        from,
-                        state,
-                        Some(&sender_id),
-                        packet_sender_udp_key,
-                    )
-                    .await;
-                }
-                return;
-            }
             // eMule: wire source id + SEARCHTOLERANCE or LAN.
-            // Tolerance check FIRST: if we're not responsible for this hash we
-            // must not absorb the comment into our local view either. Letting
+            // Checked first: if we're not responsible for this hash we must
+            // not absorb the comment into our local view either. Letting
             // peers dump arbitrary per-hash comments into our UI without the
             // tolerance gate makes us a spam/comment-poisoning amplifier.
-            if !state
-                .dht_store
-                .is_within_tolerance_for(&target, from_ip_v4(from))
-            {
-                let res = KadMessage::PublishRes {
-                    target,
-                    load: 100,
-                    request_ack: false,
-                };
-                if let Ok(packet) = messages::encode_packet(&res) {
-                    let _ = send_kad_response(
-                        socket,
-                        &packet,
-                        from,
-                        state,
-                        Some(&sender_id),
-                        packet_sender_udp_key,
-                    )
-                    .await;
-                }
+            if !takes_publish(state.udp_firewalled, &state.dht_store, &target, from) {
                 return;
             }
             let mut note_rating = 0u8;
@@ -2806,19 +2734,21 @@ pub(super) async fn handle_udp_packet_inner(
             // as a blank one.
             note_comment = crate::security::sanitize_remote_text(&note_comment, 4096);
             let tags_owned = tags.clone();
-            let load = state
-                .dht_store
-                .store_notes_entry(&target, sender_id, tags_owned);
+            // Unanswered when refused, as for a source.
+            let Some(load) =
+                state
+                    .dht_store
+                    .store_notes_entry(&target, sender_id, tags_owned, from_ip_v4(from))
+            else {
+                debug!("PublishNotesReq for {target} from {from} refused; not answering");
+                return;
+            };
             // Storing for the DHT is our duty as a node near `target`; showing
             // the note in our own comment UI is not. Only files we share or are
             // downloading have a comment view, and only a note the DHT store
             // actually kept has passed its per-file and byte caps — anything
             // else here let any peer fill the comment store for the session.
-            let stored = !state
-                .dht_store
-                .search_notes_page(&target, 0, 1, |id, _| *id == sender_id)
-                .is_empty();
-            if stored && (note_rating > 0 || !note_comment.is_empty()) {
+            if note_rating > 0 || !note_comment.is_empty() {
                 if let Some(source_ip) = from_ip_v4(from) {
                     let hash_hex = hex::encode(kad_id_to_md4_bytes(&target));
                     let shared = local_index.read().await.get_by_hash(&hash_hex).is_some();
@@ -2878,6 +2808,7 @@ pub(super) async fn handle_udp_packet_inner(
                     socket,
                     from,
                     state,
+                    SearchAnswer::Note,
                     local_id,
                     target,
                     &results,
@@ -3613,5 +3544,23 @@ mod direct_callback_gate_tests {
             most_live < MAX_DIRECT_CALLBACK_REQUESTERS as u64,
             "the rate alone must keep the per-IP table from filling"
         );
+    }
+}
+
+#[cfg(test)]
+mod takes_publish_tests {
+    use super::*;
+
+    #[test]
+    fn a_publish_we_cannot_serve_or_are_not_near_is_not_taken() {
+        let mut store = DhtStore::new();
+        store.set_local_id(KadId([0xFF; 16]));
+        let (near, far) = (KadId([0xFF; 16]), KadId([0; 16]));
+        let from: SocketAddr = "81.2.69.7:4672".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.10:4672".parse().unwrap();
+        assert!(takes_publish(false, &store, &near, from));
+        assert!(!takes_publish(false, &store, &far, from));
+        assert!(takes_publish(false, &store, &far, lan), "as eMule's IsLANIP");
+        assert!(!takes_publish(true, &store, &near, from));
     }
 }

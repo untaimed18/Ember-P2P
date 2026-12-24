@@ -649,7 +649,7 @@
   "layout_channels_recovered_one": "已在此设备上恢复 {count} 个你拥有的频道。",
   "layout_channels_recovered_other": "已在此设备上恢复 {count} 个你拥有的频道。",
   "layout_db_corrupt": "Ember 的数据库已损坏，已被替换为一个空数据库。你的好友、聊天记录、已加入的频道、上传积分和下载列表可能已丢失。如果你有配置文件备份，请在“设置 → 备份与导入”中还原。",
-  "layout_known_met_unreadable": "Ember 无法读取其共享文件列表（known.met），因此本次会话不公开共享任何内容，只向好友上传，从而让仅限好友的文件保持私密。请重启 Ember。如果再次出现此提示，请附上 Ember 数据文件夹中 logs 文件夹里的日志文件进行报告。",
+  "layout_known_met_unreadable": "Ember 无法读取其共享文件列表（known.met），因此本次会话不公开共享任何内容，只向好友上传，从而让仅限好友的文件保持私密。请重启 Ember。如果再次出现此提示，并且日志中写明无法读取 known_paths.dat（“known_paths.dat could not be read”），请关闭 Ember，并从 Ember 数据文件夹中删除 known_paths.dat。之后共享即可恢复，但自 Ember 上次运行以来更改过的文件可能会失去“不共享”或“仅限好友”设置，请在文件库中检查这些文件。其他情况请附上 Ember 数据文件夹中 logs 文件夹里的日志文件进行报告。",
   "layout_known_met_reset": "Ember 的共享文件列表（known.met）已损坏或丢失，因此 Ember 新建了一个（如有损坏的副本，会保留在旁边）。为让仅限好友的文件保持私密，Ember 现在只共享你选择共享的文件。其他所有文件（包括之后添加的）在你于文件库中重新共享之前都不会被共享，届时 Ember 会重新计算其哈希。",
   "layout_download_folder_unavailable": "下载无法开始：Ember 无法写入下载文件夹。请确认该文件夹存在且你有写入权限，或在“设置 → 传输”中选择其他文件夹。",
   "layout_ember_default_on": "从此版本起 Ember 网络始终开启，因此已为此配置文件启用。它会向其他 Ember 用户发布你分享的文件以及你的地址。",

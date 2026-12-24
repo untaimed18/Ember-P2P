@@ -2685,6 +2685,9 @@ async fn share_then_slot<'a, T>(
 enum SessionEnd {
     /// It delivered what it was asked for, or never got as far as asking.
     Finished,
+    /// It was given up before the peer was asked for the file, for something
+    /// that passes: it does not count as an ask.
+    NotAsked,
     /// We are on the peer's queue: it rotated us out (`OP_OUTOFPARTREQS`)
     /// and did not take us back before the in-session wait ran out.
     Queued,
@@ -2720,7 +2723,7 @@ impl CooldownKind {
 /// ending says nothing about when to ask it again.
 fn cooldown_for_session_end(result: &anyhow::Result<SessionEnd>) -> Option<CooldownKind> {
     match result {
-        Ok(SessionEnd::Finished) => None,
+        Ok(SessionEnd::Finished | SessionEnd::NotAsked) => None,
         Ok(SessionEnd::Queued) => Some(CooldownKind::Queued),
         Ok(SessionEnd::NoNeededParts) => Some(CooldownKind::NoNeededParts),
         Err(e) => {
@@ -2744,7 +2747,14 @@ struct SourceOutcomes {
     /// Peers that answered they do not share the file. Not asked again by
     /// this worker.
     no_file: HashSet<(String, u16)>,
+    /// Peers whose last dial asked them nothing, with when they may be dialled
+    /// again, in place of the cooldown that dial started.
+    not_asked: HashMap<(String, u16), std::time::Instant>,
 }
+
+/// How soon a peer whose dial asked it nothing is dialled again: whatever
+/// ended the dial may still stand.
+const NOT_ASKED_REDIAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 type SharedSourceOutcomes = Arc<std::sync::Mutex<SourceOutcomes>>;
 
@@ -2764,6 +2774,11 @@ fn note_session_end(
             }
         }
     }
+    if matches!(result, Ok(SessionEnd::NotAsked)) {
+        outcomes.not_asked.insert(key.clone(), std::time::Instant::now() + NOT_ASKED_REDIAL);
+    } else {
+        outcomes.not_asked.remove(&key);
+    }
     if let Some(kind) = cooldown_for_session_end(result) {
         outcomes.cooldowns.insert(key, kind);
     }
@@ -2775,6 +2790,25 @@ fn peer_lacks_file(outcomes: &SharedSourceOutcomes, ip: &str, port: u16) -> bool
         .unwrap_or_else(|p| p.into_inner())
         .no_file
         .contains(&(ip.to_string(), port))
+}
+
+/// How long a retry round leaves `source` alone apart from its own cooldown:
+/// what is left of `MIN_REQUESTTIME` since we last asked it, or a minute while
+/// a connection with it is open or another of our downloads holds its queue.
+/// Assigned then it would be skipped undialled and use up the round.
+fn peer_hold_off(source: &DownloadSource, file_hash: &[u8; 16]) -> std::time::Duration {
+    let Ok(ip) = source.peer_ip.parse::<Ipv4Addr>() else {
+        return std::time::Duration::ZERO;
+    };
+    let (user_hash, port) = (source.peer_user_hash, source.peer_port);
+    let asked = peer_sessions::upload_request_wait(user_hash, ip, &[port], file_hash).unwrap_or_default();
+    let taken = peer_sessions::is_busy(user_hash, ip, port)
+        || peer_sessions::queued_for_other_file(user_hash, ip, &[port], file_hash).is_some();
+    if taken {
+        asked.max(NOT_ASKED_REDIAL)
+    } else {
+        asked
+    }
 }
 
 /// Whether a source handed over while the run's other sources are at work may
@@ -2789,16 +2823,19 @@ fn may_dial_on_arrival(
 ) -> bool {
     let key = (source.peer_ip.clone(), source.peer_port);
     // Not taken into the history before the next round starts.
-    let earned = {
+    let (earned, not_asked) = {
         let outcomes = outcomes.lock().unwrap_or_else(|p| p.into_inner());
         if outcomes.no_file.contains(&key) {
             return false;
         }
-        outcomes.cooldowns.get(&key).copied()
+        (outcomes.cooldowns.get(&key).copied(), outcomes.not_asked.get(&key).copied())
     };
-    let cooled = history
-        .get(&key)
-        .is_none_or(|(at, kind)| at.elapsed() >= earned.unwrap_or(*kind).cooldown());
+    let cooled = match not_asked {
+        Some(again_at) => std::time::Instant::now() >= again_at,
+        None => history
+            .get(&key)
+            .is_none_or(|(at, kind)| at.elapsed() >= earned.unwrap_or(*kind).cooldown()),
+    };
     cooled
         && source.peer_ip.parse::<Ipv4Addr>().is_ok_and(|ip| {
             peer_sessions::upload_request_wait(source.peer_user_hash, ip, &[source.peer_port], file_hash)
@@ -4533,7 +4570,11 @@ impl MultiSourceDownload {
                                 "Injecting pre-established source {}:{} (idx {src_idx}) into active download",
                                 source.peer_ip, source.peer_port,
                             );
-                            remember_injected_source(&mut injected_sources, source.clone());
+                            // Not a firewalled peer, for the retry rounds to
+                            // dial: nobody listens where it connected from.
+                            if stream.peer_caps.is_high_id() {
+                                remember_injected_source(&mut injected_sources, source.clone());
+                            }
                             let src = source.clone();
                             let trk = tracker.clone();
                             let pp = part_path.clone();
@@ -4922,6 +4963,11 @@ impl MultiSourceDownload {
                     if stream.is_none() {
                         let key = (source.peer_ip.clone(), source.peer_port);
                         let kind = source_dial_history.get(&key).map_or(CooldownKind::Unknown, |e| e.1);
+                        source_outcomes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .not_asked
+                            .remove(&key);
                         source_dial_history.insert(key, (std::time::Instant::now(), kind));
                     }
                     info!(
@@ -5335,6 +5381,16 @@ impl MultiSourceDownload {
                         .and_modify(|entry| entry.1 = kind)
                         .or_insert((now, kind));
                 }
+                for (key, again_at) in outcomes.not_asked.drain() {
+                    let Some(entry) = source_dial_history.get_mut(&key) else {
+                        continue;
+                    };
+                    // The stamp whose cooldown ends then. A clock that does not
+                    // reach that far back keeps the dial's own.
+                    if let Some(at) = again_at.checked_sub(entry.1.cooldown()) {
+                        entry.0 = at;
+                    }
+                }
                 const MAX_DIAL_HISTORY: usize = 8_192;
                 if source_dial_history.len() > MAX_DIAL_HISTORY {
                     source_dial_history.retain(|_, (at, kind)| {
@@ -5373,18 +5429,7 @@ impl MultiSourceDownload {
                 if is_live_peer(&self.transfer_id, &dialling) {
                     return std::time::Duration::from_secs(60);
                 }
-                s.peer_ip
-                    .parse::<Ipv4Addr>()
-                    .ok()
-                    .and_then(|ip| {
-                        peer_sessions::upload_request_wait(
-                            s.peer_user_hash,
-                            ip,
-                            &[s.peer_port],
-                            &file_hash,
-                        )
-                    })
-                    .unwrap_or_default()
+                peer_hold_off(s, &file_hash)
             };
             // Read once per round: the cooldown-sleep below must see the same
             // waits that ruled sources out here. A wait that ran out between
@@ -7260,7 +7305,7 @@ async fn download_parts_from_source(
                 hex::encode(other),
             );
             emit_source!("parts_busy", None, 0u64);
-            return Ok(SessionEnd::Finished);
+            return Ok(SessionEnd::NotAsked);
         }
         let stored_ember = stored_ember_identity(&credit_mgr, source.peer_user_hash).await;
         if let Some(friend) =
@@ -7303,7 +7348,7 @@ async fn download_parts_from_source(
                 _src_idx, addr,
             );
             emit_source!("parts_busy", None, 0u64);
-            return Ok(SessionEnd::Finished);
+            return Ok(SessionEnd::NotAsked);
         }
         if !claim_live_peer(&transfer_id, dial_id.clone()) {
             debug!("Source {} ({}) skip dial: already being dialled", _src_idx, addr);
@@ -7323,17 +7368,21 @@ async fn download_parts_from_source(
         space_outbound_dial().await;
         // Either wait can be long enough for the address to have been banned or
         // filtered, or for another path to have asked this peer for the file.
-        if is_sx_rejected(&dial_v4, addr.port())
-            || peer_sessions::upload_request_wait(
-                source.peer_user_hash,
-                dial_v4,
-                &[addr.port()],
-                file_hash,
-            )
-            .is_some()
+        if is_sx_rejected(&dial_v4, addr.port()) {
+            debug!("Source {} ({}) skip dial: filtered or banned while we waited to dial", _src_idx, addr);
+            emit_source!("not_asked", None, 0u64);
+            return Ok(SessionEnd::NotAsked);
+        }
+        if peer_sessions::upload_request_wait(
+            source.peer_user_hash,
+            dial_v4,
+            &[addr.port()],
+            file_hash,
+        )
+        .is_some()
         {
             debug!(
-                "Source {} ({}) skip dial: filtered, banned or asked already while we waited to dial",
+                "Source {} ({}) skip dial: asked already while we waited to dial",
                 _src_idx, addr,
             );
             // Clears the Connecting row without counting against the peer.
@@ -7348,8 +7397,8 @@ async fn download_parts_from_source(
                 "Source {} ({}) skip dial: the peer connected to us while we waited to dial",
                 _src_idx, addr,
             );
-            emit_source!("duplicate", None, 0u64);
-            return Ok(SessionEnd::Finished);
+            emit_source!("not_asked", None, 0u64);
+            return Ok(SessionEnd::NotAsked);
         };
         peer_session = Some(session);
 
@@ -8453,8 +8502,10 @@ async fn download_parts_from_source(
                 );
                 // Not `parts_busy`, which is for a source not dialled: this
                 // one was, so its row reads as connecting and would stay so.
-                emit_source!("duplicate", None, 0u64);
-                return Ok(SessionEnd::Finished);
+                // Neither it nor this worker dials again within a minute, nor
+                // after that while the other download holds its place.
+                emit_source!("not_asked", None, 0u64);
+                return Ok(SessionEnd::NotAsked);
             }
         }
     }
@@ -14610,8 +14661,47 @@ mod tests {
         history.insert(key.clone(), (queued, CooldownKind::Unknown));
         assert!(may_dial_on_arrival(&history, &outcomes, &source, &file));
 
+        // A dial that asked nothing gives its cooldown back, but for a minute.
+        history.insert(key.clone(), (std::time::Instant::now(), CooldownKind::Queued));
+        note_session_end(&outcomes, &source.peer_ip, source.peer_port, &Ok(SessionEnd::NotAsked));
+        assert!(!may_dial_on_arrival(&history, &outcomes, &source, &file), "not at once");
+        outcomes.lock().unwrap().not_asked.insert(key.clone(), std::time::Instant::now());
+        assert!(may_dial_on_arrival(&history, &outcomes, &source, &file));
+        note_session_end(&outcomes, &source.peer_ip, source.peer_port, &Ok(SessionEnd::Queued));
+        assert!(!may_dial_on_arrival(&history, &outcomes, &source, &file), "asked since");
+
         outcomes.lock().unwrap().no_file.insert(key);
         assert!(!may_dial_on_arrival(&history, &outcomes, &source, &file), "it lacks the file");
+    }
+
+    /// A round that picked such a peer skipped it undialled, was spent, and
+    /// started its cooldown all the same.
+    #[test]
+    fn a_round_passes_over_a_peer_that_is_busy_or_holds_our_other_download() {
+        let source = DownloadSource {
+            peer_ip: "203.0.113.91".to_string(),
+            peer_port: 4662,
+            available_parts: Vec::new(),
+            peer_user_hash: None,
+            peer_connect_options: None,
+        };
+        let ip = Ipv4Addr::new(203, 0, 113, 91);
+        let (file, other) = ([0x91; 16], [0x92; 16]);
+        assert!(peer_hold_off(&source, &file).is_zero());
+
+        let session = peer_sessions::register(None, ip, 4662);
+        assert_eq!(peer_hold_off(&source, &file), NOT_ASKED_REDIAL);
+        drop(session);
+        let claim = peer_sessions::claim_file(None, ip, &[4662], other);
+        assert_eq!(peer_hold_off(&source, &file), NOT_ASKED_REDIAL);
+        assert!(peer_hold_off(&source, &other).is_zero(), "its own place is no reason");
+
+        // Our last ask still counts for more.
+        peer_sessions::note_upload_request(None, ip, &[4662], file);
+        assert!(peer_hold_off(&source, &file) > std::time::Duration::from_secs(600));
+        drop(claim);
+        peer_sessions::release_file_claims(&other);
+        assert!(peer_hold_off(&source, &file) > std::time::Duration::from_secs(600));
     }
 
     /// Two tasks for one address, the first still waiting for a slot: the
@@ -16304,6 +16394,7 @@ mod session_policy_tests {
     fn session_endings_set_the_cooldown_emule_would() {
         let end = |r: anyhow::Result<SessionEnd>| cooldown_for_session_end(&r);
         assert_eq!(end(Ok(SessionEnd::Finished)), None);
+        assert_eq!(end(Ok(SessionEnd::NotAsked)), None);
         assert_eq!(end(Ok(SessionEnd::Queued)), Some(CooldownKind::Queued));
         assert_eq!(end(Ok(SessionEnd::NoNeededParts)), Some(CooldownKind::NoNeededParts));
         assert_eq!(

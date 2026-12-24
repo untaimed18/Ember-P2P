@@ -18,6 +18,9 @@ const MAX_TEXT_FILTER_LINES: usize = 5_000_000;
 /// grew past 50 MiB uncompressed.
 pub const MAX_IPFILTER_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TEXT_FILTER_FILE_BYTES: u64 = MAX_IPFILTER_FILE_BYTES as u64;
+/// The largest `ipfilter.dat` Ember 1.9.0 and older read. With the filter on,
+/// they block every ordinary peer rather than run without a larger one.
+const OLDER_MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 /// Hard cap on one `get_ip_filter_stats` page so the Security IPC path
 /// cannot serialize tens of thousands of rows.
 pub const MAX_STATS_PAGE: usize = 256;
@@ -1322,6 +1325,97 @@ pub fn count_valid_entries(data: &[u8], ext_hint: &str) -> usize {
     }
 }
 
+/// `data`, the text of an `ipfilter.dat` about to be stored, small enough for
+/// Ember 1.9.0 and older to read after a downgrade. A larger list is written in
+/// canonical form with its descriptions shortened, or left out, as far as it
+/// takes. Every row keeps its range and access level, so a list too large even
+/// without descriptions is stored as it is. Blocking for a large one.
+pub fn fit_for_older_versions(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if data.len() <= OLDER_MAX_FILE_BYTES {
+        return data.into();
+    }
+    match with_descriptions_to_fit(data, OLDER_MAX_FILE_BYTES) {
+        Some(fitted) => {
+            info!(
+                "Shortened the IP filter's descriptions to store it in {} bytes instead of {}",
+                fitted.len(),
+                data.len()
+            );
+            fitted.into()
+        }
+        None => {
+            warn!("The IP filter is too large for Ember 1.9.0 and older to read, even without descriptions");
+            data.into()
+        }
+    }
+}
+
+/// The rows of `data` in canonical form, each description cut to the longest
+/// length that keeps the whole within `max` bytes. `None` if there is none, or
+/// there are no rows.
+fn with_descriptions_to_fit(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    fn before_description(range: &IpRange) -> String {
+        let (start, end) = (Ipv4Addr::from(range.start), Ipv4Addr::from(range.end));
+        format!("{start} - {end} , {:03} , ", range.access_level)
+    }
+
+    // How many rows have a description of each length. Decoding can make three
+    // bytes of one that is not UTF-8.
+    let mut of_length = vec![0usize; 3 * MAX_TEXT_FILTER_LINE_BYTES + 1];
+    let (mut rows, mut bare) = (0usize, 0usize);
+    for range in text_rows(data) {
+        rows += 1;
+        bare += before_description(&range).len() + 1;
+        of_length[range.description.len()] += 1;
+    }
+    if rows == 0 {
+        return None;
+    }
+    let mut room = max.checked_sub(bare)?;
+    let mut kept = 0;
+    let mut longer = rows - of_length[0];
+    while longer > 0 && longer <= room {
+        room -= longer;
+        kept += 1;
+        longer -= of_length[kept];
+    }
+
+    let mut fitted = Vec::with_capacity(max - room);
+    for range in text_rows(data) {
+        let mut end = kept.min(range.description.len());
+        while !range.description.is_char_boundary(end) {
+            end -= 1;
+        }
+        fitted.extend_from_slice(before_description(&range).as_bytes());
+        fitted.extend_from_slice(range.description[..end].trim_end().as_bytes());
+        fitted.push(b'\n');
+    }
+    Some(fitted)
+}
+
+/// Every row [`IpFilter::load_from_file`] reads from the text of an
+/// `ipfilter.dat`, permitted ones too, in order and not merged.
+fn text_rows(data: &[u8]) -> impl Iterator<Item = IpRange> + '_ {
+    data.split_inclusive(|&b| b == b'\n')
+        .take(MAX_TEXT_FILTER_LINES)
+        .filter_map(|raw_line| {
+            let content = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+            // As `read_filter_line` counts it, a carriage return included.
+            if content.len() > MAX_TEXT_FILTER_LINE_BYTES {
+                return None;
+            }
+            let line = String::from_utf8_lossy(content);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                return None;
+            }
+            match parse_ipfilter_line(line) {
+                Some(ParsedIpFilterLine::Block(range) | ParsedIpFilterLine::Permit(range)) => Some(range),
+                None => parse_p2p_line(line),
+            }
+        })
+}
+
 /// Shared line-counting pass for the `.dat`/`.txt` and `.p2p` formats.
 /// `try_dat_format` mirrors `load_dat_file`'s fallback behavior (attempt the
 /// eMule parser, then the PeerGuardian one) versus `load_p2p_file`, which
@@ -2002,6 +2096,62 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&rewritten);
+    }
+
+    /// Descriptions make way for the size limit; ranges and access levels do
+    /// not, and neither do the user's edits, which go by range.
+    #[test]
+    fn a_list_is_fitted_by_its_descriptions_alone() {
+        let list = "# a comment\n\
+             1.0.0.0 - 1.0.0.255 , 000 , A fairly long description, with a comma\n\
+             003.000.000.000 - 003.000.000.255 , 100 , Short\r\n\
+             8.8.8.8 - 8.8.8.8 , 300 , A permitted range\n\
+             P2P: a list: 映映映映映映映映:5.0.0.0-5.0.0.255\n\
+             1.0.0.128 - 1.0.1.255 , 000 ,\n";
+        let ranges = |data: &[u8]| -> Vec<(u32, u32, u32)> {
+            text_rows(data).map(|r| (r.start, r.end, r.access_level)).collect()
+        };
+        let expected = ranges(list.as_bytes());
+        assert_eq!(expected.len(), 5);
+        let bare = with_descriptions_to_fit(list.as_bytes(), usize::MAX)
+            .map(|whole| whole.len() - text_rows(list.as_bytes()).map(|r| r.description.len()).sum::<usize>())
+            .unwrap();
+        let mut last = 0;
+        for max in bare..bare + 120 {
+            let fitted = with_descriptions_to_fit(list.as_bytes(), max).unwrap();
+            assert!(fitted.len() <= max);
+            assert_eq!(ranges(&fitted), expected, "{}", String::from_utf8_lossy(&fitted));
+            last = last.max(fitted.len());
+        }
+        assert!(last > bare, "descriptions are kept as far as they fit");
+        assert!(with_descriptions_to_fit(list.as_bytes(), bare - 1).is_none(), "never at a range's cost");
+        assert!(with_descriptions_to_fit(b"<html>not a list</html>\n", 1000).is_none());
+        assert!(matches!(
+            fit_for_older_versions(list.as_bytes()),
+            std::borrow::Cow::Borrowed(same) if same == list.as_bytes()
+        ));
+
+        let load = |name: &str, data: &[u8]| {
+            let path = unique_temp_path(name);
+            std::fs::write(&path, data).unwrap();
+            let mut filter = IpFilter::new(true, false);
+            let count = filter.load_from_file(&path);
+            let _ = std::fs::remove_file(&path);
+            let mut edits = crate::storage::ipfilter_edits::IpFilterEdits::default();
+            edits.record_remove(u32::from(Ipv4Addr::new(3, 0, 0, 0)), u32::from(Ipv4Addr::new(3, 0, 0, 255)));
+            edits.record_add(
+                u32::from(Ipv4Addr::new(9, 0, 0, 0)),
+                u32::from(Ipv4Addr::new(9, 0, 0, 255)),
+                "mine".into(),
+            );
+            edits.apply(&mut filter);
+            let blocked: Vec<(u32, u32)> = filter.blocked_ranges.iter().map(|r| (r.start, r.end)).collect();
+            (count, blocked, filter.permit_ranges.len())
+        };
+        let fitted = with_descriptions_to_fit(list.as_bytes(), bare).unwrap();
+        let plain = load("whole.dat", list.as_bytes());
+        assert_eq!(plain.0, Some(3));
+        assert_eq!(load("fitted.dat", &fitted), plain, "loads and takes edits as the whole list does");
     }
 
     #[test]

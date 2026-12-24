@@ -8,11 +8,29 @@ pub(in crate::network) async fn on_kad_publish_tick(
     local_index: &Arc<RwLock<LocalIndex>>,
     settings: &AppSettings,
     app_handle: &crate::host::AppHandle,
+    known_files: &KnownFileList,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
 ) {
     const KADEMLIA_TOTAL_STORE_SRC: usize = 4;
     const KADEMLIA_TOTAL_STORE_KEY: usize = 3;
     const KADEMLIA_TOTAL_STORE_NOTES: usize = 1;
     const REPUBLISH_NOTE_SECS: i64 = 24 * 3600;
+
+    // A file can leave the open network by ways that do not pass through
+    // `withdraw_from_open_network`, such as its folder leaving the library. A
+    // note already on its way out for one is stopped here.
+    let noted: HashSet<KadId> =
+        state.pending_note_publishes.values().map(|pending| pending.file_hash).collect();
+    let mut withdrawn: HashSet<KadId> = HashSet::new();
+    for file_hash in noted {
+        if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager).await {
+            withdrawn.insert(file_hash);
+        }
+    }
+    if !withdrawn.is_empty() {
+        let stores = note_searches_for(&state.pending_note_publishes, &withdrawn);
+        stop_store_searches(state, stores);
+    }
 
     if state.routing_table.is_empty() {
         return;
@@ -208,6 +226,19 @@ pub(in crate::network) async fn on_kad_publish_tick(
                     note.file_size,
                 )
             });
+
+        // Asked before the search starts, as the walk itself gives the hash
+        // away. A note held back stays due, so it goes out within a round of
+        // the file being public again.
+        let due_note = match due_note {
+            Some(note)
+                if kad_note_may_publish_now(&note.0, local_index, known_files, transfer_manager)
+                    .await =>
+            {
+                Some(note)
+            }
+            _ => None,
+        };
 
         if let Some((file_hash, rating, comment, file_name, file_size)) = due_note {
             let closest = state

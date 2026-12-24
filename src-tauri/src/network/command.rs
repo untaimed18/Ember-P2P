@@ -2582,6 +2582,18 @@ async fn handle_command_inner(
             comment,
             tx,
         } => {
+            // Refused rather than kept for later: the note would name a file
+            // the user has taken off the open network.
+            if !known_files.is_authoritative() {
+                let _ = tx.send(Err("Your library is still loading; retry shortly".to_string()));
+                return;
+            }
+            if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager).await {
+                let _ = tx.send(Err(
+                    "This file is not shared publicly, so its note was not published".to_string()
+                ));
+                return;
+            }
             let closest = state
                 .routing_table
                 .find_closest_prefer_verified(&file_hash, SEARCH_INITIAL_CONTACTS);
@@ -5204,6 +5216,14 @@ async fn handle_command_inner(
                 // the whole batch for every file hashed since the scan began.
                 if known_files.find_by_hash(&hash).is_some() {
                     parsed.push(hash);
+                } else if let Some(reason) =
+                    known_files.refuses_unrecorded(&state.data_dir.join("known.met"))
+                {
+                    // Not such a file, perhaps: known.met was not read, so it
+                    // may have a record this copy does not know of, and the
+                    // next start would bring the old priority back.
+                    let _ = tx.send(Err(reason.to_string()));
+                    return;
                 }
             }
             // A Library command must not report a priority change as durable
@@ -5269,6 +5289,18 @@ async fn handle_command_inner(
             if unshare.is_empty() {
                 let _ = tx.send(Ok(0));
                 return;
+            }
+            // A share of a file with no record while known.met is unread: the
+            // record there may say unshared, and would undo this at the next
+            // start. Refused before anything changes. An unshare is not, since
+            // the share intent alone keeps it.
+            if unshare.values().all(|unshare| !unshare)
+                && unshare.keys().any(|hash| known_files.find_by_hash(hash).is_none())
+            {
+                if let Some(reason) = known_files.refuses_unrecorded(&state.data_dir.join("known.met")) {
+                    let _ = tx.send(Err(reason.to_string()));
+                    return;
+                }
             }
             let intent: Vec<([u8; 16], bool)> =
                 unshare.iter().map(|(hash, unshare)| (*hash, !unshare)).collect();
@@ -5521,6 +5553,15 @@ async fn handle_command_inner(
             let mut restrict: HashMap<[u8; 16], bool> = HashMap::with_capacity(parsed.len());
             for (hash, friends_only) in &parsed {
                 *restrict.entry(*hash).or_default() |= *friends_only;
+            }
+            // As for a share above: the unread record may be restricted.
+            if restrict.values().all(|friends_only| !friends_only)
+                && restrict.keys().any(|hash| known_files.find_by_hash(hash).is_none())
+            {
+                if let Some(reason) = known_files.refuses_unrecorded(&state.data_dir.join("known.met")) {
+                    let _ = tx.send(Err(reason.to_string()));
+                    return;
+                }
             }
             let intent_updates: Vec<([u8; 16], bool)> =
                 restrict.iter().map(|(hash, on)| (*hash, *on)).collect();

@@ -649,7 +649,7 @@
   "layout_channels_recovered_one": "已在此裝置上還原 {count} 個你擁有的頻道。",
   "layout_channels_recovered_other": "已在此裝置上還原 {count} 個你擁有的頻道。",
   "layout_db_corrupt": "Ember 的資料庫已損壞，已被替換為一個空資料庫。你的好友、聊天紀錄、已加入的頻道、上傳積分和下載清單可能已遺失。如果你有設定檔備份，請在「設定 → 備份與匯入」中還原。",
-  "layout_known_met_unreadable": "Ember 無法讀取其共享檔案清單（known.met），因此本次工作階段不公開分享任何內容，只向好友上傳，讓僅限好友的檔案保持私密。請重新啟動 Ember。如果再次出現此提示，請附上 Ember 資料目錄中 logs 資料夾裡的日誌檔進行回報。",
+  "layout_known_met_unreadable": "Ember 無法讀取其共享檔案清單（known.met），因此本次工作階段不公開分享任何內容，只向好友上傳，讓僅限好友的檔案保持私密。請重新啟動 Ember。如果再次出現此提示，且日誌中寫明無法讀取 known_paths.dat（「known_paths.dat could not be read」），請關閉 Ember，並從 Ember 資料目錄中刪除 known_paths.dat。之後即可恢復分享，但自 Ember 上次執行以來變更過的檔案可能會失去「不分享」或「僅限好友」設定，請在檔案庫中檢查這些檔案。其他情況請附上 Ember 資料目錄中 logs 資料夾裡的日誌檔進行回報。",
   "layout_known_met_reset": "Ember 的共享檔案清單（known.met）已損毀或遺失，因此 Ember 新建了一個（如有損毀的副本，會保留在旁邊）。為讓僅限好友的檔案保持私密，Ember 現在只分享你選擇分享的檔案。其他所有檔案（包括之後加入的）在你於檔案庫中重新分享之前都不會被分享，屆時 Ember 會重新計算其雜湊。",
   "layout_download_folder_unavailable": "下載無法開始：Ember 無法寫入下載資料夾。請確認該資料夾存在且你有寫入權限，或在「設定 → 傳輸」中選擇其他資料夾。",
   "layout_ember_default_on": "從此版本起 Ember 網路始終開啟，因此已為此設定檔啟用。它會向其他 Ember 使用者發布你分享的檔案以及你的位址。",

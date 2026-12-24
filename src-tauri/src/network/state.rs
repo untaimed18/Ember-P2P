@@ -173,6 +173,48 @@ pub(super) const MAX_EMBER_PENDING_PROXY_OVERLAY: usize = 256;
 /// `pending_udp_reasks` entry counts as unanswered.
 const UDP_REASK_ANSWER_SECS: i64 = 30;
 
+/// A client UDP reask we await the answer to; see
+/// [`NetworkState::pending_udp_reasks`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingUdpReask {
+    pub(super) file_hash: [u8; 16],
+    pub(super) sent_at: std::time::Instant,
+    /// Sent through the source's buddy (`OP_REASKCALLBACKUDP`).
+    pub(super) relayed: bool,
+}
+
+/// Take the reask that an answer from `ip`:`port` is to, as the UDP port we
+/// hold the source under and the file asked about.
+///
+/// A firewalled source answers a relayed reask from a NAT mapping it has just
+/// opened, whose port need not be the one it advertised. eMule goes by the
+/// address alone when one source is there (`GetDownloadClientByIP_UDP`,
+/// DownloadQueue.cpp:1210-1234), for any reask. Here that is for a relayed one
+/// only, still within its answer time and the only one out to that address: a
+/// direct reask is answered from the port it went to, and anybody else behind
+/// the same address could otherwise have us drop a source it is not.
+pub(super) fn take_udp_reask(
+    pending: &mut HashMap<(Ipv4Addr, u16), PendingUdpReask>,
+    ip: Ipv4Addr,
+    port: u16,
+    now: std::time::Instant,
+) -> Option<(u16, [u8; 16])> {
+    if let Some(reask) = pending.remove(&(ip, port)) {
+        return Some((port, reask.file_hash));
+    }
+    let mut at_ip = pending
+        .iter()
+        .filter(|((at, _), reask)| *at == ip && !udp_reask_unanswered(reask.sent_at, now))
+        .map(|((_, port), reask)| (*port, reask.relayed));
+    let (stored_port, relayed) = at_ip.next()?;
+    if !relayed || at_ip.next().is_some() {
+        return None;
+    }
+    pending
+        .remove(&(ip, stored_port))
+        .map(|reask| (stored_port, reask.file_hash))
+}
+
 /// Whether `key` still awaits the answer to a reask about another file.
 ///
 /// The answers (`OP_REASKACK`, `OP_FILENOTFOUND`, `OP_QUEUEFULL`) name no
@@ -182,13 +224,13 @@ const UDP_REASK_ANSWER_SECS: i64 = 30;
 /// other's row. Leave the second reask due until this one is answered or
 /// stale.
 pub(super) fn udp_reask_awaits_other_file(
-    pending: &HashMap<(Ipv4Addr, u16), ([u8; 16], std::time::Instant)>,
+    pending: &HashMap<(Ipv4Addr, u16), PendingUdpReask>,
     key: (Ipv4Addr, u16),
     file_hash: &[u8; 16],
     now: std::time::Instant,
 ) -> bool {
-    pending.get(&key).is_some_and(|(pending_hash, sent_at)| {
-        pending_hash != file_hash && !udp_reask_unanswered(*sent_at, now)
+    pending.get(&key).is_some_and(|reask| {
+        reask.file_hash != *file_hash && !udp_reask_unanswered(reask.sent_at, now)
     })
 }
 
@@ -420,8 +462,6 @@ pub(super) struct NetworkState {
     /// `published_notes`, mirroring `PublishManager::source_cursor` (see
     /// `round_robin_next`) since notes live outside `PublishManager`.
     pub(super) notes_publish_cursor: Option<KadId>,
-    /// Nodes that reported load=100 -- avoid publishing to them for a while
-    pub(super) overloaded_nodes: HashMap<Ipv4Addr, i64>,
     pub(super) flood_protection: FloodProtection,
     /// Per-destination pacing of our own KAD requests, so no eMule/aMule
     /// node ever sees us over its request-flood budget. A mutex because the
@@ -528,13 +568,13 @@ pub(super) struct NetworkState {
     /// Enforces eMule's 30-minute UDP source reask cadence per server/file.
     pub(super) server_udp_source_reask_at: HashMap<(String, u16, [u8; 16]), std::time::Instant>,
     /// Pending client UDP OP_REASKFILEPING context. OP_REASKACK carries no
-    /// file hash, so correlate by sender endpoint to update only one file list.
-    /// Value is `(file_hash, sent_at)` — the timestamp lets the cap-eviction
-    /// pass below drop the oldest (most likely dead/unreachable) entries
+    /// file hash, so correlate by sender endpoint to update only one file list;
+    /// answers are matched by [`take_udp_reask`].
+    /// `sent_at` lets the cap-eviction pass below drop the oldest (most likely dead/unreachable) entries
     /// instead of nuking every in-flight reask whenever the table fills up.
     /// See [`udp_reask_awaits_other_file`] before inserting. `sent_at` is
     /// monotonic, so a clock step cannot make an old reask look pending.
-    pub(super) pending_udp_reasks: HashMap<(Ipv4Addr, u16), ([u8; 16], std::time::Instant)>,
+    pub(super) pending_udp_reasks: HashMap<(Ipv4Addr, u16), PendingUdpReask>,
     /// Order-independent fingerprint `(entry_count, xor_fold)` of the last
     /// `OP_OFFERFILES` list actually sent from the `SharedFilesChanged`
     /// handler, so a re-fire whose offer set is byte-for-byte identical to
@@ -1996,4 +2036,60 @@ pub(super) struct EmberSearchRequest {
     /// keys could otherwise answer for ones it had gossiped at addresses in
     /// other /24s, from its own, and pass for that many independent nodes.
     pub(super) sent_to: std::net::SocketAddr,
+}
+
+#[cfg(test)]
+mod take_udp_reask_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const SOURCE: Ipv4Addr = Ipv4Addr::new(81, 2, 69, 7);
+
+    fn reask(file: u8, relayed: bool, sent_at: Instant) -> PendingUdpReask {
+        PendingUdpReask { file_hash: [file; 16], sent_at, relayed }
+    }
+
+    #[test]
+    fn a_relayed_reask_is_answered_from_whatever_port_the_nat_gave() {
+        let now = Instant::now();
+        let other = Ipv4Addr::new(81, 2, 69, 8);
+        let mut pending = HashMap::from([
+            ((SOURCE, 4672), reask(1, true, now)),
+            ((other, 4672), reask(2, true, now)),
+        ]);
+        assert_eq!(
+            take_udp_reask(&mut pending, SOURCE, 50_001, now),
+            Some((4672, [1; 16])),
+            "by the port the source's row is under"
+        );
+        assert_eq!(take_udp_reask(&mut pending, SOURCE, 50_001, now), None, "one answer each");
+        assert!(pending.contains_key(&(other, 4672)));
+    }
+
+    #[test]
+    fn a_direct_or_overdue_reask_needs_its_exact_port() {
+        let now = Instant::now();
+        let mut pending = HashMap::from([((SOURCE, 4672), reask(1, false, now))]);
+        assert_eq!(take_udp_reask(&mut pending, SOURCE, 50_001, now), None);
+        assert_eq!(take_udp_reask(&mut pending, SOURCE, 4672, now), Some((4672, [1; 16])));
+
+        let late = now + Duration::from_secs(UDP_REASK_ANSWER_SECS as u64);
+        pending.insert((SOURCE, 4672), reask(1, true, now));
+        assert_eq!(take_udp_reask(&mut pending, SOURCE, 50_001, late), None);
+        assert_eq!(take_udp_reask(&mut pending, SOURCE, 4672, late), Some((4672, [1; 16])));
+    }
+
+    #[test]
+    fn several_reasks_to_one_address_are_told_apart_by_port_only() {
+        let now = Instant::now();
+        for second_relayed in [true, false] {
+            let mut pending = HashMap::from([
+                ((SOURCE, 4672), reask(1, true, now)),
+                ((SOURCE, 4673), reask(2, second_relayed, now)),
+            ]);
+            assert_eq!(take_udp_reask(&mut pending, SOURCE, 50_001, now), None);
+            assert_eq!(pending.len(), 2);
+            assert_eq!(take_udp_reask(&mut pending, SOURCE, 4673, now), Some((4673, [2; 16])));
+        }
+    }
 }

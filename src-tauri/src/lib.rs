@@ -1870,17 +1870,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         let known_path =
             storage::paths::resolve_data_dir_with_app(&startup_app).join("known.met");
         let known_load = tokio::task::spawn_blocking(move || {
-            // Going without it costs the session its publishing, so a program
-            // holding the file at launch gets a few seconds to let go of it.
-            for _ in 0..10 {
-                match std::fs::File::open(&known_path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                    }
-                    _ => break,
-                }
-            }
-            let known_list = storage::known_files::KnownFileList::load(&known_path);
+            let known_list = storage::known_files::KnownFileList::load_at_startup(&known_path);
             if !known_list.was_read_in_full() {
                 storage::known_files::note_unread_at_startup();
             }

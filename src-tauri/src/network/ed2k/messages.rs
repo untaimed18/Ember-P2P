@@ -2240,6 +2240,21 @@ pub fn build_reask_file_ping(
     Some(buf)
 }
 
+/// The whole `OP_REASKCALLBACKUDP` datagram asking a firewalled uploader's
+/// buddy to pass `reask`, a [`build_reask_file_ping`] payload, on to it
+/// (`UDPReaskForDownload`, DownloadClient.cpp:1610-1634).
+///
+/// `buddy_id` is in md4 byte order: eMule sends `GetBuddyID()`, which it
+/// filled with `CUInt128::ToByteArray`, unlike the KAD packets that carry the
+/// same id.
+pub fn build_reask_callback_udp(buddy_id: &[u8; 16], reask: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(2 + 16 + reask.len());
+    buf.extend_from_slice(&[OP_EMULEPROT, OP_REASKCALLBACKUDP]);
+    buf.extend_from_slice(buddy_id);
+    buf.extend_from_slice(reask);
+    buf
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaskFilePing {
     pub file_hash: [u8; 16],

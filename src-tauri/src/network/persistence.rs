@@ -408,6 +408,7 @@ fn queue_ipfilter_write(
             }
             return;
         }
+        let bytes = kad::ip_filter::fit_for_older_versions(&bytes);
         // Refused over the loader's limit: the list on disk still loads, and
         // the edit is re-applied to it then (`load_ipfilter_with_edits`).
         if let Err(e) = check_ipfilter_size(&bytes)
@@ -461,12 +462,13 @@ pub(crate) fn write_ipfilter_dat_superseding(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    check_ipfilter_size(bytes)?;
+    let bytes = kad::ip_filter::fit_for_older_versions(bytes);
+    check_ipfilter_size(&bytes)?;
     supersede_queued_ipfilter_saves();
     let _guard = IPFILTER_SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let written = crate::security::atomic_write(path, bytes, false);
+    let written = crate::security::atomic_write(path, &bytes, false);
     // Again now the file has changed: a load that noted the generation before
     // this and read the old list must not take itself for current.
     supersede_queued_ipfilter_saves();
@@ -481,7 +483,8 @@ fn write_ipfilter_dat_if_current(
     bytes: &[u8],
     generation: &mut u64,
 ) -> std::io::Result<()> {
-    check_ipfilter_size(bytes)?;
+    let bytes = kad::ip_filter::fit_for_older_versions(bytes);
+    check_ipfilter_size(&bytes)?;
     let _guard = IPFILTER_SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -489,7 +492,7 @@ fn write_ipfilter_dat_if_current(
         info!("Leaving ipfilter.dat alone: a newer list was installed while this one loaded");
         return Ok(());
     }
-    crate::security::atomic_write(path, bytes, false)?;
+    crate::security::atomic_write(path, &bytes, false)?;
     // An edit save queued before the load would otherwise still count itself
     // the latest and put the old list back.
     let next = *generation + 1;

@@ -55,11 +55,26 @@ impl Drop for PunchPollGuard<'_> {
 struct PunchClaim<'a> {
     gate: &'a PunchResponderGate,
     punch_id: String,
+    /// Left for the next poll rather than finished.
+    retry: bool,
+}
+
+impl PunchClaim<'_> {
+    /// Let the next poll handle this request, which is not acknowledged. That
+    /// ends with the server dropping the entry, half a minute after it was
+    /// registered.
+    fn leave_for_next_poll(mut self) {
+        self.retry = true;
+    }
 }
 
 impl Drop for PunchClaim<'_> {
     fn drop(&mut self) {
         let mut punches = self.gate.punches.lock().unwrap_or_else(|p| p.into_inner());
+        if self.retry {
+            punches.remove(&self.punch_id);
+            return;
+        }
         punches.insert(
             std::mem::take(&mut self.punch_id),
             Some(std::time::Instant::now()),
@@ -104,6 +119,7 @@ impl PunchResponderGate {
         Some(PunchClaim {
             gate: self,
             punch_id: key,
+            retry: false,
         })
     }
 }
@@ -226,6 +242,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
     let rv_url = settings.rendezvous_url.clone();
     let our_nat_type = state.nat_info.nat_type;
     let our_ext_addr = state.nat_info.external_addr;
+    let filter_incoming = settings.filter_incoming_connections;
     let punch_cb_tx = inbound_stream_tx.clone();
     tokio::spawn(async move {
         let polled = ember::relay::poll_punch(&rv_url, &our_punch_hash, &punch_secret).await;
@@ -247,7 +264,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
         if ember::relay::punch_sender_awaited(&info.from_id) {
             return;
         }
-        let Some(_claim) = gate.claim(&info.punch_id) else {
+        let Some(claim) = gate.claim(&info.punch_id) else {
             tracing::trace!("Punch responder: {} already being handled", info.punch_id);
             return;
         };
@@ -267,8 +284,11 @@ pub(in crate::network) async fn on_punch_poll_tick(
                     quic_port: advertised_quic_port,
                     nat_type: our_nat_type.as_u8(),
                     external_ip: our_ext_addr.map(|addr| addr.ip()),
+                    filter_incoming,
                 };
-                crate::network::feed_reach::answer_feed_punch(responder, info).await;
+                if !crate::network::feed_reach::answer_feed_punch(responder, info).await {
+                    claim.leave_for_next_poll();
+                }
             } else {
                 ack_taken(&rv_url, &our_punch_hash, &info, &punch_secret).await;
             }
@@ -319,12 +339,22 @@ pub(in crate::network) async fn on_punch_poll_tick(
             return;
         }
         let initiator_addr = SocketAddr::new(ip, info.port);
-        // As the listener would do with the stream: a banned or filtered
-        // address is not dialled for being a friend's.
-        if let Some(reason) = crate::network::ed2k::friend_connect::friend_dial_refusal(initiator_addr) {
-            tracing::debug!("Punch responder: not dialling {initiator_addr}: {reason}");
-            ack_taken(&rv_url, &our_punch_hash, &info, &punch_secret).await;
-            return;
+        // The listener's rule, as the friend asked for this and their own
+        // connect into our accept loop is judged by it: a ban always holds,
+        // the filter when it applies to incoming connections. The strict rule
+        // for dials we start refused here what we had agreed to serve.
+        match crate::network::ed2k::friend_connect::serve_punch_refusal(initiator_addr, filter_incoming) {
+            None => {}
+            Some(upload_server::ServeDialRefusal::Address(reason)) => {
+                tracing::debug!("Punch responder: not dialling {initiator_addr}: {reason}");
+                ack_taken(&rv_url, &our_punch_hash, &info, &punch_secret).await;
+                return;
+            }
+            Some(upload_server::ServeDialRefusal::NotNow(reason)) => {
+                tracing::debug!("Punch responder: {initiator_addr} waits for the next poll: {reason}");
+                claim.leave_for_next_poll();
+                return;
+            }
         }
         tracing::info!(
             "Punch responder: reciprocating for initiator {} at {initiator_addr}",
@@ -470,6 +500,17 @@ mod tests {
             gate.claim("ab12").is_none(),
             "a just-finished id lingers so an unacked re-serve is skipped"
         );
+    }
+
+    /// One left for later is not taken for finished when the server serves it
+    /// again.
+    #[test]
+    fn a_punch_left_for_the_next_poll_is_handled_then() {
+        let gate = PunchResponderGate::default();
+        gate.claim("ab12").expect("first claim").leave_for_next_poll();
+        let again = gate.claim("ab12").expect("the next poll takes it");
+        drop(again);
+        assert!(gate.claim("ab12").is_none(), "and finishes it");
     }
 
     #[test]

@@ -32,9 +32,9 @@ pub struct FriendSessionHandle {
 }
 
 /// The IP filter and ban list every dial we start to a friend is held to, and
-/// every one to a room member for a file or to the other end of a feed, as the
-/// shared handles the eD2K listener reads. A dial that serves a friend's own
-/// request follows `upload::serve_dial_refusal` instead.
+/// every one to a room member for a file or to a feed's publisher, as the
+/// shared handles the eD2K listener reads. A dial or punch that serves what the
+/// other end asked for follows `upload::serve_dial_refusal` instead.
 /// Process-wide because those dials start from all over, most of them in tasks
 /// that hold no other network state.
 struct FriendDialPolicy {
@@ -58,6 +58,21 @@ pub(crate) fn install_friend_dial_policy(
     });
 }
 
+/// [`super::upload::serve_dial_refusal`] over the same lists, for tasks that
+/// hold neither: a punch toward someone who asked us to serve them, which only
+/// opens the way for a connection our listeners would take.
+pub(crate) fn serve_punch_refusal(
+    addr: SocketAddr,
+    filter_incoming: bool,
+) -> Option<super::upload::ServeDialRefusal> {
+    #[cfg(test)]
+    if let Some(refusal) = test_dial_policy::serve_refusal(addr, filter_incoming) {
+        return refusal;
+    }
+    let policy = FRIEND_DIAL_POLICY.read().unwrap_or_else(|p| p.into_inner());
+    policy.as_ref()?.serve_refusal(addr, filter_incoming)
+}
+
 /// Why a friend may not be dialled at `addr`, or `None` when they may. `None`
 /// too for an IPv6 address, which neither list can name, and before the
 /// network has started.
@@ -74,8 +89,8 @@ pub(crate) fn friend_dial_refusal(addr: SocketAddr) -> Option<&'static str> {
     dial_refusal(addr, friend_ip_refusal)
 }
 
-/// [`friend_dial_refusal`] for a room member, a feed's publisher or one of its
-/// followers. They are a stranger, so "Block
+/// [`friend_dial_refusal`] for a room member or a feed's publisher. They are a
+/// stranger, so "Block
 /// private IPs" holds for them as well. That costs no member on the LAN
 /// anything they had: with it on, the overlay's routing table refuses their
 /// address, and a transfer has no direct session to take one from.
@@ -105,6 +120,10 @@ fn dial_refusal(addr: SocketAddr, judge: IpJudge) -> Option<&'static str> {
 }
 
 impl FriendDialPolicy {
+    fn serve_refusal(&self, addr: SocketAddr, filter_incoming: bool) -> Option<super::upload::ServeDialRefusal> {
+        super::upload::serve_dial_refusal(addr.ip(), filter_incoming, &self.ip_filter, &self.banned_ips)
+    }
+
     fn refusal(&self, ip: std::net::Ipv4Addr, judge: IpJudge) -> Option<&'static str> {
         // Unreadable reads as a refusal, as at the listener: a panic elsewhere
         // must not switch either list off.
@@ -165,6 +184,24 @@ pub(crate) mod test_dial_policy {
         let banned_ips = Arc::new(std::sync::RwLock::new(banned.iter().copied().collect()));
         POLICY.with(|p| *p.borrow_mut() = Some(FriendDialPolicy { ip_filter, banned_ips }));
         Installed(())
+    }
+
+    pub(super) fn serve_refusal(
+        addr: SocketAddr,
+        filter_incoming: bool,
+    ) -> Option<Option<crate::network::ed2k::upload::ServeDialRefusal>> {
+        POLICY.with(|p| p.borrow().as_ref().map(|policy| policy.serve_refusal(addr, filter_incoming)))
+    }
+
+    /// The filter's list is being read again.
+    pub(crate) fn set_filter_loading(loading: bool) {
+        POLICY.with(|p| {
+            if let Some(policy) = p.borrow().as_ref() {
+                let mut filter = policy.ip_filter.write().unwrap();
+                filter.enabled = true;
+                filter.ranges_ready = !loading;
+            }
+        });
     }
 
     pub(super) fn refusal(ip: Ipv4Addr, judge: IpJudge) -> Option<Option<&'static str>> {
