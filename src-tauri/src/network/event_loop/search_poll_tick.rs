@@ -1154,7 +1154,9 @@ pub(in crate::network) async fn on_search_poll_tick(
                                 )
                             })
                             .unwrap_or((false, 0));
-                        if !should_send {
+                        if !should_send
+                            || ed2k::multi_source::has_live_session(&transfer_id, cb_src.source_user_hash, cb_src.ip)
+                        {
                             continue;
                         }
 

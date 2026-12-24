@@ -203,11 +203,14 @@ pub(in crate::network) async fn on_kad_callback_conn(
     let mut closed_senders: Vec<String> = Vec::new();
     // The download that took the stream, however it took it.
     let mut adopted_by: Option<String> = None;
+    // Read before the hand-over, after which it could be this very connection.
+    let mut cb_session_live = false;
     for tid in &matching_tids {
         let stream = match pending_stream.take() {
             Some(s) => s,
             None => break,
         };
+        cb_session_live = ed2k::multi_source::has_live_session(tid, uh, cb_peer_ip);
         let est_source = ed2k::multi_source::EstablishedSource {
             source: download_source.clone(),
             stream,
@@ -310,7 +313,14 @@ pub(in crate::network) async fn on_kad_callback_conn(
     if let Some(tid) = adopted_by {
         // Before the worker's first report on the connection is read.
         if let Some(pfs) = state.per_file_sources.get_mut(&tid) {
-            pfs.note_called_back(cb_peer_user_hash, cb_peer_ip, cb_peer_port, cb_udp_port, cb_firewalled);
+            pfs.note_called_back(
+                cb_peer_user_hash,
+                cb_peer_ip,
+                cb_peer_port,
+                cb_udp_port,
+                cb_firewalled,
+                cb_session_live,
+            );
         }
         let peer_ip_str = cb_peer_ip.to_string();
         let uh_key = (cb_peer_user_hash != [0u8; 16]).then(|| {

@@ -707,7 +707,11 @@ pub(in crate::network) async fn on_ember_search_tick(
                         }
                     }
                 }
-                if matching_ids.is_empty() {
+                // Also when every download it is for has the peer connected.
+                if matching_ids
+                    .iter()
+                    .all(|tid| ed2k::multi_source::has_live_session(tid, src.user_hash, src.ip))
+                {
                     continue;
                 }
                 {

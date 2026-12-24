@@ -306,6 +306,33 @@ pub struct DownloadSourceEntry {
     /// The port its last such connection came from, which is what the worker
     /// that took the connection reports under.
     session_port: Option<u16>,
+    /// Another buddy a record named for this peer while the one on the row had
+    /// got through; see [`PerFileSourceList::recall_firewalled`].
+    spare_buddy: Option<CallbackBuddy>,
+}
+
+/// The callback buddy fields of a [`DownloadSourceEntry`], as one.
+#[derive(Debug, Clone)]
+struct CallbackBuddy {
+    ip: Option<Ipv4Addr>,
+    port: Option<u16>,
+    hash: Option<[u8; 16]>,
+    ember_noise: Option<[u8; 32]>,
+    ember_id: Option<[u8; 16]>,
+    ember_publisher: Option<[u8; 16]>,
+    ember_token: Option<[u8; 16]>,
+    ember_endorsed_until: Option<i64>,
+}
+
+impl CallbackBuddy {
+    /// Whether both lead to the same peer through the same buddy. An Ember
+    /// buddy is known by its key; its address and endorsement get renewed.
+    fn same_route(&self, other: &Self) -> bool {
+        if self.ember_noise.is_some() || other.ember_noise.is_some() {
+            return self.ember_noise == other.ember_noise && self.ember_publisher == other.ember_publisher;
+        }
+        (self.ip, self.port, self.hash) == (other.ip, other.port, other.hash)
+    }
 }
 
 /// How often one source may be asked early because a resume found it was
@@ -347,6 +374,7 @@ impl DownloadSourceEntry {
             asked_before_dial: None,
             called_back: false,
             session_port: None,
+            spare_buddy: None,
         }
     }
 
@@ -356,13 +384,50 @@ impl DownloadSourceEntry {
         self.called_back
     }
 
-    /// Whether a source record may not change this row's buddy: the row has
-    /// one that got through, and the record is for another user or comes while
-    /// that buddy is still good. Records are not proof of who made them.
-    fn keeps_proven_buddy(&self, record_user_hash: Option<[u8; 16]>) -> bool {
-        self.called_back
-            && (self.source_user_hash != record_user_hash
-                || !matches!(self.state, DownloadSourceState::WaitCallbackKad))
+    fn buddy(&self) -> CallbackBuddy {
+        CallbackBuddy {
+            ip: self.callback_buddy_ip,
+            port: self.callback_buddy_port,
+            hash: self.callback_buddy_hash,
+            ember_noise: self.callback_ember_buddy_noise,
+            ember_id: self.callback_ember_buddy_id,
+            ember_publisher: self.callback_ember_publisher,
+            ember_token: self.callback_ember_token,
+            ember_endorsed_until: self.callback_ember_endorsed_until,
+        }
+    }
+
+    fn set_buddy(&mut self, buddy: CallbackBuddy) {
+        self.callback_buddy_ip = buddy.ip;
+        self.callback_buddy_port = buddy.port;
+        self.callback_buddy_hash = buddy.hash;
+        self.callback_ember_buddy_noise = buddy.ember_noise;
+        self.callback_ember_buddy_id = buddy.ember_id;
+        self.callback_ember_publisher = buddy.ember_publisher;
+        self.callback_ember_token = buddy.ember_token;
+        self.callback_ember_endorsed_until = buddy.ember_endorsed_until;
+    }
+
+    /// Take a source record's buddy for a row whose own got through. Anybody
+    /// can make such a record, so another buddy only becomes the spare, and
+    /// only when the record names this very peer. Returns whether the record's
+    /// buddy is the one to send a callback request to now.
+    fn note_record_buddy(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        user_hash: Option<[u8; 16]>,
+        buddy: CallbackBuddy,
+    ) -> bool {
+        if (self.ip, self.tcp_port, self.source_user_hash) != (ip, port, user_hash) {
+            return false;
+        }
+        if !self.buddy().same_route(&buddy) {
+            self.spare_buddy = Some(buddy);
+            return false;
+        }
+        self.set_buddy(buddy);
+        matches!(self.state, DownloadSourceState::WaitCallbackKad)
     }
 
     /// Whether the peer has us in its upload queue as far as we know: waiting
@@ -711,6 +776,7 @@ impl PerFileSourceList {
                 existing.state = DownloadSourceState::New;
                 existing.called_back = false;
                 existing.session_port = None;
+                existing.spare_buddy = None;
                 existing.fail_count = 0;
                 existing.state_changed = Instant::now();
                 // Arm an immediate reask so the worker does not wait FILEREASKTIME.
@@ -765,6 +831,9 @@ impl PerFileSourceList {
     /// else's user hash is filed under another one, and its buddy must not
     /// become that peer's. A peer that turns out reachable is no longer taken
     /// for firewalled.
+    ///
+    /// With `session_live` the worker still has an earlier connection to the
+    /// peer and will drop this one, so the row stays with the earlier port.
     pub fn note_called_back(
         &mut self,
         user_hash: [u8; 16],
@@ -772,6 +841,7 @@ impl PerFileSourceList {
         session_port: u16,
         udp_port: u16,
         firewalled: bool,
+        session_live: bool,
     ) {
         if user_hash == [0u8; 16] || ip.is_unspecified() || session_port == 0 {
             return;
@@ -786,6 +856,7 @@ impl PerFileSourceList {
         if !firewalled {
             s.called_back = false;
             s.session_port = None;
+            s.spare_buddy = None;
             return;
         }
         let has_buddy = s.callback_buddy_ip.is_some()
@@ -794,7 +865,9 @@ impl PerFileSourceList {
             return;
         }
         s.called_back = true;
-        s.session_port = Some(session_port);
+        if !session_live {
+            s.session_port = Some(session_port);
+        }
         // The requests sent stay counted: a connection we had no use for must
         // not buy another run of them.
         if udp_port != 0 {
@@ -807,13 +880,33 @@ impl PerFileSourceList {
     /// through the buddy, or none was answered. Each gets the usual run of
     /// requests ([`MAX_CALLBACK_REASKS`]) once per reask interval, and one that
     /// lets [`RETIRE_FAIL_COUNT`] of those pass is given up as a failed dial is.
-    pub fn recall_firewalled(&mut self) {
+    ///
+    /// Half a run without an answer moves the rest of it to the spare buddy, if
+    /// a record named one: the peer may have changed buddies. The old one
+    /// becomes the spare, so a made-up record costs it half a run at most.
+    ///
+    /// Leaves alone a peer `has_session` finds connected, whatever its row says.
+    pub fn recall_firewalled(&mut self, has_session: impl Fn(Option<[u8; 16]>, Ipv4Addr) -> bool) {
+        const HALF_RUN_SECS: u64 = KAD_CALLBACK_REASK_SECS as u64 * (MAX_CALLBACK_REASKS as u64 / 2);
         for s in self.sources.iter_mut().filter(|s| s.called_back) {
+            if has_session(s.source_user_hash, s.ip) {
+                continue;
+            }
             match s.state {
-                DownloadSourceState::WaitCallbackKad => {
-                    if !s.callback_route_exhausted()
-                        || s.last_asked.elapsed().as_secs() < FILEREASKTIME_SECS as u64
+                DownloadSourceState::WaitCallbackKad if !s.callback_route_exhausted() => {
+                    if s.state_changed.elapsed().as_secs() >= HALF_RUN_SECS
+                        && s.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
                     {
+                        if let Some(spare) = s.spare_buddy.take() {
+                            s.spare_buddy = Some(s.buddy());
+                            s.set_buddy(spare);
+                            s.state_changed = Instant::now();
+                        }
+                    }
+                    continue;
+                }
+                DownloadSourceState::WaitCallbackKad => {
+                    if s.last_asked.elapsed().as_secs() < FILEREASKTIME_SECS as u64 {
                         continue;
                     }
                     s.fail_count = s.fail_count.saturating_add(1);
@@ -888,6 +981,7 @@ impl PerFileSourceList {
                         existing.callback_addr_unverified_claim = false;
                         existing.called_back = false;
                         existing.session_port = None;
+                        existing.spare_buddy = None;
                         let asked_recently = existing.last_asked.elapsed().as_secs()
                             < MIN_REQUESTTIME_SECS as u64;
                         // A ban follows the user hash, and a friend connect
@@ -1116,6 +1210,12 @@ impl PerFileSourceList {
         user_hash: Option<[u8; 16]>,
     ) {
         if let Some(s) = self.find_mut(ip, port, user_hash) {
+            // Rotated out of its slot: the uploader queues us anew and counts
+            // the hour it keeps us from now (`AddClientToQueue`), not from when
+            // the session began.
+            if matches!(s.state, DownloadSourceState::Downloading) {
+                s.last_asked = Instant::now();
+            }
             s.state = DownloadSourceState::OnQueue { rank };
             s.state_changed = Instant::now();
             s.fail_count = s.fail_count.saturating_sub(1);
@@ -1381,7 +1481,7 @@ impl PerFileSourceList {
     /// Record KAD callback buddy metadata and transition to `WaitCallbackKad`.
     /// When `is_new`, arms an immediate first `CallbackReq`; rediscoveries only
     /// update buddy fields without resetting the reask timer. `false` when the
-    /// buddy was not taken, and so is not to be asked for this peer.
+    /// buddy was not taken, or only as the spare, and so is not to be asked now.
     pub fn set_kad_callback_buddy(
         &mut self,
         ip: Ipv4Addr,
@@ -1398,8 +1498,21 @@ impl PerFileSourceList {
             // One without an address was matched on the user hash alone, which
             // anybody can put in a record. It may not touch a peer whose
             // address we know.
-            if (ip.is_unspecified() && !s.ip.is_unspecified()) || s.keeps_proven_buddy(source_user_hash) {
+            if ip.is_unspecified() && !s.ip.is_unspecified() {
                 return false;
+            }
+            if s.called_back {
+                let buddy = CallbackBuddy {
+                    ip: Some(buddy_ip),
+                    port: Some(buddy_port),
+                    hash: Some(buddy_hash),
+                    ember_noise: None,
+                    ember_id: None,
+                    ember_publisher: None,
+                    ember_token: None,
+                    ember_endorsed_until: None,
+                };
+                return s.note_record_buddy(ip, port, source_user_hash, buddy);
             }
             s.callback_buddy_ip = Some(buddy_ip);
             s.callback_buddy_port = Some(buddy_port);
@@ -1454,11 +1567,18 @@ impl PerFileSourceList {
         let target_idx = self.resolve_idx(ip, port, source_user_hash);
         if let Some(idx) = target_idx {
             let s = &mut self.sources[idx];
-            // The same buddy again brings a fresh endorsement, without which
-            // the next request could not be sent.
-            let renewed = s.source_user_hash == source_user_hash
-                && s.callback_ember_buddy_noise == Some(buddy_noise);
-            if !renewed && s.keeps_proven_buddy(source_user_hash) {
+            if s.called_back {
+                let buddy = CallbackBuddy {
+                    ip: Some(buddy_ip),
+                    port: Some(buddy_port),
+                    hash: None,
+                    ember_noise: Some(buddy_noise),
+                    ember_id: Some(buddy_node_id).filter(|id| *id != [0u8; 16]),
+                    ember_publisher: Some(publisher_id),
+                    ember_token: callback_token.filter(|t| *t != [0u8; 16]),
+                    ember_endorsed_until: Some(endorsed_until),
+                };
+                s.note_record_buddy(ip, port, source_user_hash, buddy);
                 return;
             }
             s.callback_buddy_ip = Some(buddy_ip);
@@ -4681,7 +4801,7 @@ mod tests {
     #[test]
     fn a_peer_that_called_back_is_reasked_through_its_buddy_and_never_dialled() {
         let mut pfs = awaiting_callback();
-        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
         pfs.set_connecting(FIREWALLED, 51_000, None);
         pfs.set_on_queue(FIREWALLED, 51_000, Some(8), None);
         assert_eq!(pfs.sources.len(), 1);
@@ -4691,7 +4811,7 @@ mod tests {
         pfs.sources[0].last_udp_reask = pfs.sources[0].last_asked;
         assert_eq!(pfs.sources_needing_udp_reask(), vec![(FIREWALLED, 4662, 4672)]);
         assert_eq!(pfs.kad_reask_buddy(FIREWALLED, 4662), Some((ITS_BUDDY, 4672, [0xAA; 16])));
-        pfs.recall_firewalled();
+        pfs.recall_firewalled(|_, _| false);
         assert!(pfs.sources[0].holds_queue_place(), "the relayed reask may still be answered");
 
         // It was not: another callback, not a dial.
@@ -4699,13 +4819,13 @@ mod tests {
         assert_eq!(pfs.held_source_due(FIREWALLED, 4662), None);
         assert!(pfs.dialable_sources().is_empty());
         assert!(!pfs.is_eligible_for_reinject(FIREWALLED, 4662));
-        pfs.recall_firewalled();
+        pfs.recall_firewalled(|_, _| false);
         assert!(pfs.callback_reask_due(FIREWALLED, 4662, None));
         pfs.mark_callback_requested(FIREWALLED, 4662, None);
         assert!(!pfs.callback_reask_due(FIREWALLED, 4662, None), "at the callback's own pace");
 
         // Its next connection comes from another port.
-        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 52_000, 0, true);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 52_000, 0, true, false);
         pfs.set_connecting(FIREWALLED, 52_000, None);
         pfs.set_on_queue(FIREWALLED, 52_000, None, None);
         assert!(pfs.sources[0].holds_queue_place());
@@ -4715,19 +4835,19 @@ mod tests {
     #[test]
     fn a_firewalled_peer_that_stops_calling_back_is_given_up_not_dialled() {
         let mut pfs = awaiting_callback();
-        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
         pfs.set_on_queue(FIREWALLED, 51_000, None, None);
         pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
-        pfs.recall_firewalled();
+        pfs.recall_firewalled(|_, _| false);
         for run in 1..=RETIRE_FAIL_COUNT {
             assert!(pfs.sources[0].kad_callback_reask_due());
             pfs.sources[0].callback_reasks_sent = MAX_CALLBACK_REASKS;
             pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS - 60);
-            pfs.recall_firewalled();
+            pfs.recall_firewalled(|_, _| false);
             assert!(!pfs.sources[0].kad_callback_reask_due(), "no new run before the interval is up");
             assert!(pfs.dialable_sources().is_empty());
             pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
-            pfs.recall_firewalled();
+            pfs.recall_firewalled(|_, _| false);
             assert_eq!(pfs.sources[0].fail_count, run);
         }
         assert_eq!(pfs.retire_failing_sources(), vec![(FIREWALLED, 4662, true)]);
@@ -4737,7 +4857,7 @@ mod tests {
     #[test]
     fn a_callback_that_asked_nothing_keeps_the_requests_counted() {
         let mut pfs = awaiting_callback();
-        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
         pfs.set_parts_busy(FIREWALLED, 51_000, None);
         assert!(matches!(pfs.sources[0].state, DownloadSourceState::WaitCallbackKad));
         assert_eq!(pfs.sources[0].callback_reasks_sent, 1);
@@ -4756,17 +4876,114 @@ mod tests {
         assert!(matches!(pfs.sources[0].state, DownloadSourceState::New));
     }
 
+    /// The peer lost its buddy while we were in its queue. The record naming
+    /// the new one was dropped, and every request went to the old one.
+    #[test]
+    fn a_new_buddy_is_used_once_the_old_one_stops_answering() {
+        let new_buddy = Ipv4Addr::new(81, 2, 69, 33);
+        let mut pfs = awaiting_callback();
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
+        pfs.set_on_queue(FIREWALLED, 51_000, None, None);
+        let record = |pfs: &mut PerFileSourceList, buddy, token, user| {
+            pfs.set_kad_callback_buddy(FIREWALLED, 4662, buddy, 4672, token, Some(user), false)
+        };
+        assert!(!record(&mut pfs, new_buddy, [0xAA; 16], FIREWALLED_USER));
+        // Neither another user's record nor an old one takes the spare's place.
+        assert!(!record(&mut pfs, Ipv4Addr::new(81, 2, 69, 34), [0xBB; 16], [0xC2; 16]));
+        assert!(!record(&mut pfs, ITS_BUDDY, [0xAA; 16], FIREWALLED_USER));
+        assert_eq!(pfs.kad_reask_buddy(FIREWALLED, 4662), Some((ITS_BUDDY, 4672, [0xAA; 16])));
+
+        pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
+        pfs.recall_firewalled(|_, _| false);
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(ITS_BUDDY), "it gets its half of the run first");
+
+        let half_a_run_later = |pfs: &mut PerFileSourceList| {
+            pfs.sources[0].state_changed = ago(KAD_CALLBACK_REASK_SECS * 3);
+            pfs.sources[0].last_asked = ago(KAD_CALLBACK_REASK_SECS);
+            pfs.recall_firewalled(|_, _| false);
+        };
+        half_a_run_later(&mut pfs);
+        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(new_buddy));
+        assert!(pfs.callback_reask_due(FIREWALLED, 4662, None));
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(new_buddy), "for as long");
+
+        // Had that record been made up, the old one would get its turn again.
+        half_a_run_later(&mut pfs);
+        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(ITS_BUDDY));
+    }
+
+    #[test]
+    fn an_ember_peers_new_buddy_is_kept_as_the_spare() {
+        let mut pfs = PerFileSourceList::new([0x4C; 16], MAX_SOURCES_PER_FILE);
+        let record = |pfs: &mut PerFileSourceList, noise: u8, until: i64| {
+            let is_new = pfs.add_source_with_identity(FIREWALLED, 4662, 4672, Some(FIREWALLED_USER));
+            pfs.set_ember_callback_buddy(
+                FIREWALLED, 4662, ITS_BUDDY, 4672, [noise; 32], [noise; 16], [0xBB; 16],
+                Some(FIREWALLED_USER), Some([0xDD; 16]), until, is_new,
+            );
+        };
+        record(&mut pfs, 0xA1, TEST_ENDORSED_UNTIL);
+        pfs.mark_callback_requested(FIREWALLED, 4662, None);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
+        pfs.set_on_queue(FIREWALLED, 51_000, None, None);
+
+        record(&mut pfs, 0xA1, TEST_ENDORSED_UNTIL + 60);
+        assert_eq!(pfs.sources[0].callback_ember_endorsed_until, Some(TEST_ENDORSED_UNTIL + 60));
+        record(&mut pfs, 0xA2, TEST_ENDORSED_UNTIL);
+        assert_eq!(pfs.sources[0].callback_ember_buddy_noise, Some([0xA1; 32]));
+
+        pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
+        pfs.recall_firewalled(|_, _| false);
+        pfs.sources[0].state_changed = ago(KAD_CALLBACK_REASK_SECS * 3);
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_ember_buddy_noise, Some([0xA2; 32]));
+        assert_eq!(pfs.sources[0].callback_ember_buddy_id, Some([0xA2; 16]));
+    }
+
+    /// Ember peers may hold several connections to us, so one that had sent to
+    /// us for half an hour was called back the moment it rotated us out, and
+    /// its row was lost to the second connection.
+    #[test]
+    fn a_connected_peer_is_not_called_back_and_keeps_its_row() {
+        let mut pfs = awaiting_callback();
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
+        pfs.set_connecting(FIREWALLED, 51_000, None);
+        pfs.set_downloading(FIREWALLED, 51_000, None);
+        pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
+        pfs.set_on_queue(FIREWALLED, 51_000, None, None);
+        assert!(pfs.sources[0].last_asked.elapsed().as_secs() < 60, "queued anew from now");
+        assert!(!pfs.sources[0].needs_udp_reask());
+        pfs.recall_firewalled(|_, _| false);
+        assert!(pfs.sources[0].holds_queue_place());
+
+        // Being queued again is no ask.
+        let asked = ago(FILEREASKTIME_SECS + 1);
+        pfs.sources[0].last_asked = asked;
+        pfs.set_on_queue(FIREWALLED, 51_000, Some(3), None);
+        assert_eq!(pfs.sources[0].last_asked, asked);
+        pfs.recall_firewalled(|hash, ip| hash == Some(FIREWALLED_USER) && ip == FIREWALLED);
+        assert!(pfs.sources[0].holds_queue_place(), "overdue, but connected");
+
+        // A second connection, which the worker drops.
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 52_000, 4672, true, true);
+        pfs.clear_duplicate_route(FIREWALLED, 52_000, None);
+        pfs.set_downloading(FIREWALLED, 51_000, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::Downloading));
+    }
+
     #[test]
     fn a_record_with_somebody_elses_user_hash_gives_them_no_buddy() {
         let elsewhere = Ipv4Addr::new(81, 2, 69, 32);
         let mut pfs = awaiting_callback();
-        pfs.note_called_back(FIREWALLED_USER, elsewhere, 51_000, 4672, true);
+        pfs.note_called_back(FIREWALLED_USER, elsewhere, 51_000, 4672, true, false);
         assert!(!pfs.sources[0].is_called_back(), "the peer is not at the record's address");
-        pfs.note_called_back([0xC2; 16], FIREWALLED, 51_000, 4672, true);
+        pfs.note_called_back([0xC2; 16], FIREWALLED, 51_000, 4672, true, false);
         assert!(!pfs.sources[0].is_called_back(), "nor is it another user at that address");
 
         // One proven keeps its buddy while it holds our place there.
-        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
         pfs.set_on_queue(FIREWALLED, 51_000, None, None);
         for (ip, user) in [(FIREWALLED, FIREWALLED_USER), (FIREWALLED, [0xC2; 16])] {
             pfs.set_kad_callback_buddy(ip, 4662, elsewhere, 4672, [0xBB; 16], Some(user), false);
@@ -4776,16 +4993,9 @@ mod tests {
         );
         assert_eq!(pfs.kad_reask_buddy(FIREWALLED, 4662), Some((ITS_BUDDY, 4672, [0xAA; 16])));
 
-        // A new buddy is taken up once the old one no longer gets through.
-        pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
-        pfs.recall_firewalled();
-        pfs.set_kad_callback_buddy(
-            FIREWALLED, 4662, elsewhere, 4672, [0xBB; 16], Some(FIREWALLED_USER), false,
-        );
-        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(elsewhere));
 
         // Reachable after all: pinged and dialled like anyone.
-        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 53_000, 4672, false);
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 53_000, 4672, false, false);
         assert_eq!(pfs.kad_reask_buddy(FIREWALLED, 4662), None);
         assert!(!pfs.sources[0].is_called_back());
     }

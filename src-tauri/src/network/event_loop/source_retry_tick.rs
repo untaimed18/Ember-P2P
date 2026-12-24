@@ -18,6 +18,7 @@ fn tick_due(at: std::time::Instant, now: std::time::Instant, interval: std::time
 
 /// Whether a peer called back now could not be asked for `file_hash`.
 fn callback_would_be_wasted(
+    transfer_id: &str,
     user_hash: Option<[u8; 16]>,
     ip: Ipv4Addr,
     port: u16,
@@ -25,6 +26,7 @@ fn callback_would_be_wasted(
 ) -> bool {
     use ed2k::peer_sessions::{is_busy, queued_for_other_file, upload_request_wait};
     is_busy(user_hash, ip, port)
+        || ed2k::multi_source::has_live_session(transfer_id, user_hash, ip)
         || upload_request_wait(user_hash, ip, &[port], file_hash).is_some()
         || queued_for_other_file(user_hash, ip, &[port], file_hash).is_some()
 }
@@ -188,7 +190,7 @@ pub(in crate::network) async fn on_source_retry_tick(
     if !state.firewalled {
         for (tid, pfs) in &mut state.per_file_sources {
             if state.pending_downloads.contains_key(tid) || state.active_source_senders.contains_key(tid) {
-                pfs.recall_firewalled();
+                pfs.recall_firewalled(|hash, ip| ed2k::multi_source::has_live_session(tid, hash, ip));
             }
         }
     }
@@ -225,7 +227,7 @@ pub(in crate::network) async fn on_source_retry_tick(
                 // lately, or has us queued for another download, which its
                 // answer would be turned away for. A browse asks something else.
                 if !src.browse_callback_requested
-                    && callback_would_be_wasted(src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash)
+                    && callback_would_be_wasted(tid, src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash)
                 {
                     continue;
                 }
@@ -316,7 +318,7 @@ pub(in crate::network) async fn on_source_retry_tick(
                     continue;
                 }
                 if !src.browse_callback_requested
-                    && callback_would_be_wasted(src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash)
+                    && callback_would_be_wasted(tid, src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash)
                 {
                     continue;
                 }
