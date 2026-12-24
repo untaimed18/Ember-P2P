@@ -1469,8 +1469,12 @@
       readHeldForFocus = false;
       awayDividerPlaced = false;
       // Scroll position belongs to the conversation being left, not the one
-      // being opened: `loadMessages` lands this one on its own unread marker,
-      // or with nothing unread where the reader last left it, or at the bottom.
+      // being opened: `loadMessages` lands a room at the bottom, and a friend's
+      // chat on its own unread marker, or with nothing unread where the reader
+      // last left it, or at the bottom.
+      landing++;
+      settling = false;
+      placing = false;
       scrolledAway = false;
       missedWhileAway = false;
       scrollSpotReady = false;
@@ -2059,7 +2063,7 @@
         markerResolved = true;
         // Skipping ignored senders, because the divider is drawn from the same
         // list the transcript renders. Landing it on a line that is filtered out
-        // meant no divider at all, and `scrollToUnreadMarker` fell back to the
+        // meant no divider at all, and `landOnOpening` fell back to the
         // bottom — so a reader whose first unread line came from someone they
         // ignore lost the marker entirely.
         const firstUnread = messages.find(
@@ -2071,17 +2075,18 @@
         );
         unreadMarkerId = firstUnread?.id ?? null;
       }
+      // Friends only: a room opens at its newest line, unread or not, with the
+      // "first unread" pill for the way back.
       // Only with nothing unread. Opening marks the room read at once, so
       // landing back above new lines would leave them unmarked by the next
       // visit: no divider, no pill, just lines the reader never saw. The
       // divider is where to start when there is one.
       const spot =
-        conversationKey && unreadMarkerId === null ? recalledScroll(conversationKey) : undefined;
+        !isChannel && conversationKey && unreadMarkerId === null ? recalledScroll(conversationKey) : undefined;
       const restored = !!spot && (await restoreScrollSpot(gen, spot));
       if (!restored) {
         if (gen !== loadGen) return;
-        if (unreadMarkerId !== null) scrollToUnreadMarker();
-        else scrollToBottom(true);
+        landOnOpening();
       }
       // A frame after the landing's own, so its scroll is not taken for the
       // reader's.
@@ -2480,9 +2485,119 @@
     };
   });
 
-  function scrollToBottom(instant = false) {
+  function scrollToBottom() {
     requestAnimationFrame(() => {
-      messagesEnd?.scrollIntoView({ behavior: instant || prefersReducedMotion.current ? 'auto' : 'smooth' });
+      messagesEnd?.scrollIntoView({ behavior: prefersReducedMotion.current ? 'auto' : 'smooth' });
+    });
+  }
+
+  /** The current `land`; moving it on ends that one. */
+  let landing = 0;
+  /** While the rows are still growing. The unread divider can cross the view
+   *  then, which is not the reader having seen it. */
+  let settling = false;
+  const LANDING_MS = 1200;
+  /** Frames without a change before the rows count as settled. */
+  const SETTLED_FRAMES = 8;
+
+  function endLanding() {
+    landing++;
+    showTranscript();
+    if (!settling) return;
+    settling = false;
+    checkUnreadDivider();
+  }
+
+  /**
+   * Go where `target` says and stay there while the rows take their real size.
+   *
+   * Rows off screen have only a guessed height (`contain-intrinsic-size`), so
+   * a single jump misses by as much as the rows it passes or reaches then
+   * grow. Ends early once the reader scrolls, another jump takes over or
+   * `target` has nowhere to go.
+   */
+  function land(target: (box: HTMLElement) => number | null) {
+    const run = ++landing;
+    const until = performance.now() + LANDING_MS;
+    let still = 0;
+    settling = true;
+    const step = () => {
+      if (run !== landing) return;
+      const box = messagesContainerEl;
+      const to = box ? target(box) : null;
+      if (!box || to === null || performance.now() >= until) {
+        endLanding();
+        return;
+      }
+      const end = Math.max(0, box.scrollHeight - box.clientHeight);
+      const top = Math.min(end, Math.max(0, to));
+      if (Math.abs(top - box.scrollTop) > 1) {
+        box.scrollTop = top;
+        still = 0;
+      } else {
+        still++;
+        if (still >= PLACED_FRAMES) showTranscript();
+        if (settling && still >= SETTLED_FRAMES) {
+          settling = false;
+          checkUnreadDivider();
+        }
+      }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  /** A conversation just opened, and its lines are being measured and put in
+   *  place. They are not shown until that is done, or the reader would watch
+   *  the transcript race from its top to where it opens. */
+  let placing = $state(false);
+  /** Frames without a change before the lines are shown. */
+  const PLACED_FRAMES = 2;
+  const ENTER_MS = 200;
+
+  /** Show the placed lines with a fade rather than in a single frame. Opacity
+   *  alone: they are where they belong, and nothing should seem to scroll. */
+  function showTranscript() {
+    if (!placing) return;
+    placing = false;
+    if (prefersReducedMotion.current) return;
+    messagesContainerEl?.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: ENTER_MS, easing: 'ease-out' });
+  }
+
+  function landAtBottom() {
+    // Not over a jump to a message, which a search hit can ask for on opening.
+    land((box) => (focusing || focusedId !== null ? null : box.scrollHeight));
+  }
+
+  /** The scroll position with what `selector` finds in the middle of the
+   *  transcript, or from its top when it is taller than the pane. */
+  function centered(box: HTMLElement, selector: string): number | null {
+    const at = box.querySelector<HTMLElement>(selector)?.getBoundingClientRect();
+    if (!at) return null;
+    const room = Math.max(0, (box.clientHeight - at.height) / 2);
+    return box.scrollTop + at.top - box.getBoundingClientRect().top - room;
+  }
+
+  /** Straight to what `selector` finds, in the middle of the transcript. */
+  function landOn(selector: string) {
+    land((box) => centered(box, selector));
+  }
+
+  /** Bring what `selector` finds to the middle of the transcript: a smooth
+   *  scroll when it is close, and straight there when the rows in between
+   *  have only guessed heights. */
+  function centerOn(selector: string) {
+    endLanding();
+    requestAnimationFrame(() => {
+      const box = messagesContainerEl;
+      const el = box?.querySelector<HTMLElement>(selector);
+      if (!box || !el) return;
+      const away = Math.abs(el.getBoundingClientRect().top - box.getBoundingClientRect().top);
+      if (away < box.clientHeight * 1.5) {
+        el.scrollIntoView({ block: 'center', behavior: prefersReducedMotion.current ? 'auto' : 'smooth' });
+      } else {
+        landOn(selector);
+      }
     });
   }
 
@@ -2495,13 +2610,14 @@
    * guessing. Falls back to the bottom if the marker row is not drawn — its
    * sender is ignored, say.
    */
-  function scrollToUnreadMarker() {
-    if (unreadMarkerId !== null) ensureMessageMounted(unreadMarkerId);
-    requestAnimationFrame(() => {
-      const el = messagesContainerEl?.querySelector<HTMLElement>('.conv-unread-divider');
-      if (el) el.scrollIntoView({ block: 'center' });
-      else messagesEnd?.scrollIntoView();
-      checkUnreadDivider();
+  function landOnOpening() {
+    const toUnread = !isChannel && unreadMarkerId !== null;
+    if (toUnread && unreadMarkerId !== null) ensureMessageMounted(unreadMarkerId);
+    placing = true;
+    land((box) => {
+      // Not over a jump to a message, which a search hit can ask for on opening.
+      if (focusing || focusedId !== null) return null;
+      return (toUnread ? centered(box, '.conv-unread-divider') : null) ?? box.scrollHeight;
     });
   }
 
@@ -2516,6 +2632,7 @@
    * reader scrolled back past it) hides it too, since the way on is down.
    */
   function checkUnreadDivider() {
+    if (settling) return;
     if (unreadMarkerId === null || unreadDividerSeen) {
       unreadDividerAbove = false;
       return;
@@ -2550,6 +2667,7 @@
   }
 
   async function jumpToFirstUnread() {
+    endLanding();
     if (unreadMarkerId !== null) {
       ensureMessageMounted(unreadMarkerId);
       await tick();
@@ -2559,10 +2677,7 @@
       unreadDividerAbove = false;
       return;
     }
-    divider.scrollIntoView({
-      block: 'center',
-      behavior: prefersReducedMotion.current ? 'auto' : 'smooth',
-    });
+    centerOn('.conv-unread-divider');
   }
 
   function isPinnedToBottom(): boolean {
@@ -2589,10 +2704,15 @@
       if (shrank && pinned) el.scrollTop = el.scrollHeight;
     });
     el.addEventListener('scroll', onScroll, { passive: true });
+    // The reader taking over from `land`.
+    const takeOver = () => endLanding();
+    const takeOverEvents = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+    for (const name of takeOverEvents) el.addEventListener(name, takeOver, { passive: true });
     observer.observe(el);
     return () => {
       observer.disconnect();
       el.removeEventListener('scroll', onScroll);
+      for (const name of takeOverEvents) el.removeEventListener(name, takeOver);
     };
   });
 
@@ -2748,6 +2868,7 @@
   const SCROLL_RESTORE_PAGES = 10;
 
   function captureScrollSpot() {
+    if (isChannel) return;
     const key = conversationKey;
     const box = messagesContainerEl;
     // Zero height is a hidden pane, where every rect reads as zero.
@@ -2822,7 +2943,10 @@
     }
     missedWhileAway = false;
     scrolledAway = false;
-    scrollToBottom();
+    // From far up, the rows in between have guessed heights and a smooth
+    // scroll would stop short of the end.
+    if (box && box.scrollHeight - box.scrollTop > box.clientHeight * 2.5) landAtBottom();
+    else scrollToBottom();
   }
 
   /** Note an incoming message the reader is not positioned to see. Not one
@@ -2994,14 +3118,7 @@
       if (gen !== loadGen) return;
       // After the render, and after the scroll anchoring `loadOlderMessages`
       // queues for itself — otherwise that restore lands on top of this jump.
-      requestAnimationFrame(() => {
-        messagesContainerEl
-          ?.querySelector(`[data-msg-id="${id}"]`)
-          ?.scrollIntoView({
-            block: 'center',
-            behavior: prefersReducedMotion.current ? 'auto' : 'smooth',
-          });
-      });
+      centerOn(`[data-msg-id="${id}"]`);
       if (focusTimer) clearTimeout(focusTimer);
       focusTimer = setTimeout(() => {
         focusedId = null;
@@ -4354,7 +4471,7 @@
   <!-- Anchors the unread pill to the transcript's top edge, which moves with
        whether the header is shown. -->
   <div class="conv-transcript">
-  <div class="conv-messages" role="log" aria-label={m.chat_messages_label()} aria-busy={transcriptBusy} bind:this={messagesContainerEl} use:passiveScroll={onMessagesScroll}>
+  <div class="conv-messages" class:placing role="log" aria-label={m.chat_messages_label()} aria-busy={transcriptBusy} bind:this={messagesContainerEl} use:passiveScroll={onMessagesScroll}>
     {#if liveError && !loading && !loadError}
       <div class="conv-live-error" role="status">
         <span>{m.chat_live_unavailable()}</span>
@@ -5282,6 +5399,12 @@
     gap: 2px;
   }
 
+  /* Laid out in full while hidden, so the end is where it says it is. Each row
+     then keeps the height it had (`auto` in `contain-intrinsic-size`), and
+     going back to skipping the ones off screen moves nothing. */
+  .conv-messages.placing { opacity: 0; }
+  .conv-messages.placing .conv-msg { content-visibility: visible; }
+
   .conversation.channel .conv-messages {
     /* Six pixels keeps separate messages readable; `.starts-run` adds another
        six where the speaker changes, preserving visible conversation groups. */
@@ -5289,6 +5412,9 @@
   }
 
   .conv-loading {
+    /* Most conversations load before this would show; a spinner for a frame or
+       two is only a flicker. */
+    animation: conv-loading-in 160ms ease-out 250ms backwards;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -5296,6 +5422,10 @@
     padding: 24px;
     color: var(--text-muted);
     font-size: var(--font-size-md);
+  }
+
+  @keyframes conv-loading-in {
+    from { opacity: 0; }
   }
 
   .conv-load-error {
@@ -5472,6 +5602,9 @@
     flex-direction: column;
     max-width: min(640px, 80%);
     min-width: 0;
+    /* A row skipped while off screen has no content to hold it open, and the
+       column squeezed it to nothing whatever size it is given below. */
+    flex-shrink: 0;
     content-visibility: auto;
     contain-intrinsic-size: auto 64px;
     /* That clips to the row, which cut off the friend pane's tools on the
@@ -5513,6 +5646,7 @@
     position: relative;
     max-width: min(640px, 72%);
     min-width: min(190px, 72%);
+    contain-intrinsic-size: auto 86px;
   }
 
   .conversation.channel .conv-bubble {

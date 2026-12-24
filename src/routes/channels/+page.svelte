@@ -2112,6 +2112,16 @@
       }
       return;
     }
+    if (id === selectedId && membersFor === id) {
+      // Already open: back to the conversation from a search or the room's
+      // details, and a fresh roster behind the one on screen. Emptied first,
+      // the names and the member list blinked out and in again.
+      roomInfoOpen = false;
+      resetSearch();
+      clearChannelUnread(id);
+      void refreshMembers(id);
+      return;
+    }
     activeChannelId.set(id);
     members = [];
     membersFor = null;
@@ -8168,6 +8178,16 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    /* Rebuilt for each room, so it arrives with that room's messages. */
+    animation: member-list-in 200ms ease-out;
+  }
+
+  @keyframes member-list-in {
+    from { opacity: 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .member-list { animation: none; }
   }
 
   .member-list li {
