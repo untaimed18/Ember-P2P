@@ -4,7 +4,7 @@
   "description": "Decentralized P2P file sharing application",
   "type": "module",
   "scripts": {
-    "dev": "vite dev",
+    "dev": "npm run paraglide:compile -- --output-structure locale-modules && vite dev",
     "build": "vite build",
     "build:web": "node scripts/build-web.mjs",
     "preview": "vite preview",
