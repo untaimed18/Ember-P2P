@@ -189,6 +189,58 @@
           <p>Every Ember release, newest first. These are the same notes published on <a href="https://github.com/untaimed18/Ember-P2P/releases" target="_blank" rel="noopener">GitHub Releases</a>. Ember can also update itself in-app once a signed release is published.</p>
         </div>
 
+        <article class="release" id="release-1-9-1">
+              <div class="release-header">
+                <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.1" target="_blank" rel="noopener">Ember v1.9.1</a></h3>
+                <time class="release-date" datetime="2026-12-24">December 24, 2026</time>
+              </div>
+              <p class="release-tag"><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.1" target="_blank" rel="noopener"><code>v1.9.1</code></a></p>
+              <div class="release-notes">
+                <p>A fix-up release for Ember! The IP filter downloads again, your downloads and settings are better protected, and several security problems are closed. We recommend that everyone updates.</p>
+
+                <h4>Before you upgrade</h4>
+
+                <ul>
+                  <li><strong>The Ember DHT wire version is unchanged at version 4, and no channel format changes,</strong> so 1.9.1 works with everyone 1.9.0 works with</li>
+                  <li><strong>The IP filter and your bans now also apply when Ember connects to a friend</strong> for chat, browsing or attachments. If a friend uses a VPN whose address is on your filter list, Ember no longer connects to them directly, so chat and browsing may go through a relay or fail. Friends on your home network are not affected by <em>Block private IPs</em></li>
+                </ul>
+
+                <h4>What&rsquo;s New</h4>
+
+                <ul>
+                  <li><strong>Search:</strong> <em>Close all tabs</em> closes every open search at once, and <em>Clear recent searches</em> is now in Settings too, under <em>Save search history</em></li>
+                </ul>
+
+                <h4>What&rsquo;s Fixed</h4>
+
+                <h5>IP filter</h5>
+                <ul>
+                  <li><strong>Download IP Filter works again:</strong> the default list had outgrown Ember&rsquo;s size limit, so downloading it failed with an error that it was too large</li>
+                  <li><strong>Your own list stays:</strong> a filter imported from eMule is no longer replaced by the default list about a day later</li>
+                </ul>
+
+                <h5>Your downloads and data</h5>
+                <ul>
+                  <li><strong>Partial downloads are kept:</strong> if Ember cannot read its database at startup, it no longer risks deleting unfinished downloads that were waiting to resume</li>
+                  <li><strong>Feeds:</strong> confirming Unfollow or Delete always acts on the feed you were asked about, even if another one opens in the meantime</li>
+                  <li><strong>Comments:</strong> saving a rating after a file&rsquo;s comment failed to load no longer erases the comment</li>
+                  <li><strong>When downloads finish:</strong> waking your computer no longer makes running downloads look idle, which could close Ember or put the computer back to sleep</li>
+                </ul>
+
+                <h5>Security</h5>
+                <ul>
+                  <li><strong>KAD:</strong> Ember now limits how much it sends in answer to searches from addresses it cannot confirm, so it cannot be used to flood somebody else</li>
+                  <li><strong>Memory limits:</strong> other peers and rendezvous servers can no longer make Ember use more and more memory, and a library bug that crafted data could use to crash it is fixed</li>
+                  <li><strong>emberd:</strong> a sign-in already under way with the old password no longer succeeds after you change it</li>
+                </ul>
+
+                <p class="full-changelog">
+                  <strong>Full Changelog</strong>
+                  <a href="https://github.com/untaimed18/Ember-P2P/compare/v1.9.0...v1.9.1" target="_blank" rel="noopener">https://github.com/untaimed18/Ember-P2P/compare/v1.9.0...v1.9.1</a>
+                </p>
+              </div>
+            </article>
+
         <article class="release" id="release-1-9-0">
               <div class="release-header">
                 <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.0" target="_blank" rel="noopener">Ember v1.9.0</a></h3>
