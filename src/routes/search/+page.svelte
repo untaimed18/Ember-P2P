@@ -607,6 +607,7 @@
   type ConfirmAction =
     | { kind: 'clear-results'; tabId: string }
     | { kind: 'close-tab'; tab: SearchTab }
+    | { kind: 'close-all-tabs'; ids: string[] }
     | { kind: 'copy-all-links'; results: SearchResult[] };
   // Raw: only ever replaced, and a copy-all holds thousands of rows.
   let pendingConfirm: ConfirmAction | null = $state.raw(null);
@@ -2809,6 +2810,32 @@
     confirmOpen = true;
   }
 
+  /** Asks under the same rule as one tab does, once for all of them. */
+  function requestCloseAllSearchTabs() {
+    const tabs = get(searchTabs);
+    const ids = tabs.map((t) => t.id);
+    if (!tabs.some((t) => t.isSearching || t.results.length > 0)) {
+      performCloseAllSearchTabs(ids);
+      return;
+    }
+    pendingConfirm = { kind: 'close-all-tabs', ids };
+    confirmKind = 'close-all-tabs';
+    confirmTitle = m.search_confirm_close_all_title();
+    confirmMessage = m.search_confirm_close_all_message({ count: formatNumber(ids.length) });
+    confirmOpen = true;
+  }
+
+  /** The tabs that were asked about: one opened since stays. The one on screen
+   *  goes last, so the page is not switched through each of the others. */
+  function performCloseAllSearchTabs(ids: string[]) {
+    const active = get(activeSearchTabId);
+    const closing = get(searchTabs).filter((t) => ids.includes(t.id));
+    for (const tab of [...closing.filter((t) => t.id !== active), ...closing.filter((t) => t.id === active)]) {
+      performCloseSearchTab(tab);
+    }
+    refocusIfLost(() => document.querySelector<HTMLElement>('.search-area .search-bar input'));
+  }
+
   function performCloseSearchTab(tab: SearchTab) {
     clearSearchTimeoutForRequest(tab.requestId);
     const wasActive = get(activeSearchTabId) === tab.id;
@@ -4385,6 +4412,8 @@
       performClearResults(action.tabId);
     } else if (action.kind === 'close-tab') {
       performCloseSearchTab(action.tab);
+    } else if (action.kind === 'close-all-tabs') {
+      performCloseAllSearchTabs(action.ids);
     } else if (action.kind === 'copy-all-links') {
       void copyLinksFor(action.results, 'all');
     }
@@ -5273,6 +5302,9 @@
         </div>
       </div>
     {/each}
+    {#if $searchTabs.length > 1}
+      <button type="button" class="search-tabs-close-all" onclick={requestCloseAllSearchTabs}>{m.search_close_all_tabs()}</button>
+    {/if}
   </div>
 {/if}
 
@@ -6537,6 +6569,8 @@
   message={confirmMessage}
   confirmLabel={confirmKind === 'close-tab'
     ? m.search_confirm_close_tab_btn()
+    : confirmKind === 'close-all-tabs'
+    ? m.search_close_all_tabs()
     : confirmKind === 'copy-all-links'
       ? m.search_copy_all_confirm_btn()
       : m.search_confirm_clear_btn()}
@@ -6785,6 +6819,28 @@
     color: var(--on-danger);
     background: var(--danger);
     outline-color: var(--danger);
+  }
+
+  .search-tabs-close-all {
+    flex-shrink: 0;
+    padding: 5px 10px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+    cursor: pointer;
+    transition: color var(--transition-fast) ease, background-color var(--transition-fast) ease;
+  }
+
+  .search-tabs-close-all:hover {
+    background: var(--bg-hover);
+    color: var(--danger);
+  }
+
+  .search-tabs-close-all:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .search-tab-again:hover,

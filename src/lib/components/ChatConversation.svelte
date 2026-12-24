@@ -4264,10 +4264,12 @@
   </div>
 {/snippet}
 
-<!-- The quick three keep the drawn icons rooms have always had; the rest of
-     the curated set is the emoji itself. -->
+<!-- A friend line's quick three are drawn icons, there to press before anybody
+     has. A room shows only what was picked, so as the emoji it was picked as. -->
 {#snippet reactionGlyph(code: number)}
-  {#if code === REACTION_HEART}
+  {#if isChannel}
+    <span class="reaction-emoji" aria-hidden="true">{curatedReaction(code)?.emoji ?? ''}</span>
+  {:else if code === REACTION_HEART}
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
       <path d="M8 13.4S2.6 10.1 2.6 6.7A3.05 3.05 0 0 1 8 4.05a3.05 3.05 0 0 1 5.4 2.65C13.4 10.1 8 13.4 8 13.4z"/>
     </svg>
@@ -4839,7 +4841,7 @@
                       <span
                         class="reaction-btn static"
                         class:heart={chip.code === REACTION_HEART}
-                        class:emoji={!QUICK_REACTIONS.includes(chip.code)}
+                        class:emoji={isChannel || !QUICK_REACTIONS.includes(chip.code)}
                         role="img"
                         title={label}
                         aria-label={label}
@@ -4855,7 +4857,7 @@
                         type="button"
                         class="reaction-btn"
                         class:heart={chip.code === REACTION_HEART}
-                        class:emoji={!QUICK_REACTIONS.includes(chip.code)}
+                        class:emoji={isChannel || !QUICK_REACTIONS.includes(chip.code)}
                         class:active={mine === chip.code}
                         class:pulse-add={reactionPulse?.msgId === row.msg.msg_id && reactionPulse?.kind === chip.code && reactionPulse?.action === 'add'}
                         class:pulse-remove={reactionPulse?.msgId === row.msg.msg_id && reactionPulse?.kind === chip.code && reactionPulse?.action === 'remove'}
@@ -6737,14 +6739,6 @@
     box-shadow: inset 0 1px 0 color-mix(in srgb, var(--reaction-gloss) 28%, transparent);
   }
 
-  .conversation.channel .reaction-btn svg {
-    fill: var(--reaction-gold);
-    stroke: color-mix(in srgb, var(--reaction-gold) 62%, #8a5600);
-    filter:
-      drop-shadow(0 0.5px 0 color-mix(in srgb, var(--reaction-gloss) 78%, transparent))
-      drop-shadow(0 1px 1.1px color-mix(in srgb, #000 26%, transparent));
-  }
-
   .reaction-btn:hover:not([aria-disabled='true']):not(.static) {
     transform: translateY(-1px);
   }
@@ -6788,11 +6782,6 @@
   .conversation.channel .reaction-btn.heart {
     color: var(--reaction-heart);
     border-color: color-mix(in srgb, var(--reaction-heart) 20%, transparent);
-  }
-
-  .conversation.channel .reaction-btn.heart svg {
-    fill: var(--reaction-heart);
-    stroke: color-mix(in srgb, var(--reaction-heart) 68%, #7a121c);
   }
 
   .conversation.channel .reaction-btn.heart:hover:not([aria-disabled='true']):not(.static) {
@@ -6891,14 +6880,6 @@
 
   .conversation.channel .reaction-btn.emoji .reaction-count {
     color: var(--text-primary);
-  }
-
-  /* The trigger is an outline icon: the gold fill the reaction icons take would
-     turn it into a solid blob. */
-  .conversation.channel .reaction-btn.reaction-more svg {
-    fill: none;
-    stroke: currentColor;
-    filter: none;
   }
 
   .reaction-picker-host {

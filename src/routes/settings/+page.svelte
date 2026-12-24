@@ -90,7 +90,7 @@
   } from '$lib/api/backup';
   import { checkBackupPassphrase } from '$lib/backupPassphrase';
   import { settingsTextMatcher } from '$lib/settingsFilter';
-  import { collectBackupPrefs } from '$lib/backupPrefs';
+  import { collectBackupPrefs, SEARCH_HISTORY_STORAGE_KEY } from '$lib/backupPrefs';
   import { lastBackupAt, noteBackupMade } from '$lib/backupReminder';
   import { CHAT_DISAPPEAR_CHOICES, disappearLabel } from '$lib/chatDisappear';
   import { AUTO_AWAY_CHOICES } from '$lib/friendSettings';
@@ -840,6 +840,17 @@
       // success text clears after 3s — so a failure ends up looking permanent.
       trackedTimeout(() => { historyClearMsg = null; }, 6000);
     }
+  }
+
+  let recentSearchesClearOpen = $state(false);
+  let recentSearchesCleared = $state(false);
+
+  /** The search box's own Clear all, for whoever looks for it here. That page
+   *  is not open, and reads the list afresh when it is. */
+  function clearRecentSearches() {
+    try { localStorage.removeItem(SEARCH_HISTORY_STORAGE_KEY); } catch { return; }
+    recentSearchesCleared = true;
+    trackedTimeout(() => { recentSearchesCleared = false; }, 3000);
   }
 
   let historyClearDialogTitle = $derived(
@@ -4453,6 +4464,14 @@
                 ariaDescribedby="save-search-history-hint"
               />
             </div>
+            <div class="field">
+              <div class="action-row">
+                <button type="button" class="action-btn danger" onclick={() => (recentSearchesClearOpen = true)}>{m.settings_clear_recent_searches()}</button>
+              </div>
+              {#if recentSearchesCleared}
+                <span class="hint" role="status">{m.settings_recent_searches_cleared()}</span>
+              {/if}
+            </div>
           </div>
 
           <details class="settings-group advanced-settings">
@@ -6465,6 +6484,15 @@
   confirmLabel={m.settings_history_clear_confirm()}
   danger={true}
   onconfirm={confirmClearHistory}
+/>
+
+<ConfirmDialog
+  bind:open={recentSearchesClearOpen}
+  title={m.search_bar_clear_recent_dialog_title()}
+  message={m.search_bar_clear_recent_dialog_message()}
+  confirmLabel={m.settings_history_clear_confirm()}
+  danger={true}
+  onconfirm={clearRecentSearches}
 />
 
 <SpamDataDialog bind:open={spamDataOpen} onchange={() => void refreshSpamStats()} />
