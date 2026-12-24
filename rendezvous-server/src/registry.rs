@@ -1859,21 +1859,48 @@ fn confusable_key(name: &str) -> String {
 /// against the first form, would refuse names that look nothing alike: `AI`
 /// has the skeleton `Al`, which is `AL` only once case is gone. A name shown in
 /// lowercase has the same skeleton either way, so `Iinux` still meets `linux`.
-fn lookalike_keys(name: &str, display: &str) -> [String; 2] {
+///
+/// A plain black flag also gets the forms it would have as each of
+/// [`SUBDIVISION_FLAGS`], which is what those show as where they are not drawn,
+/// and what is left of one that lost its tags on the way. So `🏴 Pub` meets the
+/// same name under any of the three, while the three stay apart.
+fn lookalike_keys(name: &str, display: &str) -> Vec<String> {
     use unicode_security::confusable_detection::skeleton;
     let shown = if display.is_empty() { name } else { display };
     // Marked by a character no name can hold, so the two forms never meet.
-    let as_shown = std::iter::once('\0').chain(skeleton(shown)).collect();
-    [confusable_key(name), as_shown]
+    let forms = |name: &str, shown: &str| {
+        [confusable_key(name), std::iter::once('\0').chain(skeleton(shown)).collect()]
+    };
+    let mut keys = Vec::from(forms(name, shown));
+    if shown.contains(BLACK_FLAG) && !SUBDIVISION_FLAGS.iter().any(|flag| shown.contains(flag)) {
+        for flag in SUBDIVISION_FLAGS {
+            keys.extend(forms(&name.replace(BLACK_FLAG, flag), &shown.replace(BLACK_FLAG, flag)));
+        }
+    }
+    keys
 }
+
+const BLACK_FLAG: char = '\u{1F3F4}';
+/// The flags of England, Scotland and Wales, the only ones Unicode recommends
+/// that are spelled with tag characters: a black flag, `gbeng`, `gbsct` or
+/// `gbwls` in tags, and the tag that ends them.
+const SUBDIVISION_FLAGS: [&str; 3] = [
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+];
 
 /// Whether `text` holds a character that draws nothing: Unicode's
 /// `Default_Ignorable_Code_Point`s, and the blank Braille pattern. Two names
 /// apart by one of these look identical, and the lookalike tables do not map
 /// them. [`strip_invisible`] removes some, but it is part of what clients sign
 /// and cannot grow without refusing their claims, so new names holding any of
-/// the rest are refused instead.
+/// the rest are refused instead. [`SUBDIVISION_FLAGS`] are drawn, and allowed
+/// exactly as spelled there: tags anywhere else could carry text unseen.
 fn has_hidden_char(text: &str) -> bool {
+    // A space for each flag, not nothing, so what stood around it cannot join
+    // up into another.
+    let text = SUBDIVISION_FLAGS.iter().fold(text.to_owned(), |text, flag| text.replace(flag, " "));
     text.chars().any(|c| {
         matches!(
             c,
@@ -2220,6 +2247,68 @@ mod tests {
         }
         reg.remove_name("iinux");
         assert!(!reg.by_skeleton.values().flatten().any(|name| name == "iinux"));
+    }
+
+    #[test]
+    fn the_three_subdivision_flags_are_allowed_and_no_other_tags() {
+        let [england, scotland, wales] = SUBDIVISION_FLAGS;
+        let mut reg = ChannelRegistry::in_memory();
+        // Apart from one another, on their own and in a name.
+        let names = [england.to_string(), scotland.to_string(), wales.to_string()]
+            .into_iter()
+            .chain([england, scotland, wales].map(|flag| format!("{flag} Pub")))
+            .chain([format!("{scotland}{wales} Cup")]);
+        for (index, name) in names.enumerate() {
+            let (id, pk) = (format!("{index:032x}"), format!("{index:064x}"));
+            assert_eq!(reg.claim_channel_name(&id, &pk, &name, false), Ok(()), "{name}");
+            assert_eq!(reg.claim_channel_name(&id, &pk, &name, false), Ok(()), "{name} is refreshed");
+        }
+        let (body, end) = england.split_at(england.len() - 4);
+        let texas = "\u{1F3F4}\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E007F}";
+        for name in [
+            texas.to_string(),
+            body.to_string(),
+            format!("{body} {end}"),
+            england.replace('\u{1F3F4}', ""),
+            england.replace('\u{1F3F4}', "\u{1F3F3}"),
+            england.replace('\u{E0067}', "\u{E0047}"),
+            format!("{england}{end}"),
+            // Taking the first flag out must not make the rest into another.
+            format!("{england}{}", scotland.replace('\u{1F3F4}', "")),
+            format!("\u{1F3F4}{england}{}", scotland.replace('\u{1F3F4}', "")),
+            format!("Hall {england}\u{E0001}"),
+        ] {
+            assert_eq!(
+                reg.claim_channel_name(&"ee".repeat(16), &"ff".repeat(32), &name, false),
+                Err(RegistryError::InvalidName),
+                "{:?}",
+                name.escape_unicode().to_string()
+            );
+        }
+    }
+
+    /// One client keeping a flag's tags and another losing them name the same
+    /// room: nobody else can take the other spelling, and the owner's claim
+    /// under it still counts for the room.
+    #[test]
+    fn a_flag_and_the_black_flag_left_of_it_are_one_name() {
+        for flag in SUBDIVISION_FLAGS {
+            let (whole, bare) = (format!("{flag} Pub"), "\u{1F3F4} PUB".to_string());
+            for (first, second) in [(&whole, &bare), (&bare, &whole)] {
+                let mut reg = ChannelRegistry::in_memory();
+                let (id, pk) = ("11".repeat(16), "22".repeat(32));
+                assert_eq!(reg.claim_channel_name_at(&id, &pk, first, false, 1_000), Ok(()));
+                assert_eq!(
+                    reg.claim_channel_name_at(&"33".repeat(16), &"44".repeat(32), second, false, 1_000),
+                    Err(RegistryError::Taken)
+                );
+                assert_eq!(reg.claim_channel_name_at(&id, &pk, second, false, 2_000), Err(RegistryError::Taken));
+                let key = normalize_channel_name(first).unwrap();
+                assert_eq!(reg.names[&key].refreshed_at, 2_000, "kept, under the name it has");
+                reg.remove_name(&key);
+                assert!(reg.by_skeleton.is_empty(), "every form leaves the index");
+            }
+        }
     }
 
     #[test]

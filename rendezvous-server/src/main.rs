@@ -1190,6 +1190,12 @@ const MAX_PUNCH_PER_TARGET_OPEN_INTRO: usize = 2;
 /// public intro capability. Friends' offers are served first whatever these
 /// are, and even at one 2 KiB offer to a page a poll a second reaches the last
 /// of them well inside the 45 seconds an initiator waits.
+///
+/// Past it an offer takes the place of one from the network holding the most
+/// (see `RelayTicketStore::crowded_out_intro_offer`), and is not refused:
+/// identities are free, and a feed's link is public, so first come first served
+/// let sixteen of them keep every other follower from a publisher that can be
+/// reached no other way.
 const MAX_INTRO_TICKETS_PER_RESPONDER: usize = 16;
 const MAX_PUNCH_REQUESTS_TOTAL: usize = 100_000;
 /// Relay session cap per client network. Was `2`, which was the cause of every
@@ -1860,6 +1866,10 @@ struct RelayTicket {
     via_open_intro: bool,
     /// Where it was offered from, for [`TICKET_BLOCK_CAPS`].
     origin: Option<V6Blocks>,
+    /// The same as one [`offer_network`], for sharing out intro offers.
+    network: IpAddr,
+    /// A mailbox page has carried it, so its responder has had it to answer.
+    served: bool,
     expires_at: Instant,
 }
 
@@ -1901,6 +1911,17 @@ struct MailboxServedPage {
     ts: i64,
     ticket_ids: Vec<String>,
     expires_at: Instant,
+}
+
+/// Whose offer one from `ip` counts as while a responder's intro offers are
+/// shared out: an IPv4 /24, or an IPv6 /48, since whoever holds one of those
+/// has 65,536 of the /64s other limits count. Being grouped with neighbours
+/// costs little here, as a network at its share rotates and is not refused.
+fn offer_network(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V6(v6) => new_key_site(v6),
+        v4 => client_network(v4),
+    }
 }
 
 /// Bytes one ticket takes in a mailbox poll response: its
@@ -2018,6 +2039,29 @@ impl RelayTicketStore {
 
     fn intro_offers_pending(&self, responder_id: &str) -> usize {
         self.intro_pending_by_responder.get(responder_id).map_or(0, BTreeMap::len)
+    }
+
+    /// The pending intro offer to give up for a new one from `newcomer`: one of
+    /// the network that would then hold the most, `newcomer`'s own included, so
+    /// an offer alone from its network is safe while any other has two. Among
+    /// that network's, one its responder has already been handed and left
+    /// unanswered, then the oldest: a follower sharing an address with a flood
+    /// is still put before the publisher.
+    fn crowded_out_intro_offer(&self, responder_id: &str, newcomer: IpAddr) -> Option<String> {
+        let offers: Vec<(&String, &RelayTicket)> = self
+            .intro_pending_by_responder
+            .get(responder_id)?
+            .values()
+            .filter_map(|ticket_id| self.tickets.get_key_value(ticket_id))
+            .collect();
+        let mut held = HashMap::from([(newcomer, 1usize)]);
+        for (_, ticket) in &offers {
+            *held.entry(ticket.network).or_insert(0) += 1;
+        }
+        offers
+            .into_iter()
+            .min_by_key(|(_, ticket)| (std::cmp::Reverse(held[&ticket.network]), !ticket.served, ticket.expires_at))
+            .map(|(ticket_id, _)| ticket_id.clone())
     }
 
     fn release_block_share(&mut self, ticket: &RelayTicket) {
@@ -2254,6 +2298,11 @@ impl RelayTicketStore {
         {
             if let Some(last_scanned) = last_scanned {
                 cursors.insert(responder_id.to_owned(), last_scanned);
+            }
+        }
+        for ticket_id in &selected {
+            if let Some(ticket) = self.tickets.get_mut(ticket_id) {
+                ticket.served = true;
             }
         }
         selected
@@ -6176,6 +6225,8 @@ async fn relay_mailbox_offer(
         accepted: false,
         via_open_intro,
         origin: v6_blocks(client_ip),
+        network: offer_network(client_ip),
+        served: false,
         expires_at: now + RELAY_TICKET_TTL,
     };
     let mut tickets = state.relay_tickets.write().await;
@@ -6217,15 +6268,18 @@ async fn relay_mailbox_offer(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let holds_intro_slot = earlier.is_some_and(|earlier| earlier.via_open_intro && !earlier.accepted);
+    // A replacement is the same initiator's, so it frees the slot it needs.
+    if replaced.is_none() && !initiator_has_ticket_capacity(&tickets, &ticket.initiator_id) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    // Last, so an offer refused for anything else costs no one theirs.
     if via_open_intro
         && !holds_intro_slot
         && tickets.intro_offers_pending(&ticket.responder_id) >= MAX_INTRO_TICKETS_PER_RESPONDER
     {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    // A replacement is the same initiator's, so it frees the slot it needs.
-    if replaced.is_none() && !initiator_has_ticket_capacity(&tickets, &ticket.initiator_id) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        if let Some(crowded_out) = tickets.crowded_out_intro_offer(&ticket.responder_id, ticket.network) {
+            tickets.remove(&crowded_out);
+        }
     }
     if let Some(replaced_id) = replaced {
         tickets.remove(&replaced_id);
@@ -8720,6 +8774,8 @@ mod relay_ticket_tests {
                 accepted: true,
                 via_open_intro: false,
                 origin: None,
+                network: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                served: false,
                 expires_at,
             },
         );
@@ -8755,6 +8811,8 @@ mod relay_ticket_tests {
             accepted,
             via_open_intro: false,
             origin: None,
+            network: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            served: false,
             expires_at: Instant::now() + Duration::from_secs(30),
         }
     }

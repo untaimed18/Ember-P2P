@@ -174,8 +174,78 @@ fn ticket(initiator: &str, responder: &str, via_open_intro: bool, bytes: usize, 
         accepted: false,
         via_open_intro,
         origin: v6_blocks(origin),
+        network: offer_network(origin),
+        served: false,
         expires_at: Instant::now() + RELAY_TICKET_TTL,
     }
+}
+
+/// Offer to `responder` as [`relay_mailbox_offer`] does once the rest is
+/// checked. Says which offer gave way.
+fn offer_intro(store: &mut RelayTicketStore, responder: &str, id: &str, from: IpAddr) -> Option<String> {
+    let full = store.intro_offers_pending(responder) >= MAX_INTRO_TICKETS_PER_RESPONDER;
+    let gone = full.then(|| store.crowded_out_intro_offer(responder, offer_network(from)).unwrap());
+    if let Some(gone) = &gone {
+        store.remove(gone);
+    }
+    store.insert(id.to_owned(), ticket(id, responder, true, 400, from));
+    assert!(store.intro_offers_pending(responder) <= MAX_INTRO_TICKETS_PER_RESPONDER);
+    gone
+}
+
+/// Sixteen free identities used to hold every slot a feed's publisher has for
+/// followers, and a wide IPv6 block or a few addresses must not either.
+#[test]
+fn a_flood_of_intro_offers_displaces_only_itself() {
+    let v4 = |net: u8, host: u8| IpAddr::V4(Ipv4Addr::new(20, 0, net, host));
+    let floods: [Box<dyn Fn(u8) -> IpAddr>; 4] = [
+        Box::new(|_| "20.0.0.1".parse().unwrap()),
+        Box::new(move |index| v4(0, index)),
+        // Every offer from another /56, so another /64 too.
+        Box::new(|index| v6(1, index, index)),
+        // Five addresses in as many networks.
+        Box::new(move |index| v4(index % 5, 1)),
+    ];
+    let responder = "ab".repeat(32);
+    for (kind, from) in floods.iter().enumerate() {
+        let mut store = RelayTicketStore::default();
+        for index in 0..40 {
+            offer_intro(&mut store, &responder, &format!("bad{index}"), from(index));
+        }
+        let gone = offer_intro(&mut store, &responder, "follower", "8.8.8.8".parse().unwrap());
+        assert!(gone.unwrap().starts_with("bad"), "flood {kind}");
+        for index in 40..140 {
+            let gone = offer_intro(&mut store, &responder, &format!("bad{index}"), from(index));
+            assert!(gone.unwrap().starts_with("bad"), "flood {kind}, offer {index}");
+        }
+        assert!(store.tickets.contains_key("follower"), "flood {kind}");
+        assert_eq!(store.tickets.len(), MAX_INTRO_TICKETS_PER_RESPONDER);
+    }
+}
+
+/// Followers behind one address push out one another's answered-for offers
+/// first, so each is put before the publisher, a flood among them or not.
+#[test]
+fn followers_sharing_an_address_rotate() {
+    let shared: IpAddr = "8.8.8.8".parse().unwrap();
+    let responder = "ab".repeat(32);
+    let mut store = RelayTicketStore::default();
+    let now = Instant::now();
+    for index in 0..MAX_INTRO_TICKETS_PER_RESPONDER {
+        assert_eq!(offer_intro(&mut store, &responder, &format!("a{index:02}"), shared), None);
+    }
+    let page: HashSet<String> = store.mailbox_page_ids(&responder, now).into_iter().collect();
+    assert!(!page.is_empty() && page.len() < MAX_INTRO_TICKETS_PER_RESPONDER);
+    for index in 0..page.len() {
+        let gone = offer_intro(&mut store, &responder, &format!("b{index:02}"), shared).unwrap();
+        assert!(page.contains(&gone), "{gone} has not been handed over yet");
+    }
+    let mut seen = HashSet::new();
+    for _ in 0..MAX_INTRO_TICKETS_PER_RESPONDER {
+        seen.extend(store.mailbox_page_ids(&responder, now));
+    }
+    assert_eq!(seen.len(), MAX_INTRO_TICKETS_PER_RESPONDER);
+    assert!(seen.contains("b00"));
 }
 
 #[tokio::test]
@@ -322,10 +392,20 @@ async fn strangers_offers_are_capped_and_friends_are_not() {
         assert_eq!(offer(stranger, pubkey, open, [seed; 32], 1).await, StatusCode::OK);
     }
     let (late, late_pk) = key(cap + 1);
-    assert_eq!(offer(late, late_pk, open, [cap + 1; 32], 1).await, StatusCode::SERVICE_UNAVAILABLE);
-    let (first, first_pk) = key(1);
-    assert_eq!(offer(first, first_pk, open, [0xC0; 32], 2).await, StatusCode::OK, "a retry keeps its slot");
+    let held = |id: [u8; 32]| {
+        let state = state.clone();
+        async move { state.relay_tickets.read().await.tickets.contains_key(&hex::encode(id)) }
+    };
+    assert_eq!(offer(late, late_pk, open, [cap + 1; 32], 1).await, StatusCode::OK, "never turned away");
+    assert!(!held([1; 32]).await, "the oldest gave way");
+    let (second, second_pk) = key(2);
+    assert_eq!(offer(second, second_pk, open, [0xC0; 32], 2).await, StatusCode::OK);
+    assert!(!held([2; 32]).await && held([3; 32]).await, "a retry takes its own place and no one else's");
     assert_eq!(offer(friend, friend_pk, pairwise, [0xF0; 32], 1).await, StatusCode::OK);
+    let (another, another_pk) = key(cap + 2);
+    assert_eq!(offer(another, another_pk, open, [cap + 2; 32], 1).await, StatusCode::OK);
+    assert!(held([0xF0; 32]).await, "strangers never displace a friend");
+    assert_eq!(state.relay_tickets.read().await.intro_offers_pending(&responder), usize::from(cap));
 }
 
 /// Few keys with many marks each used to fill the pool from one block.
