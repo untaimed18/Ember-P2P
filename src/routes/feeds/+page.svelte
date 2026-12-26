@@ -3040,6 +3040,8 @@
               <!-- Keyed so another card's menu is a new one, given focus too. -->
               {#key menuFor}
               {#if menu}
+                <!-- Live: read what an item needs before closing the menu,
+                     since reading `feed` once `menu` is null throws. -->
                 {@const feed = menu.feed}
                 <div
                   class="ctx-menu feed-card-menu"
@@ -3050,11 +3052,11 @@
                   onkeydown={cardMenuKeydown}
                   {@attach (el: HTMLElement) => el.querySelector<HTMLElement>('[role="menuitem"]')?.focus()}
                 >
-                  <button type="button" class="ctx-item" role="menuitem" onclick={() => { closeCardMenu(true); void copy(feed.link); }}>
+                  <button type="button" class="ctx-item" role="menuitem" onclick={() => { const { link } = feed; closeCardMenu(true); void copy(link); }}>
                     {m.feeds_copy_link()}
                   </button>
                   {#if discoverPublisher !== feed.publisher}
-                    <button type="button" class="ctx-item" role="menuitem" onclick={() => { closeCardMenu(true); discoverPublisher = feed.publisher; }}>
+                    <button type="button" class="ctx-item" role="menuitem" onclick={() => { const { publisher } = feed; closeCardMenu(true); discoverPublisher = publisher; }}>
                       {m.feeds_discover_by_publisher()}
                     </button>
                   {/if}

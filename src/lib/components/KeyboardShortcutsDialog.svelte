@@ -10,7 +10,7 @@
   import DialogIcon from './DialogIcon.svelte';
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
-  import { inertBackground, trapTabKey } from '$lib/a11y';
+  import { inertBackground, returnFocus, trapTabKey } from '$lib/a11y';
   import { isServer } from '$lib/runtime';
 
   const modifierKey = shortcutModSymbol();
@@ -39,13 +39,8 @@
       });
     }
     return () => {
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      returnFocus(returnFocusEl, overlayEl);
+      returnFocusEl = null;
     };
   });
 

@@ -3,7 +3,7 @@
   import { untrack } from 'svelte';
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
-  import { inertBackground, trapTabKey } from '$lib/a11y';
+  import { inertBackground, returnFocus, trapTabKey } from '$lib/a11y';
   // Defaults route through the translated catalog so callers that
   // omit `title`/`confirmLabel`/`cancelLabel` get a localized
   // dialog. Svelte 5 evaluates destructuring defaults at instance
@@ -153,15 +153,9 @@
       // restore below is deliberately *not* cancelled — it has to outlive this
       // effect to do its job, and it re-checks the element is still attached.
       if (openFocusFrame !== undefined) cancelAnimationFrame(openFocusFrame);
-      // On close (open → false), return focus to the opener. Guard on !open so
-      // an unmount-while-open doesn't try to refocus a tearing-down element.
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      // On close, return focus to the opener.
+      returnFocus(returnFocusEl, overlayEl);
+      returnFocusEl = null;
     };
   });
 

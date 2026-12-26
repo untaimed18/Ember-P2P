@@ -2337,6 +2337,7 @@
     categoryFilter = '';
     showDuplicatesOnly = false;
     showMissingOnly = false;
+    pendingRestoreMissingOnly = false;
     showNeverRequestedOnly = false;
     shareScopeFilter = 'all';
     pendingShareScope = null;
@@ -2870,7 +2871,7 @@
     await runEmberTagRenames(renamed, restoreLibraryFileNames, add);
   }
 
-  async function runEmberTagRenames<T>(
+  async function runEmberTagRenames<T extends string | { to: string }>(
     items: T[],
     rename: (batch: T[]) => Promise<TagReport>,
     add: boolean,
@@ -2879,6 +2880,10 @@
     // or move over the same files would find paths already gone.
     if (items.length === 0 || bulkBusy) return;
     bulkBusy = true;
+    // The list reloads while the renames run, before their new names are known.
+    // An undo's files are at `to` until it gives them their old name back.
+    const renaming = new Set(items.map((item) => (typeof item === 'string' ? item : item.to)));
+    movedAway = new Map(files.filter((f) => !!f.hash && renaming.has(f.path)).map((f) => [f.path, f.hash]));
     const renamed: { from: string; to: string }[] = [];
     const failed: string[] = [];
     let warning: string | null = null;
@@ -2941,6 +2946,7 @@
     } finally {
       bulkProgress = null;
       await refresh();
+      movedAway = null;
       bulkBusy = false;
     }
   }
@@ -3841,23 +3847,20 @@
       } catch (e: unknown) { toastError(toErr(e)); }
       return;
     }
-    if (selectedFile && !selectedFile.hash) {
+    // Held on to: the selection can change or clear while the copy runs.
+    const f = selectedFile;
+    if (f && !f.hash) {
       toastWarning(m.library_selection_still_hashing());
       return;
     }
-    if (!selectedFile?.hash) return;
+    if (!f?.hash) return;
     try {
-      const link = await formatEd2kLink(
-        selectedFile.name,
-        selectedFile.size,
-        selectedFile.hash,
-        selectedFile.ember_file_hash,
-      );
+      const link = await formatEd2kLink(f.name, f.size, f.hash, f.ember_file_hash);
       if (!(await writeClipboard(link))) {
         toastError(m.library_copy_failed());
         return;
       }
-      reportCopied([selectedFile], m.library_copied_link_one({ count: formatNumber(1) }));
+      reportCopied([f], m.library_copied_link_one({ count: formatNumber(1) }));
     } catch (e: unknown) { toastError(toErr(e)); }
   }
 
@@ -6709,6 +6712,10 @@
                       if (!f || restrict === f.friends_only) return;
                       void drawerChange(() => applyFriendsOnly(f, restrict)).then(async () => {
                         await tick();
+                        // Only the focus the old switch took with it, not the
+                        // user's place in the comment box since.
+                        const active = document.activeElement;
+                        if (active && active !== document.body) return;
                         friendsToggleWrap?.querySelector<HTMLElement>('button, input, [role="switch"]')?.focus();
                       });
                     }}
@@ -7271,7 +7278,9 @@
       {/if}
       <div class="ctx-sep" role="separator"></div>
       <button class="ctx-item" role="menuitem" title={m.library_unshare_folder_title()} onclick={() => folderCtxAction('unshare')}>{m.library_bulk_unshare()}</button>
-      <button class="ctx-item ctx-danger" role="menuitem" onclick={() => folderCtxAction('remove')}>{m.library_remove_folder_btn_title()}</button>
+      {#if !sharedByConfig(fc.folder)}
+        <button class="ctx-item ctx-danger" role="menuitem" onclick={() => folderCtxAction('remove')}>{m.library_remove_folder_btn_title()}</button>
+      {/if}
     {/if}
   </div>
 {/if}

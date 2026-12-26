@@ -13,7 +13,7 @@
 
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
-  import { inertBackground, trapTabKey } from '$lib/a11y';
+  import { inertBackground, returnFocus, trapTabKey } from '$lib/a11y';
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -51,13 +51,8 @@
       });
     }
     return () => {
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      returnFocus(returnFocusEl, overlayEl);
+      returnFocusEl = null;
     };
   });
 

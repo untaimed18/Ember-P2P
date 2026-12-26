@@ -618,6 +618,7 @@
    *  save as they are changed. */
   let roomSettingsDirty = $derived(
     !!selected
+      && roomSettingsShown
       && ((editingModeration && (editTopic !== selected.topic || editWelcome !== selected.welcome))
         || (!!renameDraft.trim() && renameDraft.trim() !== selected.name)),
   );
@@ -1708,9 +1709,15 @@
         listRefreshReseed = false;
         listRefreshRoster = false;
         if (cancelled) return;
+        const seededFor = selectedId;
+        const seededName = selected?.name;
         refreshChannels()
           .then(() => {
             if (cancelled) return;
+            // A new name follows into the field unless one is being typed.
+            if (seededFor && seededFor === selectedId && renameDraft === seededName) {
+              renameDraft = selected?.name ?? renameDraft;
+            }
             if (reseed) {
               const ch = $channelsStore.find((c) => c.channel_id === selectedId);
               if (ch && !editingModeration) {
@@ -2026,7 +2033,8 @@
    *  the stale reply's id match again, and it would land on top of the fresh
    *  one. Same generation guard the history search uses. */
   async function refreshMembers(id: string, notify = false) {
-    const gen = ++membersGen;
+    // Another room's roster must not outdate the one being read for this.
+    const gen = id === selectedId ? ++membersGen : -1;
     if (id === selectedId && members.length === 0) {
       membersLoading = true;
       membersError = null;
@@ -2974,11 +2982,11 @@
     openingSuccessor = true;
     try {
       await refreshChannels().catch(() => {});
-      if ($channelsStore.some((c) => c.channel_id === id)) {
-        await selectChannel(id);
-      } else {
-        toastError(m.error_channels_not_found());
-      }
+      const successor = $channelsStore.find((c) => c.channel_id === id);
+      if (!successor || successor.deleted) toastError(m.error_channels_not_found());
+      else if (successor.in_room) await selectChannel(id);
+      // Left since the move: go back in, which opens it too.
+      else await joinCard(successor);
     } finally {
       openingSuccessor = false;
     }

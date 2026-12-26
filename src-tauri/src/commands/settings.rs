@@ -2148,6 +2148,16 @@ async fn save_settings_pass(
     let download_folder_changed = !settings.download_folder.is_empty()
         && normalized_path_components(std::path::Path::new(&settings.download_folder))
             != normalized_path_components(std::path::Path::new(&old_settings.download_folder));
+    // The folder before is in use until this save, so going back to it is allowed
+    // later: Setup does when an import it changed the folder for is taken back.
+    // Not one whose approval no longer holds, which takes the user to renew.
+    let old_folder_is_sound = download_folder_changed && !old_settings.download_folder.is_empty() && {
+        let registry = state.approved_roots.clone();
+        let old = std::path::PathBuf::from(&old_settings.download_folder);
+        tokio::task::spawn_blocking(move || registry.verify_root(&old).is_ok())
+            .await
+            .unwrap_or(false)
+    };
     if download_folder_changed {
         // Unfinished downloads stay where they are, so the folder they are in
         // has to stay listed, and approved, until they are done. So does one
@@ -2350,6 +2360,9 @@ async fn save_settings_pass(
     if settings.seed_ember_releases && !old_settings.seed_ember_releases {
         let app = app.clone();
         crate::host::async_runtime::spawn(async move { crate::release_fetch::seed_newest_release(&app).await });
+    }
+    if old_folder_is_sound {
+        remember_picked_download_root(std::path::Path::new(&old_settings.download_folder));
     }
     // The folders of feeds that share their files follow the download folder.
     if settings.download_folder != old_settings.download_folder

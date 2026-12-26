@@ -1378,6 +1378,9 @@
    * not trip the leave prompt.
    */
   function selectSection(id: SettingsSection) {
+    // Asked for by name, so clearing the filter must not go back to the
+    // section of whatever was focused, such as the link just clicked.
+    filterFocusField = null;
     activeSection = id;
     settingsFilter = '';
     if (typeof window === 'undefined') return;
@@ -2449,8 +2452,9 @@
       // Null is a dismissed picker, which is not a failure and not worth a
       // message.
       if (imported === null) return;
+      const before = new Set(settings?.web_services.map((s) => s.url));
       const outcomes = imported.map((service) => addWebServiceEntry(service.name, service.url));
-      const added = outcomes.filter((o) => o === 'added').length;
+      let added = outcomes.filter((o) => o === 'added').length;
       const full = outcomes.includes('full') ? m.webservices_full({ max: MAX_WEB_SERVICES }) : null;
       if (added === 0) {
         webServiceMessage = {
@@ -2460,6 +2464,15 @@
             (outcomes.includes('duplicate') ? m.webservices_import_duplicate() : m.webservices_import_none()),
         };
       } else {
+        // Saved before it is called imported: the save can fail, or the user
+        // turn the services down when asked, and then they are gone again.
+        webServiceMessage = null;
+        const fields = ['web_services'] as const;
+        await enqueueSave(async () =>
+          fieldsDirty(fields) ? saveFields(fields, { revertOnFailure: true }) : true,
+        );
+        added = settings?.web_services.filter((s) => !before.has(s.url)).length ?? 0;
+        if (added === 0) return;
         const addedText = plural(added, {
           one: () => m.webservices_imported_one({ count: added }),
           oneShowsCount: true,
@@ -2688,10 +2701,17 @@
         } catch { /* malformed baseline; leave as-is */ }
       }
       // Also refresh the snapshot so the on-disk badge stays in sync.
+      // Its own failure says nothing about the switch, which is already on
+      // (or off) and saved.
       if (antileechLoaded) {
-        const snap = await getAntileechPatterns();
-        if (unmounted || gen !== antileechToggleGen) return;
-        antileechSnapshot = snap;
+        try {
+          const snap = await getAntileechPatterns();
+          if (unmounted || gen !== antileechToggleGen) return;
+          antileechSnapshot = snap;
+        } catch (e: unknown) {
+          console.warn('Settings: could not refresh the anti-leech list', e);
+          if (unmounted || gen !== antileechToggleGen) return;
+        }
       }
       // Confirmed like every other switch. Worth it for a control that turns
       // protection off in one click.
@@ -3774,7 +3794,7 @@
               </div>
               <div class="field">
                 <span class="field-label">{m.server_settings_shared_folders()}</span>
-                {#each overview.shared_folders as folder (folder)}
+                {#each overview.shared_folders as folder, i (i)}
                   <span class="hint server-path">{folder}</span>
                 {:else}
                   <span class="hint">{m.server_settings_none()}</span>
@@ -3782,7 +3802,7 @@
               </div>
               <div class="field">
                 <span class="field-label">{m.server_settings_browse_under()}</span>
-                {#each overview.browse_under as folder (folder)}
+                {#each overview.browse_under as folder, i (i)}
                   <span class="hint server-path">{folder}</span>
                 {:else}
                   <span class="hint">{m.server_settings_browse_under_none()}</span>
@@ -5038,21 +5058,24 @@
         <div class="card-body">
           <div class="settings-group" id="connection-check">
             <h4 class="subsection-title">{m.doctor_title()}</h4>
-            <ConnectionDoctor
-              onMovePorts={() => {
-                const field = document.getElementById('tcp-port') as HTMLInputElement | null;
-                field?.scrollIntoView({ block: 'center' });
-                field?.focus();
-                field?.select();
-              }}
-              onEnableUpnp={() => {
-                if (!settings) return false;
-                settings.upnp_enabled = true;
-                return enqueueSave(() => saveFields(['upnp_enabled'], { revertOnFailure: true }));
-              }}
-              upnpPendingRestart={settings.upnp_enabled && restartPending('upnp_enabled')}
-              onRestart={performRestart}
-            />
+            <!-- A field, or the filter takes the group for an empty one. -->
+            <div class="field">
+              <ConnectionDoctor
+                onMovePorts={() => {
+                  const field = document.getElementById('tcp-port') as HTMLInputElement | null;
+                  field?.scrollIntoView({ block: 'center' });
+                  field?.focus();
+                  field?.select();
+                }}
+                onEnableUpnp={() => {
+                  if (!settings) return false;
+                  settings.upnp_enabled = true;
+                  return enqueueSave(() => saveFields(['upnp_enabled'], { revertOnFailure: true }));
+                }}
+                upnpPendingRestart={settings.upnp_enabled && restartPending('upnp_enabled')}
+                onRestart={performRestart}
+              />
+            </div>
           </div>
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_ports()}</h4>

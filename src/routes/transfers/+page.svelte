@@ -825,6 +825,7 @@
     try {
       const sources = await getTransferSources(transferId);
       if (expandedTransferId !== transferId || refreshGen !== sourceRefreshRequestId) return;
+      sourceLoadError = null;
       if (expandedSources === preFetchSources) {
         if (sources.length > 0) {
           emptySourceSnapshotStreak = 0;
@@ -3509,11 +3510,17 @@
 
   async function addCategory(name: string, ownFolder: boolean) {
     const { kept, folderError } = await addUserCategory(name, ownFolder);
-    // A folder that could not be saved is reported once the downloads asked
-    // for have their category anyway.
     const ids = new Set(categoriesDialog.assignIds);
     if (ids.size > 0) {
-      await assignCategory(allDownloads.filter((t) => ids.has(t.id)), kept);
+      // The category exists from here on, so what fails now must not keep the
+      // dialog open: Create there would only say the name is taken.
+      try {
+        await assignCategory(allDownloads.filter((t) => ids.has(t.id)), kept);
+      } catch (e: unknown) {
+        toastError(toErrorMsg(e));
+      }
+      if (folderError) toastError(toErrorMsg(folderError));
+      return;
     }
     if (folderError) throw folderError;
   }
@@ -5680,6 +5687,7 @@
     event.preventDefault();
     event.stopPropagation();
     closeCtx();
+    closeKnownCtx();
     closePaneCtx();
     closeUploadsPaneCtx();
     closeSourceCtx();
@@ -6832,7 +6840,7 @@
                 <tr class="source-child-row">
                   <td class="source-child-cell" colspan={dlColCount}><span class="source-indent">{m.transfers_loading_sources()}</span></td>
                 </tr>
-              {:else if sourceLoadError}
+              {:else if sourceLoadError && expandedSources.length === 0}
                 <tr class="source-child-row">
                   <td class="source-child-cell" colspan={dlColCount}>
                     <span class="source-indent">

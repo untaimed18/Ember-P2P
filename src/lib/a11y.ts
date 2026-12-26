@@ -69,6 +69,24 @@ export function inertDuringOutro(e: Event): void {
 }
 
 /**
+ * Hand focus back to `opener` when a dialog closes. Call from the cleanup of
+ * the effect that remembered it, without testing `open` there: a cleanup reads
+ * state as it was before the change, so a `!open` guard is never true.
+ *
+ * Leaves focus where it is if something else has taken it by the next frame,
+ * as an answer that moves to a field or opens another dialog does. `dialog`
+ * is what is closing, still on the page while it fades out.
+ */
+export function returnFocus(opener: HTMLElement | null, dialog: Element | null | undefined): void {
+  if (!opener || typeof document === 'undefined') return;
+  requestAnimationFrame(() => {
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog?.contains(active)) return;
+    if (document.contains(opener)) opener.focus();
+  });
+}
+
+/**
  * Arrow-key navigation for a `role="menu"` container. Call from the
  * container's `keydown` handler.
  *

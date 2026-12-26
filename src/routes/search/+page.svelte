@@ -3059,7 +3059,7 @@
     for (const closed of evicted) {
       addToast('info', m.search_tab_evicted({ label: searchTabLabel(closed), max: formatNumber(MAX_SEARCH_TABS) }));
     }
-    selectedResultKey = null;
+    closeFileDetails();
     notes = [];
     clearChecked();
     closeContextMenu();
@@ -3984,7 +3984,7 @@
     const markedQuery = currentSearchQuery();
     // Close the menu first so the dismiss paints before filter/sort work.
     // Persist in the background; waiting on IPC (incl. disk) used to freeze the UI.
-    contextMenu = null;
+    closeContextMenu();
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     // The rows the re-score below may hide, to say so in the toast.
     const cleanBefore = new Set(
@@ -4104,7 +4104,7 @@
     const targets = filteredResults.filter((r) => checkedKeys.has(resultKey(r)) && !spamMarkBlockedReason(r));
     const byHash = new Map<string, SearchResult>();
     for (const r of targets) if (!byHash.has(r.file.hash)) byHash.set(r.file.hash, r);
-    contextMenu = null;
+    closeContextMenu();
     if (byHash.size === 0) {
       addToast('warning', m.search_spam_requires_hash());
       return;
@@ -4257,7 +4257,7 @@
     const hash = result.file.hash;
     if (!hash || spamMarkBlockedReason(result)) return;
     const gen = nextSpamToggleGen(hash);
-    contextMenu = null;
+    closeContextMenu();
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const undoPatch = patchSpamFlagByHash(hash, false, 0, [m.search_spam_reason_manual_not_spam()]);
     clearSpamExplainForResult(result);
@@ -5054,7 +5054,7 @@
         e.stopPropagation();
       }
     } else if (selectedResultKey) {
-      selectedResultKey = null;
+      closeFileDetails();
       e.preventDefault();
       e.stopPropagation();
     }

@@ -14,7 +14,7 @@
   import { copyToClipboard } from '$lib/utils';
   import { fade, scale } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
-  import { inertBackground, trapTabKey } from '$lib/a11y';
+  import { inertBackground, returnFocus, trapTabKey } from '$lib/a11y';
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -144,13 +144,8 @@
         clearTimeout(copyTimer);
         copyTimer = null;
       }
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      returnFocus(returnFocusEl, overlayEl);
+      returnFocusEl = null;
     };
   });
 

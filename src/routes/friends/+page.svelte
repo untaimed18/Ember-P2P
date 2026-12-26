@@ -856,9 +856,12 @@
     }
   }
 
+  /** The name the open editor started from. */
+  let editedFrom = '';
   function startEdit(f: FriendInfo) {
     editingHash = f.user_hash;
     editNickname = f.nickname;
+    editedFrom = f.nickname;
   }
 
   let saveEditPending = false;
@@ -877,8 +880,9 @@
     // until their session says what they are called, theirs is a stand-in
     // equal to the label — a typed name, or one carried over from before
     // labels — so saving it unchanged would drop the label for good.
-    const current = (friends.find((f) => f.user_hash === hash)?.nickname ?? '').trim();
-    if (nick === current) {
+    // Against the name it opened with: they may have renamed themselves since,
+    // and their old name must not become a label.
+    if (nick === editedFrom.trim()) {
       if (editingHash === hash) editingHash = null;
       saveEditPending = false;
       return;
@@ -1276,7 +1280,8 @@
   {/if}
 
   <!-- How Friends work -->
-  <details class="how-panel" bind:open={howOpen} ontoggle={saveHowOpen}>
+  <!-- Read off the element: this runs before the binding has caught up. -->
+  <details class="how-panel" bind:open={howOpen} ontoggle={(e) => { howOpen = e.currentTarget.open; saveHowOpen(); }}>
     <summary class="how-title">{m.friends_how_title()}</summary>
     <ul class="how-list">
       <li>{m.friends_how_share()}</li>

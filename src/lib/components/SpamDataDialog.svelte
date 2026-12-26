@@ -230,8 +230,11 @@
       removals++;
       const index = entries.findIndex((e) => e.hash === hash);
       entries = entries.filter((e) => e.hash !== hash);
-      matched = Math.max(0, matched - 1);
-      fetched = Math.max(0, fetched - 1);
+      // Not one of this list's if the user has switched lists meanwhile.
+      if (index >= 0) {
+        matched = Math.max(0, matched - 1);
+        fetched = Math.max(0, fetched - 1);
+      }
       const next = index < 0 ? undefined : (entries[index] ?? entries[index - 1]);
       const name = fileName(entry);
       toastSuccess(spam ? m.settings_spam_data_unmarked({ name }) : m.settings_spam_data_forgotten({ name }));

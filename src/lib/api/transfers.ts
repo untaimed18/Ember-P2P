@@ -117,7 +117,25 @@ export interface FinishedDeleteReport {
 /** Cancel finished downloads: delete each one's file (to the Recycle Bin, or
  *  permanently when Settings says so) and take it off the list. */
 export async function deleteFinishedDownloads(transferIds: string[]): Promise<FinishedDeleteReport> {
-  return invoke('delete_finished_downloads', { transferIds });
+  const report: FinishedDeleteReport = { removed: [], failed: [] };
+  for (let i = 0; i < transferIds.length; i += MAX_BATCH_TRANSFER_IDS) {
+    const chunk = transferIds.slice(i, i + MAX_BATCH_TRANSFER_IDS);
+    let part: FinishedDeleteReport;
+    try {
+      part = await invoke<FinishedDeleteReport>('delete_finished_downloads', { transferIds: chunk });
+    } catch (e: unknown) {
+      if (i === 0) throw e;
+      // What earlier chunks deleted is gone and has to be shown as such.
+      report.failed.push(typeof e === 'string' ? e : String(e));
+      break;
+    }
+    report.removed.push(...part.removed);
+    report.failed.push(...part.failed);
+    // It stopped part way: the user chose to keep a file the Recycle Bin
+    // would not take, which answers for the rest too.
+    if (part.removed.length + part.failed.length < chunk.length) break;
+  }
+  return report;
 }
 
 export async function getTransfers(): Promise<Transfer[]> {
@@ -262,7 +280,37 @@ export async function setTransfersCategory(
   category: string,
   moveFinished = true,
 ): Promise<CategoryChanges> {
-  return invoke('set_transfers_category', { transferIds, category, moveFinished });
+  const all: CategoryChanges = {
+    changed: [], error: null, moved: 0, moved_into: null, move_failed: [], move_warnings: [],
+  };
+  let oneFolder = true;
+  for (let i = 0; i < transferIds.length; i += MAX_BATCH_TRANSFER_IDS) {
+    let part: CategoryChanges;
+    try {
+      part = await invoke<CategoryChanges>('set_transfers_category', {
+        transferIds: transferIds.slice(i, i + MAX_BATCH_TRANSFER_IDS),
+        category,
+        moveFinished,
+      });
+    } catch (e: unknown) {
+      if (i === 0) throw e;
+      all.error = typeof e === 'string' ? e : String(e);
+      break;
+    }
+    all.changed.push(...part.changed);
+    all.move_failed.push(...part.move_failed);
+    all.move_warnings.push(...part.move_warnings);
+    if (part.moved > 0) {
+      if (all.moved > 0 && all.moved_into !== part.moved_into) oneFolder = false;
+      all.moved_into = oneFolder ? part.moved_into : null;
+      all.moved += part.moved;
+    }
+    if (part.error) {
+      all.error = part.error;
+      break;
+    }
+  }
+  return all;
 }
 
 /** Rename a download while it is still in progress. Returns the sanitized name. */

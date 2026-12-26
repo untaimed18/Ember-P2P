@@ -1519,7 +1519,7 @@
         // running them together raced: clearing `read` in the database first
         // meant the snapshot came back with nothing unread and the divider had
         // nothing to sit above. The badge waits for this to succeed.
-        if (gen === loadGen) markReadIfFocused();
+        if (gen === loadGen && markerResolved) markReadIfFocused();
       })();
     }
     return () => {
@@ -2186,7 +2186,7 @@
     // the rest, so it has to be registered again too.
     if (!channel && gen === loadGen) await setupAttachments(gen, hash);
     // Live lines held back while the first load had not placed the divider.
-    if (gen === loadGen) markReadIfFocused();
+    if (gen === loadGen && markerResolved) markReadIfFocused();
   }
 
   /** Received lines left unread because the window did not have focus, to be
@@ -3253,6 +3253,26 @@
     return msg.timestamp > 0 && Date.now() / 1000 - msg.timestamp >= CHAT_QUEUE_MAX_AGE_SECS;
   }
 
+  /** Whether a send was refused because the line it replies to is gone. */
+  function replyParentIsGone(e: unknown): boolean {
+    const code = codedErrorOf(e)?.code;
+    return code === 'channels_reply_target_invalid' || code === 'peers_chat_message_unknown';
+  }
+
+  /** Send a line again as the reply it was, or as a plain one when what it
+   *  answered is gone: refused each time, it could never be sent. */
+  async function resendReply<T>(
+    replyTo: string | null | undefined,
+    send: (replyTo: string | null) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await send(replyTo ?? null);
+    } catch (e: unknown) {
+      if (!replyTo || !replyParentIsGone(e)) throw e;
+      return send(null);
+    }
+  }
+
   /**
    * Send a message the delivery queue gave up on again.
    *
@@ -3272,7 +3292,7 @@
     sendError = null;
     messages = messages.filter((message) => message.id !== msg.id);
     try {
-      await deliverToFriend(h, restore.message, restore.reply_to ?? null);
+      await resendReply(restore.reply_to, (replyTo) => deliverToFriend(h, restore.message, replyTo));
       // After the send, as on the room path: a delete that failed first
       // would lose the text outright if the resend failed too.
       if (msg.id > 0) {
@@ -3327,7 +3347,7 @@
       // back on screen against a row already deleted, so reloading the
       // transcript dropped it. A delete that fails after a successful send
       // leaves a visible duplicate instead, which is recoverable.
-      const sent = await sendChannelMessage(channel, restore.message, restore.reply_to);
+      const sent = await resendReply(restore.reply_to, (replyTo) => sendChannelMessage(channel, restore.message, replyTo));
       await deleteChannelMessage(channel, msg.id).catch((e) =>
         console.warn('ChatConversation: could not drop the abandoned room line', e),
       );
@@ -3427,6 +3447,13 @@
       // Left meanwhile, so nothing on screen holds the text any more.
       if (!shown && !getDraft(key)) setDraft(key, raw);
       const failed = translateError(e, m.chat_failed_to_send());
+      // The parent is no longer here to answer. Drop the reply so the text,
+      // still in the composer, can go as a plain line on the next press.
+      if (reply && replyParentIsGone(e)) {
+        const replyKey = pendingReplyKey(channel, h);
+        if (getPendingReply(replyKey)?.msgId === reply.msgId) setPendingReply(replyKey, null);
+        if (key === conversationKey && replyTarget?.msgId === reply.msgId) replyTarget = null;
+      }
       if (channel) {
         // The backend carries the seconds still owed in the error's context, so
         // a refusal starts the same countdown a successful send would — which
@@ -3439,12 +3466,6 @@
             nextSendAt = Date.now() + remaining * 1000;
             slowModeNow = Date.now();
           }
-        }
-        // The parent is no longer here to answer. Drop the reply so the text,
-        // still in the composer, can go as a plain line on the next press.
-        if (coded?.code === 'channels_reply_target_invalid' && reply) {
-          setPendingReply(channel, null);
-          if (channel === channelId && replyTarget?.msgId === reply.msgId) replyTarget = null;
         }
         if (shown) sendError = failed;
         else toastError(failed);
@@ -3478,8 +3499,8 @@
 
   /** The raw text, markers and all: formatting is only how it is drawn, and
    *  pasting it into another Ember (or anything Markdown-aware) keeps it. */
-  async function copyMessageText(msg: ConvMessage) {
-    if (await copyToClipboard(msg.message)) toastSuccess(m.chat_copied_text());
+  async function copyMessageText(text: string) {
+    if (await copyToClipboard(text)) toastSuccess(m.chat_copied_text());
     else toastError(m.chat_copy_failed());
   }
 
@@ -3612,10 +3633,13 @@
   }
 
   /** Close and give focus back first, then act: a reply, the editor or a dialog
-   *  takes it from there, and a dialog returns it to where it found it. */
-  function fromMessageMenu(action: () => void) {
+   *  takes it from there, and a dialog returns it to where it found it.
+   *
+   *  What the action needs is passed as `value`, read before the menu closes.
+   *  The menu's `@const`s are live: once `msgMenu` is null, reading one throws. */
+  function fromMessageMenu<T>(value: T, action: (value: T) => void) {
     closeMessageMenu(true);
-    action();
+    action(value);
   }
 
   function onMessageMenuKeydown(e: KeyboardEvent) {
@@ -4347,24 +4371,21 @@
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => fromMessageMenu(async () => {
-            if (await copyToClipboard(selection)) toastSuccess(m.chat_copied_text());
-            else toastError(m.chat_copy_failed());
-          })}
+          onclick={() => fromMessageMenu(selection, (text) => void copyMessageText(text))}
         >{m.common_copy()}</button>
       {/if}
       <button
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => fromMessageMenu(() => void copyMessageText(menuMsg))}
+        onclick={() => fromMessageMenu(menuMsg.message, (text) => void copyMessageText(text))}
       >{m.chat_copy_text()}</button>
       {#if canReply(menuMsg)}
         <button
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => fromMessageMenu(() => startReply(menuMsg))}
+          onclick={() => fromMessageMenu(menuMsg, (msg) => startReply(msg))}
         >{m.channels_reply()}</button>
       {/if}
       {#if isChannel && canPin && menuMsg.id > 0 && menuMsg.msg_id?.length === 32}
@@ -4378,7 +4399,7 @@
           aria-disabled={action === 'full' || pinBusy}
           onclick={() => {
             if (action === 'full' || pinBusy) return;
-            fromMessageMenu(() => void setPinned(pinMsgId, action === 'pin'));
+            fromMessageMenu({ id: pinMsgId, pin: action === 'pin' }, ({ id, pin }) => void setPinned(id, pin));
           }}
         >{action === 'unpin'
           ? m.channels_unpin_message()
@@ -4391,7 +4412,7 @@
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => fromMessageMenu(() => startEdit(menuMsg))}
+          onclick={() => fromMessageMenu(menuMsg, (msg) => startEdit(msg))}
         >{m.channels_edit_message()}</button>
       {/if}
       {#if menuMsg.id > 0}
@@ -4401,7 +4422,7 @@
           class="ctx-item ctx-danger"
           role="menuitem"
           disabled={removingMessage !== null}
-          onclick={() => fromMessageMenu(() => askRemoveMessage(menuMsg))}
+          onclick={() => fromMessageMenu(menuMsg, askRemoveMessage)}
         >{isChannel ? m.channels_remove_local() : m.chat_delete_message()}</button>
       {/if}
     </div>
@@ -4765,7 +4786,7 @@
                 <button
                   type="button"
                   class="bubble-copy-btn"
-                  onclick={() => void copyMessageText(row.msg)}
+                  onclick={() => void copyMessageText(row.msg.message)}
                   title={m.chat_copy_text()}
                   aria-label={m.chat_copy_text()}
                 >

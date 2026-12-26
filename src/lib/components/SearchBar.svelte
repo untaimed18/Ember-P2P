@@ -329,7 +329,7 @@
             id={`${recentListId}-option-${i}`}
             aria-selected={i === activeIndex}
             tabindex="-1"
-            onmousedown={(e) => { e.preventDefault(); pickRecent(q); }}
+            onmousedown={(e) => { e.preventDefault(); if (e.button === 0) pickRecent(q); }}
             onmouseenter={() => (activeIndex = i)}
           >
             <svg class="recent-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -354,7 +354,7 @@
               aria-hidden="true"
               tabindex="-1"
               title={m.common_remove()}
-              onmousedown={(e) => { e.preventDefault(); e.stopPropagation(); removeRecent(q); }}
+              onmousedown={(e) => { e.preventDefault(); e.stopPropagation(); if (e.button === 0) removeRecent(q); }}
             ><IconX size={11} /></button>
           </div>
         {/each}

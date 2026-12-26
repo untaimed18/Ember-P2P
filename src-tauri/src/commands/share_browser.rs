@@ -907,6 +907,9 @@ fn register_children(
     pending: Vec<PendingChild>,
 ) -> Result<Vec<ShareBrowserEntry>, String> {
     let mut out = Vec::with_capacity(pending.len());
+    // A place can come up twice: a Downloads folder that is a whole drive, or
+    // a `browse_under` folder named twice. The page fails on a repeated id.
+    let mut listed = HashSet::with_capacity(pending.len());
     for child in pending {
         let stored = StoredEntry {
             location: child.location,
@@ -917,6 +920,9 @@ fn register_children(
             size: child.size,
         };
         let id = session.insert(stored)?;
+        if !listed.insert(id) {
+            continue;
+        }
         let stored = session
             .entries
             .get(&id)
@@ -2199,6 +2205,28 @@ pub async fn close_share_browser(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Downloads folder that is a whole drive is listed as both, under one id,
+    /// which the page cannot draw twice.
+    #[test]
+    fn a_place_that_comes_up_twice_is_listed_once() {
+        let mut session = ShareBrowserSession::new(1, Vec::new(), PathBuf::from("/ember"));
+        let place = |kind, name: &str| PendingChild {
+            name: name.to_string(),
+            location: Location::Path(PathBuf::from("somewhere")),
+            kind,
+            letter: None,
+            size: None,
+        };
+        let listed = register_children(
+            &mut session,
+            0,
+            vec![place(ShareBrowserKind::Downloads, "Downloads"), place(ShareBrowserKind::Drive, "D:")],
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Downloads");
+    }
 
     #[test]
     fn display_path_strips_verbatim_prefix() {

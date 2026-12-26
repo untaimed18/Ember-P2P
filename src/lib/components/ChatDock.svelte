@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { returnFocus } from '$lib/a11y';
   import { onMount } from 'svelte';
   import { fade, fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
@@ -516,13 +517,8 @@
       requestAnimationFrame(() => panelEl?.focus());
     }
     return () => {
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      returnFocus(returnFocusEl, panelEl);
+      returnFocusEl = null;
     };
   });
 
@@ -1080,7 +1076,8 @@
           <RoomDmConversation member={activeDmMember} name={activeTab.name} />
         {/key}
       {:else if activeTab}
-        <ChatConversation friendHash={activeTab.hash} friendName={activeTab.name} />
+        <!-- Still read by a send in flight once the last tab has closed. -->
+        <ChatConversation friendHash={activeTab?.hash ?? ''} friendName={activeTab?.name ?? ''} />
       {:else}
         <div class="empty-state dock-empty-state">
           <div class="icon" aria-hidden="true">

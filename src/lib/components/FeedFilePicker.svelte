@@ -21,7 +21,7 @@
   } from '$lib/fileTypes';
   import { compareFileNames, formatNumber, formatSize } from '$lib/utils';
   import { translateError } from '$lib/i18n';
-  import { inertBackground, inertDuringOutro, trapTabKey } from '$lib/a11y';
+  import { inertBackground, inertDuringOutro, returnFocus, trapTabKey } from '$lib/a11y';
   import IconX from '$lib/components/IconX.svelte';
   import DialogIcon from '$lib/components/DialogIcon.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -290,13 +290,8 @@
       });
     }
     return () => {
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      returnFocus(returnFocusEl, dialogRootEl);
+      returnFocusEl = null;
     };
   });
 

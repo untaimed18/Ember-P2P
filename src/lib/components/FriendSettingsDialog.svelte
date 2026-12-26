@@ -162,7 +162,8 @@
     error = null;
     try {
       const trimmed = name.trim();
-      if (trimmed !== (friend.nickname ?? '').trim()) {
+      // Against the name it opened with: they may have renamed themselves since.
+      if (trimmed !== (opened.nickname ?? '').trim()) {
         await onrename(friend.user_hash, trimmed);
       }
       const next = overridesNow();

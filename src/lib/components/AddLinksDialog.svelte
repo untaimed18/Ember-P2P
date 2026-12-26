@@ -55,6 +55,9 @@
     else el.focus();
   }
 
+  /** The `initialText` already in the box. */
+  let takenText: string | null = null;
+
   // Opening fills the box from the clipboard when it holds links, so the
   // common case is one click more than the old paste, with a look first.
   $effect(() => {
@@ -66,6 +69,7 @@
     submitError = '';
     let cancelled = false;
     const given = untrack(() => initialText);
+    takenText = given;
     void (given !== null ? Promise.resolve(given) : readFromClipboard()).then((clip) => {
       if (cancelled || !clip || !/ed2k:\/\//i.test(clip) || overLimit(clip)) return;
       if (text === '') text = clip.trim();
@@ -77,6 +81,19 @@
       returnFocusEl = null;
       if (el) requestAnimationFrame(() => returnFocus(el));
     };
+  });
+
+  // Links offered while the dialog is already up join the ones in it, once
+  // any being added are done.
+  $effect(() => {
+    const offered = initialText;
+    const waiting = submitting;
+    untrack(() => {
+      if (!open || waiting || offered === null || offered === takenText) return;
+      takenText = offered;
+      const had = text.trim();
+      text = had === '' ? offered.trim() : `${had}\n${offered.trim()}`;
+    });
   });
 
   $effect(() => {
@@ -139,7 +156,9 @@
         requestAnimationFrame(() => textareaEl?.focus());
         return;
       }
-      open = false;
+      // Stays up for links offered meanwhile, which the effect above puts in.
+      if (initialText !== null && initialText !== takenText) text = '';
+      else open = false;
     } finally {
       submitting = false;
       // After the frame the close handed focus back in, and after the opener
