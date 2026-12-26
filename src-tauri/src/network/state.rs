@@ -652,6 +652,10 @@ pub(super) struct NetworkState {
     /// `ember_source_search_state`: on the wall clock a step back held each
     /// download's next search for the length of the step.
     pub(super) active_kad_search_state: HashMap<String, (std::time::Instant, u32)>,
+    /// Downloads held back until running ones are done with the disk space they
+    /// still need (`DiskRoom::Promised`), as the last source retry tick found
+    /// them. Nothing starts one meanwhile; discovery goes on.
+    pub(super) waits_for_disk_room: HashSet<String>,
     /// Senders for injecting new sources into active multi-source downloads
     pub(super) active_source_senders: HashMap<String, mpsc::Sender<DownloadSource>>,
     /// UDP source-discovery diagnostic counters. Surfaced in the

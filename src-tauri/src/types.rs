@@ -1623,7 +1623,15 @@ pub struct AppSettings {
     pub previous_download_folders: Vec<String>,
     pub max_upload_speed: u64,
     pub max_download_speed: u64,
+    /// How many downloads hold a slot at once, 1 to [`MAX_DOWNLOADS_CEILING`].
+    /// Not what bounds the load: `max_connections` and
+    /// `max_connections_per_five_secs` do, for all downloads together.
     pub max_concurrent_downloads: u32,
+    /// One-shot marker for the upgrade that raised the default of
+    /// [`Self::max_concurrent_downloads`]; see
+    /// `storage::config::raise_default_max_downloads`. Backend-owned.
+    #[serde(default)]
+    pub max_downloads_default_raised: bool,
     /// Most upload slots open at once, or `0` for Auto: eMule has no such
     /// setting and opens slots by how much the upload rate can feed
     /// (`CUploadQueue::AcceptNewClient`).
@@ -1853,6 +1861,10 @@ pub struct AppSettings {
     /// "history is saved" behavior.
     #[serde(default = "default_true")]
     pub save_search_history: bool,
+    /// Ask before closing a search tab that has results or is still searching.
+    /// Frontend-only, like `save_search_history`.
+    #[serde(default = "default_true")]
+    pub confirm_close_search_tab: bool,
     /// Where deleting a file sends it — the Library's Delete and a finished
     /// download's Cancel: false (the default) moves it to the Recycle Bin /
     /// Trash, true deletes it outright. Turning it on takes a native
@@ -2741,6 +2753,14 @@ fn default_max_sources_per_file() -> u32 {
     400
 }
 
+/// Downloads a new profile runs at once. eMule has no such limit; most of a
+/// download's life is spent waiting in other people's upload queues, so a low
+/// one keeps files out of queues they could be moving up in.
+pub const DEFAULT_MAX_DOWNLOADS: u32 = 50;
+/// Every running download has a writer thread and an open part file, and the
+/// starts one settings change causes must fit the network task's command queue.
+pub const MAX_DOWNLOADS_CEILING: u32 = 500;
+
 fn default_max_connections() -> u32 {
     500
 }
@@ -3274,7 +3294,9 @@ impl Default for AppSettings {
             previous_download_folders: Vec::new(),
             max_upload_speed: 0,
             max_download_speed: 0,
-            max_concurrent_downloads: 10,
+            max_concurrent_downloads: DEFAULT_MAX_DOWNLOADS,
+            // A fresh profile already has the new default.
+            max_downloads_default_raised: true,
             max_concurrent_uploads: default_max_uploads(),
             tcp_port: DEFAULT_TCP_PORT,
             udp_port: DEFAULT_UDP_PORT,
@@ -3334,6 +3356,7 @@ impl Default for AppSettings {
             max_download_file_size_gib: default_max_download_file_size_gib(),
             search_timeout_secs: default_search_timeout_secs(),
             save_search_history: true,
+            confirm_close_search_tab: true,
             delete_permanently: false,
             setup_complete: false,
             default_shared_folder_seeded: false,
@@ -4002,7 +4025,8 @@ mod tests {
     /// belongs here.
     #[test]
     fn every_field_defaults_the_same_whether_fresh_or_absent_from_a_saved_config() {
-        const MIGRATION_MARKERS: &[&str] = &["ember_default_on_migrated", "silent_update_offered"];
+        const MIGRATION_MARKERS: &[&str] =
+            &["ember_default_on_migrated", "max_downloads_default_raised", "silent_update_offered"];
 
         let defaults = AppSettings::default();
         let serialized =

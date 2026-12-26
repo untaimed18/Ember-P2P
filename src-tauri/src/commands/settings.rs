@@ -127,6 +127,8 @@ const BACKEND_OWNED_SETTINGS_FIELDS: &[&str] = &[
     // renderer still must not clear it (it would re-run the migration).
     "ember_default_on_migrated",
     "ember_native_enabled",
+    // One-shot marker: cleared, a 10 chosen since would be raised again.
+    "max_downloads_default_raised",
     // One-shot marker, written by `answer_silent_update_offer`: a Settings page
     // opened before the answer would otherwise ask again.
     "silent_update_offered",
@@ -1071,7 +1073,11 @@ pub(crate) fn soft_repair_settings(settings: &mut AppSettings) -> bool {
         changed = true;
     }
 
-    changed |= clamp_assign(&mut settings.max_concurrent_downloads, 1, 50);
+    changed |= clamp_assign(
+        &mut settings.max_concurrent_downloads,
+        1,
+        crate::types::MAX_DOWNLOADS_CEILING,
+    );
     // 0 is Auto.
     changed |= clamp_assign(&mut settings.max_concurrent_uploads, 0, 50);
     if settings.max_upload_speed > MAX_CONFIGURED_SPEED_BPS {
@@ -1473,10 +1479,10 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
             "UDP port must be between 1 and 65535",
         ));
     }
-    if settings.max_concurrent_downloads == 0 || settings.max_concurrent_downloads > 50 {
+    if !(1..=crate::types::MAX_DOWNLOADS_CEILING).contains(&settings.max_concurrent_downloads) {
         return Err(coded(
             "settings_max_concurrent_downloads_invalid",
-            "Max concurrent downloads must be between 1 and 50",
+            "Max concurrent downloads must be between 1 and 500",
         ));
     }
     if settings.max_concurrent_uploads > 50 {
@@ -5207,7 +5213,7 @@ mod tests {
         };
         assert!(soft_repair_settings(&mut settings));
         assert_ne!(settings.tcp_port, 0);
-        assert_eq!(settings.max_concurrent_downloads, 50);
+        assert_eq!(settings.max_concurrent_downloads, crate::types::MAX_DOWNLOADS_CEILING);
         assert_eq!(settings.spam_filter_profile, "balanced");
         assert!(!settings.uss_enabled);
         assert!(validate_settings(&settings).is_ok());

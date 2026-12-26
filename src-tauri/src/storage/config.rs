@@ -276,6 +276,31 @@ fn migrate_ember_default_on(settings: &mut AppSettings, config_existed: bool) ->
     (true, turned_on)
 }
 
+/// What new profiles started with before: 5 up to 1.7.5, then 10. Each release
+/// left existing profiles at the number they had.
+const EARLIER_DEFAULT_MAX_DOWNLOADS: [u32; 2] = [5, 10];
+
+/// Move a profile still at an earlier default of Max downloads to the present
+/// one, once. A default looks the same on disk as the same number chosen by
+/// hand, so someone who chose 5 or 10 is moved too and can set it back: the
+/// marker keeps it from happening again. Any other number was chosen, and stays.
+///
+/// Returns whether the config needs saving.
+fn raise_default_max_downloads(settings: &mut AppSettings) -> bool {
+    if std::mem::replace(&mut settings.max_downloads_default_raised, true) {
+        return false;
+    }
+    if EARLIER_DEFAULT_MAX_DOWNLOADS.contains(&settings.max_concurrent_downloads) {
+        info!(
+            "Raising Max downloads from its earlier default of {} to {}",
+            settings.max_concurrent_downloads,
+            crate::types::DEFAULT_MAX_DOWNLOADS
+        );
+        settings.max_concurrent_downloads = crate::types::DEFAULT_MAX_DOWNLOADS;
+    }
+    true
+}
+
 /// The overlay cannot be turned off. Flip any stored `false` so a profile that
 /// had it disabled (or a hand-edited config) still joins.
 fn force_ember_always_on(settings: &mut AppSettings) -> bool {
@@ -429,6 +454,7 @@ impl AppConfig {
             config_changed = true;
         }
         config_changed |= ember_migrated;
+        config_changed |= raise_default_max_downloads(&mut settings);
 
         // Migrate: old configs pointed download_folder directly at the user's
         // Downloads dir.  It should be a Ember subfolder so we don't pollute it.
@@ -742,6 +768,35 @@ mod ember_default_on_tests {
         let (older, _) = parse_settings(&written.to_string()).unwrap();
         assert!(!older.silent_update_enabled, "from before 1.7.1: off until asked");
         assert!(!older.silent_update_offered);
+    }
+
+    /// An earlier default is raised once, and only once: put back by hand it
+    /// stays. A number that was never a default was chosen.
+    #[test]
+    fn only_an_earlier_default_of_max_downloads_is_raised_and_only_once() {
+        let saved = |count: u32| {
+            let mut written = serde_json::to_value(AppSettings::default()).unwrap();
+            let fields = written.as_object_mut().unwrap();
+            fields.remove("max_downloads_default_raised");
+            fields.insert("max_concurrent_downloads".into(), count.into());
+            parse_settings(&written.to_string()).unwrap().0
+        };
+        for (count, after) in [(5, 50), (10, 50), (1, 1), (9, 9), (20, 20), (50, 50)] {
+            let mut settings = saved(count);
+            assert!(raise_default_max_downloads(&mut settings), "the marker has to be saved");
+            assert_eq!(settings.max_concurrent_downloads, after, "from {count}");
+        }
+
+        let mut settings = saved(10);
+        raise_default_max_downloads(&mut settings);
+        settings.max_concurrent_downloads = 10;
+        let (mut reread, _) = parse_settings(&settings_json(&settings).unwrap()).unwrap();
+        assert!(!raise_default_max_downloads(&mut reread));
+        assert_eq!(reread.max_concurrent_downloads, 10, "set back by hand");
+
+        let mut fresh = AppSettings::default();
+        assert!(!raise_default_max_downloads(&mut fresh), "nothing to save on a first run");
+        assert_eq!(fresh.max_concurrent_downloads, crate::types::DEFAULT_MAX_DOWNLOADS);
     }
 
     /// A config from the opt-in era stores `false` because that was the

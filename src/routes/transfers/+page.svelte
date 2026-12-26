@@ -75,6 +75,8 @@
   import { uploadCapInForce, uploadScaleFactor, uploadSumBound } from '$lib/uploadSpeed';
   import { computeSegmentWindow, segmentRowOffset } from '$lib/segmentWindow';
   import { createSortMemo, sortWithMemo } from '$lib/sortMemo';
+  import { downloadCoverageComplete, downloadStatusRank } from '$lib/downloadStatus';
+  import { countPartBits, partsPercent } from '$lib/partBits';
   import { adoptRowHeight } from '$lib/rowWindow';
   import { passiveScroll } from '$lib/actions/passiveScroll';
   import { MQ_MAX_LG } from '$lib/layoutBreakpoints';
@@ -2255,18 +2257,6 @@
     return shownSpeeds[t.id] ?? live;
   }
 
-  /** True when every byte is on disk, including the 1-byte hold
-   *  `progress_bytes` uses until part MD4 / whole-file hash. That hold is
-   *  what made a finished-looking bar sit next to "Downloading (Idle)".
-   *  A 1-byte file's hold is 0, so "one byte remaining" is only treated as
-   *  complete on files larger than that. */
-  function downloadCoverageComplete(t: Transfer): boolean {
-    const completed = t.completed_size ?? 0;
-    if (t.total_size <= 0) return false;
-    if (completed >= t.total_size) return true;
-    return t.total_size > 1 && completed + 1 >= t.total_size;
-  }
-
   /** D23: pick the progress-bar fill colour for a download row. Respects
    *  both status (paused/stopped/verifying/completing/failed) and health
    *  (stalled / degraded) so an active row with bad health doesn't still
@@ -2316,7 +2306,7 @@
       case 'progress': cmp = a.progress - b.progress; break;
       case 'sources': cmp = a.sources - b.sources; break;
       case 'priority': cmp = (priorityOrder[a.priority] ?? priorityOrder.normal) - (priorityOrder[b.priority] ?? priorityOrder.normal); break;
-      case 'status': cmp = (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9); break;
+      case 'status': cmp = downloadStatusRank(a) - downloadStatusRank(b); break;
       case 'remaining': {
         const ea = etaSeconds(a), eb = etaSeconds(b);
         cmp = (isFinite(ea) ? ea : Number.MAX_SAFE_INTEGER) - (isFinite(eb) ? eb : Number.MAX_SAFE_INTEGER);
@@ -2342,7 +2332,7 @@
       field === 'file_name' ? () => ''
       : field === 'total_size' ? (t) => t.total_size
       : field === 'priority' ? (t) => t.priority
-      : field === 'status' ? (t) => t.status
+      : field === 'status' ? (t) => downloadStatusRank(t)
       : field === 'category' ? (t) => t.category || ''
       : field === 'started_at' ? (t) => t.started_at
       : null;
@@ -2729,6 +2719,7 @@
     void expandedTransferId;
     void expandedSources.length;
     void loadingSources;
+    void (sourceParts !== null);
     untrack(() => measureDownloadWindow());
   });
   // And after the window itself moves, for where the sections and the open
@@ -3956,24 +3947,50 @@
     trapTabKey(e, fileDetailsModalEl);
   }
 
-  /// Count set bits in one of the window's part bitmaps, in the same packing
-  /// `PartsBar` decodes.
-  function countBits(hex: string, parts: number): number {
-    let total = 0;
-    for (let i = 0; i < parts; i++) {
-      const off = (i >> 3) * 2;
-      const byte = Number.parseInt(hex.slice(off, off + 2), 16);
-      if (!Number.isNaN(byte) && (byte & (1 << (i & 7))) !== 0) total += 1;
-    }
-    return total;
-  }
-
   /// Counted once per snapshot rather than per render: a large file runs to
   /// tens of thousands of parts. The other two counts arrive ready-made,
   /// because their bitmaps are not drawn and so are not sent.
   let fileDetailsHaveParts = $derived.by(() => {
     const d = fileDetails;
-    return d ? countBits(d.local_part_status, d.part_count) : 0;
+    return d ? countPartBits(d.local_part_status, d.part_count) : 0;
+  });
+
+  /** The part map above the open source list. The last one read is kept when
+   *  there is none to be had: a paused download has no tracker, and a busy one
+   *  answers as if it had none. */
+  let sourceParts: DownloadFileDetails | null = $state.raw(null);
+  $effect(() => {
+    const id = expandedTransferId;
+    sourceParts = null;
+    if (!id) return;
+    let open = true;
+    let asking = false;
+    const ask = async () => {
+      if (asking || document.visibilityState !== 'visible') return;
+      asking = true;
+      try {
+        const data = await getDownloadFileDetails(id);
+        if (open && data.tracked && data.part_count > 0) sourceParts = data;
+      } catch {
+        // The list under it reports a backend that does not answer.
+      } finally {
+        asking = false;
+      }
+    };
+    void ask();
+    const handle = setInterval(() => void ask(), FILE_DETAILS_POLL_MS);
+    return () => {
+      open = false;
+      clearInterval(handle);
+    };
+  });
+  let sourcePartsText = $derived.by(() => {
+    const d = sourceParts;
+    if (!d) return '';
+    if (d.sources_with_bitmaps === 0) return m.transfers_source_parts_unknown();
+    return m.transfers_source_parts({
+      percent: partsPercent(countPartBits(d.swarm_part_status, d.part_count), d.part_count),
+    });
   });
 
   /// Re-read the things this page fetches for itself: the upload queue, the
@@ -6836,6 +6853,26 @@
               {/each}
             </tr>
             {#if expandedTransferId === t.id}
+              {#if sourceParts}
+                <tr class="source-child-row">
+                  <td class="source-child-cell" colspan={dlColCount}>
+                    <div class="source-parts">
+                      <div class="source-parts-map">
+                        <PartsBar
+                          partStatus={sourceParts.local_part_status}
+                          peerPartStatus={sourceParts.swarm_part_status}
+                          peerSense="swarm"
+                          partCount={sourceParts.part_count}
+                          transferred={sourceParts.completed_bytes}
+                          total={t.total_size}
+                          title={m.transfers_file_details_chunk_map_title()}
+                        />
+                      </div>
+                      <span>{sourcePartsText}</span>
+                    </div>
+                  </td>
+                </tr>
+              {/if}
               {#if loadingSources}
                 <tr class="source-child-row">
                   <td class="source-child-cell" colspan={dlColCount}><span class="source-indent">{m.transfers_loading_sources()}</span></td>
@@ -10758,6 +10795,16 @@
   }
   .source-indent {
     padding-left: 20px;
+  }
+  .source-parts {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-left: 20px;
+  }
+  .source-parts-map {
+    flex: 0 1 420px;
+    min-width: 100px;
   }
   .source-fields {
     display: inline-flex;

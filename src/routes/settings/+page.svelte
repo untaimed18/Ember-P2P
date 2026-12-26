@@ -1728,7 +1728,7 @@
     // USS needs a non-zero upload cap, so applying Unlimited turns it off.
     if (s.max_upload_speed === 0) s.uss_enabled = false;
     s.max_download_speed = cn(s.max_download_speed, MAX_CONFIGURED_SPEED_BPS, 0);
-    s.max_concurrent_downloads = ci(s.max_concurrent_downloads, 1, 50, 10);
+    s.max_concurrent_downloads = ci(s.max_concurrent_downloads, 1, 500, 50);
     // 0 is Auto, not an empty box — `numericFields` above rejects those.
     if (s.max_concurrent_uploads !== 0) s.max_concurrent_uploads = ci(s.max_concurrent_uploads, 1, 50, 5);
     s.max_sources_per_file = ci(s.max_sources_per_file, 50, 2000, 400);
@@ -4039,7 +4039,7 @@
               <div class="field half">
                 <label for="max-concurrent">{m.settings_max_downloads()}</label>
                 <div class="apply-input">
-                  <input id="max-concurrent" type="number" min="1" max="50" bind:value={settings.max_concurrent_downloads} onkeydown={(e) => applyOnEnter(e, ['max_concurrent_downloads'])} />
+                  <input id="max-concurrent" type="number" min="1" max="500" bind:value={settings.max_concurrent_downloads} onkeydown={(e) => applyOnEnter(e, ['max_concurrent_downloads'])} />
                   {@render applyButton(['max_concurrent_downloads'], m.settings_max_downloads())}
                 </div>
                 <!-- The only two numeric inputs on the page that had no hint,
@@ -4467,6 +4467,22 @@
                 </button>
               </div>
               <span class="hint">{m.settings_spam_db_hint()}</span>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <h4 class="subsection-title">{m.settings_group_behavior()}</h4>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="confirm-close-search-tab-label" for="confirm-close-search-tab-switch">{m.settings_confirm_close_search_tab()}</label>
+                <span class="hint" id="confirm-close-search-tab-hint">{m.settings_confirm_close_search_tab_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="confirm-close-search-tab-switch"
+                bind:checked={settings.confirm_close_search_tab}
+                ariaLabelledby="confirm-close-search-tab-label"
+                ariaDescribedby="confirm-close-search-tab-hint"
+              />
             </div>
           </div>
 

@@ -2790,9 +2790,10 @@
 
   function requestCloseSearchTab(tab: SearchTab) {
     // Only confirm when closing would lose work: an in-flight search or
-    // accumulated results. A closed, empty tab is always one click to drop.
+    // accumulated results. A closed, empty tab is always one click to drop,
+    // and so is any tab for someone who turned the question off.
     const hasResults = tab.results.length > 0;
-    if (!tab.isSearching && !hasResults) {
+    if ((!tab.isSearching && !hasResults) || get(appSettings)?.confirm_close_search_tab === false) {
       performCloseSearchTab(tab);
       return;
     }
@@ -2810,7 +2811,8 @@
     confirmOpen = true;
   }
 
-  /** Asks under the same rule as one tab does, once for all of them. */
+  /** Asks once for all of them, whatever `confirm_close_search_tab` says: one
+   *  click here can lose every search there is. */
   function requestCloseAllSearchTabs() {
     const tabs = get(searchTabs);
     const ids = tabs.map((t) => t.id);

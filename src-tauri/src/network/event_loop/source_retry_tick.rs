@@ -649,6 +649,7 @@ pub(in crate::network) async fn on_source_retry_tick(
     // (nodes.dat bootstrap) must not count — otherwise restored
     // downloads dial cached HighIDs and fire FindSource/UDP
     // before either network is usable.
+    state.waits_for_disk_room.clear();
     if !network_ready_for_sources(state) {
         transfer_manager.write().await.forget_idle_downloads();
         return;
@@ -708,17 +709,24 @@ pub(in crate::network) async fn on_source_retry_tick(
                 .map(|t| t.completed_size)
                 .unwrap_or(0);
             let needed = part_volumes.needed(tid, pd.file_size, completed);
-            if !part_volumes.suffices(tid, needed) {
-                debug!("Skipping source retry for {} ({}): insufficient disk space", tid, pd.file_name);
-                insufficient_downloads.push((tid.clone(), pd.file_name.clone()));
-                continue;
+            match part_volumes.room(tid, needed) {
+                DiskRoom::Fits => {}
+                DiskRoom::Promised => {
+                    debug!("{} ({}) waits for disk space running downloads still need", tid, pd.file_name);
+                    state.waits_for_disk_room.insert(tid.clone());
+                }
+                DiskRoom::Full => {
+                    debug!("Skipping source retry for {} ({}): insufficient disk space", tid, pd.file_name);
+                    insufficient_downloads.push((tid.clone(), pd.file_name.clone()));
+                    continue;
+                }
             }
             let retry_interval = std::time::Duration::from_secs(
                 pending_download_retry_interval(pd.search_count).max(0) as u64,
             );
             if pd.last_search_at.is_none_or(|at| tick_due(at, tick_now, retry_interval)) {
                 to_retry.push((tid.clone(), pd.priority));
-                if may_start_download_worker(&mgr, tid) {
+                if !state.waits_for_disk_room.contains(tid) && may_start_download_worker(&mgr, tid) {
                     may_start.insert(tid.clone());
                 }
             }
@@ -759,6 +767,7 @@ pub(in crate::network) async fn on_source_retry_tick(
             // One that does not fit stays pending, for the next tick to hold.
             let needed = part_volumes.needed(&t.id, t.total_size, t.completed_size);
             if !part_volumes.suffices(&t.id, needed) {
+                state.waits_for_disk_room.insert(t.id.clone());
                 continue;
             }
             let started = try_start_pending_download_from_known_sources(
@@ -844,6 +853,7 @@ pub(in crate::network) async fn on_source_retry_tick(
         // One that does not fit stays pending, for the next tick to hold.
         let needed = part_volumes.needed(&t.id, t.total_size, t.completed_size);
         if !part_volumes.suffices(&t.id, needed) {
+            state.waits_for_disk_room.insert(t.id.clone());
             continue;
         }
         let started = try_start_pending_download_from_known_sources(
@@ -1008,7 +1018,14 @@ pub(in crate::network) async fn on_source_retry_tick(
                     .unwrap_or(0)
             };
             let needed = part_volumes.needed(tid, pending.file_size, completed);
-            if !part_volumes.suffices(tid, needed) {
+            let room = part_volumes.room(tid, needed);
+            if room == DiskRoom::Promised {
+                // Another started this tick took the room.
+                state.waits_for_disk_room.insert(tid.clone());
+                insert_pending_download_bounded(&mut state.pending_downloads, tid.clone(), pending);
+                continue;
+            }
+            if room == DiskRoom::Full {
                 warn!("Skipping download {} ({}): insufficient disk space", tid, pending.file_name);
                 let freed = mark_download_insufficient(
                     transfer_manager,
@@ -1225,7 +1242,14 @@ pub(in crate::network) async fn on_source_retry_tick(
                     .unwrap_or(0)
             };
             let needed = part_volumes.needed(tid, pending.file_size, completed);
-            if !part_volumes.suffices(tid, needed) {
+            let room = part_volumes.room(tid, needed);
+            if room == DiskRoom::Promised {
+                // Another started this tick took the room.
+                state.waits_for_disk_room.insert(tid.clone());
+                insert_pending_download_bounded(&mut state.pending_downloads, tid.clone(), pending);
+                continue;
+            }
+            if room == DiskRoom::Full {
                 warn!("Skipping download {} ({}): insufficient disk space", tid, pending.file_name);
                 let freed = mark_download_insufficient(
                     transfer_manager,

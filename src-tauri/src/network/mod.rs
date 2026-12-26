@@ -1158,6 +1158,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         per_file_sources: HashMap::new(),
         max_sources_per_file: ed2k::sources::max_sources_per_file(settings.max_sources_per_file),
         active_kad_search_state: HashMap::new(),
+        waits_for_disk_room: HashSet::new(),
         udp_discovery_sent: 0,
         udp_discovery_send_errs: 0,
         udp_discovery_replies: 0,

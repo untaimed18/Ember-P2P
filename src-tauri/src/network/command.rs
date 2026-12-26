@@ -1539,6 +1539,10 @@ async fn handle_command_inner(
             discovery_only,
             friend_ember_hash,
         } => {
+            // A slot came free for one that still has no disk space to go
+            // with it. The source retry tick starts it when it has.
+            let discovery_only =
+                discovery_only || state.waits_for_disk_room.contains(&transfer_id);
             // Before anything below can advertise the partial: a copy of a
             // file its owner restricts to friends stays friends-only here.
             // Restricting needs no membership check — it only narrows what

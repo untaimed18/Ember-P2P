@@ -1092,6 +1092,9 @@ export interface AppSettings {
    *  storage (the search-history dropdown), and any existing history is
    *  cleared. Defaults to true. */
   save_search_history: boolean;
+  /** Ask before closing a search tab that has results or is still searching.
+   *  Close all asks either way. Defaults to true. */
+  confirm_close_search_tab: boolean;
   /** Deleting a file (the Library's Delete, Cancel on a finished download)
    *  removes it outright instead of moving it to the Recycle Bin / Trash.
    *  Turning it on asks for a native confirmation; declining leaves it off. */

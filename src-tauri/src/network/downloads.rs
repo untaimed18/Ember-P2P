@@ -492,6 +492,17 @@ struct FolderReading {
     key: PromiseKey,
 }
 
+/// Whether a download's volume has room for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskRoom {
+    Fits,
+    /// Only the space running downloads still need stands in its way. It waits,
+    /// and starts by itself once they are done with it or removed.
+    Promised,
+    /// It would not fit with nothing else running.
+    Full,
+}
+
 /// The free space a pending download needs, judged on the volume that holds
 /// its `.part`: an unfinished download stays in the download folder it
 /// started in, which need not share a volume with the current one. One
@@ -602,19 +613,31 @@ impl<'a> PartVolumes<'a> {
     /// is not there does not count as full: the worker holds such a download
     /// until its drive is back, which marking it Insufficient would turn into
     /// a manual resume.
-    pub(super) fn suffices(&mut self, transfer_id: &str, needed_bytes: u64) -> bool {
+    pub(super) fn room(&mut self, transfer_id: &str, needed_bytes: u64) -> DiskRoom {
         let folder = self.folder_of(transfer_id);
         let FolderReading { probe, key, .. } = self.reading(&folder);
         if probe == DiskSpaceProbe::Missing && folder != self.current {
-            return true;
+            return DiskRoom::Fits;
         }
         // Its part file already holds every byte it will write, so the free
         // space, buffer included, has nothing left to cover for it.
         if needed_bytes == 0 && probe != DiskSpaceProbe::Missing {
-            return true;
+            return DiskRoom::Fits;
+        }
+        if !disk_space_suffices(probe, &folder, needed_bytes) {
+            return DiskRoom::Full;
         }
         let promised = self.promised.get(&key).copied().unwrap_or(0);
-        disk_space_suffices(probe, &folder, needed_bytes.saturating_add(promised))
+        let wanted = needed_bytes.saturating_add(promised).saturating_add(DISK_SPACE_BUFFER);
+        match probe {
+            DiskSpaceProbe::Available(available) if available < wanted => DiskRoom::Promised,
+            _ => DiskRoom::Fits,
+        }
+    }
+
+    /// Whether [`Self::room`] lets `transfer_id` start now.
+    pub(super) fn suffices(&mut self, transfer_id: &str, needed_bytes: u64) -> bool {
+        self.room(transfer_id, needed_bytes) == DiskRoom::Fits
     }
 }
 
@@ -1052,7 +1075,9 @@ async fn start_pending_download_worker(
         }
     }
 
-    if !may_start_download_worker(&*transfer_manager.read().await, transfer_id) {
+    if state.waits_for_disk_room.contains(transfer_id)
+        || !may_start_download_worker(&*transfer_manager.read().await, transfer_id)
+    {
         return false;
     }
 
@@ -1640,6 +1665,38 @@ mod disk_space_probe_tests {
             !volumes.suffices(&second, 1),
             "the room is taken by the one running and the one just started"
         );
+    }
+
+    /// Room promised to running downloads is not a full disk. Marked
+    /// Insufficient, a download stayed stopped until somebody resumed it,
+    /// though the space came free by itself.
+    #[test]
+    fn a_download_only_promises_stand_in_the_way_of_waits_for_them() {
+        const GIB: u64 = 1 << 30;
+        let current = std::path::PathBuf::from("waits-folder");
+        let monitor = DiskSpaceMonitor::default();
+        {
+            let mut cache = monitor.cache.lock();
+            let reading = DiskSpaceProbe::Available(50 * GIB + DISK_SPACE_BUFFER);
+            cache.readings.insert(current.clone(), (reading, std::time::Instant::now()));
+            cache.refreshing.insert(current.clone());
+        }
+        let id = || uuid::Uuid::new_v4().to_string();
+        let (running, queued) = (id(), id());
+        let mut mgr = TransferManager::new(50);
+        mgr.active.insert(running.clone(), download_row(&running, TransferStatus::Active, 30 * GIB, 0));
+
+        let mut volumes = PartVolumes::new(&monitor, current.clone());
+        volumes.promise_running(&mgr, &HashMap::new());
+        assert_eq!(volumes.room(&queued, 20 * GIB), DiskRoom::Fits);
+        assert_eq!(volumes.room(&queued, 20 * GIB + 1), DiskRoom::Promised);
+        assert_eq!(volumes.room(&queued, 50 * GIB), DiskRoom::Promised, "it fits an otherwise idle disk");
+        assert_eq!(volumes.room(&queued, 50 * GIB + 1), DiskRoom::Full);
+
+        mgr.active.clear();
+        let mut volumes = PartVolumes::new(&monitor, current);
+        volumes.promise_running(&mgr, &HashMap::new());
+        assert_eq!(volumes.room(&queued, 50 * GIB), DiskRoom::Fits, "the running one was removed");
     }
 
     /// A part file that is not sparse (FAT32, exFAT, one made by 1.7.5) took
