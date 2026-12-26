@@ -9,7 +9,7 @@
 <meta charset="utf-8">
 <title>EmberDHT Protocol Specification — Wire Version 4</title>
 <meta name="author" content="Ember">
-<meta name="description" content="Protocol specification for EmberDHT, Ember's native encrypted Kademlia overlay. Wire version 4, as implemented in Ember 1.8.7.">
+<meta name="description" content="Protocol specification for EmberDHT, Ember's native encrypted Kademlia overlay. Wire version 4, as implemented in Ember 1.9.2.">
 <meta name="keywords" content="EmberDHT, Kademlia, Noise, DHT, eMule, P2P">
 <style>
 @font-face { font-family: Inter; src: url("fonts/Inter-Regular.ttf"); font-weight: 400; }
@@ -66,13 +66,13 @@ body {
     text-transform: uppercase;
   }
   @top-right {
-    content: "Wire version 4  ·  Ember 1.8.7";
+    content: "Wire version 4  ·  Ember 1.9.2";
     font-family: Inter, sans-serif;
     font-size: 8pt;
     color: #a8a29e;
   }
   @bottom-left {
-    content: "ember-p2p  ·  GPL-3.0  ·  August 2026";
+    content: "ember-p2p  ·  GPL-3.0  ·  December 2026";
     font-family: Inter, sans-serif;
     font-size: 8pt;
     color: #a8a29e;
@@ -588,7 +588,7 @@ footer.doc-end {
     <p class="subtitle">Protocol Specification</p>
     <div class="cover-meta">
       <div><strong>Wire version</strong>4  (min 4)</div>
-      <div><strong>Software</strong>Ember 1.8.7</div>
+      <div><strong>Software</strong>Ember 1.9.2</div>
       <div><strong>Transport</strong>Noise_IK / Noise_XX</div>
       <div><strong>Date</strong>December 2026</div>
     </div>
@@ -598,7 +598,7 @@ footer.doc-end {
       the eMule KAD network and eD2K servers. This document specifies the identity
       model, Noise transport, wire frames, routing table, record formats, lookup
       and publish algorithms, bootstrap paths, and abuse limits as implemented in
-      Ember 1.8.7. It is written from the code, not from comments.
+      Ember 1.9.2. It is written from the code, not from comments.
     </div>
     <div class="cover-foot">
       <div>Canonical implementation: <span class="mono">src-tauri/src/network/ember/</span></div>
@@ -635,7 +635,7 @@ footer.doc-end {
     <tr><td class="num">B</td><td class="title"><a href="#sec-b">Code map</a></td><td class="page"><a href="#sec-b"></a></td></tr>
   </table>
   <p style="margin-top:8mm;font-size:9pt;color:#57534e;">
-    This specification describes the protocol as implemented in Ember 1.8.7
+    This specification describes the protocol as implemented in Ember 1.9.2
     (<code>EMBER_DHT_VERSION = 4</code>, <code>EMBER_DHT_MIN_VERSION = 4</code>).
     Two breaking changes have landed since wire version 2: v3 reshaped contact
     lists and <code>FOUND_VALUE</code>, and v4 bound a frame signature to the
@@ -2864,7 +2864,7 @@ footer.doc-end {
 
 <!-- ══════════════════════════════════════════════ A ══════════════════════════════════════════════ -->
 <h2 id="sec-a">Appendix A. Constant tables</h2>
-<p class="sec-lead" style="margin-top:-2mm;">Values as compiled in Ember 1.8.7. Source files in parentheses.</p>
+<p class="sec-lead" style="margin-top:-2mm;">Values as compiled in Ember 1.9.2. Source files in parentheses.</p>
 
 <h3>A.1 Overlay</h3>
 <table class="data">
@@ -2985,7 +2985,7 @@ footer.doc-end {
 
 <footer class="doc-end">
   <p>
-    EmberDHT Protocol Specification · Wire version 4 · Ember 1.8.7 · December 2026.
+    EmberDHT Protocol Specification · Wire version 4 · Ember 1.9.2 · December 2026.
     Derived from the canonical implementation in the ember-p2p repository.
     Licensed under the GNU General Public License, version 3.
   </p>
