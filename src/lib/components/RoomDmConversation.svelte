@@ -474,13 +474,25 @@
     }
   }
 
+  /** Whether nothing we wrote has reached them and they have said nothing: only
+   *  a member we already talk with collects from the mailbox, so a first
+   *  message needs them online. */
+  let firstContact = $derived(
+    !hasOlder
+      && thread?.peer_state !== 'accepted'
+      && !messages.some((row) => row.direction !== 'out' || row.status === 'delivered'),
+  );
+  function failedText(): string {
+    return firstContact ? m.channels_dm_status_failed_first() : m.channels_dm_status_failed();
+  }
+
   /** Said aloud when one of ours fails; cleared first so a second failure in
    *  a row is announced again. */
   let failedAnnouncement = $state('');
   async function announceFailed() {
     failedAnnouncement = '';
     await tick();
-    failedAnnouncement = m.channels_dm_status_failed();
+    failedAnnouncement = failedText();
   }
 
   async function retry(row: RoomDmMessage) {
@@ -513,7 +525,7 @@
     if (row.status === 'sending' && row.mailboxed) return m.channels_dm_status_mailbox();
     if (row.status === 'sending') return m.channels_dm_status_sending();
     if (row.status === 'delivered') return m.channels_dm_status_delivered();
-    if (row.status === 'failed') return m.channels_dm_status_failed();
+    if (row.status === 'failed') return failedText();
     return '';
   }
 </script>

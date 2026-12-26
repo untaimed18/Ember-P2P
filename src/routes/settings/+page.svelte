@@ -5495,7 +5495,9 @@
                 ariaDescribedby="read-receipts-hint"
               />
             </div>
-            <div class="field toggle-row nested" class:is-disabled={!friendChatOn}>
+            <!-- Not tied to friend chat: private messages with channel members
+                 go by it too. -->
+            <div class="field toggle-row nested">
               <div class="toggle-info">
                 <label class="toggle-title" id="chat-mailbox-label" for="chat-mailbox-switch">{m.settings_chat_mailbox_label()}</label>
                 <span class="hint" id="chat-mailbox-hint">{m.settings_chat_mailbox_hint()}</span>
@@ -5503,7 +5505,6 @@
               <ToggleSwitch
                 id="chat-mailbox-switch"
                 bind:checked={settings.chat_mailbox_enabled}
-                disabled={!friendChatOn}
                 ariaLabelledby="chat-mailbox-label"
                 ariaDescribedby="chat-mailbox-hint"
               />
