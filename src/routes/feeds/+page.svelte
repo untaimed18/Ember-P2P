@@ -85,6 +85,8 @@
   import { noteUiActivity } from '$lib/uiStall';
   import { toastsFor } from '$lib/stores/toast';
   const { addActionToast, toastError, toastSuccess, toastWarning } = toastsFor('feeds');
+  /** For downloads started from here, which are Transfers' news too. */
+  const { toastSuccess: toastDownloadStarted } = toastsFor('feeds', 'downloads');
   import { menuKeydown } from '$lib/a11y';
   import { codedErrorOf, getLocale, transferFailureReasonText, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
@@ -929,7 +931,7 @@
     downloadingFor = new Set([...downloadingFor, key]);
     try {
       const started = await downloadFeedItems(feed.publisher, feed.salt, ed2ks);
-      toastSuccess(
+      toastDownloadStarted(
         aboutFeed(
           feed,
           plural(started, {

@@ -73,6 +73,8 @@
   import { EMBER_DIAG_FAILURE_THRESHOLD, EMBER_JOIN_TIMEOUT_MS } from '$lib/emberJoin';
   import { setToastMessage, toastsFor } from '$lib/stores/toast';
   const { addActionToast, addToast } = toastsFor('search');
+  /** For what a download started from here says, which is Transfers' too. */
+  const { addToast: addDownloadToast } = toastsFor('search', 'downloads');
   import { inertBackground, menuKeydown, swallowKeyboardContextMenu, trapTabKey } from '$lib/a11y';
   import { ctxMenuPosition, ctxSubmenuPlacement } from '$lib/actions/ctxMenu';
   import { hoverSubmenus } from '$lib/hoverSubmenus';
@@ -3750,7 +3752,7 @@
     // it's an extra IPC round-trip and toast the disabled button exists
     // specifically to prevent.
     if (getBlockingDownloadTransfer(result)) {
-      addToast('info', m.search_action_already_downloading_title());
+      addDownloadToast('info', m.search_action_already_downloading_title());
       return;
     }
 
@@ -3760,7 +3762,7 @@
 
     // Before the hash, which a library file still being hashed has not got.
     if (isInLibraryOnly(result)) {
-      addToast('info', m.search_already_in_library());
+      addDownloadToast('info', m.search_already_in_library());
       return;
     }
 
@@ -3811,11 +3813,11 @@
       if (res.already_queued) {
         // Not given the category: the user already has this download, a
         // feed's perhaps, and it has a category of its own.
-        addToast('success', alreadyQueuedText(res));
+        addDownloadToast('success', alreadyQueuedText(res));
       } else if (category && (await setStartedCategory([res.transfer_id], category))) {
-        addToast('success', m.search_download_queued_in_category({ category: downloadCategoryLabel(category) }));
+        addDownloadToast('success', m.search_download_queued_in_category({ category: downloadCategoryLabel(category) }));
       } else {
-        addToast('success', m.search_download_queued());
+        addDownloadToast('success', m.search_download_queued());
       }
       openTransfersAfterDownload(res.already_queued ? 0 : 1);
     } catch (e: unknown) {
@@ -4913,7 +4915,7 @@
     if (queued > 0 && failed === 0) {
       const count = formatNumber(queued);
       const local = formatNumber(skippedLocal);
-      addToast('success', skippedLocal > 0
+      addDownloadToast('success', skippedLocal > 0
         ? plural(queued, {
             one: () => m.search_bulk_queued_with_local_one({ local, count }),
             oneShowsCount: true,
@@ -4925,7 +4927,7 @@
             other: () => m.search_bulk_queued_other({ count }),
           }));
     } else if (queued === 0 && alreadyQueued > 0 && failed === 0) {
-      addToast('info', m.search_already_in_queue());
+      addDownloadToast('info', m.search_already_in_queue());
     } else if (failed > 0) {
       const shown = failures.slice(0, 3);
       if (failures.length > shown.length) {
@@ -4946,7 +4948,7 @@
             other: () => m.search_bulk_failed_summary_other({ failed: failedText, details }),
           }));
     } else if (skippedLocal > 0) {
-      addToast('info', m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
+      addDownloadToast('info', m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
     }
     // Not with failures: the rows still ticked here are the ones to retry.
     if (failed === 0) openTransfersAfterDownload(queued);

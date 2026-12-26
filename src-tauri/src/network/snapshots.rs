@@ -140,9 +140,9 @@ pub(super) fn ident_state_label(state: ed2k::credits::IdentState) -> &'static st
 /// Two sources, because no one place holds both halves: the part tracker knows
 /// what we have, and the persistent per-file source list knows what the swarm
 /// has. The live per-source bitmaps belong to the download task and are not
-/// reachable from here, so the swarm half is whatever the stored list last
-/// learned from a TCP file status or a UDP reask — fresh enough for a window
-/// the user opened deliberately, and the alternative is nothing at all.
+/// reachable from here, so the swarm half is what that task passed on when each
+/// source connected (`DownloadEvent::SourceParts`) and what sources answered to
+/// a UDP reask.
 pub(super) async fn download_file_details(
     state: &NetworkState,
     transfer_id: &str,
@@ -207,16 +207,15 @@ pub(super) async fn download_file_details(
     // nobody in the swarm held any part at all.
     let wire_part_count = ed2k::messages::ed2k_wire_part_count(file_size);
     if let Some(list) = state.per_file_sources.get(transfer_id) {
-        for source in &list.sources {
-            let len = source.available_parts.len();
+        for parts in list.known_parts() {
+            let len = parts.len();
             if len != part_count && len != wire_part_count {
                 // A bitmap for a different part count describes a different
-                // file, or a source that has not answered yet. Either way it
-                // cannot be folded in.
+                // file and cannot be folded in.
                 continue;
             }
             details.sources_with_bitmaps = details.sources_with_bitmaps.saturating_add(1);
-            for (i, &has) in source.available_parts.iter().enumerate() {
+            for (i, &has) in parts.iter().enumerate() {
                 // Bound as `ChunkSelector::update_frequencies` does, so the
                 // wire count's trailing pseudo-part is ignored rather than
                 // overflowing the table.

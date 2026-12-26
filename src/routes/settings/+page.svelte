@@ -3951,6 +3951,18 @@
                 </div>
               {/each}
             </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="download-undo-label" for="download-undo-switch">{m.settings_download_undo()}</label>
+                <span class="hint" id="download-undo-hint">{m.settings_download_undo_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="download-undo-switch"
+                bind:checked={settings.offer_download_undo}
+                ariaLabelledby="download-undo-label"
+                ariaDescribedby="download-undo-hint"
+              />
+            </div>
             {#if hiddenNotices.length > 0}
               <div class="muted-notices">
                 <p class="hint" id="muted-notices-hint">

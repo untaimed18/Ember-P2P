@@ -18,7 +18,7 @@
   import { prefersReducedMotion } from 'svelte/motion';
   import { inertBackground, trapTabKey } from '$lib/a11y';
 
-  const { toastSuccess } = toastsFor('channels');
+  const { toastSuccess } = toastsFor('channels', 'downloads');
 
   let {
     open = $bindable(false),

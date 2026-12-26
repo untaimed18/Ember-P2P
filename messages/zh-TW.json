@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "管理已調低提醒的頻道",
   "settings_popups_title": "Ember 內的彈出提示",
   "settings_popups_hint": "Ember 在視窗中顯示的簡短訊息，例如「下載已加入佇列」或「連結已複製」。關閉某個區域即可在該處隱藏它們；警告、錯誤和復原仍會顯示。",
+  "settings_download_undo": "為下載提供復原",
+  "settings_download_undo_hint": "在你取消下載或將其從清單中移除之後。關閉後，已取消的下載會在你確認後立即刪除，無法還原。",
   "settings_muted_notices": "已透過「不再顯示」隱藏：{list}。",
   "settings_muted_notices_restore": "重新顯示",
   "notify_download_complete_title": "下載完成",

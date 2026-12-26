@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Manage quieter channels",
   "settings_popups_title": "Pop-ups in Ember",
   "settings_popups_hint": "The short messages Ember shows in its window, such as “Download queued” or “Link copied”. Turn an area off to hide them there; warnings, errors and Undo still appear.",
+  "settings_download_undo": "Offer Undo for downloads",
+  "settings_download_undo_hint": "After you cancel a download or remove it from the list. With this off, a cancelled download is deleted as soon as you confirm, and cannot be brought back.",
   "settings_muted_notices": "Hidden with “Don't show again”: {list}.",
   "settings_muted_notices_restore": "Show them again",
   "notify_download_complete_title": "Download finished",

@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Zarządzaj cichszymi kanałami",
   "settings_popups_title": "Dymki w Ember",
   "settings_popups_hint": "Krótkie komunikaty, które Ember pokazuje w swoim oknie, np. „Pobieranie dodane do kolejki” lub „Skopiowano link”. Wyłącz obszar, aby je w nim ukryć; ostrzeżenia, błędy i Cofnij nadal będą się pojawiać.",
+  "settings_download_undo": "Proponuj cofnięcie dla pobierań",
+  "settings_download_undo_hint": "Po anulowaniu pobierania lub usunięciu go z listy. Gdy ta opcja jest wyłączona, anulowane pobieranie jest usuwane zaraz po potwierdzeniu i nie można go przywrócić.",
   "settings_muted_notices": "Ukryte opcją „Nie pokazuj ponownie”: {list}.",
   "settings_muted_notices_restore": "Pokaż je ponownie",
   "notify_download_complete_title": "Pobieranie zakończone",

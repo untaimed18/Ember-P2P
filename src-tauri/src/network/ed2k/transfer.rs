@@ -860,6 +860,14 @@ pub enum DownloadEvent {
     SeenComplete {
         transfer_id: String,
     },
+    /// A source we connected to said which parts it has, for the part map.
+    SourceParts {
+        transfer_id: String,
+        file_hash: [u8; 16],
+        ip: String,
+        port: u16,
+        parts: Vec<bool>,
+    },
     Verifying {
         transfer_id: String,
     },

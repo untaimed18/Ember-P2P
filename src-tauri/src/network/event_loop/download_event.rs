@@ -1725,6 +1725,20 @@ pub(in crate::network) async fn on_download_event(
         return;
     }
 
+    if let DownloadEvent::SourceParts { transfer_id, file_hash, ip, port, parts } = event {
+        // Only while the download runs: one that has ended took its list with
+        // it, and a late report must not bring that back.
+        if let (true, Ok(v4)) = (state.active_source_senders.contains_key(&transfer_id), ip.parse::<Ipv4Addr>()) {
+            let max_sources = state.max_sources_per_file;
+            state
+                .per_file_sources
+                .entry(transfer_id)
+                .or_insert_with(|| ed2k::sources::PerFileSourceList::new(file_hash, max_sources))
+                .note_reported_parts(v4, port, parts);
+        }
+        return;
+    }
+
     // Kept clear of the `"failed"` handling below on purpose: nothing was
     // asked of the friend, so no fail count, dead-source entry or reputation
     // event may follow.
@@ -1775,6 +1789,7 @@ pub(in crate::network) async fn on_download_event(
                     "stalled" | "transferring" => pfs.set_downloading(v4, port, None),
                     "completed" => pfs.set_transfer_ended(v4, port, None),
                     "failed" => {
+                        pfs.forget_reported_parts(v4, port);
                         if state.banned_ips.contains(&v4) {
                             pfs.set_banned(v4, port, None);
                         } else {

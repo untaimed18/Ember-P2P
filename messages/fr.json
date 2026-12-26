@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Gérer les salons plus discrets",
   "settings_popups_title": "Messages contextuels dans Ember",
   "settings_popups_hint": "Les courts messages qu’Ember affiche dans sa fenêtre, comme « Téléchargement en file d’attente » ou « Lien copié ». Désactivez une zone pour les y masquer ; les avertissements, les erreurs et Annuler s’affichent toujours.",
+  "settings_download_undo": "Proposer d'annuler l'action pour les téléchargements",
+  "settings_download_undo_hint": "Après avoir annulé un téléchargement ou l'avoir retiré de la liste. Si cette option est désactivée, un téléchargement annulé est supprimé dès que vous confirmez et ne peut pas être récupéré.",
   "settings_muted_notices": "Masqués avec « Ne plus afficher » : {list}.",
   "settings_muted_notices_restore": "Les afficher de nouveau",
   "notify_download_complete_title": "Téléchargement terminé",

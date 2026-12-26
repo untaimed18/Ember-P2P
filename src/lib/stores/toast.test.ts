@@ -231,6 +231,18 @@ describe('toast areas', () => {
     ]);
   });
 
+  it('hides what belongs to two areas when either is hidden', () => {
+    const started = toastsFor('search', 'downloads');
+    setHiddenToastAreas(['downloads']);
+    started.toastSuccess('Download queued');
+    setHiddenToastAreas(['search']);
+    started.toastSuccess('Download queued');
+    started.toastError('Download failed');
+    setHiddenToastAreas(['library']);
+    started.toastSuccess('Queued again');
+    expect(get(toasts).map((t) => t.message)).toEqual(['Download failed', 'Queued again']);
+  });
+
   it('shows an area again once it is no longer hidden', () => {
     const library = toastsFor('library');
     setHiddenToastAreas(['library']);

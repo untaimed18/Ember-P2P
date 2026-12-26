@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Leisere Kanäle verwalten",
   "settings_popups_title": "Einblendungen in Ember",
   "settings_popups_hint": "Die kurzen Meldungen, die Ember in seinem Fenster zeigt, etwa „Download eingereiht“ oder „Link kopiert“. Schalten Sie einen Bereich aus, um sie dort auszublenden; Warnungen, Fehler und Rückgängig erscheinen weiterhin.",
+  "settings_download_undo": "Rückgängig für Downloads anbieten",
+  "settings_download_undo_hint": "Nachdem Sie einen Download abgebrochen oder aus der Liste entfernt haben. Ist dies ausgeschaltet, wird ein abgebrochener Download gelöscht, sobald Sie bestätigen, und lässt sich nicht wiederherstellen.",
   "settings_muted_notices": "Mit „Nicht mehr anzeigen“ ausgeblendet: {list}.",
   "settings_muted_notices_restore": "Wieder anzeigen",
   "notify_download_complete_title": "Download abgeschlossen",

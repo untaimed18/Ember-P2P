@@ -1240,6 +1240,9 @@ export interface AppSettings {
   popups_channels: boolean;
   popups_feeds: boolean;
   popups_network: boolean;
+  /** Offer Undo after a download is cancelled or removed from the list, which
+   *  holds the cancel back until the offer is gone. Off sends it at once. */
+  offer_download_undo: boolean;
   /** Warnings asked not to be shown again; see `$lib/mutedNotices`. Written
    *  only by `setNoticeMuted`. May hold names from a later build. */
   muted_notices: string[];

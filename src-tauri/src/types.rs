@@ -2223,6 +2223,10 @@ pub struct AppSettings {
     pub popups_feeds: bool,
     #[serde(default = "default_true")]
     pub popups_network: bool,
+    /// Offer Undo after a download is cancelled or removed from the list. Off
+    /// cancels as soon as it is confirmed. Frontend-only, like the pop-ups.
+    #[serde(default = "default_true")]
+    pub offer_download_undo: bool,
     /// Warnings the user asked not to be shown again, by the names in
     /// [`MUTABLE_NOTICES`]. Each comes back at every start while the condition
     /// it reports lasts, which is not news after the first time.
@@ -3414,6 +3418,7 @@ impl Default for AppSettings {
             popups_channels: true,
             popups_feeds: true,
             popups_network: true,
+            offer_download_undo: true,
             muted_notices: Vec::new(),
             prevent_sleep_while_active: true,
             bandwidth_schedule_enabled: false,

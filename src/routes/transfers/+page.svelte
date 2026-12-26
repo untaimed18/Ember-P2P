@@ -4711,6 +4711,9 @@
    *
    * `clear` sends `removeIds`, all completed rows, through Clear completed:
    * one request for the lot rather than one per row.
+   *
+   * With `offer_download_undo` off there is no toast and no wait: a cancel was
+   * confirmed in its dialog, and it goes out now.
    */
   function discardWithUndo(cancelIds: string[], removeIds: string[], clear = false) {
     const all = new Set([...cancelIds, ...removeIds]);
@@ -4729,7 +4732,8 @@
     if (successor) focusDownloadRowEl(successor);
 
     const byId = new Map(snapshots.map((s) => [s.id, s] as const));
-    const toPause = cancelIds.filter((id) => {
+    const offerUndo = $appSettings?.offer_download_undo !== false;
+    const toPause = !offerUndo ? [] : cancelIds.filter((id) => {
       const row = byId.get(id);
       return row !== undefined && canPause(row);
     });
@@ -4768,6 +4772,11 @@
         return back.length ? [...list, ...back] : list;
       });
     };
+
+    if (!offerUndo) {
+      void commitDiscard(cancelIds, removeIds, paused, restore, clear);
+      return;
+    }
 
     // Starting one of these again takes just that row back (`pendingCancels`).
     const heldHashes = cancelIds.flatMap((id) => {

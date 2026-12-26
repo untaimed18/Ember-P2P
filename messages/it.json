@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Gestisci canali più silenziosi",
   "settings_popups_title": "Avvisi in Ember",
   "settings_popups_hint": "I brevi messaggi che Ember mostra nella sua finestra, come «Download in coda» o «Link copiato». Disattiva un’area per nasconderli lì; avvisi di attenzione, errori e Annulla compaiono comunque.",
+  "settings_download_undo": "Offri Annulla azione per i download",
+  "settings_download_undo_hint": "Dopo aver annullato un download o averlo rimosso dall'elenco. Se disattivato, un download annullato viene eliminato appena confermi e non può essere recuperato.",
   "settings_muted_notices": "Nascosti con «Non mostrare più»: {list}.",
   "settings_muted_notices_restore": "Mostrali di nuovo",
   "notify_download_complete_title": "Download completato",

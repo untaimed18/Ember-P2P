@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Gerenciar canais silenciados",
   "settings_popups_title": "Avisos no Ember",
   "settings_popups_hint": "As mensagens curtas que o Ember mostra na janela, como “Download na fila” ou “Link copiado”. Desative uma área para ocultá-las nela; avisos de alerta, erros e Desfazer continuam aparecendo.",
+  "settings_download_undo": "Oferecer Desfazer para downloads",
+  "settings_download_undo_hint": "Depois de cancelar um download ou removê-lo da lista. Com isto desativado, um download cancelado é excluído assim que você confirma e não pode ser recuperado.",
   "settings_muted_notices": "Ocultos com “Não mostrar novamente”: {list}.",
   "settings_muted_notices_restore": "Mostrar novamente",
   "notify_download_complete_title": "Download concluído",

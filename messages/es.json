@@ -4779,6 +4779,8 @@
   "settings_notify_channel_manage": "Gestionar canales silenciados",
   "settings_popups_title": "Avisos en Ember",
   "settings_popups_hint": "Los mensajes breves que Ember muestra en su ventana, como «Descarga en cola» o «Enlace copiado». Desactiva un área para ocultarlos en ella; las advertencias, los errores y Deshacer siguen apareciendo.",
+  "settings_download_undo": "Ofrecer Deshacer para las descargas",
+  "settings_download_undo_hint": "Después de cancelar una descarga o quitarla de la lista. Si se desactiva, una descarga cancelada se elimina en cuanto confirmas y no se puede recuperar.",
   "settings_muted_notices": "Ocultos con «No volver a mostrar»: {list}.",
   "settings_muted_notices_restore": "Volver a mostrarlos",
   "notify_download_complete_title": "Descarga terminada",

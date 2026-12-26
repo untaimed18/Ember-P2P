@@ -342,10 +342,14 @@ export function setHiddenToastAreas(areas: Iterable<ToastArea>): void {
  * off, its timed success and info toasts are dropped and return -1, an id no
  * toast has. Warnings, errors, sticky notices and action toasts always show:
  * they say something went wrong, or offer the only way back from it.
+ *
+ * Given several areas, what it says belongs to each of them, and turning any
+ * one off hides it: "Download queued" on the Search page is as much about
+ * Transfers as about Search.
  */
-export function toastsFor(area: ToastArea) {
+export function toastsFor(...areas: [ToastArea, ...ToastArea[]]) {
   const add = (type: ToastItem['type'], message: string, durationMs = 5000): number =>
-    hiddenAreas.has(area) && durationMs > 0 && (type === 'success' || type === 'info')
+    areas.some((area) => hiddenAreas.has(area)) && durationMs > 0 && (type === 'success' || type === 'info')
       ? -1
       : addToast(type, message, durationMs);
   return {

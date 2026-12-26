@@ -9403,6 +9403,24 @@ async fn download_parts_from_source(
         "Source {} ({}) parts resolved: available={:?} total={:?}",
         _src_idx, addr, src_available_parts, src_total_parts
     );
+    // For the part map only, so a source claiming the whole file is taken at
+    // its word, as it is for rarity below.
+    let reported_parts = match &peer_file_status {
+        Some(parts) => Some(parts.clone()),
+        None if claimed_complete_multipart || single_part => Some(vec![true; part_count]),
+        None => None,
+    };
+    if let (Some(parts), Some(etx)) = (reported_parts, &event_tx) {
+        let _ = etx
+            .send(DownloadEvent::SourceParts {
+                transfer_id: transfer_id.clone(),
+                file_hash: *file_hash,
+                ip: src_ip.clone(),
+                port: src_port,
+                parts,
+            })
+            .await;
+    }
 
     // Filter pre-assigned parts to only those the peer actually has.
     //

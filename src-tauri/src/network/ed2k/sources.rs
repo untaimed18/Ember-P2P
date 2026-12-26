@@ -702,6 +702,10 @@ pub struct PerFileSourceList {
     pub sources: Vec<DownloadSourceEntry>,
     /// The user's Max sources per file (eMule `GetMaxSources()`).
     max_sources: usize,
+    /// The parts each source said it has when we connected to it, by the
+    /// address it was connected at. Apart from the rows because a connected
+    /// source need not have one. Read by [`Self::known_parts`] alone.
+    reported_parts: HashMap<(Ipv4Addr, u16), Vec<bool>>,
 }
 
 impl PerFileSourceList {
@@ -710,7 +714,42 @@ impl PerFileSourceList {
             file_hash,
             sources: Vec::new(),
             max_sources,
+            reported_parts: HashMap::new(),
         }
+    }
+
+    /// Keep the parts a connected source said it has.
+    pub fn note_reported_parts(&mut self, ip: Ipv4Addr, port: u16, parts: Vec<bool>) {
+        if self.reported_parts.len() < self.max_sources || self.reported_parts.contains_key(&(ip, port)) {
+            self.reported_parts.insert((ip, port), parts);
+        }
+    }
+
+    /// A source whose session failed no longer counts for what it has.
+    pub fn forget_reported_parts(&mut self, ip: Ipv4Addr, port: u16) {
+        self.reported_parts.remove(&(ip, port));
+    }
+
+    /// The parts of every source that has said which it has, one entry each,
+    /// whether it said so on connecting or in answer to a UDP reask. A source
+    /// that did both has the parts of either: it only ever gains them.
+    pub fn known_parts(&self) -> Vec<Vec<bool>> {
+        let mut known: Vec<Vec<bool>> = self.sources.iter().map(|s| s.available_parts.clone()).collect();
+        for (&(ip, port), parts) in &self.reported_parts {
+            let Some(row) = self.resolve_idx(ip, port, None) else {
+                known.push(parts.clone());
+                continue;
+            };
+            let merged = &mut known[row];
+            if merged.len() < parts.len() {
+                merged.resize(parts.len(), false);
+            }
+            for (has, &reported) in merged.iter_mut().zip(parts) {
+                *has |= reported;
+            }
+        }
+        known.retain(|parts| !parts.is_empty());
+        known
     }
 
     /// Apply a changed Max sources per file. A lowered cap drops at once the
@@ -7216,6 +7255,28 @@ mod tests {
             pfs.sources[0].state,
             DownloadSourceState::OnQueue { rank: Some(7) }
         ));
+    }
+
+    /// A connected source's parts count with or without a row of its own, and
+    /// once however many ways it told us. They reached nobody before, so the
+    /// part map said no source had named its parts while sources were sending.
+    #[test]
+    fn a_connected_sources_parts_are_known_once_with_or_without_a_row() {
+        let ip = |last| Ipv4Addr::new(198, 51, 100, last);
+        let mut pfs = PerFileSourceList::new([0x7B; 16], MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(ip(1), 4662, 4672));
+        assert!(pfs.add_source_full(ip(2), 4662, 4672));
+        assert!(pfs.known_parts().is_empty(), "neither has said");
+
+        pfs.note_reported_parts(ip(1), 4662, vec![true, false, false]);
+        assert_eq!(pfs.known_parts(), vec![vec![true, false, false]]);
+        pfs.apply_udp_reask_ack(ip(1), 4672, Some(3), Some(vec![false, true, false]));
+        assert_eq!(pfs.known_parts(), vec![vec![true, true, false]], "one source, not two");
+
+        pfs.note_reported_parts(ip(3), 4662, vec![false, false, true]);
+        assert_eq!(pfs.known_parts().len(), 2, "one without a row counts too");
+        pfs.forget_reported_parts(ip(3), 4662);
+        assert_eq!(pfs.known_parts().len(), 1);
     }
 
     /// The LowID-to-LowID park is a callback park too, and must not break off
