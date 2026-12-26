@@ -144,6 +144,31 @@ pub const PRESENCE_BEAT_SECS: i64 = 45;
 /// claim and the DHT window becomes what it always was: recently seen.
 pub const PRESENCE_MESH_FRESH_SECS: i64 = PRESENCE_BEAT_SECS * 3 + 15;
 
+/// How long a member who was being heard on the mesh may stay silent, while
+/// the rest of the room is still heard, before they are taken for gone.
+///
+/// [`PRESENCE_FRESH_SECS`] has to be generous because all a DHT record says is
+/// that its author was there within the last ten minutes. Somebody we were
+/// hearing every [`PRESENCE_BEAT_SECS`] is another matter: six beats missed in
+/// a room that is otherwise audible is an app that closed without a word, a
+/// crash or a pulled plug. Only in rooms small enough that every member is
+/// heard all the time; see `channel_presence::member_presence`.
+pub const PRESENCE_SILENT_SECS: i64 = PRESENCE_BEAT_SECS * 6 + 30;
+
+/// Oldest a frame may be, by its author's stamp, to count as hearing them
+/// live: one beat waiting in a neighbor's digest, and a little slack.
+///
+/// The silence that follows is counted from that stamp, so this is also how
+/// early [`PRESENCE_SILENT_SECS`] can end for somebody whose clock is behind:
+/// never before five beats have gone missing. A clock further behind than this
+/// is never held to the short window at all.
+pub const PRESENCE_LIVE_MAX_AGE_SECS: i64 = PRESENCE_BEAT_SECS + 15;
+
+/// How soon an arrival that reached nobody is announced again. At startup the
+/// first beat runs before any session is up, and waiting out a whole
+/// [`PRESENCE_BEAT_SECS`] kept a member who had just restarted offline.
+pub const PRESENCE_ARRIVAL_RETRY_SECS: i64 = 10;
+
 /// Beacons carried in one digest frame. See
 /// `a_full_presence_digest_fits_one_unfragmented_datagram`.
 pub const PRESENCE_BEACON_BATCH_MAX: usize = 10;
@@ -162,7 +187,12 @@ pub const PRESENCE_BEACON_PROVEN_BATCH_MAX: usize = PRESENCE_BEACON_BATCH_MAX - 
 /// would otherwise turn a click into a room-wide flood every time. Ingest is
 /// not gated on this — refusing to *record* a valid signed beacon would be
 /// letting the flood budget decide who looks online — only the decision to
-/// pass it on. Well above the honest path, which floods twice per visit.
+/// pass it on. Well above the honest path: an arrival is flooded twice, a
+/// [`PRESENCE_BEAT_SECS`] apart, and a leave once.
+///
+/// A sign-off is timed on a stamp of its own, so that somebody who restarts
+/// Ember inside the gap is not left offline because their closing spent it:
+/// a member costs the room at most one flood of each kind per gap.
 pub const PRESENCE_BEACON_FLOOD_MIN_SECS: i64 = 30;
 /// Hard cap on `channel_members` rows per room. Public rooms used to grow
 /// without bound from chat ingest; gossip neighbors are the XOR-closest of
@@ -1697,7 +1727,9 @@ fn xor_distance(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
 /// Derived only from the roster, so a member computes the same set for
 /// themselves that their neighbors compute for them —
 /// [`rendezvous_neighbor_targets`] relies on that to register the capability
-/// the other end will look up.
+/// the other end will look up. Callers leave out members who have signed off
+/// (`channel_presence::awake_members`), which an end that has not heard of it
+/// does not; the slot that differs is one that reached a closed app.
 pub fn gossip_neighbors(self_pub: &[u8; 32], members: &[[u8; 32]], k: usize) -> Vec<[u8; 32]> {
     if k == 0 {
         return Vec::new();
@@ -3174,6 +3206,63 @@ pub fn chat_msg_id_binds_hex(
     }
 }
 
+/// What a member says of themselves in a beacon.
+///
+/// Inside the signature, which is the whole point. A room where a peer could
+/// change this on a beacon in transit would be a room where any member can
+/// evict any other, or put their light out, silently, with a frame everyone
+/// downstream treats as authentic. Going quiet is the only *other* way to
+/// leave, and that one nobody has to be trusted about.
+///
+/// In the order that settles two beacons of the same second: the later
+/// variant stands. A member who beat and then closed Ember inside one second
+/// is gone, and one who closed it and left the room has left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BeaconState {
+    /// Here now.
+    Here,
+    /// This device has closed. Still a member of the room.
+    SignedOff,
+    /// Leaving the room.
+    Departed,
+}
+
+impl BeaconState {
+    /// The byte a beacon's signature and key proof end in.
+    ///
+    /// 0 and 1 are the departure bit every build has signed. A build from
+    /// before the sign-off never signs or checks a 2: it reads only the
+    /// departure bit of the flags, rebuilds the preimage with a 0, and drops
+    /// that one entry for its signature, keeping the rest of the frame.
+    fn signed_byte(self) -> u8 {
+        match self {
+            Self::Here => 0,
+            Self::Departed => 1,
+            Self::SignedOff => 2,
+        }
+    }
+
+    fn flags(self) -> u8 {
+        match self {
+            Self::Here => 0,
+            Self::Departed => PRESENCE_BEACON_FLAG_DEPARTED,
+            Self::SignedOff => PRESENCE_BEACON_FLAG_SIGNED_OFF,
+        }
+    }
+
+    /// The departure bit is read first, as by every earlier build, so the two
+    /// never disagree about a departure whatever else is set beside it.
+    fn from_flags(flags: u8) -> Self {
+        if flags & PRESENCE_BEACON_FLAG_DEPARTED != 0 {
+            Self::Departed
+        } else if flags & PRESENCE_BEACON_FLAG_SIGNED_OFF != 0 {
+            Self::SignedOff
+        } else {
+            Self::Here
+        }
+    }
+}
+
 /// A member's own signed assertion that they were in a room at an instant.
 ///
 /// The unit of the live presence layer, and deliberately the same shape of
@@ -3190,14 +3279,9 @@ pub struct PresenceBeacon {
     /// can be passed on byte-identically; [`PresenceBeacon::last_seen_at`] is
     /// what a roster row should be written from.
     pub timestamp: i64,
-    /// The member saying they are leaving, not somebody saying it about them.
-    ///
-    /// Inside the signature, which is the whole point. A room where a peer
-    /// could set this bit on a beacon in transit would be a room where any
-    /// member can evict any other, silently, with a frame everyone downstream
-    /// treats as authentic. Going quiet is the only *other* way to leave, and
-    /// that one nobody has to be trusted about.
-    pub departed: bool,
+    /// The member saying whether they are here, closing or leaving, not
+    /// somebody saying it about them.
+    pub state: BeaconState,
     pub signature: [u8; 64],
     /// The author's proof that they hold the content key they sealed their
     /// own beacon under. See [`PresenceBeacon::proves_key`].
@@ -3220,6 +3304,8 @@ pub const PRESENCE_BEACON_PROOF_LEN: usize = 8;
 const PRESENCE_BEACON_PROOF_DOMAIN: &[u8] = b"ember-channel-presence-key-proof-v1\0";
 /// `flags` bit 0: this is a leave rather than an announcement.
 const PRESENCE_BEACON_FLAG_DEPARTED: u8 = 0x01;
+/// `flags` bit 1: the member's device closed; they are still in the room.
+const PRESENCE_BEACON_FLAG_SIGNED_OFF: u8 = 0x02;
 
 /// What a beacon's signature covers.
 ///
@@ -3241,7 +3327,7 @@ fn presence_beacon_preimage(
     key_epoch: i64,
     member: &[u8; 32],
     timestamp: i64,
-    departed: bool,
+    state: BeaconState,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(PRESENCE_BEACON_SIG_DOMAIN.len() + 16 + 8 + 32 + 8 + 1);
     out.extend_from_slice(PRESENCE_BEACON_SIG_DOMAIN);
@@ -3249,7 +3335,7 @@ fn presence_beacon_preimage(
     out.extend_from_slice(&key_epoch.to_le_bytes());
     out.extend_from_slice(member);
     out.extend_from_slice(&timestamp.to_le_bytes());
-    out.push(u8::from(departed));
+    out.push(state.signed_byte());
     out
 }
 
@@ -3260,15 +3346,15 @@ pub fn sign_presence_beacon(
     channel_id: &[u8; 16],
     key_epoch: i64,
     timestamp: i64,
-    departed: bool,
+    state: BeaconState,
 ) -> PresenceBeacon {
     PresenceBeacon {
         member: *member,
         timestamp,
-        departed,
+        state,
         signature: crypto::sign(
             signing_key,
-            &presence_beacon_preimage(channel_id, key_epoch, member, timestamp, departed),
+            &presence_beacon_preimage(channel_id, key_epoch, member, timestamp, state),
         ),
         key_proof: None,
     }
@@ -3279,14 +3365,14 @@ fn presence_beacon_key_proof(
     channel_id: &[u8; 16],
     member: &[u8; 32],
     timestamp: i64,
-    departed: bool,
+    state: BeaconState,
 ) -> [u8; PRESENCE_BEACON_PROOF_LEN] {
     let mut input = Vec::with_capacity(PRESENCE_BEACON_PROOF_DOMAIN.len() + 16 + 32 + 8 + 1);
     input.extend_from_slice(PRESENCE_BEACON_PROOF_DOMAIN);
     input.extend_from_slice(channel_id);
     input.extend_from_slice(member);
     input.extend_from_slice(&timestamp.to_le_bytes());
-    input.push(u8::from(departed));
+    input.push(state.signed_byte());
     let full = blake3::keyed_hash(content_key, &input);
     let mut out = [0u8; PRESENCE_BEACON_PROOF_LEN];
     out.copy_from_slice(&full.as_bytes()[..PRESENCE_BEACON_PROOF_LEN]);
@@ -3302,14 +3388,14 @@ impl PresenceBeacon {
             channel_id,
             &self.member,
             self.timestamp,
-            self.departed,
+            self.state,
         ));
         self
     }
 
     /// Whether this beacon's author held `content_key` when they minted it.
     ///
-    /// Bound to the member, timestamp and departure bit, so a proof cannot be
+    /// Bound to the member, timestamp and state, so a proof cannot be
     /// lifted onto another beacon. It is not inside the signature — builds
     /// that predate it still verify beacons that carry one — which costs
     /// nothing: anyone able to mint a valid proof holds the key already, and
@@ -3321,7 +3407,7 @@ impl PresenceBeacon {
                 channel_id,
                 &self.member,
                 self.timestamp,
-                self.departed,
+                self.state,
             );
             proof
                 .iter()
@@ -3361,11 +3447,7 @@ pub fn encode_channel_presence_beacons(beacons: &[PresenceBeacon]) -> Vec<u8> {
     out.push(PRESENCE_BEACON_PLAIN_VERSION);
     out.push(count as u8);
     for beacon in beacons.iter().take(count) {
-        out.push(if beacon.departed {
-            PRESENCE_BEACON_FLAG_DEPARTED
-        } else {
-            0
-        });
+        out.push(beacon.state.flags());
         out.extend_from_slice(&beacon.member);
         out.extend_from_slice(&beacon.timestamp.to_le_bytes());
         out.extend_from_slice(&beacon.signature);
@@ -3414,7 +3496,7 @@ pub fn decode_channel_presence_beacons(
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         let at = 2 + index * PRESENCE_BEACON_ENTRY_LEN;
-        let departed = bytes[at] & PRESENCE_BEACON_FLAG_DEPARTED != 0;
+        let state = BeaconState::from_flags(bytes[at]);
         let mut member = [0u8; 32];
         member.copy_from_slice(&bytes[at + 1..at + 33]);
         let mut stamp = [0u8; 8];
@@ -3433,7 +3515,7 @@ pub fn decode_channel_presence_beacons(
         let beacon = PresenceBeacon {
             member,
             timestamp,
-            departed,
+            state,
             signature,
             key_proof,
         };
@@ -3449,7 +3531,7 @@ pub fn decode_channel_presence_beacons(
             .any(|epoch| {
                 crypto::verify(
                     &author,
-                    &presence_beacon_preimage(channel_id, epoch, &member, timestamp, departed),
+                    &presence_beacon_preimage(channel_id, epoch, &member, timestamp, state),
                     &signature,
                 )
             });
@@ -3503,7 +3585,9 @@ pub fn beacon_flood_allow(last: i64, now: i64) -> bool {
 /// Newest wins, and a same-second tie goes to the departure — matching
 /// [`super::dht::publish::keep_latest_presence_member`]. A member who beat and
 /// then left inside one second is gone, and resolving that tie the other way
-/// would let a captured announcement outlive the leave that followed it.
+/// would let a captured announcement outlive the leave that followed it. A
+/// sign-off beats an announcement of its second for the same reason, and
+/// gives way to a departure ([`BeaconState`]'s order).
 ///
 /// This is what stops a member flickering back after they go. A departure
 /// reaches the room as a flood while every peer is still holding that member's
@@ -3515,7 +3599,7 @@ pub fn beacon_flood_allow(last: i64, now: i64) -> bool {
 pub fn beacon_superseded(held: Option<&PresenceBeacon>, incoming: &PresenceBeacon) -> bool {
     match held {
         Some(prev) if prev.timestamp > incoming.timestamp => true,
-        Some(prev) => prev.timestamp == incoming.timestamp && prev.departed && !incoming.departed,
+        Some(prev) => prev.timestamp == incoming.timestamp && prev.state > incoming.state,
         None => false,
     }
 }
@@ -3533,7 +3617,7 @@ pub fn keep_latest_beacon(latest: &mut HashMap<[u8; 32], PresenceBeacon>, beacon
     let held = latest.get(&beacon.member);
     let loses_proof = held.is_some_and(|prev| {
         prev.timestamp == beacon.timestamp
-            && prev.departed == beacon.departed
+            && prev.state == beacon.state
             && prev.key_proof.is_some()
             && beacon.key_proof.is_none()
     });
@@ -9143,7 +9227,7 @@ mod tests {
         let lifted = PresenceBeacon {
             member: evicted.member,
             timestamp: evicted.timestamp,
-            departed: evicted.departed,
+            state: evicted.state,
             signature: evicted.signature,
             key_proof: honest.key_proof,
         };
@@ -9247,8 +9331,125 @@ mod tests {
 
     fn test_beacon(seed: u8, room: &[u8; 16], epoch: i64, at: i64) -> ([u8; 32], PresenceBeacon) {
         let id = ChannelIdentity::from_seed(&[seed; 32]);
-        let beacon = sign_presence_beacon(&id.signing_key, &id.pubkey, room, epoch, at, false);
+        let beacon = sign_presence_beacon(&id.signing_key, &id.pubkey, room, epoch, at, BeaconState::Here);
         (id.pubkey, beacon)
+    }
+
+    fn beacon_saying(seed: u8, room: &[u8; 16], at: i64, state: BeaconState) -> PresenceBeacon {
+        let id = ChannelIdentity::from_seed(&[seed; 32]);
+        sign_presence_beacon(&id.signing_key, &id.pubkey, room, 0, at, state)
+    }
+
+    /// The beacon decoder of 1.7.7 to 1.9.1, reduced to what it decides: only
+    /// bit 0 of the flags is read, and the preimage ends in that bit.
+    fn decode_before_the_sign_off(bytes: &[u8], room: &[u8; 16], key_epoch: i64) -> Vec<([u8; 32], bool)> {
+        assert_eq!(bytes[0], PRESENCE_BEACON_PLAIN_VERSION);
+        let count = bytes[1] as usize;
+        assert!(count <= PRESENCE_BEACON_BATCH_MAX);
+        assert!(bytes.len() >= 2 + count * PRESENCE_BEACON_ENTRY_LEN);
+        (0..count)
+            .filter_map(|index| {
+                let entry = &bytes[2 + index * PRESENCE_BEACON_ENTRY_LEN..][..PRESENCE_BEACON_ENTRY_LEN];
+                let departed = entry[0] & 0x01 != 0;
+                let member: [u8; 32] = entry[1..33].try_into().unwrap();
+                let signature: [u8; 64] = entry[41..].try_into().unwrap();
+                let mut preimage = b"ember-channel-presence-beacon-v1\0".to_vec();
+                preimage.extend_from_slice(room);
+                preimage.extend_from_slice(&key_epoch.to_le_bytes());
+                preimage.extend_from_slice(&member);
+                preimage.extend_from_slice(&entry[33..41]);
+                preimage.push(u8::from(departed));
+                let author = crypto::verifying_key_from_bytes(&member)?;
+                crypto::verify(&author, &preimage, &signature).then_some((member, departed))
+            })
+            .collect()
+    }
+
+    /// Interop with 1.7.7 to 1.9.1: a sign-off is one entry they cannot
+    /// verify, and nothing more. What rides beside it still reaches them, and
+    /// what they send still reads here.
+    #[test]
+    fn an_older_build_drops_only_the_sign_off_from_a_digest() {
+        let room = [0x11u8; 16];
+        let now = 1_700_000_000;
+        let key = content_key(&[0x02u8; 32]);
+        let here = beacon_saying(1, &room, now, BeaconState::Here).with_key_proof(&room, &key);
+        let closed = beacon_saying(2, &room, now, BeaconState::SignedOff).with_key_proof(&room, &key);
+        let left = beacon_saying(3, &room, now, BeaconState::Departed).with_key_proof(&room, &key);
+        let frame = encode_channel_presence_beacons(&[here, closed, left]);
+
+        assert_eq!(
+            decode_before_the_sign_off(&frame, &room, 0),
+            vec![(here.member, false), (left.member, true)]
+        );
+        assert_eq!(
+            decode_channel_presence_beacons(&frame, &room, 0, now).expect("a beacon frame"),
+            vec![here, closed, left]
+        );
+        assert!(closed.proves_key(&room, &key), "the proof covers the state it was made for");
+
+        // The bytes of the two states every build knows have not moved.
+        let known = encode_channel_presence_beacons(&[here, left]);
+        assert_eq!(known[2], 0);
+        assert_eq!(known[2 + PRESENCE_BEACON_ENTRY_LEN], 1);
+        assert_eq!(frame[2 + PRESENCE_BEACON_ENTRY_LEN], 2);
+    }
+
+    /// No relay can turn one state into another, whichever way it goes and
+    /// whichever bits it sets.
+    #[test]
+    fn nobody_can_change_what_a_beacon_says() {
+        use BeaconState::{Departed, Here, SignedOff};
+        let room = [0x11u8; 16];
+        let now = 1_700_000_000;
+        for said in [Here, SignedOff, Departed] {
+            let beacon = beacon_saying(1, &room, now, said);
+            for flags in 0u8..=7 {
+                let mut frame = encode_channel_presence_beacons(&[beacon]);
+                frame[2] = flags;
+                let got = decode_channel_presence_beacons(&frame, &room, 0, now).expect("a beacon frame");
+                assert!(
+                    got.iter().all(|read| read.state == said),
+                    "{said:?} read as another state under flags {flags}"
+                );
+            }
+            for claimed in [Here, SignedOff, Departed] {
+                let frame = encode_channel_presence_beacons(&[PresenceBeacon { state: claimed, ..beacon }]);
+                let got = decode_channel_presence_beacons(&frame, &room, 0, now).expect("a beacon frame");
+                assert_eq!(got.len(), usize::from(claimed == said), "{said:?} claimed as {claimed:?}");
+            }
+        }
+    }
+
+    /// Older builds go on passing round the last ordinary beacon of a member
+    /// who has closed Ember, and it must not bring them back.
+    #[test]
+    fn a_sign_off_outranks_everything_up_to_its_own_second() {
+        use BeaconState::{Departed, Here, SignedOff};
+        let room = [0x11u8; 16];
+        let now = 1_700_000_000;
+        let closed = beacon_saying(1, &room, now, SignedOff);
+        let last_beat = beacon_saying(1, &room, now - 10, Here);
+        let same_second = beacon_saying(1, &room, now, Here);
+        let back = beacon_saying(1, &room, now + 1, Here);
+        let left = beacon_saying(1, &room, now, Departed);
+
+        assert!(!beacon_superseded(Some(&last_beat), &closed));
+        assert!(!beacon_superseded(Some(&same_second), &closed));
+        assert!(beacon_superseded(Some(&closed), &last_beat));
+        assert!(beacon_superseded(Some(&closed), &same_second));
+        assert!(!beacon_superseded(Some(&closed), &back), "a newer beacon brings them back");
+        assert!(beacon_superseded(Some(&back), &closed), "and a late copy of the sign-off does not undo it");
+        assert!(!beacon_superseded(Some(&closed), &left), "leaving in the same second is leaving");
+        assert!(beacon_superseded(Some(&left), &closed));
+
+        for order in [[same_second, closed], [closed, same_second]] {
+            let mut latest = HashMap::new();
+            for beacon in order {
+                keep_latest_beacon(&mut latest, beacon);
+            }
+            assert_eq!(latest.get(&closed.member), Some(&closed), "arrival order must not decide");
+        }
     }
 
     /// The whole point of the layer: presence a peer relays is still the
@@ -9287,10 +9488,10 @@ mod tests {
         let room = [0x11u8; 16];
         let now = 1_700_000_000;
         let id = ChannelIdentity::from_seed(&[1; 32]);
-        let here = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, false);
+        let here = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, BeaconState::Here);
 
         let tampered = PresenceBeacon {
-            departed: true,
+            state: BeaconState::Departed,
             ..here
         };
         let frame = encode_channel_presence_beacons(&[tampered]);
@@ -9302,11 +9503,11 @@ mod tests {
         );
 
         // The member's own leave, by contrast, verifies and says so.
-        let leaving = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, true);
+        let leaving = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, BeaconState::Departed);
         let frame = encode_channel_presence_beacons(&[leaving]);
         let got = decode_channel_presence_beacons(&frame, &room, 0, now).expect("a beacon frame");
         assert_eq!(got, vec![leaving]);
-        assert!(got[0].departed);
+        assert_eq!(got[0].state, BeaconState::Departed);
     }
 
     /// A leave and an announcement dated the same second: the leave stands.
@@ -9315,8 +9516,8 @@ mod tests {
         let room = [0x11u8; 16];
         let now = 1_700_000_000;
         let id = ChannelIdentity::from_seed(&[1; 32]);
-        let here = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, false);
-        let gone = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, true);
+        let here = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, BeaconState::Here);
+        let gone = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, BeaconState::Departed);
 
         for order in [[here, gone], [gone, here]] {
             let mut latest = HashMap::new();
@@ -9324,7 +9525,7 @@ mod tests {
                 keep_latest_beacon(&mut latest, beacon);
             }
             assert!(
-                latest.get(&id.pubkey).is_some_and(|b| b.departed),
+                latest.get(&id.pubkey).is_some_and(|b| b.state == BeaconState::Departed),
                 "arrival order must not decide whether a member is still here"
             );
         }
@@ -9405,7 +9606,7 @@ mod tests {
         let junk = PresenceBeacon {
             member: [0xAAu8; 32],
             timestamp: now,
-            departed: false,
+            state: BeaconState::Here,
             signature: [0xBBu8; 64],
             key_proof: None,
         };
@@ -9458,8 +9659,8 @@ mod tests {
         let room = [0x11u8; 16];
         let now = 1_700_000_000;
         let id = ChannelIdentity::from_seed(&[1; 32]);
-        let beat = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now - 10, false);
-        let gone = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, true);
+        let beat = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now - 10, BeaconState::Here);
+        let gone = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now, BeaconState::Departed);
 
         assert!(
             !beacon_superseded(Some(&beat), &gone),
@@ -9471,7 +9672,7 @@ mod tests {
         );
 
         // And the member coming back is not blocked by their own tombstone.
-        let back = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now + 5, false);
+        let back = sign_presence_beacon(&id.signing_key, &id.pubkey, &room, 0, now + 5, BeaconState::Here);
         assert!(!beacon_superseded(Some(&gone), &back));
     }
 
@@ -9556,6 +9757,19 @@ mod tests {
             assert!(
                 PRESENCE_MESH_FRESH_SECS > PRESENCE_BEAT_SECS * 2,
                 "a member must survive a missed beat without blinking offline"
+            );
+            assert!(
+                PRESENCE_SILENT_SECS >= PRESENCE_BEAT_SECS * 6,
+                "a lossy mesh drops a beat or two; six in a row is silence"
+            );
+            assert!(PRESENCE_MESH_FRESH_SECS < PRESENCE_SILENT_SECS && PRESENCE_SILENT_SECS < PRESENCE_FRESH_SECS);
+            assert!(
+                PRESENCE_SILENT_SECS - PRESENCE_LIVE_MAX_AGE_SECS > PRESENCE_BEAT_SECS * 5,
+                "a clock that is behind must not cost a member more than one of the six beats"
+            );
+            assert!(
+                PRESENCE_BEAT_SECS > PRESENCE_BEACON_FLOOD_MIN_SECS,
+                "the second flood of an arrival has to clear the limit the first one set"
             );
             assert!(
                 PRESENCE_FETCH_FOCUSED_SECS < PRESENCE_FETCH_SECS,

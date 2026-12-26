@@ -149,6 +149,16 @@
     type GatheredChannelInfo,
     type GatheredChannelBatch,
   } from '$lib/api/channels';
+  import {
+    foldPresence,
+    presenceOf as memberPresence,
+    presentCount,
+    ROOM_NOT_HEARD,
+    roomHeardOf,
+    type Presence,
+    type PresenceDeltaRow,
+    type RoomHeard,
+  } from '$lib/channelPresence';
   import { addFriend } from '$lib/api/friends';
   import { friendsList, friendRequests, refreshFriendsList } from '$lib/stores/friends';
   import { clearDraft } from '$lib/stores/chatTabs';
@@ -1483,8 +1493,13 @@
   let presenceConfig = $state<ChannelPresenceConfig>({
     mesh_fresh_secs: 150,
     dht_fresh_secs: 20 * 60,
+    silent_secs: 300,
     beat_secs: 45,
   });
+
+  /** How long the room on screen has been heard without a break; what a
+   *  member's silence is measured against. Goes with `members`. */
+  let roomHeard = $state<RoomHeard>(ROOM_NOT_HEARD);
 
   /** Ticks the clock the presence check reads. Freshness is measured against
    *  wall-clock, which no amount of roster reactivity refreshes on its own, so
@@ -1492,68 +1507,30 @@
    *  fetched — potentially long past the window. */
   let presenceNow = $state(Math.floor(Date.now() / 1000));
 
-  type Presence = 'online' | 'away' | 'offline';
-
-  /**
-   * Which of three states to draw a member in.
-   *
-   * `online` is mesh-confirmed: they announced themselves on the live mesh, or
-   * we verified a frame they signed, within a few beats. `away` is the DHT
-   * backstop — seen this quarter hour, which is the strongest claim a
-   * ten-minute republish read by a lossy walk can support.
-   *
-   * Collapsing the two, which is what this did when the DHT was the only
-   * signal, is what made the roster wrong in both directions at once: a member
-   * sitting quietly in the room had no dot, because their record had not been
-   * re-walked, and a member who had left kept a green one for twenty minutes,
-   * because nothing said otherwise until their record aged out.
-   */
+  /** Which of three states to draw a member of the room on screen in; the
+   *  rule is in `$lib/channelPresence`. */
   function presenceOf(mem: ChannelMemberInfo, nowSecs: number): Presence {
-    if (mem.is_self) return 'online';
-    if (mem.last_seen <= 0) return 'offline';
-    const age = nowSecs - mem.last_seen;
-    if (age <= presenceConfig.mesh_fresh_secs) return 'online';
-    if (age <= presenceConfig.dht_fresh_secs) return 'away';
-    return 'offline';
+    return memberPresence(mem, roomHeard, presenceConfig, nowSecs);
   }
 
-  /** How many of a roster are actually in the room.
-   *
-   *  Matches what `list_channels` counts on the backend — not banned, and seen
-   *  inside the DHT window — so the sidebar does not jump when a room is opened
-   *  and then snap back on the next refresh. The whole roster is the wrong
-   *  number to show: it includes everyone who has ever been counted present,
-   *  which in a public room is every visitor it has had. */
-  function presentCount(mems: ChannelMemberInfo[], nowSecs: number): number {
-    return mems.filter((mem) => !mem.banned && presenceOf(mem, nowSecs) !== 'offline').length;
-  }
-
-  /** Fold rows whose `last_seen` moved into the roster in place.
+  /** Fold rows whose presence moved into the roster in place.
    *
    *  A delta, so a room where somebody is talking does not re-read the whole
-   *  member list to learn that one number changed. Only ever forward: a late
-   *  batch must not walk a row back to an older stamp than it already holds.
-   *
-   *  Clamped to wall-clock because not every caller's stamp is already bounded.
-   *  The backend clamps what it emits, but a live chat line carries the gossip
-   *  envelope's own timestamp, which a member may legitimately set up to
-   *  `CHANNEL_GOSSIP_MAX_FUTURE_SKEW_SECS` ahead — and a future stamp keeps the
-   *  presence dot lit until wall-clock catches up *plus* the freshness
-   *  window. */
-  function applyPresenceDelta(rows: { member_pubkey: string; last_seen: number }[]) {
+   *  member list to learn that a few numbers changed. */
+  function applyPresenceDelta(rows: PresenceDeltaRow[]) {
     if (rows.length === 0) return;
     const wall = Math.floor(Date.now() / 1000);
-    const byKey = new Map(rows.map((row) => [row.member_pubkey.toLowerCase(), row.last_seen]));
+    const byKey = new Map(rows.map((row) => [row.member_pubkey.toLowerCase(), row]));
     let changed = false;
-    members = members.map((mem) => {
-      const at = byKey.get(mem.member_pubkey.toLowerCase());
-      if (at === undefined) return mem;
-      const heard = Math.min(at, wall);
-      if (heard <= mem.last_seen) return mem;
-      changed = true;
-      return { ...mem, last_seen: heard };
+    const next = members.map((mem) => {
+      const row = byKey.get(mem.member_pubkey.toLowerCase());
+      const moved = row ? foldPresence(mem, row, wall) : mem;
+      if (moved !== mem) changed = true;
+      return moved;
     });
-    if (changed) presenceNow = wall;
+    if (!changed) return;
+    members = next;
+    presenceNow = wall;
   }
 
   /** Advance one roster row's last_seen from a live chat line.
@@ -1756,10 +1733,13 @@
       .catch((e) => console.error('Failed to register channel-members listener:', e));
     // The roster changing shape costs a full re-read; a member being heard from
     // does not, and happens far more often. Only the open room is applied —
-    // rows for a room that is not on screen are re-read when it is opened.
+    // rows for a room that is not on screen are re-read when it is opened, and
+    // its count when somebody there signs off or comes back.
     let unlistenPresence: UnlistenFn | undefined;
     listen<ChannelPresenceDelta>('ember:channel-presence', (event) => {
+      if (event.payload.standing_changed) scheduleListRefresh();
       if (event.payload.channel_id !== selectedId) return;
+      if (event.payload.room_heard_at !== undefined) roomHeard = roomHeardOf([event.payload]);
       applyPresenceDelta(event.payload.members ?? []);
     })
       .then((fn) => {
@@ -2053,6 +2033,7 @@
           if (mems.length !== members.length) memberCountBump++;
         }
         settleMembersFor(id);
+        roomHeard = roomHeardOf(mems);
         members = mems;
         membersFor = id;
         membersLoading = false;
@@ -2061,7 +2042,10 @@
       // Written even when empty: gating on a non-empty roster meant a room
       // that had emptied kept whatever count it last reported. Not generation
       // gated — it names the room it counted, so a late reply is still true.
-      setChannelMemberCount(id, presentCount(mems, Math.floor(Date.now() / 1000)));
+      setChannelMemberCount(
+        id,
+        presentCount(mems, roomHeardOf(mems), presenceConfig, Math.floor(Date.now() / 1000)),
+      );
     } catch (e) {
       if (gen === membersGen && id === selectedId) {
         membersLoading = false;
@@ -2076,7 +2060,7 @@
    *  answer, which must not look like an empty room. */
   function directoryMemberCount(ch: ChannelInfo): number | null {
     if (ch.in_room && ch.channel_id === selectedId && members.length > 0) {
-      return presentCount(members, presenceNow);
+      return presentCount(members, roomHeard, presenceConfig, presenceNow);
     }
     if (!ch.in_room) {
       const gathered = discoveredById.get(ch.channel_id);

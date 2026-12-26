@@ -566,9 +566,11 @@ pub(super) async fn fanout_channel_gossip_retry(
         }
         return;
     }
+    // Not to members who have closed Ember, unless there is nobody else.
+    let awake = channel_presence::awake_members(&gossip.channel_id, &members, &state.local_ed25519_pubkey);
     let neighbors = ember::channel::gossip_neighbors(
         &state.local_ed25519_pubkey,
-        &members,
+        &awake,
         ember::channel::CHANNEL_NEIGHBOR_COUNT,
     );
     let mut direct = Vec::new();
@@ -589,7 +591,7 @@ pub(super) async fn fanout_channel_gossip_retry(
         missing.push(*pk);
     }
     if direct.len() + missing.len() < ember::channel::CHANNEL_NEIGHBOR_COUNT {
-        for pk in &members {
+        for pk in &awake {
             if direct.len() + missing.len() >= ember::channel::CHANNEL_NEIGHBOR_COUNT {
                 break;
             }
@@ -1120,6 +1122,9 @@ pub(super) async fn handle_inbound_channel_gossip(
             gossip.channel_id,
             &sender,
             chrono::Utc::now().timestamp(),
+            // The pairwise authenticator covers no time, so a frame moved into
+            // a new envelope must not undo a sign-off.
+            0,
         );
         if answer_finished_xfer(socket, state, db, xfer_id, sender).await {
             return;
@@ -1305,6 +1310,7 @@ pub(super) async fn handle_inbound_channel_gossip(
             gossip.channel_id,
             &sender_pk,
             chrono::Utc::now().timestamp(),
+            gossip.timestamp,
         );
         // Nothing we could send back would help: a reply is sealed under our
         // current key, which a member still on a retired one cannot open, and
@@ -1374,6 +1380,7 @@ pub(super) async fn handle_inbound_channel_gossip(
             gossip.channel_id,
             &sender_pk,
             chrono::Utc::now().timestamp(),
+            gossip.timestamp,
         );
         // Same author budget as chat: a moderator spraying ban/unban actions
         // rewrites every peer's member list as fast as they can send. A stale
@@ -2045,6 +2052,9 @@ async fn handle_inbound_channel_chat(
         } => {
             note_channel_sync_ingest(state, gossip.channel_id, gossip.ttl);
             if let Some(member) = member {
+                if member.is_some_and(|write| write != ChannelMemberWrite::Refused) {
+                    note_channel_member_heard(state, gossip.channel_id, &sender_pk, now, gossip.timestamp);
+                }
                 match member {
                     Some(ChannelMemberWrite::Inserted) => {
                         state.rendezvous_last_register = None;
@@ -2080,6 +2090,7 @@ async fn handle_inbound_channel_chat(
                     gossip.channel_id,
                     &sender_pk,
                     now.min(chrono::Utc::now().timestamp()),
+                    gossip.timestamp,
                 );
             }
             let reply_to_me =
@@ -2392,7 +2403,7 @@ async fn apply_room_friend_request(
             .filter(|m| !m.banned && m.last_seen > 0);
         match seen_here {
             Some(member) => {
-                note_channel_member_alive(state, channel_id, &sender_pk, now);
+                note_channel_member_alive(state, channel_id, &sender_pk, now, gossip.timestamp);
                 process_room_friend_request(
                     db,
                     app_handle,
@@ -3861,6 +3872,7 @@ async fn handle_inbound_channel_ext(
         gossip.channel_id,
         &ext.sender,
         chrono::Utc::now().timestamp(),
+        gossip.timestamp,
     );
     if ext.displayable()
         && !ember::channel::ext_kind_understood(ext.kind)
@@ -4457,7 +4469,7 @@ pub(super) async fn maybe_sync_channel_history(
         // instead of asking the same local cluster the flood already covered.
         let neighbors = ember::channel::gossip_neighbors(
             &our_pk,
-            &members,
+            &channel_presence::awake_members(&channel_id, &members, &our_pk),
             ember::channel::CHANNEL_NEIGHBOR_COUNT,
         );
         let due: Vec<[u8; 32]> = neighbors

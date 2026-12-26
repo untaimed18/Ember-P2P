@@ -170,7 +170,7 @@ rather than a longer old one.
 | 19 | `CHAT_EDIT_PLAIN_VERSION` | read only | Revision of a line, signed by its author; sent beside kind 65 from 1.7.5 to 1.7.8, read from older builds since |
 | 20 | `REACTION_PLAIN_VERSION` | in use | Batch of reactions |
 | 21 | `XFER_BLOCK_DATA_SEALED_VERSION` | in use | Block encrypted to the recipient alone |
-| 22 | `PRESENCE_BEACON_PLAIN_VERSION` | in use | Batch of signed presence beacons |
+| 22 | `PRESENCE_BEACON_PLAIN_VERSION` | in use | Batch of signed [presence beacons](#presence-beacons-22) |
 | 23 | `TYPING_PLAIN_VERSION` | in use | Typing indicator; one hop (`CHANNEL_TYPING_TTL` = 1), never stored or re-served |
 | 24 | — | retired | Stream frame with ports and address under the room key only; never shipped |
 | 25 | `XFER_STREAM_SEALED_VERSION` | in use | Transfer QUIC port, encrypted to the other end |
@@ -207,6 +207,64 @@ Retired numbers have no constant left in the code; the table is built from
 the comments beside the live constants and from the test that the retired
 attachment numbers are not read as transfers
 (`xfer_frames_do_not_decode_as_each_other`).
+
+### Presence beacons (22)
+
+`encode_channel_presence_beacons` / `decode_channel_presence_beacons`:
+`version(1) = 22 || count(1)`, then `count` entries of
+`PRESENCE_BEACON_ENTRY_LEN` (105) bytes, then, where any entry has one, a
+trailer of `count` key proofs of `PRESENCE_BEACON_PROOF_LEN` (8) bytes, zero
+for an entry without. At most `PRESENCE_BEACON_BATCH_MAX` (10) entries, 9 with
+proofs.
+
+| Offset | Len | Field | Notes |
+| --- | --- | --- | --- |
+| 0 | 1 | `flags` | bit 0 (`0x01`) departed; bit 1 (`0x02`) signed off, from 1.9.2 |
+| 1..33 | 32 | `member` | the member's Ed25519 key |
+| 33..41 | 8 | `timestamp` | `i64`, Unix seconds, by the member's clock |
+| 41..105 | 64 | `signature` | the member's |
+
+The signature covers `"ember-channel-presence-beacon-v1\0" || channel_id ||
+key_epoch(8) || member || timestamp || state(1)`
+(`presence_beacon_preimage`), and the proof is `BLAKE3_keyed(content_key,
+"ember-channel-presence-key-proof-v1\0" || channel_id || member || timestamp
+|| state(1))[..8]`. `state` is 0 for an ordinary beacon, 1 for a departure and
+2 for a sign-off (`BeaconState`), so nobody passing a beacon on can turn one
+into another. An entry that does not verify is dropped alone.
+
+**Signed off (from 1.9.2)** means that this device closed; its member is still
+in the room. A closing Ember sends one per room, alone in a frame with a full
+`ttl`, over the sessions it has open. A reader that holds the member on its
+roster shows them offline at once and keeps the row, passes the beacon on
+under a flood limit of its own (`PRESENCE_BEACON_FLOOD_MIN_SECS`) and carries
+it in its digests; one that does not hold them drops it. A sign-off older than
+`PRESENCE_FRESH_SECS` (20 minutes), or than the newest thing known of the
+member, is an old one played again, and is dropped and not passed on. A device
+that receives one under its own key, from another device of the same identity,
+does not pass it on either and announces itself again. Between two beacons
+the newer stands, and in one second a departure stands over a sign-off and a
+sign-off over an ordinary beacon (`beacon_superseded`). Anything the member
+signed later, a beacon, a chat line or a DHT presence record, ends it; nothing
+of the same second or earlier does. On starting, as on joining, the first two
+beacons that reach anybody go out alone with a full `ttl` as well, 45 seconds
+apart so that the second clears the flood limit, and a DHT presence record is
+due at once.
+
+**Silence.** Nothing is sent for a member who stops without signing off, so
+each reader judges it alone (`channel_presence::member_presence`). A digest
+holds its sender and the eight members it heard last, for one hop, so only
+with up to nine others there is everybody heard all the time: then a member
+heard live and silent for `PRESENCE_SILENT_SECS` (5 minutes) is offline. In a
+larger room, and wherever the silence may be the reader's own, they are
+offline `PRESENCE_FRESH_SECS` after they were last seen by any means. With one
+other member there, traffic from any Ember peer shows that the reader itself
+is online.
+
+**Builds before 1.9.2** read bit 0 of `flags` only and rebuild the preimage
+with a 0, so a sign-off fails its signature there and is dropped, with the
+rest of its frame read as usual; the member is shown until their last beacon
+ages out, as before. A flag bit given a meaning later has to change `state` in
+the same way.
 
 ## Extension frames
 
@@ -2212,6 +2270,9 @@ reads (see kind 2 above).
 
 - The plaintext frame numbers above, in use and retired. Nothing is reused;
   30–63 stay unassigned; new kinds of frame are extension frames.
+- The [presence beacon](#presence-beacons-22) entry and its two preimages.
+  1.9.2 gave flag bit 1 and `state` 2 a meaning, which builds before it drop
+  as an entry that does not verify.
 - The extension-frame layout, its signature preimage and `EXT_FLAG_DISPLAY`,
   and the rule that unknown kinds are relayed under chat's rules and counted
   when displayable.

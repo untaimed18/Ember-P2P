@@ -13,7 +13,7 @@ mod rendezvous_room_selection_tests {
     use crate::network::ember;
     use crate::storage::database::StoredChannel;
 
-    fn room(tag: u8, in_room: bool) -> StoredChannel {
+    pub(super) fn room(tag: u8, in_room: bool) -> StoredChannel {
         StoredChannel {
             channel_id: hex::encode([tag; 16]),
             pubkey: String::new(),
@@ -2234,6 +2234,161 @@ mod beacon_flood_cap_tests {
 }
 
 #[cfg(test)]
+mod presence_beat_tests {
+    use super::rendezvous_room_selection_tests::room;
+    use super::{beat_stamp_due_at, rooms_due_a_beat};
+    use crate::network::ember::channel::{schedule_due, PRESENCE_ARRIVAL_RETRY_SECS, PRESENCE_BEAT_SECS};
+    use crate::storage::database::StoredChannel;
+    use std::collections::HashMap;
+
+    const NOW: i64 = 1_700_000_000;
+
+    /// One beat a tick over more rooms than a beat has seconds: every room
+    /// still gets its turn, and none waits longer than it takes to go round.
+    #[test]
+    fn every_room_gets_its_turn_however_many_there_are() {
+        let rooms: Vec<StoredChannel> = (0..80).map(|n| room(n, true)).collect();
+        let mut beat_at = HashMap::new();
+        let mut longest = 0;
+        for now in NOW..NOW + 400 {
+            if let Some((channel_id, _)) = rooms_due_a_beat(&rooms, &beat_at, now).first() {
+                if let Some(last) = beat_at.insert(*channel_id, now) {
+                    longest = longest.max(now - last);
+                }
+            }
+        }
+        assert_eq!(beat_at.len(), rooms.len());
+        assert_eq!(longest, rooms.len() as i64);
+    }
+
+    #[test]
+    fn only_rooms_we_are_in_and_due_beat_and_the_longest_waiting_first() {
+        let rooms = [room(1, true), room(2, false), room(3, true), room(4, true), room(5, true)];
+        let beat_at = HashMap::from([
+            ([1; 16], NOW - PRESENCE_BEAT_SECS),
+            ([3; 16], NOW - PRESENCE_BEAT_SECS + 1),
+            ([4; 16], NOW - PRESENCE_BEAT_SECS * 2),
+            // Written by a clock that has since been put back.
+            ([5; 16], NOW + 500),
+        ]);
+        let due: Vec<[u8; 16]> = rooms_due_a_beat(&rooms, &beat_at, NOW).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(due, vec![[5; 16], [4; 16], [1; 16]]);
+    }
+
+    /// An arrival nobody heard is tried again well before the next beat.
+    #[test]
+    fn a_beat_can_be_made_due_at_a_moment() {
+        let stamp = beat_stamp_due_at(NOW + PRESENCE_ARRIVAL_RETRY_SECS);
+        assert!(!schedule_due(stamp, NOW + PRESENCE_ARRIVAL_RETRY_SECS - 1, PRESENCE_BEAT_SECS));
+        assert!(schedule_due(stamp, NOW + PRESENCE_ARRIVAL_RETRY_SECS, PRESENCE_BEAT_SECS));
+    }
+}
+
+#[cfg(test)]
+mod sign_off_tests {
+    use super::{
+        sign_off_order, sign_off_rooms, Database, SIGN_OFFS_MAX, SIGN_OFFS_PER_PEER, SIGN_OFFS_PER_SLICE,
+        SIGN_OFF_SLICE_GAP,
+    };
+    use crate::network::channel_presence;
+    use crate::network::ember::channel::{ChannelIdentity, CHANNEL_NEIGHBOR_COUNT};
+    use std::collections::{HashMap, HashSet};
+
+    fn peer(n: usize) -> [u8; 32] {
+        let mut pk = [0u8; 32];
+        pk[..8].copy_from_slice(&(n as u64 + 1).to_le_bytes());
+        pk
+    }
+
+    /// However many rooms, closing takes no more frames than fit its second,
+    /// and no peer more than their limits admit.
+    #[test]
+    fn signing_off_is_bounded_whatever_the_number_of_rooms() {
+        // The worst for one peer: the same eight share every room.
+        let shared: Vec<Vec<[u8; 32]>> = (0..500)
+            .map(|_| (0..CHANNEL_NEIGHBOR_COUNT).map(peer).collect())
+            .collect();
+        // And the worst in all: nobody shared.
+        let apart: Vec<Vec<[u8; 32]>> = (0..500)
+            .map(|room| (0..CHANNEL_NEIGHBOR_COUNT).map(|n| peer(room * 100 + n)).collect())
+            .collect();
+        for rooms in [&shared, &apart] {
+            let order = sign_off_order(rooms);
+            assert!(order.len() <= SIGN_OFFS_MAX);
+            let mut told: HashMap<[u8; 32], usize> = HashMap::new();
+            for (_, peer) in &order {
+                *told.entry(*peer).or_default() += 1;
+            }
+            assert!(told.values().all(|count| *count <= SIGN_OFFS_PER_PEER));
+        }
+        let gaps = SIGN_OFFS_MAX.div_ceil(SIGN_OFFS_PER_SLICE) - 1;
+        assert!(SIGN_OFF_SLICE_GAP * gaps as u32 <= std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn every_room_is_told_once_before_any_is_told_twice() {
+        let rooms: Vec<Vec<[u8; 32]>> = (0..12)
+            .map(|room| (0..3).map(|n| peer(room * 10 + n)).collect())
+            .collect();
+        let order = sign_off_order(&rooms);
+        let first: HashSet<usize> = order.iter().take(rooms.len()).map(|(room, _)| *room).collect();
+        assert_eq!(first.len(), rooms.len());
+        assert_eq!(order.len(), 36, "and with room for it, everyone is told");
+        assert!(sign_off_order(&[Vec::new()]).is_empty(), "nobody reachable, nothing sent");
+    }
+
+    /// Only rooms we are in, the open one first, and nobody who has closed
+    /// Ember themselves while others are there.
+    #[test]
+    fn a_closing_device_signs_off_from_the_rooms_it_is_in() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-sign-off-rooms-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::open_at(&path).expect("open db");
+        let now = chrono::Utc::now().timestamp();
+        let us = ChannelIdentity::generate().pubkey;
+        let ann = ChannelIdentity::generate().pubkey;
+        let ben = ChannelIdentity::generate().pubkey;
+        let add = |members: &[[u8; 32]]| {
+            let room = ChannelIdentity::generate();
+            let id_hex = hex::encode(room.channel_id);
+            db.insert_channel(&id_hex, &hex::encode(room.pubkey), "Lobby", "public", false, None, None)
+                .expect("insert channel");
+            db.set_channel_in_room(&id_hex, true).expect("enter");
+            for member in members {
+                db.upsert_channel_member(&id_hex, &hex::encode(member), "", now, None)
+                    .expect("add member");
+            }
+            room.channel_id
+        };
+        let first = add(&[us, ann, ben]);
+        let open = add(&[us, ann]);
+        let left = add(&[us, ann]);
+        db.set_channel_in_room(&hex::encode(left), false).expect("leave");
+        add(&[us]);
+        assert_eq!(
+            channel_presence::marks().lock().sign_off(first, &ann, now, now, now),
+            channel_presence::SignOff::Applied
+        );
+
+        let rooms = sign_off_rooms(&db, &us, Some(open));
+        let told: Vec<([u8; 16], Vec<[u8; 32]>)> =
+            rooms.iter().map(|room| (room.channel_id, room.peers.clone())).collect();
+        assert_eq!(told, vec![(open, vec![ann]), (first, vec![ben])]);
+
+        channel_presence::marks().lock().forget_room(&first);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
 mod channel_view_cache_tests {
     use super::{
         make_room_in_channel_view_cache, CachedChannelView, CHANNEL_VIEW_CACHE_MAX,
@@ -2845,6 +3000,11 @@ impl ChannelRosterSnapshot {
         self.index.get(member).map(|&i| self.rows[i].banned)
     }
 
+    /// When the table last had `member` as seen, 0 for no row.
+    fn last_seen(&self, member: &[u8; 32]) -> i64 {
+        self.index.get(member).map_or(0, |&i| self.rows[i].last_seen)
+    }
+
     pub(super) fn is_moderator(&self, member: &[u8; 32]) -> bool {
         self.index
             .get(member)
@@ -3158,6 +3318,14 @@ pub(super) fn channel_member_pubkeys(
     db: &Database,
     channel_id_hex: &str,
 ) -> Vec<[u8; 32]> {
+    fresh_channel_members(db, channel_id_hex)
+        .into_iter()
+        .map(|(member, _)| member)
+        .collect()
+}
+
+/// [`channel_member_pubkeys`], each with when they were last seen.
+fn fresh_channel_members(db: &Database, channel_id_hex: &str) -> Vec<([u8; 32], i64)> {
     let Ok(rows) = db.list_channel_members(channel_id_hex) else {
         return Vec::new();
     };
@@ -3172,7 +3340,7 @@ pub(super) fn channel_member_pubkeys(
                 return None;
             }
             let bytes = hex::decode(row.member_pubkey).ok()?;
-            <[u8; 32]>::try_from(bytes).ok()
+            Some((<[u8; 32]>::try_from(bytes).ok()?, row.last_seen))
         })
         .collect()
 }
@@ -3228,11 +3396,16 @@ pub(super) fn mark_channel_presence_dirty(
 /// Only the newest timestamp per member survives, which is all the row can
 /// hold anyway: the `UPDATE` moves `last_seen` forward or does nothing, so
 /// collapsing a second's worth of datagrams into one write loses nothing.
+///
+/// `signed_at` is the author's own stamp on the frame, 0 when what proves the
+/// author does not cover one. A frame from before the member closed Ember says
+/// nothing about now, however late it arrives, and is not counted at all.
 pub(super) fn note_channel_member_alive(
     state: &mut NetworkState,
     channel_id: [u8; 16],
     member: &[u8; 32],
     at: i64,
+    signed_at: i64,
 ) {
     if *member == state.local_ed25519_pubkey {
         return;
@@ -3240,6 +3413,35 @@ pub(super) fn note_channel_member_alive(
     if at <= 0 {
         return;
     }
+    if may_be_on_held_roster(state, channel_id, member)
+        && !note_channel_member_heard(state, channel_id, member, at, signed_at)
+    {
+        return;
+    }
+    buffer_channel_member_touch(state, channel_id, member, at);
+}
+
+/// Whether the room's roster, as this loop holds it, lists `member`; true
+/// when it holds none.
+///
+/// Anyone may talk in a public room under a key made for the purpose, and
+/// presence marks and deltas are for the roster only. Only the copy at hand is
+/// asked, since reading the table costs a query on a packet path: one a little
+/// out of date costs a new member their first beat.
+fn may_be_on_held_roster(state: &NetworkState, channel_id: [u8; 16], member: &[u8; 32]) -> bool {
+    state
+        .channel_view_cache
+        .get(&channel_id)
+        .and_then(|view| view.roster.as_ref())
+        .is_none_or(|roster| roster.status(member).is_some())
+}
+
+fn buffer_channel_member_touch(
+    state: &mut NetworkState,
+    channel_id: [u8; 16],
+    member: &[u8; 32],
+    at: i64,
+) {
     // Bounded like the roster it mirrors. Every caller has already
     // authenticated the author against a room we are in, so the key space is
     // rooms x members, but a cap keeps a burst from deciding how large this
@@ -3258,19 +3460,88 @@ pub(super) fn note_channel_member_alive(
     *slot = (*slot).max(at);
 }
 
-/// Write the buffered `last_seen` touches as one transaction, and queue a
-/// presence delta for each row that actually moved.
-///
-/// Runs immediately before [`emit_channel_presence_deltas`], so a member whose
-/// row moved on this flush is reported on this tick rather than the next.
-/// Presence therefore resolves at [`CHANNEL_MEMBER_TOUCH_FLUSH_INTERVAL`]
-/// granularity, not the caller's 1 Hz — which is the point, and is well inside
-/// what a "last seen" column conveys.
-pub(super) fn flush_channel_member_touches(
+/// Mark a member of the roster as heard on the mesh; see
+/// [`channel_presence::PresenceMarks::heard`] for the arguments. The marks
+/// only, for callers that write the row themselves. False when the frame is
+/// from before their sign-off, and so no reason to touch the row either.
+pub(super) fn note_channel_member_heard(
     state: &mut NetworkState,
-    db: &Arc<Database>,
-    app_handle: &crate::host::AppHandle,
-) {
+    channel_id: [u8; 16],
+    member: &[u8; 32],
+    at: i64,
+    signed_at: i64,
+) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let at = at.min(now);
+    let heard = channel_presence::marks()
+        .lock()
+        .heard(channel_id, member, at, signed_at, now);
+    match heard {
+        channel_presence::Heard::Stale => false,
+        channel_presence::Heard::Noted => true,
+        // Reported on this tick rather than with the next flush.
+        channel_presence::Heard::Returned => {
+            mark_channel_presence_dirty(state, channel_id, member, at);
+            true
+        }
+    }
+}
+
+/// A member of the roster closed Ember: `at` when, on our clock, `signed_at`
+/// by their own, and `row_seen` what the roster has for them. They stay on the
+/// roster, and their row moves to that moment, which is what "seen" beside
+/// their name is read from.
+fn note_channel_member_signed_off(
+    state: &mut NetworkState,
+    channel_id: [u8; 16],
+    member: &[u8; 32],
+    at: i64,
+    signed_at: i64,
+    row_seen: i64,
+) -> channel_presence::SignOff {
+    let now = chrono::Utc::now().timestamp();
+    let outcome = channel_presence::marks()
+        .lock()
+        .sign_off(channel_id, member, signed_at, row_seen, now);
+    if outcome == channel_presence::SignOff::Applied {
+        buffer_channel_member_touch(state, channel_id, member, at);
+        mark_channel_presence_dirty(state, channel_id, member, at);
+    }
+    outcome
+}
+
+/// Another device under our identity closed at `signed_at`, which put this one
+/// out in the room as well. Beat again soon, as an arrival, when that is news.
+fn answer_own_sign_off(state: &mut NetworkState, channel_id: [u8; 16], signed_at: i64, now: i64) {
+    let our_newest = state
+        .channel_beacons
+        .get(&channel_id)
+        .and_then(|room| room.get(&state.local_ed25519_pubkey))
+        .map_or(0, |ours| ours.timestamp);
+    let due = channel_presence::marks()
+        .lock()
+        .own_sign_off(channel_id, signed_at, our_newest, now);
+    if let (Some(due), Some(beat_at)) = (due, state.channel_beacon_beat_at.get_mut(&channel_id)) {
+        // No stamp at all is due already, and a beat due sooner stays so.
+        *beat_at = (*beat_at).min(beat_stamp_due_at(due));
+    }
+}
+
+/// The beat stamp that makes a room due at `due`.
+fn beat_stamp_due_at(due: i64) -> i64 {
+    due - ember::channel::PRESENCE_BEAT_SECS
+}
+
+/// Write the buffered `last_seen` touches as one transaction, and queue a
+/// presence delta for each.
+///
+/// Runs immediately before [`emit_channel_presence_deltas`], which reports
+/// them on this same tick. All deltas leave from there, on the loop: sent from
+/// the write's own thread, one built just before a sign-off could arrive just
+/// after it and show the member as still here. Presence therefore resolves at
+/// [`CHANNEL_MEMBER_TOUCH_FLUSH_INTERVAL`] granularity, not the caller's 1 Hz —
+/// which is the point, and is well inside what a "last seen" column conveys.
+pub(super) fn flush_channel_member_touches(state: &mut NetworkState, db: &Arc<Database>) {
     if state.channel_member_touches.is_empty() {
         return;
     }
@@ -3298,8 +3569,12 @@ pub(super) fn flush_channel_member_touches(
     let pending: Vec<(([u8; 16], [u8; 32]), i64)> =
         state.channel_member_touches.drain().collect();
     *flushing_channel_member_touches().lock() = pending.iter().copied().collect();
+    for ((channel_id, member), at) in &pending {
+        if may_be_on_held_roster(state, *channel_id, member) {
+            mark_channel_presence_dirty(state, *channel_id, member, *at);
+        }
+    }
     let db = Arc::clone(db);
-    let app = app_handle.clone();
     // Run the `PRAGMA synchronous=FULL` write transaction off the single-
     // threaded network event loop so disk fsyncs never stall UDP/TCP servicing.
     tokio::task::spawn_blocking(move || {
@@ -3315,36 +3590,8 @@ pub(super) fn flush_channel_member_touches(
             .iter()
             .map(|((channel_id, member), at)| (hex::encode(channel_id), hex::encode(member), *at))
             .collect();
-        let updated = match db.touch_channel_members_last_seen(&rows) {
-            Ok(updated) => updated,
-            Err(e) => {
-                debug!("Failed to flush channel member presence touches: {e}");
-                return;
-            }
-        };
-        let mut dirty: HashMap<[u8; 16], Vec<([u8; 32], i64)>> = HashMap::new();
-        for (((channel_id, member), at), moved) in pending.into_iter().zip(updated) {
-            if moved {
-                dirty.entry(channel_id).or_default().push((member, at));
-            }
-        }
-        for (channel_id, entries) in dirty {
-            let members: Vec<serde_json::Value> = entries
-                .into_iter()
-                .map(|(member, last_seen)| {
-                    serde_json::json!({
-                        "member_pubkey": hex::encode(member),
-                        "last_seen": last_seen,
-                    })
-                })
-                .collect();
-            let _ = app.emit(
-                "ember:channel-presence",
-                serde_json::json!({
-                    "channel_id": hex::encode(channel_id),
-                    "members": members,
-                }),
-            );
+        if let Err(e) = db.touch_channel_members_last_seen(&rows) {
+            debug!("Failed to flush channel member presence touches: {e}");
         }
     });
 }
@@ -3356,21 +3603,31 @@ pub(super) fn flush_channel_member_touches(
 /// `list_channel_members` for every member of the room; presence moves far more
 /// often than membership does, and firing that event every time somebody was
 /// heard from turned a quiet room into a steady stream of full refetches. What
-/// changed here is one number on one row, so that is what goes across.
+/// changed here is a few numbers on one row, so that is what goes across: when
+/// they were last seen by any means and last heard live, and their sign-off,
+/// with how long the room itself has been heard. `standing_changed` says that
+/// somebody signed off or came back, which moves the count of a room that is
+/// not on screen too.
 pub(super) fn emit_channel_presence_deltas(state: &mut NetworkState, app_handle: &crate::host::AppHandle) {
     if state.channel_presence_dirty.is_empty() {
         return;
     }
     for (channel_id, rows) in std::mem::take(&mut state.channel_presence_dirty) {
-        if rows.is_empty() {
-            continue;
-        }
+        // A room without rows is one whose heard stretch moved by itself
+        // (`PresenceMarks::survey`), which can settle a member's silence.
+        let (marks, standing_changed) = {
+            let mut marks = channel_presence::marks().lock();
+            (marks.room(&channel_id), marks.take_standing_changed(&channel_id))
+        };
         let members: Vec<serde_json::Value> = rows
             .into_iter()
             .map(|(member, last_seen)| {
+                let mark = marks.mark(&member);
                 serde_json::json!({
                     "member_pubkey": hex::encode(member),
                     "last_seen": last_seen,
+                    "live_seen": mark.live_seen,
+                    "signed_off_at": mark.signed_off_at,
                 })
             })
             .collect();
@@ -3379,6 +3636,9 @@ pub(super) fn emit_channel_presence_deltas(state: &mut NetworkState, app_handle:
             serde_json::json!({
                 "channel_id": hex::encode(channel_id),
                 "members": members,
+                "room_heard_since": marks.heard.since,
+                "room_heard_at": marks.heard.at,
+                "standing_changed": standing_changed,
             }),
         );
     }
@@ -3390,11 +3650,15 @@ pub(super) fn emit_channel_presence_deltas(state: &mut NetworkState, app_handle:
 /// and those are charged to the same relay allowance as the mesh's own
 /// forwarding — `channel_gossip_rate_ok`. Beating several rooms in one tick
 /// would spend the whole second's budget on presence and have the rest of it
-/// silently shed, including part of the digest that prompted it. At a
-/// [`ember::channel::PRESENCE_BEAT_SECS`] interval this still covers far more
-/// rooms than anyone joins, and `a_beat_fits_the_relay_allowance_for_a_second`
+/// silently shed, including part of the digest that prompted it. Past
+/// [`ember::channel::PRESENCE_BEAT_SECS`] rooms each beats a little less often
+/// ([`rooms_due_a_beat`]), and `a_beat_fits_the_relay_allowance_for_a_second`
 /// pins the relationship.
 pub(super) const CHANNEL_BEACON_BEAT_PER_TICK: usize = 1;
+
+/// Rooms looked at per tick for one that can beat. Each costs a read of its
+/// roster and key, on the loop, and at startup every room is due at once.
+const CHANNEL_BEACON_TRIES_PER_TICK: usize = 4;
 
 /// Keep a beacon for later relay.
 ///
@@ -3493,8 +3757,15 @@ pub(super) fn seal_channel_beacons(
 /// so its cost is one small frame per neighbor per beat no matter how large the
 /// room. Flooding it instead would multiply by the roster — in a full room that
 /// is a quarter of a million frames a minute for something nobody is waiting
-/// on. Joins and leaves are the frames people *are* waiting on, and those flood
-/// (see [`flood_channel_presence_beacon`]); they are rare enough to afford it.
+/// on. Joins, leaves and sign-offs are the frames people *are* waiting on, and
+/// those flood (see [`flood_channel_presence_beacon`] and
+/// [`sign_off_channels`]); they are rare enough to afford it.
+///
+/// The first two beats of a session that reach anybody are an arrival, and
+/// flood like one. Closing Ember puts a member out across the whole room at
+/// once, so starting it again has to bring them back the same way rather than
+/// one hop per beat. Two, since neither is acknowledged; and one that reached
+/// nobody, as before any session is up, is tried again soon.
 pub(super) async fn maybe_beat_channel_presence(
     socket: &UdpSocket,
     state: &mut NetworkState,
@@ -3509,38 +3780,35 @@ pub(super) async fn maybe_beat_channel_presence(
         return;
     };
     let mut beaten = 0usize;
-    for ch in channels.iter() {
+    let due = rooms_due_a_beat(&channels, &state.channel_beacon_beat_at, now);
+    for (channel_id, ch) in due.into_iter().take(CHANNEL_BEACON_TRIES_PER_TICK) {
         if beaten >= CHANNEL_BEACON_BEAT_PER_TICK {
             break;
-        }
-        if !ch.in_room_now() {
-            continue;
-        }
-        let Ok(id_bytes) = hex::decode(&ch.channel_id) else {
-            continue;
-        };
-        let Ok(channel_id) = <[u8; 16]>::try_from(id_bytes) else {
-            continue;
-        };
-        let last = state
-            .channel_beacon_beat_at
-            .get(&channel_id)
-            .copied()
-            .unwrap_or(0);
-        if !ember::channel::schedule_due(last, now, ember::channel::PRESENCE_BEAT_SECS) {
-            continue;
         }
         // Stamped before the work rather than after it. A room that cannot beat
         // — no content key on this device, nobody on the roster to beat at —
         // has to back off like any other, or every tick re-reads its key and
         // its whole member list to reach the same conclusion a second later.
         state.channel_beacon_beat_at.insert(channel_id, now);
+        let roster = fresh_channel_members(db, &ch.channel_id);
+        let heard_moved = channel_presence::marks().lock().survey(
+            channel_id,
+            &roster,
+            &state.local_ed25519_pubkey,
+            state.ember_last_inbound,
+            now,
+        );
+        if heard_moved {
+            // Without a row: what moved is the room's, and goes out beside them.
+            state.channel_presence_dirty.entry(channel_id).or_default();
+        }
         let Some(key) = channel_content_key(db, ch) else {
             continue;
         };
+        let members: Vec<[u8; 32]> = roster.into_iter().map(|(member, _)| member).collect();
         let neighbors = ember::channel::gossip_neighbors(
             &state.local_ed25519_pubkey,
-            &channel_member_pubkeys(db, &ch.channel_id),
+            &channel_presence::awake_members(&channel_id, &members, &state.local_ed25519_pubkey),
             ember::channel::CHANNEL_NEIGHBOR_COUNT,
         );
         if neighbors.is_empty() {
@@ -3552,21 +3820,75 @@ pub(super) async fn maybe_beat_channel_presence(
             &channel_id,
             ch.key_epoch,
             now,
-            false,
+            ember::channel::BeaconState::Here,
         )
         .with_key_proof(&channel_id, &key);
         remember_channel_beacon(state, channel_id, ours);
-        let digest = channel_presence_digest(state, channel_id, ours, now);
-        let body = seal_channel_beacons(channel_id, &key, &digest, 1, now);
+        let arriving = channel_presence::marks().lock().arriving(&channel_id);
+        // Alone in the frame when arriving: receivers pass a single beacon on,
+        // and never a digest.
+        let (digest, ttl) = if arriving {
+            (vec![ours], ember::channel::CHANNEL_MSG_TTL_DEFAULT)
+        } else {
+            (channel_presence_digest(state, channel_id, ours, now), 1)
+        };
+        let body = seal_channel_beacons(channel_id, &key, &digest, ttl, now);
+        let mut reached = false;
         for peer in neighbors {
-            send_channel_gossip_unicast(socket, state, db, channel_id, peer, body.clone()).await;
+            let sent = send_channel_gossip_unicast(socket, state, db, channel_id, peer, body.clone()).await;
+            reached |= sent == ChannelUnicast::Sent;
         }
-        beaten += 1;
+        if arriving {
+            note_arrival_beat(state, channel_id, reached, now);
+        }
+        // One that found no way to anybody spent none of the allowance the
+        // limit is there for, and must not hold back a room that has one.
+        if reached {
+            beaten += 1;
+        }
+    }
+}
+
+/// The rooms we are in whose beat is due, the longest without one first.
+///
+/// In list order, the first rooms came round again before the last had their
+/// turn: with one beat a tick, nobody in a room past the
+/// [`ember::channel::PRESENCE_BEAT_SECS`]th ever heard from us.
+fn rooms_due_a_beat<'a>(
+    channels: &'a [crate::storage::database::StoredChannel],
+    beat_at: &HashMap<[u8; 16], i64>,
+    now: i64,
+) -> Vec<([u8; 16], &'a crate::storage::database::StoredChannel)> {
+    let mut due: Vec<(i64, [u8; 16], &crate::storage::database::StoredChannel)> = channels
+        .iter()
+        .filter(|ch| ch.in_room_now())
+        .filter_map(|ch| {
+            let channel_id = <[u8; 16]>::try_from(hex::decode(&ch.channel_id).ok()?).ok()?;
+            let last = beat_at.get(&channel_id).copied().unwrap_or(0);
+            // A stamp ahead of the clock says nothing, so it counts as none.
+            ember::channel::schedule_due(last, now, ember::channel::PRESENCE_BEAT_SECS)
+                .then_some((if last > now { 0 } else { last }, channel_id, ch))
+        })
+        .collect();
+    due.sort_by_key(|(last, _, _)| *last);
+    due.into_iter().map(|(_, channel_id, ch)| (channel_id, ch)).collect()
+}
+
+/// Settle a beat that was an arrival: counted when it reached somebody, and
+/// due again soon when it did not.
+fn note_arrival_beat(state: &mut NetworkState, channel_id: [u8; 16], reached: bool, now: i64) {
+    if reached {
+        channel_presence::marks().lock().note_arrival(channel_id, now);
+    } else {
+        state.channel_beacon_beat_at.insert(
+            channel_id,
+            beat_stamp_due_at(now + ember::channel::PRESENCE_ARRIVAL_RETRY_SECS),
+        );
     }
 }
 
 /// Flood a single beacon to the room, for the moments presence actually
-/// changes: arriving, and leaving.
+/// changes: arriving, and leaving. Closing Ember is [`sign_off_channels`].
 ///
 /// These are the events a person is watching for, and the only ones worth
 /// `members × degree` sends. Everything else rides the periodic digest.
@@ -3580,6 +3902,7 @@ pub(super) async fn flood_channel_presence_beacon(
 ) {
     let channel_id_hex = hex::encode(channel_id);
     if departed {
+        channel_presence::marks().lock().forget_room(&channel_id);
         // Nothing local to keep: the room is being left, so its schedules and
         // caches go with it rather than sitting there holding a tombstone we
         // would go on republishing to ourselves. Ahead of the lookups below,
@@ -3610,7 +3933,11 @@ pub(super) async fn flood_channel_presence_beacon(
         &channel_id,
         ch.key_epoch,
         now,
-        departed,
+        if departed {
+            ember::channel::BeaconState::Departed
+        } else {
+            ember::channel::BeaconState::Here
+        },
     )
     .with_key_proof(&channel_id, &key);
     let body = seal_channel_beacons(
@@ -3632,12 +3959,208 @@ pub(super) async fn flood_channel_presence_beacon(
     // take it are the ones that flood it onward.
     let neighbors = ember::channel::gossip_neighbors(
         &state.local_ed25519_pubkey,
-        &channel_member_pubkeys(db, &channel_id_hex),
+        &channel_presence::awake_members(
+            &channel_id,
+            &channel_member_pubkeys(db, &channel_id_hex),
+            &state.local_ed25519_pubkey,
+        ),
         ember::channel::CHANNEL_NEIGHBOR_COUNT,
     );
+    // With nobody to tell yet, the walk that finds somebody makes a beat due.
+    let anybody = !neighbors.is_empty();
+    let mut reached = false;
     for peer in neighbors {
-        send_channel_gossip_unicast(socket, state, db, channel_id, peer, body.clone()).await;
+        let sent = send_channel_gossip_unicast(socket, state, db, channel_id, peer, body.clone()).await;
+        reached |= sent == ChannelUnicast::Sent;
     }
+    if anybody && !departed {
+        note_arrival_beat(state, channel_id, reached, now);
+    }
+}
+
+/// Most sign-offs one peer is sent, over every room shared with them: half
+/// what the packet and room-frame limits of every build since 1.7.7 admit
+/// from one address in a second, so the ordinary traffic beside them passes.
+const SIGN_OFFS_PER_PEER: usize = 20;
+/// Most sign-offs sent in all, and how they are spread. At the most they take
+/// under half a second, inside the one [`sign_off_channels`] is given.
+const SIGN_OFFS_MAX: usize = 160;
+const SIGN_OFFS_PER_SLICE: usize = 16;
+const SIGN_OFF_SLICE_GAP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// One room to sign off from, as read off the loop.
+struct SignOffRoom {
+    channel_id: [u8; 16],
+    key_epoch: i64,
+    key: [u8; 32],
+    /// Who to tell, best first.
+    peers: Vec<[u8; 32]>,
+}
+
+/// The rooms this device is in that have somebody to tell, the one on screen
+/// first and then as the room list has them. Blocking.
+fn sign_off_rooms(db: &Database, local: &[u8; 32], focused: Option<[u8; 16]>) -> Vec<SignOffRoom> {
+    if db.chat_locked() {
+        return Vec::new();
+    }
+    let mut rooms: Vec<SignOffRoom> = db
+        .list_channels_lite()
+        .unwrap_or_default()
+        .iter()
+        .filter(|ch| ch.in_room_now())
+        .filter_map(|ch| {
+            let channel_id = <[u8; 16]>::try_from(hex::decode(&ch.channel_id).ok()?).ok()?;
+            let members = channel_presence::awake_members(
+                &channel_id,
+                &channel_member_pubkeys(db, &ch.channel_id),
+                local,
+            );
+            // Our neighbours, and behind them anyone else who may be reachable:
+            // there is no time to find a way to a neighbour who is not.
+            let mut peers =
+                ember::channel::gossip_neighbors(local, &members, ember::channel::CHANNEL_NEIGHBOR_COUNT);
+            for member in members {
+                if member != *local && !peers.contains(&member) {
+                    peers.push(member);
+                }
+            }
+            if peers.is_empty() {
+                return None;
+            }
+            Some(SignOffRoom {
+                channel_id,
+                key_epoch: ch.key_epoch,
+                key: channel_content_key(db, ch)?,
+                peers,
+            })
+        })
+        .collect();
+    rooms.sort_by_key(|room| focused != Some(room.channel_id));
+    rooms
+}
+
+/// Which peer is told of which room, in order: `(index into rooms, peer)`.
+///
+/// Every room gets its first peer before any gets its second, so that with
+/// more rooms than there is time for each still hears it from somebody, who
+/// passes it on.
+fn sign_off_order(rooms: &[Vec<[u8; 32]>]) -> Vec<(usize, [u8; 32])> {
+    let mut told: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut order = Vec::new();
+    for turn in 0..ember::channel::CHANNEL_NEIGHBOR_COUNT {
+        for (index, peers) in rooms.iter().enumerate() {
+            let Some(peer) = peers.get(turn) else {
+                continue;
+            };
+            if order.len() >= SIGN_OFFS_MAX {
+                return order;
+            }
+            let count = told.entry(*peer).or_default();
+            if *count >= SIGN_OFFS_PER_PEER {
+                continue;
+            }
+            *count += 1;
+            order.push((index, *peer));
+        }
+    }
+    order
+}
+
+/// Tell every room we are in that this device is closing, so nobody is shown
+/// here who is not.
+///
+/// A courtesy on the way out, and the caller bounds it. Only paths that are
+/// open already are used, a live session or a relay tunnel with space in its
+/// queue: a handshake would outlast the time there is. Whoever is not reached
+/// has it from the room, or goes by our silence. The frames are not charged to
+/// the relay allowance, which nothing uses after this, but paced instead.
+pub(super) async fn sign_off_channels(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    settings: &AppSettings,
+) {
+    if !settings.ember_native_enabled {
+        return;
+    }
+    let local = state.local_ed25519_pubkey;
+    let focused = state.channel_focused;
+    // Off the loop, so that a database held by some long write costs the
+    // sign-off and not the saves behind it.
+    let reader = db.clone();
+    let Ok(rooms) = tokio::task::spawn_blocking(move || sign_off_rooms(&reader, &local, focused)).await
+    else {
+        return;
+    };
+    let mut sessions: HashMap<[u8; 32], Option<ember::dht::EmberContact>> = HashMap::new();
+    let mut reachable: Vec<Vec<[u8; 32]>> = Vec::with_capacity(rooms.len());
+    for room in &rooms {
+        let mut peers = Vec::new();
+        for peer in &room.peers {
+            if peers.len() >= ember::channel::CHANNEL_NEIGHBOR_COUNT {
+                break;
+            }
+            let session = sessions.entry(*peer).or_insert_with(|| {
+                let node_id = ember::dht::EmberNodeId(ember::channel::channel_id_from_pubkey(peer));
+                state
+                    .ember_dht
+                    .routing()
+                    .get_contact(&node_id)
+                    .cloned()
+                    .filter(|contact| ember_has_live_session(state, contact))
+            });
+            if session.is_some() || state.channel_relay_outboxes.contains_key(peer) {
+                peers.push(*peer);
+            }
+        }
+        reachable.push(peers);
+    }
+    let order = sign_off_order(&reachable);
+    if order.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let signing_key = ember::crypto::signing_key_from_bytes(&state.local_ed25519_seed);
+    // Each room's gossip body, and the frame that carries it on a session.
+    let mut frames: HashMap<usize, (Vec<u8>, Vec<u8>)> = HashMap::new();
+    let mut sent = 0usize;
+    for (turn, (index, peer)) in order.iter().enumerate() {
+        if turn > 0 && turn.is_multiple_of(SIGN_OFFS_PER_SLICE) {
+            tokio::time::sleep(SIGN_OFF_SLICE_GAP).await;
+        }
+        let (body, frame) = frames.entry(*index).or_insert_with(|| {
+            let room = &rooms[*index];
+            let ours = ember::channel::sign_presence_beacon(
+                &signing_key,
+                &local,
+                &room.channel_id,
+                room.key_epoch,
+                now,
+                ember::channel::BeaconState::SignedOff,
+            )
+            .with_key_proof(&room.channel_id, &room.key);
+            let body = seal_channel_beacons(
+                room.channel_id,
+                &room.key,
+                &[ours],
+                ember::channel::CHANNEL_MSG_TTL_DEFAULT,
+                now,
+            );
+            let frame = state.ember_dht.build_channel_msg(body.clone()).1;
+            (body, frame)
+        });
+        let mut told = false;
+        if let Some(Some(contact)) = sessions.get(peer) {
+            told = send_ember_dht_frame_established(socket, state, contact, frame).await;
+        }
+        if !told {
+            if let Some((_, tunnel)) = state.channel_relay_outboxes.get(peer) {
+                told = tunnel.try_send(body.clone()).is_ok();
+            }
+        }
+        sent += usize::from(told);
+    }
+    debug!("Signed off from {} room(s) in {sent} frame(s)", frames.len());
 }
 
 pub(super) fn channel_beacon_flood_ok(
@@ -3692,9 +4215,10 @@ pub(super) fn channel_beacon_insert_ok(
 /// peer relaying the room's presence is a courier and not a witness — it cannot
 /// invent a member, re-date one, or drop one without the gap simply being
 /// filled by the next digest from somebody else. There is deliberately no frame
-/// that says "X is gone": absence of a fresh beacon is how a member goes
-/// offline, and a leave is a member's own signed departure record. Accepting a
-/// third party's word for either would let any member evict anyone.
+/// that says "X is gone" of anybody else: a member goes offline by their own
+/// signed sign-off or by the absence of a fresh beacon, and a leave is their
+/// own signed departure record. Accepting a third party's word for any of them
+/// would let any member evict anyone.
 ///
 /// With an `admission_key` — a private room's current content key — a member
 /// the roster does not hold is admitted only on their own proof of that key
@@ -3719,7 +4243,7 @@ pub(super) async fn apply_channel_presence_beacons(
 ) {
     let now = chrono::Utc::now().timestamp();
     let channel_id = gossip.channel_id;
-    // A single beacon is somebody announcing an arrival or a departure and is
+    // A single beacon is somebody arriving, closing Ember or leaving and is
     // worth passing on; a batch is one peer's digest of the room, which is
     // already reaching its own neighbors on their own timers. Without this a
     // member could wrap ten beacons in a flooded envelope and have the room
@@ -3735,6 +4259,10 @@ pub(super) async fn apply_channel_presence_beacons(
     let mut written: HashMap<[u8; 32], Option<bool>> = HashMap::new();
     for beacon in beacons {
         if beacon.member == state.local_ed25519_pubkey {
+            // Ours to know better. Not passed on: we are the answer to it.
+            if beacon.state == ember::channel::BeaconState::SignedOff {
+                answer_own_sign_off(state, channel_id, beacon.timestamp, now);
+            }
             continue;
         }
         let Some(at) = beacon.last_seen_at(now) else {
@@ -3756,7 +4284,8 @@ pub(super) async fn apply_channel_presence_beacons(
         // Anything we already hold that outranks this one settles it. Without
         // this, a member's leave is undone by the next digest from any peer
         // still carrying their last ordinary beacon, and they flicker back into
-        // the roster looking online.
+        // the roster looking online. The same goes for a sign-off, which peers
+        // on 1.9.1 and earlier never hear.
         if ember::channel::beacon_superseded(
             state
                 .channel_beacons
@@ -3766,7 +4295,39 @@ pub(super) async fn apply_channel_presence_beacons(
         ) {
             continue;
         }
-        if beacon.departed {
+        if beacon.state == ember::channel::BeaconState::SignedOff {
+            // Only for somebody on the roster. Keys are free, so one kept for a
+            // stranger would be a way to fill the room's tables, and a member
+            // we have never heard of has nothing to be shown as offline in.
+            if status.is_none() {
+                continue;
+            }
+            // The row stays: closing Ember is not leaving the room.
+            let outcome = note_channel_member_signed_off(
+                state,
+                channel_id,
+                &beacon.member,
+                at,
+                beacon.timestamp,
+                snapshot.last_seen(&beacon.member),
+            );
+            // An old one played again. Kept, it would ride our digests.
+            if outcome == channel_presence::SignOff::Refused {
+                continue;
+            }
+            // Held for the check above, and passed on in digests.
+            remember_channel_beacon(state, channel_id, beacon);
+            if outcome == channel_presence::SignOff::Applied
+                && announcement
+                && channel_presence::marks()
+                    .lock()
+                    .sign_off_flood_ok(&channel_id, &beacon.member, now)
+            {
+                relay = true;
+            }
+            continue;
+        }
+        if beacon.state == ember::channel::BeaconState::Departed {
             // Nobody this device knows: not on the roster, and no beacon of
             // theirs held. Keys are free, and a tombstone kept for each one
             // filled the room's beacon table, shutting real members out.
@@ -3790,6 +4351,9 @@ pub(super) async fn apply_channel_presence_beacons(
                 roster_changed = true;
                 state.rendezvous_last_register = None;
                 written.insert(beacon.member, None);
+                channel_presence::marks()
+                    .lock()
+                    .forget_member(&channel_id, &beacon.member);
             }
             // Kept rather than dropped, and passed on in digests like any other
             // beacon. It is signed, so relaying it needs no trust, and holding
@@ -3808,7 +4372,7 @@ pub(super) async fn apply_channel_presence_beacons(
             // what reports the rows that moved to the UI. A digest carries up
             // to a roster's worth of beacons, so writing each here was a
             // synchronous fsync per beacon on the network task.
-            note_channel_member_alive(state, channel_id, &beacon.member, at);
+            note_channel_member_alive(state, channel_id, &beacon.member, at, beacon.timestamp);
         } else {
             if !channel_beacon_insert_ok(state, channel_id, now) {
                 continue;
@@ -3846,6 +4410,7 @@ pub(super) async fn apply_channel_presence_beacons(
                     continue;
                 }
             }
+            note_channel_member_heard(state, channel_id, &beacon.member, at, beacon.timestamp);
         }
         remember_channel_beacon(state, channel_id, beacon);
         if announcement && channel_beacon_flood_ok(state, channel_id, &beacon.member, now) {
@@ -3954,7 +4519,13 @@ pub(super) fn collect_channel_neighbor_caps(
         let Ok(channel_id) = <[u8; 16]>::try_from(id_bytes) else {
             continue;
         };
-        members_by_channel.push((channel_id, channel_member_pubkeys(db, &ch.channel_id)));
+        // Whom we gossip to is whom we have to be findable by, so the same
+        // choice: nobody who has closed Ember while others are there.
+        let members = channel_member_pubkeys(db, &ch.channel_id);
+        members_by_channel.push((
+            channel_id,
+            channel_presence::awake_members(&channel_id, &members, our_pubkey),
+        ));
     }
     Ok(ember::channel::rendezvous_neighbor_targets(
         our_pubkey,
@@ -6571,6 +7142,7 @@ pub(super) fn forget_channel_state(
 ) {
     state.channel_view_cache.remove(channel_id);
     state.channel_roster_cache = None;
+    channel_presence::marks().lock().forget_room(channel_id);
     state.channel_beacons.remove(channel_id);
     state.channel_beacon_beat_at.remove(channel_id);
     state.channel_beacon_inserts.remove(channel_id);
@@ -8488,6 +9060,9 @@ pub(super) fn ingest_channel_presence_records(
             }
             match db.remove_channel_member(&channel_id_hex, &pk_hex, member.timestamp) {
                 Ok(true) => {
+                    channel_presence::marks()
+                        .lock()
+                        .forget_member(&channel_id, &member.publisher_key);
                     if member.publisher_key != *our_pubkey {
                         // The departed member may have been a gossip neighbor.
                         outcome.new_neighbors = true;
@@ -8531,6 +9106,11 @@ pub(super) fn ingest_channel_presence_records(
             if write == ChannelMemberWrite::Refused {
                 continue;
             }
+            // Before the row is reported below, so that a member this brings
+            // back from a sign-off is reported as back.
+            channel_presence::marks()
+                .lock()
+                .record_seen(&channel_id, &member.publisher_key, member.timestamp, now);
             outcome
                 .noise_keys
                 .push((member.publisher_key, Some(member.noise_pub)));

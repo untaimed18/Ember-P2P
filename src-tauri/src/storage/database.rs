@@ -10386,6 +10386,23 @@ impl Database {
         Ok(rows)
     }
 
+    /// `(channel_id, member_pubkey, last_seen)` of everyone not banned in the
+    /// rooms this device is in, for counting who is there: the count above
+    /// knows only `last_seen`, and what the mesh says beside it is not stored
+    /// (`network::channel_presence`). At most the roster cap per room.
+    pub fn joined_room_members(&self) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.channel_id, m.member_pubkey, m.last_seen
+             FROM channels c JOIN channel_members m ON m.channel_id = c.channel_id
+             WHERE c.in_room = 1 AND c.deleted = 0 AND m.banned = 0",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Presence-fresh members, including us if we are not banned. `1`
     /// means nobody else has announced recently — the empty-room poll case.
     pub fn count_fresh_channel_members(
@@ -16504,6 +16521,27 @@ impl Database {
             "UPDATE channels SET presence_published_at = 0
              WHERE in_room = 1 AND deleted = 0 AND successor_id = ''",
             [],
+        )?;
+        Ok(())
+    }
+
+    /// Make every joined room's presence due for a session that has just
+    /// started, the longest unannounced still first.
+    ///
+    /// Closing Ember signs off from every room, and what we last published is
+    /// older than that and brings nobody's view of us back. A stamp from
+    /// minutes before the restart would hold the next record for the rest of
+    /// its interval. Moved back by one interval rather than cleared, since only
+    /// a few rooms are published per pass and a user in many must not have the
+    /// ones that waited longest go last.
+    pub fn due_channel_presence_after_start(&self, now: i64, interval_secs: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE channels SET presence_published_at =
+                CASE WHEN presence_published_at > ?1 THEN 0
+                     ELSE MAX(0, presence_published_at - ?2) END
+             WHERE in_room = 1 AND deleted = 0 AND successor_id = ''",
+            params![now, interval_secs],
         )?;
         Ok(())
     }
@@ -27620,6 +27658,45 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// A restart makes presence due everywhere without losing whose turn it
+    /// is, since only a few rooms go out per pass.
+    #[test]
+    fn starting_makes_presence_due_in_the_same_order() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-presence-after-start-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::open_at(&path).expect("open db");
+        let now = 1_000_000i64;
+        let interval = 600;
+        // Stamped in the opposite order to the one they are inserted in.
+        let rooms = [("a1", now - 10), ("a2", now - 200), ("a3", now - 500), ("a4", now + 900)]
+            .map(|(tag, at)| (tag.repeat(16), at));
+        for (id, at) in &rooms {
+            db.insert_channel(id, &"cd".repeat(32), "Lobby", "public", false, None, None).unwrap();
+            db.set_channel_in_room(id, true).unwrap();
+            db.touch_channel_presence(id, *at).unwrap();
+        }
+        let left = "a5".repeat(16);
+        db.insert_channel(&left, &"cd".repeat(32), "Left", "public", false, None, None).unwrap();
+        db.set_channel_in_room(&left, false).unwrap();
+        let ahead = rooms[3].0.clone();
+        assert_eq!(db.channels_due_for_presence(now, interval).unwrap(), vec![ahead.clone()]);
+
+        db.due_channel_presence_after_start(now, interval).unwrap();
+        assert_eq!(
+            db.channels_due_for_presence(now, interval).unwrap(),
+            vec![ahead, rooms[2].0.clone(), rooms[1].0.clone(), rooms[0].0.clone()]
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

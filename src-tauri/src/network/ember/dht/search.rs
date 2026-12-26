@@ -7458,7 +7458,7 @@ mod tests {
         search.mark_keyword_lookup();
         if shown > 1 {
             search.set_record_filter(Box::new(move |blob: &[u8]| {
-                u16::from_le_bytes([blob[17], blob[18]]) % shown == 0
+                u16::from_le_bytes([blob[17], blob[18]]).is_multiple_of(shown)
             }));
         }
         let queries = drive_value_search(search, |node, start| {

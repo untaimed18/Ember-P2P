@@ -19,6 +19,7 @@ use crate::network::ember::dht::publish::{
     CHANNEL_NAME_MAX, CHANNEL_PIN_MAX, CHANNEL_WELCOME_MAX,
 };
 use crate::network::channel_membership::{OfferedKey, OfferedKeyOutcome, RotatingRoom};
+use crate::network::channel_presence::{self, RoomMarks};
 use crate::network::ember::crypto;
 use crate::network::{EmberPublishPending, EmberPublishResult, NetworkCommand};
 use crate::storage::database::{
@@ -108,7 +109,9 @@ pub struct ChannelInfo {
     pub welcome: String,
     pub joined_at: i64,
     pub last_active: i64,
-    /// Members seen inside the presence window, including us.
+    /// Members in the room now, including us: `channel_presence::present_count`
+    /// for the rooms `list_channels` returns that we are in, and those seen
+    /// inside the presence window for any other row.
     pub member_count: i64,
     /// Everyone on this device's roster for the room, present or not; see
     /// `StoredChannel::roster_count`. Stable enough to rank rooms by.
@@ -243,6 +246,15 @@ pub struct ChannelMemberInfo {
     pub member_pubkey: String,
     pub nickname: String,
     pub last_seen: i64,
+    /// When they were last heard live on the mesh this session, 0 if never.
+    pub live_seen: i64,
+    /// When they signed off, by their own clock; 0 while no sign-off stands.
+    pub signed_off_at: i64,
+    /// The stretch over which every member there would have been heard
+    /// (`channel_presence::RoomHeard`), the same on every row. The page needs
+    /// it to tell a member's silence from our own.
+    pub room_heard_since: i64,
+    pub room_heard_at: i64,
     pub banned: bool,
     pub is_self: bool,
     pub moderator: bool,
@@ -269,12 +281,18 @@ fn ember_hash_for_member_pubkey(hex_pk: &str) -> String {
 }
 
 impl ChannelMemberInfo {
-    fn from_stored(row: StoredChannelMember, is_self: bool) -> Self {
+    fn from_stored(row: StoredChannelMember, is_self: bool, marks: &RoomMarks) -> Self {
         let ember_hash = ember_hash_for_member_pubkey(&row.member_pubkey);
+        let mark = marks.mark_hex(&row.member_pubkey);
         Self {
             member_pubkey: row.member_pubkey,
             nickname: row.nickname,
-            last_seen: row.last_seen,
+            // The table is a few seconds behind what we have heard.
+            last_seen: row.last_seen.max(mark.live_seen),
+            live_seen: mark.live_seen,
+            signed_off_at: mark.signed_off_at,
+            room_heard_since: marks.heard.since,
+            room_heard_at: marks.heard.at,
             banned: row.banned,
             is_self,
             moderator: row.moderator,
@@ -852,8 +870,13 @@ pub async fn list_channels(state: crate::host::State<'_, AppState>) -> Result<Ve
         let newer = db.channel_newer_status_all().unwrap_or_default();
         // The same: what fails here is a label, and joining checks for itself.
         let listed_deleted = db.registry_deleted_ids().unwrap_or_default();
+        // And a figure: without it the count of those seen lately stands.
+        let present = joined_room_counts(&db, &our_pk).unwrap_or_default();
         let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        for mut row in rows {
+            if let Some(count) = present.get(&row.channel_id) {
+                row.member_count = *count;
+            }
             let deleted_by_owner =
                 !row.is_owner && !row.deleted && listed_deleted.contains(&row.channel_id.to_ascii_lowercase());
             // No roster row in a room means neither flag is set there. That is
@@ -2028,16 +2051,43 @@ pub async fn list_channel_members(
     require_ember(&state).await?;
     let channel_id = parse_channel_id(&channel_id)?;
     let our_pk = hex::encode(state.identity.ed25519_public_key);
+    let id = channel_id_bytes(&channel_id)?;
     let db = state.db.clone();
     let rows = tokio::task::spawn_blocking(move || db.list_channel_members(&channel_id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("channels_members_failed", "Failed to list members", e))?;
+    // After the rows, so what they are judged by is never the older of the two.
+    let marks = channel_presence::marks().lock().room(&id);
     Ok(rows
         .into_iter()
         .map(|row| {
             let is_self = row.member_pubkey.eq_ignore_ascii_case(&our_pk);
-            ChannelMemberInfo::from_stored(row, is_self)
+            ChannelMemberInfo::from_stored(row, is_self, &marks)
+        })
+        .collect())
+}
+
+/// Who is in each room we are in, counted by the rule the page draws the open
+/// room with, so the figure beside a room does not move when it is opened.
+/// Blocking.
+fn joined_room_counts(
+    db: &Database,
+    our_pk: &str,
+) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+    let mut rosters: std::collections::HashMap<String, Vec<(String, i64)>> = std::collections::HashMap::new();
+    for (channel_id, member, last_seen) in db.joined_room_members()? {
+        rosters.entry(channel_id).or_default().push((member, last_seen));
+    }
+    let now = chrono::Utc::now().timestamp();
+    Ok(rosters
+        .into_iter()
+        .filter_map(|(channel_id, rows)| {
+            let id = channel_id_bytes(&channel_id).ok()?;
+            let marks = channel_presence::marks().lock().room(&id);
+            let rows = rows.iter().map(|(member, last_seen)| (member.as_str(), *last_seen));
+            let count = channel_presence::present_count(rows, &marks, our_pk, now);
+            Some((channel_id, count))
         })
         .collect())
 }
@@ -2056,6 +2106,9 @@ pub struct ChannelPresenceConfig {
     pub mesh_fresh_secs: i64,
     /// Seen within this many seconds by any means: recently here, not online.
     pub dht_fresh_secs: i64,
+    /// Heard live, then silent for this many seconds of the stretch
+    /// [`ChannelMemberInfo::room_heard_since`] gives: offline.
+    pub silent_secs: i64,
     /// How often a member announces itself, so the UI can pick a sane redraw.
     pub beat_secs: i64,
 }
@@ -2065,6 +2118,7 @@ pub async fn channel_presence_config() -> Result<ChannelPresenceConfig, String> 
     Ok(ChannelPresenceConfig {
         mesh_fresh_secs: channel::PRESENCE_MESH_FRESH_SECS,
         dht_fresh_secs: channel::PRESENCE_FRESH_SECS,
+        silent_secs: channel::PRESENCE_SILENT_SECS,
         beat_secs: channel::PRESENCE_BEAT_SECS,
     })
 }
@@ -3750,10 +3804,12 @@ pub(crate) async fn self_banned_from(
 /// Presence is the only owner-liveness signal a member holds that moves on a
 /// useful timescale: `moderation_updated_at` only advances every
 /// `MODERATION_REPUBLISH_SECS`, which is six hours, so it answers "has an owner
-/// at all" rather than "is the owner here". [`channel::PRESENCE_FRESH_SECS`] is
-/// two republish intervals — the same window the roster's presence dot and
-/// `member_count` are drawn from, so a decision made here agrees with what the
-/// user is already looking at instead of inventing a second notion of online.
+/// at all" rather than "is the owner here". Anyone seen within two republish
+/// intervals counts, unless they signed off since
+/// ([`channel_presence::may_be_there`]). The roster also draws a member it was
+/// hearing as offline after a few minutes' silence, which is fit for a dot and
+/// not for this: a ban refused while the owner is there leaves the room with
+/// nothing the moderator can do about it.
 ///
 /// A proxy, not proof: a present owner can still miss a gossip frame if no path
 /// of Noise sessions carries it to them. That direction is the safe one — the
@@ -3774,11 +3830,14 @@ async fn owner_is_present(state: &AppState, row: &StoredChannel) -> bool {
     else {
         return false;
     };
-    let cutoff = chrono::Utc::now()
-        .timestamp()
-        .saturating_sub(channel::PRESENCE_FRESH_SECS);
+    let Ok(channel_id) = channel_id_bytes(&row.channel_id) else {
+        return false;
+    };
+    let marks = channel_presence::marks().lock().room(&channel_id);
+    let now = chrono::Utc::now().timestamp();
     members.iter().any(|member| {
-        member.member_pubkey.eq_ignore_ascii_case(&row.owner_pubkey) && member.last_seen >= cutoff
+        member.member_pubkey.eq_ignore_ascii_case(&row.owner_pubkey)
+            && channel_presence::may_be_there(member.last_seen, marks.mark_hex(&member.member_pubkey), now)
     })
 }
 
@@ -5255,8 +5314,8 @@ pub async fn ban_channel_member(
         // every message the room sent afterwards, holding a key that is still
         // current. Refusing is the honest answer, because nothing this device
         // can sign would make the eviction real, and the moderator can see for
-        // themselves — same presence window as the roster dot — that the owner
-        // is the person to wait for.
+        // themselves that the owner is the person to wait for: whoever this
+        // takes for absent the roster shows as offline too.
         //
         // Public rooms are exempt: their key is derived from a pubkey anyone
         // who found the room already has, so a ban there never claimed to take
@@ -5871,7 +5930,8 @@ const PRESENCE_PROBE_TIMEOUT_MS: u64 = 6_000;
 
 /// How recently a member must have announced themselves to be counted. Two
 /// republish intervals, so one missed announcement does not drop somebody, and
-/// the same rule the roster's presence dot uses.
+/// what the roster's presence dot allows a member known only from the DHT,
+/// which is all anyone is in a room we are not in.
 const PRESENCE_FRESH_SECS: i64 = channel::PRESENCE_FRESH_SECS;
 
 /// Count who is announcing themselves in public rooms we have not joined.
@@ -7503,6 +7563,71 @@ mod tests {
             assert!(frames_for(&joined, parent, edit).is_ok(), "{what}: joiners and all at the edge");
             assert!(frames_for(&format!("{joined}a"), parent, edit).is_err(), "{what}: one byte past it");
         }
+    }
+
+    /// The figure beside a room is counted by the rule the open room is drawn
+    /// with: somebody who has closed Ember is off it at once, and we are on it
+    /// however old our own row is, but not in a room we have left.
+    ///
+    /// The marks are process-wide, so the rooms are random.
+    #[test]
+    fn the_room_list_counts_who_is_there_by_the_rosters_own_rule() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-joined-room-counts-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::open_at(&path).expect("open db");
+        let now = chrono::Utc::now().timestamp();
+        let (us, ann, ben, old) = ("01".repeat(32), [2u8; 32], [3u8; 32], "04".repeat(32));
+        let add = || {
+            let mut id = [0u8; 16];
+            OsRng.fill_bytes(&mut id);
+            let id_hex = hex::encode(id);
+            db.insert_channel(&id_hex, &"05".repeat(32), "Den", "public", false, None, None)
+                .unwrap();
+            db.set_channel_in_room(&id_hex, true).unwrap();
+            for (member, last_seen) in [
+                (&us, now - 90_000),
+                (&hex::encode(ann), now - 5),
+                (&hex::encode(ben), now - 5),
+                (&old, now - 90_000),
+            ] {
+                db.upsert_channel_member(&id_hex, member, "", last_seen, None).unwrap();
+            }
+            (id, id_hex)
+        };
+        let (room, room_hex) = add();
+        let (_, left_hex) = add();
+        db.set_channel_in_room(&left_hex, false).unwrap();
+
+        let counts = joined_room_counts(&db, &us).unwrap();
+        assert_eq!(counts.get(&room_hex), Some(&3), "us and the two seen just now");
+        assert_eq!(counts.get(&left_hex), None, "a room we left keeps the plain count");
+
+        assert_eq!(
+            channel_presence::marks().lock().sign_off(room, &ann, now, now - 5, now),
+            channel_presence::SignOff::Applied
+        );
+        let counts = joined_room_counts(&db, &us).unwrap();
+        assert_eq!(counts.get(&room_hex), Some(&2));
+
+        let marks = channel_presence::marks().lock().room(&room);
+        let row = db
+            .list_channel_members(&room_hex)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.member_pubkey == hex::encode(ann))
+            .expect("closing Ember is not leaving the room");
+        assert_eq!(ChannelMemberInfo::from_stored(row, false, &marks).signed_off_at, now);
+
+        channel_presence::marks().lock().forget_room(&room);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A member behind a private room's key takes an invite's key only for an

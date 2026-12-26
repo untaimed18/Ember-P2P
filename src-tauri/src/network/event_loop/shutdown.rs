@@ -37,6 +37,20 @@ pub(in crate::network) async fn save_on_shutdown(
     xfer_finish_rx: &mut mpsc::UnboundedReceiver<XferFinishResult>,
     upload_queue: &ed2k::upload::UploadQueueRef,
 ) {
+    // Tell our rooms we are closing, while the sessions that carry it are up:
+    // first of all, since the drain below may take seconds. A second at most,
+    // whatever the number of rooms, and kept from the saves in every way it
+    // could fail: this also runs after a panic in the loop, over a state that
+    // panic may have left half done.
+    let sign_off_deadline =
+        shutdown_phase_deadline(shutdown_deadline, std::time::Duration::from_secs(1));
+    let sign_off = std::panic::AssertUnwindSafe(sign_off_channels(udp_socket, state, db, settings));
+    match tokio::time::timeout_at(sign_off_deadline, sign_off.catch_unwind()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => error!("Signing off from rooms panicked: {}", describe_panic(&*panic)),
+        Err(_) => debug!("Ran out of time signing off from rooms"),
+    }
+
     // Apply any transfer verification the blocking pool is still working on,
     // before anything below tears down the paths its completion frame needs.
     // `finish_xfer_recv` renames the file into place on that pool, so the

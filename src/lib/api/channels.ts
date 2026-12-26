@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { PresenceDeltaRow } from '$lib/channelPresence';
 import * as m from '$lib/paraglide/messages';
 import { isServer } from '$lib/runtime';
 import { pickAndUpload, saveOffered } from '$lib/runtime/web/files';
@@ -13,7 +14,8 @@ export interface ChannelInfo {
   welcome: string;
   joined_at: number;
   last_active: number;
-  /** Members seen inside the presence window, including this device. */
+  /** Members in the room now, including this device; counted as `presentCount`
+   *  in `$lib/channelPresence` counts an open room. */
   member_count: number;
   /** Everyone on this device's roster for the room, present or not, less the
    *  banned. Holds still as people come and go, so it is what rooms are
@@ -88,6 +90,15 @@ export interface ChannelMemberInfo {
   member_pubkey: string;
   nickname: string;
   last_seen: number;
+  /** When they were last heard live on the mesh this session, 0 if never.
+   *  This and the three below are absent from older backends. */
+  live_seen?: number;
+  /** When they closed Ember, by their own clock; 0 while no sign-off stands. */
+  signed_off_at?: number;
+  /** The stretch over which every member there would have been heard, the same
+   *  on every row; see `RoomHeard` in `$lib/channelPresence`. */
+  room_heard_since?: number;
+  room_heard_at?: number;
   banned: boolean;
   is_self: boolean;
   moderator: boolean;
@@ -110,18 +121,27 @@ export interface ChannelPresenceConfig {
   mesh_fresh_secs: number;
   /** Heard from by any means within this many seconds: recently here. */
   dht_fresh_secs: number;
+  /** Heard live and then silent for this many seconds, in a room that is still
+   *  heard: offline. Absent from older backends. */
+  silent_secs?: number;
   /** How often a member announces itself. */
   beat_secs: number;
 }
 
-/** Payload of `ember:channel-presence`: rows whose `last_seen` moved.
+/** Payload of `ember:channel-presence`: rows whose presence moved, none when
+ *  only the stretch the room is heard over did.
  *
  *  Distinct from `ember:channel-members`, which means the roster changed shape
  *  and costs a full re-read. Presence moves far more often than membership
  *  does, so it travels as a delta. */
 export interface ChannelPresenceDelta {
   channel_id: string;
-  members: { member_pubkey: string; last_seen: number }[];
+  members: PresenceDeltaRow[];
+  /** See {@link ChannelMemberInfo.room_heard_since}. */
+  room_heard_since?: number;
+  room_heard_at?: number;
+  /** Somebody signed off or came back, which moves the room's count at once. */
+  standing_changed?: boolean;
 }
 
 /** Whether an originated room line reached anybody. Received lines are always

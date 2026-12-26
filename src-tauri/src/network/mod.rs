@@ -3,6 +3,7 @@ mod bans;
 mod browse;
 pub(crate) mod channel_gossip;
 pub(crate) mod channel_membership;
+pub(crate) mod channel_presence;
 mod channel_relay;
 mod channel_xfer;
 mod chat;
@@ -1562,6 +1563,21 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             Ok(Ok(rooms)) => info!("Took up the history copy of {rooms} moved room(s) again"),
             Ok(Err(e)) => warn!("Could not take up room history copies again: {e}"),
             Err(e) => warn!("Room history copy task failed: {e}"),
+        }
+    }
+    // Closing signed us off from every room, so the records that say we are
+    // back are due now. They go out a few rooms per pass, as always.
+    {
+        let db = db.clone();
+        let now = chrono::Utc::now().timestamp();
+        match tokio::task::spawn_blocking(move || {
+            db.due_channel_presence_after_start(now, ember::channel::PRESENCE_REPUBLISH_SECS)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!("Could not make room presence due: {e}"),
+            Err(e) => warn!("Room presence task failed: {e}"),
         }
     }
     // Chat body hashes from before they were keyed. In the background, as a

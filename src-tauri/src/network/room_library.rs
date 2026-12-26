@@ -595,7 +595,8 @@ async fn on_request(
         debug!("Room library: a member is asking faster than the rate allows");
         return;
     }
-    note_channel_member_alive(state, channel_id, &sender, chrono::Utc::now().timestamp());
+    // No stamp of the sender's own: what authenticates the request covers none.
+    note_channel_member_alive(state, channel_id, &sender, chrono::Utc::now().timestamp(), 0);
     if !crate::sharing::room_library::is_open(&channel_id) {
         send_answer(socket, state, db, channel_id, sender, request_id, &LibraryAnswer::Closed).await;
         return;

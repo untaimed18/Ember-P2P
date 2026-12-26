@@ -622,6 +622,7 @@ peer_count    (u16 LE)
     </div>
     <ul>
       <li><strong>Moderation is local.</strong> A ban stops honest clients from showing that member and stops them being served. It is not a network-level eviction, and someone running a modified client can ignore it.</li>
+      <li><strong>Who is in the room.</strong> From 1.9.2, closing Ember shows you as offline in your rooms at once to members on 1.9.2 or later, and you stay a member. Someone whose Ember stops without closing, such as in a crash or a power cut, is shown as offline after five to six minutes in a room with up to ten people there, or after up to 20 minutes in a larger room, in a room of two where your Ember has no other Ember users to compare with, or to members on an older Ember.</li>
       <li><strong>Public listings can be spammed.</strong> Discover shows what people published, and nobody vets it.</li>
       <li><strong>A room holds up to 256 members</strong> and a message up to 3,728 bytes, or 3,592 when it replies to another; an edit holds 32 bytes less (3,696, or 3,560 for a reply). A longer line could not reach members behind a relay, so Ember refuses it rather than delivering it to only some of the room.</li>
       <li><strong>History is what your device kept.</strong> Rooms are not archived anywhere central. When you join, members near you share recent messages; older conversation you were not present for is gone.</li>
