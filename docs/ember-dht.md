@@ -51,13 +51,18 @@ gets in through, in rough order of who arrives first:
    are retried after 60 seconds, doubling to 10 minutes
    (`EMBER_RENDEZVOUS_FIRST_RETRY_SECS` up to
    `EMBER_RENDEZVOUS_LOOKUP_INTERVAL_SECS`); once one has, they wait the
-   full 10 minutes. Lookups stop once the table reaches one k-bucket.
+   full 10 minutes. Past one k-bucket of verified contacts they slow to one
+   an hour (`EMBER_RENDEZVOUS_SETTLED_SECS`) rather than stopping, since the
+   key is where nodes that joined since are listed.
 2. **The KAD bridge.** Ember peers noticed in ordinary KAD traffic get
    DHT-pinged so their signed `PONG` folds them into the routing table.
    Capped at `EMBER_KAD_BRIDGE_MAX_PINGS` per maintenance cycle, plus a fast
    pass of up to `EMBER_BRIDGE_FAST_MAX_PINGS` every
    `EMBER_BRIDGE_FAST_INTERVAL` off the 1 Hz search timer while the table is
-   starved, and quiet above `EMBER_KAD_BRIDGE_UNTIL_CONTACTS`. Candidates the
+   starved, and at most `EMBER_KAD_BRIDGE_SETTLED_MAX_PINGS` (4) a cycle above
+   `EMBER_KAD_BRIDGE_UNTIL_CONTACTS`. A peer the table holds, in a bucket or
+   waiting in a replacement cache, is never dialled, and one that answered but
+   found no room rests for half an hour. Candidates the
    ban list or the private-IP setting refuses are skipped. The IP filter
    (`ipfilter.dat`) is not consulted anywhere in the DHT: the default list
    blocks whole hosting and VPN networks, and applying it kept those users out
@@ -74,7 +79,7 @@ gets in through, in rough order of who arrives first:
    contacts they hold (`EMBER_EXT_DHT_CONTACT_REQ`). This is the only path that
    needs no dialable UDP address for the peer introducing us.
 5. **DHT gossip** (`FOUND_NODE` / `PEER_LIST` / `ANNOUNCE_PEER`) and
-   **`nodes_ember.dat`** (up to `EMBER_PERSIST_MAX_CONTACTS` = 200) once
+   **`nodes_ember.dat`** (up to `EMBER_PERSIST_MAX_CONTACTS` = 1,000) once
    the node has been online before.
 
 The rendezvous server is still used for *friend* NAT traversal and relay.
@@ -718,6 +723,18 @@ measure yet.
 Built ahead of the reading it was waiting on, as it is safe either way: it
 changes nothing on the wire and cannot make a lookup wait longer.
 
+*Changed in 1.9.2.* A stall freed a slot but did not shorten a lookup: it ends
+only once each of the k closest has answered or failed, and one silent node
+among them failed only after two fixed deadlines. Now the second attempt goes
+out when the query stalls (`IterativeSearch::note_resent`), at 2.5 seconds
+(`EMBER_LOOKUP_RESEND_AFTER`) if the node's own round trips do not say sooner,
+and the 5 seconds are final. A handshake that never completed is not tried
+again in the same lookup, since the transport resends message 1 itself. An
+address that let one go unanswered, and that the table has not heard from, is
+passed over by lookups for three minutes (`EMBER_LOOKUP_REST`): peers go on
+naming a node for a while after it has gone, and every lookup that met it waited
+out its handshake again. An answer to a query sent twice is not timed.
+
 **7d. Rendezvous adverts that never become contacts.**
 
 On the 1.7.6 run, 11 of the 20 listed peers matched no contact by IP and UDP
@@ -749,6 +766,15 @@ constants, corrects §9.2's heartbeat names, notes the per-node lookup stall
 script's `bash` may be WSL's, whose Python lacks WeasyPrint; running its one
 `python -m weasyprint` line with the GTK runtime on `PATH` does the same.
 
+*Corrected for 1.9.2*, after comparing it with the code; the PDF still has to be
+rebuilt. The spec now says that a request inside `IK_INIT` waits for a frame that
+proves the address, and that a control `PING` must be answered (§4.2, §4.4);
+gives the transport nonce's byte order (§4.1), the 174-byte callback trailer and
+the bytes an endorsement signs (§7.2), and record types 4 and 5 (§7); and
+corrects what is keyed on the address, the gate ahead of the decrypt, what
+happens to residents when the caps tighten (§12.1, §12.2), a superseded copy's
+answer (§7.4, §12.4) and the save limits (§14).
+
 The original list, kept for reference:
 
 The spec PDF and its HTML source predate the 1.7.7 additive wire changes, so
@@ -776,8 +802,10 @@ likes. What that does and does not buy is in the Sybil note under
 [Hardening and ops](#hardening-and-ops). The remaining step there is a cost on
 identity, such as a proof of work on node ids, and lookups over disjoint paths
 (the S/Kademlia approach). Both change what a valid node is, so this is a
-version bump and a flag day. It matters little at twenty nodes and should land
-before the overlay is worth attacking.
+version bump and a flag day. It mattered little at twenty nodes and should land
+before the overlay is worth attacking. Growth does not raise the price by itself:
+holding every one of the 20 closest slots to a key takes seven /24s, at three
+each, whether the overlay has a hundred nodes or a thousand.
 
 ---
 
@@ -884,6 +912,14 @@ a certainty, which is not the same as gone.
   more branches that lack it, and at most four extra walks in all counting
   second spellings, so a query of four or more such branches still misses the
   files matching only through the rest.
+- A key holds a thousand records and refuses the rest, so a file shared late
+  under a popular word is findable only by its name's other words. From 1.9.2 a
+  search of several words that meets a full key also walks its next longest one
+  (`ember_second_word`), within the same four extra walks. A search for the
+  popular word alone still sees only what the key holds, at most 300 files of it.
+  Under a type, size or extension filter a storer counts only the records inside
+  it, so a hundred of those are taken for a full key. A full key with fewer goes
+  unnoticed, as does one with none, whose storer answers as if it lacked the key.
 - A keyword walk ends once the k closest live contacts and every pinned session
   peer have answered and no record has arrived for 5 seconds, rather than
   exhausting its shortlist; a record held only by a farther node is missed.
@@ -892,7 +928,8 @@ a certainty, which is not the same as gone.
   is filtered locally.
 - A stored record keeps at most 64 keys of its name's words, earliest first, for ordering
   multi-keyword answers, so a match whose other words come later in a long name
-  is served after the matches rather than among them.
+  is served after the matches rather than among them. Since 1.9.2 a searcher
+  stops two pages past the matches, and so misses it if that many come between.
 - Keywords are normalised (NFKC, lowercase, final sigma folded) for Ember keys
   only. A name whose normalised words hash differently from its words as typed
   is published under both; a search walks the normalised key and, when the query
@@ -912,7 +949,9 @@ a certainty, which is not the same as gone.
   allowance and the page ceiling that allowance sizes. Both are two-tier: a peer
   is held to a quarter of the budget while the walk still has somewhere to go, and
   may spend the rest of it once the shortlist is exhausted. See
-  [Closed](#closed).
+  [Closed](#closed). In a one-word search only the first two holders are paged
+  from the front, and the others elsewhere in the key (1.9.2, under
+  [Closed](#closed)).
 - A keyword search may name up to `MAX_FIND_VALUE_KEYS_TOTAL` (23) keywords, but
   only the first eight travel in the count-prefixed run that every build reads.
   The rest ride the constraint block, so a peer predating it intersects on eight
@@ -977,9 +1016,9 @@ settled.
 
   **Its trigger is now observable, and the obvious gauge could not see it.**
   `ember_dht_rendezvous_last_peers` counts what one lookup *returned*, and a
-  KAD source search stops querying at `SOURCE_SEARCH_STOP_THRESHOLD` (20) — so
-  it saturates two orders of magnitude below `MAX_ENTRIES_PER_KEY` (1000) and
-  can never report approaching it. That gauge is a bootstrap canary ("did a cold
+  KAD source search stops querying at `SOURCE_SEARCH_STOP_THRESHOLD` (300) —
+  so it saturates well below `MAX_ENTRIES_PER_KEY` (1000) and can never report
+  approaching it. That gauge is a bootstrap canary ("did a cold
   lookup find anyone"), not an occupancy one.
 
   What can see it is the storer's own load byte, which already arrives on every
@@ -1107,6 +1146,12 @@ against KAD.
   the address is real. Diagnostics: `ember_dht_gossip_leads_rationed` and the
   introducer gauge beside it separate "nobody is naming anyone reachable" from
   "a few peers are naming a great many unreachable ones".
+
+  From 1.9.2 a table that has finished joining probes only the leads it kept
+  (`gossip_lead_worth_probing`), in a bucket or a replacement cache, which is
+  where any node that belongs in our buckets is. The rest have no slot an answer
+  could win. One that ignored a probe is not probed again at that address for ten
+  minutes on a further mention; the liveness pass still tries it.
 
   Being keyed on the introducer's /24, a fresh keypair no longer resets the
   record; only a fresh /24 does, which is a rate limit rather than a defence —
@@ -1287,6 +1332,23 @@ against KAD.
   still names one buddy, and a buddy bounces callbacks only for the files it
   carried (`callbacks_reach_the_publisher_through_each_of_its_buddies`).
 
+  From 1.9.2 a searcher that has never met a record's buddy looks it up
+  (`ember_buddies::BuddyLookups`). A `CALLBACK_REQ` goes only to a buddy heard
+  from at the endpoint it signed, and that used to mean a table contact: always
+  so at 40 nodes, about one time in five at 500. The walk goes toward the id one
+  bit off the buddy's own, since a walk never asks the node it is named after,
+  and a buddy that answers counts though its bucket has no room for it
+  (`EmberDht::seek_buddy`). Nothing is sent to the trailer's address on its word.
+  At most four walks a minute, two at once and three per file in ten minutes;
+  the source takes the relay path meanwhile. A buddy not reached is left alone for
+  an hour, so a file's next walks go to buddies not tried yet.
+
+  A buddy that restarts forgets whom it relays for, and says nothing when it
+  drops a callback. The publisher notices its Noise session with the buddy being
+  replaced (`BuddySessions`) and proxies that buddy's files again, at most every
+  30 minutes. Having the buddy save its table was the alternative: it would help
+  only once the buddy had updated, and put a list of who shares what on its disk.
+
   **"If abuse appears" is now a number rather than a judgement.**
   `MAX_STORE_IDENTITIES_PER_ADDR` (8) is the only cap keyed on something a
   keypair cannot mint, so it is the only place a rotating-identity flood shows
@@ -1395,6 +1457,127 @@ bump. What was weighed and held back is item 7.
   resend once its own dial has completed, which could leave the two ends on
   different sessions. The cost is a round trip before the higher key's first
   message in an honest crossing.
+
+**Lookups and searches, 1.9.2** — no wire change. The seconds and counts are
+from a model of the walk, not a live run.
+
+- Replicas of a popular word are read in different places
+  (`IterativeSearch::next_spread_window`). They hold a key in much the same
+  order, so paging all twenty from the front read the same first records twenty
+  times and ended there: about 120 files of a key holding a thousand, in some
+  540 queries. Spread, a search fills its 300 in about 125. The first two
+  holders still read in order, so a key held by one or two nodes is read as
+  before. Positions count as read only by records whose signatures checked out,
+  and by two /24s, so a node cannot steer the others off records by claiming to
+  have served them. Not for presence, source or listing lookups, which want the
+  newest copy of a record.
+- A search of several words takes only the records its rows would be built from
+  (`ember_record_filter`, the row builder's own test), so the rest no longer
+  spend its file budget or keep it from settling, and it stops paging a node two
+  pages past the last match. The rest still count for the node that serves them,
+  once their signatures check out (`vouch_for_unshown`, at most 1,200 of a
+  search's 2,400 checks and 300 a /24): a query like `windows 11`, whose second
+  word is too short to be hashed, has to page past them to reach its matches.
+- A lookup's failed entries no longer take the places of live nodes, and a
+  `FIND_NODE` keeps five entries past k (`FIND_NODE_SPARES`) for the ones yet to
+  fail, so a publish finds twenty live nodes rather than eighteen when one in
+  eight is gone.
+- Several lookups waiting on one contact when it goes quiet are one strike, not
+  one each (`ContactSilence::take_strike`). Three evict, and a gap of a few
+  seconds used to be enough.
+- How a lookup ends: see item 7c.
+
+**Sessions and storage, 1.9.2** — no wire change.
+
+- Two requests a second or more apart that go unanswered, with nothing heard
+  since the first, have the next send dial the peer afresh
+  (`EmberTransport::note_unanswered`). A peer that restarted used to be sent to
+  on a session it no longer had until a liveness ping was missed, some ten
+  minutes on. The old session is still read, and the contact takes no strike. A
+  batch counts only when the storer had stated its budget, as one over budget is
+  dropped without an ack.
+- A contact that says it is firewalled no longer counts towards the k closest
+  when a storer decides whether a key is its to hold (`store_proximity_ok`). No
+  publisher or searcher is ever given it, so counting it cost a record copies.
+- A source republish goes to the nodes its lookup found, not to the ones of them
+  our table kept (`ember_publish_targets_for`). A set is good for four hours, two
+  rounds of sources, but from half an hour on only nodes the table held were used
+  and the rest made up from its own closest, which refuse a distant key: in a
+  model, 8 of 20 copies landed at 500 nodes and 13 at 200. A node known to have
+  left (two rounds of batches unanswered with no ack between, or evicted) is taken
+  out, and a set down to fewer than fifteen after losing one is looked up again
+  (`drop_gone_publish_targets`).
+- Those sets have room for about 4,600 files' source keys (`EMBER_PUBLISH_TARGETS_MAX`,
+  5,632 sets, some 14 MB at the most), keyword sets go first but not below 1,024,
+  and waits that have ended no longer count towards the 4,096 that may be open.
+- A store that trims remembers how far it reached (`TrimMark`) and refuses or
+  declines new keys past it, as *store full*, instead of taking and acking what
+  the next trim drops. It still takes a key it is one of the five closest
+  reachable nodes to (`KEPT_WHILE_FULL`), or one within half the distance to its
+  own k-th closest (`least_reach`), and it refuses only while it holds at least
+  what a trim leaves, so a refusal never costs it room it has. Records filed next
+  to a node's public ID can pull the boundary in to it, as they could always push
+  everyone else's records out; what they cannot do is keep the store shut once
+  they lapse. A restart starts without a boundary.
+- A trim keeps records only a key's owner can make (room governance, key epochs,
+  feed heads), nearest first, up to an eighth of the store (`OWNER_MADE_SHARE`);
+  past that they go by distance. And it stops taking a publisher's keys first
+  once it is back under its share.
+- Our presence in a room goes out at once as before and again to the nodes a
+  lookup for its key found, as key epochs do, with four lookups a minute of its
+  own (`PRESENCE_LOOKUPS_PER_CYCLE`).
+- The publish heartbeat splits stores by whose record it was and shows *not
+  closest* apart, and the store line counts an older copy than the one held apart
+  from an invalid record.
+- Datagrams on a proven session have a budget of their own ahead of the decrypt
+  (`check_ember_session_rate_limit`). At the 40 a second everyone shares, most of
+  a room transfer's window was dropped before the room budget was asked.
+
+**Growing past one table, December 26, 2026** — an audit of the overlay at its
+new size, and what 1.9.2 does about it. No wire change.
+
+The numbers that prompted it, from one node over a week: verified contacts went
+from 40 to 68, store failures from 8.8% to 15.2%, and a publish waited up to 540
+seconds on its target lookup. 68 verified contacts means an overlay of a little
+over a hundred nodes. A table holds about 64 of them at a hundred nodes, 84 at
+200, 112 at 500 and 130 at 1,000, so up to a hundred it was most of the network,
+and past that it is not. The design had been tuned, and `ember_sim` run, at 20
+to 40.
+
+What held: the diversity tiers tighten at 80 verified contacts and prune at 100
+without flapping, the liveness budget reaches every contact in about eleven
+minutes at any size this will see, and a node takes exactly the keys it is among
+the 20 closest to.
+
+What did not, and changed:
+
+- **Target sets.** A node a lookup found was used for half an hour unless the
+  table held it. Past a hundred nodes the table holds fewer and fewer of them (of
+  a key's 20 closest, 13 at 200 nodes and 5 at 1,000), so a source republished
+  two hours later went largely to nodes that refused it. A set now keeps its
+  nodes for its whole life, less those known to have left
+  (`drop_gone_publish_targets`).
+- **Gossip probes and the KAD bridge** kept pinging peers the table had no room
+  for, or already held in a replacement cache. See
+  [Hardening and ops](#hardening-and-ops) and [How a node joins](#how-a-node-joins).
+- **Bucket refresh** was put off by any frame from a contact in the bucket, and
+  liveness pings draw one about every ten minutes, so it never ran. It now goes
+  by when a lookup last targeted the bucket (`RoutingTable::note_lookup`). Only
+  the sixteen farthest buckets are looked at, which bounds it to sixteen walks an
+  hour, and an empty one is asked about when the nearer buckets hold somebody.
+- **"Gossip refused"** counted a peer in a replacement cache each time it was
+  named. It now counts only peers we did not hold.
+- **Node lookups** no longer open by asking the peers held for eD2K sessions,
+  which only a thin table or a LAN island has a use for there.
+
+`ember_sim_growth` measures this: nodes that join one at a time and know only
+whom they have met, real lookups, loss, and dead and firewalled nodes, on
+overlays of up to 500. Its test fails if a republish stops reaching the nodes a
+search asks.
+
+Left, each with its condition, in [future-plan.md](future-plan.md), section 5:
+storing our own library on 10 nodes, and node identities that cost something
+(item 7f).
 
 ---
 

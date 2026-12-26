@@ -1070,15 +1070,15 @@ pub(super) struct NetworkState {
     /// [`ember_publish_awaits_lookup`].
     ///
     /// Each entry is resolved through the table at send time, so a contact it
-    /// still holds is addressed where the table says, and anyone it evicted,
-    /// faulted or filtered out drops away rather than being dialled at a
-    /// remembered address for the entry's four-hour life. The contacts are kept
-    /// whole for the one exception: within [`EMBER_PUBLISH_TARGETS_DETACHED_SECS`]
-    /// of the lookup, a node it found but the table did not keep is still used.
-    /// A far key's closest nodes all fall in one bucket, which is already full,
-    /// and their replacement-cache slots are taken by the next lookup there —
-    /// so resolving by ID alone lost most of a fresh answer within the minute
-    /// it took to publish against it.
+    /// still holds is addressed where the table says. The contacts are kept
+    /// whole for the ones it does not: a far key's closest nodes all fall in one
+    /// bucket, which is already full, and their replacement-cache slots are
+    /// taken by the next lookup there. Resolving by ID alone lost most of a
+    /// fresh answer within the minute it took to publish against it, and doing
+    /// so from half an hour on sent each two-hourly source round mostly to our
+    /// own table's closest, which refuse a distant key: some twelve of its
+    /// twenty copies on an overlay of 500. A node that is known to have left is
+    /// taken out instead; see [`drop_gone_publish_targets`].
     pub(super) ember_publish_targets: HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)>,
     /// Keys waiting for such a lookup, oldest first, behind those a publish
     /// waits on (see [`ember_publish_awaits_lookup_in`]). On a small table
@@ -1086,8 +1086,8 @@ pub(super) struct NetworkState {
     /// from the table now and gets a better set for its next republish.
     pub(super) ember_publish_target_queue: std::collections::VecDeque<[u8; 16]>,
     /// Keys whose publish is waiting on a target lookup: when the wait began,
-    /// and whether the lookup has since ended, whatever it found. See
-    /// [`ember_publish_awaits_lookup`].
+    /// and whether the lookup has since ended without finding anyone. One that
+    /// found a set takes its wait with it. See [`ember_publish_awaits_lookup`].
     pub(super) ember_publish_target_waits: HashMap<[u8; 16], (i64, bool)>,
     /// When the current minute of awaited target lookups began, and how many
     /// it has started. See [`EMBER_MAX_AWAITED_TARGET_LOOKUPS_PER_MIN`].
@@ -1142,6 +1142,12 @@ pub(super) struct NetworkState {
     pub(super) outside_probe_last: Option<(std::time::Instant, std::net::Ipv4Addr, u16)>,
     /// When we last pinged our named source buddy to keep its path to us open.
     pub(super) ember_buddy_keepalive_at: Option<std::time::Instant>,
+    /// The Noise session last seen with each named buddy, to notice one that
+    /// restarted and forgot the files it carries for us.
+    pub(super) ember_buddy_sessions: super::ember_buddies::BuddySessions,
+    /// Lookups for buddies firewalled sources name and we have never met, and
+    /// the callbacks waiting on them.
+    pub(super) ember_buddy_lookups: super::ember_buddies::BuddyLookups,
     /// The external address `ember_reach_witness` and `ember_udp_reachable_at`
     /// were earned under. The evidence is dropped when the address moves to a
     /// different one, not when it is merely unknown for a while: KAD
@@ -1162,9 +1168,9 @@ pub(super) struct NetworkState {
     /// gone unanswered, so it moves through the `ember_noise_keys` cache
     /// instead of re-pinging the same freshest few every cycle, while still
     /// retrying a peer — after [`bridge_retry_after`], which lengthens with the
-    /// count — so one lost ping isn't final. Cleared for a peer as soon as it
-    /// sends us anything, so proven-reachable peers never carry a backoff.
-    /// Only consulted while the table is still sparse.
+    /// count — so one lost ping isn't final. Anything a peer sends us clears its
+    /// count, so proven-reachable peers never carry a backoff, only the rest in
+    /// [`EMBER_BRIDGE_ANSWERED_REST`] if the table found no room for them.
     pub(super) ember_kad_bridge_attempted: HashMap<(Ipv4Addr, u16), (std::time::Instant, u32)>,
 
     /// When the 1 Hz cold-start bridge pass last ran, so it keeps its own
@@ -1502,6 +1508,9 @@ pub(super) struct NetworkState {
     /// Each node's lookup round trips, which set its queries' budgets; see
     /// `ember_dht::LookupRttTable`.
     pub(super) ember_lookup_rtt: super::ember_dht::LookupRttTable,
+    /// Silence already held against a contact, and addresses that have just
+    /// ignored a handshake; see `ember_dht::ContactSilence`.
+    pub(super) ember_contact_silence: super::ember_dht::ContactSilence,
     /// Iterative-lookup waiters keyed by `search_id`. Resolved with the
     /// closest contacts that responded once the search converges (or
     /// with an empty set if it times out).
@@ -2008,13 +2017,21 @@ pub(super) struct EmberSearchRequest {
     pub(super) deadline: std::time::Instant,
     /// When it was sent: the start of its round trip.
     pub(super) sent_at: std::time::Instant,
-    /// When its node's own round trips say it should have answered, if that is
-    /// before `deadline`. Past it the query is stalled, not failed: the search
-    /// asks someone else meanwhile and still takes the answer until `deadline`.
+    /// When its node should have answered: what its own round trips say, or half
+    /// the budget if that is sooner. `None` behind a handshake. Past it the
+    /// query is stalled, not failed: it is sent once more, the search asks
+    /// someone else meanwhile, and the answer is still taken until `deadline`.
     /// See `ember_dht::LookupRttTable`.
     pub(super) stall_at: Option<std::time::Instant>,
     /// Whether the sweep has already stalled it.
     pub(super) stalled: bool,
+    /// The query as it was sent, for sending it again when it stalls; empty
+    /// behind a handshake. The same frame, so either answer finds this entry.
+    pub(super) frame: Vec<u8>,
+    /// Whether it went out twice, so its answer times neither.
+    pub(super) resent: bool,
+    /// The key of the node it went to.
+    pub(super) noise_pub: [u8; 32],
     /// Unix time the query was issued, so the sweep can tell whether the peer
     /// has been heard from since. Same rule as the liveness ping: a peer that
     /// answered something else while this query was outstanding is alive, and

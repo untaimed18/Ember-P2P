@@ -976,15 +976,16 @@ impl DiscoveredSource {
     /// TCP-dialling the unverified NAT address.
     ///
     /// `buddy_endpoint_corroborated` **must** come from
-    /// `EmberDht::buddy_endpoint_corroborated`, which asks whether a contact we
+    /// `EmberDht::buddy_endpoint_corroborated`, which asks whether a node we
     /// have actually heard from holds the trailer's address and keys. It is a
     /// required argument rather than something this function derives because
     /// `DiscoveredSource` has no routing table — but it is not optional
     /// *information*: [`SourceBuddy::endorsement_covers`] verifies the
     /// endorsement under a key the publisher itself supplies, so on its own it
-    /// binds the endpoint to nobody. Passing `true` without asking the routing
-    /// table re-opens a third-party reflection primitive; there is no caller for
-    /// which that is correct.
+    /// binds the endpoint to nobody. Sending on a `true` that nobody asked the
+    /// engine for re-opens a third-party reflection primitive. The one caller
+    /// that passes a bare `true` sends nothing: it asks whether a buddy we have
+    /// not met is all that is missing, and so worth looking up.
     pub fn takes_callback(
         &self,
         searcher_tcp_firewalled: bool,

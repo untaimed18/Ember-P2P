@@ -1594,10 +1594,17 @@ pub(super) async fn flush_ember_batch_publish(socket: &UdpSocket, state: &mut Ne
                 stats.frames_sent += 1;
                 stats.records_sent += taken;
             }
+            // Over its budget a storer drops a batch without a word, which only
+            // one that has stated its budget can be paced clear of.
+            let silence_from = state
+                .ember_dht
+                .peer_store_budget(&node_id)
+                .map(|_| std::time::Instant::now());
             state.ember_batch_publish.in_flight.insert(
                 wire_req_id,
                 EmberBatchInFlight {
                     node_id,
+                    silence_from,
                     records: carried,
                     deadline: ember_batch_ack_deadline(
                         std::time::Instant::now(),
@@ -1807,6 +1814,8 @@ pub(super) fn maybe_finish_ember_publish(state: &mut NetworkState, publish_id: u
                 diag.ember_dht_buddy_forward_stores_failed =
                     diag.ember_dht_buddy_forward_stores_failed.saturating_add(failed);
             } else {
+                state.ember_publish_pass.single_stores.answered += acked as usize;
+                state.ember_publish_pass.single_stores.unanswered += failed as usize;
                 state.ember_diagnostics.ember_dht_stores_acked = state
                     .ember_diagnostics
                     .ember_dht_stores_acked
@@ -1991,6 +2000,10 @@ pub(super) const EMBER_PERSIST_MAX_RECORDS: usize = ember::dht::store::MAX_RESID
 ///
 /// Long enough that a republish reuses the lookup rather than paying for a new
 /// one, short enough that the set still reflects a network peers join and leave.
+/// Sources go out every two hours, so one lookup serves two rounds: a library of
+/// three thousand files asks for about a dozen a minute rather than twenty-five.
+/// A set that loses its nodes sooner is given up sooner, see
+/// [`drop_gone_publish_targets`].
 pub(super) const EMBER_PUBLISH_TARGETS_TTL_SECS: i64 = 4 * 3600;
 
 /// Fewest target lookups started per maintenance cycle while any are queued.
@@ -2056,15 +2069,6 @@ pub(super) fn ember_target_lookups_this_cycle(queued: usize) -> usize {
         .clamp(EMBER_MAINT_MIN_TARGET_LOOKUPS, EMBER_MAINT_MAX_TARGET_LOOKUPS)
 }
 
-/// How long after a lookup a node it found is used even though the routing
-/// table did not keep it. See [`NetworkState::ember_publish_targets`].
-///
-/// Long enough to cover the wait between the lookup landing and the publish
-/// tick that uses it; short enough that the node answered us minutes ago, not
-/// hours, which is what the table's own liveness checks would otherwise vouch
-/// for.
-pub(super) const EMBER_PUBLISH_TARGETS_DETACHED_SECS: i64 = 30 * 60;
-
 /// Longest a publish waits on its target lookup before going to our own
 /// table's closest anyway. The lookup may never run — the search pool full,
 /// the queue full, every send failing — and a file must not sit unpublished
@@ -2072,14 +2076,144 @@ pub(super) const EMBER_PUBLISH_TARGETS_DETACHED_SECS: i64 = 30 * 60;
 pub(super) const EMBER_PUBLISH_LOOKUP_WAIT_SECS: i64 = 10 * 60;
 
 /// Publishes that may be waiting on lookups at once. Past it, new keys
-/// publish from the table as they did before waits existed.
+/// publish from the table as they did before waits existed. Only waits still
+/// holding a publish back count: one that ended is kept for a while so its key
+/// does not wait again, and counting those let a few hours of ordinary
+/// republishing use up every place.
 pub(super) const EMBER_PUBLISH_TARGET_WAITS_MAX: usize = 4096;
 
 /// Keys that may be waiting for a target lookup at once.
 pub(super) const EMBER_PUBLISH_TARGET_QUEUE_MAX: usize = 512;
 
-/// Looked-up target sets kept. Each is at most `K_EMBER_REPLICAS` contacts.
-pub(super) const EMBER_PUBLISH_TARGETS_MAX: usize = 2048;
+/// Looked-up target sets kept.
+///
+/// Room for the source keys of some four and a half thousand files, whose sets
+/// are wanted again in two hours, beside [`EMBER_OTHER_TARGETS_MIN`] others. A
+/// contact is 128 bytes, so a set of `K_EMBER_REPLICAS` is 2.5 KB and all of
+/// them about 14 MB at the very most, reached only by a library that large on an
+/// overlay large enough to need lookups.
+pub(super) const EMBER_PUBLISH_TARGETS_MAX: usize = 5632;
+
+/// Sets kept for keys that are not our own files' source keys, however many of
+/// those there are.
+///
+/// A keyword's set is used within minutes of its lookup, by the file that waited
+/// for it and by others due then that share the word, and has aged out long
+/// before the next round twelve hours on. So these go first, but not down to
+/// none: a file goes out only once every one of its keywords has its set, and
+/// would wait for ever if each took the place of the last.
+pub(super) const EMBER_OTHER_TARGETS_MIN: usize = 1024;
+
+/// Keep `found` as the target set for `key`, making room if need be: an aged-out
+/// set first, then the oldest that is not for one of our `source_keys`, and the
+/// oldest of those only once the others are down to
+/// [`EMBER_OTHER_TARGETS_MIN`]. `source_keys` is only asked for when there is no
+/// room.
+pub(super) fn keep_publish_targets_in(
+    cache: &mut HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)>,
+    key: [u8; 16],
+    found: Vec<ember::dht::EmberContact>,
+    now: i64,
+    source_keys: impl FnOnce() -> HashSet<[u8; 16]>,
+) {
+    if cache.len() >= EMBER_PUBLISH_TARGETS_MAX && !cache.contains_key(&key) {
+        cache.retain(|_, (_, at)| now.saturating_sub(*at) < EMBER_PUBLISH_TARGETS_TTL_SECS);
+    }
+    if cache.len() >= EMBER_PUBLISH_TARGETS_MAX && !cache.contains_key(&key) {
+        let sources = source_keys();
+        let oldest = |source: bool| {
+            cache
+                .iter()
+                .filter(|(k, _)| sources.contains(*k) == source)
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| *k)
+        };
+        let others = cache.keys().filter(|k| !sources.contains(*k)).count();
+        let victim = if others > EMBER_OTHER_TARGETS_MIN {
+            oldest(false)
+        } else {
+            oldest(true).or_else(|| oldest(false))
+        };
+        if let Some(victim) = victim {
+            cache.remove(&victim);
+        }
+    }
+    cache.insert(key, (found, now));
+}
+
+/// File what a target lookup for `key` found, for the publishes that go there.
+///
+/// Each node answered the walk over a Noise session to the address and key the
+/// shortlist holds, so that is what is kept, stamped as heard from: the
+/// shortlist's copy of a contact learned from `FOUND_NODE` never reads as
+/// verified. The wait on the lookup goes, since the set now answers for the key;
+/// left behind, it would have the key publish from our own table once the set
+/// is given up.
+pub(super) fn file_ember_publish_targets(
+    state: &mut NetworkState,
+    key: [u8; 16],
+    contacts: Vec<ember::dht::EmberContact>,
+    now: i64,
+) {
+    let found = contacts
+        .into_iter()
+        .map(|mut c| {
+            c.last_seen = now;
+            c.failed_queries = 0;
+            c
+        })
+        .collect();
+    let (due, unplaced) = (&state.ember_source_publish_at, &state.ember_publish_unplaced);
+    keep_publish_targets_in(&mut state.ember_publish_targets, key, found, now, || {
+        due.keys()
+            .chain(unplaced.keys().filter(|(_, kind)| *kind == EmberPublishKind::Source).map(|(file, _)| file))
+            .map(ember::dht::publish::source_key)
+            .collect()
+    });
+    state.ember_publish_target_waits.remove(&key);
+}
+
+/// Take the nodes known to have left since their lookup out of the target sets
+/// kept, and let go of a set they leave short.
+///
+/// A set names nodes the table mostly never had room for, so nothing but this
+/// watches them: `gone_since` says when a node stopped answering, and `heard_at`
+/// when the table last heard from it, which counts for more. A set is let go
+/// once it has lost a node and is under three quarters of a replica set, so its
+/// key waits for a fresh lookup before its next publish. Above that a lookup
+/// would be spent on finding a few more copies than there already are.
+pub(super) fn drop_gone_publish_targets(
+    cache: &mut HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)>,
+    gone_since: impl Fn(&ember::dht::EmberNodeId) -> Option<i64>,
+    heard_at: impl Fn(&ember::dht::EmberNodeId) -> Option<i64>,
+) {
+    cache.retain(|_, (found, learned_at)| {
+        let learned_at = *learned_at;
+        let before = found.len();
+        found.retain(|c| {
+            !gone_since(&c.node_id).is_some_and(|since| {
+                since >= learned_at && heard_at(&c.node_id).is_none_or(|heard| heard <= since)
+            })
+        });
+        found.len() == before || found.len() * 4 >= K_EMBER_REPLICAS * 3
+    });
+}
+
+/// [`drop_gone_publish_targets`] against the live state, before a publish pass
+/// reads the sets.
+fn refresh_ember_publish_targets(state: &mut NetworkState) {
+    let now = chrono::Utc::now().timestamp();
+    state.ember_batch_publish.prune_gone(now - EMBER_PUBLISH_TARGETS_TTL_SECS);
+    if !state.ember_batch_publish.any_gone() {
+        return;
+    }
+    let (batches, routing) = (&state.ember_batch_publish, state.ember_dht.routing());
+    drop_gone_publish_targets(
+        &mut state.ember_publish_targets,
+        |id| batches.gone_since(id),
+        |id| routing.get_contact(id).map(|c| c.last_seen),
+    );
+}
 
 /// The nodes to store a record under `key` on.
 ///
@@ -2104,27 +2238,23 @@ pub(super) fn ember_publish_targets_for(
             if !found.is_empty()
                 && now.saturating_sub(*learned_at) < EMBER_PUBLISH_TARGETS_TTL_SECS =>
         {
-            Some((found, *learned_at))
+            Some(found)
         }
         _ => None,
     };
 
     // Resolve the remembered nodes against the table as it is now. Anyone it
-    // still holds is addressed where the table says; anyone since evicted,
-    // faulted or filtered out drops away — except, for a short while after the
-    // lookup, a node the table never kept, whose address the lookup reached it
-    // at minutes ago. See `NetworkState::ember_publish_targets`.
+    // holds is addressed where the table says, and anyone it does not where the
+    // lookup reached them: past a hundred or so nodes the table never had room
+    // for most of what a lookup finds. The ones known to have left are out of
+    // the set already (`drop_gone_publish_targets`).
     let mut out: Vec<ember::dht::EmberContact> = fresh
-        .map(|(found, learned_at)| {
-            let detached_ok =
-                now.saturating_sub(learned_at) < EMBER_PUBLISH_TARGETS_DETACHED_SECS;
+        .map(|found| {
             found
                 .iter()
                 .filter_map(|cached| match routing.get_contact(&cached.node_id) {
                     Some(held) => Some(held.clone()),
-                    None if detached_ok && !routing.definitely_blocked(&cached.addr) => {
-                        Some(cached.clone())
-                    }
+                    None if !routing.definitely_blocked(&cached.addr) => Some(cached.clone()),
                     None => None,
                 })
                 .filter(|c| c.is_verified())
@@ -2158,9 +2288,9 @@ pub(super) fn ember_publish_targets_for(
     // Queue a lookup whenever the cache no longer supplies most of where this
     // publish is actually going, which covers more than an empty or aged entry: an
     // entry can be well inside its TTL and still resolve to few or none of its
-    // nodes, if they have since been evicted, faulted or filtered out. Keying this
-    // on freshness alone left that case publishing to fallbacks for the rest of the
-    // entry's life — worse than holding no entry, which at least asks.
+    // nodes, if they have since been filtered out. Keying this on freshness alone
+    // left that case publishing to fallbacks for the rest of the entry's life —
+    // worse than holding no entry, which at least asks.
     //
     // Measured against what we are actually sending to rather than against
     // `K_EMBER_REPLICAS`, so the threshold means the same thing on a small table as
@@ -2168,11 +2298,11 @@ pub(super) fn ember_publish_targets_for(
     // one out of two is a table with nothing better to offer. An entry carrying most
     // of its set does not re-queue.
     //
-    // That only holds because `get_contact` also searches the replacement cache.
-    // While it did not, a lookup's answers — all close to the key, so all in one
-    // already-full bucket — resolved to almost nothing, every key re-queued on
-    // every publish, and the 512-slot queue stayed pinned, silently dropping
-    // genuinely new keys.
+    // That only holds because a node the table does not hold still counts. A
+    // lookup's answers are all close to the key, so all in one bucket, which is
+    // already full: resolved by the table alone they came to almost nothing, every
+    // key re-queued on every publish, and the 512-slot queue stayed pinned,
+    // silently dropping genuinely new keys.
     //
     // It does not stop the queue filling, though: every key the cache does not
     // hold queues once, the queue drains two a minute, and the cache holds far
@@ -2324,9 +2454,10 @@ pub(super) fn ember_table_is_network(state: &NetworkState) -> bool {
 /// that refused it, and the lookup's answer only served a republish that found
 /// it already expired.
 ///
-/// A key waits at most once per target-set lifetime and at most
-/// [`EMBER_PUBLISH_LOOKUP_WAIT_SECS`]: a lookup that finds nobody, never runs or
-/// times out ends the wait, and the file then publishes from the table as before.
+/// A wait ends with its lookup, and after [`EMBER_PUBLISH_LOOKUP_WAIT_SECS`] at
+/// the latest. One whose lookup found nobody, never ran or timed out is
+/// remembered for a target set's lifetime, and the key publishes from the table
+/// until then rather than waiting again.
 pub(super) fn ember_publish_awaits_lookup(state: &mut NetworkState, key: [u8; 16]) -> bool {
     let table_is_network = ember_table_is_network(state);
     let in_flight = state.ember_publish_target_lookups.values().any(|k| *k == key);
@@ -2365,6 +2496,12 @@ pub(super) fn ember_publish_lookup_gate(state: &NetworkState, key: [u8; 16]) -> 
     )
 }
 
+/// Whether a wait still holds its publish back: its lookup has not ended, nor
+/// has it run past [`EMBER_PUBLISH_LOOKUP_WAIT_SECS`].
+fn ember_target_wait_is_open(&(since, ended): &(i64, bool), now: i64) -> bool {
+    !ended && now.saturating_sub(since) < EMBER_PUBLISH_LOOKUP_WAIT_SECS
+}
+
 /// [`ember_publish_lookup_gate`] over its inputs alone.
 pub(super) fn ember_publish_lookup_gate_in(
     table_is_network: bool,
@@ -2391,7 +2528,11 @@ pub(super) fn ember_publish_lookup_gate_in(
             EmberLookupGate::Ready
         };
     }
-    if waits.len() >= EMBER_PUBLISH_TARGET_WAITS_MAX
+    // Counted only when there are enough of any kind to matter: this is asked
+    // for every key of every due file, and the ended ones are few.
+    let waits_full = waits.len() >= EMBER_PUBLISH_TARGET_WAITS_MAX
+        && waits.values().filter(|wait| ember_target_wait_is_open(wait, now)).count() >= EMBER_PUBLISH_TARGET_WAITS_MAX;
+    if waits_full
         || (!in_flight && !queue.contains(&key) && queue.len() >= EMBER_PUBLISH_TARGET_QUEUE_MAX)
     {
         return EmberLookupGate::Ready;
@@ -2524,9 +2665,12 @@ pub(super) fn ember_publish_lookups_awaited(state: &NetworkState) -> bool {
 }
 
 /// Forget waits older than a target set's lifetime, so a key can wait again
-/// for the lookup its next republish needs.
+/// for the lookup its next republish needs, and the sets that have reached it.
 pub(super) fn prune_ember_publish_target_waits(state: &mut NetworkState) {
     let now = chrono::Utc::now().timestamp();
+    state
+        .ember_publish_targets
+        .retain(|_, (_, at)| now.saturating_sub(*at) < EMBER_PUBLISH_TARGETS_TTL_SECS);
     state
         .ember_publish_target_waits
         .retain(|_, (since, _)| now.saturating_sub(*since) < EMBER_PUBLISH_TARGETS_TTL_SECS);
@@ -2558,11 +2702,25 @@ pub(super) const KEY_RECORD_LOOKUP_TRIES: u8 = 2;
 pub(super) const KEY_RECORD_MIN_LOOKUPS: usize = 2;
 pub(super) const KEY_RECORD_MAX_LOOKUPS: usize = 8;
 
+/// Lookups for our own room presence started per maintenance cycle, apart from
+/// those of key epochs, as presence cannot wait behind a large room's renewal.
+///
+/// As many as rooms announced in a cycle (`maybe_publish_channel_presence`), so
+/// none falls behind: a user in fifty rooms asks for some three or four a
+/// minute, since a key lasts [`ember::channel::PRESENCE_EPOCH_SECS`] and what
+/// its lookup found serves every announce under it.
+pub(super) const PRESENCE_LOOKUPS_PER_CYCLE: usize = 4;
+
+/// How long a held presence record waits for its lookup: until the next announce,
+/// which holds a newer one, usually under another key.
+pub(super) const PRESENCE_HOLD_SECS: i64 = ember::channel::PRESENCE_REPUBLISH_SECS;
+
 /// Held keys whose lookup has landed that one search tick publishes.
 pub(super) const KEY_RECORD_FLUSH_PER_TICK: usize = 8;
 
-/// Key-epoch records sent to our own table's closest, held until a lookup has
-/// found the nodes really closest to their key. See [`hold_key_record_in`].
+/// Key-epoch and presence records sent to our own table's closest, held until a
+/// lookup has found the nodes really closest to their key. See
+/// [`hold_key_record_in`].
 #[derive(Debug, Clone)]
 pub(super) struct KeyRecordHold {
     pub records: Vec<ember::dht::publish::SignedRecord>,
@@ -2571,12 +2729,25 @@ pub(super) struct KeyRecordHold {
     /// Lookups started for it.
     pub lookups: u8,
     /// The nodes its own lookup found, and when. Kept here rather than in the
-    /// library's target cache: the set is published against once, at once,
-    /// and would only push library sets out of that cache.
+    /// library's target cache: a key epoch's set is published against once, at
+    /// once, and would only push library sets out of that cache. A presence
+    /// key's is filed there as well, for the next announce under the same key
+    /// (see [`note_key_record_lookup_landed`]).
     pub found: Option<(Vec<ember::dht::EmberContact>, i64)>,
 }
 
-/// Whether a key-epoch record under `key` should also be held for a target
+impl KeyRecordHold {
+    /// Whether what is held is our presence in a room, whose key is good for
+    /// minutes where a key epoch's is good for weeks.
+    pub(super) fn is_presence(&self) -> bool {
+        use ember::dht::publish::{channel_kind_from_data, CHANNEL_KIND_PRESENCE};
+        self.records
+            .iter()
+            .all(|record| channel_kind_from_data(&record.data) == Some(CHANNEL_KIND_PRESENCE))
+    }
+}
+
+/// Whether a key-epoch or presence record under `key` should also be held for a target
 /// lookup: the table no longer is the network's answer (see
 /// [`ember_table_is_network`]) and no lookup has answered for the key
 /// lately.
@@ -2603,6 +2774,12 @@ pub(super) fn key_record_needs_lookup_in(
 /// on it either. They go out at once to our own table's closest, which is the
 /// network's answer on a small overlay, and again from here to the nodes the
 /// lookup found, which a storer past k contacts requires (`store_proximity_ok`).
+///
+/// Our presence in a room goes the same way, for the same reason: its key
+/// changes every quarter of an hour, so a publish that waited for the lookup
+/// would leave us missing from the room meanwhile, and one that never asked put
+/// a member of a large overlay where nobody's walk ends for about one key in
+/// eleven at 500 nodes.
 pub(super) fn hold_key_record_in(
     holds: &mut HashMap<[u8; 16], KeyRecordHold>,
     queue: &mut VecDeque<[u8; 16]>,
@@ -2682,13 +2859,17 @@ pub(super) fn note_key_record_lookup_landed(
     key: [u8; 16],
     contacts: &[ember::dht::EmberContact],
 ) {
+    let now = chrono::Utc::now().timestamp();
+    if !contacts.is_empty() && state.ember_key_record_holds.get(&key).is_some_and(KeyRecordHold::is_presence) {
+        file_ember_publish_targets(state, key, contacts.to_vec(), now);
+    }
     note_key_record_lookup_landed_in(
         &mut state.ember_key_record_holds,
         &mut state.ember_key_record_queue,
         &mut state.ember_key_records_ready,
         key,
         contacts,
-        chrono::Utc::now().timestamp(),
+        now,
     );
 }
 
@@ -2702,7 +2883,7 @@ pub(super) fn note_key_record_lookup_landed_in(
 ) {
     if let Some(hold) = holds.get_mut(&key).filter(|_| !contacts.is_empty()) {
         // Heard from over a session on this walk, as the library's sets are
-        // filed (see `maybe_finish_ember_search`).
+        // filed (see `file_ember_publish_targets`).
         let found = contacts
             .iter()
             .cloned()
@@ -2717,20 +2898,41 @@ pub(super) fn note_key_record_lookup_landed_in(
     note_key_record_lookup_ended_in(holds, queue, ready, key, !contacts.is_empty());
 }
 
-/// Drop holds past [`KEY_RECORD_HOLD_SECS`], and the queued and ready keys
-/// they leave behind, so both stay within the holds.
+/// Drop holds past [`KEY_RECORD_HOLD_SECS`], or [`PRESENCE_HOLD_SECS`] for
+/// presence, and the queued and ready keys they leave behind, so both stay
+/// within the holds.
 pub(super) fn prune_key_record_holds_in(
     holds: &mut HashMap<[u8; 16], KeyRecordHold>,
     queue: &mut VecDeque<[u8; 16]>,
     ready: &mut VecDeque<[u8; 16]>,
     now: i64,
 ) {
-    holds.retain(|_, hold| now.saturating_sub(hold.held_at) < KEY_RECORD_HOLD_SECS);
+    holds.retain(|_, hold| {
+        let kept_for = if hold.is_presence() { PRESENCE_HOLD_SECS } else { KEY_RECORD_HOLD_SECS };
+        now.saturating_sub(hold.held_at) < kept_for
+    });
     queue.retain(|key| holds.contains_key(key));
     ready.retain(|key| holds.contains_key(key));
 }
 
-/// Key-record lookups to start this cycle with `queued` keys waiting: enough
+/// Take the first queued key whose kind still has a lookup left this cycle,
+/// leaving the rest in their order. A key nothing is held under any more is
+/// taken too, for the caller to drop.
+pub(super) fn take_next_key_record_in(
+    queue: &mut VecDeque<[u8; 16]>,
+    holds: &HashMap<[u8; 16], KeyRecordHold>,
+    presence_left: usize,
+    epochs_left: usize,
+) -> Option<[u8; 16]> {
+    let at = queue.iter().position(|key| match holds.get(key) {
+        Some(hold) if hold.is_presence() => presence_left > 0,
+        Some(_) => epochs_left > 0,
+        None => true,
+    })?;
+    queue.remove(at)
+}
+
+/// Key-epoch lookups to start this cycle with `queued` keys waiting: enough
 /// to reach every one within half its hold, up to [`KEY_RECORD_MAX_LOOKUPS`]
 /// a cycle. That cap reaches some 720 keys in half a hold and 1440 in a whole
 /// one, so the tail of a renewal of more keys than that lapses with its hold
@@ -2817,17 +3019,29 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
         now,
     );
     let table_is_network = ember_table_is_network(state);
-    let mut budget = key_record_lookups_this_cycle(state.ember_key_record_queue.len());
+    let holds = &state.ember_key_record_holds;
+    let presence_queued = state
+        .ember_key_record_queue
+        .iter()
+        .filter(|key| holds.get(*key).is_some_and(KeyRecordHold::is_presence))
+        .count();
+    let mut presence_left = PRESENCE_LOOKUPS_PER_CYCLE;
+    let mut epochs_left = key_record_lookups_this_cycle(state.ember_key_record_queue.len() - presence_queued);
     // Each key is looked at once a cycle, so keys skipped below do not spin.
     let mut left = state.ember_key_record_queue.len();
-    while budget > 0 && left > 0 {
+    while left > 0 {
         left -= 1;
-        let Some(key) = state.ember_key_record_queue.pop_front() else {
+        let Some(key) = take_next_key_record_in(
+            &mut state.ember_key_record_queue,
+            &state.ember_key_record_holds,
+            presence_left,
+            epochs_left,
+        ) else {
             break;
         };
-        if !state.ember_key_record_holds.contains_key(&key) {
+        let Some(presence) = state.ember_key_record_holds.get(&key).map(KeyRecordHold::is_presence) else {
             continue;
-        }
+        };
         if !key_record_needs_lookup_in(table_is_network, &state.ember_publish_targets, key, now) {
             if !state.ember_key_records_ready.contains(&key) {
                 state.ember_key_records_ready.push_back(key);
@@ -2842,7 +3056,11 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
         }
         match start_ember_background_find_node(state, ember::dht::EmberNodeId(key)) {
             Some(search_id) => {
-                budget -= 1;
+                if presence {
+                    presence_left -= 1;
+                } else {
+                    epochs_left -= 1;
+                }
                 if let Some(hold) = state.ember_key_record_holds.get_mut(&key) {
                     hold.lookups = hold.lookups.saturating_add(1);
                 }
@@ -3097,14 +3315,102 @@ pub(super) async fn keep_named_buddy_reachable(socket: &UdpSocket, state: &mut N
         return;
     }
     state.ember_buddy_keepalive_at = Some(now);
-    for buddy in state.ember_named_source_buddies.clone() {
+    let named = state.ember_named_source_buddies.clone();
+    state.ember_buddy_sessions.retain_named(&named);
+    for buddy in named {
         let Some(contact) = state.ember_dht.contact_for(&buddy).cloned() else {
             continue;
         };
         if ember_addr_ip_verdict(state, contact.addr).refuses() {
             continue;
         }
+        let session = state.ember_transport.session_generation(&contact.addr, &contact.noise_pub);
+        if state.ember_buddy_sessions.note_session(buddy, session, now) {
+            let due = make_buddy_files_due(&state.ember_record_buddies, &mut state.ember_source_publish_at, &buddy);
+            info!("Ember: our session with buddy {buddy} was replaced, so it may have restarted; giving it {due} file(s) again");
+        }
+        // Its answer to the last ping would have been heard by now. Two in a
+        // row unheard have this one dial it afresh.
+        if let Some(sent_at) = state.ember_buddy_sessions.note_pinged(buddy, now) {
+            state
+                .ember_transport
+                .note_unanswered(&contact.addr, &contact.noise_pub, sent_at);
+        }
         super::channel_relay::ping_ember_udp_peer(socket, state, contact.addr, Some(&contact.noise_pub)).await;
+    }
+}
+
+/// Make every file whose record names `buddy` due for republish, so it is
+/// proxied through it again. They keep it as their buddy, and go at the pace
+/// its allowance sets. Returns how many there are.
+///
+/// Each due time goes back by a whole interval rather than being forgotten, so
+/// the file placed longest ago still goes first. With them all ranked alike, a
+/// large Library and a buddy that keeps changing sessions left some files
+/// waiting until their records had lapsed. One the clock cannot express has its
+/// time forgotten, which puts it at the front.
+fn make_buddy_files_due(
+    record_buddies: &HashMap<[u8; 16], EmberRecordBuddy>,
+    publish_at: &mut HashMap<[u8; 16], std::time::Instant>,
+    buddy: &ember::dht::EmberNodeId,
+) -> usize {
+    let carried: Vec<[u8; 16]> = record_buddies
+        .iter()
+        .filter(|(_, names)| names.node == *buddy)
+        .map(|(file, _)| *file)
+        .collect();
+    for file in &carried {
+        let Some(due) = publish_at.get_mut(file) else {
+            continue;
+        };
+        match due.checked_sub(EMBER_SOURCE_REPUBLISH) {
+            Some(earlier) => *due = earlier,
+            None => {
+                publish_at.remove(file);
+            }
+        }
+    }
+    carried.len()
+}
+
+#[cfg(test)]
+mod buddy_restart_tests {
+    use super::*;
+
+    /// Only the files the restarted buddy carried are proxied again, the one
+    /// placed longest ago first.
+    #[test]
+    fn a_restarted_buddys_files_fall_due_and_no_others() {
+        let names = |node: u8| EmberRecordBuddy {
+            node: ember::dht::EmberNodeId([node; 16]),
+            ip: Ipv4Addr::new(80, 1, 1, node),
+            udp_port: 4672,
+            noise_pub: [node; 32],
+        };
+        let record_buddies = HashMap::from([([1; 16], names(1)), ([2; 16], names(2)), ([3; 16], names(1))]);
+        // Well after the clock's start, so there is room to go back.
+        let now = std::time::Instant::now() + EMBER_SOURCE_REPUBLISH;
+        let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+        // Placed 90, 90, 30 and 90 minutes ago.
+        let mut publish_at: HashMap<[u8; 16], std::time::Instant> = [(1u8, 30), (2, 30), (3, 90), (4, 30)]
+            .into_iter()
+            .map(|(file, left)| ([file; 16], now + minutes(left)))
+            .collect();
+        let due = make_buddy_files_due(&record_buddies, &mut publish_at, &ember::dht::EmberNodeId([1; 16]));
+        assert_eq!(due, 2);
+        let staleness = |file: u8| {
+            ember_publish_staleness(
+                &HashMap::new(),
+                &publish_at,
+                [file; 16],
+                EmberPublishKind::Source,
+                EMBER_SOURCE_REPUBLISH,
+                now,
+            )
+        };
+        assert!(staleness(1) > staleness(3) && staleness(3).is_some());
+        assert_eq!(staleness(2), None, "another buddy's");
+        assert_eq!(staleness(4), None, "nor one that names no buddy");
     }
 }
 
@@ -3834,6 +4140,8 @@ pub(super) async fn maybe_publish_ember_sources(
     prune_expired_ember_published_sources(state);
     state.ember_proxy_buddies.prune(std::time::Instant::now());
     state.ember_storer_refusals.prune(std::time::Instant::now());
+    // Before either publisher reads the sets; the keyword pass follows this one.
+    refresh_ember_publish_targets(state);
 
     let known_ipv4 = ember_known_ipv4(state);
     // The HighIDs named in the trailers — and the only contacts we PROXY_STORE.

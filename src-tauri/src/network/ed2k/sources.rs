@@ -1766,6 +1766,22 @@ impl PerFileSourceList {
         }
     }
 
+    /// The broker has run out of ways to reach this source, so it goes back to
+    /// the `LowToLowIp` park.
+    ///
+    /// Only a row still waiting on the relay. One whose buddy was found while the
+    /// broker was trying has moved to `WaitCallbackKad`, and parking it here
+    /// would end the callback requests that are now its way in, or hand it a
+    /// fresh budget of them when the park is released.
+    pub fn set_relay_failed(&mut self, ip: Ipv4Addr, port: u16) {
+        if let Some(s) = self.find_mut(ip, port, None) {
+            if matches!(s.state, DownloadSourceState::EmberRelay) {
+                s.state = DownloadSourceState::LowToLowIp;
+                s.state_changed = Instant::now();
+            }
+        }
+    }
+
     /// We can be called back now, so release every `LowToLowIp` park.
     ///
     /// The park never comes due, so otherwise only a fresh report of the peer
@@ -7218,6 +7234,37 @@ mod tests {
         assert!(matches!(pfs.sources[0].state, DownloadSourceState::Downloading));
         pfs.set_failed_with_penalty(ip, 4662, 1, None);
         pfs.set_low_to_low(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::LowToLowIp));
+    }
+
+    /// A relay attempt that fails parks the row it was for, unless the row has
+    /// found its buddy meanwhile and is being called back.
+    #[test]
+    fn a_failed_relay_leaves_a_row_that_moved_to_its_buddy() {
+        let ip = Ipv4Addr::new(198, 51, 100, 14);
+        let mut pfs = PerFileSourceList::new([0x7E; 16], MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_full(ip, 4662, 0));
+        pfs.set_ember_relay(ip, 4662, None);
+        pfs.set_ember_callback_buddy(
+            ip,
+            4662,
+            Ipv4Addr::new(203, 0, 113, 2),
+            4672,
+            [0xAA; 32],
+            [0xB2; 16],
+            [0xBB; 16],
+            None,
+            Some([0xDD; 16]),
+            TEST_ENDORSED_UNTIL,
+            false,
+        );
+        pfs.mark_callback_requested(ip, 4662, None);
+        pfs.set_relay_failed(ip, 4662);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::WaitCallbackKad));
+        assert_eq!(pfs.callback_attempts(ip, 4662, None), 1, "nor is its budget touched");
+
+        pfs.set_ember_relay(ip, 4662, None);
+        pfs.set_relay_failed(ip, 4662);
         assert!(matches!(pfs.sources[0].state, DownloadSourceState::LowToLowIp));
     }
 

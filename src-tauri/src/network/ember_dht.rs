@@ -422,13 +422,17 @@ pub(super) fn ember_store_beat(state: &NetworkState) -> EmberStoreBeat {
         hits: diag.ember_dht_find_value_hits.into(),
         republished: diag.ember_dht_records_republished.into(),
         refused_not_closest: state.ember_dht.store_reject_proximity(),
-        refused_full: rejects.key_cap.saturating_add(rejects.per_key_cap),
+        refused_full: rejects
+            .key_cap
+            .saturating_add(rejects.per_key_cap)
+            .saturating_add(rejects.no_room),
         refused_share: rejects.publisher_cap.saturating_add(rejects.source_ip_cap),
+        refused_older: rejects.older_copy,
         refused_invalid: state
             .ember_dht
             .store_reject_verify()
             .saturating_add(rejects.signature)
-            .saturating_add(rejects.timestamp)
+            .saturating_add(rejects.timestamp.saturating_sub(rejects.older_copy))
             .saturating_add(state.ember_dht.store_reject_source_ip()),
     }
 }
@@ -547,6 +551,12 @@ pub(super) fn ember_rendezvous_id_reused(tracked: Option<SearchId>, sid: SearchI
 /// missed `MAX_FAILED_QUERIES` in a row and promoting a replacement if the
 /// bucket has one waiting.
 pub(super) fn fault_ember_contact(state: &mut NetworkState, node_id: &ember::dht::EmberNodeId, why: &str) {
+    drop_ember_contact_session(state, node_id);
+    evict_ember_contact_if_dead(state, node_id, why);
+}
+
+/// Forget the Noise session held with a contact that has stopped answering.
+pub(super) fn drop_ember_contact_session(state: &mut NetworkState, node_id: &ember::dht::EmberNodeId) {
     // Drop any Noise session with this peer. Sessions are one-sided state:
     // if the peer forgot its half (restart, eviction under session pressure,
     // the transport being toggled off) every frame we send is rejected as
@@ -564,7 +574,6 @@ pub(super) fn fault_ember_contact(state: &mut NetworkState, node_id: &ember::dht
         let noise_pub = contact.noise_pub;
         state.ember_transport.remove_session_for(&addr, &noise_pub);
     }
-    evict_ember_contact_if_dead(state, node_id, why);
 }
 
 /// Count a failed *lookup* query against a contact, without tearing down its
@@ -583,7 +592,15 @@ pub(super) fn fault_ember_contact(state: &mut NetworkState, node_id: &ember::dht
 /// of any peer's `FOUND_NODE`, which can pair a real node's id with an address
 /// that goes nowhere; silence there says nothing about the node the table
 /// holds under that id.
-pub(super) fn fault_ember_search_contact(state: &mut NetworkState, queried: &ember::dht::EmberContact) {
+///
+/// `sent_unix` is when the query went out. Several lookups wait on one contact
+/// at once, and all of them expiring over the same few seconds is one silence,
+/// not three: see [`ContactSilence::take_strike`].
+pub(super) fn fault_ember_search_contact(
+    state: &mut NetworkState,
+    queried: &ember::dht::EmberContact,
+    sent_unix: i64,
+) {
     // Unverified leads have no `last_seen` and are the only bootstrap we
     // hold on a cold join. Publish-target FIND_NODEs (two per tick) plus the
     // liveness ping all land on that one contact; each lookup timeout is 12s
@@ -595,6 +612,10 @@ pub(super) fn fault_ember_search_contact(state: &mut NetworkState, queried: &emb
         .contact_for(&queried.node_id)
         .is_some_and(|c| ember_search_fault_lands(c, queried))
     {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    if !state.ember_contact_silence.take_strike(&queried.node_id, sent_unix, now) {
         return;
     }
     evict_ember_contact_if_dead(state, &queried.node_id, "unresponsive in lookup");
@@ -625,6 +646,11 @@ pub(super) fn evict_ember_contact_if_dead(
     } else {
         debug!("Ember DHT: evicted {why} contact {node_id} (no replacement)");
     }
+    // The table forgets it here, and a target set naming it would otherwise
+    // read that as a node the table never had room for.
+    state
+        .ember_batch_publish
+        .note_gone(*node_id, chrono::Utc::now().timestamp());
     state.ember_diagnostics.ember_dht_contacts_evicted = state
         .ember_diagnostics
         .ember_dht_contacts_evicted
@@ -828,8 +854,10 @@ pub(super) const EMBER_SEARCH_HANDSHAKE_TIMEOUT: std::time::Duration = std::time
 
 /// Fold an answered lookup query into its node's round trips. Only a query sent
 /// on a live session: one that waited behind a handshake timed the handshake.
+/// Nor one sent twice, whose answer could be to either (Karn's rule); the
+/// backoff its stall left gives the next one long enough to be timed.
 fn note_lookup_answer(state: &mut NetworkState, req: &EmberSearchRequest) {
-    if req.handshake_to.is_none() {
+    if req.handshake_to.is_none() && !req.resent {
         let now = std::time::Instant::now();
         state
             .ember_lookup_rtt
@@ -841,6 +869,26 @@ fn note_lookup_answer(state: &mut NetworkState, req: &EmberSearchRequest) {
 /// trips are known. The sweep runs once a second, so a shorter budget would
 /// only be rounded up to the next tick.
 pub(super) const EMBER_LOOKUP_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// The longest a lookup query on a live session waits before it is sent again,
+/// whatever its node's round trips: half the fixed budget, so the second one
+/// has as long to be answered as the first had. A walk cannot end until each
+/// near node has answered or failed, and a retry held back until the fixed
+/// deadline made every silent one of them cost it that budget twice.
+pub(super) const EMBER_LOOKUP_RESEND_AFTER: std::time::Duration = std::time::Duration::from_millis(2500);
+const _: () = assert!(EMBER_LOOKUP_RESEND_AFTER.as_millis() * 2 <= EMBER_SEARCH_QUERY_TIMEOUT.as_millis());
+/// How long lookups leave alone an address that has just let a handshake go
+/// unanswered, when nothing in our table vouches for it.
+///
+/// A node that has gone is still named by every peer yet to notice, for a
+/// quarter of an hour or so, and each lookup that met it waited out the whole
+/// handshake again. Short, because the liveness pings are what find a node that
+/// has come back, and one that speaks to us is vouched for at once.
+pub(super) const EMBER_LOOKUP_REST: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+/// Addresses rested at once, and contacts whose last strike is remembered.
+const CONTACT_SILENCE_MAX: usize = 1024;
+/// How long a strike is remembered once the map is full. Nothing we send a
+/// contact is waited on for longer.
+const STRIKE_MEMORY_SECS: i64 = 60;
 /// Answers a node must have given before its own round trips set its budget.
 const LOOKUP_RTT_MIN_SAMPLES: u32 = 3;
 /// Nodes whose round trips are remembered. Far more than a routing table
@@ -866,11 +914,13 @@ struct LookupRtt {
 /// nodes around it answer in a few hundred milliseconds. Now a node that has
 /// answered [`LOOKUP_RTT_MIN_SAMPLES`] times gets its mean plus four
 /// deviations, never less than [`EMBER_LOOKUP_MIN_TIMEOUT`] and never more than
-/// the fixed budget. Past it the query is stalled, not failed: the search asks
-/// another node in its place and still takes the answer until the fixed
+/// the fixed budget. Past it, or past [`EMBER_LOOKUP_RESEND_AFTER`] if that is
+/// sooner, the query is stalled, not failed: it is sent once more, the search
+/// asks another node meanwhile, and the answer is still taken until the fixed
 /// deadline, so a slow node loses nothing it would have had before. Each stall
-/// doubles the node's budget toward the fixed one (Karn's backoff) so it stops
-/// costing an extra query; an answer resets it, and a late one is measured too.
+/// doubles the node's budget toward the fixed one (Karn's backoff), so a node
+/// that slowed down is soon given time to answer before the second query; an
+/// answer to a query sent once resets it.
 #[derive(Debug, Default)]
 pub(super) struct LookupRttTable {
     by_addr: HashMap<std::net::SocketAddr, LookupRtt>,
@@ -926,6 +976,81 @@ impl LookupRttTable {
     }
 }
 
+/// Silence already accounted for: which contacts it has been held against, and
+/// which addresses it has just been met at.
+#[derive(Debug, Default)]
+pub(super) struct ContactSilence {
+    /// When each contact was last struck, in unix time.
+    struck_at: HashMap<ember::dht::EmberNodeId, i64>,
+    /// Addresses, with the key tried there, whose handshake went unanswered,
+    /// and when. The key too, or a lead pairing a real node's address with a
+    /// key of its own would have that node rested.
+    resting: HashMap<(std::net::SocketAddr, [u8; 32]), std::time::Instant>,
+}
+
+impl ContactSilence {
+    /// Whether something sent to `node` at `sent_unix` and never answered may
+    /// count as a strike, noting it if so.
+    ///
+    /// Not when the contact has been struck since it was sent: both waits ran
+    /// over the same silence. Three strikes evict, and with several lookups
+    /// under way one gap of a few seconds, ours or the contact's, held three
+    /// queries at once and evicted a live contact. A contact that is really
+    /// gone is struck again by whatever is sent to it next.
+    ///
+    /// Nor when it was sent only now: nobody has kept us waiting yet, so what
+    /// failed was the sending, which is ours.
+    pub(super) fn take_strike(&mut self, node: &ember::dht::EmberNodeId, sent_unix: i64, now_unix: i64) -> bool {
+        if sent_unix >= now_unix {
+            return false;
+        }
+        // A stamp ahead of the clock is from before it was set back.
+        if self
+            .struck_at
+            .get(node)
+            .is_some_and(|&struck| sent_unix < struck && struck <= now_unix)
+        {
+            return false;
+        }
+        if self.struck_at.len() >= CONTACT_SILENCE_MAX {
+            self.struck_at
+                .retain(|_, struck| (0..STRIKE_MEMORY_SECS).contains(&now_unix.saturating_sub(*struck)));
+        }
+        if self.struck_at.len() < CONTACT_SILENCE_MAX || self.struck_at.contains_key(node) {
+            self.struck_at.insert(*node, now_unix);
+        }
+        true
+    }
+
+    /// Leave `addr` alone for [`EMBER_LOOKUP_REST`]: it let a handshake to
+    /// `noise_pub` go unanswered.
+    pub(super) fn rest(&mut self, addr: std::net::SocketAddr, noise_pub: [u8; 32], now: std::time::Instant) {
+        let slot = (addr, noise_pub);
+        if self.resting.len() >= CONTACT_SILENCE_MAX && !self.resting.contains_key(&slot) {
+            self.resting
+                .retain(|_, since| now.saturating_duration_since(*since) < EMBER_LOOKUP_REST);
+            if self.resting.len() >= CONTACT_SILENCE_MAX {
+                if let Some(oldest) = self.resting.iter().min_by_key(|(_, since)| **since).map(|(slot, _)| *slot) {
+                    self.resting.remove(&oldest);
+                }
+            }
+        }
+        self.resting.insert(slot, now);
+    }
+
+    /// Whether lookups should pass over `addr` under `noise_pub` for now.
+    pub(super) fn is_resting(
+        &self,
+        addr: std::net::SocketAddr,
+        noise_pub: [u8; 32],
+        now: std::time::Instant,
+    ) -> bool {
+        self.resting
+            .get(&(addr, noise_pub))
+            .is_some_and(|since| now.saturating_duration_since(*since) < EMBER_LOOKUP_REST)
+    }
+}
+
 // ── DHT maintenance (slice 6) ──
 
 /// How often the maintenance loop runs (bucket refresh, liveness pings,
@@ -948,8 +1073,10 @@ pub(super) const EMBER_MAINT_PING_TIMEOUT: std::time::Duration = std::time::Dura
 /// distinction; liveness pings now do too.
 pub(super) const EMBER_MAINT_PING_QUEUED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// A bucket idle for longer than this is refreshed with a random-target
-/// `FIND_NODE` (standard Kademlia bucket refresh ≈ 1 hour).
+/// A bucket no node lookup has targeted for longer than this is refreshed with
+/// a random-target `FIND_NODE` (standard Kademlia bucket refresh ≈ 1 hour).
+/// At most sixteen of them are looked at, so an hour costs no more walks than
+/// that; see [`ember::dht::routing::RoutingTable::buckets_for_refresh`].
 pub(super) const EMBER_BUCKET_REFRESH_SECS: i64 = 3600;
 
 /// A contact not heard from in longer than this is liveness-pinged.
@@ -1001,8 +1128,8 @@ pub(super) const EMBER_MAINT_MAX_PINGS_STARVED: usize = 32;
 /// Bounded above by the starved budget rather than by a new number: the join
 /// path already sustains that rate, so this cannot ask for more traffic than
 /// the code already treats as acceptable. Bucket refresh deliberately does not
-/// scale the same way — there are always exactly `ID_BITS` buckets however
-/// large the network gets, and three a minute already rotates all of them well
+/// scale the same way: only the sixteen farthest buckets are ever refreshed,
+/// however large the network gets, and three a minute reaches all of them well
 /// inside `EMBER_BUCKET_REFRESH_SECS`.
 pub(super) fn ember_maint_ping_budget(starved: bool, contacts: usize) -> usize {
     if starved {
@@ -1143,22 +1270,30 @@ pub(super) fn ember_republish_backlog(state: &NetworkState) -> usize {
 /// Addresses of contacts that have answered us, in the table or held for an
 /// eD2K session: the peers a bridge pass has nothing to learn from.
 pub(super) fn ember_verified_addrs(state: &NetworkState) -> HashSet<(Ipv4Addr, u16)> {
-    state
-        .ember_dht
-        .contacts()
+    let mut held = ember_table_verified_addrs(&state.ember_dht);
+    held.extend(
+        state
+            .ember_session_dht_contacts
+            .iter()
+            .filter(|(_, c)| c.is_verified())
+            .map(|(addr, _)| *addr),
+    );
+    held
+}
+
+/// The table's half of [`ember_verified_addrs`]: bucket residents and the
+/// replacement caches. A peer parked behind a full bucket has answered us as
+/// surely as a resident, and once the overlay outgrows a bucket most of the
+/// peers KAD names are parked there.
+pub(super) fn ember_table_verified_addrs(dht: &ember::dht::engine::EmberDht) -> HashSet<(Ipv4Addr, u16)> {
+    dht.contacts()
         .into_iter()
+        .chain(dht.cached_contacts())
         .filter(|c| c.is_verified())
         .filter_map(|c| match c.addr.ip() {
             IpAddr::V4(v4) => Some((v4, c.addr.port())),
             IpAddr::V6(_) => None,
         })
-        .chain(
-            state
-                .ember_session_dht_contacts
-                .iter()
-                .filter(|(_, c)| c.is_verified())
-                .map(|(addr, _)| *addr),
-        )
         .collect()
 }
 
@@ -1736,12 +1871,13 @@ pub(super) async fn run_ember_kad_bridge(
     if max_pings == 0 {
         return 0;
     }
-    // Never a peer that is already a working contact. A signed frame clears an
-    // address's backoff, so the peers that answer were due again at once and,
-    // ranked first for having no misses, took the budget every pass: on a
-    // small overlay the bridge spent itself re-pinging the handful of peers it
-    // had, every few seconds, for good. A peer that drops out of the table
-    // stops being excluded, which is when re-bridging it helps.
+    // Never a peer that is already a working contact, in a bucket or waiting
+    // behind a full one. A signed frame clears an address's misses, so the
+    // peers that answer rank among the first to be tried: on a small overlay
+    // the bridge spent itself re-pinging the handful of peers it had, and past
+    // a bucket's worth of nodes the ones parked in a replacement cache. A peer
+    // that drops out of the table stops being excluded, which is when
+    // re-bridging it helps.
     let held = ember_verified_addrs(state);
     let not_held = |ip: &Ipv4Addr, port: &u16| !held.contains(&(*ip, *port));
     let mut sent = 0usize;
@@ -2228,15 +2364,22 @@ pub(super) async fn run_ember_maintenance(
         }
     }
 
-    // 1) Bucket refresh — a random-target FIND_NODE per stale bucket keeps
-    //    the table broad and current. The launched searches have no
-    //    waiter; their side effect (learning contacts, marking the bucket
-    //    active) is the point.
-    let buckets = state.ember_dht.buckets_for_refresh(
-        EMBER_BUCKET_REFRESH_SECS,
-        EMBER_MAINT_MAX_REFRESH,
-        force,
-    );
+    // 1) Bucket refresh — a random-target FIND_NODE per bucket no lookup has
+    //    targeted for an hour keeps the table broad and current. The launched
+    //    searches have no waiter; their side effect (learning contacts,
+    //    stamping the bucket) is the point.
+    //
+    //    Not before somebody has answered us. Every bucket is due after a
+    //    start, and walks over unproven seeds only wait out their handshakes.
+    let buckets = if force || proven > 0 {
+        state.ember_dht.buckets_for_refresh(
+            EMBER_BUCKET_REFRESH_SECS,
+            EMBER_MAINT_MAX_REFRESH,
+            force,
+        )
+    } else {
+        Vec::new()
+    };
     for bucket_idx in buckets {
         let target = state.ember_dht.random_target_in_bucket(bucket_idx);
         if let Some(search_id) = start_ember_background_find_node(state, target) {
@@ -2849,16 +2992,22 @@ pub(super) async fn handle_ember_dht_message(
     // silence is what triggers a re-bootstrap in the maintenance loop.
     if inbound.sender_id.is_some() {
         state.ember_last_inbound = Some(now);
+        state.ember_batch_publish.note_heard(now);
         // It also proves *this* peer is reachable, so it must not keep an
-        // unanswered-ping count. The bridge does not exclude peers we already
-        // hold a contact for, so a peer that answers is re-dialled on every
-        // expiry and was accumulating strikes for pings it had in fact
-        // answered — pushing the peers most likely to respond out to the 300s
-        // ceiling. That is exactly backwards, and it bit hardest right after a
-        // staleness eviction, when re-bridging a known-good peer is the fastest
-        // way back.
+        // unanswered-ping count: strikes kept for pings it had in fact answered
+        // pushed the peers most likely to respond out to the 300s ceiling. That
+        // is exactly backwards, and it bit hardest right after a staleness
+        // eviction, when re-bridging a known-good peer is the fastest way back.
+        //
+        // Kept as answered rather than forgotten: a peer the table has no room
+        // for is not excluded either, and with no entry it was due again at
+        // once, ahead of every address never tried.
         if let std::net::IpAddr::V4(v4) = from.ip() {
-            state.ember_kad_bridge_attempted.remove(&(v4, from.port()));
+            note_ember_bridge_answered(
+                &mut state.ember_kad_bridge_attempted,
+                (v4, from.port()),
+                std::time::Instant::now(),
+            );
             // Info, beside the lookup's summary line: the two together say how
             // many dialable adverts were reachable nodes, in a normal log.
             if state.ember_rendezvous_listed.remove(&(v4, from.port())) {
@@ -3463,6 +3612,7 @@ pub(super) async fn handle_ember_dht_message(
                 .ember_dht_stores_acked
                 .saturating_add(outcome.placed.len() as u32);
             for reference in outcome.placed {
+                state.ember_publish_pass.stores_of(reference.kind).placed += 1;
                 confirm_ember_record_placed(state, reference);
             }
             // Refusals are charged exactly like an unanswered batch: the round
@@ -3477,6 +3627,7 @@ pub(super) async fn handle_ember_dht_message(
                     .ember_dht_stores_failed
                     .saturating_add(outcome.refused.len() as u32);
                 for (reference, refusal) in outcome.refused.into_iter().zip(outcome.refusals) {
+                    state.ember_publish_pass.stores_of(reference.kind).note_refusal(refusal);
                     // "Our stores": a copy replicated for another publisher,
                     // refused as stale or over that publisher's cap, is not.
                     if reference.kind != EmberPublishKind::Replication {
@@ -3703,5 +3854,85 @@ mod lookup_rtt_tests {
         assert_eq!(table.by_addr.len(), LOOKUP_RTT_MAX_NODES);
         assert!(!table.by_addr.contains_key(&oldest));
         assert!(table.by_addr.contains_key(&addr()));
+    }
+}
+
+#[cfg(test)]
+mod contact_silence_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const NODE: ember::dht::EmberNodeId = ember::dht::EmberNodeId([0x42; 16]);
+
+    /// Lookups that were waiting on one contact at once strike it once between
+    /// them. One that stays silent is struck again by whatever is sent next, so
+    /// it is out after three waits as it always was.
+    #[test]
+    fn one_silence_is_one_strike() {
+        let mut silence = ContactSilence::default();
+        assert!(silence.take_strike(&NODE, 100, 105));
+        for sent in [100, 102, 104] {
+            assert!(!silence.take_strike(&NODE, sent, 109), "sent at {sent}, before the strike");
+        }
+        assert!(silence.take_strike(&NODE, 105, 110), "sent after it");
+        assert!(silence.take_strike(&NODE, 110, 115));
+        assert!(silence.take_strike(&ember::dht::EmberNodeId([0x43; 16]), 100, 115), "another contact");
+    }
+
+    /// A query that failed as it was sent waited on nobody, however many do.
+    #[test]
+    fn a_send_that_failed_at_once_is_no_strike() {
+        let mut silence = ContactSilence::default();
+        for now in [100, 101, 102] {
+            assert!(!silence.take_strike(&NODE, now, now));
+        }
+        assert!(silence.take_strike(&NODE, 100, 105), "and does not shield it from a real one");
+    }
+
+    /// A strike stamped before the clock was set back does not shield a contact
+    /// until the clock has caught up.
+    #[test]
+    fn a_clock_set_back_does_not_stop_strikes() {
+        let mut silence = ContactSilence::default();
+        assert!(silence.take_strike(&NODE, 9_995, 10_000));
+        assert!(silence.take_strike(&NODE, 100, 105));
+        assert!(!silence.take_strike(&NODE, 102, 107));
+    }
+
+    #[test]
+    fn strikes_remembered_are_bounded() {
+        let mut silence = ContactSilence::default();
+        let node = |n: usize| {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            ember::dht::EmberNodeId(id)
+        };
+        for n in 0..2 * CONTACT_SILENCE_MAX {
+            assert!(silence.take_strike(&node(n), 100, 105));
+        }
+        assert_eq!(silence.struck_at.len(), CONTACT_SILENCE_MAX);
+        assert!(silence.take_strike(&node(0), 100 + STRIKE_MEMORY_SECS, 105 + STRIKE_MEMORY_SECS));
+        assert!(silence.struck_at.len() < CONTACT_SILENCE_MAX, "the old ones make way");
+    }
+
+    /// An address that ignored a handshake is passed over for a while, under
+    /// the key that was tried there and no other, and the record of it stays
+    /// bounded by forgetting the one rested longest.
+    #[test]
+    fn an_address_that_ignored_a_handshake_rests_a_while() {
+        let mut silence = ContactSilence::default();
+        let start = Instant::now();
+        let addr: std::net::SocketAddr = "203.0.113.20:4672".parse().unwrap();
+        silence.rest(addr, [1; 32], start);
+        assert!(silence.is_resting(addr, [1; 32], start + EMBER_LOOKUP_REST - Duration::from_secs(1)));
+        assert!(!silence.is_resting(addr, [1; 32], start + EMBER_LOOKUP_REST));
+        assert!(!silence.is_resting(addr, [2; 32], start), "a real node there under its own key");
+
+        for n in 0..CONTACT_SILENCE_MAX {
+            let other = std::net::SocketAddr::from(([198, 51, (n / 256) as u8, (n % 256) as u8], 4672));
+            silence.rest(other, [1; 32], start + Duration::from_secs(1));
+        }
+        assert_eq!(silence.resting.len(), CONTACT_SILENCE_MAX);
+        assert!(!silence.is_resting(addr, [1; 32], start + Duration::from_secs(1)));
     }
 }

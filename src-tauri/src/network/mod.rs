@@ -13,6 +13,7 @@ mod command;
 mod downloads;
 pub mod ed2k;
 pub mod ember;
+mod ember_buddies;
 mod ember_dht;
 mod ember_peers;
 mod ember_publish;
@@ -53,6 +54,8 @@ pub mod upnp;
 mod tests;
 #[cfg(test)]
 mod ember_sim;
+#[cfg(test)]
+mod ember_sim_growth;
 
 /// The upload listener could not open the TCP port this session: another
 /// program holds it. Read by the connection doctor through the stats.
@@ -136,6 +139,7 @@ pub(crate) fn friend_marked_friends_only(friend: [u8; 16], file_hash: &[u8; 16])
     browse::friend_marked_friends_only(friend, file_hash)
 }
 use self::host_port_map::HostPortMap;
+use self::ember_buddies::{drive_buddy_lookups, unmet_buddy_of, BuddyLookups, BuddySessions};
 use self::ember_publish::{
     ember_advertised_store_budget, ember_batch_ack_deadline, ember_forget_offers_ignored, ember_full_refusal,
     ember_offer_entry,
@@ -1281,6 +1285,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_udp_reachable_at: None,
         outside_probe_last: None,
         ember_buddy_keepalive_at: None,
+        ember_buddy_sessions: BuddySessions::default(),
+        ember_buddy_lookups: BuddyLookups::default(),
         ember_reach_external_ip: None,
         ember_source_address: EmberSourceAddress::default(),
         ember_source_address_dirty: false,
@@ -1383,6 +1389,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_search: ember::dht::search::SearchManager::new(),
         ember_dht_search_requests: HashMap::new(),
         ember_lookup_rtt: Default::default(),
+        ember_contact_silence: Default::default(),
         ember_dht_pending_lookups: HashMap::new(),
         ember_dht_pending_value_lookups: HashMap::new(),
         ember_dht_value_lookup_responded: HashMap::new(),

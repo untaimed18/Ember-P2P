@@ -137,6 +137,7 @@ pub(in crate::network) async fn on_ember_search_tick(
         && state.ember_publish.active_count() == 0
         && state.ember_dht_maint_pings.is_empty()
         && state.ember_pending_source_injections.is_empty()
+        && state.ember_buddy_lookups.is_idle()
         && state.ember_pending_callback_connects.is_empty()
         && state.pending_direct_callbacks.is_empty()
         && state.ember_pending_proxy_overlay.is_empty()
@@ -177,10 +178,11 @@ pub(in crate::network) async fn on_ember_search_tick(
 
     let mut touched: HashSet<u32> = HashSet::new();
 
-    // 0) Stall queries past their node's own round trips: the search asks
-    //    someone else now, and still takes this answer until the fixed
-    //    deadline, so a slow node loses nothing it would have had before. Each
-    //    stall backs the node's budget off; an answer in time resets it.
+    // 0) Stall queries past their node's own round trips: the query goes out
+    //    once more, the search asks someone else now, and the answer is still
+    //    taken until the fixed deadline, so a slow node loses nothing it would
+    //    have had before. Each stall backs the node's budget off; an answer in
+    //    time resets it.
     let stalling: Vec<u32> = state
         .ember_dht_search_requests
         .iter()
@@ -192,14 +194,34 @@ pub(in crate::network) async fn on_ember_search_tick(
             continue;
         };
         req.stalled = true;
+        let frame = std::mem::take(&mut req.frame);
         let (search_id, per_search_req_id, addr) = (req.search_id, req.per_search_req_id, req.sent_to);
+        let noise_pub = req.noise_pub;
         state.ember_lookup_rtt.note_cut_short(addr);
-        if state
-            .ember_search
-            .get_mut(search_id)
-            .is_some_and(|search| search.mark_stalled(per_search_req_id))
-        {
-            touched.insert(search_id);
+        let Some(search) = state.ember_search.get_mut(search_id) else {
+            continue;
+        };
+        if !search.mark_stalled(per_search_req_id) {
+            continue;
+        }
+        touched.insert(search_id);
+        if frame.is_empty() || !search.note_resent(per_search_req_id) {
+            continue;
+        }
+        if let Some(req) = state.ember_dht_search_requests.get_mut(&wire_id) {
+            req.resent = true;
+        }
+        match state.ember_transport.prepare_outgoing(addr, Some(&noise_pub), &frame) {
+            ember::transport::OutgoingResult::Ready { packet }
+            | ember::transport::OutgoingResult::HandshakeStarted { packet } => {
+                if let Err(e) = send_ember_udp(udp_socket, &packet, addr, &state.ember_dht_overhead).await {
+                    debug!("Ember DHT search {search_id}: asking {addr} again failed: {e}");
+                }
+            }
+            ember::transport::OutgoingResult::Queued => {}
+            ember::transport::OutgoingResult::Error(e) => {
+                debug!("Ember DHT search {search_id}: transport error asking {addr} again: {e}");
+            }
         }
     }
 
@@ -220,17 +242,18 @@ pub(in crate::network) async fn on_ember_search_tick(
                         .is_some_and(|c| c.is_verified() && c.addr == addr && c.noise_pub == key);
                     let is_page = query.is_some_and(|(_, is_page)| is_page);
                     if verified || is_page {
-                        // A retry is coming, and would otherwise queue behind the
-                        // same handshake until the transport's own sweep.
+                        // A page's retry, or the next lookup to ask a contact we
+                        // hold, would otherwise queue behind the same handshake
+                        // until the transport's own sweep.
                         state
                             .ember_transport
                             .abandon_stalled_handshake(&addr, &key, req.sent_at);
+                    } else if state.ember_last_inbound.is_some_and(|at| at >= req.sent_unix) {
+                        // Only while somebody else is heard from: our own
+                        // connection dropping says nothing about the address.
+                        state.ember_contact_silence.rest(addr, key, now);
                     }
-                    if verified {
-                        ember::dht::search::QueryFailure::TimedOut
-                    } else {
-                        ember::dht::search::QueryFailure::HandshakeNeverCompleted
-                    }
+                    ember::dht::search::QueryFailure::HandshakeNeverCompleted
                 }
                 _ => ember::dht::search::QueryFailure::TimedOut,
             };
@@ -238,6 +261,13 @@ pub(in crate::network) async fn on_ember_search_tick(
                 .ember_search
                 .get(req.search_id)
                 .and_then(|search| search.queried_contact(req.per_search_req_id));
+            // Sent on a session we held, so its silence counts against the
+            // session: a peer that restarted has lost its half of it.
+            if let (None, Some(contact)) = (req.handshake_to, &queried) {
+                state
+                    .ember_transport
+                    .note_unanswered(&contact.addr, &contact.noise_pub, req.sent_at);
+            }
             let failed = state
                 .ember_search
                 .get_mut(req.search_id)
@@ -252,7 +282,7 @@ pub(in crate::network) async fn on_ember_search_tick(
                 let last_seen =
                     state.ember_dht.contact_for(&node_id).map(|c| c.last_seen);
                 if ember_ping_timeout_is_a_fault(last_seen, req.sent_unix) {
-                    fault_ember_search_contact(state, &queried);
+                    fault_ember_search_contact(state, &queried, req.sent_unix);
                 }
             }
             touched.insert(req.search_id);
@@ -375,7 +405,16 @@ pub(in crate::network) async fn on_ember_search_tick(
         if !ember_ping_timeout_is_a_fault(last_seen, sent_unix) {
             continue;
         }
-        fault_ember_contact(state, &node_id, "unresponsive");
+        // Silence a lookup has already been held against it for is not a
+        // second strike, but the session is no better for that.
+        if state
+            .ember_contact_silence
+            .take_strike(&node_id, sent_unix, chrono::Utc::now().timestamp())
+        {
+            fault_ember_contact(state, &node_id, "unresponsive");
+        } else {
+            drop_ember_contact_session(state, &node_id);
+        }
     }
 
     // Batches whose ack never arrived: forget them so the map
@@ -403,6 +442,15 @@ pub(in crate::network) async fn on_ember_search_tick(
     for (replicated, takes_offers) in lapsed {
         state.ember_publish_pass.note_batch(replicated, takes_offers, false);
     }
+    // Nor was anything heard of these on the session they went out on; see
+    // `EmberTransport::note_unanswered`.
+    for (node, sent_at) in state.ember_batch_publish.unheard(now) {
+        if let Some(contact) = state.ember_dht.contact_for(&node) {
+            state
+                .ember_transport
+                .note_unanswered(&contact.addr, &contact.noise_pub, sent_at);
+        }
+    }
     let abandoned = state.ember_batch_publish.expire(now);
     // A frame over a storer's budget is refused without an ack, so a batch that
     // went unanswered is paced at the default until the storer restates its
@@ -419,6 +467,10 @@ pub(in crate::network) async fn on_ember_search_tick(
             note_ember_store_attempt_failed(state, reference, None, now);
         }
     }
+
+    // Buddies we had to look up: sources whose buddy has answered since are
+    // queued for the injection below, which now asks it for the callback.
+    drive_buddy_lookups(udp_socket, state).await;
 
     // 6) Inject sources discovered by completed download source
     //    lookups (slice 9). Completion is detected synchronously
@@ -459,7 +511,7 @@ pub(in crate::network) async fn on_ember_search_tick(
                 });
                 // The endorsement is signed under a key the
                 // publisher supplies, so it names nobody on its
-                // own. Require a contact we have actually heard
+                // own. Require a node we have actually heard
                 // from to hold this address and these keys.
                 let buddy_corroborated = src
                     .buddy
@@ -483,12 +535,19 @@ pub(in crate::network) async fn on_ember_search_tick(
                     } else if !buddy_corroborated && src.buddy.is_some() {
                         // Endorsement is well-formed but the named
                         // identity is not one we have met at that
-                        // endpoint. Parked, and retried on the
-                        // reask cadence once it verifies.
+                        // endpoint. It is looked up by its node
+                        // id, and the source comes back through
+                        // here once it answers; the relay path
+                        // below is taken meanwhile.
                         state.ember_diagnostics.ember_dht_buddy_uncorroborated = state
                             .ember_diagnostics
                             .ember_dht_buddy_uncorroborated
                             .saturating_add(1);
+                        if let Some(buddy) =
+                            unmet_buddy_of(state, src, no_connect_back, buddy_blocked_or_banned, now_ts)
+                        {
+                            state.ember_buddy_lookups.want(buddy, *fh, Some(*src), now);
+                        }
                     }
                     if src.flags & ember::SOURCE_FLAG_FIREWALLED != 0 {
                         // The node id is the record's signer, so a relay
@@ -1263,6 +1322,9 @@ mod tests {
             sent_at: sent,
             stall_at: None,
             stalled: false,
+            frame: Vec::new(),
+            resent: false,
+            noise_pub: [7u8; 32],
             sent_unix: 0,
             handshake_to: behind_handshake.then_some((addr, [7u8; 32])),
             handshake_deadline: behind_handshake.then(|| sent + EMBER_SEARCH_HANDSHAKE_TIMEOUT),

@@ -69,6 +69,10 @@ pub(in crate::network) async fn on_publish_tick(
             state.ember_table_coverage.recent_counts(chrono::Utc::now().timestamp());
         let pace = ember_publish_pace(state);
         let budgets_known = state.ember_dht.store_budgets_known();
+        let failed = state
+            .ember_diagnostics
+            .ember_dht_stores_failed
+            .saturating_sub(failed_at_last_beat);
         if contacts == 0 {
             info!(
                 "Ember publish cycle: idle, Ember overlay is empty so there is \
@@ -96,7 +100,9 @@ pub(in crate::network) async fn on_publish_tick(
                  batches answered={} unanswered={} (unanswered of sent: own records {}, \
                  replicated whole {}, replicated on request {}; offers {}), \
                  replication offered={} ({} wanted), buddies relaying={}, \
-                 acked={} of {} total, failed={} of {} total",
+                 acked={} of {} total, failed={failed} of {} total \
+                 (our records: {}; replicated: {}; room and feed records: {} \
+                 unanswered or refused of sent; in unanswered batches: {})",
                 pass.due,
                 pass.selected,
                 pass.awaiting_lookup,
@@ -129,11 +135,13 @@ pub(in crate::network) async fn on_publish_tick(
                     .ember_dht_stores_acked
                     .saturating_sub(acked_at_last_beat),
                 state.ember_diagnostics.ember_dht_stores_acked,
-                state
-                    .ember_diagnostics
-                    .ember_dht_stores_failed
-                    .saturating_sub(failed_at_last_beat),
                 state.ember_diagnostics.ember_dht_stores_failed,
+                // Copies, not files: a file is published once one storer has
+                // each of its records.
+                pass.own_stores,
+                pass.replicated_stores,
+                pass.single_stores,
+                pass.lost_in_batches(failed as usize),
             );
         }
         state.ember_publish_pass = EmberPublishPassStats::default();
@@ -158,7 +166,7 @@ pub(in crate::network) async fn on_publish_tick(
             "Ember store cycle: holding {foreign_records} record(s) for others under \
              {foreign_keys} key(s) ({records} under {keys} in all), \
              space={:.1} of {:.0} MiB, accepted={} of {} total, \
-             refused={} (not closest {}, full {}, share {}, invalid {}) of {} total, \
+             refused={} (not closest {}, full {}, share {}, older copy {}, invalid {}) of {} total, \
              lookups answered={} ({} found) of {} total, republished={} of {} total, \
              replication {replication}",
             mib(store_bytes),
@@ -169,6 +177,7 @@ pub(in crate::network) async fn on_publish_tick(
             beat.refused_not_closest,
             beat.refused_full,
             beat.refused_share,
+            beat.refused_older,
             beat.refused_invalid,
             now.refused(),
             beat.lookups,

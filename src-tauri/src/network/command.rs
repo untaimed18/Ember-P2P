@@ -1018,7 +1018,8 @@ async fn handle_command_inner(
             // queries (OR skips extras — that intersection would drop the
             // non-matching half). Its first drive starts its extra walks — the
             // walked word's older spelling and the OR branches that key misses
-            // (`ember_walk_plan`) — and it reports once they have all finished.
+            // (`ember_walk_plan`) — and it reports once they have all finished,
+            // the walk on its next word that a full key starts included.
             // Filename filtering remains defense-in-depth via `query_expr`.
             // Deliberately not gated on having contacts. With none the search
             // completes immediately from whatever the local store holds

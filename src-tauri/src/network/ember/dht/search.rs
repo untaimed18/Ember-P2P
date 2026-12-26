@@ -15,8 +15,8 @@ const MAX_ACTIVE_SEARCHES: usize = 64;
 ///
 /// The cap is one pool shared by everything, and almost every creator is
 /// background: channel presence starts a walk a second, download source
-/// lookups five a minute, bucket refresh a few more, and publish-target lookups
-/// up to eight at a time while a publish waits on them.
+/// lookups up to one a second, bucket refresh a few more, and publish-target
+/// lookups up to eight at a time while a publish waits on them.
 /// Each of those retries on its own tick, so a refusal costs them nothing. The
 /// user's keyword search has no second chance — `start_find_value` returning
 /// `None` drops the Ember leg for that query, the results arrive KAD-only, and
@@ -150,8 +150,11 @@ const MAX_CONFIRMED_PER_FILE_PER_NODE: usize = 4 * MAX_PUBLISHERS_PER_FILE_PER_N
 /// is the smallest value that tolerates a single loss, and it bounds the extra
 /// work at one repeat query per node so a search still converges.
 ///
-/// A contact nothing has verified gets one, when its handshake never
-/// completed — see [`QueryFailure::HandshakeNeverCompleted`].
+/// The second attempt goes out when the first stalls, not once it has timed
+/// out ([`IterativeSearch::note_resent`]), so a silent node holds the walk's
+/// end for one query timeout rather than two. A node whose handshake never
+/// completed gets no second one — see
+/// [`QueryFailure::HandshakeNeverCompleted`].
 const MAX_QUERY_ATTEMPTS: u8 = 2;
 
 /// Shortlist entries one responder's contacts may occupy.
@@ -179,6 +182,16 @@ const MAX_SHORTLIST_ENTRIES_PER_REFERRER: usize = K_BUCKET_SIZE.div_ceil(ALPHA);
 /// alone, and a keyword walk settled once it had answered.
 const MAX_SHORTLIST_ENTRIES_PER_SUBNET: usize = 3;
 const MAX_SHORTLIST_ENTRIES_PER_IP: usize = 2;
+
+/// Entries a `FIND_NODE` keeps past the k closest that can still answer.
+///
+/// A node learned from a `FOUND_NODE` is trimmed at rank k before anyone knows
+/// which of the k are dead. When one then never answered, the live node behind
+/// it had been dropped already and nothing named it again, so a publish-target
+/// lookup ended on fewer than k nodes and the record got that many copies
+/// fewer. The end rule reads only the k closest live entries, so a spare is
+/// asked only while a query slot has nothing nearer to do.
+const FIND_NODE_SPARES: usize = ALPHA;
 
 /// Firsthand session peers [`IterativeSearch::seed_extra_contacts`] may pin
 /// onto one shortlist.
@@ -212,6 +225,20 @@ const MAX_NODES_QUERIED_PER_SEARCH: usize = 5 * K_BUCKET_SIZE + MAX_PINNED_EXTRA
 /// verification, so an honest walk checks each record about once, and records
 /// the per-file share turns away are checked as well.
 const MAX_BLOBS_VERIFIED_PER_SEARCH: usize = 2 * MAX_SEARCH_RESULT_BLOBS;
+
+/// Of those, the ones that may go to records the search does not show (see
+/// [`IterativeSearch::vouch_for_unshown`]).
+///
+/// Half, so they can neither end a search nor leave it short of checks: what is
+/// left still covers every blob it may hold. Past it such a record only stops
+/// earning its node pages.
+const MAX_UNSHOWN_VERIFIED_PER_SEARCH: usize = MAX_BLOBS_VERIFIED_PER_SEARCH / 2;
+/// And to those of one responder, so that one host cannot spend them all. More
+/// than the page rate asks of a node paged to its last page.
+const MAX_UNSHOWN_VERIFIED_PER_NODE: usize = MAX_UNSHOWN_VERIFIED_PER_SEARCH / 4;
+const _: () = assert!(
+    MAX_UNSHOWN_VERIFIED_PER_NODE >= (MAX_PAGES_PER_NODE_EXHAUSTED as usize + 1) * MIN_RECORDS_PER_PAGE_TO_CONTINUE
+);
 
 /// Consecutive responses that bring nothing closer before a `FIND_NODE` walk
 /// calls itself converged.
@@ -303,6 +330,51 @@ const MAX_PAGES_PER_NODE: u8 = (MAX_RESULTS_PER_NODE / RECORDS_PER_UNFRAGMENTED_
 /// how many of them actually fit.
 const MAX_PAGES_PER_NODE_EXHAUSTED: u8 = (MAX_SEARCH_RESULTS / RECORDS_PER_UNFRAGMENTED_PAGE) as u8;
 
+/// Responders that page a one-word keyword search's key from the front, in
+/// order. Any others that hold it read elsewhere in the key: see
+/// [`IterativeSearch::next_spread_window`].
+///
+/// Replicas hold a key in much the same order, since each appends a record as
+/// it arrives. Paging all of them from the front fetched the same first
+/// hundred records twenty times over, earned none of them the pages to go
+/// further, and ended the search on those. Two still read in order, so a key
+/// their pages can reach is read whole however the others are ordered, and a
+/// record is seen from two responders, which a digest needs to be corroborated.
+/// With only one or two holders nothing is spread at all.
+const IN_ORDER_READERS: usize = 2;
+
+/// Positions of a key the spread readers share out. A storer holds at most a
+/// thousand records under one key, so a larger total is a claim, not a list.
+const SPREAD_POSITIONS: usize = 1024;
+
+/// Records a page still on its way is taken to carry, when choosing where the
+/// next one starts.
+const SPREAD_PAGE_GUESS: u16 = 4;
+
+/// Pages in a row that bring nothing new before a spread reader stops, once
+/// two responders have read every position it could go to. Orders differ from
+/// storer to storer, so covering the positions is not quite covering the
+/// records; this is what finds most of the rest.
+const BARREN_PAGES_TO_STOP: u8 = 3;
+
+/// Pages in a row holding only records without the query's other words before
+/// a node is paged no further.
+///
+/// A storer serves the records that carry them first, so such a page is past
+/// the last of them. Two, because storers have ordered them that way only
+/// since 1.7.4 and an older one can mix them.
+const PAGES_PAST_MATCHES_TO_STOP: u8 = 2;
+
+/// Records under a key from which it is taken to be full. A storer refuses the
+/// thousand-and-first (`store::MAX_RECORDS_PER_KEY`); a little under it, as a
+/// full key always has a few that have lapsed and are not served.
+const FULL_KEY_RECORDS: u16 = 950;
+/// The same for a node sent the search's type, size or extension limits, which
+/// counts only the records inside them: a full key two thirds of it videos
+/// answers a search for videos with some seven hundred. A tenth of a key, as
+/// the cost of taking one for full that is not is a single extra walk.
+const FULL_KEY_RECORDS_FILTERED: u16 = 100;
+
 /// Nodes that must have answered before convergence may end a `FIND_NODE`.
 ///
 /// Guards the case where the first few answers happen to arrive from the nodes
@@ -388,16 +460,14 @@ pub enum QueryFailure {
     /// no deadline exists that could expire and re-drive the walk.
     NotSent,
     /// The query waited behind a Noise handshake that had still not completed
-    /// when its deadline passed, to a contact our routing table does not hold
-    /// verified at that address and key. That is no evidence anything lives at
-    /// the address at all, and a second attempt would buy an invented contact
-    /// another full handshake budget, so it is not retried.
+    /// when its deadline passed. Not retried, whether or not the routing table
+    /// vouches for the contact: message 1 went out again while it waited
+    /// (`transport::MSG1_RESEND_AFTER`), so a lost datagram has had its second
+    /// chance, and another handshake would hold the walk open as long again
+    /// for a node that ignored both.
     ///
-    /// Not for a contact the table does hold verified: the shortlist's own copy
-    /// cannot say, since every `FOUND_NODE` contact arrives with `last_seen: 0`.
-    /// The caller reports that case as [`Self::TimedOut`], after dropping the
-    /// stalled handshake — an initiator never retransmits msg1, so a retry
-    /// queued behind it would only wait out the same handshake.
+    /// A page is the exception, and is asked again at its offset: its node has
+    /// answered this search, so the session was dropped rather than never there.
     HandshakeNeverCompleted,
 }
 
@@ -435,6 +505,25 @@ pub enum SearchType {
     FindNode,
     /// FIND_VALUE: looking for records associated with keys.
     FindValue,
+}
+
+/// Whether a keyword search would show the record in a value blob
+/// (`record_data || signature`). See [`IterativeSearch::set_record_filter`].
+pub type RecordFilter = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// One page a node served of the key a search is reading.
+#[derive(Debug, Clone, Copy)]
+struct ReadWindow {
+    node: EmberNodeId,
+    /// Whose reading it counts as.
+    by: Responder,
+    start: u16,
+    /// Where the records that proved real end. What a node merely says it
+    /// served does not mark a position read, or a claim would steer the other
+    /// readers off records nobody has fetched.
+    vouched: u16,
+    /// Where the node said the page ended: what it need not be asked for again.
+    served: u16,
 }
 
 /// What a `FOUND_VALUE` reported about the records it did not carry.
@@ -744,6 +833,16 @@ pub struct IterativeSearch {
     /// reward for *delivering*, and a blob that fails verification delivered
     /// nothing. See [`IterativeSearch::per_node_page_allowance`].
     delivered_results: HashMap<EmberNodeId, usize>,
+    /// Records this search does not show whose signatures were checked, by blob
+    /// digest, and whether they were good. Bounded by
+    /// [`MAX_UNSHOWN_VERIFIED_PER_SEARCH`].
+    unshown: HashMap<[u8; 32], bool>,
+    /// Those checks by responder, against [`MAX_UNSHOWN_VERIFIED_PER_NODE`].
+    unshown_verified: HashMap<Responder, usize>,
+    /// Authentic records each node was first to offer that the search does not
+    /// show. Apart from `delivered_results`, which also says how much of what a
+    /// node offers can be taken: none of these can.
+    unshown_delivered: HashMap<EmberNodeId, usize>,
     /// Nodes with a query currently outstanding or permanently given up on.
     /// A node that failed but has attempts left is removed, which is what
     /// makes it eligible to be picked again.
@@ -764,9 +863,9 @@ pub struct IterativeSearch {
     /// Request IDs we've sent mapped to what we asked for.
     pending_requests: HashMap<u32, PendingQuery>,
     /// Outstanding requests past their node's own round-trip budget. Still
-    /// pending, so a late answer is taken and nothing is spent, but they give up
-    /// their concurrency slot (at most [`ALPHA`] of them) so the walk asks
-    /// someone else meanwhile. See [`Self::mark_stalled`].
+    /// pending, so a late answer is taken, but they give up their concurrency
+    /// slot (at most [`ALPHA`] of them) so the walk asks someone else
+    /// meanwhile. See [`Self::mark_stalled`].
     stalled: HashSet<u32>,
     /// Nodes that reported records past the page they served, with the offset to
     /// resume at. Drained by [`Self::next_to_query`].
@@ -785,6 +884,28 @@ pub struct IterativeSearch {
     page_turn_owed: bool,
     /// Page follow-ups queued per node, against [`MAX_PAGES_PER_NODE`].
     pages_queued: HashMap<EmberNodeId, u8>,
+    /// The nodes paging this key in order, and who each counts as. See
+    /// [`IN_ORDER_READERS`].
+    in_order_readers: Vec<(EmberNodeId, Responder)>,
+    /// The pages of the key read so far, for a one-word keyword search. Bounded
+    /// by the pages and nodes a search may ask for.
+    windows_read: Vec<ReadWindow>,
+    /// The records each spread reader last said it holds.
+    key_totals: HashMap<EmberNodeId, u16>,
+    /// Pages in a row from each node that brought nothing new, against
+    /// [`BARREN_PAGES_TO_STOP`].
+    barren_pages: HashMap<EmberNodeId, u8>,
+    /// Pages in a row from each node past the last record with the query's
+    /// other words, against [`PAGES_PAST_MATCHES_TO_STOP`].
+    pages_past_matches: HashMap<EmberNodeId, u8>,
+    /// Which records this keyword search would show. See
+    /// [`Self::set_record_filter`].
+    record_filter: Option<RecordFilter>,
+    /// A responder said the key holds [`FULL_KEY_RECORDS`] or more, or
+    /// [`FULL_KEY_RECORDS_FILTERED`] within the search's limits.
+    key_full: bool,
+    /// [`Self::takes_second_word`] has answered yes.
+    second_word_considered: bool,
     /// Queries sent per `(node, offset)` page, against [`MAX_QUERY_ATTEMPTS`].
     ///
     /// Separate from `attempts`, which counts a node's opening query. A page is
@@ -827,9 +948,9 @@ pub struct IterativeSearch {
     referred: HashSet<EmberNodeId>,
     /// The other walk of a two-key keyword search, if any — see [`Companion`].
     pub companion: Companion,
-    /// Walks for the other branches of an `OR` query, each
-    /// [`Companion::FeedsInto`] this search, which waits for them as it does
-    /// for its companion.
+    /// Walks for the other branches of an `OR` query, or for the next word of
+    /// one whose own key is full, each [`Companion::FeedsInto`] this search,
+    /// which waits for them as it does for its companion.
     pub branch_walks: Vec<u32>,
     /// How many of `results` came from a companion through
     /// [`Self::absorb_results`].
@@ -937,6 +1058,9 @@ impl IterativeSearch {
             offered_results: HashMap::new(),
             verified_blobs: 0,
             delivered_results: HashMap::new(),
+            unshown: HashMap::new(),
+            unshown_verified: HashMap::new(),
+            unshown_delivered: HashMap::new(),
             queried: HashSet::new(),
             attempts: HashMap::new(),
             started_at: Instant::now(),
@@ -947,6 +1071,14 @@ impl IterativeSearch {
             parked_pages: VecDeque::new(),
             page_turn_owed: false,
             pages_queued: HashMap::new(),
+            in_order_readers: Vec::new(),
+            windows_read: Vec::new(),
+            key_totals: HashMap::new(),
+            barren_pages: HashMap::new(),
+            pages_past_matches: HashMap::new(),
+            record_filter: None,
+            key_full: false,
+            second_word_considered: false,
             page_attempts: HashMap::new(),
             next_request_id: 1,
             stale_responses: 0,
@@ -996,6 +1128,79 @@ impl IterativeSearch {
     /// Whether [`Self::mark_keyword_lookup`] was called.
     pub fn is_keyword_lookup(&self) -> bool {
         self.keyword_lookup
+    }
+
+    /// Take only the records `shows` accepts.
+    ///
+    /// It must be the rule the rows are built by, so that what is turned away
+    /// here is exactly what would never have been shown. Taken, such a record
+    /// spent the file budget a match elsewhere needed and restarted the quiet
+    /// time that ends the walk.
+    pub fn set_record_filter(&mut self, shows: RecordFilter) {
+        self.record_filter = Some(shows);
+    }
+
+    /// Whether [`Self::set_record_filter`] was called.
+    pub fn has_record_filter(&self) -> bool {
+        self.record_filter.is_some()
+    }
+
+    /// Whether a responder has reported the key this walk is on as full, asked
+    /// once: true the first time only. Storers refuse records past that, so
+    /// files filed later are only under their names' other words. One
+    /// responder's word is enough, as all it can buy is one more walk.
+    pub fn takes_second_word(&mut self) -> bool {
+        self.key_full && !std::mem::replace(&mut self.second_word_considered, true)
+    }
+
+    fn shows(&self, blob: &[u8]) -> bool {
+        self.record_filter.as_ref().is_none_or(|shows| shows(blob))
+    }
+
+    /// Whether a record's name is without one of the query's other words, by
+    /// the test a storer orders its answer with.
+    fn lacks_a_keyword(&self, blob: &[u8]) -> bool {
+        let words = super::publish::name_bytes_from_record_data(blob)
+            .map(|name| name_word_keys(&String::from_utf8_lossy(name)))
+            .unwrap_or_default();
+        self.keyword_hashes.iter().any(|key| !words.contains(key))
+    }
+
+    /// Whether a record this search does not show is authentic, and if so
+    /// whether this is the first copy of it: `None` when its signature is bad or
+    /// was not checked.
+    ///
+    /// Such a record is worth nothing to the search, but holding it is still
+    /// what shows a node to be reading out a real list. Taken for nothing, a
+    /// query with a word too short to be hashed (`windows 11`) stopped paging
+    /// the only holder of its key after a quarter of the pages, as if the node
+    /// had been answering next to nothing, and with several holders no part of
+    /// the key ever counted as read. Each is checked once, within limits of its
+    /// own ([`MAX_UNSHOWN_VERIFIED_PER_SEARCH`]).
+    fn vouch_for_unshown(&mut self, from: Responder, blob: &[u8], now_unix: i64) -> Option<bool> {
+        let digest = *blake3::hash(blob).as_bytes();
+        if let Some(&authentic) = self.unshown.get(&digest) {
+            return authentic.then_some(false);
+        }
+        let checked = self.unshown_verified.get(&from).copied().unwrap_or(0);
+        if checked >= MAX_UNSHOWN_VERIFIED_PER_NODE
+            || self.unshown.len() >= MAX_UNSHOWN_VERIFIED_PER_SEARCH
+            || self.verified_blobs >= MAX_BLOBS_VERIFIED_PER_SEARCH
+            || !SignedRecord::value_blob_is_current(blob, now_unix)
+        {
+            return None;
+        }
+        self.unshown_verified.insert(from, checked + 1);
+        self.verified_blobs += 1;
+        let authentic = SignedRecord::value_blob_is_authentic(blob);
+        self.unshown.insert(digest, authentic);
+        authentic.then_some(true)
+    }
+
+    /// Authentic records `node` was first to offer, shown or not.
+    fn records_delivered(&self, node: &EmberNodeId) -> usize {
+        let count = |delivered: &HashMap<EmberNodeId, usize>| delivered.get(node).copied().unwrap_or(0);
+        count(&self.delivered_results) + count(&self.unshown_delivered)
     }
 
     /// Records held that came from the network rather than our own store.
@@ -1319,6 +1524,9 @@ impl IterativeSearch {
     /// to the offer cap — which is right, since checking it costs us either way
     /// — meant it also bought the tier the cap exists to ration.
     ///
+    /// Authentic records the search does not show count too: the rate asks
+    /// whether a node is filling its pages, not whether the query matched.
+    ///
     /// Records the per-file share turned away count as delivered only while
     /// [`Self::take_sole_contributors_held`] could still take them. A lone storer
     /// of a hot file then earns the pages to hand the file over; a node among
@@ -1335,7 +1543,7 @@ impl IterativeSearch {
         // Pages this node has actually answered: the opening query, then one per
         // follow-up queued.
         let served = usize::from(queued).saturating_add(1);
-        let mut delivered = self.delivered_results.get(node).copied().unwrap_or(0);
+        let mut delivered = self.records_delivered(node);
         if self.holds_sole_word(node) {
             delivered += self.held_delivered.get(node).copied().unwrap_or(0);
         }
@@ -1374,7 +1582,8 @@ impl IterativeSearch {
 
     /// A query has outlived its node's own round-trip budget, before the fixed
     /// one. It stays pending: an answer still arriving is accepted, and only the
-    /// fixed deadline fails it, spends an attempt or holds it against the node.
+    /// fixed deadline fails it or holds it against the node. It may be sent
+    /// again meanwhile, see [`Self::note_resent`].
     /// But the walk stops waiting on it for its next query, the way a dead node
     /// used to hold a slot for the full 5 seconds. Returns whether it was
     /// outstanding.
@@ -1384,6 +1593,34 @@ impl IterativeSearch {
         }
         self.stalled.insert(request_id);
         true
+    }
+
+    /// Whether an outstanding request may be sent to its node a second time
+    /// while it is still pending, which spends the node's other attempt.
+    ///
+    /// Asked when a query stalls. One lost datagram is not evidence, so a node
+    /// gets two, but sending the second only once the first had timed out made
+    /// a silent node hold the end of the walk for both. Whichever answer comes
+    /// first is taken, and the fixed deadline then has the last word. A
+    /// referral is never sent twice, as it is never retried.
+    pub fn note_resent(&mut self, request_id: u32) -> bool {
+        let Some(pending) = self.pending_requests.get(&request_id) else {
+            return false;
+        };
+        let sent = if pending.is_page() {
+            self.page_attempts.get_mut(&(pending.node, pending.start_position))
+        } else if pending.referral {
+            None
+        } else {
+            self.attempts.get_mut(&pending.node)
+        };
+        match sent {
+            Some(sent) if *sent < MAX_QUERY_ATTEMPTS => {
+                *sent += 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Referral `FIND_NODE`s currently awaiting an answer.
@@ -1795,6 +2032,15 @@ impl IterativeSearch {
         //
         // A referral asked for contacts too, so the same holds for its answer.
         let value_answer_expected = self.search_type == SearchType::FindValue && !asked_referral;
+        if self.keyword_lookup && value_answer_expected {
+            // A node sent the walked key alone was sent no limits either.
+            let full = if self.value_constraints.is_empty() || self.broad_nodes.contains(from_id) {
+                FULL_KEY_RECORDS
+            } else {
+                FULL_KEY_RECORDS_FILTERED
+            };
+            self.key_full |= page.is_some_and(|page| page.total_available >= full);
+        }
         if !value_answer_expected {
             if !value_records.is_empty() {
                 debug!(
@@ -1826,6 +2072,13 @@ impl IterativeSearch {
         // query, up to the per-node page allowance, and a cheap identity could
         // hold half the search's slots answering nothing.
         let mut carried = 0usize;
+        // Of those, the ones the search would show, and the ones without one of
+        // the query's other words.
+        let mut shown = 0usize;
+        let mut without_a_word = 0usize;
+        // And the ones whose signature is known good, by a check here or from a
+        // copy already held.
+        let mut vouched = 0u16;
         for data in value_records {
             if self.search_type == SearchType::FindValue {
                 if data.len() < 17 + 64 {
@@ -1852,6 +2105,22 @@ impl IterativeSearch {
                 }
             }
             carried += 1;
+            // Never shown, so it takes no slot and no share of anything, and is
+            // no news. It still counts toward the page it came on.
+            if !self.shows(&data) {
+                if self.lacks_a_keyword(&data) {
+                    without_a_word += 1;
+                }
+                if let Some(first_copy) = self.vouch_for_unshown(from_responder, &data, now_unix) {
+                    vouched = vouched.saturating_add(1);
+                    if first_copy {
+                        *self.unshown_delivered.entry(*from_id).or_insert(0) += 1;
+                        delivered_now += 1;
+                    }
+                }
+                continue;
+            }
+            shown += 1;
             // No single peer gets to fill the budget. See
             // [`MAX_RESULTS_PER_NODE`]: the walk ends when the budget is full,
             // so without this the node that answers first also decides how far
@@ -1866,6 +2135,7 @@ impl IterativeSearch {
             // the search before the closer hops were reached.
             let blob_digest = *blake3::hash(&data).as_bytes();
             if self.seen_results.contains(&blob_digest) {
+                vouched = vouched.saturating_add(1);
                 // And before the *allowance*, because a page that resumes at a
                 // record it passed over deliberately re-sends everything
                 // between that record and the end of the previous page. Those
@@ -1897,7 +2167,10 @@ impl IterativeSearch {
             // is weighed as this node's own word instead.
             let (first_offered_by, prior_offerer) = match self.turned_away.get(&blob_digest).copied() {
                 None => (None, None),
-                Some((first, _)) if first == *from_id => continue,
+                Some((first, _)) if first == *from_id => {
+                    vouched = vouched.saturating_add(1);
+                    continue;
+                }
                 Some((first, first_subnet)) => {
                     let independent = self.local_node == Some(first)
                         || matches!((first_subnet, from_subnet), (Some(a), Some(b)) if a != b);
@@ -1932,6 +2205,7 @@ impl IterativeSearch {
                 // Charged like any other offer, or a node could be paged to its
                 // ceiling handing over records none of which are taken.
                 if SignedRecord::value_blob_is_authentic(&data) {
+                    vouched = vouched.saturating_add(1);
                     self.hold_turned_away(*from_id, blob_digest, data);
                 }
                 continue;
@@ -1951,6 +2225,7 @@ impl IterativeSearch {
                 continue;
             }
             *self.delivered_results.entry(*from_id).or_insert(0) += 1;
+            vouched = vouched.saturating_add(1);
             delivered_now += 1;
             self.note_contributor(*from_id);
             if !self.value_budget_full() {
@@ -1992,6 +2267,35 @@ impl IterativeSearch {
             }
         }
 
+        if carried > 0 {
+            if self.spreads_pages() && !(cut_short && asked_start > 0) {
+                let served = page
+                    .map_or(asked_start.saturating_add(carried.min(usize::from(u16::MAX)) as u16), |page| page.next_position)
+                    .max(asked_start.saturating_add(1));
+                self.windows_read.push(ReadWindow {
+                    node: *from_id,
+                    by: from_responder,
+                    start: asked_start,
+                    vouched: asked_start.saturating_add(vouched).min(served),
+                    served,
+                });
+                let barren = self.barren_pages.entry(*from_id).or_insert(0);
+                *barren = if delivered_now > 0 { 0 } else { barren.saturating_add(1) };
+            }
+            // Only a node that was sent the other words orders by them.
+            if self.record_filter.is_some() && !self.keyword_hashes.is_empty() && !self.broad_nodes.contains(from_id) {
+                let past = self.pages_past_matches.entry(*from_id).or_insert(0);
+                *past = if shown == 0 && without_a_word == carried { past.saturating_add(1) } else { 0 };
+            }
+            // The end of its list ends an ordinary node's paging; a spread
+            // reader may have started past records nobody has read.
+            if page.is_none() && asked_start > 0 {
+                page = self.key_totals.get(from_id).map(|&total| ValuePage {
+                    next_position: total.max(asked_start.saturating_add(1)),
+                    total_available: total,
+                });
+            }
+        }
         if let Some(page) = page.filter(|_| carried > 0) {
             self.queue_next_page(
                 from_id,
@@ -2105,10 +2409,18 @@ impl IterativeSearch {
                         .map(|p| p.node),
                 )
                 .collect();
+            // An entry that failed holds no place: the end rule passes over it,
+            // so counting it left the walk ending on that many nodes fewer.
+            let places = match self.search_type {
+                SearchType::FindNode => K_BUCKET_SIZE + FIND_NODE_SPARES,
+                SearchType::FindValue => K_BUCKET_SIZE,
+            };
             let mut kept = 0usize;
             self.shortlist.retain(|e| {
-                kept += 1;
-                kept <= K_BUCKET_SIZE
+                if e.state != NodeState::Failed {
+                    kept += 1;
+                }
+                kept <= places
                     || e.state == NodeState::InFlight
                     || e.pinned
                     || e.contact.is_verified()
@@ -2155,8 +2467,14 @@ impl IterativeSearch {
         if self.search_type != SearchType::FindValue {
             return;
         }
-        // The responder says the key is exhausted.
-        if page.next_position >= page.total_available {
+        // The responder says the key is exhausted, from here on: a spread
+        // reader may still be sent back to what was skipped ahead of it.
+        let more = page.next_position < page.total_available;
+        if !more && !self.key_totals.contains_key(node) {
+            return;
+        }
+        // It has reached the records without the query's other words.
+        if self.pages_past_matches.get(node).is_some_and(|&pages| pages >= PAGES_PAST_MATCHES_TO_STOP) {
             return;
         }
         // Require forward progress. Without this a responder answering with the
@@ -2171,6 +2489,10 @@ impl IterativeSearch {
         // [`Self::value_budget_full`].
         if self.value_budget_full() {
             return;
+        }
+        let spread = self.reads_spread(node);
+        if spread {
+            self.key_totals.insert(*node, page.total_available);
         }
         // This node has already offered everything one peer is allowed to
         // contribute, so a further page could only be discarded — for now. If
@@ -2198,13 +2520,136 @@ impl IterativeSearch {
             }
             return;
         }
+        let (start, resume_after) = if spread {
+            match self.next_spread_window(node, page.next_position) {
+                Some(start) if start == page.next_position => (start, next_resume),
+                // Somewhere the last page did not end, so its anchors do not apply.
+                Some(start) => (start, ResumeAnchors::default()),
+                None => return,
+            }
+        } else {
+            (page.next_position, next_resume)
+        };
         *self.pages_queued.entry(*node).or_insert(0) += 1;
         self.page_queue.push_back(OwedPage {
             node: *node,
-            start: page.next_position,
-            resume_after: next_resume,
+            start,
+            resume_after,
             backed,
         });
+    }
+
+    /// Whether this search shares its key's pages out among the nodes that hold
+    /// it (see [`IN_ORDER_READERS`]).
+    ///
+    /// One-word keyword searches only. A search with more words is answered
+    /// with its matches first and stops past them, and a room or feed lookup
+    /// wants the newest copy of a record, which any one storer may lack.
+    fn spreads_pages(&self) -> bool {
+        self.keyword_lookup && self.keyword_hashes.is_empty()
+    }
+
+    /// Whether `node`, which owes this search more than its first page, reads
+    /// where [`Self::next_spread_window`] sends it. The first few responders to
+    /// owe one read in order instead, and are noted as doing so here.
+    fn reads_spread(&mut self, node: &EmberNodeId) -> bool {
+        if !self.spreads_pages() || self.in_order_readers.iter().any(|(reader, _)| reader == node) {
+            return false;
+        }
+        let by = self.responder(node);
+        if self.in_order_readers.len() < IN_ORDER_READERS
+            && self.in_order_readers.iter().all(|(_, held)| *held != by)
+        {
+            self.in_order_readers.push((*node, by));
+            return false;
+        }
+        true
+    }
+
+    /// Where a spread reader's next page starts, its last having ended at
+    /// `next`; `None` when it has nothing left worth asking for.
+    ///
+    /// It reads on while nobody has read what follows. Otherwise it goes to the
+    /// longest stretch of its own list that nobody has read, then to the
+    /// longest only one responder has. Two, as a record from one responder is
+    /// only its word, and one responder answering with records of its own
+    /// making cannot steer the others off a stretch. Once all of it has been
+    /// read twice it goes on through what it has not served itself, until
+    /// [`BARREN_PAGES_TO_STOP`] pages bring nothing new.
+    ///
+    /// How much of the key a node may be asked for, and what it may add, are
+    /// decided before this and are the same as for any other node.
+    fn next_spread_window(&self, node: &EmberNodeId, next: u16) -> Option<u16> {
+        let total = usize::from(self.key_totals.get(node).copied().unwrap_or(0)).min(SPREAD_POSITIONS);
+        let by = self.responder(node);
+        let mut own = vec![false; total];
+        let mut readers: Vec<[Option<Responder>; 2]> = vec![[None; 2]; total];
+        let on_the_way = self
+            .page_queue
+            .iter()
+            .map(|page| (page.node, page.start))
+            .chain(
+                self.pending_requests
+                    .values()
+                    .filter(|query| query.is_page())
+                    .map(|query| (query.node, query.start_position)),
+            )
+            .map(|(node, start)| {
+                let end = start.saturating_add(SPREAD_PAGE_GUESS);
+                ReadWindow { node, by: self.responder(&node), start, vouched: end, served: end }
+            });
+        for window in self.windows_read.iter().copied().chain(on_the_way) {
+            let from = usize::from(window.start);
+            if window.node == *node {
+                if let Some(span) = own.get_mut(from..usize::from(window.served).min(total)) {
+                    span.fill(true);
+                }
+            }
+            if let Some(span) = readers.get_mut(from..usize::from(window.vouched).min(total)) {
+                for [first, second] in span {
+                    if first.is_none() {
+                        *first = Some(window.by);
+                    } else if *first != Some(window.by) {
+                        *second = Some(window.by);
+                    }
+                }
+            }
+        }
+
+        let at = usize::from(next);
+        if readers.get(at).is_some_and(|[first, _]| first.is_none()) && !own[at] {
+            return Some(next);
+        }
+        let longest = |wanted: &dyn Fn(&[Option<Responder>; 2]) -> bool| -> Option<u16> {
+            let (mut start, mut length, mut run) = (0usize, 0usize, 0usize);
+            for (at, (mine, read_by)) in own.iter().zip(&readers).enumerate() {
+                if *mine || !wanted(read_by) {
+                    run = 0;
+                    continue;
+                }
+                run += 1;
+                if run > length {
+                    length = run;
+                    start = at + 1 - run;
+                }
+            }
+            // The middle of a long stretch, so the reader coming up on it from
+            // the front has room to go on.
+            if length > 4 * usize::from(SPREAD_PAGE_GUESS) {
+                start += length / 2;
+            }
+            (length > 0).then(|| u16::try_from(start).ok()).flatten()
+        };
+        longest(&|[first, _]| first.is_none())
+            .or_else(|| longest(&|[first, second]| second.is_none() && *first != Some(by)))
+            .or_else(|| {
+                if self.barren_pages.get(node).is_some_and(|&pages| pages >= BARREN_PAGES_TO_STOP) {
+                    return None;
+                }
+                own.iter().position(|mine| !mine).and_then(|at| u16::try_from(at).ok())
+            })
+            // A page is told from a node's first query by its offset.
+            .filter(|&start| start > 0)
     }
 
     /// Hold a page the quarter share refused until nothing else is owed. See
@@ -2259,12 +2704,22 @@ impl IterativeSearch {
             if queued >= self.per_node_page_allowance(&node) {
                 continue;
             }
+            // Others have read on since it was parked.
+            if self.reads_spread(&node) {
+                let Some(start) = self.next_spread_window(&node, parked.start) else {
+                    continue;
+                };
+                if start != parked.start {
+                    parked.start = start;
+                    parked.resume_after = ResumeAnchors::default();
+                }
+            }
             *self.pages_queued.entry(node).or_insert(0) += 1;
             // A fresh window as far as retries go: the parked offset may be one
             // this node was already asked for, and losing the re-ask to a
             // single dropped datagram would lose the node all over again.
             self.page_attempts.remove(&(node, parked.start));
-            parked.backed = self.delivered_results.get(&node).is_some_and(|&d| d > 0);
+            parked.backed = self.records_delivered(&node) > 0;
             self.page_queue.push_back(parked);
             return;
         }
@@ -2298,8 +2753,8 @@ impl IterativeSearch {
     /// deployment — then held its search slot and its waiter until the
     /// whole-search backstop, two minutes later.
     ///
-    /// [`QueryFailure::HandshakeNeverCompleted`] does the same for a contact
-    /// nothing has verified; see that variant.
+    /// [`QueryFailure::HandshakeNeverCompleted`] does the same; see that
+    /// variant.
     pub fn mark_failed_with(
         &mut self,
         request_id: u32,
@@ -4501,13 +4956,11 @@ mod tests {
         assert_eq!(retry[0].0.node_id, peer.node_id);
     }
 
-    /// Whether a contact whose handshake never completed deserves a retry is
-    /// the routing table's call, made by the caller before it reports the
-    /// failure. The shortlist's own copy cannot make it: a `FOUND_NODE`
-    /// contact never reads as verified, and a seed's copy does even once the
-    /// table no longer vouches for it at that address.
+    /// A handshake that never completed is not tried again, however well known
+    /// the contact, since the transport has already sent its message 1 twice. A
+    /// lost reply is still worth a second query.
     #[test]
-    fn a_stalled_handshake_is_retried_only_when_reported_as_a_timeout() {
+    fn a_handshake_that_never_completed_is_not_retried_but_a_timeout_is() {
         let target = make_id(0x01);
         let mut rt = RoutingTable::new(make_id(0x00), false);
         let peer = make_contact(0xF0);
@@ -4521,7 +4974,7 @@ mod tests {
         search.mark_failed_with(first, QueryFailure::HandshakeNeverCompleted);
         assert!(
             search.query_pairs().is_empty(),
-            "a verified-looking shortlist copy does not earn a retry by itself"
+            "a verified contact is not dialled again either"
         );
         assert!(search.poll_complete());
 
@@ -4529,7 +4982,7 @@ mod tests {
         let search = sm.get_mut(sid).unwrap();
         let (_, first) = search.query_pairs().remove(0);
         search.mark_failed_with(first, QueryFailure::TimedOut);
-        assert_eq!(search.query_pairs().len(), 1, "the table vouched for it");
+        assert_eq!(search.query_pairs().len(), 1, "one lost datagram is not evidence");
     }
 
     /// Only if something is going to ask again. The send-failure path registers
@@ -6978,5 +7431,353 @@ mod tests {
             .collect();
         let kept = within_shares(walks.iter().map(|r| (r, ()))).count();
         assert_eq!(kept, 2 * usize::from(share), "repeats of counted publishers, and none past them");
+    }
+
+    /// A node's page of a key it holds in `order`: indexes into `held`, three
+    /// records at a time.
+    fn page_of(held: &[Vec<u8>], order: &[usize], start: u16) -> (Vec<Vec<u8>>, Option<ValuePage>) {
+        let from = usize::from(start).min(order.len());
+        let end = (from + RECORDS_PER_UNFRAGMENTED_PAGE).min(order.len());
+        let records = order[from..end].iter().map(|&at| held[at].clone()).collect();
+        let page = (end < order.len()).then_some(ValuePage {
+            next_position: end as u16,
+            total_available: order.len() as u16,
+        });
+        (records, page)
+    }
+
+    /// Eight storers holding one word's `total` files in nearly the same order,
+    /// as replicas do, for a query that shows one in `shown` of them. Returns
+    /// the files found and the value queries sent.
+    fn search_eight_replicas(total: u16, shown: u16) -> (usize, usize) {
+        let held: Vec<Vec<u8>> = (0..total).map(|i| signed_value_blob("ubuntu", i)).collect();
+        let rt = table_with_contacts(make_id(0x00), 8);
+        let mut sm = SearchManager::new();
+        let sid = sm.start_find_value(keyword_target("ubuntu"), vec![], &rt).expect("slot");
+        let search = sm.get_mut(sid).unwrap();
+        search.mark_keyword_lookup();
+        if shown > 1 {
+            search.set_record_filter(Box::new(move |blob: &[u8]| {
+                u16::from_le_bytes([blob[17], blob[18]]) % shown == 0
+            }));
+        }
+        let queries = drive_value_search(search, |node, start| {
+            let shuffle = usize::from(node.0[0] & 3);
+            let order: Vec<usize> = (0..held.len()).map(|at| at ^ shuffle).collect();
+            page_of(&held, &order, start)
+        });
+        assert!(search.poll_complete());
+        (search.budget_spent.len(), queries)
+    }
+
+    /// Replicas of a popular word hold it in much the same order, so paging each
+    /// from the front read the same first records from all of them and ended
+    /// there. Read in different places, they fill the budget, in fewer queries.
+    #[test]
+    fn replicas_of_a_popular_word_are_read_in_different_places() {
+        let (files, queries) = search_eight_replicas(400, 1);
+        assert_eq!(files, MAX_SEARCH_RESULTS);
+        assert!(queries < 160, "{queries} queries for {files} files");
+    }
+
+    /// A key small enough for one node to hand over is still found whole, and
+    /// its other replicas are not each paged to the end for it.
+    #[test]
+    fn a_small_key_is_found_whole_without_paging_every_replica() {
+        let (files, queries) = search_eight_replicas(60, 1);
+        assert_eq!(files, 60);
+        assert!(queries < 110, "{queries} queries, where paging all eight takes 160");
+    }
+
+    /// The same for a query that shows few of the records: the parts of the key
+    /// read are read, whatever the query made of what was in them.
+    #[test]
+    fn a_key_read_for_a_narrower_query_is_not_read_eight_times() {
+        let (files, queries) = search_eight_replicas(60, 10);
+        assert_eq!(files, 6);
+        assert!(queries < 110, "{queries} queries, where paging all eight takes 160");
+    }
+
+    /// The only holder of a key is paged to its end for a query that shows few
+    /// of its records: one with a word too short to be hashed, and one of
+    /// several words on a storer that does not lead with the matches.
+    #[test]
+    fn a_lone_holder_is_paged_past_the_records_a_query_leaves_out() {
+        for (extras, every) in [(vec![], 10), (vec![keyword_hash("server")], RECORDS_PER_UNFRAGMENTED_PAGE)] {
+            let held: Vec<Vec<u8>> = (0..240usize)
+                .map(|i| {
+                    let name = if i % every == 0 { "ubuntu server 11.iso" } else { "ubuntu desktop 10.iso" };
+                    signed_value_blob_named("ubuntu", i as u16, name)
+                })
+                .collect();
+            let order: Vec<usize> = (0..held.len()).collect();
+            let seeds = vec![make_contact(0xF0)];
+            let mut search = IterativeSearch::new(1, SearchType::FindValue, keyword_target("ubuntu"), extras, seeds);
+            search.mark_keyword_lookup();
+            search.set_record_filter(Box::new(|blob: &[u8]| {
+                super::super::publish::name_bytes_from_record_data(blob).is_some_and(|name| name.ends_with(b"11.iso"))
+            }));
+            drive_value_search(&mut search, |_, start| page_of(&held, &order, start));
+            assert_eq!(search.results.len(), held.len() / every, "one in {every} shown");
+            assert_eq!(search.budget_spent.len(), search.results.len(), "only those are charged for");
+            assert_eq!(search.verified_blobs, held.len(), "each record is checked once");
+            assert!(search.poll_complete());
+        }
+    }
+
+    /// A record left out of a search earns its node pages only if it is real,
+    /// and however many there are they leave the search the checks it needs.
+    #[test]
+    fn forged_records_a_search_leaves_out_earn_nothing_and_are_bounded() {
+        let target = keyword_target("ubuntu");
+        let wanted = |blob: &[u8]| {
+            super::super::publish::name_bytes_from_record_data(blob).is_some_and(|name| name == b"wanted ubuntu.iso")
+        };
+        let mut search =
+            IterativeSearch::new(1, SearchType::FindValue, target, vec![], vec![make_contact(0xF0)]);
+        search.mark_keyword_lookup();
+        search.set_record_filter(Box::new(wanted));
+        let mut filler = 0u16;
+        let pages = drive_value_search(&mut search, |_, start| {
+            let forged = (0..MIN_RECORDS_PER_PAGE_TO_CONTINUE)
+                .map(|_| {
+                    filler += 1;
+                    forged_value_blob("ubuntu", filler)
+                })
+                .collect();
+            (forged, Some(ValuePage { next_position: start + 2, total_available: 60_000 }))
+        });
+        assert_eq!(pages, usize::from(MAX_PAGES_PER_NODE) + 1);
+
+        // Ten hosts, each with more of them than one may have checked.
+        let seeds: Vec<EmberContact> = (1..=10).map(|n| fresh_lead(target, n)).collect();
+        let mut search = IterativeSearch::new(1, SearchType::FindValue, target, vec![], seeds);
+        search.mark_keyword_lookup();
+        search.set_record_filter(Box::new(wanted));
+        let unwanted = signed_value_blob("ubuntu", 0);
+        let real = signed_value_blob_named("ubuntu", 1, "wanted ubuntu.iso");
+        let mut forged = 0u16;
+        let mut answered = 0usize;
+        drive_value_search(&mut search, |_, _| {
+            let mut records: Vec<Vec<u8>> = (0..=MAX_UNSHOWN_VERIFIED_PER_NODE)
+                .map(|_| {
+                    forged += 1;
+                    let mut blob = unwanted.clone();
+                    blob[17..19].copy_from_slice(&forged.to_le_bytes());
+                    blob
+                })
+                .collect();
+            answered += 1;
+            if answered == 10 {
+                records.push(real.clone());
+            }
+            (records, None)
+        });
+        assert_eq!(search.unshown.len(), MAX_UNSHOWN_VERIFIED_PER_SEARCH);
+        assert!(search.unshown_verified.values().all(|&n| n <= MAX_UNSHOWN_VERIFIED_PER_NODE));
+        assert_eq!(search.results.len(), 1, "a record it does show is still checked and taken");
+    }
+
+    /// Two hosts that answer first, each with one record of their own a page
+    /// and a claim to have served nine hundred, take both in-order seats. The
+    /// others still read every record between them, and the claims buy no more
+    /// pages than before.
+    #[test]
+    fn a_claimed_page_does_not_hide_a_key_from_its_other_holders() {
+        let held: Vec<Vec<u8>> = (0..48).map(|i| signed_value_blob("ubuntu", i)).collect();
+        let order: Vec<usize> = (0..held.len()).collect();
+        let rt = table_with_contacts(make_id(0x00), 6);
+        let mut sm = SearchManager::new();
+        let sid = sm.start_find_value(keyword_target("ubuntu"), vec![], &rt).expect("slot");
+        let search = sm.get_mut(sid).unwrap();
+        search.mark_keyword_lookup();
+        let liars: Vec<EmberNodeId> = search.shortlist.iter().take(2).map(|e| e.contact.node_id).collect();
+        let mut minted = 0u16;
+        let mut asked: HashMap<EmberNodeId, usize> = HashMap::new();
+        drive_value_search(search, |node, start| {
+            *asked.entry(*node).or_insert(0) += 1;
+            if !liars.contains(node) {
+                return page_of(&held, &order, start);
+            }
+            minted += 1;
+            let page = ValuePage {
+                next_position: start.saturating_add(900),
+                total_available: 60_000,
+            };
+            (vec![signed_value_blob("ubuntu", 5_000 + minted)], Some(page))
+        });
+        assert!(held.iter().all(|blob| search.results.iter().any(|r| r.data == *blob)), "every record is found");
+        for liar in &liars {
+            assert!(asked[liar] <= usize::from(MAX_PAGES_PER_NODE) + 1);
+        }
+    }
+
+    /// Page one node through `names`, files it holds under `ubuntu`, for the
+    /// query `ubuntu server -beta`, and return the pages asked for and the
+    /// records taken. `whole` is false for a node that was sent the walked key
+    /// alone.
+    fn page_for_ubuntu_server(names: &[&str], whole: bool) -> (usize, usize) {
+        let shown = |name: &str| name.contains("server") && !name.contains("beta");
+        let seeds = vec![make_contact(0xF0)];
+        let extras = vec![keyword_hash("server")];
+        let mut search = IterativeSearch::new(1, SearchType::FindValue, keyword_target("ubuntu"), extras, seeds);
+        search.mark_keyword_lookup();
+        search.set_record_filter(Box::new(move |blob: &[u8]| {
+            super::super::publish::name_bytes_from_record_data(blob)
+                .is_some_and(|name| shown(&String::from_utf8_lossy(name)))
+        }));
+        let mut pages = 0usize;
+        loop {
+            let batch = next_value_queries(&mut search);
+            let Some(query) = batch.first() else {
+                break;
+            };
+            pages += 1;
+            assert!(pages < 100, "paging must terminate");
+            if !whole {
+                search.broad_nodes.insert(query.contact.node_id);
+            }
+            let start = usize::from(query.start_position);
+            let end = (start + RECORDS_PER_UNFRAGMENTED_PAGE).min(names.len());
+            let served = &names[start..end];
+            let records = served
+                .iter()
+                .enumerate()
+                .map(|(at, name)| signed_value_blob_named("ubuntu", (start + at) as u16, name))
+                .collect();
+            let page = (end < names.len()).then_some(ValuePage {
+                next_position: end as u16,
+                total_available: names.len() as u16,
+            });
+            let quiet_since = search.last_new_record;
+            search.process_response(query.request_id, &query.contact.node_id, vec![], records, page);
+            if !served.iter().any(|name| shown(name)) {
+                assert_eq!(search.last_new_record, quiet_since, "a page with no match is not news");
+            }
+        }
+        assert_eq!(search.results.len(), search.budget_spent.len());
+        (pages, search.budget_spent.len())
+    }
+
+    /// A storer leads with the records that carry a query's other words, so a
+    /// node is asked for nothing more two pages past the last of them, and what
+    /// was past it cost the search nothing.
+    #[test]
+    fn a_search_of_several_words_stops_paging_past_its_matches() {
+        let mut names = vec!["ubuntu server a.iso", "ubuntu server b.iso"];
+        names.resize(60, "ubuntu desktop.iso");
+        assert_eq!(page_for_ubuntu_server(&names, true), (3, 2));
+        assert_eq!(
+            page_for_ubuntu_server(&names, false),
+            (20, 2),
+            "a node never sent the other words does not lead with them"
+        );
+    }
+
+    /// One page without a match is not the end of them on a storer that does
+    /// not order its answer, and a record with every word that the query leaves
+    /// out for another reason says nothing about where the matches end.
+    #[test]
+    fn one_page_without_a_match_does_not_end_the_paging() {
+        let other = "ubuntu desktop.iso";
+        let mixed = [
+            other, other, other,
+            other, other, "ubuntu server a.iso",
+            other, other, other,
+            other, other, "ubuntu server b.iso",
+        ];
+        assert_eq!(page_for_ubuntu_server(&mixed, true), (4, 2));
+
+        let mut excluded = vec!["ubuntu server beta.iso"; 9];
+        excluded.push("ubuntu server.iso");
+        assert_eq!(page_for_ubuntu_server(&excluded, true), (4, 1));
+    }
+
+    /// A key a storer reports as full earns a search one walk on its next word.
+    /// A storer sent the search's limits counts only what is inside them, so
+    /// far fewer are taken for a full key; one sent the key alone counts all.
+    #[test]
+    fn a_full_key_asks_for_the_next_word_once() {
+        let videos = super::super::messages::ValueConstraints {
+            file_type: Some("Video".to_string()),
+            ..Default::default()
+        };
+        for (limits, sent, total, full) in [
+            (None, true, FULL_KEY_RECORDS - 1, false),
+            (None, true, FULL_KEY_RECORDS, true),
+            (Some(&videos), true, FULL_KEY_RECORDS_FILTERED - 1, false),
+            (Some(&videos), true, FULL_KEY_RECORDS_FILTERED, true),
+            (Some(&videos), false, FULL_KEY_RECORDS - 1, false),
+        ] {
+            let seeds = vec![make_contact(0xF0)];
+            let mut search =
+                IterativeSearch::new(1, SearchType::FindValue, keyword_target("ubuntu"), vec![], seeds);
+            search.mark_keyword_lookup();
+            if let Some(limits) = limits {
+                search.set_value_constraints(limits.clone());
+            }
+            assert!(!search.takes_second_word(), "nothing has answered");
+            let query = search.next_to_query().remove(0);
+            if !sent {
+                search.broad_nodes.insert(query.contact.node_id);
+            }
+            search.process_response(
+                query.request_id,
+                &query.contact.node_id,
+                vec![],
+                vec![signed_value_blob("ubuntu", 1)],
+                Some(ValuePage {
+                    next_position: 1,
+                    total_available: total,
+                }),
+            );
+            assert_eq!(search.takes_second_word(), full, "{total} records");
+            assert!(!search.takes_second_word(), "asked once");
+        }
+    }
+
+    /// A query that stalls is sent again while it is still pending, and that is
+    /// its second attempt: the fixed deadline then ends it, where a retry only
+    /// after the deadline held the walk for as long again.
+    #[test]
+    fn a_stalled_query_is_asked_again_once_and_its_deadline_is_final() {
+        let target = make_id(0x01);
+        let peer = make_contact(0xF0);
+        let walk = || IterativeSearch::new(1, SearchType::FindNode, target, vec![], vec![peer.clone()]);
+
+        let mut search = walk();
+        let (_, first) = search.query_pairs().remove(0);
+        assert!(search.mark_stalled(first));
+        assert!(search.note_resent(first));
+        assert!(!search.note_resent(first), "two in all");
+        assert_eq!(search.mark_failed(first), Some(peer.node_id), "still held against the node");
+        assert!(search.complete, "and not asked a third time");
+
+        let mut search = walk();
+        let (_, first) = search.query_pairs().remove(0);
+        search.mark_stalled(first);
+        assert!(search.note_resent(first));
+        assert!(search.process_unpaged(first, &peer.node_id, vec![], vec![]).accepted, "either answer is taken");
+        assert_eq!(search.closest_responded().len(), 1);
+        assert!(!search.note_resent(first), "answered: nothing to send again");
+    }
+
+    /// Entries that failed leave their places to live nodes, and a node lookup
+    /// keeps a few past k for the ones yet to fail, so it still ends on k.
+    #[test]
+    fn failed_entries_do_not_take_live_nodes_places() {
+        for (search_type, live) in [(SearchType::FindNode, 21), (SearchType::FindValue, K_BUCKET_SIZE)] {
+            let seeds: Vec<EmberContact> = (0..K_BUCKET_SIZE as u8).map(|i| make_lead(0x40 + i)).collect();
+            let mut search = IterativeSearch::new(1, search_type, make_id(0x01), vec![], seeds);
+            let first = search.query_pairs();
+            assert_eq!(first.len(), ALPHA);
+            for (_, req_id) in &first[..3] {
+                search.mark_failed_with(*req_id, QueryFailure::HandshakeNeverCompleted);
+            }
+            let closer = (0x02..0x06).map(make_lead).collect();
+            search.process_unpaged(first[3].1, &first[3].0.node_id, closer, vec![]);
+            let held = search.shortlist.iter().filter(|e| e.state != NodeState::Failed).count();
+            assert_eq!(held, live, "{search_type:?}: seventeen seeds and the four just named");
+        }
     }
 }

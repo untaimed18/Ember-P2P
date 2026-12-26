@@ -100,10 +100,63 @@ pub(crate) struct EmberPublishPassStats {
     /// the ones a storer asked for.
     pub(crate) offered: usize,
     pub(crate) offer_wanted: usize,
+    /// What storers did with each copy they answered for, our own records apart
+    /// from the ones we replicate: a refusal of somebody else's stale record
+    /// says nothing about how our own publishing goes.
+    pub(crate) own_stores: EmberStoreTally,
+    pub(crate) replicated_stores: EmberStoreTally,
+    /// Room and feed records, sent one to a `STORE_RECORD`. A storer that
+    /// refuses one says nothing, so a refusal and a lost frame look alike.
+    pub(crate) single_stores: EmberAnswerCount,
     pub(crate) flush: EmberFlushStats,
 }
 
+/// Copies of records storers answered for, by what they did with them.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EmberStoreTally {
+    pub(crate) placed: usize,
+    /// Refused because the storer knows closer nodes, which is a target set
+    /// that missed rather than a storer without room.
+    pub(crate) not_closest: usize,
+    /// Refused for any other reason, or for one the storer did not give.
+    pub(crate) refused: usize,
+}
+
+impl EmberStoreTally {
+    pub(crate) fn note_refusal(&mut self, refusal: Option<ember::dht::messages::StoreRefusal>) {
+        if refusal == Some(ember::dht::messages::StoreRefusal::NotResponsible) {
+            self.not_closest += 1;
+        } else {
+            self.refused += 1;
+        }
+    }
+
+    fn failed(&self) -> usize {
+        self.not_closest + self.refused
+    }
+}
+
+impl std::fmt::Display for EmberStoreTally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} placed, {} not closest, {} refused", self.placed, self.not_closest, self.refused)
+    }
+}
+
 impl EmberPublishPassStats {
+    /// The tally a copy of a record of `kind` counts in.
+    pub(crate) fn stores_of(&mut self, kind: EmberPublishKind) -> &mut EmberStoreTally {
+        match kind {
+            EmberPublishKind::Keyword | EmberPublishKind::Source => &mut self.own_stores,
+            EmberPublishKind::Replication => &mut self.replicated_stores,
+        }
+    }
+
+    /// Of `failed` copies, those in batches no storer answered: what is left
+    /// once the refusals and the single stores are taken out.
+    pub(crate) fn lost_in_batches(&self, failed: usize) -> usize {
+        failed.saturating_sub(self.own_stores.failed() + self.replicated_stores.failed() + self.single_stores.unanswered)
+    }
+
     /// Count a batch, carrying a record `replicated` for someone else or not,
     /// that a storer which does or does not answer offers acked or let go.
     pub(crate) fn note_batch(&mut self, replicated: bool, takes_offers: bool, answered: bool) {
@@ -166,6 +219,9 @@ pub(crate) struct EmberStoreBeat {
     pub(crate) refused_full: u64,
     /// Refused by a per-publisher or per-address share.
     pub(crate) refused_share: u64,
+    /// Refused because we hold a newer copy from the same publisher, which is
+    /// a storer that missed a republish replicating what it has.
+    pub(crate) refused_older: u64,
     /// Refused as unparseable, badly signed, out of date, or naming an
     /// address that is not the sender's.
     pub(crate) refused_invalid: u64,
@@ -181,6 +237,7 @@ impl EmberStoreBeat {
             refused_not_closest: self.refused_not_closest.saturating_sub(since.refused_not_closest),
             refused_full: self.refused_full.saturating_sub(since.refused_full),
             refused_share: self.refused_share.saturating_sub(since.refused_share),
+            refused_older: self.refused_older.saturating_sub(since.refused_older),
             refused_invalid: self.refused_invalid.saturating_sub(since.refused_invalid),
         }
     }
@@ -189,6 +246,7 @@ impl EmberStoreBeat {
         self.refused_not_closest
             .saturating_add(self.refused_full)
             .saturating_add(self.refused_share)
+            .saturating_add(self.refused_older)
             .saturating_add(self.refused_invalid)
     }
 }
@@ -221,6 +279,10 @@ pub(crate) struct EmberFlushStats {
 /// so the ack bitmap lines up.
 pub(crate) struct EmberBatchInFlight {
     pub(crate) node_id: ember::dht::EmberNodeId,
+    /// When it was sent, if no ack means the storer never read it. `None` for a
+    /// storer that had not stated its budget: it may have read the batch and
+    /// dropped it for being over.
+    pub(crate) silence_from: Option<std::time::Instant>,
     pub(crate) records: Vec<EmberRecordRef>,
     pub(crate) deadline: std::time::Instant,
     /// Positions in `records` whose copy went stale after it was sent, as a
@@ -272,7 +334,29 @@ pub(crate) struct EmberBatchPublisher {
     /// Peers with a batch [`Self::expire`] gave up on since
     /// [`Self::take_unanswered_peers`] last emptied it.
     pub(crate) unanswered_peers: HashSet<ember::dht::EmberNodeId>,
+    /// Nodes that have stopped answering, as the batches we sent them and the
+    /// routing table's evictions tell it. See [`Self::gone_since`].
+    pub(crate) gone: HashMap<ember::dht::EmberNodeId, EmberGonePeer>,
+    /// Unix second any node was last heard from. Silence says something about
+    /// one node only while others are not silent too: a connection of our own
+    /// that dropped for two rounds had every storer we had sent to taken for
+    /// gone, and their target sets let go.
+    pub(crate) last_heard: Option<i64>,
 }
+
+/// What is known against a node that may have left.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EmberGonePeer {
+    /// Sweeps in a row in which a batch to it had gone unanswered.
+    misses: u8,
+    /// Unix seconds: it has not answered anything of ours sent since.
+    since: i64,
+}
+
+/// Sweeps in a row that must find a batch unanswered before its node is taken
+/// to have left. One is as often a lost frame as a lost node: about one batch
+/// in twenty goes unanswered on an overlay where nobody is leaving.
+const EMBER_GONE_AFTER_MISSES: u8 = 2;
 
 /// Sender-side mirror of the storer's rate window.
 ///
@@ -583,6 +667,7 @@ impl EmberBatchPublisher {
             return EmberBatchAckOutcome::default();
         }
         let batch = self.in_flight.remove(&request_id).expect("just checked");
+        self.gone.remove(&from);
         let mut outcome = EmberBatchAckOutcome::default();
         for (i, reference) in batch.live_records() {
             if accepted & (1u64 << i) != 0 {
@@ -624,6 +709,18 @@ impl EmberBatchPublisher {
             .is_some_and(EmberBatchInFlight::carries_replication)
     }
 
+    /// The storers whose batches have run out of time at `now`, with when each
+    /// batch was sent: silence to hold against the session it went out on. Not
+    /// those it says nothing about; see [`EmberBatchInFlight::silence_from`].
+    /// To be asked before [`Self::expire`] forgets them.
+    pub(crate) fn unheard(&self, now: std::time::Instant) -> Vec<(ember::dht::EmberNodeId, std::time::Instant)> {
+        self.in_flight
+            .values()
+            .filter(|batch| now >= batch.deadline)
+            .filter_map(|batch| Some((batch.node_id, batch.silence_from?)))
+            .collect()
+    }
+
     /// Drop batches whose ack never came, returning the records they carried.
     ///
     /// The references are returned rather than merely counted because these are
@@ -632,16 +729,84 @@ impl EmberBatchPublisher {
     /// a file.
     pub(crate) fn expire(&mut self, now: std::time::Instant) -> Vec<EmberRecordRef> {
         let mut abandoned = Vec::new();
-        let unanswered = &mut self.unanswered_peers;
+        let mut silent: HashMap<ember::dht::EmberNodeId, i64> = HashMap::new();
+        let now_unix = chrono::Utc::now().timestamp();
         self.in_flight.retain(|_, b| {
             let live = now < b.deadline;
             if !live {
                 abandoned.extend(b.live_records().map(|(_, reference)| reference));
-                unanswered.insert(b.node_id);
+                // Read from the deadline, as `silence_from` is not kept for a
+                // storer whose budget we do not know, which is every one that
+                // has just let a batch go. One that waited behind a handshake
+                // reads as sent a little later than it was.
+                let sent = b.deadline.checked_sub(EMBER_BATCH_ACK_TIMEOUT).unwrap_or(b.deadline);
+                let sent = now_unix - now.saturating_duration_since(sent).as_secs() as i64;
+                let latest = silent.entry(b.node_id).or_insert(sent);
+                *latest = (*latest).max(sent);
             }
             live
         });
+        // Once a sweep however many batches it lapsed with: they went out in
+        // one burst, and one lost burst is one miss.
+        for (node_id, sent) in silent {
+            self.unanswered_peers.insert(node_id);
+            if !self.heard_since(sent) {
+                // Nobody has answered anything since, so it is as likely our
+                // connection. A miss from before that is no longer one of two
+                // in a row either.
+                if self.gone_since(&node_id).is_none() {
+                    self.gone.remove(&node_id);
+                }
+                continue;
+            }
+            let peer = self.gone.entry(node_id).or_insert(EmberGonePeer { misses: 0, since: sent });
+            peer.misses = peer.misses.saturating_add(1);
+            peer.since = sent;
+        }
         abandoned
+    }
+
+    /// Note that some node was heard from at Unix second `at`.
+    pub(crate) fn note_heard(&mut self, at: i64) {
+        self.last_heard = Some(at);
+    }
+
+    fn heard_since(&self, at: i64) -> bool {
+        self.last_heard.is_some_and(|heard| heard >= at)
+    }
+
+    /// Note that the routing table gave `node_id` up for dead at Unix second
+    /// `at`. Not taken as such when nobody else has been heard from within an
+    /// ack's time either: the table evicts in our own outages too.
+    pub(crate) fn note_gone(&mut self, node_id: ember::dht::EmberNodeId, at: i64) {
+        if !self.heard_since(at - EMBER_BATCH_ACK_TIMEOUT.as_secs() as i64) {
+            return;
+        }
+        self.gone
+            .insert(node_id, EmberGonePeer { misses: EMBER_GONE_AFTER_MISSES, since: at });
+    }
+
+    /// Since when `node_id` is known to have stopped answering, in Unix
+    /// seconds, or `None` when nothing says it has.
+    ///
+    /// For the target sets lookups found, whose nodes the table mostly does not
+    /// hold and so keeps no watch on. An ack clears it; a caller holding later
+    /// word from the node goes by that.
+    pub(crate) fn gone_since(&self, node_id: &ember::dht::EmberNodeId) -> Option<i64> {
+        self.gone
+            .get(node_id)
+            .filter(|peer| peer.misses >= EMBER_GONE_AFTER_MISSES)
+            .map(|peer| peer.since)
+    }
+
+    /// Forget nodes last known gone before Unix second `before`: no target set
+    /// that old is still in use.
+    pub(crate) fn prune_gone(&mut self, before: i64) {
+        self.gone.retain(|_, peer| peer.since >= before);
+    }
+
+    pub(crate) fn any_gone(&self) -> bool {
+        !self.gone.is_empty()
     }
 
     /// Peers that let a batch go unanswered since the last call.
@@ -1446,6 +1611,7 @@ mod tests {
             refused_not_closest: 3,
             refused_full: 0,
             refused_share: 1,
+            refused_older: 2,
             refused_invalid: 0,
         };
         let now = EmberStoreBeat {
@@ -1456,12 +1622,14 @@ mod tests {
             refused_not_closest: 5,
             refused_full: 1,
             refused_share: 1,
+            refused_older: 5,
             refused_invalid: 4,
         };
         let beat = now.delta(before);
         assert_eq!((beat.accepted, beat.lookups, beat.hits, beat.republished), (15, 5, 2, 0));
-        assert_eq!(beat.refused(), 2 + 1 + 4);
-        assert_eq!(now.refused(), 11);
+        assert_eq!((beat.refused_older, beat.refused_invalid), (3, 4), "an older copy is not a bad record");
+        assert_eq!(beat.refused(), 2 + 1 + 3 + 4);
+        assert_eq!(now.refused(), 16);
         // A counter that went backwards (a store rebuilt mid-session) reads as
         // nothing new, not as a huge wrapped number.
         assert_eq!(before.delta(now), EmberStoreBeat::default());
@@ -1717,6 +1885,7 @@ mod tests {
             node_id: node,
             records: vec![source, keyword],
             deadline,
+            silence_from: None,
             voided: 0,
         };
         let mut publisher = EmberBatchPublisher::default();
@@ -1745,6 +1914,7 @@ mod tests {
                 node_id: node,
                 records: vec![reference(0xAA, EmberPublishKind::Keyword, 0x11)],
                 deadline: std::time::Instant::now() + EMBER_BATCH_ACK_TIMEOUT,
+                silence_from: None,
                 voided: 0,
             },
         );
@@ -1922,6 +2092,7 @@ mod tests {
                 node_id: node,
                 records: vec![reference(1, EmberPublishKind::Keyword, 1)],
                 deadline: ember_batch_ack_deadline(now, false),
+                silence_from: None,
                 voided: 0,
             },
         );
@@ -1997,6 +2168,7 @@ mod tests {
                     node_id: contact(id).node_id,
                     records: vec![reference(id, EmberPublishKind::Keyword, id)],
                     deadline,
+                    silence_from: None,
                     voided: 0,
                 },
             );
@@ -2004,6 +2176,145 @@ mod tests {
         assert_eq!(publisher.expire(now).len(), 2);
         assert_eq!(publisher.take_unanswered_peers(), HashSet::from([contact(1).node_id]));
         assert!(publisher.take_unanswered_peers().is_empty(), "taken once");
+    }
+
+    /// A batch no ack came for counts against the session from when it was
+    /// sent, however long it was given for a handshake. One to a storer that had
+    /// not stated its budget does not count: it may have been dropped as over.
+    #[test]
+    fn only_a_batch_within_a_stated_budget_is_silence() {
+        let sent = std::time::Instant::now();
+        let deadline = ember_batch_ack_deadline(sent, true);
+        let mut publisher = EmberBatchPublisher::default();
+        for (rid, id, silence_from) in [(1, 1, Some(sent)), (2, 2, None)] {
+            publisher.in_flight.insert(
+                rid,
+                EmberBatchInFlight {
+                    node_id: contact(id).node_id,
+                    silence_from,
+                    records: vec![reference(id, EmberPublishKind::Keyword, id)],
+                    deadline,
+                    voided: 0,
+                },
+            );
+        }
+        assert!(publisher.unheard(sent + EMBER_BATCH_ACK_TIMEOUT).is_empty(), "both still have time");
+        assert_eq!(publisher.unheard(deadline), vec![(contact(1).node_id, sent)]);
+        assert_eq!(publisher.expire(deadline).len(), 2, "the records of both are given up all the same");
+    }
+
+    /// One lapsed burst may be a lost frame, two in a row with no ack between
+    /// them mean the node has left, and so does an eviction at once. Any ack
+    /// clears it.
+    #[test]
+    fn a_node_is_gone_after_two_unanswered_rounds_or_an_eviction() {
+        let now = std::time::Instant::now();
+        let mut publisher = EmberBatchPublisher::default();
+        publisher.note_heard(chrono::Utc::now().timestamp());
+        let node = contact(1).node_id;
+        let send = |publisher: &mut EmberBatchPublisher, rid: u32| {
+            publisher.in_flight.insert(
+                rid,
+                EmberBatchInFlight {
+                    node_id: node,
+                    records: vec![reference(1, EmberPublishKind::Source, 1)],
+                    deadline: now,
+                    silence_from: None,
+                    voided: 0,
+                },
+            );
+        };
+        send(&mut publisher, 1);
+        send(&mut publisher, 2);
+        publisher.expire(now);
+        assert_eq!(publisher.gone_since(&node), None, "two batches of one round are one miss");
+
+        send(&mut publisher, 3);
+        publisher.note_ack(3, 0b1, node);
+        send(&mut publisher, 4);
+        publisher.expire(now);
+        assert_eq!(publisher.gone_since(&node), None, "it answered in between");
+
+        send(&mut publisher, 5);
+        publisher.expire(now);
+        let since = publisher.gone_since(&node).expect("a second round unanswered");
+        assert!(since <= chrono::Utc::now().timestamp() - EMBER_BATCH_ACK_TIMEOUT.as_secs() as i64);
+        send(&mut publisher, 6);
+        publisher.note_ack(6, 0b0, node);
+        assert_eq!(publisher.gone_since(&node), None, "refusing a record is still answering");
+
+        publisher.note_gone(node, 1_000);
+        assert_eq!(publisher.gone_since(&node), Some(1_000));
+        publisher.prune_gone(1_001);
+        assert!(!publisher.any_gone());
+    }
+
+    /// While nobody at all is heard from, silence is our own connection's: it
+    /// counts against no storer, an eviction does not either, and a miss from
+    /// before it does not add up with one from after.
+    #[test]
+    fn our_own_outage_takes_no_storer_for_gone() {
+        let now = std::time::Instant::now();
+        let unix = chrono::Utc::now().timestamp();
+        let mut publisher = EmberBatchPublisher::default();
+        let node = contact(1).node_id;
+        let mut rid = 0;
+        let mut lapse = |publisher: &mut EmberBatchPublisher| {
+            rid += 1;
+            publisher.in_flight.insert(
+                rid,
+                EmberBatchInFlight {
+                    node_id: node,
+                    silence_from: None,
+                    records: vec![reference(1, EmberPublishKind::Source, 1)],
+                    deadline: now,
+                    voided: 0,
+                },
+            );
+            assert_eq!(publisher.expire(now).len(), 1, "the record is given back either way");
+        };
+        let before_the_batch = unix - 2 * EMBER_BATCH_ACK_TIMEOUT.as_secs() as i64;
+
+        publisher.note_heard(before_the_batch);
+        for _ in 0..3 {
+            lapse(&mut publisher);
+        }
+        publisher.note_gone(contact(2).node_id, unix);
+        assert!(!publisher.any_gone());
+
+        publisher.note_heard(unix);
+        lapse(&mut publisher);
+        publisher.note_heard(before_the_batch);
+        lapse(&mut publisher);
+        publisher.note_heard(unix);
+        lapse(&mut publisher);
+        assert_eq!(publisher.gone_since(&node), None, "the outage came between the two");
+        lapse(&mut publisher);
+        assert!(publisher.gone_since(&node).is_some(), "two in a row while others answer");
+
+        // Known gone from before an outage, it stays so.
+        publisher.note_heard(before_the_batch);
+        lapse(&mut publisher);
+        assert!(publisher.gone_since(&node).is_some());
+    }
+
+    /// The heartbeat's failures are told apart: our records from replicated
+    /// ones, a target set that missed from a storer with no room, and what is
+    /// left over is what no storer answered.
+    #[test]
+    fn failed_stores_are_split_by_whose_record_and_why() {
+        use ember::dht::messages::StoreRefusal;
+        let mut pass = EmberPublishPassStats::default();
+        pass.stores_of(EmberPublishKind::Source).placed += 1;
+        pass.stores_of(EmberPublishKind::Keyword).note_refusal(Some(StoreRefusal::NotResponsible));
+        pass.stores_of(EmberPublishKind::Keyword).note_refusal(None);
+        pass.stores_of(EmberPublishKind::Replication).note_refusal(Some(StoreRefusal::Stale));
+        pass.single_stores.unanswered = 3;
+        assert_eq!(pass.own_stores, EmberStoreTally { placed: 1, not_closest: 1, refused: 1 });
+        assert_eq!(pass.replicated_stores, EmberStoreTally { placed: 0, not_closest: 0, refused: 1 });
+        assert_eq!(pass.own_stores.to_string(), "1 placed, 1 not closest, 1 refused");
+        assert_eq!(pass.lost_in_batches(10), 4);
+        assert_eq!(pass.lost_in_batches(0), 0, "never negative");
     }
 
     /// A full refusal is remembered per storer and key — per file too, where
@@ -2157,7 +2468,13 @@ mod tests {
                             let deadline = start + std::time::Duration::from_secs(rng.gen_range(1..90));
                             publisher.in_flight.insert(
                                 next_request,
-                                EmberBatchInFlight { node_id: node, records: records.clone(), deadline, voided: 0 },
+                                EmberBatchInFlight {
+                                    node_id: node,
+                                    silence_from: None,
+                                    records: records.clone(),
+                                    deadline,
+                                    voided: 0,
+                                },
                             );
                             in_flight.insert(next_request, (node, records, 0, deadline));
                             next_request += 1;

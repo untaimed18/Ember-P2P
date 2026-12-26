@@ -264,6 +264,15 @@ pub const SELECTIVE_STORER_OFF_CONTACTS: usize = K_BUCKET_SIZE;
 /// few out, moves the count for minutes at a time without the overlay changing.
 pub const SELECTIVE_STORER_HOLD: Duration = Duration::from_secs(15 * 60);
 
+/// A key we are one of this many closest nodes to is taken however full the
+/// store is, though it may be trimmed again.
+///
+/// A full store refuses keys by their distance from us, which cannot say
+/// whether anyone else is nearer: in a thin part of the keyspace a node may be
+/// the closest there is to a key a long way off. A quarter of a replica set is
+/// enough copies to outlast ordinary churn until replication repairs them.
+const KEPT_WHILE_FULL: usize = K_BUCKET_SIZE / 4;
+
 /// Whether this node is a selective storer, with hysteresis. See
 /// [`SELECTIVE_STORER_ON_CONTACTS`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -383,7 +392,8 @@ pub struct DhtInbound {
     /// Of those, how many were peers we did not already hold and the table
     /// accepted.
     pub gossip_new: u32,
-    /// Of those, how many the table turned away (IP policy, diversity caps).
+    /// Of those, how many were peers we did not already hold and the table
+    /// turned away (IP policy, diversity caps, a full bucket).
     ///
     /// Split from `gossip_new` because a table that will not grow has three
     /// very different explanations — nobody is telling us anything, they are
@@ -689,7 +699,26 @@ pub struct EmberDht {
     /// Peers whose last `PING` or `PONG` said they answer `STORE_OFFER`.
     /// Held, bounded and pruned as [`Self::peer_reach`] is.
     peer_store_offers: HashSet<EmberNodeId>,
+    /// Buddies a lookup went out for, and where each was heard from since. See
+    /// [`Self::seek_buddy`].
+    sought_buddies: HashMap<EmberNodeId, SoughtBuddy>,
 }
+
+/// A buddy named by a firewalled source record that our table did not hold.
+struct SoughtBuddy {
+    /// When it was last looked for or heard from.
+    at: Instant,
+    /// The address it last sent us a signed frame from, and the Noise key of
+    /// the session that carried it.
+    heard: Option<(SocketAddr, [u8; 32])>,
+}
+
+/// How long a buddy we looked for is remembered after its last frame. Past the
+/// nine minutes a download's callback retries run, and well under the two hours
+/// the table keeps a verified contact it has not heard from.
+const SOUGHT_BUDDY_TTL: Duration = Duration::from_secs(30 * 60);
+/// Buddies remembered at once; past it the least recently heard goes.
+const MAX_SOUGHT_BUDDIES: usize = 64;
 
 /// A candidate buddy's signed statement of its own endpoint, issued to us.
 ///
@@ -801,6 +830,7 @@ impl EmberDht {
             peer_store_budget: HashMap::new(),
             answers_store_offers: true,
             peer_store_offers: HashSet::new(),
+            sought_buddies: HashMap::new(),
         }
     }
 
@@ -1166,8 +1196,8 @@ impl EmberDht {
         self.routing.get_contact(node_id)
     }
 
-    /// Whether a routing-table contact we have *actually heard from* vouches for
-    /// a firewalled source trailer's buddy endpoint.
+    /// Whether a node we have *actually heard from* vouches for a firewalled
+    /// source trailer's buddy endpoint.
     ///
     /// This is the half [`SourceBuddy::endorsement_covers`] cannot supply. That
     /// predicate proves only that whoever authored the trailer holds the private
@@ -1185,21 +1215,55 @@ impl EmberDht {
     /// hearsay, so accepting one would leave the same aiming primitive one hop
     /// further back.
     ///
-    /// Failing this parks the source rather than dropping it, and the caller
-    /// retries on the `CALLBACK_REQ` reask cadence — so an honest buddy we have
-    /// simply not met yet becomes dialable as soon as ordinary DHT traffic
-    /// verifies it, without us sending anything to an unverified endpoint.
+    /// Failing this parks the source rather than dropping it, and has the caller
+    /// look the buddy up by its node id (`ember_buddies::BuddyLookups`). A table
+    /// holds every node of a small overlay but about a fifth of one of 500, so
+    /// waiting to meet the buddy by chance left most of a large overlay's
+    /// callbacks unsent. The lookup reaches it at the address its neighbours
+    /// know it by; nothing is ever sent to the trailer's on its word.
     pub fn buddy_endpoint_corroborated(&self, buddy: &SourceBuddy) -> bool {
         let Some(id) = buddy.node_id() else {
             return false;
         };
-        let Some(contact) = self.routing.get_contact(&EmberNodeId(id)) else {
-            return false;
-        };
-        contact.is_verified()
-            && contact.addr == SocketAddr::new(std::net::IpAddr::V4(buddy.ip), buddy.udp_port)
-            && contact.ed25519_pub == buddy.ed25519_pub
-            && contact.noise_pub == buddy.noise_pub
+        let addr = SocketAddr::new(IpAddr::V4(buddy.ip), buddy.udp_port);
+        self.heard_from_at(&EmberNodeId(id), addr, &buddy.noise_pub)
+    }
+
+    /// Whether the node `id` has sent us a signed frame from `addr` on a session
+    /// under `noise_pub`: as the table's contact for it says, or as a buddy we
+    /// went looking for. The table cannot be asked alone, since the bucket a
+    /// far buddy belongs in is usually full.
+    ///
+    /// The Ed25519 key needs no comparing: the id is its hash, and both the
+    /// table and [`Self::handle_incoming`] take an id only from its key.
+    pub fn heard_from_at(&self, id: &EmberNodeId, addr: SocketAddr, noise_pub: &[u8; 32]) -> bool {
+        self.routing
+            .get_contact(id)
+            .is_some_and(|c| c.is_verified() && c.addr == addr && c.noise_pub == *noise_pub)
+            || self.sought_buddies.get(id).is_some_and(|sought| {
+                sought.at.elapsed() < SOUGHT_BUDDY_TTL && sought.heard == Some((addr, *noise_pub))
+            })
+    }
+
+    /// Remember where the buddy `id` is heard from, from now until
+    /// [`SOUGHT_BUDDY_TTL`] after its last frame. For a lookup about to go out.
+    pub fn seek_buddy(&mut self, id: EmberNodeId, now: Instant) {
+        self.sought_buddies
+            .retain(|_, sought| now.saturating_duration_since(sought.at) < SOUGHT_BUDDY_TTL);
+        if self.sought_buddies.len() >= MAX_SOUGHT_BUDDIES && !self.sought_buddies.contains_key(&id) {
+            let oldest = self
+                .sought_buddies
+                .iter()
+                .min_by_key(|(_, sought)| sought.at)
+                .map(|(id, _)| *id);
+            if let Some(oldest) = oldest {
+                self.sought_buddies.remove(&oldest);
+            }
+        }
+        self.sought_buddies
+            .entry(id)
+            .or_insert(SoughtBuddy { at: now, heard: None })
+            .at = now;
     }
 
     /// Contacts worth persisting for the next session: proven, healthy, and
@@ -1743,6 +1807,10 @@ impl EmberDht {
         if !self.store_proximity_ok(&key) {
             self.store_reject_proximity = self.store_reject_proximity.saturating_add(1);
             return StoreOutcome::Rejected(StoreRefusal::NotResponsible);
+        }
+        // A full store does not take a key it would give up at the next trim.
+        if self.has_no_room_for(&key) && self.store.refuse_for_room(&key, &parsed.data) {
+            return StoreOutcome::Rejected(StoreRefusal::StoreFull);
         }
         // A type byte this build does not know still parses — the header is
         // shared — and is stored like a keyword record, because refusing it
@@ -2569,13 +2637,70 @@ impl EmberDht {
     /// one datagram — which is why it takes the k-th distance straight from the
     /// routing table rather than materialising the k closest contacts and
     /// reading the last one's.
+    ///
+    /// A contact that says its UDP port is filtered does not count. We leave it
+    /// out of every contact list ([`Self::closest_excluding`]), so a publisher's
+    /// walk never finds it and a searcher's cannot ask it. Counted here, it took
+    /// a place among the k from a node that could serve the key: with 30% of the
+    /// overlay firewalled a record kept about 14 of its 20 copies, with half of
+    /// it 10. A peer can only say this of itself, so all a false claim does is
+    /// have us hold more.
     fn store_proximity_ok(&self, key: &[u8; 16]) -> bool {
+        self.among_closest(key, K_BUCKET_SIZE)
+    }
+
+    /// Whether we are one of the `k` closest reachable nodes to `key` we know
+    /// of. See [`Self::store_proximity_ok`].
+    fn among_closest(&self, key: &[u8; 16], k: usize) -> bool {
         let key_id = EmberNodeId(*key);
-        let Some(kth) = self.routing.kth_closest_distance(&key_id, K_BUCKET_SIZE) else {
+        let Some(kth) = self.kth_reachable_distance(&key_id, k) else {
             return true;
         };
         let ours = self.local_id.distance(&key_id);
         ours.0 <= kth.0
+    }
+
+    /// The distance of the `k`th closest reachable node to `target` we know of,
+    /// or `None` when we know fewer.
+    fn kth_reachable_distance(&self, target: &EmberNodeId, k: usize) -> Option<EmberNodeId> {
+        // Most tables hold no such claim, and then no contact is looked up.
+        if self.peer_reach.values().any(|reach| *reach == UdpReach::Firewalled) {
+            self.routing.kth_closest_distance_among(target, k, |id| {
+                self.peer_reach.get(id) != Some(&UdpReach::Firewalled)
+            })
+        } else {
+            self.routing.kth_closest_distance(target, k)
+        }
+    }
+
+    /// Whether a full store should turn away a new record under `key` rather
+    /// than take it and give it up at the next trim.
+    ///
+    /// Never one within [`Self::least_reach`], wherever the last trim reached,
+    /// nor one for a key we are among the few closest to
+    /// ([`KEPT_WHILE_FULL`]): those few are who the storers further out leave
+    /// it to.
+    fn has_no_room_for(&self, key: &[u8; 16]) -> bool {
+        self.store.past_trim(key)
+            && self.local_id.distance(&EmberNodeId(*key)).0 >= self.least_reach()
+            && !self.among_closest(key, KEPT_WHILE_FULL)
+    }
+
+    /// How far from us a key may lie and be taken however full the store is:
+    /// half the way to our k-th closest reachable node.
+    ///
+    /// The k nodes nearest to us share the keys out to the last of them, so that
+    /// distance spans about the share of the keyspace that is ours to hold. The
+    /// store's own boundary follows what is filed with us, which anyone can put
+    /// next to our ID; this follows who is near us, which takes nodes there, in
+    /// several /24s. Half of it, as a store twice over its size has a true
+    /// boundary about there and should keep to it. Knowing fewer than k nodes,
+    /// the whole keyspace is ours.
+    fn least_reach(&self) -> [u8; 16] {
+        let share = self
+            .kth_reachable_distance(&self.local_id, K_BUCKET_SIZE)
+            .map_or(u128::MAX, |kth| u128::from_be_bytes(kth.0));
+        (share / 2).to_be_bytes()
     }
 
     /// Contacts closest to `target`, minus the peer that asked.
@@ -3151,10 +3276,16 @@ impl EmberDht {
 
     // ── Maintenance (slice 6) ──
 
-    /// Bucket indices to refresh this cycle (stalest first, capped at
-    /// `max`). See [`RoutingTable::buckets_for_refresh`].
+    /// Bucket indices to refresh this cycle (longest without a lookup first,
+    /// capped at `max`). See [`RoutingTable::buckets_for_refresh`].
     pub fn buckets_for_refresh(&self, threshold_secs: i64, max: usize, force: bool) -> Vec<usize> {
         self.routing.buckets_for_refresh(threshold_secs, max, force)
+    }
+
+    /// Record that a node lookup for `target` started. See
+    /// [`RoutingTable::note_lookup`].
+    pub fn note_lookup(&mut self, target: &EmberNodeId, now: i64) {
+        self.routing.note_lookup(target, now);
     }
 
     /// Generate a random target ID that falls in bucket `bucket_idx`
@@ -3345,6 +3476,10 @@ impl EmberDht {
                 failed_queries: 0,
             };
             out.sender_contact = Some(contact.clone());
+            if let Some(sought) = self.sought_buddies.get_mut(&msg.sender_id) {
+                sought.at = Instant::now();
+                sought.heard = Some((from, remote_noise_pub));
+            }
             // A publisher we relay callbacks for, heard from on a new address or
             // key: callbacks go where it is now. Only a PROXY_STORE used to
             // set this, so a NAT that re-mapped its port between republishes
@@ -3789,13 +3924,18 @@ impl EmberDht {
             }
             DhtPayload::StoreOffer { entries } => {
                 // An entry is wanted unless we hold that exact copy already, or
-                // the key is not ours to hold — sent, it would be refused as
-                // not responsible. Nothing is verified to answer: signatures
+                // the key is not ours to hold or is one a full store has no room
+                // for — sent, it would be refused. An owner-made record is told
+                // apart only by its body, so past the trim an offer of one is
+                // declined too. Nothing is verified to answer: signatures
                 // are checked when the wanted records arrive. A copy we hold is
                 // stamped as replicated, as it would be had it come whole.
                 let mut wanted = 0u64;
                 for (i, e) in entries.iter().enumerate() {
-                    if !self.store.note_copy_offered(&e.key, &e.signature_prefix) && self.store_proximity_ok(&e.key) {
+                    if !self.store.note_copy_offered(&e.key, &e.signature_prefix)
+                        && self.store_proximity_ok(&e.key)
+                        && !self.has_no_room_for(&e.key)
+                    {
                         wanted |= 1u64 << i;
                     }
                 }
@@ -3866,8 +4006,13 @@ impl EmberDht {
                         out.gossip_new = out.gossip_new.saturating_add(1);
                     }
                 }
+                // A peer already waiting in a replacement cache is turned away
+                // from its full bucket each time it is named, which past a
+                // bucket's worth of nodes was most of this count.
                 AddResult::Rejected => {
-                    out.gossip_refused = out.gossip_refused.saturating_add(1);
+                    if !known {
+                        out.gossip_refused = out.gossip_refused.saturating_add(1);
+                    }
                 }
             }
         }
@@ -4733,6 +4878,39 @@ mod tests {
         let _ = c_contact;
     }
 
+    /// A peer waiting in a full bucket's replacement cache is one we hold, so
+    /// hearing of it again is not the table refusing anybody.
+    #[test]
+    fn only_strangers_the_table_turns_away_count_as_refused() {
+        let mut d = dht(24);
+        let now = chrono::Utc::now().timestamp();
+        let mut contacts = Vec::new();
+        for n in 1..=K_BUCKET_SIZE as u8 + 2 {
+            contacts.push(EmberContact {
+                node_id: d.random_target_in_bucket(127),
+                addr: SocketAddr::from(([80, 2, n, 1], 4672)),
+                noise_pub: [n; 32],
+                ed25519_pub: [n; 32],
+                last_seen: now,
+                failed_queries: 0,
+            });
+        }
+        let mut stranger = contacts.pop().expect("a stranger");
+        for c in &contacts {
+            d.offer_contact(c.clone());
+        }
+        let parked = contacts.last().expect("the one past the bucket").clone();
+        assert!(!d.contacts().iter().any(|c| c.node_id == parked.node_id));
+        assert!(d.contact_for(&parked.node_id).is_some());
+
+        let mut named_again = parked;
+        named_again.last_seen = 0;
+        stranger.last_seen = 0;
+        let mut out = DhtInbound::default();
+        EmberDht::merge_gossip_contacts(&mut d.routing, &[named_again, stranger], &mut out);
+        assert_eq!((out.gossip_new, out.gossip_refused), (0, 1));
+    }
+
     #[test]
     fn announce_to_a_lan_neighbour_includes_session_contacts() {
         let mut a = EmberDht::new([20; 32], [20; 32], true);
@@ -5136,6 +5314,40 @@ mod tests {
         assert!(d.store_proximity_ok(&local.0));
     }
 
+    /// A contact nobody else can reach is on no publisher's or searcher's walk,
+    /// so it must not push a node that is on them out of the k closest.
+    #[test]
+    fn firewalled_contacts_do_not_count_towards_the_k_closest() {
+        let mut d = dht(4);
+        let mut ids = Vec::new();
+        for i in 0..K_BUCKET_SIZE as u8 {
+            let mut id = [0xFFu8; 16];
+            id[15] = i;
+            assert!(d.add_contact(EmberContact {
+                node_id: EmberNodeId(id),
+                addr: SocketAddr::from(([80, i, 1, 1], 4672)),
+                noise_pub: [i; 32],
+                ed25519_pub: [i; 32],
+                last_seen: chrono::Utc::now().timestamp(),
+                failed_queries: 0,
+            }));
+            ids.push(EmberNodeId(id));
+        }
+        let mut key = [0xFFu8; 16];
+        key[15] = 0x01;
+        for id in &ids {
+            d.note_peer_reach(*id, Some(UdpReach::Open));
+        }
+        assert!(!d.store_proximity_ok(&key), "k reachable nodes are closer");
+
+        d.note_peer_reach(ids[0], Some(UdpReach::Firewalled));
+        assert!(d.store_proximity_ok(&key), "only k - 1 of them can be reached");
+
+        // Its check lapsed or its port opened: it counts again.
+        d.note_peer_reach(ids[0], None);
+        assert!(!d.store_proximity_ok(&key));
+    }
+
     /// The switch follows the verified count only once the count has held past
     /// a threshold, and the band between the two thresholds keeps whichever
     /// state it is in.
@@ -5306,6 +5518,91 @@ mod tests {
         b.set_answers_store_offers(false);
         ping_b(&mut a, &mut b, 1005);
         assert!(!a.peer_answers_store_offers(&b.local_id()));
+    }
+
+    /// A store that has trimmed takes no new key past where it trimmed to, whole
+    /// or offered — except one it is among the few closest nodes to, however
+    /// far off that is, or nobody might hold it, and one within half its share
+    /// of the keyspace, wherever the records it was sent put the boundary.
+    #[test]
+    fn a_full_store_refuses_far_keys_unless_they_are_its_own_to_hold() {
+        use ed25519_dalek::Signer;
+
+        let mut a = dht(70);
+        let mut b = dht(71);
+        let (a_noise, a_addr) = (a.local_noise_pub, addr(70, 4672));
+        let local = b.local_id().0;
+        let at = |first: u8, second: u8| {
+            let mut key = local;
+            key[0] ^= first;
+            key[1] ^= second;
+            key
+        };
+        // A replica set of nodes, the farthest at distance 0x40: six near the
+        // keys at 0x40 and six near those at 0x10, closer to them than we are.
+        for i in 0..K_BUCKET_SIZE as u8 {
+            let part = match i {
+                0..=5 => 0x40,
+                6..=11 => 0x10,
+                _ => 0x20,
+            };
+            assert!(b.add_contact(EmberContact {
+                node_id: EmberNodeId(at(part, 0x10 + i)),
+                addr: SocketAddr::from(([80, i, 1, 1], 4672)),
+                noise_pub: [i; 32],
+                ed25519_pub: [i; 32],
+                last_seen: chrono::Utc::now().timestamp(),
+                failed_queries: 0,
+            }));
+        }
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[72u8; 32]);
+        let record = |key: [u8; 16]| {
+            let mut data = SignedRecord::keyword("room", [1; 16], [0u8; 32], 100, "room.iso", &sk).data;
+            data[1..17].copy_from_slice(&key);
+            let signature = sk.sign(&data).to_bytes();
+            (key, data, signature)
+        };
+        let accept = |b: &mut EmberDht, (key, data, signature): ([u8; 16], Vec<u8>, [u8; 64])| {
+            b.accept_record(key, data, signature, a_addr)
+        };
+        let (crowded, crowded_too) = (at(0x40, 1), at(0x40, 2));
+        assert_eq!(accept(&mut b, record(crowded)), StoreOutcome::Stored);
+        assert_eq!(accept(&mut b, record(crowded_too)), StoreOutcome::Stored);
+        for n in 1..=8 {
+            assert_eq!(accept(&mut b, record(at(0, n))), StoreOutcome::Stored);
+        }
+        b.store.set_byte_budget_for_test(b.store.byte_len());
+        assert_eq!(accept(&mut b, record(at(0, 9))), StoreOutcome::Stored, "a near key trims both of them");
+        assert_eq!(b.store_stats(), (9, 9));
+
+        assert_eq!(
+            accept(&mut b, record(crowded)),
+            StoreOutcome::Rejected(StoreRefusal::StoreFull),
+            "it would be the next to go"
+        );
+        assert_eq!(b.store_reject_stats().no_room, 1);
+
+        // Two more next to us, and the next trim's boundary is there as well.
+        for n in 10..=11 {
+            assert_eq!(accept(&mut b, record(at(0, n))), StoreOutcome::Stored);
+        }
+        let within_share = at(0x10, 1);
+        assert!(b.store.past_trim(&within_share));
+        assert!(!b.among_closest(&within_share, KEPT_WHILE_FULL));
+        assert_eq!(accept(&mut b, record(within_share)), StoreOutcome::Stored, "ours to hold all the same");
+
+        // Farther still, but nobody we know of is closer.
+        let lonely = at(0x80, 1);
+        let entry = |key: [u8; 16]| messages::OfferEntry { key, signature_prefix: [9; 8] };
+        let (_rid, offer) = a.build_store_offer(vec![entry(crowded), entry(lonely)]);
+        let on_b = b.handle_message(&offer, a_addr, a_noise, chrono::Utc::now().timestamp());
+        let ack = messages::decode_message(&on_b.responses[0], true, &b.local_noise_pub).unwrap();
+        assert!(
+            matches!(ack.payload, DhtPayload::StoreOfferAck { wanted: 0b10, .. }),
+            "only the key others are not closer to: {:?}",
+            ack.payload
+        );
+        assert_eq!(accept(&mut b, record(lonely)), StoreOutcome::Stored);
     }
 
     /// A publisher learns a storer's STORE budget from its `PONG`, keeps it
@@ -6777,6 +7074,64 @@ mod tests {
         publisher
             .handle_message(reply, addr(2, 4672), buddy_noise, now)
             .buddy_endorsed
+    }
+
+    /// A buddy a lookup reached is good to ask for a callback at the endpoint it
+    /// signed, though the table has no room to keep it. Anyone else's word for
+    /// that endpoint, and one it was not heard from at, are not.
+    #[test]
+    fn a_buddy_heard_from_directly_counts_though_the_table_drops_it() {
+        let mut searcher = dht(60);
+        let mut buddy = dht(61);
+        let mut publisher = dht(62);
+        let now = 1_000;
+        assert!(endorse(&mut publisher, &mut buddy, now));
+        let named = publisher
+            .buddy_endorsement(&buddy.local_id(), now)
+            .expect("endorsed")
+            .as_source_buddy();
+        let at = SocketAddr::from((named.ip, named.udp_port));
+        let buddy_noise = buddy.local_noise_pub;
+
+        // Not asked for: only the table answers, and it can lose the contact.
+        let (_rid, ping) = buddy.build_ping();
+        searcher.handle_message(&ping, at, buddy_noise, now);
+        assert!(searcher.buddy_endpoint_corroborated(&named), "the table holds it");
+        searcher.evict_contact(&buddy.local_id());
+        assert!(!searcher.buddy_endpoint_corroborated(&named));
+
+        searcher.seek_buddy(buddy.local_id(), Instant::now());
+        assert!(!searcher.buddy_endpoint_corroborated(&named), "looking is not hearing");
+        let elsewhere = SocketAddr::from((named.ip, named.udp_port + 1));
+        let (_rid, ping) = buddy.build_ping();
+        searcher.handle_message(&ping, elsewhere, buddy_noise, now);
+        searcher.evict_contact(&buddy.local_id());
+        assert!(!searcher.buddy_endpoint_corroborated(&named), "heard from another port");
+
+        let (_rid, ping) = buddy.build_ping();
+        searcher.handle_message(&ping, at, buddy_noise, now);
+        searcher.evict_contact(&buddy.local_id());
+        assert!(searcher.contact_for(&buddy.local_id()).is_none());
+        assert!(searcher.buddy_endpoint_corroborated(&named));
+
+        // A stranger's frame from the same address does not stand in for it.
+        let mut other = named;
+        other.ed25519_pub = publisher.ed25519_public_key();
+        assert!(!searcher.buddy_endpoint_corroborated(&other));
+    }
+
+    /// The buddies remembered stay bounded, the least recently heard going first.
+    #[test]
+    fn the_buddies_looked_for_are_bounded() {
+        let mut d = dht(63);
+        let start = Instant::now();
+        for i in 0..=MAX_SOUGHT_BUDDIES as u64 {
+            d.seek_buddy(EmberNodeId([i as u8; 16]), start + Duration::from_millis(i));
+        }
+        assert_eq!(d.sought_buddies.len(), MAX_SOUGHT_BUDDIES);
+        assert!(!d.sought_buddies.contains_key(&EmberNodeId([0; 16])));
+        d.seek_buddy(EmberNodeId([200; 16]), start + SOUGHT_BUDDY_TTL * 2);
+        assert_eq!(d.sought_buddies.len(), 1, "and lapse");
     }
 
     /// Firewalled contact whose trailer carries `buddy`'s endorsement —

@@ -12,6 +12,14 @@ use super::{scale, EmberContact, EmberNodeId, ALPHA, ID_BITS, K_BUCKET_SIZE};
 /// backwards clock step rather than ordinary jitter.
 const CLOCK_STEP_SLACK_SECS: i64 = 60;
 
+/// How many of the farthest buckets [`RoutingTable::buckets_for_refresh`]
+/// looks at, which is also the most walks one refresh interval can cost.
+///
+/// An overlay of `n` nodes reaches about `log2(n)` buckets deep, so sixteen
+/// covers one of sixty thousand. Anything nearer home than that is a handful
+/// of nodes the self-lookup already asks for by name.
+const REFRESHED_BUCKETS: usize = 16;
+
 /// A single routing-table bucket with a replacement cache.
 struct Bucket {
     contacts: VecDeque<EmberContact>,
@@ -20,8 +28,14 @@ struct Bucket {
     /// replaces it — verified before unverified, then newest; see
     /// [`RoutingTable::best_promotable_cached`].
     replacement_cache: VecDeque<EmberContact>,
-    /// Timestamp of last activity in this bucket (for adaptive refresh).
-    last_activity: i64,
+    /// When we last started a node lookup for a target in this bucket's range,
+    /// which is what decides whether it is due a refresh. Zero until one has.
+    ///
+    /// Not when a contact in it was last heard from. Liveness pings draw a
+    /// frame from every resident well inside the refresh interval, so a stamp
+    /// moved by frames kept a bucket with one live contact from ever being
+    /// refreshed, however little of its range we knew.
+    last_lookup: i64,
 }
 
 impl Bucket {
@@ -29,7 +43,7 @@ impl Bucket {
         Self {
             contacts: VecDeque::with_capacity(K_BUCKET_SIZE),
             replacement_cache: VecDeque::with_capacity(K_BUCKET_SIZE),
-            last_activity: 0,
+            last_lookup: 0,
         }
     }
 
@@ -610,7 +624,7 @@ impl RoutingTable {
         removed
     }
 
-    /// Pull every contact `last_seen` and bucket `last_activity` stamped more
+    /// Pull every contact `last_seen` and bucket `last_lookup` stamped more
     /// than [`CLOCK_STEP_SLACK_SECS`] after `now` back to `now`. Returns how
     /// many timestamps moved.
     ///
@@ -627,8 +641,8 @@ impl RoutingTable {
         let limit = now.saturating_add(CLOCK_STEP_SLACK_SECS);
         let mut clamped = 0usize;
         for bucket in &mut self.buckets {
-            if bucket.last_activity > limit {
-                bucket.last_activity = now;
+            if bucket.last_lookup > limit {
+                bucket.last_lookup = now;
                 clamped += 1;
             }
             let resident_len = bucket.contacts.len();
@@ -704,7 +718,6 @@ impl RoutingTable {
     /// room — which is exactly the cold-start table that needed them.
     pub fn promote_cached_contacts(&mut self) -> usize {
         let mut promoted = 0;
-        let now = chrono::Utc::now().timestamp();
         for idx in 0..self.buckets.len() {
             if self.buckets[idx].replacement_cache.is_empty() {
                 continue;
@@ -720,7 +733,6 @@ impl RoutingTable {
             // demotion it just performed is what would otherwise loosen the
             // live tier enough to re-admit the demoted contacts here.
             let scale = self.admission_scale();
-            let mut filled = false;
             while !self.buckets[idx].is_full() {
                 let Some(i) = self.best_promotable_cached(idx, None, scale) else {
                     break;
@@ -734,15 +746,6 @@ impl RoutingTable {
                 self.residents.insert(&contact);
                 self.buckets[idx].contacts.push_back(contact);
                 promoted += 1;
-                filled = true;
-            }
-            if filled {
-                // Every other path that puts a contact into a bucket stamps
-                // this; promotion was the one that did not. A bucket filled
-                // only this way kept `last_activity == 0` and so looked
-                // maximally idle forever, taking the three-per-cycle refresh
-                // budget from buckets that had actually gone quiet.
-                self.buckets[idx].last_activity = now;
             }
         }
         promoted
@@ -932,7 +935,6 @@ impl RoutingTable {
                     self.residents.remove(&evicted);
                     self.residents.insert(&contact);
                     bucket.contacts.push_back(contact);
-                    bucket.last_activity = chrono::Utc::now().timestamp();
                     self.release_subnet(evicted.subnet_key());
                     self.release_ip(evicted.addr.ip());
                     *self.global_subnet_count.entry(subnet).or_insert(0) += 1;
@@ -1023,7 +1025,6 @@ impl RoutingTable {
                 .retain(|c| c.node_id != contact.node_id);
             self.residents.insert(&contact);
             bucket.contacts.push_back(contact);
-            bucket.last_activity = chrono::Utc::now().timestamp();
             *self.global_subnet_count.entry(subnet).or_insert(0) += 1;
             *self.global_ip_count.entry(ip).or_insert(0) += 1;
             return AddResult::Added;
@@ -1046,7 +1047,6 @@ impl RoutingTable {
                 self.residents.remove(&evicted);
                 self.residents.insert(&contact);
                 bucket.contacts.push_back(contact);
-                bucket.last_activity = chrono::Utc::now().timestamp();
                 self.release_subnet(evicted.subnet_key());
                 self.release_ip(evicted.addr.ip());
                 *self.global_subnet_count.entry(subnet).or_insert(0) += 1;
@@ -1184,7 +1184,6 @@ impl RoutingTable {
         self.residents.restamp(was_verified, existing.is_verified());
         let bucket = &mut self.buckets[bucket_idx];
         bucket.contacts.push_back(existing);
-        bucket.last_activity = contact.last_seen;
         AddResult::Added
     }
 
@@ -1385,10 +1384,6 @@ impl RoutingTable {
                 );
                 self.residents.insert(&replacement);
                 self.buckets[bucket_idx].contacts.push_back(replacement);
-                // Same reason `promote_cached_contacts` stamps it: a bucket
-                // whose contents just changed is not idle, and leaving it at
-                // whatever it was makes it look stale to `buckets_for_refresh`.
-                self.buckets[bucket_idx].last_activity = chrono::Utc::now().timestamp();
                 true
             }
             None => {
@@ -1501,7 +1496,6 @@ impl RoutingTable {
             contact.failed_queries = 0;
             self.residents.restamp(was_verified, contact.is_verified());
             bucket.contacts.push_back(contact);
-            bucket.last_activity = now;
         }
     }
 
@@ -1806,6 +1800,16 @@ impl RoutingTable {
     /// us refuse stores for keys we are in fact among the closest to. No
     /// contact is cloned, and the selection sorts only a short prefix.
     pub fn kth_closest_distance(&self, target: &EmberNodeId, k: usize) -> Option<EmberNodeId> {
+        self.kth_closest_distance_among(target, k, |_| true)
+    }
+
+    /// [`Self::kth_closest_distance`] over the contacts `counts` accepts only.
+    pub fn kth_closest_distance_among(
+        &self,
+        target: &EmberNodeId,
+        k: usize,
+        counts: impl Fn(&EmberNodeId) -> bool,
+    ) -> Option<EmberNodeId> {
         if k == 0 {
             return None;
         }
@@ -1814,7 +1818,7 @@ impl RoutingTable {
         let mut all: Vec<([u8; 16], usize, &EmberContact)> = Vec::new();
         for bucket in &self.buckets {
             for contact in &bucket.contacts {
-                if verified_only && !contact.is_verified() {
+                if (verified_only && !contact.is_verified()) || !counts(&contact.node_id) {
                     continue;
                 }
                 all.push((target.distance(&contact.node_id).0, all.len(), contact));
@@ -1903,23 +1907,51 @@ impl RoutingTable {
             })
     }
 
-    /// Pick non-empty bucket indices to refresh, stalest first, capped at
-    /// `max`. With `force` the staleness threshold is ignored (used by the
-    /// on-demand maintenance command so a refresh can be exercised even on
-    /// a freshly-active table); otherwise only buckets idle for longer than
-    /// `threshold_secs` are returned.
+    /// Record that a node lookup for `target` started at `now`, which is what
+    /// keeps the bucket it falls in from being due a refresh. A lookup for our
+    /// own id falls in no bucket and stamps none.
+    pub fn note_lookup(&mut self, target: &EmberNodeId, now: i64) {
+        if let Some(bucket) = self
+            .local_id
+            .bucket_index(target)
+            .and_then(|idx| self.buckets.get_mut(idx))
+        {
+            bucket.last_lookup = now;
+        }
+    }
+
+    /// Pick bucket indices to refresh, longest without a lookup first, capped
+    /// at `max`. With `force` the threshold is ignored (used by the on-demand
+    /// maintenance command so a refresh can be exercised even on a table just
+    /// refreshed); otherwise only buckets no lookup has targeted for longer
+    /// than `threshold_secs` are returned.
+    ///
+    /// Only the [`REFRESHED_BUCKETS`] farthest buckets are considered, so a
+    /// refresh interval never costs more walks than that. An empty one is
+    /// picked too when the buckets nearer home hold two verified contacts
+    /// between them: together they cover as much of the keyspace as it does, so
+    /// it most likely has nodes in it that we have simply not met. An empty
+    /// bucket with nobody nearer is inside the neighbourhood the self-lookup
+    /// covers.
     pub fn buckets_for_refresh(&self, threshold_secs: i64, max: usize, force: bool) -> Vec<usize> {
-        let now = chrono::Utc::now().timestamp();
-        let mut candidates: Vec<(usize, i64)> = self
-            .buckets
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| {
-                !b.contacts.is_empty() && (force || (now - b.last_activity) > threshold_secs)
-            })
-            .map(|(i, b)| (i, b.last_activity))
-            .collect();
-        candidates.sort_by_key(|(_, last_activity)| *last_activity);
+        self.buckets_for_refresh_at(chrono::Utc::now().timestamp(), threshold_secs, max, force)
+    }
+
+    /// [`Self::buckets_for_refresh`] with an explicit clock.
+    pub fn buckets_for_refresh_at(&self, now: i64, threshold_secs: i64, max: usize, force: bool) -> Vec<usize> {
+        let mut nearer_verified = 0usize;
+        let mut candidates: Vec<(usize, i64)> = Vec::new();
+        for (i, bucket) in self.buckets.iter().enumerate() {
+            let reachable = !bucket.contacts.is_empty() || nearer_verified >= 2;
+            let due = force || now.saturating_sub(bucket.last_lookup) > threshold_secs;
+            if i >= ID_BITS - REFRESHED_BUCKETS && reachable && due {
+                candidates.push((i, bucket.last_lookup));
+            }
+            nearer_verified += bucket.contacts.iter().filter(|c| c.is_verified()).count();
+        }
+        // Farthest first among those equally long without one, as after a
+        // start: they cover the most of the keyspace.
+        candidates.sort_by_key(|(i, last_lookup)| (*last_lookup, std::cmp::Reverse(*i)));
         candidates.into_iter().take(max).map(|(i, _)| i).collect()
     }
 
@@ -3562,14 +3594,13 @@ mod tests {
         for c in [dated.clone(), recent.clone(), jitter.clone(), lead.clone()] {
             assert!(matches!(rt.add_contact(c), AddResult::Added));
         }
-        // A second observation is what stamps the bucket with the contact's time.
-        rt.add_contact(dated.clone());
         let idx = local.bucket_index(&dated.node_id).expect("a bucket");
-        assert_eq!(rt.buckets[idx].last_activity, ahead);
+        rt.note_lookup(&dated.node_id, ahead);
+        assert_eq!(rt.buckets[idx].last_lookup, ahead);
 
         assert_eq!(rt.remove_stale(now, 7200, &HashSet::new()), 0);
         assert_eq!(rt.get_contact(&dated.node_id).unwrap().last_seen, now);
-        assert_eq!(rt.buckets[idx].last_activity, now);
+        assert_eq!(rt.buckets[idx].last_lookup, now);
         assert_eq!(
             rt.get_contact(&recent.node_id).unwrap().last_seen,
             now - 10,
@@ -3589,6 +3620,74 @@ mod tests {
         assert_eq!(rt.remove_stale(now + 7200, 7200, &HashSet::new()), 2);
         assert!(rt.get_contact(&dated.node_id).is_none());
         assert!(rt.get_contact(&recent.node_id).is_none());
+    }
+
+    /// Hearing from a contact says nothing about who else is in its bucket's
+    /// range. Liveness pings draw a frame from every resident several times an
+    /// hour, and a refresh held off by those never ran.
+    #[test]
+    fn hearing_from_a_contact_does_not_put_off_its_buckets_refresh() {
+        let local = make_id(0);
+        let mut rt = RoutingTable::new(local, false);
+        let now = 1_700_000_000i64;
+        let mut far = make_contact(0x80, 4672);
+        far.last_seen = now;
+        rt.add_contact(far.clone());
+        rt.note_lookup(&far.node_id, now);
+        for minute in (10..=70i64).step_by(10) {
+            far.last_seen = now + minute * 60;
+            rt.add_contact(far.clone());
+            rt.mark_alive(&far.node_id, far.addr, &far.noise_pub);
+        }
+
+        assert!(rt.buckets_for_refresh_at(now + 1_800, 3_600, 3, false).is_empty());
+        let later = now + 70 * 60;
+        assert_eq!(rt.buckets_for_refresh_at(later, 3_600, 3, false), vec![127]);
+
+        // A lookup into it does, and one for our own id touches no bucket.
+        rt.note_lookup(&local, later);
+        assert_eq!(rt.buckets_for_refresh_at(later, 3_600, 3, false), vec![127]);
+        rt.note_lookup(&far.node_id, later);
+        assert!(rt.buckets_for_refresh_at(later, 3_600, 3, false).is_empty());
+        assert_eq!(rt.buckets_for_refresh_at(later, 3_600, 3, true), vec![127], "forced");
+    }
+
+    /// A bucket we hold nobody in is still worth asking about when the nearer
+    /// ones, which cover no more of the keyspace between them, are populated.
+    #[test]
+    fn an_empty_bucket_is_refreshed_when_the_nearer_ones_hold_someone() {
+        let local = make_id(0);
+        let now = 1_700_000_000i64;
+
+        let mut rt = RoutingTable::new(local, false);
+        rt.add_contact(make_contact(1, 4672)); // bucket 120
+        rt.add_contact(gossip_contact(2)); // bucket 121
+        assert_eq!(
+            rt.buckets_for_refresh_at(now, 3_600, 99, false),
+            vec![121, 120],
+            "one proven neighbour and a lead do not make the rest worth a walk"
+        );
+
+        rt.add_contact(make_contact(3, 4672)); // bucket 121
+        assert_eq!(
+            rt.buckets_for_refresh_at(now, 3_600, 99, false),
+            vec![127, 126, 125, 124, 123, 122, 121, 120],
+        );
+    }
+
+    /// Node ids can be ground to land next to ours, so how near our contacts
+    /// sit must not decide how many walks an hour costs.
+    #[test]
+    fn contacts_next_to_our_own_id_do_not_multiply_the_refresh_walks() {
+        let local = make_id(0);
+        let mut rt = RoutingTable::new(local, false);
+        let now = chrono::Utc::now().timestamp();
+        for bucket in 20..40 {
+            rt.add_contact(contact_in_bucket(local, bucket, now));
+        }
+        let due = rt.buckets_for_refresh_at(now, 3_600, 999, false);
+        assert_eq!(due.len(), REFRESHED_BUCKETS);
+        assert!(due.iter().all(|&b| b >= ID_BITS - REFRESHED_BUCKETS));
     }
 
     /// The purge runs on the first maintenance tick, before any contact has

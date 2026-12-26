@@ -97,16 +97,31 @@ pub(super) fn ember_udp_recv_allowed(state: &mut NetworkState, from: SocketAddr)
     // not: a forged KAD HELLO_REQ draws an answer too.
     let known_peer = kad_flood_known_peer(&state.routing_table, &state.flood_protection, from.ip())
         || ember_udp_is_known_peer(state, from);
-    if state
-        .flood_protection
-        .check_ember_rate_limit(from.ip(), known_peer)
-    {
+    if ember_udp_over_rate(&mut state.flood_protection, &state.ember_transport, from, known_peer) {
         debug!("Rate limit exceeded for Ember UDP from {from}, dropping packet");
         state.ember_diagnostics.ember_udp_dropped_rate_limited =
             state.ember_diagnostics.ember_udp_dropped_rate_limited.saturating_add(1);
         return false;
     }
     true
+}
+
+/// Whether a datagram from `from` is over the rate its address is allowed.
+///
+/// One from a socket address holding a proven session is counted on the wider
+/// budget a room transfer over that session needs. Everyone else, others behind
+/// the same address included, is held to the ordinary ones.
+fn ember_udp_over_rate(
+    flood: &mut FloodProtection,
+    transport: &ember::transport::EmberTransport,
+    from: SocketAddr,
+    known_peer: bool,
+) -> bool {
+    if transport.has_proven_session_at(&from) {
+        flood.check_ember_session_rate_limit(from.ip())
+    } else {
+        flood.check_ember_rate_limit(from.ip(), known_peer)
+    }
 }
 
 /// Whether the user's IP filter refuses the Ember traffic from `from` that is
@@ -507,5 +522,62 @@ pub(super) async fn handle_ember_control_message(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember::transport::{EmberTransport, OutgoingResult};
+
+    fn transport(seed: u8) -> (EmberTransport, [u8; 32]) {
+        let key = x25519_dalek::StaticSecret::from([seed; 32]);
+        let public = x25519_dalek::PublicKey::from(&key).to_bytes();
+        (EmberTransport::new(key.to_bytes(), public), public)
+    }
+
+    /// A room transfer's window arrives in one burst, and has to get past the
+    /// gate ahead of the decrypt as well as the budget behind it. Only a proven
+    /// session earns that: until it is one, and for others at the same address,
+    /// the stranger's cap stands.
+    #[test]
+    fn a_transfer_window_passes_the_outer_gate_on_a_proven_session_only() {
+        let (mut us, our_key) = transport(1);
+        let (mut peer, _) = transport(2);
+        let our_addr: SocketAddr = "80.1.1.1:4672".parse().unwrap();
+        let peer_addr: SocketAddr = "80.2.2.2:4672".parse().unwrap();
+        let window = ember::channel::XFER_WINDOW_BLOCKS;
+
+        let OutgoingResult::HandshakeStarted { packet } = peer.prepare_outgoing(our_addr, Some(&our_key), b"hi") else {
+            panic!("a first contact starts a handshake");
+        };
+        let answer = us.dispatch_incoming(&packet, peer_addr);
+        let mut flood = FloodProtection::new();
+        assert!(
+            (0..window).any(|_| ember_udp_over_rate(&mut flood, &us, peer_addr, false)),
+            "a handshake alone earns nothing: its address may be forged"
+        );
+
+        let mut proof = Vec::new();
+        for reply in &answer.responses {
+            proof.extend(peer.dispatch_incoming(reply, our_addr).responses);
+        }
+        for frame in &proof {
+            us.dispatch_incoming(frame, peer_addr);
+        }
+        let mut flood = FloodProtection::new();
+        let mut frames = ember::dht::protection::DhtProtection::new();
+        for block in 0..window {
+            assert!(!ember_udp_over_rate(&mut flood, &us, peer_addr, true), "block {block} at the gate");
+            assert!(frames.allow_channel_frame(peer_addr.ip()), "block {block} behind it");
+        }
+
+        // Another socket behind the same address is still a stranger, with its
+        // own allowance unspent.
+        let neighbour = SocketAddr::new(peer_addr.ip(), 5000);
+        assert!(!ember_udp_over_rate(&mut flood, &us, neighbour, false));
+        assert!((0..window).any(|_| ember_udp_over_rate(&mut flood, &us, neighbour, false)));
+        // And the session itself is capped too.
+        assert!((0..1_000).any(|_| ember_udp_over_rate(&mut flood, &us, peer_addr, true)));
     }
 }

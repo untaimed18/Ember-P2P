@@ -83,6 +83,14 @@ const MAX_PENDING_LEADS: usize = 1024;
 /// all, and forgetting is the neutral outcome.
 const PENDING_TTL: Duration = Duration::from_secs(300);
 
+/// How long a lead that let a probe go unanswered is not probed again on a
+/// further mention at the same address.
+///
+/// A node that has gone is still named by every peer that has not yet noticed,
+/// for about as long as this. The liveness pass still tries it meanwhile if the
+/// table kept it, so one lost datagram costs a real node a minute, not this.
+const SILENT_LEAD_REST: Duration = Duration::from_secs(600);
+
 /// How long an introducer's record outlives its last lead.
 const INTRODUCER_TTL: Duration = Duration::from_secs(3600);
 
@@ -168,6 +176,9 @@ pub struct GossipReputation {
     /// oldest is found from the front. A pair whose time `pending` no longer
     /// holds for that lead is a resolved or re-probed lead, and is skipped.
     pending_order: VecDeque<(EmberNodeId, Instant)>,
+    /// Leads whose last probe went unanswered: the address it went to and when.
+    /// See [`Self::recently_silent`]. Held under [`MAX_PENDING_LEADS`].
+    silent_leads: HashMap<EmberNodeId, (SocketAddr, Instant)>,
 }
 
 impl GossipReputation {
@@ -285,6 +296,9 @@ impl GossipReputation {
     /// real, active IDs at addresses that go nowhere and be credited whenever
     /// those nodes happened to talk to us.
     pub fn note_answered(&mut self, lead: &EmberNodeId, from: SocketAddr) {
+        if self.silent_leads.get(lead).is_some_and(|(addr, _)| *addr == from) {
+            self.silent_leads.remove(lead);
+        }
         let Some(entry) = self.pending.get(lead).copied().filter(|p| p.addr == from) else {
             return;
         };
@@ -302,10 +316,26 @@ impl GossipReputation {
         let Some(entry) = self.pending.remove(lead) else {
             return;
         };
+        if self.silent_leads.len() >= MAX_PENDING_LEADS && !self.silent_leads.contains_key(lead) {
+            let oldest = self.silent_leads.iter().min_by_key(|(_, (_, at))| *at).map(|(id, _)| *id);
+            if let Some(oldest) = oldest {
+                self.silent_leads.remove(&oldest);
+            }
+        }
+        self.silent_leads.insert(*lead, (entry.addr, entry.probed_at));
         if let Some(record) = self.introducers.get_mut(&entry.introducer) {
             record.silent = record.silent.saturating_add(1);
             record.decay();
         }
+    }
+
+    /// Whether a probe of `lead` at `addr` went unanswered within
+    /// [`SILENT_LEAD_REST`]. Another address for the same id is a new claim,
+    /// which this says nothing about.
+    pub fn recently_silent(&self, lead: &EmberNodeId, addr: SocketAddr, now: Instant) -> bool {
+        self.silent_leads
+            .get(lead)
+            .is_some_and(|(at_addr, at)| *at_addr == addr && now.saturating_duration_since(*at) < SILENT_LEAD_REST)
     }
 
     /// Whether the leads of an `ANNOUNCE_PEER` from `from` are probed on
@@ -352,6 +382,8 @@ impl GossipReputation {
             .retain(|_, record| now.saturating_duration_since(record.seen) < INTRODUCER_TTL);
         self.announces
             .retain(|_, at| now.saturating_duration_since(*at) < ANNOUNCE_PROBE_INTERVAL);
+        self.silent_leads
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < SILENT_LEAD_REST);
 
         // Over the cap, the least recently heard from go first: an introducer
         // that has stopped talking to us cannot be spending our probes, so
@@ -613,6 +645,35 @@ mod tests {
         // One silent lead of one resolved is below the floor but under the
         // minimum sample, so it still decides nothing.
         assert!(rep.should_probe(intro(1)));
+    }
+
+    /// A lead that ignored a probe is not probed again each time another peer
+    /// names it, until it speaks, is named somewhere else, or time has passed.
+    #[test]
+    fn a_lead_that_ignored_a_probe_rests_at_that_address() {
+        let mut rep = GossipReputation::new();
+        let now = Instant::now();
+        rep.note_probe(intro(1), id(50), addr(50), now);
+        assert!(!rep.recently_silent(&id(50), addr(50), now), "no verdict yet");
+        rep.note_silent(&id(50));
+        assert!(rep.recently_silent(&id(50), addr(50), now));
+        assert!(!rep.recently_silent(&id(50), addr(51), now), "another address is a new claim");
+        assert!(!rep.recently_silent(&id(50), addr(50), now + SILENT_LEAD_REST));
+
+        rep.note_answered(&id(50), addr(51));
+        assert!(rep.recently_silent(&id(50), addr(50), now), "not an answer from there");
+        rep.note_answered(&id(50), addr(50));
+        assert!(!rep.recently_silent(&id(50), addr(50), now));
+
+        for i in 0..(MAX_PENDING_LEADS + 10) {
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            rep.note_probe(intro(1), EmberNodeId(raw), addr(1), now);
+            rep.note_silent(&EmberNodeId(raw));
+        }
+        assert_eq!(rep.silent_leads.len(), MAX_PENDING_LEADS);
+        rep.prune(now + SILENT_LEAD_REST);
+        assert!(rep.silent_leads.is_empty());
     }
 
     /// A peer naming contacts faster than we resolve them must not grow the

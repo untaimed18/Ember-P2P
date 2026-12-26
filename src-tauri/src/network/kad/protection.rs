@@ -39,6 +39,17 @@ const MAX_PACKETS_PER_SEC_KNOWN: u32 = 40;
 /// spoofed flood still has to beat both windows.
 const MAX_EMBER_PACKETS_PER_SEC_UNKNOWN: u32 = 20;
 const MAX_EMBER_PACKETS_PER_SEC_KNOWN: u32 = 40;
+/// Ember datagrams a second from one address, of those that come from a socket
+/// address holding a session it has proven it receives at.
+///
+/// A room file transfer answers a whole window of blocks at once over such a
+/// session, and at the known-peer cap most of each window was dropped here,
+/// before the budget the decrypted room frames have of their own was asked
+/// (`ember::dht::protection`). This is that budget on top of the known-peer
+/// one, which the DHT frames beside a transfer still have.
+const MAX_EMBER_PACKETS_PER_SEC_SESSION: u32 = MAX_EMBER_PACKETS_PER_SEC_KNOWN
+    + (crate::network::ember::channel::CHANNEL_GOSSIP_IN_PER_PEER_PER_SEC
+        + crate::network::ember::channel::CHANNEL_XFER_IN_PER_PEER_PER_SEC) as u32;
 
 /// Datagrams past each per-IP cap that one of our Search*Req buys its node.
 /// eMule sends a whole answer as one burst, and that burst is the only
@@ -469,6 +480,9 @@ pub struct FloodProtection {
     /// the two protocols sharing one socket cannot starve each other. See
     /// [`MAX_EMBER_PACKETS_PER_SEC_KNOWN`].
     ember_ip_counters: HashMap<IpAddr, (u32, Instant)>,
+    /// The same for datagrams on proven sessions. Apart, so a transfer with one
+    /// peer does not spend what strangers behind its address are allowed.
+    ember_session_counters: HashMap<IpAddr, (u32, Instant)>,
     /// Per-(IP, opcode) tracking within OPCODE_WINDOW_SECS
     opcode_counters: HashMap<(IpAddr, u8), (u32, Instant)>,
     /// Count of *outstanding* outgoing requests per (peer_ip, opcode).
@@ -523,6 +537,7 @@ pub struct FloodProtection {
     /// instead of scanning every entry — see `evict_idle`.
     ip_order: VecDeque<IpAddr>,
     ember_ip_order: VecDeque<IpAddr>,
+    ember_session_order: VecDeque<IpAddr>,
     opcode_order: VecDeque<(IpAddr, u8)>,
     outgoing_order: VecDeque<IpAddr>,
     compressed_order: VecDeque<IpAddr>,
@@ -590,6 +605,7 @@ impl FloodProtection {
         FloodProtection {
             ip_counters: HashMap::new(),
             ember_ip_counters: HashMap::new(),
+            ember_session_counters: HashMap::new(),
             opcode_counters: HashMap::new(),
             outgoing_requests: HashMap::new(),
             search_response_budgets: HashMap::new(),
@@ -608,6 +624,7 @@ impl FloodProtection {
             global_compressed: (0, 0, Instant::now()),
             ip_order: VecDeque::new(),
             ember_ip_order: VecDeque::new(),
+            ember_session_order: VecDeque::new(),
             opcode_order: VecDeque::new(),
             outgoing_order: VecDeque::new(),
             compressed_order: VecDeque::new(),
@@ -638,6 +655,23 @@ impl FloodProtection {
             max_packets,
             has_relationship,
             now,
+        )
+    }
+
+    /// [`Self::check_ember_rate_limit`] for a datagram from a socket address
+    /// that holds a proven session, on the wider cap such a session has.
+    ///
+    /// The transport holds fewer sessions than the table has rows, so nothing a
+    /// stranger sends can fill it and the fallback is never reached in practice.
+    pub fn check_ember_session_rate_limit(&mut self, ip: IpAddr) -> bool {
+        over_per_ip_budget(
+            &mut self.ember_session_counters,
+            &mut self.ember_session_order,
+            &mut self.ember_ip_fallback,
+            ip,
+            MAX_EMBER_PACKETS_PER_SEC_SESSION,
+            true,
+            Instant::now(),
         )
     }
 
@@ -1222,6 +1256,8 @@ impl FloodProtection {
 
         self.ember_ip_counters
             .retain(|_, (_, last)| now.saturating_duration_since(*last).as_secs() < 60);
+        self.ember_session_counters
+            .retain(|_, (_, last)| now.saturating_duration_since(*last).as_secs() < 60);
 
         self.opcode_counters.retain(|_, (_, last)| {
             now.saturating_duration_since(*last).as_secs() < OPCODE_WINDOW_SECS * 2
@@ -1270,6 +1306,9 @@ impl FloodProtection {
         let ember_ip_counters = &self.ember_ip_counters;
         self.ember_ip_order
             .retain(|ip| ember_ip_counters.contains_key(ip));
+        let ember_session_counters = &self.ember_session_counters;
+        self.ember_session_order
+            .retain(|ip| ember_session_counters.contains_key(ip));
         let opcode_counters = &self.opcode_counters;
         self.opcode_order
             .retain(|key| opcode_counters.contains_key(key));

@@ -1582,9 +1582,8 @@ mod friend_transfer_tests {
         assert_eq!(queue.len(), 1, "one entry per key");
 
         // A resolved lookup is resolved through the table: a node it still holds
-        // is addressed where the table says. One it does not hold is used only
-        // while the lookup is fresh, so a peer since evicted, faulted or filtered
-        // out is not dialled at a remembered address for the entry's whole life.
+        // is addressed where the table says, and one it does not hold where the
+        // lookup reached it, until something says that node has left.
         let known = ember::dht::EmberNodeId([0x41; 16]);
         let also_known = ember::dht::EmberNodeId([0x42; 16]);
         let evicted_since = ember::dht::EmberNodeId([0xAA; 16]);
@@ -1612,11 +1611,18 @@ mod friend_transfer_tests {
             "an entry still carrying most of its set needs no new lookup"
         );
 
-        let later = now + EMBER_PUBLISH_TARGETS_DETACHED_SECS;
+        // Two rounds of sources go out on one lookup, so the second has to reach
+        // the same nodes as the first, whether or not the table had room for them.
+        let later = now + EMBER_PUBLISH_TARGETS_TTL_SECS - 1;
+        let second = ember_publish_targets_for(&cache, &mut queue, EMBER_PUBLISH_TARGET_QUEUE_MAX, &routing, key, later);
+        assert!(second.iter().any(|c| c.node_id == evicted_since));
+        assert!(queue.is_empty());
+
+        drop_gone_publish_targets(&mut cache, |id| (*id == evicted_since).then_some(now + 60), |_| None);
         let aged = ember_publish_targets_for(&cache, &mut queue, EMBER_PUBLISH_TARGET_QUEUE_MAX, &routing, key, later);
         assert!(
             !aged.iter().any(|c| c.node_id == evicted_since),
-            "once the lookup is no longer fresh, one the table no longer holds is not dialled"
+            "one known to have left is not dialled"
         );
 
         // The set is topped up from our own closest, so a walk that converged
@@ -1628,8 +1634,8 @@ mod friend_transfer_tests {
             "the shortfall is made up from the routing table"
         );
 
-        // An entry inside its TTL whose nodes have mostly gone — evicted,
-        // faulted or filtered out — has to ask again. Keying this on freshness alone
+        // An entry inside its TTL whose nodes have mostly gone has to ask again.
+        // Keying this on freshness alone
         // left it publishing to fallbacks for the rest of the entry's life, which is
         // worse than holding no entry at all.
         cache.insert(
@@ -1642,6 +1648,7 @@ mod friend_transfer_tests {
                 now,
             ),
         );
+        drop_gone_publish_targets(&mut cache, |_| Some(now), |_| None);
         queue.clear();
         let all_gone = ember_publish_targets_for(&cache, &mut queue, EMBER_PUBLISH_TARGET_QUEUE_MAX, &routing, key, later);
         assert_eq!(

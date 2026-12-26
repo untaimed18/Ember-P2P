@@ -31,12 +31,16 @@ pub(super) async fn drive_ember_search(socket: &UdpSocket, state: &mut NetworkSt
             return;
         }
     }
-    if state.ember_keyword_searches.contains_key(&search_id) {
+    if let Some(kw) = state.ember_keyword_searches.get(&search_id) {
         if let Some(search) = state.ember_search.get_mut(search_id) {
             search.mark_keyword_lookup();
+            if !search.has_record_filter() {
+                search.set_record_filter(ember_record_filter(&kw.keywords, kw.query_expr.as_ref()));
+            }
         }
     }
-    let walks = start_ember_companion_walks(state, search_id);
+    let mut walks = start_ember_companion_walks(state, search_id);
+    walks.extend(start_ember_second_word_walk(state, search_id));
     drive_ember_search_once(socket, state, search_id).await;
     for walk in walks {
         drive_ember_search_once(socket, state, walk).await;
@@ -47,8 +51,9 @@ pub(super) async fn drive_ember_search(socket: &UdpSocket, state: &mut NetworkSt
 /// included. Within [`MAX_EMBER_FEEDING_WALKS`].
 const MAX_EMBER_OR_BRANCHES: usize = 3;
 
-/// Most walks one keyword search runs besides its own — its second spelling
-/// and its `OR` branches, each branch with one second spelling at most. Each is
+/// Most walks one keyword search runs besides its own — its second spelling,
+/// its `OR` branches, each branch with one second spelling at most, and its
+/// next word when its own word's key is full. Each is
 /// a slot of the pool shared with every other lookup, and those the user's
 /// searches can take are held back from background work, so one search may not
 /// spend them all; the pool also keeps its last slots from these walks
@@ -102,6 +107,88 @@ fn start_ember_companion_walks(state: &mut NetworkState, search_id: u32) -> Vec<
     started
 }
 
+/// How far into a search a walk on its next word may still start. A walk may
+/// take a minute, and the search it feeds is held for it, but not past the two
+/// minutes at which `SearchManager::cleanup_expired` drops the search.
+const EMBER_SECOND_WORD_START: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Walk a search's next word once a storer has said the key of its own is full.
+///
+/// A full key refuses every later record, so a file filed after that is under
+/// its other words alone, and a search that walks only the full one never
+/// finds it. Asked on every drive, as the answer comes with the walk's first
+/// pages; it starts at most one, within [`MAX_EMBER_FEEDING_WALKS`].
+fn start_ember_second_word_walk(state: &mut NetworkState, search_id: u32) -> Option<u32> {
+    let kw = state.ember_keyword_searches.get(&search_id)?;
+    let search = state.ember_search.get_mut(search_id)?;
+    if search.started_at.elapsed() > EMBER_SECOND_WORD_START || !search.takes_second_word() {
+        return None;
+    }
+    let constraints = search.value_constraints().clone();
+    let planned = ember_planned_keys(&kw.keywords, kw.query_expr.as_ref());
+    let (key, extras) = ember_second_word(&kw.keywords, kw.query_expr.as_ref(), &planned)?;
+    if ember_feeding_walks(&state.ember_search, search_id).len() >= MAX_EMBER_FEEDING_WALKS {
+        return None;
+    }
+    let walk = start_ember_feeding_walk(state, search_id, key, extras, &constraints)?;
+    if let Some(search) = state.ember_search.get_mut(search_id) {
+        search.branch_walks.push(walk);
+    }
+    debug!("Ember search {search_id}: its word's key is full; walk {walk} takes the next word");
+    Some(walk)
+}
+
+/// The keys a keyword search walks from the start: its own and those of
+/// [`ember_walk_plan`]. Empty for a query with no word long enough to hash.
+fn ember_planned_keys(
+    keywords: &[String],
+    query_expr: Option<&crate::search::query::QueryExpr>,
+) -> Vec<[u8; 16]> {
+    let own = ember::dht::search::compute_keyword_hashes(&ember_walk_query(keywords, query_expr))
+        .first()
+        .map(|(key, _)| *key);
+    let plan = ember_walk_plan(keywords, query_expr);
+    let mut keys = Vec::new();
+    for key in own.into_iter().chain(plan.keys()) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The next word a search could walk, as `(key, extra keys)`: the longest after
+/// its own that every match contains and that `planned` does not already walk.
+/// None for a query of one word, or whose matches share none, and never a word
+/// of the name tag, which publishers do not file under.
+///
+/// The row builder accepts records under this key whether or not it is walked
+/// (see [`EmberKeywordMatcher`]), so both take it from here.
+pub(super) fn ember_second_word(
+    keywords: &[String],
+    query_expr: Option<&crate::search::query::QueryExpr>,
+    planned: &[[u8; 16]],
+) -> Option<([u8; 16], Vec<[u8; 16]>)> {
+    use ember::dht::search::compute_keyword_hashes;
+    if query_expr.is_some_and(|expr| expr.required_terms().is_empty()) {
+        return None;
+    }
+    let hashed = compute_keyword_hashes(&ember_walk_query(keywords, query_expr));
+    let tag = compute_keyword_hashes(crate::sharing::name_tag::EMBER_NAME_TAG);
+    let key = hashed
+        .iter()
+        .skip(1)
+        .map(|(key, _)| *key)
+        .find(|key| !planned.contains(key) && !tag.iter().any(|(word, _)| word == key))?;
+    // An `OR` beside it sends none, as on the search's own walk.
+    let extras = if query_expr.is_some_and(|expr| expr.contains_or()) {
+        Vec::new()
+    } else {
+        hashed.iter().map(|(other, _)| *other).filter(|other| *other != key).collect()
+    };
+    Some((key, extras))
+}
+
 /// One walk that feeds `main` (see [`start_ember_companion_walks`]), asking
 /// what `main` asks.
 fn start_ember_feeding_walk(
@@ -116,18 +203,25 @@ fn start_ember_feeding_walk(
         extras.clone(),
         state.ember_dht.routing(),
     )?;
+    let shows = state
+        .ember_keyword_searches
+        .get(&main)
+        .map(|kw| ember_record_filter(&kw.keywords, kw.query_expr.as_ref()));
     if let Some(search) = state.ember_search.get_mut(walk) {
         search.companion = ember::dht::search::Companion::FeedsInto(main);
         search.set_value_constraints(constraints.clone());
         search.mark_keyword_lookup();
+        if let Some(shows) = shows {
+            search.set_record_filter(shows);
+        }
     }
     seed_ember_local_records(state, walk, &key, &extras);
     seed_ember_session_search_contacts(state, walk);
     Some(walk)
 }
 
-/// The walks still running that feed `search_id`: its companion and its `OR`
-/// branch walks.
+/// The walks still running that feed `search_id`: its companion, its `OR`
+/// branch walks and the one on its next word.
 pub(super) fn ember_feeding_walks(searches: &ember::dht::search::SearchManager, search_id: u32) -> Vec<u32> {
     use ember::dht::search::Companion;
     let Some(search) = searches.get(search_id) else {
@@ -474,6 +568,28 @@ async fn drive_ember_search_once(socket: &UdpSocket, state: &mut NetworkState, s
             }
             continue;
         }
+        // An address that has just ignored a handshake, named again: passed
+        // over for a few minutes rather than waited out by every lookup that
+        // meets it (see `EMBER_LOOKUP_REST`). Not one the table has heard from
+        // there, nor while so few have answered that every lead is worth it.
+        if state
+            .ember_contact_silence
+            .is_resting(contact.addr, contact.noise_pub, std::time::Instant::now())
+            && state.ember_dht.routing().verified_len() >= ember::dht::ALPHA
+            && !state.ember_transport.has_live_session(&contact.addr, &contact.noise_pub)
+            && !state
+                .ember_dht
+                .contact_for(&contact.node_id)
+                .is_some_and(|held| ember_search_fault_lands(held, &contact))
+        {
+            if let Some(search) = state.ember_search.get_mut(search_id) {
+                let _ = search.mark_failed_with(
+                    per_search_req_id,
+                    ember::dht::search::QueryFailure::NotSent,
+                );
+            }
+            continue;
+        }
         let (wire_req_id, frame) = ember_search_query_frame(
             &mut state.ember_dht,
             target,
@@ -547,21 +663,15 @@ async fn drive_ember_search_once(socket: &UdpSocket, state: &mut NetworkState, s
             // small overlay this actually runs on) a single ENETUNREACH held the
             // search, and its waiter, until the 120s backstop reaped it.
             //
-            // Count the miss like a lookup timeout, not a liveness ping:
-            // `prepare_outgoing` Error (handshake in flight for another
-            // identity) used to 3-strike the only `nodes_ember.dat` seed on a
-            // cold join. Unverified leads still skip `fault_ember_search_contact`.
-            let failed = state
-                .ember_search
-                .get_mut(search_id)
-                .and_then(|s| {
-                    s.mark_failed_with(
-                        per_search_req_id,
-                        ember::dht::search::QueryFailure::NotSent,
-                    )
-                });
-            if failed.is_some() {
-                fault_ember_search_contact(state, &contact);
+            // No strike against the contact: it was never asked, so this says
+            // nothing about it. A send fails for everybody at once when our own
+            // interface drops, and three lookups in those seconds evicted
+            // contacts that were alive.
+            if let Some(search) = state.ember_search.get_mut(search_id) {
+                let _ = search.mark_failed_with(
+                    per_search_req_id,
+                    ember::dht::search::QueryFailure::NotSent,
+                );
             }
             continue;
         }
@@ -586,10 +696,14 @@ async fn drive_ember_search_once(socket: &UdpSocket, state: &mut NetworkState, s
         } else {
             EMBER_SEARCH_QUERY_TIMEOUT
         };
-        // A first contact behind a handshake has no round trips to go by.
-        let stall_after = (!behind_handshake)
-            .then(|| state.ember_lookup_rtt.budget(contact.addr, sent_at))
-            .filter(|own| *own < EMBER_SEARCH_QUERY_TIMEOUT);
+        // A first contact behind a handshake has no round trips to go by, and
+        // the transport sends its message 1 again itself.
+        let stall_after = (!behind_handshake).then(|| {
+            state
+                .ember_lookup_rtt
+                .budget(contact.addr, sent_at)
+                .min(EMBER_LOOKUP_RESEND_AFTER)
+        });
         state.ember_dht_search_requests.insert(
             wire_req_id,
             EmberSearchRequest {
@@ -599,6 +713,9 @@ async fn drive_ember_search_once(socket: &UdpSocket, state: &mut NetworkState, s
                 sent_at,
                 stall_at: stall_after.map(|own| sent_at + own),
                 stalled: false,
+                frame: if behind_handshake { Vec::new() } else { frame },
+                resent: false,
+                noise_pub: contact.noise_pub,
                 sent_unix: chrono::Utc::now().timestamp(),
                 handshake_to: behind_handshake.then_some((contact.addr, contact.noise_pub)),
                 handshake_deadline: behind_handshake.then(|| sent_at + EMBER_SEARCH_HANDSHAKE_TIMEOUT),
@@ -736,37 +853,8 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
                         hex::encode(key)
                     );
                 } else {
-                    if state.ember_publish_targets.len() >= EMBER_PUBLISH_TARGETS_MAX
-                        && !state.ember_publish_targets.contains_key(&key)
-                    {
-                        // Drop whichever set we learned longest ago: it is the
-                        // one closest to needing a fresh lookup anyway.
-                        if let Some(stalest) = state
-                            .ember_publish_targets
-                            .iter()
-                            .min_by_key(|(_, (_, at))| *at)
-                            .map(|(k, _)| *k)
-                        {
-                            state.ember_publish_targets.remove(&stalest);
-                        }
-                    }
-                    let now = chrono::Utc::now().timestamp();
-                    // Each answered this walk over a Noise session to the
-                    // address and key the shortlist holds, so that is what is
-                    // kept, stamped as heard from — the shortlist's copy of a
-                    // contact learned from `FOUND_NODE` never reads as verified.
-                    // See `NetworkState::ember_publish_targets` for how long an
-                    // address the table did not keep is trusted.
-                    let found: Vec<ember::dht::EmberContact> = contacts
-                        .into_iter()
-                        .map(|mut c| {
-                            c.last_seen = now;
-                            c.failed_queries = 0;
-                            c
-                        })
-                        .collect();
-                    let learned = found.len();
-                    state.ember_publish_targets.insert(key, (found, now));
+                    let learned = contacts.len();
+                    file_ember_publish_targets(state, key, contacts, chrono::Utc::now().timestamp());
                     debug!(
                         "Ember DHT: {learned} publish targets learned for {}",
                         hex::encode(key)
@@ -1272,9 +1360,10 @@ pub(super) fn ember_walk_query(
 /// derivation or to carrying the key's own word; every other required word it
 /// must still carry.
 pub(super) struct EmberKeywordMatcher {
-    /// Keys the search walks: the normalised primary key and those of
-    /// [`ember_walk_plan`]. Empty only for a query with no word long enough to
-    /// hash, which never starts a walk.
+    /// Keys the search walks: the normalised primary key, those of
+    /// [`ember_walk_plan`], and that of its next word, which it walks only when
+    /// the primary key is full ([`ember_second_word`]). Empty only for a query
+    /// with no word long enough to hash, which never starts a walk.
     walk_keys: Vec<[u8; 16]>,
     /// Every word each match must contain — all the keywords, or the terms on
     /// every side of a boolean query — as the key of its typed spelling and the
@@ -1294,14 +1383,9 @@ impl EmberKeywordMatcher {
         query_expr: Option<&crate::search::query::QueryExpr>,
     ) -> Self {
         use ember::dht::search::{compute_keyword_hashes, legacy_keyword_hashes};
-        let query = ember_walk_query(keywords, query_expr);
-        let mut walk_keys = Vec::new();
-        let own = compute_keyword_hashes(&query).first().map(|(key, _)| *key);
-        let plan = ember_walk_plan(keywords, query_expr);
-        for key in own.into_iter().chain(plan.keys()) {
-            if !walk_keys.contains(&key) {
-                walk_keys.push(key);
-            }
+        let mut walk_keys = ember_planned_keys(keywords, query_expr);
+        if let Some((key, _)) = ember_second_word(keywords, query_expr, &walk_keys) {
+            walk_keys.push(key);
         }
         let required = match query_expr {
             Some(expr) => expr.required_terms().join(" "),
@@ -1458,11 +1542,25 @@ pub(super) fn read_ember_keyword_records(
     search: &mut ember::dht::search::IterativeSearch,
     reader: &EmberRecordReader,
 ) {
-    read_ember_keyword_records_with(search, reader, |blob| {
-        let split = blob.len().checked_sub(64)?;
-        let (data, signature) = blob.split_at(split);
-        ember::dht::publish::SignedRecord::parse_unverified(data, signature.try_into().ok()?)
-    });
+    read_ember_keyword_records_with(search, reader, parse_blob_unverified);
+}
+
+/// The record in a value blob, its signature not looked at.
+fn parse_blob_unverified(blob: &[u8]) -> Option<ember::dht::publish::SignedRecord> {
+    let split = blob.len().checked_sub(64)?;
+    let (data, signature) = blob.split_at(split);
+    ember::dht::publish::SignedRecord::parse_unverified(data, signature.try_into().ok()?)
+}
+
+/// Which records a keyword search takes from its walks: those its rows are
+/// built from, asked of the same reader, so none that would be shown is turned
+/// away. The signature is the walk's to check.
+pub(super) fn ember_record_filter(
+    keywords: &[String],
+    query_expr: Option<&crate::search::query::QueryExpr>,
+) -> ember::dht::search::RecordFilter {
+    let reader = EmberRecordReader::new(keywords, query_expr);
+    Box::new(move |blob: &[u8]| reader.read_blob(blob, parse_blob_unverified).is_some())
 }
 
 fn read_ember_keyword_records_with(
@@ -1527,13 +1625,20 @@ impl EmberRecordReader {
         held_record: &ember::dht::search::SearchResultRecord,
         parse: impl Fn(&[u8]) -> Option<ember::dht::publish::SignedRecord>,
     ) -> Option<ember::dht::search::KeywordReading> {
-        let rec = parse(&held_record.data)?;
+        self.read_blob(&held_record.data, parse)
+    }
+
+    /// [`Self::read`] for a blob no search holds yet.
+    fn read_blob(
+        &self,
+        blob: &[u8],
+        parse: impl Fn(&[u8]) -> Option<ember::dht::publish::SignedRecord>,
+    ) -> Option<ember::dht::search::KeywordReading> {
+        let rec = parse(blob)?;
         if rec.record_type != ember::dht::publish::RECORD_TYPE_KEYWORD {
             return None;
         }
-        let clamped = ember::dht::publish::record_name_may_be_clamped(
-            held_record.data.len().saturating_sub(64),
-        );
+        let clamped = ember::dht::publish::record_name_may_be_clamped(blob.len().saturating_sub(64));
         if !self.matcher.accepts(&rec, clamped) {
             return None;
         }
@@ -3533,6 +3638,70 @@ mod ember_keyword_match_tests {
         let expr = crate::search::query::parse("ubuntu OR debian").expect("parses");
         let built = build_ember_keyword_built(&held, &expr.positive_terms(), Some(&expr));
         assert_eq!(names(&built), vec!["debian.iso", "ubuntu.iso"]);
+    }
+
+    /// Past a full key, a search of several words walks the next of them every
+    /// match contains, sending the rest as extra keys, and shows what it finds
+    /// there.
+    #[test]
+    fn a_search_past_a_full_key_walks_its_next_word() {
+        use ember::dht::search::keyword_hash;
+        let next = |query: &str| {
+            let expr = crate::search::query::parse(query).expect("parses");
+            let keywords = expr.positive_terms();
+            let planned = ember_planned_keys(&keywords, Some(&expr));
+            ember_second_word(&keywords, Some(&expr), &planned)
+        };
+        assert_eq!(
+            next("ubuntu server amd64"),
+            Some((keyword_hash("server"), vec![keyword_hash("ubuntu"), keyword_hash("amd64")]))
+        );
+        assert_eq!(next("ubuntu"), None, "no other word");
+        assert_eq!(next("ubuntu OR debian"), None, "none every match contains");
+        assert_eq!(next("ubuntu (desktop OR server)"), None);
+        assert_eq!(
+            next("ubuntu linux (desktop OR server)"),
+            Some((keyword_hash("linux"), vec![])),
+            "an OR sends no keys to intersect on"
+        );
+        assert_eq!(next("linux ember"), None, "nothing is filed under the name tag's words");
+
+        let held = vec![
+            record_under("server", 1, "ubuntu server.iso"),
+            record_under("server", 2, "debian server.iso"),
+        ];
+        let keywords = vec!["ubuntu".to_string(), "server".to_string()];
+        let built = build_ember_keyword_built(&held, &keywords, None);
+        assert_eq!(names(&built), vec!["ubuntu server.iso"]);
+    }
+
+    /// A walk turns away at the door exactly the records no row is built from.
+    #[test]
+    fn a_walk_takes_exactly_the_records_its_rows_are_built_from() {
+        let decomposed = "Cafe\u{301} Server.iso";
+        let normalised = ember::dht::search::compute_keyword_hashes("caf\u{e9}")[0].1.clone();
+        let held = vec![
+            record_under("ubuntu", 1, "ubuntu server.iso"),
+            record_under("ubuntu", 2, "ubuntu servers.iso"),
+            record_under("ubuntu", 3, "ubuntu desktop.iso"),
+            record_under("ubuntu", 4, "unrelated server.iso"),
+            record_under("ubuntu", 5, "ubuntu server beta.iso"),
+            record_under("server", 6, "server ubuntu.iso"),
+            record_under("debian", 7, "debian ubuntu server.iso"),
+            record_under(&normalised, 8, decomposed),
+        ];
+        let mut taken = 0;
+        for query in ["ubuntu", "ubuntu server", "ubuntu server -beta", "ubuntu OR debian", "caf\u{e9} server"] {
+            let expr = crate::search::query::parse(query).expect("parses");
+            let keywords = expr.positive_terms();
+            let shows = ember_record_filter(&keywords, Some(&expr));
+            for record in &held {
+                let built = build_ember_keyword_built(std::slice::from_ref(record), &keywords, Some(&expr));
+                assert_eq!(shows(&record.data), !built.results.is_empty(), "{query}: {:?}", names(&built));
+                taken += usize::from(shows(&record.data));
+            }
+        }
+        assert!(taken > 5 && taken < 5 * held.len());
     }
 
     /// A search waits for every walk feeding it, and each hands its records

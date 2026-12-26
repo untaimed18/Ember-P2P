@@ -12,7 +12,9 @@
 //! - Sockets and Noise. A frame reaches its node directly, with the sender's
 //!   key as the session key the handshake would have proved.
 //! - Iterative lookups. Every node knows every other, so the closest nodes in
-//!   a node's own table are the ones a lookup would converge on.
+//!   a node's own table are the ones a lookup would converge on. An overlay
+//!   that outgrows the table, and the lookups it then needs, are measured in
+//!   `ember_sim_growth`.
 //! - The per-file republish schedule. The publisher queues each record once
 //!   and retries it only when no copy of it has landed.
 //!
@@ -695,6 +697,7 @@ impl Sim {
                         node_id,
                         records: queued[offset..offset + taken].iter().map(|q| q.reference).collect(),
                         deadline: now + EMBER_BATCH_ACK_TIMEOUT,
+                        silence_from: None,
                         voided: 0,
                     },
                 );

@@ -712,7 +712,7 @@ footer.doc-end {
       looks like success to the sender and silence to the receiver.</li>
   <li><strong>Tighten, never loosen.</strong> Abuse limits start permissive on a
       near-empty table and converge on KAD-strict values as verified contacts grow.
-      Tightening refuses new admissions; it never evicts what an earlier tier allowed.</li>
+      Tightening also demotes residents over the new caps to their bucket’s replacement cache (§12.1).</li>
 </ul>
 
 <h3>1.4 Document conventions</h3>
@@ -884,7 +884,7 @@ footer.doc-end {
   <div class="cell k">type<span class="sz">1 byte</span></div>
   <div class="cell n">Noise body<span class="sz">handshake or AEAD</span></div>
 </div>
-<p class="caption">Figure 2. Outer UDP layout. Transport packets add an 8-byte nonce and 16-byte Poly1305 tag around the inner frame (27 bytes of transport overhead including magic and type).</p>
+<p class="caption">Figure 2. Outer UDP layout. Transport packets add an 8-byte nonce and 16-byte Poly1305 tag around the inner frame (27 bytes of transport overhead including magic and type). The nonce is a little-endian <code>u64</code> counting up from 0 per session and direction, and is the nonce the frame is sealed under.</p>
 
 <h3>4.2 Return-routability cookie</h3>
 <p>
@@ -901,6 +901,18 @@ footer.doc-end {
   identity itself; once an initiator handshake of ours is pending, further
   inbound XX msg1s from that address are refused so a forged handshake cannot
   be renewed.
+</p>
+<p>
+  <strong>A payload inside <code>IK_INIT</code> is not acted on when it arrives.</strong>
+  Message 1 proves who signed it but not that the sender is at the address it
+  came from, so the responder answers with <code>IK_RESP</code> and, when message 1
+  carried a payload, a control <code>PING</code> (§4.4) sealed on the new session.
+  It holds the payload until a frame decrypts under that session, which only a
+  peer that received <code>IK_RESP</code> can send, and drops it after 30 seconds.
+  An initiator must therefore answer the <code>PING</code>, or send some other
+  frame on the session, or the request it put in message 1 is lost without a
+  word. A payload inside <code>XX_MSG3</code> is acted on at once, since message 3
+  is that proof.
 </p>
 <p>
   Two nodes that dial each other with IK at the same moment are settled by
@@ -952,6 +964,14 @@ footer.doc-end {
   before any Retry.
 </p>
 <p>
+  A peer that restarted has lost its half of a session and drops what arrives on
+  it without an answer. From 1.9.2, after two requests sent at least a second
+  apart on one session go unanswered with nothing heard from the peer since the
+  first, the next send dials the peer afresh. The old session is still read, and
+  any frame on it puts it back in use, so a peer that only lost our packets is
+  not cut off. This is local behaviour; nothing on the wire changes.
+</p>
+<p>
   Sessions are keyed on <code>(address, static key)</code>, so claimants at one
   address coexist instead of ranking for a single live slot. Four matches the
   old 1-live-plus-3-shadow budget. A genuine first contact at an address already
@@ -972,7 +992,7 @@ footer.doc-end {
   <thead><tr><th>Kind</th><th>Value</th><th>Body</th></tr></thead>
   <tbody>
     <tr><td>CONTROL_VERSION</td><td>0xC1</td><td>Leading byte of every control frame</td></tr>
-    <tr><td>PING / PONG</td><td>1 / 2</td><td>Transport keepalive (not DHT PING)</td></tr>
+    <tr><td>PING / PONG</td><td>1 / 2</td><td>Nonce (<code>u64</code> LE), so the frame is exactly 10 bytes. A <code>PONG</code> echoes the <code>PING</code>’s nonce and must be sent: it is the return-routability proof of §4.2 (not DHT PING)</td></tr>
     <tr><td>EXCHANGE_REQUEST</td><td>3</td><td>Empty; ask for UDP EPX payload</td></tr>
     <tr><td>EXCHANGE_DATA</td><td>4</td><td>EPX wire payload, packed to the datagram budget</td></tr>
   </tbody>
@@ -1077,6 +1097,12 @@ footer.doc-end {
   compared to the k-th closest contact. Gossip does not count: letting
   unverified leads into the comparison would let an attacker push the node
   out of its own neighbourhood.
+</p>
+<p>
+  From 1.9.2 a contact that says its UDP port is firewalled (§6.5) does not count
+  either. It is left out of every contact list, so no publisher’s walk finds it
+  and no searcher can ask it; counting it had the storers just outside the k
+  closest refuse records that only they could have served.
 </p>
 <div class="callout warn">
   <span class="label">Small-network trap</span>
@@ -1633,7 +1659,7 @@ footer.doc-end {
 <!-- ══════════════════════════════════════════════ 7 ══════════════════════════════════════════════ -->
 <h2 id="sec-7">7. Records: keywords and sources</h2>
 <p>
-  Two record types share a header. The DHT key is not a free field: it is
+  Every record type shares a header. The DHT key is not a free field: it is
   bound to content (<code>keyword_hash</code> or <code>BLAKE3(file_hash)[..16]</code>)
   and a STORE under the wrong key is rejected.
 </p>
@@ -1642,16 +1668,30 @@ footer.doc-end {
   header = type[1] ‖ keyword_or_source_key[16] ‖ file_hash[16] ‖ ember_file_hash[32]
   ‖ file_size[u64 LE] ‖ publisher_key[32] ‖ timestamp[i64 LE] ‖ name_len[u16 LE]
 </div>
-<p>Then: UTF-8 file name (<code>name_len</code> bytes), then for source records only the contact block.</p>
+<p>
+  Then: UTF-8 file name (<code>name_len</code> bytes), then what the type adds: the
+  contact block (§7.2) on a source record, the optional media block below on a
+  keyword record, and on types 0x03 to 0x05 a trailer of
+  <code>version[1] = 1 ‖ extra_len[u16 LE] ‖ extra</code> that must end the body.
+</p>
 
 <table class="data">
   <thead><tr><th>Type</th><th>Value</th><th>DHT key</th><th>TTL</th></tr></thead>
   <tbody>
     <tr><td>RECORD_TYPE_KEYWORD</td><td>0x01</td><td>BLAKE3(lowercase keyword)[..16]</td><td>24 h</td></tr>
     <tr><td>RECORD_TYPE_SOURCE</td><td>0x02</td><td>BLAKE3(eD2K file_hash)[..16]</td><td>6 h</td></tr>
-    <tr><td>RECORD_TYPE_CHANNEL</td><td>0x03</td><td>Sharded room index / presence / moderation / handoff key</td><td>Varies by kind</td></tr>
+    <tr><td>RECORD_TYPE_CHANNEL</td><td>0x03</td><td>Sharded room index / presence / moderation / handoff / key epoch / claim / owned rooms / settings key</td><td>Varies by kind</td></tr>
+    <tr><td>RECORD_TYPE_FEED</td><td>0x04</td><td>Derived from the feed publisher’s key and the record’s <code>file_hash</code> (the feed’s locator)</td><td>30 d</td></tr>
+    <tr><td>RECORD_TYPE_FEED_LISTING</td><td>0x05</td><td>One of the feed index’s shared shard keys, chosen by publisher and <code>file_hash</code></td><td>7 d</td></tr>
   </tbody>
 </table>
+<p>
+  A storer refuses anything but a feed listing under a feed index key, and
+  anything but a room’s listing under a room index key. A type it does not know
+  it stores for 24 hours like a keyword record, but does not replicate. The
+  layouts of types 0x03 to 0x05 belong to channels and feeds and are not specified
+  here.
+</p>
 <p>
   <strong>Keyword media.</strong> <span class="badge">additive</span>
   A keyword record may carry an optional block after its name:
@@ -1776,9 +1816,12 @@ footer.doc-end {
 </p>
 <p>
   A downloader uses <code>ip + tcp_port</code> over the existing eD2K path
-  when the source is not firewalled. Firewalled records append a 70-byte
-  callback trailer (user hash + buddy address + buddy Noise key + token) after the
-  41-byte contact. HighID records stay 41 bytes. A parser that ignores extra
+  when the source is not firewalled. Firewalled records append a 174-byte
+  callback trailer after the 41-byte contact: 70 bytes of user hash, buddy
+  address, buddy Noise key and token, then the 104-byte endorsement. The 70 bytes
+  alone are how the trailer first shipped; they still parse, as a buddy without
+  an endorsement, which no searcher asks and no buddy proxies for. HighID records
+  stay 41 bytes. A parser that ignores extra
   bytes still accepts the contact block; this build reads the trailer when it is
   present. That is an additive record-body change, not a DHT-frame version bump.
   <span class="badge">additive</span>
@@ -1792,6 +1835,24 @@ footer.doc-end {
   on its behalf. That compatibility path is gone from both sides. A firewalled
   publisher with no endorsement yet publishes nothing for that file and retries
   on the next tick, rather than placing a record no searcher would dial.
+</p>
+<div class="wire">
+  <div class="cap">What a buddy signs to endorse itself (Ed25519, its identity key)</div>
+  domain        22 B     ASCII "ember-buddy-endorse-v1", no terminator<br>
+  buddy_ip      4 B      IPv4<br>
+  buddy_udp     u16 LE<br>
+  buddy_noise   32 B     the buddy’s X25519 static key<br>
+  publisher_id  16 B     node id of the publisher it is issued to<br>
+  expires_at    i64 LE   Unix seconds
+</div>
+<p>
+  The buddy fills in its own view of its endpoint, never one the requester gave,
+  and issues for at most six hours. A publisher refuses an endorsement dated
+  further ahead than that plus five minutes, one it did not ask for, or one whose
+  Noise key is not the session’s. The signature in the trailer verifies under the
+  Ed25519 key beside it, which the publisher also wrote, so by itself it names
+  nobody: a searcher must also have heard from the node that key hashes to, at that
+  address and Noise key (§11.2).
 </p>
 
 <h3>7.3 Ember file hash</h3>
@@ -1849,10 +1910,9 @@ footer.doc-end {
   A replayed older copy cannot replace a newer one: <code>created_at</code> is
   kept and compared. The store does not acknowledge the refused copy
   (<code>STORE_ACK</code> is withheld and its <code>STORE_BATCH_ACK</code> bit is
-  clear), so its sender does not count it as placed. One exception remains: a
-  byte-identical copy whose signature the storer saw within
-  <code>STORE_SIG_REPLAY_TTL</code> (§12.4) is still answered as a replay after
-  a newer copy superseded it.
+  clear, with reason 2, stale), so its sender does not count it as placed. That
+  holds for a byte-identical copy the storer took moments before the newer one
+  superseded it, too (§12.4).
 </p>
 
 <h3>7.5 Store capacity</h3>
@@ -1862,7 +1922,7 @@ footer.doc-end {
     <tr><td>MAX_RECORDS_PER_KEY</td><td>1000</td><td>Refuse the newcomer (do not evict incumbents)</td></tr>
     <tr><td>MAX_RECORDS_PER_PUBLISHER_PER_KEY</td><td>150</td><td>Refuse; ~15% of the key, and now KAD’s absolute numbers rather than only its ratio</td></tr>
     <tr><td>MAX_KEYS</td><td>50,000</td><td>Evict the furthest key by XOR-distance when the incoming key is closer; refuse a newcomer that is no closer than the furthest held key</td></tr>
-    <tr><td>MAX_STORE_BYTES</td><td>48 MiB</td><td>Evict least valuable (furthest from our ID, then nearest expiry)</td></tr>
+    <tr><td>MAX_STORE_BYTES</td><td>48 MiB</td><td>Evict least valuable (furthest from our ID, then nearest expiry), keeping records only a key’s owner can make up to an eighth of the store. From 1.9.2 a new key at or past where the last eviction reached is refused as store full, unless we are one of the five closest reachable nodes to it or it lies within half the distance to our own k-th closest, and only while the store holds at least nine tenths of this</td></tr>
     <tr><td>Sources per IP (adaptive)</td><td>8 / 5 / 3</td><td>See NetworkScale; firewalled sources attributed to the forwarder</td></tr>
   </tbody>
 </table>
@@ -1941,10 +2001,11 @@ footer.doc-end {
 </p>
 <ul class="flow">
   <li>Seed the shortlist from the routing table (verified contacts preferred). Local store may pre-fill FIND_VALUE results, capped at half the result budget so a well-stocked node cannot finish the search from itself alone.</li>
-  <li>Query up to α pending contacts. A node may be asked twice in one search (one loss is not proof it is gone); a second miss marks it failed. A lead we have never heard from whose Noise handshake never completed gets one attempt: that is no evidence anything lives at the address.</li>
+  <li>Query up to α pending contacts. A node may be asked twice in one search (one loss is not proof it is gone); the second query goes out when the first stalls, and the query timeout then marks it failed. A node whose Noise handshake never completed gets one attempt, as message 1 has been sent twice by then, and an address we have never heard from is passed over by later searches for three minutes after it.</li>
   <li>On FOUND_NODE, merge closer contacts — at most ⌈k/α⌉ = 4 shortlist entries per responder, the closest it named, since the IDs it returns are its to invent. Seeds from our own table and pinned session peers are exempt. On FOUND_VALUE, verify blobs and merge records, taking at most 5 keyword records per file from any one responder. Those two outcomes are independent: treating “no closer node” as “query not accepted” used to stall every value lookup until timeout.</li>
   <li>A FOUND_VALUE carries no contacts, and a node holding even one record under the key answers with records alone, so a walk whose nearest hops all hold something would never learn of the replicas closer still. A node that answers a first FIND_VALUE with records, and is among the k closest entries that have not failed, is therefore also sent one <code>FIND_NODE</code> for the target — a <em>referral</em> — and the contacts it names join the shortlist as from any FOUND_NODE. Every version answers FIND_NODE, so this needs nothing of the responder. A referral is not retried, and losing one is not held against the node, which has just answered.</li>
   <li>A timed-out first query is charged to the routing table only when the table holds that node at the address and Noise key the search dialled. A FOUND_NODE may pair a real node’s id with an address that goes nowhere; charging the id alone let its sender evict honest contacts.</li>
+  <li>The shortlist is trimmed to the k closest entries that have not failed, and for a FIND_NODE to α more, so that a node found dead late leaves a live one behind it. Verified seeds, pinned peers and entries with a query or page outstanding are kept wherever they sort.</li>
   <li>FIND_NODE converges once the k closest entries that have not failed have all answered, α consecutive responses have brought nothing closer, and at least k/2 nodes have answered. FIND_VALUE does <em>not</em> use this rule: every extra node is another chance at a record the closer ones did not hold. The walk continues until the shortlist is exhausted, the 300-result budget is full, or 60 seconds elapse.</li>
   <li>A user keyword search also ends once the k closest entries that have not failed have all answered, every pinned session peer has answered or failed, no page or referral is owed, and no new record has been taken for 5 seconds. Records live on the k nodes closest to their key, so what is left past that point is farther nodes — mostly verified seeds the trim keeps — that seldom hold anything, and walking them to exhaustion can take most of the 60 seconds, holding the search’s completion that long. A file’s source lookup and a room’s presence lookup end by the same rule. Lookups whose empty answer is read as “there is none” (a room’s moderation, settings, handoff or claim) still exhaust their shortlist, as do the other value lookups.</li>
   <li>A FIND_VALUE carries the search’s extra keys (§8.2) and its constraints to every pinned session peer, and to every other node that is among the k closest entries that have not failed when it is first asked — which includes the whole opening round and every hop of the descent. A node outside them when first asked, typically a far seed the trim kept and asked once the neighbourhood is done, is sent the primary key alone, and its page follow-ups are too, since their offsets count records of that first query. The primary key is the walk’s target and goes to every hop either way; the rest of the query does not. A pinned peer is asked in full wherever it sorts, because it is asked for records of its own. Every version answers a one-key FIND_VALUE.</li>
@@ -1963,7 +2024,7 @@ footer.doc-end {
     <tr><td>MAX_RESULTS_PER_NODE</td><td>75 (quarter of the budget)</td></tr>
     <tr><td>MAX_QUERY_ATTEMPTS</td><td>2</td></tr>
     <tr><td>Query timeout (live session)</td><td>5 s</td></tr>
-    <tr><td>Stall after (per node, from its round trips)</td><td>1.5 … 5 s</td></tr>
+    <tr><td>Stall after (per node, from its round trips)</td><td>1.5 … 2.5 s</td></tr>
     <tr><td>Queued-query timeout (cold handshake)</td><td>12 s</td></tr>
     <tr><td>Handshake deadline within it</td><td>6 s</td></tr>
   </tbody>
@@ -1974,11 +2035,13 @@ footer.doc-end {
   retransmit timer (RFC 6298), once the node has answered three times, between
   1.5 and 5 seconds. Past it the query gives up its concurrency slot, at most α
   of them per search, so the walk asks another node meanwhile. It stays pending
-  until the 5-second timeout, so a late answer is still taken and measured, and
-  only that timeout fails it, spends an attempt or holds it against the node.
-  Each stall doubles the node’s stall point toward 5 seconds (Karn’s backoff)
-  and an answer resets it. This is searcher behaviour only; nothing on the wire
-  changes.
+  until the 5-second timeout, so a late answer is still taken, and only that
+  timeout fails it or holds it against the node. From 1.9.2 a query stalls after
+  2.5 seconds at the latest, and the same frame is then sent once more, which is
+  the node’s second attempt: held back until the timeout, it made one silent
+  node near the target cost a walk ten seconds. Each stall doubles the node’s
+  stall point toward 5 seconds (Karn’s backoff) and an answer to a query sent
+  once resets it. This is searcher behaviour only; nothing on the wire changes.
 </p>
 <p>
   The 12-second queued-query timeout covers a Noise_XX 2-RTT setup plus the
@@ -2129,6 +2192,22 @@ footer.doc-end {
   huge total stops at the base ceiling.
 </p>
 <p>
+  From 1.9.2 a one-word keyword search does not page every holder from the
+  front. Replicas hold a key in much the same order, so that read the same first
+  records from each. The first two /24s to owe a second page are read in order;
+  any other node is sent to the longest stretch of the key that nobody has read,
+  or that only one /24 has, and stops once all of it has been read twice and
+  three pages in a row brought nothing new. A follow-up that jumps carries no
+  resume anchors. The allowances above are unchanged, and a responder needs
+  nothing new: it serves from whatever <code>start_position</code> it is given.
+  A search of several words is read in order from each node instead, and stops
+  after two pages in a row whose records all lack one of the other words.
+  Records the query leaves out are charged to no allowance, but those with a
+  valid signature count toward the records per page above and mark their part of
+  the key as read. At most 1,200 of them are checked in a search, 300 from any
+  one /24.
+</p>
+<p>
   Blob de-duplication on the searcher is content-based, so a re-sent record
   costs bandwidth but not a slot of the per-node allowance, which is charged per
   distinct blob. Local seeding does no packing at all.
@@ -2253,7 +2332,7 @@ footer.doc-end {
   <li><strong>The KAD rendezvous key.</strong> Ember nodes advertise themselves under one fixed KAD key as an ordinary source record carrying their Noise pubkey tag. A node with a near-empty table runs a plain source lookup there. Re-advertised every 5 hours (matching KAD’s source TTL) and only while the node is reachable and already publishing something — a leecher never generates publish traffic purely to list itself. Lookups are spaced 10 minutes apart and stop once the table reaches one k-bucket of verified contacts. Seed string: <code>ember-dht-rendezvous-v1</code>, hashed with MD4 into a KAD ID. The derivation is versioned so the key space can be sharded later without a flag day. Health is surfaced on the Ember page as <code>ember_dht_rendezvous_*</code> (listed / lookups / empty).</li>
   <li><strong>The KAD bridge.</strong> Ember peers noticed in ordinary KAD traffic are DHT-pinged so their signed PONG folds them into the routing table. Capped per maintenance cycle; quiet above 20 verified contacts.</li>
   <li><strong>eD2K client-to-client sessions.</strong> Peers that advertise the Ember capability bit over a normal eD2K transfer are cached with their UDP port and bridged via Noise_XX when no static key is known. This is the path for a client running with no KAD at all.</li>
-  <li><strong>DHT gossip and <code>nodes_ember.dat</code>.</strong> FOUND_NODE / PEER_LIST / ANNOUNCE_PEER, plus up to 200 persisted contacts, once the node has been online before. Persisted contacts load as unverified leads.</li>
+  <li><strong>DHT gossip and <code>nodes_ember.dat</code>.</strong> FOUND_NODE / PEER_LIST / ANNOUNCE_PEER, plus up to 1,000 persisted contacts, once the node has been online before. Persisted contacts load as unverified leads.</li>
 </ul>
 
 <div class="callout warn">
@@ -2352,6 +2431,27 @@ footer.doc-end {
   <code>SOURCE_FLAG_RELAY_CAPABLE</code>, and that path starts the same Ember
   punch/relay broker KAD uses for Ember-capable LowID sources rather than
   leaving both sides parked. The broker still needs admitted ERAT candidates.
+</p>
+<p>
+  A <code>CALLBACK_REQ</code> goes only to a buddy that has itself sent the
+  searcher a signed frame from the endorsed address under the endorsed Noise key;
+  the trailer’s word for that endpoint is never enough, since a publisher can sign
+  one for any host. On a small overlay the routing table holds every node and that
+  is nearly always so. From 1.9.2 a searcher that has not met the buddy walks
+  toward the id one bit from the buddy’s own (<code>FIND_NODE</code>), so that the
+  buddy is the closest node to the target and is asked at the address its
+  neighbours give. If it answers from the endorsed endpoint, the callbacks waiting
+  on it are sent. A searcher starts at most four such walks a minute, two at a
+  time and three per file in ten minutes, and files naming one buddy share one. A
+  buddy it did not reach is not walked for again for about an hour.
+  The source takes the relay path meanwhile.
+</p>
+<p>
+  A buddy remembers the publishers it bounces for in memory, so one that restarted
+  drops their callbacks although its endorsements stay valid. From 1.9.2 a
+  publisher that sees its Noise session with a named buddy replaced proxies the
+  files that buddy carries again, at the ordinary pace and at most once in 30
+  minutes.
 </p>
 <p>
   LowID publishing through buddy <code>PROXY_STORE</code> is implemented but
@@ -2479,16 +2579,29 @@ footer.doc-end {
   one dense batch buy many times the admitted work of a well-behaved publisher.
 </p>
 <p>
-  Tightening never evicts contacts admitted under a looser tier, so whatever
-  a cold start allows, an adversary present at that moment keeps for the life
-  of the process — in the bucket that matters most, since geometric occupancy
-  puts half of everyone there. The Bootstrap per-bucket cap is therefore kept
-  ≤ k/4.
+  Tightening applies to residents as well as newcomers. The maintenance tick
+  demotes contacts over the tighter caps to their bucket’s replacement cache, once
+  the table is a margin past the boundary (13 verified for Small, 100 for
+  Established), and neither admission nor promotion loosens again if the count
+  falls back. Without that, whatever a cold start allowed, an adversary present at
+  that moment kept for the life of the process — in the bucket that matters most,
+  since geometric occupancy puts half of everyone there. The Bootstrap per-bucket
+  cap is still kept ≤ k/4, for the time a table takes to grow.
 </p>
 
 <h3>12.2 Frame rate limits</h3>
 <p>
-  Applied after the Noise session is up. A two-bucket sliding window
+  Two gates stand in a row. The first counts every Ember datagram, handshakes
+  included, before anything is decrypted, over a fixed one-second window per IP
+  address, and drops what is over without a reply: 20 from an address we do not
+  know, 40 from one that has proven itself or that we have sent to lately. From
+  1.9.2 datagrams from an address and port holding a session proven to receive
+  there are counted apart, up to 280, so that a room file transfer is not cut
+  short here; releases before it hold those to the same 40.
+</p>
+<p>
+  The budgets below are applied after the Noise session is up. A two-bucket
+  sliding window
   approximates a trailing window so a sender cannot straddle a reset and
   spend twice the limit. Effective sustained rate is about twice the named
   constant because the window is enforced over a trailing half.
@@ -2496,18 +2609,20 @@ footer.doc-end {
 <table class="data">
   <thead><tr><th>Budget</th><th>Window</th><th>Named cap</th><th>Keyed on</th></tr></thead>
   <tbody>
-    <tr><td>All DHT frames</td><td>1 s</td><td>40</td><td>IP</td></tr>
-    <tr><td>Lookups: FIND_NODE / FIND_VALUE / CALLBACK_REQ / BUDDY_ENDORSE_REQ / ANNOUNCE_PEER / STORE_OFFER</td><td>10 s</td><td>60</td><td>Verified node ID when known, else IP</td></tr>
+    <tr><td>All DHT frames but the two below</td><td>1 s</td><td>40</td><td>IP</td></tr>
+    <tr><td>CHANNEL_MSG / CHANNEL_RELAY</td><td>1 s</td><td>240</td><td>IP</td></tr>
+    <tr><td>Lookups: FIND_NODE / FIND_VALUE / CALLBACK_REQ / BUDDY_ENDORSE_REQ / ANNOUNCE_PEER / STORE_OFFER</td><td>10 s</td><td>60</td><td>IP</td></tr>
     <tr><td>STORE records</td><td>60 s</td><td>NetworkScale</td><td>Verified node ID when known, else IP</td></tr>
     <tr><td>STORE records, all identities on one address</td><td>60 s</td><td>8 × NetworkScale (<code>MAX_STORE_IDENTITIES_PER_ADDR</code>)</td><td>IP, for verified senders</td></tr>
   </tbody>
 </table>
 <p>
-  The all-frames budget stays on the address, because resolving identity for
-  every datagram would put a routing-table scan in front of the gate that exists
-  to make junk cheap to reject. The lookup and STORE budgets are keyed on the
-  frame’s verified sender id when the frame carries one, so a few peers sharing
-  a NAT do not throttle each other, and on the address otherwise. A verified
+  The all-frames and lookup budgets stay on the address, because resolving
+  identity for every datagram would put a routing-table lookup in front of the
+  gates that exist to make junk cheap to reject, so peers behind one address share
+  them. The STORE budget is keyed on the node id of the verified contact we hold
+  at the sender’s address under the session’s Noise key, so a few peers sharing a
+  NAT do not throttle each other, and on the address when we hold none. A verified
   sender’s records are also charged to its address, whose ceiling is eight
   identities’ worth: node ids are free, so without it one host minting
   identities could multiply its STORE allowance without limit. Both checks must
@@ -2536,14 +2651,14 @@ footer.doc-end {
 <h3>12.4 STORE signature replay</h3>
 <p>
   Identical STORE frames (same publisher signature) collapse for 60 seconds
-  so a retransmit storm cannot re-verify the same blob forever. A replay only
-  counts if the store still holds that record byte for byte, or a newer copy
-  of it from the same publisher that superseded it (§7.4): the cache is never
-  cleared by eviction, and treating an evicted record as a replay made
-  <code>STORE_BATCH</code> set the accepted bit for a replica that was gone,
-  after which the publisher retired the file. A superseded copy is still
-  answered as a replay, since the key holds that publisher's newer record for
-  the file; it is not stored again and does not re-arm the cache.
+  so a retransmit storm cannot re-verify the same blob forever. A replay is
+  acknowledged like a fresh store, and only counts if the store still holds that
+  record byte for byte: the cache is never cleared by eviction, and treating an
+  evicted record as a replay made <code>STORE_BATCH</code> set the accepted bit for
+  a replica that was gone, after which the publisher retired the file. A copy its
+  publisher has since superseded is refused as stale (§6.8) and not acknowledged,
+  since the key does not hold it; it is not stored again and does not re-arm the
+  cache.
 </p>
 <p>
   Cache size 50,000; swept at most once per TTL. An unconditional size check
@@ -2597,7 +2712,7 @@ footer.doc-end {
   noise_pub(32) ‖ ed25519_pub(32) ‖ last_seen(i64 LE)
 </div>
 <ul>
-  <li>Up to 200 contacts. Written atomically (tmp + write + sync + rename + dir-sync).</li>
+  <li>Up to 1,000 contacts. Written atomically (tmp + write + sync + rename + dir-sync).</li>
   <li>An empty table never overwrites an existing file — a momentary empty table would otherwise leave the next launch with no way back in.</li>
   <li>On load, <code>last_seen</code> is discarded and set to 0. Restoring it would make every entry look verified the moment it loads, so the staleness purge would delete the whole bootstrap set before a single ping went out. Zero also sorts them first for liveness probing.</li>
   <li>Node ID is re-derived from the persisted Ed25519 key; corrupt keys are dropped.</li>
@@ -2611,7 +2726,7 @@ footer.doc-end {
   ip_present(1) ‖ ip(4, optional) ‖ data_len(u32 LE) ‖ data
 </div>
 <ul>
-  <li>Up to 20,000 records. Written on shutdown only — a periodic write of several megabytes was a disk hitch every few minutes. Abnormal exit falls back to replication refilling the store within two hours (the storer republish cadence).</li>
+  <li>As many records as a full store can hold (§7.5), source records left out: each names an address nothing in the file can vouch for, and its publisher re-announces it within two hours. Written on shutdown only — a periodic write of several megabytes was a disk hitch every few minutes. Abnormal exit falls back to replication refilling the store within two hours (the storer republish cadence).</li>
   <li>Only <code>data</code> and <code>signature</code> are load-bearing on the way back in. Key, publisher, and expiry are re-derived from the signed body. Believing the unsigned fields would let anything that can write the file place a genuine record under the wrong key or with a life it was never granted.</li>
   <li>Records already past TTL are refused, so the file cleans itself up. Bodies larger than 4096 bytes are corruption.</li>
 </ul>
@@ -2826,8 +2941,8 @@ footer.doc-end {
 <table class="data">
   <thead><tr><th>Constant</th><th>Value</th><th>File</th></tr></thead>
   <tbody>
-    <tr><td>EMBER_PERSIST_MAX_CONTACTS</td><td>200</td><td>network/mod.rs</td></tr>
-    <tr><td>EMBER_PERSIST_MAX_RECORDS</td><td>20,000</td><td>network/mod.rs</td></tr>
+    <tr><td>EMBER_PERSIST_MAX_CONTACTS</td><td>1,000</td><td>network/ember_dht.rs</td></tr>
+    <tr><td>EMBER_PERSIST_MAX_RECORDS</td><td>MAX_RESIDENT_RECORDS, what MAX_STORE_BYTES holds of the smallest record</td><td>network/ember_publishing.rs</td></tr>
     <tr><td>NODES_EMBER_MAGIC</td><td>EMB3</td><td>dht/bootstrap.rs</td></tr>
     <tr><td>STORE_EMBER_MAGIC</td><td>EMS1</td><td>dht/bootstrap.rs</td></tr>
     <tr><td>FT_EMBER_SOURCE_PUBLISH</td><td>0xE4</td><td>known.met</td></tr>

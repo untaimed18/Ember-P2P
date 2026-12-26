@@ -332,29 +332,24 @@ pub(in crate::network) async fn on_source_retry_tick(
                 ) else {
                     continue;
                 };
-                // Re-check the endpoint against the routing table on
-                // every reask, not just at ingest. The stored
-                // address is a firewalled publisher's claim, and a
-                // contact can go stale or change address between
-                // reasks — the initial dial's corroboration does not
-                // carry forward. Matching on the persisted node ID
-                // implies the Ed25519 key, since routing admission
-                // enforces `node_id == BLAKE3(pubkey)[..16]`.
-                let corroborated = state
-                    .ember_dht
-                    .contact_for(&ember::dht::EmberNodeId(buddy_node_id))
-                    .is_some_and(|c| {
-                        c.is_verified()
-                            && c.addr
-                                == SocketAddr::new(
-                                    IpAddr::V4(buddy_ip),
-                                    buddy_port,
-                                )
-                            && c.noise_pub == buddy_noise
-                    });
-                if !corroborated {
+                // Re-check the endpoint on every reask, not just at
+                // ingest. The stored address is a firewalled
+                // publisher's claim, and a contact can go stale or
+                // change address between reasks — the initial dial's
+                // corroboration does not carry forward. One the table
+                // has let go of since is looked up again, and the
+                // next reask after it answers goes out.
+                let buddy = ember::dht::EmberNodeId(buddy_node_id);
+                let buddy_addr = SocketAddr::new(IpAddr::V4(buddy_ip), buddy_port);
+                if !state.ember_dht.heard_from_at(&buddy, buddy_addr, &buddy_noise) {
+                    if !state.ember_dht.routing().definitely_blocked(&buddy_addr) {
+                        state
+                            .ember_buddy_lookups
+                            .want(buddy, pfs.file_hash, None, std::time::Instant::now());
+                    }
                     continue;
                 }
+                state.ember_buddy_lookups.note_heard(&buddy);
                 reask_jobs.push(EmberCallbackReaskJob {
                     transfer_id: tid.clone(),
                     file_hash: pfs.file_hash,

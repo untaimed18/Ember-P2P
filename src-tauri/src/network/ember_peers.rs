@@ -315,8 +315,34 @@ pub(super) fn bridge_retry_after(failed_attempts: u32, starved: bool) -> std::ti
     std::time::Duration::from_secs(secs)
 }
 
-/// Whether a bridge peer may be pinged now: either never attempted, or its last
-/// attempt is older than the backoff its attempt count has earned.
+/// How long a bridge peer that answered is left alone once the table is no
+/// longer joining.
+///
+/// A peer we hold is excluded from the bridge anyway, so this is for the ones
+/// that answer and find no room: past a bucket's worth of nodes the far bucket
+/// and its replacement cache are both full, and such a peer was due again on
+/// the next pass, so four of them took the settled budget of four for good.
+/// Short enough that a contact which has since gone from the table, at about a
+/// quarter of an hour of silence, is dialled again soon after.
+pub(super) const EMBER_BRIDGE_ANSWERED_REST: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Note that a bridge peer has spoken to us: no misses held against it, and
+/// rested from now. Only for an address the bridge has dialled, so the map
+/// stays the size of the caches it mirrors.
+pub(super) fn note_ember_bridge_answered(
+    attempted: &mut HashMap<(Ipv4Addr, u16), (std::time::Instant, u32)>,
+    key: (Ipv4Addr, u16),
+    now: std::time::Instant,
+) {
+    if let Some(entry) = attempted.get_mut(&key) {
+        *entry = (now, 0);
+    }
+}
+
+/// Whether a bridge peer may be pinged now: never attempted, its last attempt
+/// older than the backoff its attempt count has earned, or, with no misses
+/// because it answered, past [`EMBER_BRIDGE_ANSWERED_REST`] unless the table is
+/// starved.
 pub(super) fn bridge_retry_due(
     attempted: &HashMap<(Ipv4Addr, u16), (std::time::Instant, u32)>,
     key: &(Ipv4Addr, u16),
@@ -325,6 +351,7 @@ pub(super) fn bridge_retry_due(
 ) -> bool {
     match attempted.get(key) {
         None => true,
+        Some((at, 0)) if !starved => now.saturating_duration_since(*at) >= EMBER_BRIDGE_ANSWERED_REST,
         Some((at, failed_attempts)) => {
             now.duration_since(*at) >= bridge_retry_after(*failed_attempts, starved)
         }
@@ -353,7 +380,8 @@ pub(super) fn kad_bridge_candidates(
 }
 
 /// Order in which due bridge candidates are dialled: fewest unanswered pings
-/// first, then most recently observed.
+/// first, among those the ones never tried ahead of the ones that answered
+/// before, then most recently observed.
 ///
 /// Freshness alone used to be the key. That was fine while a miss earned a
 /// longer wait, because a dead address dropped out of the due set and the
@@ -362,15 +390,16 @@ pub(super) fn kad_bridge_candidates(
 /// freshest few — re-observed by every KAD lookup whether or not they ever
 /// answer — were dialled again and again while candidates further down the
 /// list, which had never been tried at all, waited behind them indefinitely.
-/// An answered ping clears the entry (see the PONG path), so the count here is
-/// exactly the number of times the address has ignored us.
+/// An answer clears the count (see [`note_ember_bridge_answered`]), so it is
+/// exactly the number of times the address has ignored us since it last spoke.
 pub(super) fn bridge_candidate_rank(
     attempted: &HashMap<(Ipv4Addr, u16), (std::time::Instant, u32)>,
     key: &(Ipv4Addr, u16),
     seen: std::time::Instant,
-) -> (u32, std::cmp::Reverse<std::time::Instant>) {
-    let misses = attempted.get(key).map(|(_, n)| *n).unwrap_or(0);
-    (misses, std::cmp::Reverse(seen))
+) -> (u32, bool, std::cmp::Reverse<std::time::Instant>) {
+    let tried = attempted.get(key);
+    let misses = tried.map_or(0, |(_, n)| *n);
+    (misses, tried.is_some(), std::cmp::Reverse(seen))
 }
 
 /// `kad_bridge_candidates` with an explicit "now", so the retry window is
@@ -1663,12 +1692,13 @@ pub(super) fn ember_overlay_publish_targets_within(
 /// Our table's closest contacts to an arbitrary key are often not the network's,
 /// and a searcher's walk ends at the network's, so a room's governance, listing
 /// or owned-rooms list stored only on the former could go unfound. Presence and
-/// key-epoch records reuse a lookup already cached but never queue one. A
-/// presence key changes every [`ember::channel::PRESENCE_EPOCH_SECS`], so its
-/// lookup would land after the only publish that could use it. Key epochs are
-/// one key per member, so a large room's republish would fill the queue, which
-/// drains a few keys a minute, and hold back every other key behind it; they
-/// have a lookup schedule of their own instead ([`hold_key_record_in`]).
+/// key-epoch records reuse a lookup already cached but never queue one here. A
+/// presence key changes every [`ember::channel::PRESENCE_EPOCH_SECS`], so in
+/// this queue its lookup would land too late to be of use. Key epochs are one
+/// key per member, so a large room's republish would fill the queue, which
+/// drains a few keys a minute, and hold back every other key behind it. Both go
+/// out at once and have lookups of their own, after which they go out again
+/// ([`hold_key_record_in`]).
 pub(super) fn start_own_channel_publish(
     state: &mut NetworkState,
     record: ember::dht::publish::SignedRecord,
@@ -1694,14 +1724,18 @@ fn start_own_channel_publish_queued(
     let queue_limit = own_record_target_queue_limit(&record.data);
     let targets = ember_overlay_publish_targets_within(state, key, queue_limit);
     let now = chrono::Utc::now().timestamp();
-    if ember::dht::publish::channel_kind_from_data(&record.data) == Some(ember::dht::publish::CHANNEL_KIND_EPOCH)
+    let kind = ember::dht::publish::channel_kind_from_data(&record.data);
+    let epoch = kind == Some(ember::dht::publish::CHANNEL_KIND_EPOCH);
+    if (epoch || kind == Some(ember::dht::publish::CHANNEL_KIND_PRESENCE))
         && key_record_needs_lookup_in(ember_table_is_network(state), &state.ember_publish_targets, key, now)
     {
         hold_key_record_in(
             &mut state.ember_key_record_holds,
             &mut state.ember_key_record_queue,
             record.clone(),
-            urgent,
+            // Presence has lookups of its own, so it need not go ahead of a
+            // rotation.
+            urgent && epoch,
             now,
         );
     }
@@ -2642,8 +2676,29 @@ pub(super) fn start_ember_background_find_node(
     let search_id = state
         .ember_search
         .start_background_find_node(target, state.ember_dht.routing())?;
-    seed_ember_session_search_contacts(state, search_id);
+    if background_walk_asks_session_peers(
+        state.ember_dht.routing().verified_len(),
+        target == state.ember_dht.local_id(),
+    ) {
+        seed_ember_session_search_contacts(state, search_id);
+    }
+    state
+        .ember_dht
+        .note_lookup(&target, chrono::Utc::now().timestamp());
     Some(search_id)
+}
+
+/// Whether a node lookup of our own should also ask the peers held for eD2K
+/// sessions, given our verified contacts and whether it is the self-lookup.
+///
+/// Those peers are pinned onto a value lookup for the records only they hold.
+/// A node lookup wants the nodes nearest its target, so they help it only as
+/// somebody to start from: while the table is short of a bucket, or as the way
+/// to the rest of a LAN island the public table refuses, which the self-lookup
+/// keeps asking about. Otherwise the opening batch went to them, wherever they
+/// sat, on every publish-target and refresh walk.
+pub(super) fn background_walk_asks_session_peers(verified: usize, self_lookup: bool) -> bool {
+    self_lookup || verified < ember::dht::K_BUCKET_SIZE
 }
 
 /// Exchange contact lists with one live peer. Used by the maintenance tick
@@ -2736,6 +2791,35 @@ fn gossip_introducer_ip(state: &NetworkState, introducer: &GossipIntroducer) -> 
         .map(|c| c.addr.ip())
 }
 
+/// Whether a gossiped lead, already offered to the table, is worth a `PING`.
+///
+/// Never one we hold as proven. Beyond that a table still joining asks
+/// everybody, and a settled one asks only the leads it kept, in a bucket or
+/// waiting behind a full one: that is where a node that belongs in our buckets
+/// is, so none is lost. A lead the table turned away has no slot its answer
+/// could win. Past a couple of buckets' worth of nodes most of the names in a
+/// `FOUND_NODE` are such leads, and pinging each one again whenever a lookup
+/// named it cost more frames than the lookups did, while their answers pushed
+/// proven peers out of the replacement caches.
+///
+/// Nor one that has just let a probe at that address go unanswered: until the
+/// liveness pass has struck it out it is named again by every peer that still
+/// holds it.
+pub(super) fn gossip_lead_worth_probing(
+    dht: &ember::dht::engine::EmberDht,
+    reputation: &ember::dht::gossip::GossipReputation,
+    lead: &ember::dht::EmberContact,
+    starved: bool,
+    now: std::time::Instant,
+) -> bool {
+    match dht.contact_for(&lead.node_id) {
+        Some(held) if held.is_verified() => false,
+        _ if starved => true,
+        Some(_) => !reputation.recently_silent(&lead.node_id, lead.addr, now),
+        None => false,
+    }
+}
+
 /// Ping unverified gossip as soon as we hear it, so a PEER_LIST of the
 /// friend's other contacts does not sit idle until the next 60s tick.
 ///
@@ -2796,11 +2880,7 @@ pub(super) async fn probe_ember_gossip_leads(
         {
             continue;
         }
-        if state
-            .ember_dht
-            .contact_for(&contact.node_id)
-            .is_some_and(|c| c.is_verified())
-        {
+        if !gossip_lead_worth_probing(&state.ember_dht, &state.ember_gossip_reputation, contact, starved, now) {
             continue;
         }
         // By address as well as by identity: the address is whatever the
@@ -2961,6 +3041,117 @@ mod tests {
             established,
             HashSet::from([(Ipv4Addr::new(80, 1, 1, 1), 4672)])
         );
+    }
+
+    /// An engine whose farthest bucket and its replacement cache are both full
+    /// of proven peers, and the peers in the cache.
+    fn dht_with_a_full_far_bucket() -> (ember::dht::engine::EmberDht, Vec<ember::dht::EmberContact>) {
+        let k = ember::dht::K_BUCKET_SIZE;
+        let mut dht = ember::dht::engine::EmberDht::new([9; 32], [9; 32], false);
+        let now = chrono::Utc::now().timestamp();
+        let mut parked = Vec::new();
+        for n in 0..2 * k {
+            let mut peer = peer_at(n as u8 + 1, SocketAddr::from(([80, 3, n as u8, 1], 4672)), now);
+            peer.node_id = dht.random_target_in_bucket(127);
+            dht.offer_contact(peer.clone());
+            if n >= k {
+                parked.push(peer);
+            }
+        }
+        assert_eq!((dht.contact_count(), dht.cached_contacts().len()), (k, k));
+        (dht, parked)
+    }
+
+    /// Past a bucket's worth of nodes a lookup names peers the table has no
+    /// room for in nearly every answer. Pinging them again each time bought
+    /// nothing; a lead it did take is still asked at once.
+    #[test]
+    fn a_settled_table_probes_only_the_leads_it_kept() {
+        let (mut dht, parked) = dht_with_a_full_far_bucket();
+        let mut reputation = ember::dht::gossip::GossipReputation::new();
+        let now = std::time::Instant::now();
+
+        let mut unplaced = peer_at(200, SocketAddr::from(([80, 4, 1, 1], 4672)), 0);
+        unplaced.node_id = dht.random_target_in_bucket(127);
+        dht.offer_contact(unplaced.clone());
+        assert!(!gossip_lead_worth_probing(&dht, &reputation, &unplaced, false, now));
+        assert!(
+            gossip_lead_worth_probing(&dht, &reputation, &unplaced, true, now),
+            "a table still joining asks everybody"
+        );
+        for starved in [false, true] {
+            assert!(!gossip_lead_worth_probing(&dht, &reputation, &parked[0], starved, now));
+        }
+
+        // A node for a bucket with room is a new neighbour, and is asked.
+        let mut neighbour = peer_at(201, SocketAddr::from(([80, 4, 2, 1], 4672)), 0);
+        neighbour.node_id = dht.random_target_in_bucket(120);
+        dht.offer_contact(neighbour.clone());
+        assert!(gossip_lead_worth_probing(&dht, &reputation, &neighbour, false, now));
+
+        // Until it has ignored a probe, after which it rests a while.
+        reputation.note_probe(IpAddr::from([80, 5, 1, 1]), neighbour.node_id, neighbour.addr, now);
+        reputation.note_silent(&neighbour.node_id);
+        assert!(!gossip_lead_worth_probing(&dht, &reputation, &neighbour, false, now));
+        assert!(gossip_lead_worth_probing(&dht, &reputation, &neighbour, true, now));
+    }
+
+    /// The bridge has nothing to learn from a peer waiting behind a full
+    /// bucket, any more than from one in it.
+    #[test]
+    fn the_bridge_counts_parked_peers_as_held() {
+        let (dht, parked) = dht_with_a_full_far_bucket();
+        let held = ember_table_verified_addrs(&dht);
+        assert_eq!(held.len(), 2 * ember::dht::K_BUCKET_SIZE);
+        for peer in &parked {
+            let IpAddr::V4(ip) = peer.addr.ip() else {
+                unreachable!("every peer here is IPv4");
+            };
+            assert!(held.contains(&(ip, peer.addr.port())));
+        }
+    }
+
+    /// Four live peers the table had no room for used to take the settled
+    /// budget of four on every pass, being due again the moment they answered.
+    #[test]
+    fn peers_that_answered_do_not_keep_the_bridge_from_untried_ones() {
+        let base = std::time::Instant::now();
+        let at = |ms: u64| base + std::time::Duration::from_millis(ms);
+        let answering: Vec<(Ipv4Addr, u16)> = (1..=4).map(|n| (Ipv4Addr::new(80, 6, n, 1), 4672)).collect();
+        let untried = (Ipv4Addr::new(80, 7, 1, 1), 4672);
+        // The ones that answer are also the freshest.
+        let mut keys = HashMap::from([(untried, ([1u8; 32], at(0)))]);
+        let mut attempted = HashMap::new();
+        for (n, peer) in answering.iter().enumerate() {
+            keys.insert(*peer, ([2u8; 32], at(1 + n as u64)));
+            attempted.insert(*peer, (at(10), 1u32));
+            note_ember_bridge_answered(&mut attempted, *peer, at(11));
+        }
+        note_ember_bridge_answered(&mut attempted, untried, at(11));
+        assert!(!attempted.contains_key(&untried), "only addresses the bridge dialled are tracked");
+
+        let picked = |now, starved| -> Vec<(Ipv4Addr, u16)> {
+            kad_bridge_candidates_at(&keys, &attempted, 4, now, starved)
+                .into_iter()
+                .map(|(ip, port, _)| (ip, port))
+                .collect()
+        };
+        let next_pass = at(11) + EMBER_MAINT_INTERVAL;
+        assert_eq!(picked(next_pass, false), vec![untried]);
+        let rested = at(11) + EMBER_BRIDGE_ANSWERED_REST;
+        assert_eq!(picked(rested, false).first(), Some(&untried), "never tried goes first");
+        assert_eq!(picked(rested, false).len(), 4, "and the others are due again");
+        assert_eq!(picked(next_pass, true).len(), 4, "a starved table retries every tick");
+    }
+
+    /// Publish-target and refresh walks want the nodes nearest their target,
+    /// which a session peer is no nearer than anyone.
+    #[test]
+    fn only_a_thin_table_or_the_self_lookup_asks_session_peers_for_nodes() {
+        let k = ember::dht::K_BUCKET_SIZE;
+        assert!(background_walk_asks_session_peers(k - 1, false));
+        assert!(!background_walk_asks_session_peers(k, false));
+        assert!(background_walk_asks_session_peers(10 * k, true));
     }
 
     /// The frame's own source is what reputation is charged to whenever the

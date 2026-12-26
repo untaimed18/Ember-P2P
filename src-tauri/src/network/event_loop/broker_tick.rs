@@ -301,7 +301,7 @@ pub(in crate::network) async fn on_broker_tick(
                         // an unrelated peer's row that happens to share the
                         // same advertised port (see `PerFileSourceList::
                         // resolve_idx`).
-                        pfs.set_low_to_low(source_ip, source_port, None);
+                        pfs.set_relay_failed(source_ip, source_port);
                     }
                 }
                 ember::broker::BrokerEvent::RelayFailed { ref attempt_key, ref reason, relay_at_fault, refused_us, relay_busy } => {

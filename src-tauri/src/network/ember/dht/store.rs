@@ -23,8 +23,8 @@ use super::{scale, EmberNodeId};
 /// [`MAX_STORE_BYTES`] is deliberately left where it is, so this raises capacity
 /// per *key* without raising what the process may resident-hold. The two degrade
 /// differently: the byte budget sheds the records this node is least responsible
-/// for rather than refusing the newcomer, so it degrades by distance, while a key
-/// at this count refuses every further record, which is by arrival order.
+/// for, so it degrades by distance, while a key at this count refuses every
+/// further record, which is by arrival order.
 const MAX_RECORDS_PER_KEY: usize = 1000;
 /// Maximum records one publisher may hold under a single key.
 ///
@@ -85,10 +85,21 @@ const MAX_KEYS: usize = 50_000;
 /// 1000 records is far more than a desktop application should ever hold, and
 /// an attacker choosing keys can steer records at us deliberately. This is
 /// the limit that actually protects memory; when it is reached the least
-/// valuable records (furthest from our ID, then nearest expiry) are dropped
-/// rather than refusing the newcomer, so a full store still tracks the keys
-/// we are most responsible for.
+/// valuable records (furthest from our ID, then nearest expiry) are dropped,
+/// so a full store still tracks the keys we are most responsible for. New keys
+/// past where that trim reached are then refused rather than taken and dropped
+/// again by the next one (see [`TrimMark`]).
 const MAX_STORE_BYTES: usize = 48 * 1024 * 1024;
+
+/// Part of the byte budget, one in this many, that records only a key's owner
+/// can make ([`key_binding`] 0) may keep when the store trims by distance.
+///
+/// A room's governance or a feed's head is not one of many like it: when its
+/// owner is away, the copies storers hold are all there is, and nobody else can
+/// sign another. Bounded because anyone can mint a room or a feed and choose
+/// where its records fall: past this share they go by distance like the rest,
+/// so filling it costs honest keyword records no more than an eighth.
+const OWNER_MADE_SHARE: usize = 8;
 
 /// Distinct keys one publisher may hold before admission and eviction treat it
 /// as crowding everyone else out.
@@ -102,10 +113,13 @@ const MAX_STORE_BYTES: usize = 48 * 1024 * 1024;
 /// refuses honest keys outright and the byte budget evicts honest records in
 /// the flooder's favour.
 ///
-/// An eighth of the map, which no honest remote publisher approaches. A record
+/// An eighth of the map, which few honest remote publishers approach. A record
 /// only lands here when we are among the k closest to its key, so one peer
 /// holding 6,250 of our 50,000 keys means either a library the rest of the
 /// network is far better placed to hold or a publisher steering keys at us.
+/// A library of some ninety files per node of the overlay does reach the byte
+/// share below, which is why a trim stops taking a publisher's keys first once
+/// it is back under its share.
 ///
 /// This can only ever *withhold* space, never move it — the same discipline
 /// [`MAX_RECORDS_PER_PUBLISHER_PER_KEY`] records above, for the same reason.
@@ -470,7 +484,13 @@ fn resident_gives_way(resident: &DhtRecord, data: &[u8], created_at: i64, signat
 pub struct StoreRejectStats {
     pub signature: u64,
     pub timestamp: u64,
+    /// Of `timestamp`, the copies refused because the key already holds a
+    /// newer one from the same publisher, which says nothing about anyone's
+    /// clock: a storer that missed a republish replicates what it has.
+    pub older_copy: u64,
     pub key_cap: u64,
+    /// New keys refused past where a full store last trimmed to.
+    pub no_room: u64,
     pub source_ip_cap: u64,
     pub publisher_cap: u64,
     pub per_key_cap: u64,
@@ -820,6 +840,41 @@ impl PublisherIndex {
     }
 }
 
+/// Where the last trim by distance reached, and so where the next would start.
+///
+/// A trim used to leave no trace: the keys it gave up were offered back by the
+/// nodes still holding them, taken, checked, acked and given up again by the
+/// next trim, for as long as the store stayed full. Now a key we do not hold is
+/// refused while it lies at or past `boundary`, and the storers nearer to it
+/// keep it (see [`DhtStore::refuse_for_room`]).
+///
+/// It counts only while the store holds at least what a trim leaves. Below that
+/// there is room, and any key we are responsible for may have it, so a refusal
+/// never leaves the store emptier than the trim it saves would. The boundary
+/// itself says nothing about room: anyone can file records next to our public
+/// ID until it lies next to us too, and it would still be there once they had
+/// lapsed. Each trim sets it anew, and a restart starts without one.
+#[derive(Debug, Clone, Copy)]
+struct TrimMark {
+    /// XOR distance from our ID of the nearest key the trim took records from.
+    boundary: [u8; 16],
+    /// Whether owner-made records had filled the share kept for them
+    /// ([`OWNER_MADE_SHARE`]), so that one more past the boundary would only
+    /// be trimmed.
+    owner_share_full: bool,
+}
+
+/// One key as a trim ranks it.
+struct TrimCandidate {
+    key: [u8; 16],
+    /// XOR distance from our ID.
+    distance: [u8; 16],
+    /// Held only by publishers past their share.
+    crowding: bool,
+    /// What its records only its owner can make cost ([`key_binding`] 0).
+    owner_made: usize,
+}
+
 /// Local DHT key-value store for Ember DHT.
 ///
 /// Stores signed records indexed by 16-byte keys (BLAKE3 hashes of keywords,
@@ -862,9 +917,9 @@ pub struct DhtStore {
     /// Checked after the creation-date window, so a body that is both forged
     /// and out of date is counted under `timestamp_rejections` instead.
     signature_rejections: u64,
-    /// Creation timestamp too far in the future, or already past TTL. Includes
-    /// bodies whose signature was never checked because this refused them
-    /// first, here or in the inbound path's
+    /// Creation timestamp too far in the future, already past TTL, or older
+    /// than the copy held. Includes bodies whose signature was never checked
+    /// because this refused them first, here or in the inbound path's
     /// [`DhtStore::created_at_admissible`] pre-check.
     timestamp_rejections: u64,
     /// Per-IP source-record cap (`max_sources_per_ip`).
@@ -893,6 +948,12 @@ pub struct DhtStore {
     /// scan; under-estimating would refuse a key we should have taken, so the
     /// direction matters.
     furthest_key_distance: Option<[u8; 16]>,
+    /// Where the last trim by distance reached. See [`TrimMark`].
+    trim_mark: Option<TrimMark>,
+    /// New keys refused past that mark.
+    no_room_rejections: u64,
+    /// Of `timestamp_rejections`, copies older than the one held.
+    older_copy_rejections: u64,
     /// Ed25519 checks `store_record` has made, so a test can see a caller's
     /// proof spare one.
     #[cfg(test)]
@@ -936,6 +997,9 @@ impl DhtStore {
             per_key_cap_rejections: 0,
             unparseable_rejections: 0,
             furthest_key_distance: None,
+            trim_mark: None,
+            no_room_rejections: 0,
+            older_copy_rejections: 0,
             #[cfg(test)]
             signature_checks: 0,
             #[cfg(test)]
@@ -1020,7 +1084,9 @@ impl DhtStore {
         StoreRejectStats {
             signature: self.signature_rejections,
             timestamp: self.timestamp_rejections,
+            older_copy: self.older_copy_rejections,
             key_cap: self.key_cap_rejections,
+            no_room: self.no_room_rejections,
             source_ip_cap: self.source_ip_cap_rejections,
             publisher_cap: self.publisher_cap_rejections,
             per_key_cap: self.per_key_cap_rejections,
@@ -1079,7 +1145,7 @@ impl DhtStore {
     /// tens of thousands of records (Ed25519 verification dominates in a
     /// debug build).
     #[cfg(test)]
-    fn set_byte_budget_for_test(&mut self, budget: usize) {
+    pub(super) fn set_byte_budget_for_test(&mut self, budget: usize) {
         self.byte_budget = budget;
     }
 
@@ -1286,7 +1352,7 @@ impl DhtStore {
         // Ranking the whole store is O(n log n), and trimming to the line
         // would re-run it on every subsequent insert; with headroom it runs
         // once per ~10% of capacity instead.
-        let target = self.byte_budget - self.byte_budget / 10;
+        let target = self.trim_target();
         let local = self.local_id;
 
         // Rank keys, not individual records: every record under a key shares
@@ -1295,7 +1361,7 @@ impl DhtStore {
         // key.
         let index = &self.publisher_index;
         let crowded = index.anyone_over_share();
-        let mut ranked: Vec<([u8; 16], bool, [u8; 16])> = self
+        let mut ranked: Vec<TrimCandidate> = self
             .entries
             .iter()
             .filter(|(key, _)| *key != spare)
@@ -1312,44 +1378,78 @@ impl DhtStore {
                 let crowding = crowded
                     && !records.is_empty()
                     && records.iter().all(|r| index.over_share(&r.publisher_key));
-                (*key, crowding, distance)
+                // Nothing a publisher past its share made is kept apart, or
+                // minting rooms would be a way round the share.
+                let owner_made: usize = records
+                    .iter()
+                    .filter(|r| key_binding(&r.data) == 0 && !(crowded && index.over_share(&r.publisher_key)))
+                    .map(resident_cost)
+                    .sum();
+                TrimCandidate { key: *key, distance, crowding, owner_made }
             })
             .collect();
         // Crowding first, then furthest from us: those are the keys other nodes
         // are best placed to serve.
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        ranked.sort_by(|a, b| b.crowding.cmp(&a.crowding).then_with(|| b.distance.cmp(&a.distance)));
+
+        // The owner-made records kept through this trim: the nearest, up to
+        // their share.
+        let mut owner_room = self.byte_budget / OWNER_MADE_SHARE;
+        let mut owner_share_full = false;
+        let mut kept: HashSet<[u8; 16]> = HashSet::new();
+        for candidate in ranked.iter().rev().filter(|c| c.owner_made > 0) {
+            if candidate.owner_made > owner_room {
+                owner_share_full = true;
+                break;
+            }
+            owner_room -= candidate.owner_made;
+            kept.insert(candidate.key);
+        }
 
         let mut dropped = 0usize;
-        'keys: for (key, _, _) in ranked {
-            let Some(records) = self.entries.get_mut(&key) else {
-                continue;
-            };
-            while self.bytes > target {
-                // Within a key, give up whatever expires soonest — it is
-                // worth the least to the network.
-                let Some(soonest) = records
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, r)| r.expires_at_unix)
-                    .map(|(i, _)| i)
-                else {
-                    break;
-                };
-                let victim = records.remove(soonest);
-                self.bytes = self.bytes.saturating_sub(resident_cost(&victim));
-                let last = !records
-                    .iter()
-                    .any(|r| r.publisher_key == victim.publisher_key);
-                self.publisher_index
-                    .discharge(&victim.publisher_key, share_cost(&victim), last, is_feed_head(&victim.data));
-                dropped += 1;
+        let mut by_distance = ranked.split_off(ranked.partition_point(|c| c.crowding));
+        for candidate in ranked {
+            // Asked again for each key, since every one given up may be what
+            // brings its publisher back under its share. Settled once for the
+            // whole trim, a library a little past an eighth of the store lost
+            // most of what it had here in one go. What is left of it takes its
+            // turn by distance with everyone else's.
+            let index = &self.publisher_index;
+            let still_crowding = self
+                .entries
+                .get(&candidate.key)
+                .is_some_and(|records| records.iter().all(|r| index.over_share(&r.publisher_key)));
+            if self.bytes > target && still_crowding {
+                dropped += self.shed_key(&candidate.key, target, false);
+            } else {
+                by_distance.push(candidate);
             }
-            if records.is_empty() {
-                self.entries.remove(&key);
-            }
+        }
+        by_distance.sort_by_key(|c| std::cmp::Reverse(c.distance));
+
+        let mut boundary = None;
+        for candidate in &by_distance {
             if self.bytes <= target {
-                break 'keys;
+                break;
             }
+            let shed = self.shed_key(&candidate.key, target, kept.contains(&candidate.key));
+            if shed > 0 {
+                dropped += shed;
+                boundary = Some(candidate.distance);
+            }
+        }
+        // The ceiling is what protects memory, so it comes before what was kept
+        // apart. Only a store a record or two deep gets here: what is kept is an
+        // eighth of the budget at most.
+        for candidate in &by_distance {
+            if self.bytes <= self.byte_budget {
+                break;
+            }
+            dropped += self.shed_key(&candidate.key, self.byte_budget, false);
+        }
+
+        if let (Some(boundary), Some(_)) = (boundary, local) {
+            self.trim_mark = Some(TrimMark { boundary, owner_share_full });
         }
         if dropped > 0 {
             self.furthest_key_distance = None;
@@ -1358,6 +1458,73 @@ impl DhtStore {
                 self.bytes
             );
         }
+    }
+
+    /// What a trim brings the store down to, a tenth under its budget.
+    fn trim_target(&self) -> usize {
+        self.byte_budget - self.byte_budget / 10
+    }
+
+    /// Give up records under `key`, those expiring soonest first as they are
+    /// worth the least to the network, until the store is down to `target` or
+    /// none is left to take; `keep_owner_made` leaves the ones only the key's
+    /// owner can make. Returns how many went.
+    fn shed_key(&mut self, key: &[u8; 16], target: usize, keep_owner_made: bool) -> usize {
+        let Some(records) = self.entries.get_mut(key) else {
+            return 0;
+        };
+        let mut dropped = 0usize;
+        while self.bytes > target {
+            let Some(soonest) = records
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !(keep_owner_made && key_binding(&r.data) == 0))
+                .min_by_key(|(_, r)| r.expires_at_unix)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let victim = records.remove(soonest);
+            self.bytes = self.bytes.saturating_sub(resident_cost(&victim));
+            let last = !records.iter().any(|r| r.publisher_key == victim.publisher_key);
+            self.publisher_index
+                .discharge(&victim.publisher_key, share_cost(&victim), last, is_feed_head(&victim.data));
+            dropped += 1;
+        }
+        if records.is_empty() {
+            self.entries.remove(key);
+        }
+        dropped
+    }
+
+    /// Whether the store is full and `key` is one we do not hold, at or past
+    /// where the last trim reached, so that a record under it would be the next
+    /// to be given up. See [`TrimMark`].
+    ///
+    /// Asked of a copy a peer offers, which names no more than its key. The
+    /// caller also asks whether the key is ours to hold all the same
+    /// (`EmberDht::has_no_room_for`): how near other nodes are to us and to the
+    /// key is not something the store knows.
+    pub fn past_trim(&self, key: &[u8; 16]) -> bool {
+        let (Some(mark), Some(local)) = (self.trim_mark, self.local_id) else {
+            return false;
+        };
+        self.bytes >= self.trim_target()
+            && xor_distance(&local.0, key) >= mark.boundary
+            && !self.entries.contains_key(key)
+    }
+
+    /// Whether to refuse a record with body `data` under `key` for want of room
+    /// (see [`Self::past_trim`]), counting it if so. A record under a key we
+    /// hold is always let through: refreshing what we hold takes no room. So is
+    /// one only the key's owner can make, while those have room of their own.
+    pub fn refuse_for_room(&mut self, key: &[u8; 16], data: &[u8]) -> bool {
+        let owner_share_full = self.trim_mark.is_some_and(|mark| mark.owner_share_full);
+        if !self.past_trim(key) || (key_binding(data) == 0 && !owner_share_full) {
+            return false;
+        }
+        self.no_room_rejections = self.no_room_rejections.saturating_add(1);
+        true
     }
 
     /// Store a record under a key. Returns true if stored, false if rejected.
@@ -1613,6 +1780,7 @@ impl DhtStore {
             // this key does not hold.
             if !resident_gives_way(&records[pos], &record.data, created_at, &signature) {
                 self.timestamp_rejections = self.timestamp_rejections.saturating_add(1);
+                self.older_copy_rejections = self.older_copy_rejections.saturating_add(1);
                 debug!(
                     "Key {} already holds a newer record from this publisher, refusing the older copy",
                     hex::encode(key)
@@ -3176,7 +3344,7 @@ mod tests {
 
         let (hog, _) = keypair();
         let mut hog_keys = Vec::new();
-        for i in 0..4u8 {
+        for i in 0..6u8 {
             let mut key = [0u8; 16];
             key[15] = i;
             hog_keys.push(key);
@@ -3184,7 +3352,7 @@ mod tests {
             assert!(store.store(key, body, sig));
         }
         let mut honest_keys = Vec::new();
-        for i in 4..8u8 {
+        for i in 6..8u8 {
             let mut key = [0x40u8; 16];
             key[15] = i;
             honest_keys.push(key);
@@ -3206,10 +3374,205 @@ mod tests {
             );
         }
         assert!(
-            hog_keys.iter().filter(|k| !store.get_live(k).is_empty()).count() < 4,
+            hog_keys.iter().filter(|k| !store.get_live(k).is_empty()).count() < 6,
             "the crowding publisher is what the budget should have come out of"
         );
         assert!(store.byte_len() <= store.byte_budget);
+        store.assert_publisher_index_consistent();
+    }
+
+    /// A key at XOR distance `first`, `second`, 0… from an all-zero local ID.
+    fn key_at(first: u8, second: u8) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[0] = first;
+        key[1] = second;
+        key
+    }
+
+    /// Store one keyword record of a fixed size under `key`, from a publisher
+    /// of its own.
+    fn store_sized(store: &mut DhtStore, key: [u8; 16]) {
+        let (sk, _) = keypair();
+        let (body, sig) = signed_body_sized(key, 1024, &sk);
+        assert!(store.store(key, body, sig));
+    }
+
+    /// A store at local ID zero with room for `records` of [`store_sized`].
+    fn store_with_room_for(records: usize) -> DhtStore {
+        let mut probe = DhtStore::new();
+        store_sized(&mut probe, key_at(0x55, 0));
+        let mut store = DhtStore::new();
+        store.set_local_id(EmberNodeId([0u8; 16]));
+        store.set_byte_budget_for_test(probe.byte_len() * records);
+        store
+    }
+
+    /// A publisher a little past its share gives up what brings it back under,
+    /// not everything the trim needs: the rest comes from the furthest keys,
+    /// whoever holds them.
+    #[test]
+    fn a_trim_stops_taking_a_crowding_publishers_keys_once_it_is_under_its_share() {
+        let mut store = store_with_room_for(10);
+        store.set_publisher_shares_for_test(4, usize::MAX);
+        let (library, _) = keypair();
+        let library_keys: Vec<[u8; 16]> = (0..4).map(|i| key_at(0x01, i)).collect();
+        for key in &library_keys {
+            let (body, sig) = signed_body_sized(*key, 1024, &library);
+            assert!(store.store(*key, body, sig));
+        }
+        for i in 0..6 {
+            store_sized(&mut store, key_at(0x40, i));
+        }
+
+        // An eleventh, so two have to go.
+        store_sized(&mut store, key_at(0x20, 0));
+        assert_eq!(
+            library_keys.iter().filter(|k| !store.get_live(k).is_empty()).count(),
+            3,
+            "one of them brings it under four keys"
+        );
+        assert!(store.get_live(&key_at(0x40, 5)).is_empty(), "and the furthest key goes next");
+        assert_eq!(store.total_records(), 9);
+        store.assert_publisher_index_consistent();
+    }
+
+    /// A trim is remembered: what lies past where it reached is refused rather
+    /// than taken and given up again. Keys nearer than that, and any the store
+    /// holds, are let through.
+    #[test]
+    fn a_trimmed_store_refuses_new_keys_past_where_it_trimmed() {
+        let mut store = store_with_room_for(10);
+        for i in 0..10 {
+            store_sized(&mut store, key_at(0x10 + i, 0));
+        }
+        let keyword = [RECORD_TYPE_KEYWORD];
+        assert!(!store.refuse_for_room(&key_at(0xFF, 0), &keyword), "nothing trimmed yet");
+
+        store_sized(&mut store, key_at(0x01, 0));
+        assert_eq!(store.total_records(), 9, "the two furthest went");
+        assert!(store.refuse_for_room(&key_at(0x18, 0), &keyword), "the nearest of those two");
+        assert!(store.refuse_for_room(&key_at(0xFF, 0), &keyword));
+        assert_eq!(store.reject_stats().no_room, 2);
+        assert!(!store.refuse_for_room(&key_at(0x17, 0), &keyword), "held");
+        assert!(!store.refuse_for_room(&key_at(0x17, 1), &keyword), "nearer than the trim reached");
+        assert_eq!(store.reject_stats().no_room, 2);
+
+        // What we hold may be refreshed wherever it lies.
+        let (sk, _) = keypair();
+        store.trim_mark = store.trim_mark.map(|mark| TrimMark { boundary: [0; 16], ..mark });
+        assert!(!store.refuse_for_room(&key_at(0x17, 0), &keyword));
+        let (body, sig) = signed_body_sized(key_at(0x17, 0), 1024, &sk);
+        assert!(store.store(key_at(0x17, 0), body, sig));
+    }
+
+    /// The boundary holds only while the store is as full as a trim leaves it:
+    /// what lapses makes room for that much again, however far off its key.
+    #[test]
+    fn a_trimmed_store_takes_far_keys_again_as_far_as_it_has_room() {
+        let mut store = store_with_room_for(10);
+        for i in 0..10 {
+            store_sized(&mut store, key_at(0x10 + i, 0));
+        }
+        store_sized(&mut store, key_at(0x01, 0));
+        let far = |n: u8| key_at(0xF0, n);
+        assert!(store.past_trim(&far(0)));
+
+        for i in 0..2 {
+            store.lapse_for_test(&key_at(0x10 + i, 0), 0);
+        }
+        store.expire();
+        for n in 0..2 {
+            assert!(!store.past_trim(&far(n)), "room for two");
+            store_sized(&mut store, far(n));
+        }
+        assert!(store.past_trim(&far(2)), "and no more, or the next trim would only drop it");
+        assert_eq!(store.total_records(), 9);
+    }
+
+    /// Records filed next to our ID push everyone else's out and the boundary
+    /// in with them. That is no reason to turn others away once there is room
+    /// again: a boundary worked out from its own last place stayed next to us
+    /// until a restart.
+    #[test]
+    fn records_filed_next_to_us_do_not_keep_the_store_shut() {
+        let mut store = store_with_room_for(10);
+        for i in 0..10 {
+            store_sized(&mut store, key_at(0x10 + i, 0));
+        }
+        let beside_us = |n: u8| {
+            let mut key = [0u8; 16];
+            key[15] = n;
+            key
+        };
+        for n in 1..=11 {
+            store_sized(&mut store, beside_us(n));
+        }
+        assert_eq!(store.total_records(), 9);
+        assert!((0..10).all(|i| store.get_live(&key_at(0x10 + i, 0)).is_empty()), "nobody else's is left");
+        let honest = key_at(0x10, 0);
+        assert!(store.past_trim(&honest), "full, and further than all it holds");
+
+        store.lapse_for_test(&beside_us(1), 0);
+        store.expire();
+        assert!(!store.past_trim(&honest), "the first to lapse makes room for it");
+        assert!(!store.past_trim(&[0xFF; 16]));
+    }
+
+    /// The records only a key's owner can make stay when the store trims by
+    /// distance, and are taken past the boundary while they have room of their
+    /// own.
+    #[test]
+    fn a_trim_keeps_owner_made_records_over_nearer_keyword_records() {
+        let mut store = store_with_room_for(10);
+        let far = key_at(0xF0, 0);
+        let (owner, _) = keypair();
+        let (body, sig) = signed_body(far, &[RECORD_TYPE_FEED, 1], &owner);
+        assert!(store.store(far, body, sig));
+        // Filed beside it by someone else, and worth no more than elsewhere.
+        store_sized(&mut store, far);
+        for i in 0..9 {
+            store_sized(&mut store, key_at(0x10 + i, 0));
+        }
+
+        let held = store.get_live(&far);
+        assert_eq!(held.len(), 1, "the furthest key of all keeps what its owner made");
+        assert_eq!(key_binding(&held[0].data), 0);
+        assert!(store.get_live(&key_at(0x17, 0)).is_empty(), "and a nearer keyword record went");
+        assert!(store.byte_len() <= store.byte_budget);
+        store.assert_publisher_index_consistent();
+
+        store_sized(&mut store, key_at(0x02, 0));
+        let beyond = key_at(0xF1, 0);
+        assert!(store.refuse_for_room(&beyond, &[RECORD_TYPE_KEYWORD]));
+        assert!(!store.refuse_for_room(&beyond, &[RECORD_TYPE_FEED]));
+    }
+
+    /// Anyone can mint a room or a feed, so what is kept for their records is a
+    /// share of the store. Past it they go by distance like anything else.
+    #[test]
+    fn owner_made_records_past_their_share_are_trimmed_by_distance() {
+        let feed_at = |store: &mut DhtStore, key: [u8; 16]| {
+            let (sk, _) = keypair();
+            let (body, sig) = signed_body(key, &[RECORD_TYPE_FEED, 1], &sk);
+            assert!(store.store(key, body, sig));
+        };
+        let mut store = DhtStore::new();
+        store.set_local_id(EmberNodeId([0u8; 16]));
+        let unit = record_cost(super::super::messages::MIN_STORE_RECORD_BYTES);
+        store.set_byte_budget_for_test(unit * 20);
+        for i in 0..20 {
+            feed_at(&mut store, key_at(0x10 + i, 0));
+        }
+        feed_at(&mut store, key_at(0x01, 0));
+
+        assert_eq!(store.total_records(), 18, "down to nine tenths, all of it owner-made");
+        for i in 17..20 {
+            assert!(store.get_live(&key_at(0x10 + i, 0)).is_empty(), "the furthest went");
+        }
+        assert!(
+            store.refuse_for_room(&key_at(0xF0, 0), &[RECORD_TYPE_FEED]),
+            "with their share full, one more past the boundary would only be trimmed"
+        );
         store.assert_publisher_index_consistent();
     }
 
@@ -4352,6 +4715,11 @@ mod tests {
         assert!(store.store(key, newer_data, newer_sig));
         // Replaying the older copy must not take effect, nor be ACKed as held.
         assert!(!store.store(key, old.data.clone(), old.signature));
+        let refused = store.reject_stats();
+        assert_eq!((refused.timestamp, refused.older_copy), (1, 1), "told apart from a bad date");
+        assert!(!store.created_at_admissible(&key, &old.data, 0));
+        let refused = store.reject_stats();
+        assert_eq!((refused.timestamp, refused.older_copy), (2, 1), "which is not counted with it");
 
         let held = store.get(&key).expect("record present");
         assert_eq!(held.len(), 1);

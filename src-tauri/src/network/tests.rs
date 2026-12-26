@@ -2240,6 +2240,7 @@ fn only_acked_records_advance_the_republish_schedule() {
             node_id: node,
             records: vec![a],
             deadline: std::time::Instant::now() + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2261,6 +2262,7 @@ fn only_acked_records_advance_the_republish_schedule() {
             node_id: node,
             records: vec![a],
             deadline: std::time::Instant::now() + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2299,6 +2301,7 @@ fn a_batch_every_storer_refuses_releases_the_file_for_another_round() {
             node_id: node,
             records: vec![reference],
             deadline: now + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2351,6 +2354,7 @@ fn a_refusal_does_not_clear_unplaced_while_another_replica_is_in_flight() {
             node_id: a,
             records: vec![reference],
             deadline: now + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2360,6 +2364,7 @@ fn a_refusal_does_not_clear_unplaced_while_another_replica_is_in_flight() {
             node_id: b,
             records: vec![reference],
             deadline: now + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2412,6 +2417,7 @@ fn a_partial_batch_ack_confirms_only_the_accepted_records() {
             node_id: node,
             records: refs.clone(),
             deadline: std::time::Instant::now() + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2477,6 +2483,7 @@ fn unacked_batches_expire() {
             node_id: ember::dht::EmberNodeId([1u8; 16]),
             records: vec![record_ref(0, 0)],
             deadline: std::time::Instant::now() - EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2505,6 +2512,7 @@ fn a_queued_batch_uses_the_handshake_extended_deadline() {
             node_id: ember::dht::EmberNodeId([1u8; 16]),
             records: vec![record_ref(0, 0)],
             deadline: queued,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -2974,6 +2982,111 @@ fn the_lookup_gate_reads_the_wait_rule_without_starting_it() {
         EmberLookupGate::Ready,
         "a wait past its limit holds nothing back"
     );
+}
+
+/// A wait that has ended keeps its key from waiting again but takes no place
+/// from a key that has yet to: a few hours of republishing used to fill the cap
+/// with them, after which nothing waited for a lookup at all.
+#[test]
+fn ended_waits_take_no_place_from_new_ones() {
+    use std::collections::VecDeque;
+    let now = 1_700_000_000i64;
+    let cache: HashMap<[u8; 16], (Vec<ember::dht::EmberContact>, i64)> = HashMap::new();
+    let queue = VecDeque::new();
+    let numbered = |i: usize| {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        key
+    };
+    let fresh = [0x7F; 16];
+    let gate = |waits: &HashMap<[u8; 16], (i64, bool)>| {
+        ember_publish_lookup_gate_in(false, &cache, waits, &queue, false, fresh, now)
+    };
+
+    let ended = |i: usize| (numbered(i), (now - 60, true));
+    let lapsed = |i: usize| (numbered(i), (now - EMBER_PUBLISH_LOOKUP_WAIT_SECS, false));
+    let half = EMBER_PUBLISH_TARGET_WAITS_MAX / 2;
+    let mut waits: HashMap<[u8; 16], (i64, bool)> =
+        (0..half).map(ended).chain((half..EMBER_PUBLISH_TARGET_WAITS_MAX).map(lapsed)).collect();
+    assert_eq!(waits.len(), EMBER_PUBLISH_TARGET_WAITS_MAX);
+    assert_eq!(gate(&waits), EmberLookupGate::WouldWait);
+
+    for wait in waits.values_mut() {
+        *wait = (now - 60, false);
+    }
+    assert_eq!(gate(&waits), EmberLookupGate::Ready, "open ones do count");
+}
+
+/// The source keys of a library of four thousand files keep their sets for the
+/// next round however many keywords are looked up meanwhile, and keywords keep
+/// a floor of their own, or a file would never have all of its sets at once.
+#[test]
+fn source_target_sets_outlast_keyword_ones() {
+    let now = 1_700_000_000i64;
+    let numbered = |kind: u8, i: usize| {
+        let mut key = [kind; 16];
+        key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        key
+    };
+    let sources: HashSet<[u8; 16]> = (0..4000).map(|i| numbered(1, i)).collect();
+    let keep = |cache: &mut HashMap<_, _>, key, at| {
+        keep_publish_targets_in(cache, key, vec![coverage_contact([1; 16])], at, || sources.clone());
+    };
+    let mut cache = HashMap::new();
+    for i in 0..4000 {
+        keep(&mut cache, numbered(1, i), now);
+    }
+    for i in 0..2000 {
+        keep(&mut cache, numbered(2, i), now + 1 + i as i64 / 60);
+    }
+    assert_eq!(cache.len(), EMBER_PUBLISH_TARGETS_MAX);
+    assert!(sources.iter().all(|key| cache.contains_key(key)), "wanted again in two hours");
+    assert!(cache.contains_key(&numbered(2, 1999)), "the newest is kept");
+    assert!(!cache.contains_key(&numbered(2, 0)), "and the oldest keyword's went");
+
+    // A library larger than the room: the keywords come down to their floor and
+    // no further.
+    let all: HashSet<[u8; 16]> = (0..4700).map(|i| numbered(1, i)).collect();
+    for i in 4000..4700 {
+        keep_publish_targets_in(&mut cache, numbered(1, i), vec![coverage_contact([1; 16])], now + 100, || all.clone());
+    }
+    assert_eq!(cache.len(), EMBER_PUBLISH_TARGETS_MAX);
+    assert_eq!(cache.keys().filter(|key| !all.contains(*key)).count(), EMBER_OTHER_TARGETS_MIN);
+
+    // Aged-out sets go before any that could still be used.
+    let later = now + 100 + EMBER_PUBLISH_TARGETS_TTL_SECS - 1;
+    keep_publish_targets_in(&mut cache, numbered(3, 0), vec![coverage_contact([1; 16])], later, HashSet::new);
+    assert!(cache.values().all(|(_, at)| later - at < EMBER_PUBLISH_TARGETS_TTL_SECS));
+}
+
+/// A node leaves the sets its lookups found it for once it is known to have
+/// stopped answering after them, unless it has been heard from since; and a set
+/// left short is let go, so its key asks again.
+#[test]
+fn target_sets_lose_the_nodes_known_to_have_left() {
+    let learned = 1_700_000_000i64;
+    let id = |n: u8| ember::dht::EmberNodeId([n; 16]);
+    let set = |ids: std::ops::RangeInclusive<u8>| ids.map(|n| coverage_contact([n; 16])).collect::<Vec<_>>();
+    let (full, short, untouched) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+    let k = K_EMBER_REPLICAS as u8;
+    let mut cache = HashMap::from([
+        (full, (set(1..=k), learned)),
+        (short, (set(1..=15), learned)),
+        // Found the same node, later than it was last known silent.
+        (untouched, (set(1..=3), learned + 600)),
+    ]);
+    let gone = HashMap::from([(id(1), learned + 60), (id(2), learned + 60)]);
+    drop_gone_publish_targets(
+        &mut cache,
+        |node| gone.get(node).copied(),
+        |node| (*node == id(2)).then_some(learned + 90),
+    );
+    let left: Vec<ember::dht::EmberNodeId> = cache[&full].0.iter().map(|c| c.node_id).collect();
+    assert_eq!(left.len(), K_EMBER_REPLICAS - 1);
+    assert!(!left.contains(&id(1)));
+    assert!(left.contains(&id(2)), "the table has heard from it since");
+    assert!(!cache.contains_key(&short), "fourteen of twenty: asked again");
+    assert_eq!(cache[&untouched].0.len(), 3, "a small set that lost nobody is left alone");
 }
 
 fn coverage_contact(id: [u8; 16]) -> ember::dht::EmberContact {
@@ -3481,6 +3594,7 @@ fn releasing_a_record_another_replica_still_carries_leaves_the_round_open() {
             node_id: ember::dht::EmberNodeId([7; 16]),
             records: vec![carried],
             deadline: now + EMBER_BATCH_ACK_TIMEOUT,
+            silence_from: None,
             voided: 0,
         },
     );
@@ -3563,8 +3677,8 @@ fn only_our_own_publishes_may_fill_the_target_lookup_queue() {
 }
 
 /// A room's governance, listing and owned-rooms keys earn a target lookup;
-/// presence keys, which change before one lands, and key-epoch keys, one per
-/// member, do not.
+/// presence keys, which change every quarter of an hour, and key-epoch keys, one
+/// per member, have lookups of their own instead.
 #[test]
 fn only_channel_keys_that_republish_queue_a_target_lookup() {
     use ember::dht::publish::SignedRecord;
@@ -3763,6 +3877,42 @@ fn key_record_holds_lapse_and_take_their_queued_keys_with_them() {
     assert!(holds.contains_key(&young.keyword_hash));
     assert_eq!(queue, [young.keyword_hash]);
     assert!(ready.is_empty());
+}
+
+/// Presence is held for a lookup beside key epochs but not at their cost, nor
+/// they at its: each kind has its own lookups a cycle and keeps its order, and
+/// presence is let go once the next announce is due.
+#[test]
+fn held_presence_and_key_epochs_do_not_hold_each_other_back() {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let presence = |epoch: i64| {
+        ember::dht::publish::SignedRecord::channel_presence(
+            "nick", [0x11; 16], sk.verifying_key().to_bytes(), &[0x33; 32], false, epoch, &[0x44; 32], &sk,
+        )
+    };
+    let now = 1_700_000_000i64;
+    let mut holds = HashMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    let epochs = [key_epoch_record(7, 1, 3), key_epoch_record(7, 2, 3)];
+    let rooms = [presence(1), presence(2)];
+    for record in [&epochs[0], &epochs[1], &rooms[0], &rooms[1]] {
+        assert!(hold_key_record_in(&mut holds, &mut queue, record.clone(), false, now));
+    }
+    assert!(holds[&rooms[0].keyword_hash].is_presence());
+    assert!(!holds[&epochs[0].keyword_hash].is_presence());
+
+    let mut some = queue.clone();
+    assert_eq!(take_next_key_record_in(&mut some, &holds, 1, 0), Some(rooms[0].keyword_hash), "past the epochs");
+    assert_eq!(take_next_key_record_in(&mut some, &holds, 0, 1), Some(epochs[0].keyword_hash));
+    assert_eq!(some, [epochs[1].keyword_hash, rooms[1].keyword_hash], "the rest in their order");
+    assert_eq!(take_next_key_record_in(&mut some, &holds, 0, 0), None);
+    let mut orphan = std::collections::VecDeque::from([[0xEE; 16]]);
+    assert_eq!(take_next_key_record_in(&mut orphan, &holds, 0, 0), Some([0xEE; 16]), "nothing held: dropped");
+
+    let mut ready = std::collections::VecDeque::new();
+    prune_key_record_holds_in(&mut holds, &mut queue, &mut ready, now + PRESENCE_HOLD_SECS);
+    assert_eq!(queue, [epochs[0].keyword_hash, epochs[1].keyword_hash]);
+    assert_eq!(holds.len(), 2);
 }
 
 /// Enough lookups a cycle to reach every held key within half its hold, and
