@@ -52,6 +52,12 @@ const MAX_SPEED_SAMPLES: usize = 500;
 const ACTIVE_DEGRADED_SECS: i64 = 20;
 const ACTIVE_STALLED_SECS: i64 = 60;
 const SEARCHING_DEGRADED_SECS: i64 = 45;
+/// How long a download may hold a slot of Max downloads while it searches for
+/// a source to start on; see [`TransferManager::note_idle_downloads`].
+const SLOT_SEARCH_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The same for one whose sources send it nothing: unreachable, or with us
+/// still in their queues.
+const SLOT_WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const QUEUED_DEGRADED_SECS: i64 = 300;
 /// How many finished rows `completed` keeps; see
 /// [`TransferManager::push_finished`].
@@ -387,6 +393,10 @@ pub struct TransferManager {
     pub queue: VecDeque<Transfer>,
     pub completed: Vec<Transfer>,
     pub max_concurrent: u32,
+    /// Running downloads receiving nothing, with when that was first seen.
+    idle_since: HashMap<String, Instant>,
+    /// Those idle for long enough to hold no slot any more.
+    slot_yielded: HashSet<String>,
     /// Rolling speed history per transfer: VecDeque of (cumulative_bytes, Instant)
     speed_history: HashMap<String, VecDeque<(u64, Instant)>>,
     controls: HashMap<String, Arc<TransferControl>>,
@@ -756,6 +766,8 @@ impl TransferManager {
             queue: VecDeque::new(),
             completed: Vec::new(),
             max_concurrent,
+            idle_since: HashMap::new(),
+            slot_yielded: HashSet::new(),
             speed_history: HashMap::new(),
             controls: HashMap::new(),
             restore_verifications: HashMap::new(),
@@ -1061,8 +1073,77 @@ impl TransferManager {
     pub(crate) fn active_download_count(&self) -> usize {
         self.active
             .values()
-            .filter(|transfer| Self::occupies_download_slot(transfer))
+            .filter(|transfer| {
+                Self::occupies_download_slot(transfer) && !self.slot_yielded.contains(&transfer.id)
+            })
             .count()
+    }
+
+    /// Take the slot from downloads that have received nothing for a while and
+    /// give it to queued ones, which are returned for the caller to start.
+    ///
+    /// A download that loses its slot is not stopped: it goes on searching and
+    /// waiting in its sources' queues, and counts again once data arrives, over
+    /// the cap if need be. eMule has no cap at all, and a file can wait days for
+    /// its turn at a source. Held to a slot meanwhile, as many such files as the
+    /// cap allows kept every other download from ever starting.
+    ///
+    /// Only for while there is a network to find sources on; without one, call
+    /// [`Self::forget_idle_downloads`].
+    pub fn note_idle_downloads(&mut self, now: Instant) -> Vec<Transfer> {
+        let mut idle_since = HashMap::new();
+        let mut yielded = HashSet::new();
+        for transfer in self.active.values() {
+            let grace = match transfer.status {
+                TransferStatus::Searching => SLOT_SEARCH_GRACE,
+                TransferStatus::Active | TransferStatus::Queued => SLOT_WAIT_GRACE,
+                _ => continue,
+            };
+            // Mirrors and streams send data without being a source that counts.
+            if transfer.direction != TransferDirection::Download
+                || transfer.active_sources > 0
+                || transfer.speed > 0
+            {
+                continue;
+            }
+            let since = self.idle_since.get(&transfer.id).copied().unwrap_or(now);
+            if now.saturating_duration_since(since) >= grace {
+                yielded.insert(transfer.id.clone());
+            }
+            idle_since.insert(transfer.id.clone(), since);
+        }
+        // Only the slots given up just now: one can also be free because a cancel
+        // that can still be undone holds it open.
+        let freed = yielded.difference(&self.slot_yielded).count();
+        self.idle_since = idle_since;
+        self.slot_yielded = yielded;
+        self.promote_up_to(freed, true)
+    }
+
+    /// Whether `id` gave up its slot for want of data; see
+    /// [`Self::note_idle_downloads`].
+    pub fn gave_up_slot(&self, id: &str) -> bool {
+        self.slot_yielded.contains(id)
+    }
+
+    /// Queued downloads no source is counted for yet, with their file hash.
+    pub fn queued_without_sources(&self) -> Vec<(String, String)> {
+        self.queue
+            .iter()
+            .filter(|t| {
+                t.direction == TransferDirection::Download
+                    && t.sources == 0
+                    && matches!(t.status, TransferStatus::Searching | TransferStatus::Queued)
+            })
+            .map(|t| (t.id.clone(), t.file_hash.clone()))
+            .collect()
+    }
+
+    /// Start the clocks of [`Self::note_idle_downloads`] over: with no network,
+    /// finding nothing says nothing about a download.
+    pub fn forget_idle_downloads(&mut self) {
+        self.idle_since.clear();
+        self.slot_yielded.clear();
     }
 
     fn occupies_download_slot(transfer: &Transfer) -> bool {
@@ -1767,6 +1848,14 @@ impl TransferManager {
     /// expire or a file loses availability — but never drops below `xx`.
     pub fn update_source_total(&mut self, id: &str, total: u32) {
         self.apply_source_column_counts(id, Some(total), None);
+        // A queued row that now has sources waits for a slot, not for a search.
+        if let Some(queued) = self.queued_mut(id) {
+            if queued.direction == TransferDirection::Download
+                && matches!(queued.status, TransferStatus::Searching | TransferStatus::Queued)
+            {
+                queued.status = Self::queued_wait_status(queued);
+            }
+        }
     }
 
     /// True when some active download is currently taking data from `ip`.
@@ -3001,8 +3090,15 @@ impl TransferManager {
     }
 
     fn promote_next(&mut self) -> Vec<Transfer> {
+        self.promote_up_to(usize::MAX, false)
+    }
+
+    /// Start at most `limit` queued downloads in the slots that are free, by
+    /// priority and then queue order. With `sourced_first`, those with a source
+    /// go before the others of their priority.
+    fn promote_up_to(&mut self, limit: usize, sourced_first: bool) -> Vec<Transfer> {
         let mut promoted = Vec::new();
-        loop {
+        while promoted.len() < limit {
             if self.active_download_count() >= self.max_concurrent as usize {
                 break;
             }
@@ -3014,6 +3110,13 @@ impl TransferManager {
                 .max_by(|(i_a, a), (i_b, b)| {
                     Self::priority_ordinal(&a.priority)
                         .cmp(&Self::priority_ordinal(&b.priority))
+                        .then_with(|| {
+                            if sourced_first {
+                                (a.sources > 0).cmp(&(b.sources > 0))
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        })
                         .then(i_b.cmp(i_a))
                 })
                 .map(|(i, _)| i);
@@ -4258,6 +4361,116 @@ mod tests {
             manager.queue.iter().find(|t| t.id == "c").unwrap().status,
             TransferStatus::Paused
         );
+    }
+
+    fn after(start: Instant, secs: u64) -> Instant {
+        start + std::time::Duration::from_secs(secs)
+    }
+
+    /// Files nobody has held every slot for good, so one with 158 sources
+    /// behind them never started and read "Searching (delayed)".
+    #[test]
+    fn a_download_nobody_has_gives_its_slot_to_one_with_sources() {
+        let mut manager = TransferManager::new(1);
+        manager.enqueue(download("dead"));
+        manager.enqueue(download("unknown"));
+        manager.enqueue(download("popular"));
+        manager.update_source_total("popular", 158);
+        assert_eq!(manager.queued("popular").unwrap().status, TransferStatus::Queued);
+        assert_eq!(manager.queued("unknown").unwrap().status, TransferStatus::Searching);
+
+        let start = Instant::now();
+        assert!(manager.note_idle_downloads(start).is_empty());
+        assert!(manager.note_idle_downloads(after(start, 59)).is_empty(), "it gets its chance first");
+        assert_eq!(ids(&manager.note_idle_downloads(after(start, 60))), ["popular"]);
+        assert!(manager.active.contains_key("dead"), "still searching");
+        assert_eq!(manager.active_download_count(), 1);
+
+        // The slot is held while data arrives, however long that takes.
+        manager.update_status("popular", TransferStatus::Active);
+        manager.update_sources("popular", 158, 1, 0);
+        assert!(manager.note_idle_downloads(after(start, 9_000)).is_empty());
+    }
+
+    /// Waiting in other people's queues can take days.
+    #[test]
+    fn a_download_waiting_in_remote_queues_holds_no_slot_until_data_arrives() {
+        let mut manager = TransferManager::new(1);
+        manager.enqueue(sourced("waiting", 3));
+        manager.update_status("waiting", TransferStatus::Active);
+        manager.update_sources("waiting", 3, 0, 3);
+        manager.enqueue(sourced("next", 5));
+        manager.enqueue(sourced("last", 5));
+
+        let start = Instant::now();
+        manager.note_idle_downloads(start);
+        assert!(manager.note_idle_downloads(after(start, 299)).is_empty());
+        assert_eq!(ids(&manager.note_idle_downloads(after(start, 300))), ["next"]);
+
+        // Its turn has come: it counts again, and nothing more is started.
+        manager.update_sources("waiting", 3, 1, 2);
+        assert!(manager.note_idle_downloads(after(start, 900)).is_empty());
+        assert!(manager.active.contains_key("waiting") && manager.active.contains_key("next"));
+    }
+
+    #[test]
+    fn time_without_a_network_or_paused_does_not_cost_a_slot() {
+        let mut manager = TransferManager::new(1);
+        manager.enqueue(download("a"));
+        manager.enqueue(sourced("b", 5));
+        let start = Instant::now();
+        manager.note_idle_downloads(start);
+        manager.forget_idle_downloads();
+        assert!(manager.note_idle_downloads(after(start, 600)).is_empty(), "the clock starts over");
+        assert_eq!(ids(&manager.note_idle_downloads(after(start, 660))), ["b"]);
+
+        // Verifying is work, not waiting.
+        let mut manager = TransferManager::new(1);
+        manager.enqueue(sourced("checking", 1));
+        manager.update_status("checking", TransferStatus::Verifying);
+        manager.enqueue(sourced("b", 5));
+        manager.note_idle_downloads(start);
+        assert!(manager.note_idle_downloads(after(start, 9_000)).is_empty());
+    }
+
+    /// Cancel pauses the row and holds its slot, for Undo to put it back in.
+    #[test]
+    fn a_slot_held_for_an_undo_is_not_given_away() {
+        let mut manager = TransferManager::new(2);
+        manager.enqueue(sourced("cancelled", 2));
+        manager.enqueue(sourced("waiting", 2));
+        manager.enqueue(sourced("next", 5));
+        manager.enqueue(sourced("last", 5));
+        let start = Instant::now();
+        manager.note_idle_downloads(start);
+        manager.pause_many(&owned(&["cancelled"]));
+        assert!(manager.note_idle_downloads(after(start, 5)).is_empty(), "nothing gave a slot up");
+
+        // One that does give its slot up passes on that one, not the held one.
+        assert_eq!(ids(&manager.note_idle_downloads(after(start, 300))), ["next"]);
+        assert!(manager.gave_up_slot("waiting") && !manager.gave_up_slot("next"));
+        assert!(manager.note_idle_downloads(after(start, 305)).is_empty());
+        manager.resume_many(&owned(&["cancelled"]), true);
+        assert!(manager.active.contains_key("cancelled"), "the undo gets its slot back");
+    }
+
+    #[test]
+    fn a_freed_slot_goes_by_priority_then_queue_order() {
+        let mut manager = TransferManager::new(1);
+        manager.enqueue(sourced("running", 1));
+        manager.enqueue(download("first"));
+        manager.enqueue(sourced("ready", 2));
+        let mut urgent = download("urgent");
+        urgent.priority = "high".to_string();
+        manager.enqueue(urgent);
+        assert_eq!(ids(&manager.cancel("running")), ["urgent"]);
+        assert_eq!(ids(&manager.cancel("urgent")), ["first"], "the order the user gave them");
+
+        // Taking over an idle slot, one that can use it now goes first.
+        let start = Instant::now();
+        manager.note_idle_downloads(start);
+        manager.enqueue(download("later"));
+        assert_eq!(ids(&manager.note_idle_downloads(after(start, 60))), ["ready"]);
     }
 
     fn owned(ids: &[&str]) -> Vec<String> {

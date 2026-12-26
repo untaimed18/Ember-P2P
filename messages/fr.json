@@ -3316,7 +3316,7 @@
   "settings_shared_folders_label": "Dossiers partagés",
   "settings_shared_folders_hint": "Choisissez les dossiers que vous partagez, et les fichiers réservés à vos amis, dans la Bibliothèque.",
   "settings_max_downloads": "Téléchargements max.",
-  "settings_max_downloads_hint": "Combien de fichiers sont téléchargés à la fois. Les autres attendent dans la file et démarrent à mesure que les précédents se terminent.",
+  "settings_max_downloads_hint": "Combien de fichiers sont téléchargés à la fois. Les autres attendent dans la file et démarrent à mesure que les précédents se terminent. Les fichiers qui cherchent encore des sources, ou y attendent leur tour, ne comptent plus après quelques minutes.",
   "settings_max_uploads_hint": "À combien de pairs vous envoyez à la fois. Automatique choisit un nombre d'après votre débit d'envoi et en ouvre davantage tant qu'il reste de la capacité d'envoi. Les limites de vitesse sont dans Bande passante.",
   "settings_max_uploads_auto": "Automatique",
   "settings_max_connections": "Connexions max",

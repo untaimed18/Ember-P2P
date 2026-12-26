@@ -3327,7 +3327,7 @@
   "settings_shared_folders_label": "Freigegebene Ordner",
   "settings_shared_folders_hint": "Welche Ordner Sie freigeben und welche Dateien nur Freunde bekommen, legen Sie in der Bibliothek fest.",
   "settings_max_downloads": "Max. Downloads",
-  "settings_max_downloads_hint": "Wie viele Dateien gleichzeitig heruntergeladen werden. Weitere warten in der Warteschlange und starten, sobald andere fertig sind.",
+  "settings_max_downloads_hint": "Wie viele Dateien gleichzeitig heruntergeladen werden. Weitere warten in der Warteschlange und starten, sobald andere fertig sind. Dateien, die noch Quellen suchen oder bei ihnen anstehen, zählen nach ein paar Minuten nicht mehr mit.",
   "settings_max_uploads": "Max. Uploads",
   "settings_max_uploads_hint": "An wie viele Peers gleichzeitig gesendet wird. Automatisch wählt eine Anzahl passend zur Upload-Geschwindigkeit und öffnet weitere, solange Upload-Kapazität frei ist. Geschwindigkeitsbegrenzungen stehen unter Bandbreite.",
   "settings_max_uploads_auto": "Automatisch",

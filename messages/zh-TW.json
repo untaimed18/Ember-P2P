@@ -3316,7 +3316,7 @@
   "settings_shared_folders_label": "共享資料夾",
   "settings_shared_folders_hint": "在檔案庫中選擇要共享的資料夾，以及哪些檔案僅限好友取得。",
   "settings_max_downloads": "最大下載數",
-  "settings_max_downloads_hint": "同時下載多少個檔案。其餘的會在佇列中等待，前面的完成後依序開始。",
+  "settings_max_downloads_hint": "同時下載多少個檔案。其餘的會在佇列中等待，前面的完成後依序開始。仍在尋找來源或在來源處排隊的檔案，幾分鐘後不再計入。",
   "settings_max_uploads_hint": "同時向多少個對等端上傳。「自動」會依上傳速度選定數量，並在上傳頻寬仍有餘裕時繼續開放。速度限制在「頻寬」中。",
   "settings_max_uploads_auto": "自動",
   "settings_max_connections": "最大連線數",

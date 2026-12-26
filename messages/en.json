@@ -3327,7 +3327,7 @@
   "settings_shared_folders_label": "Shared folders",
   "settings_shared_folders_hint": "Choose the folders you share, and which files only friends can get, in the Library.",
   "settings_max_downloads": "Max downloads",
-  "settings_max_downloads_hint": "How many files download at the same time. The rest wait in the queue and start as others finish.",
+  "settings_max_downloads_hint": "How many files download at the same time. The rest wait in the queue and start as others finish. Files that are still looking for sources, or waiting their turn with them, stop counting after a few minutes.",
   "settings_max_uploads": "Max uploads",
   "settings_max_uploads_hint": "How many peers you send to at once. Auto picks a number from your upload speed and opens more while there is spare upload capacity. Speed limits are under Bandwidth.",
   "settings_max_uploads_auto": "Auto",

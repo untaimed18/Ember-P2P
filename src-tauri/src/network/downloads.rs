@@ -54,6 +54,13 @@ pub(super) fn insert_pending_download_bounded(
     transfer_id: String,
     download: PendingDownload,
 ) -> bool {
+    // A start or discovery sent before the row got a new control arrives late:
+    // its cancelled entry must not replace the one that is running the search.
+    if download.control.is_cancelled()
+        && pending.get(&transfer_id).is_some_and(|current| !current.control.is_cancelled())
+    {
+        return false;
+    }
     if pending.contains_key(&transfer_id)
         || pending.len() < crate::commands::transfers::MAX_PENDING_DOWNLOADS
     {
@@ -570,7 +577,9 @@ impl<'a> PartVolumes<'a> {
     }
 
     /// [`Self::promise`] what each download with a running worker still
-    /// needs. A pending one has no worker; its own check counts it.
+    /// needs. A pending one has no worker; its own check counts it. One that
+    /// gave up its slot is receiving nothing, and any number may be waiting so:
+    /// held at their full size they left no room for the rest of the queue.
     pub(super) fn promise_running(
         &mut self,
         mgr: &TransferManager,
@@ -580,6 +589,7 @@ impl<'a> PartVolumes<'a> {
             if t.direction == TransferDirection::Download
                 && t.status == TransferStatus::Active
                 && !pending.contains_key(&t.id)
+                && !mgr.gave_up_slot(&t.id)
             {
                 let needed = self.needed(&t.id, t.total_size, t.completed_size);
                 self.promise(&t.id, needed);
@@ -1521,6 +1531,28 @@ mod disk_space_probe_tests {
             browsable: None,
             friend_hash: None,
         }
+    }
+
+    #[test]
+    fn a_late_cancelled_entry_does_not_replace_a_live_one() {
+        let entry = |control: &Arc<TransferControl>| PendingDownload {
+            transfer_id: "t".to_string(),
+            file_hash: "0".repeat(32),
+            file_name: "t.bin".to_string(),
+            file_size: 1,
+            expected_aich: None,
+            control: control.clone(),
+            search_count: 0,
+            last_search_at: None,
+            priority: 1,
+        };
+        let (old, live) = (TransferControl::new(), TransferControl::new());
+        old.cancel();
+        let mut pending = HashMap::new();
+        assert!(insert_pending_download_bounded(&mut pending, "t".into(), entry(&old)));
+        assert!(insert_pending_download_bounded(&mut pending, "t".into(), entry(&live)));
+        assert!(!insert_pending_download_bounded(&mut pending, "t".into(), entry(&old)));
+        assert!(Arc::ptr_eq(&pending["t"].control, &live));
     }
 
     /// A KAD search that found a source started the download whatever it was

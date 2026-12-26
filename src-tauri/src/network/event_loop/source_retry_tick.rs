@@ -655,6 +655,7 @@ pub(in crate::network) async fn on_source_retry_tick(
     // downloads dial cached HighIDs and fire FindSource/UDP
     // before either network is usable.
     if !network_ready_for_sources(state) {
+        transfer_manager.write().await.forget_idle_downloads();
         return;
     }
 
@@ -791,6 +792,91 @@ pub(in crate::network) async fn on_source_retry_tick(
             if started {
                 part_volumes.promise(&t.id, needed);
             }
+        }
+    }
+
+    // Sources a server named are not counted on a queued row as KAD's are.
+    let unsourced = transfer_manager.read().await.queued_without_sources();
+    if !unsourced.is_empty() {
+        let found: Vec<(String, u32)> = {
+            let sm = source_manager.read().await;
+            unsourced
+                .into_iter()
+                .filter_map(|(id, hash)| {
+                    let count = sm.source_count(&parse_ed2k_hash16(&hash)?);
+                    (count > 0).then(|| (id, u32::try_from(count).unwrap_or(u32::MAX)))
+                })
+                .collect()
+        };
+        if !found.is_empty() {
+            let mut mgr = transfer_manager.write().await;
+            for (id, count) in &found {
+                mgr.update_source_total(id, *count);
+            }
+        }
+    }
+
+    // Queued downloads take over the slots of those that receive nothing.
+    let promoted = transfer_manager.write().await.note_idle_downloads(tick_now);
+    for t in promoted {
+        crate::commands::transfers::emit_transfer_status(app_handle, &t.id, &t.status);
+        // Queued ones are pending already, for discovery, with a search under
+        // way that is worth keeping. Only under the control the row has now,
+        // though, or Pause and Stop would not reach the worker.
+        let registered = transfer_manager.read().await.get_control(&t.id);
+        let held = state.pending_downloads.get(&t.id).is_some_and(|pd| {
+            !pd.control.is_cancelled()
+                && !pd.control.is_paused()
+                && registered.is_some_and(|control| Arc::ptr_eq(&control, &pd.control))
+        });
+        if !held {
+            let control = reregister_transfer_control(transfer_manager, &t.id).await;
+            insert_pending_download_bounded(&mut state.pending_downloads,
+                t.id.clone(),
+                PendingDownload {
+                    transfer_id: t.id.clone(),
+                    file_hash: t.file_hash.clone(),
+                    file_name: t.file_name.clone(),
+                    file_size: t.total_size,
+                    expected_aich: t.expected_aich.clone(),
+                    control,
+                    search_count: 0,
+                    last_search_at: None,
+                    priority: priority_str_to_u32(&t.priority),
+                },
+            );
+        }
+        // One that does not fit stays pending, for the next tick to hold.
+        let needed = part_volumes.needed(&t.id, t.total_size, t.completed_size);
+        if !part_volumes.suffices(&t.id, needed) {
+            continue;
+        }
+        let started = try_start_pending_download_from_known_sources(
+            state,
+            &t.id,
+            transfer_manager,
+            source_manager,
+            credit_manager,
+            bandwidth_limiter,
+            dl_event_tx,
+            app_handle,
+            settings,
+            shared_ember_payload,
+            ember_payload_generation,
+            shared_banned_ips,
+            geoip,
+            friend_hashes,
+            ember_hash,
+            ed25519_pubkey,
+            ed25519_secret_key,
+            &stats_manager.sx_counters,
+            &stats_manager.file_req_counters,
+            &stats_manager.epx_counters,
+        )
+        .await;
+        info!("Download {} takes a slot no other download was using (started: {started})", t.id);
+        if started {
+            part_volumes.promise(&t.id, needed);
         }
     }
 

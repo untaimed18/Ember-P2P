@@ -3316,7 +3316,7 @@
   "settings_shared_folders_label": "Pastas compartilhadas",
   "settings_shared_folders_hint": "Escolha as pastas que você compartilha, e quais arquivos só os amigos podem baixar, na Biblioteca.",
   "settings_max_downloads": "Máx. Downloads",
-  "settings_max_downloads_hint": "Quantos arquivos são baixados ao mesmo tempo. Os demais esperam na fila e começam conforme os outros terminam.",
+  "settings_max_downloads_hint": "Quantos arquivos são baixados ao mesmo tempo. Os demais esperam na fila e começam conforme os outros terminam. Arquivos que ainda procuram fontes, ou esperam a vez nelas, deixam de contar após alguns minutos.",
   "settings_max_uploads_hint": "Para quantos pares você envia ao mesmo tempo. Automático escolhe um número pela sua velocidade de envio e abre mais enquanto houver capacidade de envio sobrando. Os limites de velocidade estão em Banda.",
   "settings_max_uploads_auto": "Automático",
   "settings_max_connections": "Conexões máximas",

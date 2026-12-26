@@ -3316,7 +3316,7 @@
   "settings_shared_folders_label": "共享文件夹",
   "settings_shared_folders_hint": "在文件库中选择要共享的文件夹，以及哪些文件仅限好友获取。",
   "settings_max_downloads": "最大下载数",
-  "settings_max_downloads_hint": "同时下载多少个文件。其余的会在队列中等待，前面的完成后依次开始。",
+  "settings_max_downloads_hint": "同时下载多少个文件。其余的会在队列中等待，前面的完成后依次开始。仍在寻找来源或在来源处排队的文件，几分钟后不再计入。",
   "settings_max_uploads_hint": "同时向多少个对端上传。“自动”会按上传速度选定数量，并在上传带宽仍有余量时继续开放。速度限制在“带宽”中。",
   "settings_max_uploads_auto": "自动",
   "settings_max_connections": "最大连接数",

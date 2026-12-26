@@ -3327,7 +3327,7 @@
   "settings_shared_folders_label": "Udostępnione foldery",
   "settings_shared_folders_hint": "Foldery do udostępniania oraz pliki dostępne tylko dla znajomych wybierasz w Bibliotece.",
   "settings_max_downloads": "Maks. liczba pobieranych plików",
-  "settings_max_downloads_hint": "Ile plików jest pobieranych jednocześnie. Pozostałe czekają w kolejce i startują, gdy inne się zakończą.",
+  "settings_max_downloads_hint": "Ile plików jest pobieranych jednocześnie. Pozostałe czekają w kolejce i startują, gdy inne się zakończą. Pliki, które wciąż szukają źródeł lub czekają u nich na swoją kolej, po kilku minutach przestają się liczyć.",
   "settings_max_uploads": "Maks. liczba wysyłań",
   "settings_max_uploads_hint": "Do ilu peerów wysyłasz jednocześnie. Auto dobiera liczbę na podstawie prędkości wysyłania i otwiera więcej slotów, gdy zostaje wolna przepustowość wysyłania. Limity prędkości znajdziesz w sekcji Przepustowość.",
   "settings_max_uploads_auto": "Auto",
