@@ -78,6 +78,10 @@
 <style>
   .progress-bar {
     position: relative;
+    /* Keeps the layers of the text inside the bar. Without it they counted
+       against the page's own, and the percentages were drawn over a table's
+       pinned header as the rows scrolled under it. */
+    isolation: isolate;
     height: 16px;
     background: var(--bar-track);
     border: 1px solid var(--bar-track-border);
