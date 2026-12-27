@@ -1801,6 +1801,9 @@ pub(super) struct NetworkState {
     /// Owner moderation STOREs in flight, by publish id, so one that stores
     /// nowhere is retried soon (`channel_membership::note_owner_snapshot_finished`).
     pub(super) owner_snapshot_publishes: HashMap<u32, [u8; 16]>,
+    /// A room was just left: publish its leave notice on the next tick rather
+    /// than the next minute, by when Ember may be closed.
+    pub(super) channel_departures_now: bool,
     /// Moderation lookups started per channel this session, which is what
     /// settings lookups ride: one on every third.
     pub(super) channel_moderation_passes: HashMap<[u8; 16], u64>,
@@ -1917,6 +1920,9 @@ pub(super) struct NetworkState {
     /// Data-block send budget. Separate from the chat one on purpose — see
     /// [`xfer_block_rate_ok`].
     pub(super) xfer_block_times: VecDeque<std::time::Instant>,
+    /// The room transfer that sent the last block: the next one after it goes
+    /// first on the next pass ([`ember::xfer::SendTurns`]).
+    pub(super) xfer_send_last: Option<[u8; 16]>,
     /// Upload allowance taken from the limiter but not yet spent on a block.
     /// See [`xfer_upload_allowance_ok`].
     pub(super) xfer_upload_credit: u64,

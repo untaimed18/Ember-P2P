@@ -279,6 +279,11 @@ pub const CHANNEL_NEWER_LINES_PER_ROOM: i64 = 200;
 /// [`Database::record_channel_owned_salt`].
 const CHANNEL_ORPHAN_SALTS_KEPT: i64 = 64;
 
+/// How long the name server holds a name nobody renews, and so how long an
+/// unsettled claim on one can matter; and how many are remembered.
+const CHANNEL_NAME_CLAIM_SECS: i64 = 365 * 86_400;
+const CHANNEL_NAME_CLAIMS_KEPT: i64 = 16;
+
 /// How long a salt read from the network's list is carried for a room this
 /// device has not put back: twice the life of the records it would be put
 /// back from, after which there is nothing left to find.
@@ -3833,6 +3838,15 @@ impl Database {
         // for one never placed, which keeps its `started_at` order. Outside
         // the numbered chain for the same reason.
         Self::add_column_if_missing(&conn, "transfers", "queue_order", "INTEGER")?;
+        // What pruning a room and answering a catch-up look rows up by: whose
+        // lines a full room holds, and the reactions since a time. Outside the
+        // numbered chain for the same reason.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_channel_messages_sender
+                ON channel_messages(channel_id, direction, sender_pubkey);
+             CREATE INDEX IF NOT EXISTS idx_channel_reactions_time
+                ON channel_message_reactions(channel_id, reacted_at);",
+        )?;
         // A download's "download first and last parts first" choice. Outside
         // the numbered chain for the same reason.
         Self::add_column_if_missing(
@@ -11602,6 +11616,78 @@ impl Database {
         Ok(())
     }
 
+    /// Names whose claim by a new room was not settled, created on first use
+    /// like `channel_owned_salts`: see [`Self::note_unsettled_name_claim`].
+    fn ensure_channel_name_claims_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS channel_name_claims_unsettled (
+                name_key TEXT PRIMARY KEY,
+                salt TEXT NOT NULL,
+                noted_at INTEGER NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// Remember the salt of the room about to claim `name_key`, until the
+    /// claim is known to have been granted or refused.
+    ///
+    /// The name server can grant a name and its answer still be lost. The name
+    /// is then held for a year by a room whose key only this device can make
+    /// again, and trying once more with a new one was told it is taken.
+    pub fn note_unsettled_name_claim(
+        &self,
+        name_key: &str,
+        salt: &crate::network::ember::channel::OwnedRoomSalt,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_channel_name_claims_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO channel_name_claims_unsettled (name_key, salt, noted_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name_key) DO UPDATE SET salt = excluded.salt, noted_at = excluded.noted_at",
+            params![name_key, hex::encode(salt), now],
+        )?;
+        tx.execute(
+            "DELETE FROM channel_name_claims_unsettled WHERE noted_at <= ?1 OR name_key NOT IN (
+                 SELECT name_key FROM channel_name_claims_unsettled ORDER BY noted_at DESC, name_key LIMIT ?2
+             )",
+            params![now - CHANNEL_NAME_CLAIM_SECS, CHANNEL_NAME_CLAIMS_KEPT],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The salt noted for `name_key`, while the name could still be held.
+    pub fn unsettled_name_claim(
+        &self,
+        name_key: &str,
+        now: i64,
+    ) -> anyhow::Result<Option<crate::network::ember::channel::OwnedRoomSalt>> {
+        let conn = self.conn.lock();
+        Self::ensure_channel_name_claims_locked(&conn)?;
+        let salt: Option<String> = conn
+            .query_row(
+                "SELECT salt FROM channel_name_claims_unsettled WHERE name_key = ?1 AND noted_at > ?2",
+                params![name_key, now - CHANNEL_NAME_CLAIM_SECS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(salt.and_then(|salt| hex::decode(salt).ok()?.try_into().ok()))
+    }
+
+    /// The claim on `name_key` is settled.
+    pub fn forget_unsettled_name_claim(&self, name_key: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_channel_name_claims_locked(&conn)?;
+        conn.execute(
+            "DELETE FROM channel_name_claims_unsettled WHERE name_key = ?1",
+            params![name_key],
+        )?;
+        Ok(())
+    }
+
     /// The salts of the rooms this device runs as owner — held with their
     /// seed, not deleted, not handed on — and of those carried for a room not
     /// back yet, in a stable order: what the identity's owned-rooms list says.
@@ -15550,6 +15636,18 @@ impl Database {
         )?)
     }
 
+    /// The members of a room banned on the owner's word, whose bans no
+    /// moderator may lift: the last case of [`Self::channel_ban_target_protected`].
+    pub fn owner_banned_channel_members(&self, channel_id: &str) -> anyhow::Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock();
+        Self::ensure_channel_owner_bans_locked(&conn)?;
+        let mut stmt = conn.prepare("SELECT member_pubkey FROM channel_owner_bans WHERE channel_id = ?1")?;
+        let rows = stmt
+            .query_map(params![channel_id], |row| row.get(0))?
+            .collect::<Result<std::collections::HashSet<String>, _>>()?;
+        Ok(rows)
+    }
+
     /// Bans an owner snapshot carried and that still stand, created on first use
     /// like `channel_owner_silences`. A row here means the member's current ban
     /// is the owner's word rather than only a moderator's gossip.
@@ -17106,7 +17204,6 @@ impl Database {
         v2: Option<&crate::network::ember::channel::ChatV2Frame>,
     ) -> anyhow::Result<i64> {
         const MAX_CHANNEL_MESSAGE_LEN: usize = 4096;
-        const MAX_MESSAGES_PER_CHANNEL: i64 = Database::CHANNEL_MESSAGES_PER_CHANNEL;
         let message: &str = if message.len() > MAX_CHANNEL_MESSAGE_LEN {
             let mut end = MAX_CHANNEL_MESSAGE_LEN;
             while end > 0 && !message.is_char_boundary(end) {
@@ -17195,29 +17292,64 @@ impl Database {
                 params![channel_id, now],
             )?;
         }
-        tx.execute(
-            "DELETE FROM channel_messages WHERE id IN (
-                 SELECT id FROM channel_messages
-                 WHERE channel_id = ?1
-                 ORDER BY id DESC
-                 LIMIT -1 OFFSET ?2
-             )",
-            params![channel_id, MAX_MESSAGES_PER_CHANNEL],
+        Self::prune_channel_messages_locked(tx, channel_id)?;
+        Ok(new_id)
+    }
+
+    /// Lines of a full room that senders not on its roster may keep.
+    const CHANNEL_MESSAGES_FROM_STRANGERS: i64 = Self::CHANNEL_MESSAGES_PER_CHANNEL / 2;
+
+    /// Bring a room back to [`Self::CHANNEL_MESSAGES_PER_CHANNEL`] lines.
+    ///
+    /// The oldest go, but those of senders not on the roster first while they
+    /// hold more than their half: a public room takes lines under any key, and
+    /// one session minting keys pushed out all that its members had said.
+    /// Ours are never a stranger's, nor the owner's, whom a full roster may
+    /// not show.
+    fn prune_channel_messages_locked(tx: &Connection, channel_id: &str) -> anyhow::Result<()> {
+        let held: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM channel_messages WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
         )?;
-        // Reactions belong to a line, and nothing else deletes them — so without
-        // this they outlive the history they annotate and grow without bound in a
-        // busy room. Only swept when the prune above actually removed something,
-        // because this runs on every insert.
-        if tx.changes() > 0 {
+        let surplus = held - Self::CHANNEL_MESSAGES_PER_CHANNEL;
+        if surplus <= 0 {
+            return Ok(());
+        }
+        const STRANGERS: &str = "FROM channel_messages m
+             WHERE m.channel_id = ?1 AND m.direction = 'received' AND NOT EXISTS(
+                 SELECT 1 FROM channel_members r
+                 WHERE r.channel_id = m.channel_id AND r.member_pubkey = m.sender_pubkey AND r.banned = 0)
+             AND m.sender_pubkey <> COALESCE(
+                 (SELECT lower(c.owner_pubkey) FROM channels c WHERE c.channel_id = m.channel_id), '')";
+        let from_strangers: i64 =
+            tx.query_row(&format!("SELECT COUNT(*) {STRANGERS}"), params![channel_id], |row| row.get(0))?;
+        let theirs = surplus.min(from_strangers - Self::CHANNEL_MESSAGES_FROM_STRANGERS).max(0);
+        if theirs > 0 {
             tx.execute(
-                "DELETE FROM channel_message_reactions
-                 WHERE channel_id = ?1 AND msg_id NOT IN (
-                     SELECT msg_id FROM channel_messages WHERE channel_id = ?1
-                 )",
-                params![channel_id],
+                &format!("DELETE FROM channel_messages WHERE id IN (SELECT m.id {STRANGERS} ORDER BY m.id LIMIT ?2)"),
+                params![channel_id, theirs],
             )?;
         }
-        Ok(new_id)
+        if surplus > theirs {
+            tx.execute(
+                "DELETE FROM channel_messages WHERE id IN (
+                     SELECT id FROM channel_messages WHERE channel_id = ?1 ORDER BY id LIMIT ?2
+                 )",
+                params![channel_id, surplus - theirs],
+            )?;
+        }
+        // Reactions belong to a line, and nothing else deletes them — so without
+        // this they outlive the history they annotate and grow without bound in a
+        // busy room.
+        tx.execute(
+            "DELETE FROM channel_message_reactions
+             WHERE channel_id = ?1 AND msg_id NOT IN (
+                 SELECT msg_id FROM channel_messages WHERE channel_id = ?1
+             )",
+            params![channel_id],
+        )?;
+        Ok(())
     }
 
     /// Store a v2 chat line (kind 64), or keep it beside the legacy line it is
@@ -18422,6 +18554,9 @@ impl Database {
         )?;
         // The frame held before was of the text just replaced.
         Self::set_channel_v2_form_locked(&tx, key, id, channel_id, &direction, row_timestamp, v2)?;
+        if created {
+            Self::prune_channel_messages_locked(&tx, channel_id)?;
+        }
         tx.commit()?;
         Ok(if created {
             ChannelEditOutcome::Created(id)
@@ -18811,6 +18946,50 @@ impl Database {
         for id in msg_ids {
             bound.push(id as &dyn rusqlite::ToSql);
         }
+        let mapped = stmt.query_map(bound.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? as u8,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        Ok(mapped.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Reactions made or taken back from `since` to `through` on lines held
+    /// here other than `served`, the newest `limit`: what a member who was away
+    /// over that time has not heard of lines they already hold. Not those of
+    /// anyone banned, which the member would drop.
+    pub fn list_channel_reactions_between(
+        &self,
+        channel_id: &str,
+        since: i64,
+        through: i64,
+        served: &[String],
+        limit: i64,
+    ) -> anyhow::Result<Vec<(String, String, u8, i64, String)>> {
+        let placeholders: Vec<String> = (5..5 + served.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT r.msg_id, r.member_pubkey, r.reaction, r.reacted_at, r.sig
+             FROM channel_message_reactions r
+             WHERE r.channel_id = ?1 AND r.reacted_at BETWEEN ?2 AND ?3 AND r.sig <> ''
+               AND r.msg_id NOT IN ({})
+               AND EXISTS(SELECT 1 FROM channel_messages m
+                          WHERE m.channel_id = r.channel_id AND m.msg_id = r.msg_id)
+               AND NOT EXISTS(SELECT 1 FROM channel_members b
+                              WHERE b.channel_id = r.channel_id AND b.member_pubkey = r.member_pubkey
+                                AND b.banned = 1)
+             ORDER BY r.reacted_at DESC, r.msg_id, r.member_pubkey
+             LIMIT ?4",
+            placeholders.join(",")
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let limit = limit.clamp(1, 256);
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&channel_id, &since, &through, &limit];
+        bound.extend(served.iter().map(|id| id as &dyn rusqlite::ToSql));
         let mapped = stmt.query_map(bound.as_slice(), |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -24290,6 +24469,8 @@ mod tests {
         assert!(protected(&hex::encode(owner_banned).to_ascii_uppercase()));
         assert!(!protected(&mod_banned), "a moderator's own ban another may lift");
         assert!(!protected(&member));
+        let owners = || db.owner_banned_channel_members(&channel).unwrap();
+        assert_eq!(owners(), std::collections::HashSet::from([hex::encode(owner_banned)]));
         assert!(!db.channel_ban_target_protected(&"ff".repeat(16), &member).unwrap());
 
         // The owner lifting it ends the protection; a later snapshot that
@@ -24302,6 +24483,7 @@ mod tests {
             .unwrap());
         assert!(!protected(&hex::encode(owner_banned)));
         assert!(protected(&mod_banned));
+        assert_eq!(owners(), std::collections::HashSet::from([mod_banned]));
         drop_scratch_db(db, path);
     }
 
@@ -24455,6 +24637,120 @@ mod tests {
         drop_scratch_db(db, path);
     }
 
+    /// Lines under keys nobody knows take no more than half of a full room,
+    /// however many come, and a member's go by age as they always did.
+    #[test]
+    fn spam_from_strangers_leaves_a_full_rooms_members_their_half() {
+        let (db, path) = scratch_db("stranger-lines");
+        let channel = "d3".repeat(16);
+        db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None)
+            .unwrap();
+        let ann = "a1".repeat(32);
+        let now = chrono::Utc::now().timestamp();
+        db.upsert_channel_member(&channel, &ann, "Ann", now, None).unwrap();
+        let fill = |sender: &str, direction: &str, from: i64, count: i64| {
+            db.conn
+                .lock()
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT ?4 UNION ALL SELECT i + 1 FROM n WHERE i < ?4 + ?5 - 1)
+                     INSERT INTO channel_messages
+                         (channel_id, sender_pubkey, direction, message, timestamp, read, msg_id)
+                     SELECT ?1, ?2, ?3, '', i, 1, printf('%032x', i) FROM n",
+                    params![channel, sender, direction, from, count],
+                )
+                .unwrap();
+        };
+        let count = |sender: &str| -> i64 {
+            db.conn
+                .lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM channel_messages WHERE channel_id = ?1 AND sender_pubkey = ?2",
+                    params![channel, sender],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let line = |sender: &str, n: i64| {
+            db.insert_channel_message(&channel, sender, "received", "hi", &format!("{n:032x}"), n, "", true)
+                .unwrap();
+        };
+        let (cap, half) = (Database::CHANNEL_MESSAGES_PER_CHANNEL, Database::CHANNEL_MESSAGES_FROM_STRANGERS);
+        let (spammer, us) = ("5a".repeat(32), "0c".repeat(32));
+        fill(&us, "sent", 1, 10);
+        fill(&ann, "received", 100, cap - 10);
+        fill(&spammer, "received", 100_000, cap);
+        line(&spammer, 900_000);
+        assert_eq!(count(&spammer), half, "down to their share");
+        assert_eq!(count(&us) + count(&ann), half, "and the rest is the room's own");
+        for n in 0..5 {
+            line(&spammer, 900_001 + n);
+        }
+        assert_eq!(count(&spammer), half, "more of it pushes out its own");
+        let members = count(&ann);
+        line(&ann, 950_000);
+        assert_eq!((count(&ann), count(&spammer)), (members, half), "the oldest line goes, one of the room's");
+
+        db.conn
+            .lock()
+            .execute("UPDATE channels SET owner_pubkey = ?2 WHERE channel_id = ?1", params![channel, spammer])
+            .unwrap();
+        line(&spammer, 950_001);
+        assert_eq!(count(&spammer), half + 1, "the owner is no stranger, on the roster or not");
+        drop_scratch_db(db, path);
+    }
+
+    /// A member who was away hears of reactions made and taken back since to
+    /// lines they already hold.
+    #[test]
+    fn reactions_since_a_time_are_found_whatever_line_they_are_on() {
+        let (db, path) = scratch_db("reactions-between");
+        let channel = "d4".repeat(16);
+        db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None)
+            .unwrap();
+        let (ann, bob) = ("a1".repeat(32), "b2".repeat(32));
+        let id = |n: u8| hex::encode([n; 16]);
+        for n in [1u8, 2, 3] {
+            db.insert_channel_message(&channel, &ann, "received", "hi", &id(n), 100 + i64::from(n), "", true)
+                .unwrap();
+        }
+        let react = |line: u8, member: &str, reaction: u8, at: i64, sig: &str| {
+            db.set_channel_message_reaction(&channel, &id(line), member, reaction, at, sig).unwrap();
+        };
+        react(1, &ann, 1, 500, "aa");
+        react(1, &bob, 0, 600, "bb");
+        react(2, &ann, 2, 700, "cc");
+        react(3, &ann, 1, 550, "dd");
+        react(2, &bob, 1, 400, "ee");
+        react(3, &bob, 1, 650, "");
+        react(9, &ann, 1, 620, "ff");
+        let between = |since: i64, through: i64, served: &[String], limit: i64| -> Vec<(String, i64)> {
+            db.list_channel_reactions_between(&channel, since, through, served, limit)
+                .unwrap()
+                .into_iter()
+                .map(|(line, _, _, at, _)| (line, at))
+                .collect()
+        };
+        let all = between(500, i64::MAX, &[], 100);
+        assert_eq!(all, [(id(2), 700), (id(1), 600), (id(3), 550), (id(1), 500)], "signed, on lines held, newest first");
+        assert_eq!(between(500, i64::MAX, &[id(3)], 100).len(), 3, "not the ones sent with their line");
+        assert_eq!(between(500, i64::MAX, &[], 2), all[..2]);
+        let (first, second) = (between(450, 599, &[], 100), between(600, i64::MAX, &[], 100));
+        assert_eq!([second, first].concat(), all, "one page's stretch and the next's make the whole");
+        db.apply_channel_ban_action(&channel, &bob, true, chrono::Utc::now().timestamp()).unwrap();
+        assert_eq!(between(600, i64::MAX, &[], 100), [(id(2), 700)]);
+        let plan: String = db
+            .conn
+            .lock()
+            .prepare("EXPLAIN QUERY PLAN SELECT msg_id FROM channel_message_reactions WHERE channel_id = 'x' AND reacted_at BETWEEN 1 AND 2")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(plan.contains("idx_channel_reactions_time"), "{plan}");
+        drop_scratch_db(db, path);
+    }
+
     /// A new member's first word, or a live line heard before the first
     /// catch-up, does not stand for the room's history; a line from before
     /// they came does.
@@ -24553,6 +24849,46 @@ mod tests {
         assert!(kept.contains(&[99; 16]) && !kept.contains(&[0; 16]), "the newest of the rest");
         db.delete_channel(&joined, None).unwrap();
         assert!(ids(&joined).is_empty());
+        drop_scratch_db(db, path);
+    }
+
+    /// A create that never heard whether its name was granted makes the same
+    /// room again for that name, across a restart, until it is settled.
+    #[test]
+    fn a_name_claim_not_heard_back_is_tried_again_with_the_same_room() {
+        use crate::network::channel_membership::owned_room_identity_for_name;
+        let (db, path) = scratch_db("name-claims");
+        let (seed, now) = ([7u8; 32], 1_800_000_000);
+        let ask = |db: &Database, name: &str, now: i64| {
+            let (ident, derived, retried) = owned_room_identity_for_name(db, &seed, name, now);
+            assert!(derived);
+            (hex::encode(ident.channel_id), retried)
+        };
+        let (first, retried) = ask(&db, "lobby", now);
+        assert!(!retried);
+        assert_eq!(ask(&db, "lobby", now + 60), (first.clone(), true));
+        let (other, retried) = ask(&db, "garden", now);
+        assert!(!retried && other != first);
+        drop(db);
+        let db = Database::open_at(&path).unwrap();
+        assert_eq!(ask(&db, "lobby", now + 120), (first.clone(), true), "after a restart");
+
+        db.forget_unsettled_name_claim("garden").unwrap();
+        assert_ne!(ask(&db, "garden", now).0, other, "settled, so a new room");
+
+        // The room is there after all: not minted twice.
+        db.insert_channel(&first, &"ee".repeat(32), "Lobby", "public", true, Some(&[1; 32]), None).unwrap();
+        let (second, retried) = ask(&db, "lobby", now + 180);
+        assert!(!retried && second != first);
+
+        // Past the year the name is held for, and past the number kept.
+        let later = now + 180 + CHANNEL_NAME_CLAIM_SECS;
+        assert!(db.unsettled_name_claim("lobby", later).unwrap().is_none());
+        for n in 0..CHANNEL_NAME_CLAIMS_KEPT {
+            db.note_unsettled_name_claim(&format!("room {n}"), &[n as u8; 16], now + 200 + n).unwrap();
+        }
+        assert!(db.unsettled_name_claim("lobby", now + 300).unwrap().is_none(), "the oldest gives way");
+        assert_eq!(db.unsettled_name_claim("room 0", now + 300).unwrap(), Some([0; 16]));
         drop_scratch_db(db, path);
     }
 

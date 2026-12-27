@@ -713,6 +713,8 @@ pub enum NetworkCommand {
     /// Iterative FIND_VALUE for raw 16-byte DHT keys (channel Gather).
     FindEmberKeys {
         keys: Vec<[u8; 16]>,
+        /// Only this publisher's records, when one is named.
+        publisher: Option<[u8; 32]>,
         tx: oneshot::Sender<Result<EmberValueLookupPending, String>>,
     },
     /// Fan a sealed channel gossip frame to XOR-closest members we already

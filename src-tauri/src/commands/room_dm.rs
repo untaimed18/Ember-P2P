@@ -40,6 +40,9 @@ pub struct DmThreadInfo {
     /// A room both are still in carries messages; without one, nothing can
     /// be sent and the page offers Add friend instead.
     pub can_send: bool,
+    /// The rooms that could carry it, the one it goes through now first. The
+    /// page holds the ignore list against them, which can name single rooms.
+    pub shared_rooms: Vec<String>,
     /// They are a friend: friend chat is the place to talk.
     pub is_friend: bool,
     /// Their `ember2:` friend code, for the Add friend a conversation no room
@@ -60,8 +63,16 @@ fn member_hex(member: &str) -> Result<String, String> {
 }
 
 /// Why nothing may be sent to `member` now, checked by sending and by Try
-/// again alike, or the room to send through.
-fn send_route(db: &Database, key: &[u8; 32], member: &str, ours: &str, now: i64) -> anyhow::Result<Result<String, String>> {
+/// again alike, or the room to send through. `ignores` says whether they are
+/// ignored in a room.
+fn send_route(
+    db: &Database,
+    key: &[u8; 32],
+    member: &str,
+    ours: &str,
+    now: i64,
+    ignores: impl Fn(&str) -> bool,
+) -> anyhow::Result<Result<String, String>> {
     if is_friend(db, key) {
         return Ok(Err(coded("channels_dm_friend", "You are friends: write to them in friend chat")));
     }
@@ -70,8 +81,16 @@ fn send_route(db: &Database, key: &[u8; 32], member: &str, ours: &str, now: i64)
         return Ok(Err(coded("channels_dm_declined", "They do not take private messages from you")));
     }
     let preferred = thread.as_ref().map(|t| t.channel_id.clone()).unwrap_or_default();
-    Ok(shared_room(db, member, ours, &preferred)
-        .ok_or_else(|| coded("channels_dm_no_shared_room", "You are no longer in a room together")))
+    let rooms = shared_rooms(db, member, ours, &preferred);
+    if rooms.is_empty() {
+        return Ok(Err(coded("channels_dm_no_shared_room", "You are no longer in a room together")));
+    }
+    // Whatever they answered through a room they are ignored in would be
+    // dropped; they answer through the one they were written to in.
+    Ok(rooms
+        .into_iter()
+        .find(|room| !ignores(room))
+        .ok_or_else(|| coded("channels_dm_ignored", "You ignore this member")))
 }
 
 async fn refuse_when_off(state: &AppState) -> Result<(), String> {
@@ -87,15 +106,25 @@ fn channel_key(channel_id: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
-/// A room both are in, `preferred` if it still is one: the room a
+/// Rooms both are in, `preferred` first if it still is one: the room a
 /// conversation started in carries it while both remain.
-pub(crate) fn shared_room(db: &Database, member: &str, ours: &str, preferred: &str) -> Option<String> {
-    let rooms = db.rooms_shared_with(member, ours, DM_SHARED_ROOMS_LOOKED_AT).ok()?;
+fn shared_rooms(db: &Database, member: &str, ours: &str, preferred: &str) -> Vec<String> {
+    let mut rooms = db.rooms_shared_with(member, ours, DM_SHARED_ROOMS_LOOKED_AT).unwrap_or_default();
+    rooms.sort_by_key(|room| !room.eq_ignore_ascii_case(preferred));
     rooms
-        .iter()
-        .find(|room| room.eq_ignore_ascii_case(preferred))
-        .or_else(|| rooms.first())
-        .cloned()
+}
+
+/// The room of [`shared_rooms`] to use, whatever is ignored.
+pub(crate) fn shared_room(db: &Database, member: &str, ours: &str, preferred: &str) -> Option<String> {
+    shared_rooms(db, member, ours, preferred).into_iter().next()
+}
+
+/// The first of [`shared_rooms`] they are not ignored in, or the first of all
+/// when they are ignored in every one: for what is already on its way.
+fn heard_room(db: &Database, member: &str, ours: &str, preferred: &str) -> Option<String> {
+    let mut rooms = shared_rooms(db, member, ours, preferred);
+    let at = rooms.iter().position(|room| !crate::network::room_dm::dm_ignored(member, room)).unwrap_or(0);
+    (at < rooms.len()).then(|| rooms.swap_remove(at))
 }
 
 fn is_friend(db: &Database, member: &[u8; 32]) -> bool {
@@ -173,8 +202,10 @@ pub async fn list_room_dm_threads(state: crate::host::State<'_, AppState>) -> Re
                 .into_iter()
                 .map(|thread| {
                     let key = member_key(&thread.member_pubkey).unwrap_or_default();
+                    let rooms = shared_rooms(&db, &thread.member_pubkey, &ours, &thread.channel_id);
                     DmThreadInfo {
-                        can_send: shared_room(&db, &thread.member_pubkey, &ours, &thread.channel_id).is_some(),
+                        can_send: !rooms.is_empty(),
+                        shared_rooms: rooms,
                         is_friend: is_friend(&db, &key),
                         friend_code: member_key(&thread.member_pubkey)
                             .ok()
@@ -246,7 +277,8 @@ pub async fn send_room_dm(
     let (task_member, task_text, task_id) = (member.clone(), text.clone(), message_id.clone());
     let (channel, ttl_secs) = blocking(
         move || {
-            let channel = match send_route(&db, &key, &task_member, &ours, now)? {
+            let ignores = |room: &str| crate::network::room_dm::dm_ignored(&task_member, room);
+            let channel = match send_route(&db, &key, &task_member, &ours, now, ignores)? {
                 Ok(channel) => channel,
                 Err(refused) => return Ok(Err(refused)),
             };
@@ -363,7 +395,7 @@ pub async fn answer_room_dm_request(
             if !db.dm_answer_request(&task_member, accept, now)? {
                 return Ok(None);
             }
-            Ok(shared_room(&db, &task_member, &ours, &preferred))
+            Ok(heard_room(&db, &task_member, &ours, &preferred))
         },
         "channels_dm_failed",
         "Could not answer the request",
@@ -466,7 +498,8 @@ pub async fn retry_room_dm(
     // Due at once: the resend loop sends it on its next look.
     let retried = blocking(
         move || {
-            let channel = match send_route(&db, &key, &task_member, &ours, now)? {
+            let ignores = |room: &str| crate::network::room_dm::dm_ignored(&task_member, room);
+            let channel = match send_route(&db, &key, &task_member, &ours, now, ignores)? {
                 Ok(channel) => channel,
                 Err(refused) => return Ok(Err(refused)),
             };
@@ -590,7 +623,7 @@ pub fn spawn_resends(app: crate::host::AppHandle) {
                     .unwrap_or_default()
                     .into_iter()
                     .map(|resend| {
-                        let room = shared_room(&db, &resend.member_pubkey, &ours, &resend.channel_id);
+                        let room = heard_room(&db, &resend.member_pubkey, &ours, &resend.channel_id);
                         let channel = room.clone().unwrap_or_else(|| resend.channel_id.clone());
                         let _ = db.dm_note_attempt(
                             &resend.member_pubkey,
@@ -660,6 +693,45 @@ mod tests {
 
         let many = (0..MAX_IGNORED_MEMBERS + 10).map(|i| entry(&format!("{i:064x}"), None)).collect();
         assert_eq!(clean_ignored_members(many).len(), MAX_IGNORED_MEMBERS);
+    }
+
+    /// Nothing goes to a member ignored in the room it would go through.
+    #[test]
+    fn an_ignored_member_is_not_written_to() {
+        let path = std::env::temp_dir().join(format!("ember-dm-route-{}-{}.db", std::process::id(), rand::random::<u64>()));
+        let db = Database::open_at(&path).unwrap();
+        let (room, ours, theirs) = ("c1".repeat(16), "aa".repeat(32), "bb".repeat(32));
+        let now = chrono::Utc::now().timestamp();
+        let route = |ignores: &dyn Fn(&str) -> bool| {
+            send_route(&db, &member_key(&theirs).unwrap(), &theirs, &ours, now, ignores).unwrap()
+        };
+        assert!(route(&|_| true).unwrap_err().contains("channels_dm_no_shared_room"));
+        db.insert_channel(&room, &"dd".repeat(32), "Room", "public", false, None, None).unwrap();
+        for member in [&ours, &theirs] {
+            db.upsert_channel_member(&room, member, "n", now, None).unwrap();
+        }
+        assert_eq!(route(&|_| false), Ok(room.clone()));
+        assert!(route(&|at| at == room).unwrap_err().contains("channels_dm_ignored"));
+        assert_eq!(route(&|at| at == "another"), Ok(room.clone()), "ignored somewhere else only");
+
+        // Another room both are in takes over from one they are ignored in,
+        // whichever they were last seen in or the conversation went through.
+        let second = "c2".repeat(16);
+        db.insert_channel(&second, &"dd".repeat(32), "Second", "public", false, None, None).unwrap();
+        for member in [&ours, &theirs] {
+            db.upsert_channel_member(&second, member, "n", now - 60, None).unwrap();
+        }
+        db.dm_record_outgoing(&theirs, "n", &room, &"01".repeat(16), "hi", now, now, now + 60).unwrap();
+        assert_eq!(route(&|_| false), Ok(room.clone()), "the room it goes through");
+        assert_eq!(route(&|at| at == room), Ok(second.clone()));
+        assert_eq!(route(&|at| at == second), Ok(room.clone()));
+        assert!(route(&|_| true).unwrap_err().contains("channels_dm_ignored"));
+        assert_eq!(shared_rooms(&db, &theirs, &ours, &second), [second.clone(), room.clone()]);
+        assert_eq!(shared_rooms(&db, &theirs, &ours, "gone"), [room, second], "last seen in first");
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]

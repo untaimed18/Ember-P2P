@@ -72,6 +72,7 @@
     formatDateTime,
     formatRelativeTime,
     formatLiveSpeed,
+    nameLookalikes,
     shortPubkey,
   } from '$lib/utils';
   import {
@@ -213,6 +214,7 @@
     searchEnterTarget,
     sectionRooms,
   } from '$lib/channelSections';
+  import { afterJoin, canChangeBan } from '$lib/channelActions';
   import { LIKELY_SPAM_SCORE, listingSpamScores } from '$lib/channelListingSpam';
   import { isApplePlatform, shortcutAltSymbol, shortcutModAria, shortcutModSymbol } from '$lib/platform';
   import { isShortcutLetter } from '$lib/shortcutKey';
@@ -220,7 +222,9 @@
   let channelList = $derived($channelsStore.filter((c) => !c.deleted));
   let joinedCount = $derived(channelList.filter((c) => c.in_room).length);
   let selectedId = $derived($activeChannelId);
-  let members: ChannelMemberInfo[] = $state([]);
+  /** Raw: only ever replaced whole, on every message and presence change, and
+   *  every name lookup would pay for a deep proxy over a full room. */
+  let members: ChannelMemberInfo[] = $state.raw([]);
   let membersLoading = $state(false);
   let membersError: string | null = $state(null);
   /** The room `members` was read for. An empty list only means "just you"
@@ -255,8 +259,17 @@
   const ROOM_SIZES_MS = 30_000;
   let sizingRooms = false;
   let sizeRoomsAgain = false;
-  /** Set as the page goes, for work still waiting on an answer. */
+  /** Set as the page goes, for work still waiting on an answer. The page's
+   *  own derived values, `selectedId` among them, stay as they were then, so
+   *  comparing them says nothing any more. */
   let pageGone = false;
+
+  /** What went wrong, on the page, or as a pop-up once the page is gone. */
+  function showError(e: unknown) {
+    const text = translateError(e, m.error_operation_failed());
+    if (pageGone) toastError(text);
+    else error = text;
+  }
   let copyingInvite = $state(false);
   let deletingOwned = $state(false);
   let transferring = $state(false);
@@ -920,11 +933,23 @@
       ),
     ].sort((a, b) => a.localeCompare(b)),
   );
-  let memberNames = $derived(
-    Object.fromEntries(
-      members.map((mem) => [mem.member_pubkey, roomMemberLabel(mem)]),
-    ),
+  /** Who is on the roster and what they are called: moves only when that
+   *  does, where `members` moves with every message heard. */
+  let rosterNames = $derived(
+    members.map((mem) => `${mem.member_pubkey}\u0000${mem.nickname}`).join('\u0001'),
   );
+  /** How many go by each name, look-alikes together. Counted once per roster:
+   *  asked member by member, a full room compared every name with every other
+   *  each time anybody spoke. */
+  let nameCounts = $derived.by(() => {
+    void rosterNames;
+    return untrack(() => nameLookalikes(members.map((mem) => mem.nickname)));
+  });
+  let memberNames = $derived.by(() => {
+    void rosterNames;
+    void nameCounts;
+    return untrack(() => Object.fromEntries(members.map((mem) => [mem.member_pubkey, roomMemberLabel(mem)])));
+  });
   /** Discover rows from the last pass, by room id. Plain rather than state:
    *  written from inside `directoryList`, and read only there. */
   let discoverRowCache = new Map<string, ChannelInfo>();
@@ -1634,14 +1659,16 @@
         forgetChannelFavourite(channelId);
         forgetChannelIgnores(channelId);
         discovered = discovered.filter((item) => item.channel_id !== channelId);
-        if (selectedId === channelId) clearSelection();
+        // The store, not `selectedId`: from a page since left, this could
+        // close the room opened after coming back.
+        if ($activeChannelId === channelId) clearSelection();
         await tick();
         clearDraft(`ch:${channelId}`);
         setPendingReply(channelId, null);
         await refreshChannels().catch(() => {});
       }
     } catch (e) {
-      error = translateError(e, m.error_operation_failed());
+      showError(e);
     } finally {
       answeringDeleted = null;
       void loadDeletedElsewhere();
@@ -1993,6 +2020,7 @@
     returningToChannels = false;
     try {
       await refreshChannels();
+      if (pageGone) return;
       channelsLoaded = true;
       const current = selectedId;
       if (current && !$channelsStore.some((c) => c.channel_id === current && c.in_room)) {
@@ -2029,7 +2057,8 @@
         if (newest) await selectChannel(newest.channel_id);
       }
     } catch (e) {
-      error = translateError(e, m.error_operation_failed());
+      // Not as a pop-up: nobody asked for this, the page did on opening.
+      if (!pageGone) error = translateError(e, m.error_operation_failed());
     } finally {
       loading = false;
     }
@@ -2078,7 +2107,7 @@
       if (gen === membersGen && id === selectedId) {
         membersLoading = false;
         membersError = translateError(e, m.error_operation_failed());
-        if (notify) toastError(membersError);
+        if (notify && !pageGone) toastError(membersError);
       }
     }
   }
@@ -2120,6 +2149,9 @@
   }
 
   async function selectChannel(id: string) {
+    // The room on screen is known to the whole app, which keeps its badge and
+    // pop-ups quiet. Nothing is on screen once the page is gone.
+    if (pageGone) return;
     const ch = $channelsStore.find((c) => c.channel_id === id);
     if (!ch?.in_room) {
       // A joined row the directory cache drew while the room list itself has
@@ -2298,22 +2330,29 @@
         toastError(m.kad_clipboard_unavailable());
       }
     } catch (e) {
-      error = translateError(e, m.error_operation_failed());
+      showError(e);
     } finally {
       creating = false;
     }
   }
 
-  /** Open a room just joined or created, unless the user has opened or closed
-   *  one since that began (`openedFrom`, the room open then) or has unsaved
-   *  settings in the open one. They are told they joined instead. */
+  /** Open a room just joined or created, or say it was joined: see
+   *  `afterJoin`. */
   async function openJoinedRoom(
     joined: Pick<ChannelInfo, 'channel_id' | 'name' | 'in_room'>,
     openedFrom: string | null,
   ) {
-    if (selectedId === openedFrom && !roomSettingsDirty) {
+    const then = afterJoin({
+      pageGone,
+      selectedId,
+      openedFrom,
+      settingsDirty: roomSettingsDirty,
+      inRoom: joined.in_room,
+      joinedId: joined.channel_id,
+    });
+    if (then === 'open') {
       await selectChannel(joined.channel_id);
-    } else if (joined.in_room && selectedId !== joined.channel_id) {
+    } else if (then === 'toast') {
       toastSuccess(m.channels_joined_title({ room: joined.name }));
     }
   }
@@ -2351,7 +2390,7 @@
       void refreshChannels().catch(() => {});
       await openJoinedRoom(joined, openedFrom);
     } catch (e) {
-      error = translateError(e, m.error_operation_failed());
+      showError(e);
     } finally {
       if (discoveredId) {
         joiningIds = joiningIds.filter((channelId) => channelId !== discoveredId);
@@ -2605,7 +2644,7 @@
       void refreshChannels().catch(() => {});
       await openJoinedRoom(joined, openedFrom);
     } catch (e) {
-      error = translateError(e, m.error_operation_failed());
+      showError(e);
     } finally {
       joiningIds = joiningIds.filter((id) => id !== ch.channel_id);
     }
@@ -2680,7 +2719,7 @@
       forgetChannelIgnores(id);
       discovered = discovered.filter((item) => item.channel_id !== id);
       // Another room may have been opened since; it stays as it is.
-      if (selectedId === id) {
+      if ($activeChannelId === id) {
         clearSelection();
         resetSearch();
       }
@@ -2709,7 +2748,7 @@
       await loadAppSettings();
       if (selectedId) void refreshMembers(selectedId);
     } catch (e) {
-      error = translateError(e, m.error_operation_failed());
+      showError(e);
     } finally {
       claimingUsername = false;
     }
@@ -3053,11 +3092,7 @@
 
   function roomMemberLabel(mem: { nickname: string; member_pubkey: string; is_self: boolean }): string {
     if (mem.is_self) return m.channels_you();
-    return disambiguatedMemberName(
-      mem.nickname,
-      mem.member_pubkey,
-      members.map((other) => other.nickname),
-    );
+    return disambiguatedMemberName(mem.nickname, mem.member_pubkey, nameCounts);
   }
 
   /** Anyone other than yourself has a menu now: ignoring is available to every
@@ -4907,6 +4942,9 @@
                         : !selectedLibraryMembers.has(mem.member_pubkey.toLowerCase())
                           ? m.channels_library_member_closed()
                           : null}
+                    {@const banBlocked = canChangeBan(selected, mem, isChannelOwner(mem))
+                      ? null
+                      : m.error_channels_ban_protected()}
                     <details class="card-more">
                       <summary class="card-more-btn" title={m.common_more()} aria-haspopup="menu" aria-label={m.common_more()}>
                         <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -4997,17 +5035,21 @@
                               role="menuitem"
                               tabindex="-1"
                               disabled={moderationBusy}
-                              onclick={(e) => { closeCardMenu(e.currentTarget); void handleUnban(selected.channel_id, mem.member_pubkey); }}
-                            >{m.channels_unban()}</button>
+                              aria-disabled={banBlocked ? 'true' : undefined}
+                              aria-describedby={banBlocked ? `member-ban-why-${mem.member_pubkey}` : undefined}
+                              onclick={(e) => { if (banBlocked) return; closeCardMenu(e.currentTarget); void handleUnban(selected.channel_id, mem.member_pubkey); }}
+                            >{m.channels_unban()}{#if banBlocked}<span class="menu-reason" id="member-ban-why-{mem.member_pubkey}" aria-hidden="true">{banBlocked}</span>{/if}</button>
                           {:else if !isChannelOwner(mem)}
                             <button
                               type="button"
                               role="menuitem"
                               tabindex="-1"
-                              class="menu-item-danger"
+                              class:menu-item-danger={!banBlocked}
                               disabled={moderationBusy}
-                              onclick={(e) => { closeCardMenu(e.currentTarget); requestBan(mem); }}
-                            >{m.channels_ban()}</button>
+                              aria-disabled={banBlocked ? 'true' : undefined}
+                              aria-describedby={banBlocked ? `member-ban-why-${mem.member_pubkey}` : undefined}
+                              onclick={(e) => { if (banBlocked) return; closeCardMenu(e.currentTarget); requestBan(mem); }}
+                            >{m.channels_ban()}{#if banBlocked}<span class="menu-reason" id="member-ban-why-{mem.member_pubkey}" aria-hidden="true">{banBlocked}</span>{/if}</button>
                           {/if}
                         {/if}
                         {#if selected.is_owner && !mem.banned && !selected.successor_id}

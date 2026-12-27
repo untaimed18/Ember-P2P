@@ -511,6 +511,13 @@ pub enum SearchType {
 /// (`record_data || signature`). See [`IterativeSearch::set_record_filter`].
 pub type RecordFilter = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
+/// Only the records signed by `publisher`: for a key anybody may file under
+/// where one publisher's record is all that is wanted. Without it, junk under
+/// as many throwaway keys as a walk takes ended it before that one was read.
+pub fn published_by(publisher: [u8; 32]) -> RecordFilter {
+    Box::new(move |blob: &[u8]| publisher_key_from_record_data(blob) == Some(publisher))
+}
+
 /// One page a node served of the key a search is reading.
 #[derive(Debug, Clone, Copy)]
 struct ReadWindow {
@@ -3271,6 +3278,10 @@ impl SearchManager {
             // anything; keeping the two paths identical means the invariant
             // holds here even if that gate ever moves.
             if data.len() < 17 + 64 || data[1..17] != search.target.0 {
+                continue;
+            }
+            // Turned away here as it would be from the wire: the places are few.
+            if !search.shows(&data) {
                 continue;
             }
             // Register the blob exactly as the wire path does. A record we hold
@@ -7576,6 +7587,58 @@ mod tests {
         assert_eq!(search.unshown.len(), MAX_UNSHOWN_VERIFIED_PER_SEARCH);
         assert!(search.unshown_verified.values().all(|&n| n <= MAX_UNSHOWN_VERIFIED_PER_NODE));
         assert_eq!(search.results.len(), 1, "a record it does show is still checked and taken");
+    }
+
+    /// Anybody may file under a room's claim key, so four storers each full of
+    /// somebody's throwaway records ended the walk before the one that also
+    /// holds the nominee's had served it. Asked for by publisher it is found,
+    /// and junk in our own store takes none of the places kept for it.
+    #[test]
+    fn one_publishers_record_is_found_past_other_peoples_junk() {
+        const EACH: u16 = 100;
+        let nominee = SigningKey::from_bytes(&[9u8; 32]);
+        let wanted = {
+            let rec = SignedRecord::keyword("ubuntu", [0xEE; 16], [0u8; 32], 100, "claim", &nominee);
+            let mut blob = rec.data.clone();
+            blob.extend_from_slice(&rec.signature);
+            blob
+        };
+        let target = keyword_target("ubuntu");
+        let found = |by_publisher: bool| {
+            let mut rt = RoutingTable::new(make_id(0x00), false);
+            let bases: HashMap<EmberNodeId, u16> = [(0xF0, 0u16), (0xE0, 1000), (0xD0, 2000), (0xC0, 3000)]
+                .into_iter()
+                .map(|(byte, base)| {
+                    rt.add_contact(make_contact(byte));
+                    (make_id(byte), base)
+                })
+                .collect();
+            let mut sm = SearchManager::new();
+            let sid = sm.start_find_value(target, vec![], &rt).expect("slot");
+            if by_publisher {
+                sm.get_mut(sid).unwrap().set_record_filter(published_by(nominee.verifying_key().to_bytes()));
+            }
+            let own: Vec<Vec<u8>> = (0..MAX_LOCAL_SEED_RESULTS as u16)
+                .map(|i| signed_value_blob("ubuntu", 9000 + i))
+                .collect();
+            let seeded = sm.seed_local_results(sid, make_id(0x00), own);
+            assert_eq!(seeded, if by_publisher { 0 } else { MAX_LOCAL_SEED_RESULTS });
+            let search = sm.get_mut(sid).unwrap();
+            drive_value_search(search, |node, start| {
+                let base = bases[node];
+                let mut held: Vec<Vec<u8>> =
+                    (0..EACH).map(|i| signed_value_blob("ubuntu", base + i)).collect();
+                if base == 3000 {
+                    held.push(wanted.clone());
+                }
+                let order: Vec<usize> = (0..held.len()).collect();
+                page_of(&held, &order, start)
+            });
+            assert!(search.poll_complete());
+            search.results.iter().any(|r| r.data == wanted)
+        };
+        assert!(!found(false), "the junk fills an unfiltered walk, or this proves nothing");
+        assert!(found(true));
     }
 
     /// Two hosts that answer first, each with one record of their own a page

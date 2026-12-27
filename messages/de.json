@@ -4721,6 +4721,7 @@
   "error_channels_message_size_invalid": "Diese Nachricht ist leer oder zu lang. Kürzen Sie sie und versuchen Sie es erneut.",
   "error_channels_message_too_long_to_send": "Diese Nachricht ist zu lang, um sie in einen Kanal zu senden. Kürze sie und versuche es erneut.",
   "error_channels_ban_protected": "Moderatoren können keine anderen Moderatoren sperren und keine Sperre des Besitzers aufheben",
+  "error_channels_dm_ignored": "Sie ignorieren dieses Mitglied",
   "error_channels_xfer_source_changed": "Die Datei wurde geändert oder verschoben, bevor sie angeboten werden konnte",
   "error_channels_reply_target_invalid": "Die Nachricht, auf die Sie antworten, ist nicht in diesem Kanal",
   "error_channels_create_failed": "Kanal konnte nicht erstellt werden: {detail}",

@@ -256,6 +256,8 @@ pub struct ChannelMemberInfo {
     pub room_heard_since: i64,
     pub room_heard_at: i64,
     pub banned: bool,
+    /// The ban is the owner's, which a moderator may not lift.
+    pub banned_by_owner: bool,
     pub is_self: bool,
     pub moderator: bool,
     /// `BLAKE3(pubkey)[..16]` hex — the Friend ID for this member. Empty when
@@ -294,6 +296,7 @@ impl ChannelMemberInfo {
             room_heard_since: marks.heard.since,
             room_heard_at: marks.heard.at,
             banned: row.banned,
+            banned_by_owner: false,
             is_self,
             moderator: row.moderator,
             ember_hash,
@@ -848,6 +851,14 @@ async fn discard_partial_channel(state: &AppState, channel_id: &str) {
     );
 }
 
+/// A new room's claim on its name was granted or refused.
+async fn settle_name_claim(state: &AppState, name_key: String) {
+    let db = state.db.clone();
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || db.forget_unsettled_name_claim(&name_key)).await {
+        tracing::warn!(error = %e, "could not settle a room's name claim");
+    }
+}
+
 #[ember_macros::command]
 pub async fn list_channels(state: crate::host::State<'_, AppState>) -> Result<Vec<ChannelInfo>, String> {
     require_ember(&state).await?;
@@ -964,12 +975,17 @@ pub async fn create_channel(
     }
     let username = require_channel_username(&state).await?;
     let username = reassert_channel_username(&state, &username).await?;
-    // Derived from our identity, so the room can be found again from it.
-    let (ident, derived) = {
+    // Derived from our identity, so the room can be found again from it; and
+    // an earlier attempt's at this name, when that one never heard whether the
+    // name was granted.
+    let name_key = crate::network::rendezvous::channel_name_registry_key(&name);
+    let (ident, derived, retried) = {
         let db = state.db.clone();
         let identity_seed = state.identity.ed25519_secret_key;
+        let name_key = name_key.clone();
+        let now = chrono::Utc::now().timestamp();
         tokio::task::spawn_blocking(move || {
-            crate::network::channel_membership::mint_owned_room_identity(&db, &identity_seed)
+            crate::network::channel_membership::owned_room_identity_for_name(&db, &identity_seed, &name_key, now)
         })
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
@@ -1019,8 +1035,9 @@ pub async fn create_channel(
 
     // Bounded and fatal, unlike the username re-claim above: this call is what
     // makes the name ours, so proceeding without an answer would publish a room
-    // under a name the registry never granted. `discard_partial_channel` leaves
-    // no trace, so a timeout is simply a retry.
+    // under a name the registry never granted. After a timeout it may have been
+    // all the same: the room goes, and the next attempt at this name makes the
+    // same one again (`owned_room_identity_for_name`).
     if let Err(e) = registry_call(crate::network::rendezvous::claim_channel_name(
         &url,
         &ident.channel_id,
@@ -1032,6 +1049,11 @@ pub async fn create_channel(
     .await
     {
         discard_partial_channel(&state, &channel_id_hex).await;
+        // Refused outright, so not ours. A repeat of an earlier claim keeps
+        // its note: the server refuses one it takes for a replay as well.
+        if !retried && !matches!(e, crate::network::rendezvous::ChannelRegistryError::Unavailable) {
+            settle_name_claim(&state, name_key).await;
+        }
         return Err(registry_fail(e, RegistryOp::Name));
     }
 
@@ -1039,16 +1061,12 @@ pub async fn create_channel(
     if let Err(e) =
         record_self_member(&state, &channel_id_hex, &nickname, "channels_create_failed").await
     {
-        let _ = registry_call(crate::network::rendezvous::delete_channel_registry(
-            &url,
-            &ident.channel_id,
-            &ident.pubkey,
-            &channel_seed,
-        ))
-        .await;
+        // The name stays claimed for the next attempt. Deleting the room from
+        // the registry would retire its name for good.
         discard_partial_channel(&state, &channel_id_hex).await;
         return Err(e);
     }
+    settle_name_claim(&state, name_key).await;
 
     if !private {
         let record = SignedRecord::channel_index(
@@ -1119,7 +1137,7 @@ pub async fn create_channel(
     // An empty topic, welcome and lists cannot overrun the record budget, so
     // this only fires if those limits are ever changed out from under it.
     if let Some(moderation) = moderation {
-        if let Err(e) = queue_signed_record(&state, moderation).await {
+        if let Err(e) = queue_owner_snapshot(&state, moderation) {
             tracing::warn!(
                 channel_id = %channel_id_hex,
                 error = %e,
@@ -1680,29 +1698,6 @@ pub(crate) async fn step_out_of_room(state: &AppState, channel_id: &str) -> Resu
     if !left {
         return Ok(false);
     }
-    if let Ok(bytes) = hex::decode(&channel_id) {
-        if let Ok(id) = <[u8; 16]>::try_from(bytes.as_slice()) {
-            let _ = crate::commands::errors::bounded_send(
-                &state.network_tx,
-                NetworkCommand::DropChannelTransfers {
-                    channel_id: id,
-                    member: None,
-                },
-            )
-            .await;
-            // Tell the room now, on the mesh, rather than leaving everyone to
-            // notice we stopped beating. The DHT tombstone below is the copy
-            // that reaches members who are offline at this moment; this is the
-            // one that reaches the people currently looking at the roster.
-            let _ = state
-                .network_tx
-                .try_send(NetworkCommand::AnnounceChannelPresence {
-                    channel_id: id,
-                    departed: true,
-                    done: None,
-                });
-        }
-    }
     // Same presence key, newer timestamp, CHANNEL_FLAG_DEPARTED. Ingest on
     // this build drops the member; the store TTL is short. Not a new wire
     // type — flags already lived in file_size — so older peers treat this as
@@ -1723,6 +1718,30 @@ pub(crate) async fn step_out_of_room(state: &AppState, channel_id: &str) -> Resu
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::warn!(channel_id = %channel_id, error = %e, "could not record the departure notice as owed"),
         Err(e) => tracing::warn!(channel_id = %channel_id, error = %e, "departure notice task failed"),
+    }
+    if let Ok(id) = channel_id_bytes(&channel_id) {
+        // Tell the room now, on the mesh, rather than leaving everyone to
+        // notice we stopped beating. The DHT tombstone above is the copy that
+        // reaches members who are offline at this moment; this is the one that
+        // reaches the people currently looking at the roster, and it has the
+        // tombstone published within a second rather than at the next minute.
+        let _ = state
+            .network_tx
+            .try_send(NetworkCommand::AnnounceChannelPresence {
+                channel_id: id,
+                departed: true,
+                done: None,
+            });
+        // After it: this closes the relay tunnels the room's transfers held,
+        // which can be the only way out for a goodbye.
+        let _ = crate::commands::errors::bounded_send(
+            &state.network_tx,
+            NetworkCommand::DropChannelTransfers {
+                channel_id: id,
+                member: None,
+            },
+        )
+        .await;
     }
     Ok(true)
 }
@@ -2053,17 +2072,27 @@ pub async fn list_channel_members(
     let our_pk = hex::encode(state.identity.ed25519_public_key);
     let id = channel_id_bytes(&channel_id)?;
     let db = state.db.clone();
-    let rows = tokio::task::spawn_blocking(move || db.list_channel_members(&channel_id))
-        .await
-        .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
-        .map_err(|e| coded_ctx("channels_members_failed", "Failed to list members", e))?;
+    let (rows, owners_bans) = tokio::task::spawn_blocking(move || {
+        let rows = db.list_channel_members(&channel_id)?;
+        let owners_bans = if rows.iter().any(|row| row.banned) {
+            db.owner_banned_channel_members(&channel_id)?
+        } else {
+            Default::default()
+        };
+        anyhow::Ok((rows, owners_bans))
+    })
+    .await
+    .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
+    .map_err(|e| coded_ctx("channels_members_failed", "Failed to list members", e))?;
     // After the rows, so what they are judged by is never the older of the two.
     let marks = channel_presence::marks().lock().room(&id);
     Ok(rows
         .into_iter()
         .map(|row| {
             let is_self = row.member_pubkey.eq_ignore_ascii_case(&our_pk);
-            ChannelMemberInfo::from_stored(row, is_self, &marks)
+            let mut info = ChannelMemberInfo::from_stored(row, is_self, &marks);
+            info.banned_by_owner = info.banned && owners_bans.contains(&info.member_pubkey);
+            info
         })
         .collect())
 }
@@ -3633,7 +3662,7 @@ async fn try_commit_channel_moderation(
     // record from them, so the STORE result was never acted on — only logged.
     // Waiting for it cost up to DEFAULT_FIND_TIMEOUT_MS while holding
     // MODERATION_LOCK, which stalls owner actions in every other room too.
-    if let Err(e) = queue_signed_record(state, record).await {
+    if let Err(e) = queue_owner_snapshot(state, record) {
         tracing::warn!(
             channel_id = %owned.row.channel_id,
             error = %e,
@@ -6770,6 +6799,28 @@ pub(crate) async fn queue_signed_record(state: &AppState, record: SignedRecord) 
     Ok(())
 }
 
+/// [`queue_signed_record`] for an owner's snapshot, which waits for room in a
+/// full queue: the room hears of the edit from nothing else. It waits apart
+/// from the caller, who holds `MODERATION_LOCK`.
+fn queue_owner_snapshot(state: &AppState, record: SignedRecord) -> Result<(), String> {
+    use tokio::sync::mpsc::error::TrySendError;
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    match state.network_tx.try_send(NetworkCommand::PublishEmberRecord {
+        record: Box::new(record),
+        tx,
+    }) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(command)) => {
+            let network_tx = state.network_tx.clone();
+            tokio::spawn(async move {
+                let _ = network_tx.send(command).await;
+            });
+            Ok(())
+        }
+        Err(TrySendError::Closed(_)) => Err(coded("network_busy", "The network task is unavailable")),
+    }
+}
+
 async fn start_signed_record(
     state: &AppState,
     record: SignedRecord,
@@ -6825,7 +6876,7 @@ pub(crate) async fn find_raw_keys_counted(
     let (tx, rx) = tokio::sync::oneshot::channel();
     state
         .network_tx
-        .try_send(NetworkCommand::FindEmberKeys { keys, tx })
+        .try_send(NetworkCommand::FindEmberKeys { keys, publisher: None, tx })
         .map_err(|e| coded_ctx("network_busy", "Network busy", e))?;
     let pending = await_reply(rx, "channels_gather_failed", "No response from network").await??;
     let responded = pending.responded.clone();

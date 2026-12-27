@@ -77,6 +77,20 @@ const SILENT_TRIES: u32 = 3;
 /// announcing our own libraries again.
 const UPKEEP_EVERY: Duration = Duration::from_secs(1);
 
+/// When the offer of a fetched file is sent again, after the first, while its
+/// asker has not said it arrived: soon, since they hold a receive for it, and
+/// both inside the time they keep the stream port that came behind it.
+const OFFER_REPEATS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
+
+/// An offer made out of our library, as sent, until it is heard of.
+struct OfferRepeat {
+    channel_id: [u8; 16],
+    peer: [u8; 32],
+    frame: Vec<u8>,
+    sent_at: Instant,
+    repeats: usize,
+}
+
 /// Where one fetch of ours stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PullStage {
@@ -216,6 +230,8 @@ pub(super) struct LibraryState {
     ask_rates: HashMap<([u8; 16], [u8; 32]), VecDeque<Instant>>,
     /// Fetches over the rate waiting for [`BUSY_AFTER`], by member.
     over_rate: HashMap<([u8; 16], [u8; 32]), usize>,
+    /// Offers of ours whose asker has not said they arrived.
+    offers: HashMap<[u8; 16], OfferRepeat>,
     /// Fetches being readied, by transfer id, with the member each is for.
     preparing: HashMap<[u8; 16], ([u8; 16], [u8; 32])>,
     /// Transfers we are sending out of a library: the room, and the library
@@ -240,6 +256,7 @@ impl LibraryState {
             fetch_rates: HashMap::new(),
             ask_rates: HashMap::new(),
             over_rate: HashMap::new(),
+            offers: HashMap::new(),
             preparing: HashMap::new(),
             serving: HashMap::new(),
             upkeep_at: None,
@@ -257,6 +274,27 @@ impl LibraryState {
         }
         *held += 1;
         true
+    }
+
+    /// Offers to send again now, those no longer `waiting` for an answer
+    /// dropped. Each is counted as sent.
+    fn offers_due(&mut self, waiting: impl Fn(&[u8; 16]) -> bool, now: Instant) -> Vec<([u8; 16], [u8; 32], Vec<u8>)> {
+        self.offers.retain(|id, offer| offer.repeats < OFFER_REPEATS.len() && waiting(id));
+        self.offers
+            .values_mut()
+            .filter(|offer| now.saturating_duration_since(offer.sent_at) >= OFFER_REPEATS[offer.repeats])
+            .map(|offer| {
+                offer.repeats += 1;
+                (offer.channel_id, offer.peer, offer.frame.clone())
+            })
+            .collect()
+    }
+
+    /// `peer` has the offer.
+    fn offer_heard(&mut self, xfer_id: &[u8; 16], peer: &[u8; 32]) {
+        if self.offers.get(xfer_id).is_some_and(|offer| offer.peer == *peer) {
+            self.offers.remove(xfer_id);
+        }
     }
 
     fn over_rate_answered(&mut self, channel_id: [u8; 16], peer: [u8; 32]) {
@@ -826,6 +864,11 @@ async fn on_request(
     }
 }
 
+/// The asker of a file offered out of our library says the offer arrived.
+pub(super) fn offer_heard(state: &mut NetworkState, xfer_id: &[u8; 16], peer: &[u8; 32]) {
+    state.room_library.offer_heard(xfer_id, peer);
+}
+
 /// Receives running, being readied, or held for the offer of a fetch.
 fn receives_held(state: &NetworkState) -> usize {
     state.xfer_recv.len() + state.xfer_accepting.len() + state.room_library.held_receives()
@@ -1097,6 +1140,8 @@ pub(super) async fn accept_pulled_offer(
     if !channel_member_on_roster(state, db, channel_id, &offer.sender) {
         let reply = ember::channel::encode_xfer_reply(&key, &me, &offer.sender, &xfer_id, ember::channel::XferReply::Decline);
         send_xfer_frame(socket, state, db, channel_id, offer.sender, &reply).await;
+        // The offer can come again, with the fetch gone that it answered.
+        remember_declined_xfer(xfer_id, channel_id, offer.sender, reply);
         emit_pull(app_handle, &xfer_id, &pull, "not_allowed");
         return;
     }
@@ -1112,6 +1157,8 @@ pub(super) async fn accept_pulled_offer(
     if name != pull.name || offer.size != pull.size || taken {
         let reply = ember::channel::encode_xfer_reply(&key, &me, &offer.sender, &xfer_id, ember::channel::XferReply::Decline);
         send_xfer_frame(socket, state, db, channel_id, offer.sender, &reply).await;
+        // The offer can come again, with the fetch gone that it answered.
+        remember_declined_xfer(xfer_id, channel_id, offer.sender, reply);
         emit_pull(app_handle, &xfer_id, &pull, "unavailable");
         return;
     }
@@ -1172,6 +1219,12 @@ pub(super) async fn drive_room_libraries(
     }
     let sending = &state.xfer_send;
     state.room_library.serving.retain(|xfer_id, _| sending.contains_key(xfer_id));
+    let again = state
+        .room_library
+        .offers_due(|id| sending.get(id).is_some_and(|send| !send.accepted), now);
+    for (channel_id, peer, frame) in again {
+        send_xfer_frame(socket, state, db, channel_id, peer, &frame).await;
+    }
 
     // Fetches whose turn has come, oldest first, while receives are free.
     let free = ember::channel::XFER_MAX_ACTIVE.saturating_sub(receives_held(state));
@@ -1280,8 +1333,13 @@ async fn apply_work(
             }
             let (tx, _rx) = oneshot::channel();
             match start_xfer_offer(socket, state, db, app_handle, offer, tx).await {
-                Ok(()) => {
+                Ok(frame) => {
                     state.room_library.serving.insert(xfer_id, (channel_id, folders));
+                    let sent_at = Instant::now();
+                    state
+                        .room_library
+                        .offers
+                        .insert(xfer_id, OfferRepeat { channel_id, peer, frame, sent_at, repeats: 0 });
                 }
                 Err(error) => {
                     let reason = if error.contains("channels_xfer_busy") {
@@ -1602,6 +1660,36 @@ mod tests {
         library.ask_again(later);
         assert_eq!(library.due(1, later + FETCH_RETRY_AFTER), vec![id(2)]);
         assert_eq!(library.due(2, later + FETCH_RETRY_AFTER), vec![id(2), silent]);
+    }
+
+    /// An offer out of our library goes again twice while nothing is heard of
+    /// it, and no more once its asker has it, takes it, or it is gone.
+    #[test]
+    fn a_library_offer_is_repeated_until_it_is_heard_of() {
+        let mut library = LibraryState::new();
+        let now = Instant::now();
+        let offer = |library: &mut LibraryState, n: u8| {
+            let repeat = OfferRepeat { channel_id: ROOM, peer: STRANGER, frame: vec![n], sent_at: now, repeats: 0 };
+            library.offers.insert(id(n), repeat);
+        };
+        offer(&mut library, 1);
+        let mut sent = Vec::new();
+        for second in 0..60 {
+            let at = now + Duration::from_secs(second);
+            sent.extend(library.offers_due(|_| true, at).into_iter().map(|_| second));
+        }
+        assert_eq!(sent, [5, 20]);
+        assert!(library.offers.is_empty(), "nothing kept past the last");
+
+        let later = now + Duration::from_secs(6);
+        offer(&mut library, 2);
+        library.offer_heard(&id(2), &OWNER);
+        assert_eq!(library.offers.len(), 1, "only its own asker can say so");
+        library.offer_heard(&id(2), &STRANGER);
+        assert!(library.offers_due(|_| true, later).is_empty());
+        offer(&mut library, 3);
+        assert!(library.offers_due(|_| false, later).is_empty(), "taken, or gone");
+        assert!(library.offers.is_empty());
     }
 
     /// As many over-rate fetches of one member are answered as they can have

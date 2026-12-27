@@ -217,7 +217,7 @@ pub(super) async fn start_xfer_offer(
     app_handle: &crate::host::AppHandle,
     offer: OutgoingXferOffer,
     reply: oneshot::Sender<Result<(), String>>,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let OutgoingXferOffer { channel_id, peer, xfer_id, path, name, size, root, stamp } = offer;
     let fail = |reply: oneshot::Sender<Result<(), String>>, error: String| {
         let _ = reply.send(Err(error.clone()));
@@ -284,7 +284,7 @@ pub(super) async fn start_xfer_offer(
     // After the offer, so the recipient has the offer before the port
     // it belongs to.
     offer_xfer_stream(socket, state, db, channel_id, peer, xfer_id, key, path, size, root).await;
-    Ok(())
+    Ok(sealed)
 }
 
 /// A member's address, when we hold a live direct session with them. A member
@@ -1404,6 +1404,9 @@ pub(super) async fn apply_xfer_offer(
                 ember::channel::XferReply::Decline,
             );
             send_xfer_frame(socket, state, db, channel_id, offer.sender, &plain).await;
+            // The fetch is forgotten by now, and the offer can come again: it
+            // would be prompted for.
+            remember_declined_xfer(offer.xfer_id, channel_id, offer.sender, plain);
             return;
         }
         super::room_library::OfferClaim::None => {}
@@ -2003,6 +2006,7 @@ pub(super) async fn answer_xfer_offer(
 
 pub(super) fn apply_xfer_block_request(
     state: &mut NetworkState,
+    app_handle: &crate::host::AppHandle,
     xfer_id: [u8; 16],
     sender: [u8; 32],
     offset: u64,
@@ -2011,12 +2015,25 @@ pub(super) fn apply_xfer_block_request(
     let Some(send) = state.xfer_send.get_mut(&xfer_id) else {
         return;
     };
-    if send.peer != sender || !send.accepted {
+    if send.peer != sender {
         return;
     }
-    send.enqueue(offset, count);
+    let accepts = send.take_request(offset, count);
     // Started now so the blocks are in memory by the next tick, which sends them.
     send.pump_reads();
+    if accepts {
+        emit_xfer_update(
+            app_handle,
+            &xfer_id,
+            &send.channel_id,
+            &send.peer,
+            "send",
+            &send.name,
+            send.size,
+            0,
+            "accepted",
+        );
+    }
 }
 
 /// End a receive whose part file could not be written.
@@ -2650,7 +2667,7 @@ pub(super) async fn drive_channel_transfers(
     // below rather than returning. A node doing both at once would otherwise
     // stop asking for its own blocks whenever it was busy answering someone
     // else's, and the two transfers would take turns stalling each other.
-    'sending: for xfer_id in senders {
+    for &xfer_id in &senders {
         // Reads happen off the loop: what was asked for and is not in memory
         // yet waits its turn.
         let Some(send) = state.xfer_send.get_mut(&xfer_id) else {
@@ -2685,14 +2702,19 @@ pub(super) async fn drive_channel_transfers(
             }
             continue;
         }
-        // Everything the block needs is copied out while the borrow is live,
-        // so the body below is free to touch `state` again for the send.
-        while let Some((block, channel_id, peer, key, size)) =
-            state.xfer_send.get(&xfer_id).and_then(|send| {
+    }
+    let mut turns = ember::xfer::SendTurns::new(senders.clone(), state.xfer_send_last);
+    'sending: {
+        while let Some(xfer_id) = turns.next(|id| state.xfer_send.get(id).is_some_and(|send| send.next_ready().is_some())) {
+            // Everything the block needs is copied out while the borrow is live,
+            // so the body below is free to touch `state` again for the send.
+            let Some((block, channel_id, peer, key, size)) = state.xfer_send.get(&xfer_id).and_then(|send| {
                 let block = send.next_ready()?;
                 Some((block, send.channel_id, send.peer, send.key, send.size))
-            })
-        {
+            }) else {
+                turns.drop_current();
+                continue;
+            };
             if !xfer_block_rate_ok(state) {
                 // Out of budget for this tick. The block is still queued, so
                 // the next tick picks it up rather than dropping it on the
@@ -2719,14 +2741,17 @@ pub(super) async fn drive_channel_transfers(
                 .get_mut(&xfer_id)
                 .and_then(|send| send.take_ready(block))
             else {
-                break;
+                turns.drop_current();
+                continue;
             };
             let Some(plain) =
                 ember::channel::encode_xfer_block_data(&key, &me, &peer, &xfer_id, offset, &buf)
             else {
-                break;
+                turns.drop_current();
+                continue;
             };
             send_xfer_frame(socket, state, db, channel_id, peer, &plain).await;
+            state.xfer_send_last = Some(xfer_id);
             if let Some(send) = state.xfer_send.get_mut(&xfer_id) {
                 send.note_sent();
                 if let Some(_pct) = send.progress_step() {
@@ -2745,8 +2770,10 @@ pub(super) async fn drive_channel_transfers(
                 }
             }
         }
-        // What was just sent may have made room for the next window.
-        if let Some(send) = state.xfer_send.get_mut(&xfer_id) {
+    }
+    // What was just sent may have made room for the next window.
+    for xfer_id in &senders {
+        if let Some(send) = state.xfer_send.get_mut(xfer_id) {
             send.pump_reads();
         }
     }
@@ -2763,6 +2790,11 @@ pub(super) async fn drive_channel_transfers(
         }
         let (channel_id, peer, key) = (recv.channel_id, recv.peer, recv.key);
         let runs = recv.next_requests(now);
+        if recv.accept_again(!runs.is_empty(), now) {
+            let plain =
+                ember::channel::encode_xfer_reply(&key, &me, &peer, &xfer_id, ember::channel::XferReply::Accept);
+            send_xfer_frame(socket, state, db, channel_id, peer, &plain).await;
+        }
         for (start, count) in runs {
             let plain =
                 ember::channel::encode_xfer_block_request(&key, &me, &peer, &xfer_id, start, count);

@@ -2234,6 +2234,169 @@ mod beacon_flood_cap_tests {
 }
 
 #[cfg(test)]
+mod departure_ingest_tests {
+    use super::{channel_presence, ingest_channel_presence_records};
+    use crate::network::ember::channel::{self, ChannelIdentity};
+    use crate::network::ember::dht::publish::SignedRecord;
+    use crate::storage::database::Database;
+    use ed25519_dalek::SigningKey;
+
+    /// A walk that finds what a member published before leaving, and not the
+    /// notice that they left, does not put them back; what they publish on
+    /// coming back does.
+    #[test]
+    fn a_walk_does_not_bring_back_a_member_who_left() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-departure-ingest-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Database::open_at(&path).unwrap();
+        let room = ChannelIdentity::generate();
+        let room_hex = hex::encode(room.channel_id);
+        db.insert_channel(&room_hex, &hex::encode(room.pubkey), "Room", "public", false, None, None)
+            .unwrap();
+        let ann = SigningKey::from_bytes(&rand::random());
+        let ann_pk = ann.verifying_key().to_bytes();
+        let us = [9u8; 32];
+        let now = chrono::Utc::now().timestamp();
+        let record = |at: i64, departed: bool| {
+            let signed = SignedRecord::channel_presence_v1_at(
+                "Ann",
+                Default::default(),
+                room.channel_id,
+                room.pubkey,
+                &channel::public_join_secret(&room.pubkey),
+                false,
+                channel::presence_epoch(at),
+                departed,
+                &[7; 32],
+                &ann,
+                at,
+            );
+            [signed.data.clone(), signed.signature.to_vec()].concat()
+        };
+        let walk = |found: Vec<Vec<u8>>| ingest_channel_presence_records(&db, &us, room.channel_id, &found);
+        let held = || db.channel_member_status(&room_hex, &hex::encode(ann_pk)).unwrap().is_some();
+
+        assert!(walk(vec![record(now - 120, false)]).roster_changed);
+        assert!(held());
+        // Her notice, heard on the mesh or found by a walk, and the older
+        // record alone after it.
+        assert!(walk(vec![record(now - 60, true)]).roster_changed);
+        assert!(!held());
+        assert!(!walk(vec![record(now - 120, false)]).roster_changed);
+        assert!(!held(), "from before she left");
+        assert!(walk(vec![record(now - 30, false)]).roster_changed);
+        assert!(held(), "and back since");
+
+        // A clock ten minutes fast: every stamp is ahead of ours, and only
+        // their order among themselves says what came last.
+        let fast = now + 600;
+        assert!(walk(vec![record(fast, true)]).roster_changed);
+        assert!(!held());
+        walk(vec![record(fast - 60, false)]);
+        assert!(!held(), "from before she left, by her own clock");
+        walk(vec![record(fast, true), record(fast + 30, false)]);
+        assert!(held(), "back since, by her own clock");
+
+        // Her notice found while she is not listed is remembered too.
+        assert!(db.remove_channel_member(&room_hex, &hex::encode(ann_pk), now + 5).unwrap());
+        channel_presence::marks().lock().forget_room(&room.channel_id);
+        walk(vec![record(now - 60, true)]);
+        walk(vec![record(now - 120, false)]);
+        assert!(!held(), "left before we had her on the roster");
+
+        channel_presence::marks().lock().forget_room(&room.channel_id);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod claim_lookup_tests {
+    use super::claim_awaited_from;
+    use crate::storage::database::Database;
+
+    /// A claim is looked for from the nominee alone, and only once the owner
+    /// has been silent for as long as they said.
+    #[test]
+    fn a_claim_is_awaited_from_the_nominee_after_the_owners_silence() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-claim-awaited-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Database::open_at(&path).unwrap();
+        let (room, nominee) = ("d5".repeat(16), [6u8; 32]);
+        db.insert_channel(&room, &"ee".repeat(32), "Room", "public", false, None, None).unwrap();
+        let last = 1_700_000_000;
+        let snapshot = |at: i64, nominee: [u8; 32]| {
+            db.apply_channel_moderation(
+                &room, "", "", at, &[], &[], Some(&[5; 32]), Some(&nominee), Some(30), None, None, None,
+            )
+            .unwrap()
+        };
+        let awaited = |now: i64| claim_awaited_from(&db, &db.get_channel(&room).unwrap().unwrap(), now);
+        assert_eq!(awaited(last), None, "nobody named");
+        assert!(snapshot(last, nominee));
+        assert_eq!(awaited(last + 29 * 86_400), None, "not silent for long enough");
+        assert_eq!(awaited(last + 30 * 86_400), Some(nominee));
+        assert!(snapshot(last + 1, [0; 32]));
+        assert_eq!(awaited(last + 60 * 86_400), None, "the nomination withdrawn");
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_snapshot_retry_tests {
+    use super::{owner_snapshot_retry_from, owner_snapshot_retry_stamp, owner_snapshot_room, OWNER_SNAPSHOT_RETRY_SECS};
+    use crate::network::ember::channel::{schedule_due, ChannelIdentity, MODERATION_REPUBLISH_SECS};
+    use crate::network::ember::dht::publish::SignedRecord;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_snapshot_that_did_not_go_is_due_again_soon_and_never_later_than_before() {
+        let due_in = |last: Option<i64>, wait: i64| {
+            schedule_due(owner_snapshot_retry_from(last, NOW), NOW + wait, MODERATION_REPUBLISH_SECS)
+        };
+        assert!(!due_in(Some(NOW - 60), OWNER_SNAPSHOT_RETRY_SECS - 1));
+        assert!(due_in(Some(NOW - 60), OWNER_SNAPSHOT_RETRY_SECS));
+        assert!(due_in(None, 0), "no pass yet: due as it was");
+        assert!(due_in(Some(NOW - MODERATION_REPUBLISH_SECS), 0), "due already");
+        let sooner = owner_snapshot_retry_stamp(NOW - 100);
+        assert_eq!(owner_snapshot_retry_from(Some(sooner), NOW), sooner);
+    }
+
+    #[test]
+    fn only_a_moderation_snapshot_is_tracked_as_one() {
+        let room = ChannelIdentity::generate();
+        let snapshot = SignedRecord::channel_moderation_at(
+            "",
+            "",
+            &[],
+            &[],
+            &crate::commands::channels::new_room_tail([4; 32], None, "Lobby"),
+            room.channel_id,
+            room.pubkey,
+            false,
+            &room.signing_key,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(owner_snapshot_room(&snapshot), Some(room.channel_id));
+        let listing = SignedRecord::channel_index("Lobby", room.channel_id, room.pubkey, false, None, &room.signing_key);
+        assert_eq!(owner_snapshot_room(&listing), None);
+    }
+}
+
+#[cfg(test)]
 mod presence_beat_tests {
     use super::rendezvous_room_selection_tests::room;
     use super::{beat_stamp_due_at, rooms_due_a_beat, rooms_longest_waiting, CHANNEL_MODERATION_FETCH_PER_TICK};
@@ -4391,6 +4554,11 @@ pub(super) async fn apply_channel_presence_beacons(
             // above, so this can never be a replayed tombstone of ours removing
             // us from a room we are sitting in. `remove_channel_member` is
             // timestamped, so a leave cannot delete a row a newer rejoin wrote.
+            // Noted ahead of it: a walk being written off the loop checks for
+            // the note after its own write.
+            channel_presence::marks()
+                .lock()
+                .note_departure(channel_id, &beacon.member, beacon.timestamp, now);
             if status.is_some()
                 && db
                     .remove_channel_member(&ch.channel_id, &member_hex, at)
@@ -6290,11 +6458,30 @@ pub(super) fn note_owner_snapshot_finished(state: &mut NetworkState, publish_id:
         return;
     };
     if stored_on == 0 {
-        let now = chrono::Utc::now().timestamp();
-        state
-            .channel_moderation_publish_at
-            .insert(channel_id, owner_snapshot_retry_stamp(now));
+        bring_owner_snapshot_forward(state, channel_id);
     }
+}
+
+/// A room's moderation snapshot could not be sent, or stored nowhere: make its
+/// next owner pass due in [`OWNER_SNAPSHOT_RETRY_SECS`]. The pass signs the
+/// room as it then stands, whatever this snapshot said.
+pub(super) fn bring_owner_snapshot_forward(state: &mut NetworkState, channel_id: [u8; 16]) {
+    let now = chrono::Utc::now().timestamp();
+    let last = state.channel_moderation_publish_at.get(&channel_id).copied();
+    state
+        .channel_moderation_publish_at
+        .insert(channel_id, owner_snapshot_retry_from(last, now));
+}
+
+/// The publish stamp that makes a retry due, never later than a pass already is.
+fn owner_snapshot_retry_from(last: Option<i64>, now: i64) -> i64 {
+    last.map_or(0, |last| last.min(owner_snapshot_retry_stamp(now)))
+}
+
+/// The room `record` is the owner's snapshot of, if it is one.
+pub(super) fn owner_snapshot_room(record: &ember::dht::publish::SignedRecord) -> Option<[u8; 16]> {
+    (ember::dht::publish::channel_kind_from_data(&record.data) == Some(ember::dht::publish::CHANNEL_KIND_MODERATION))
+        .then_some(record.file_hash)
 }
 
 /// The publish stamp that makes a room's owner pass due again
@@ -6816,6 +7003,47 @@ pub(crate) fn mint_owned_room_identity(
         Err(e) => {
             debug!("Ember channel: could not record a room salt, using a random key: {e}");
             (ember::channel::ChannelIdentity::generate(), false)
+        }
+    }
+}
+
+/// The key for a new room to be named `name_key`: the one an earlier attempt
+/// claimed that name with, if it never heard how the claim went, else a new
+/// one, noted in case this attempt does not either. Returns whether it was
+/// derived from the identity, as [`mint_owned_room_identity`] does, and whether
+/// it is an earlier attempt's.
+///
+/// The name server takes a second claim by the same key as a renewal. By name
+/// alone, so that switching between public and private in between still finds it.
+pub(crate) fn owned_room_identity_for_name(
+    db: &Database,
+    identity_seed: &[u8; 32],
+    name_key: &str,
+    now: i64,
+) -> (ember::channel::ChannelIdentity, bool, bool) {
+    let identity_of = |salt: &ember::channel::OwnedRoomSalt| {
+        ember::channel::ChannelIdentity::from_seed(&ember::channel::derive_owned_room_seed(identity_seed, salt))
+    };
+    if let Some(salt) = db.unsettled_name_claim(name_key, now).ok().flatten() {
+        let ident = identity_of(&salt);
+        let id = hex::encode(ident.channel_id);
+        // Never one there is a room of: that claim was settled after all.
+        if matches!(db.get_channel_lite(&id), Ok(None)) && db.record_channel_owned_salt(&id, &salt).is_ok() {
+            return (ident, true, true);
+        }
+    }
+    let salt = ember::channel::generate_owned_room_salt();
+    let ident = identity_of(&salt);
+    match db.record_channel_owned_salt(&hex::encode(ident.channel_id), &salt) {
+        Ok(()) => {
+            if let Err(e) = db.note_unsettled_name_claim(name_key, &salt, now) {
+                debug!("Ember channel: could not note a name claim: {e}");
+            }
+            (ident, true, false)
+        }
+        Err(e) => {
+            debug!("Ember channel: could not record a room salt, using a random key: {e}");
+            (ember::channel::ChannelIdentity::generate(), false, false)
         }
     }
 }
@@ -8500,26 +8728,9 @@ pub(super) async fn maybe_refresh_channel_handoff(
         // owner has actually been silent long enough to honour one — and by
         // the owner, back from such a silence, before it signs anything and
         // while a claim it finds can still be one that silence allowed.
-        let claim_due = if ch.is_owner {
-            db.live_channel_owner_silence(&ch.channel_id, now)
-                .ok()
-                .flatten()
-                .is_some()
-                || db
-                    .channel_owner_pending_silence(&ch.channel_id, now)
-                    .ok()
-                    .flatten()
-                    .is_some()
-        } else {
-            !ch.successor_nominee.is_empty()
-                && ch.claim_after_days > 0
-                && ch.moderation_updated_at > 0
-                && now.saturating_sub(ch.moderation_updated_at)
-                    >= ch.claim_after_days.saturating_mul(86_400)
-        };
-        if !claim_due {
+        let Some(nominee) = claim_awaited_from(db, ch, now) else {
             continue;
-        }
+        };
         if state
             .ember_channel_claim_searches
             .values()
@@ -8535,12 +8746,35 @@ pub(super) async fn maybe_refresh_channel_handoff(
         ) else {
             continue;
         };
+        if let Some(search) = state.ember_search.get_mut(claim_search) {
+            search.set_record_filter(ember::dht::search::published_by(nominee));
+        }
         seed_ember_local_records(state, claim_search, &claim, &[]);
         state
             .ember_channel_claim_searches
             .insert(claim_search, channel_id);
         drive_ember_search(socket, state, claim_search).await;
     }
+}
+
+/// Whose claim on a room is worth looking for now: the nominee's, once its
+/// owner has been silent for long enough, and for the owner back from such a
+/// silence the nominee it began under. `None` when no claim could stand.
+fn claim_awaited_from(db: &Database, ch: &crate::storage::database::StoredChannel, now: i64) -> Option<[u8; 32]> {
+    let nominee = if ch.is_owner {
+        db.live_channel_owner_silence(&ch.channel_id, now)
+            .ok()
+            .flatten()
+            .or_else(|| db.channel_owner_pending_silence(&ch.channel_id, now).ok().flatten())?
+            .nominee
+    } else {
+        let silent_for = now.saturating_sub(ch.moderation_updated_at);
+        let due = ch.claim_after_days > 0
+            && ch.moderation_updated_at > 0
+            && silent_for >= ch.claim_after_days.saturating_mul(86_400);
+        due.then(|| ch.successor_nominee.clone())?
+    };
+    <[u8; 32]>::try_from(hex::decode(nominee).ok()?).ok()
 }
 
 /// What a handoff fetch told us about a room.
@@ -9090,6 +9324,11 @@ pub(super) fn ingest_channel_presence_records(
             ) {
                 continue;
             }
+            // Also of somebody not on the roster, as after a restart: their
+            // earlier record alone, found by the next walk, would add them.
+            channel_presence::marks()
+                .lock()
+                .note_departure(channel_id, &member.publisher_key, member.signed_at, now);
             match db.remove_channel_member(&channel_id_hex, &pk_hex, member.timestamp) {
                 Ok(true) => {
                     channel_presence::marks()
@@ -9119,6 +9358,17 @@ pub(super) fn ingest_channel_presence_records(
         {
             continue;
         }
+        // Published before they left, and found by a walk that missed the
+        // notice: it would put them back on the roster.
+        let has_left = || {
+            member.publisher_key != *our_pubkey
+                && channel_presence::marks()
+                    .lock()
+                    .left_since(&channel_id, &member.publisher_key, member.signed_at)
+        };
+        if has_left() {
+            continue;
+        }
         let nick = crate::security::sanitize_display_name(&member.nickname);
         // Our own row's language comes from our settings. A walk can still
         // return the copy published before a change, and taking it would flip
@@ -9138,11 +9388,16 @@ pub(super) fn ingest_channel_presence_records(
             if write == ChannelMemberWrite::Refused {
                 continue;
             }
+            // They left while this was being written.
+            if write == ChannelMemberWrite::Inserted && has_left() {
+                let _ = db.remove_channel_member(&channel_id_hex, &pk_hex, member.timestamp);
+                continue;
+            }
             // Before the row is reported below, so that a member this brings
             // back from a sign-off is reported as back.
             channel_presence::marks()
                 .lock()
-                .record_seen(&channel_id, &member.publisher_key, member.timestamp, now);
+                .record_seen(&channel_id, &member.publisher_key, member.signed_at, now);
             outcome
                 .noise_keys
                 .push((member.publisher_key, Some(member.noise_pub)));

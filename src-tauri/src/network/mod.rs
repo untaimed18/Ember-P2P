@@ -1464,6 +1464,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         channel_epoch_resealed: HashMap::new(),
         channel_epoch_handouts: HashMap::new(),
         owner_snapshot_publishes: HashMap::new(),
+        channel_departures_now: false,
+        xfer_send_last: None,
         channel_moderation_passes: HashMap::new(),
         channel_settings_fetch_owed: HashSet::new(),
         ember_channel_settings_searches: HashMap::new(),

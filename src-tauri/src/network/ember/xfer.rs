@@ -742,6 +742,21 @@ impl SendState {
         self.asked_at = None;
     }
 
+    /// [`Self::enqueue`] for a request as it arrived. A recipient asks for
+    /// blocks only once it has accepted, so one for blocks the file has is the
+    /// accept too: it goes out once, and lost, every request after it was
+    /// ignored until both ends gave up. Returns whether it was.
+    pub fn take_request(&mut self, start: u64, count: u16) -> bool {
+        let accepts = !self.accepted && count > 0 && start < self.total_blocks();
+        if accepts {
+            self.accepted = true;
+        }
+        if self.accepted {
+            self.enqueue(start, count);
+        }
+        accepts
+    }
+
     pub fn has_work(&self) -> bool {
         self.accepted && !self.queue.is_empty()
     }
@@ -773,6 +788,56 @@ impl SendState {
             Duration::from_secs(XFER_OFFER_TTL_SECS.max(0) as u64 + OFFER_GRACE_SECS)
         };
         now.saturating_duration_since(self.updated_at) > window
+    }
+}
+
+/// Blocks one transfer sends before the next has its turn. With as many
+/// transfers as may run, sixteen, everyone still has one each second of
+/// [`super::channel::XFER_BLOCKS_OUT_PER_SEC`].
+pub const XFER_SEND_TURN_BLOCKS: usize = 8;
+
+/// Whose block goes next. The upload allowance often runs out before every
+/// transfer has sent what it was asked for; sending all of one's before the
+/// next gave the first of them everything, and the rest timed out.
+pub struct SendTurns {
+    ids: Vec<[u8; 16]>,
+    at: usize,
+    taken: usize,
+}
+
+impl SendTurns {
+    /// Turns among `ids`, from the one after `last`, who sent the last block.
+    pub fn new(mut ids: Vec<[u8; 16]>, last: Option<[u8; 16]>) -> Self {
+        ids.sort_unstable();
+        let at = last.map_or(0, |last| ids.partition_point(|id| *id <= last));
+        let at = if at == ids.len() { 0 } else { at };
+        Self { ids, at, taken: 0 }
+    }
+
+    /// Whose block goes now, of those `ready` with one. `None` once nobody is.
+    pub fn next(&mut self, ready: impl Fn(&[u8; 16]) -> bool) -> Option<[u8; 16]> {
+        // Once round, and back to the first in case only its turn had ended.
+        for _ in 0..=self.ids.len() {
+            let id = *self.ids.get(self.at)?;
+            if self.taken < XFER_SEND_TURN_BLOCKS && ready(&id) {
+                self.taken += 1;
+                return Some(id);
+            }
+            self.at = (self.at + 1) % self.ids.len();
+            self.taken = 0;
+        }
+        None
+    }
+
+    /// The one whose turn it is sends no more this time.
+    pub fn drop_current(&mut self) {
+        if self.at < self.ids.len() {
+            self.ids.remove(self.at);
+        }
+        if self.at >= self.ids.len() {
+            self.at = 0;
+        }
+        self.taken = 0;
     }
 }
 
@@ -833,8 +898,17 @@ pub struct RecvState {
     /// No block below this is missing, so [`Self::next_requests`] starts
     /// here rather than walking every block already received each tick.
     first_missing: u64,
+    /// When blocks were first asked for, and how often the accept has been
+    /// said again since. See [`Self::accept_again`].
+    first_asked: Option<Instant>,
+    accept_repeats: u32,
     reporter: ProgressReporter,
 }
+
+/// After blocks were first asked for with none coming, the accept is said
+/// again this often, and this many times.
+const ACCEPT_REPEAT_AFTER: Duration = Duration::from_secs(4);
+const ACCEPT_REPEATS: u32 = 2;
 
 /// The part file, and the claim on its name. In this order: the file is
 /// closed before the claim is let go.
@@ -921,6 +995,8 @@ impl RecvState {
             streamed: 0,
             stream_verified: false,
             first_missing: 0,
+            first_asked: None,
+            accept_repeats: 0,
             reporter: ProgressReporter::default(),
         }
     }
@@ -986,6 +1062,27 @@ impl RecvState {
     /// Blocks held in memory: waiting to be written, or being written.
     fn buffered_blocks(&self) -> usize {
         self.pending_blocks + self.writing_blocks
+    }
+
+    /// Whether to tell the sender again that we accepted, `asked` being whether
+    /// blocks were asked for just now. A sender on 1.9.2 or earlier answers no
+    /// request until it has heard the accept, which goes out once; heard twice,
+    /// it is ignored. Counts it if so.
+    pub fn accept_again(&mut self, asked: bool, now: Instant) -> bool {
+        if self.streaming || self.streamed > 0 || self.have_blocks > 0 || self.accept_repeats >= ACCEPT_REPEATS {
+            return false;
+        }
+        let Some(first) = self.first_asked else {
+            if asked {
+                self.first_asked = Some(now);
+            }
+            return false;
+        };
+        if now.saturating_duration_since(first) < ACCEPT_REPEAT_AFTER * (self.accept_repeats + 1) {
+            return false;
+        }
+        self.accept_repeats += 1;
+        true
     }
 
     fn advance_first_missing(&mut self) {
@@ -2376,5 +2473,68 @@ mod tests {
         assert!(!send.has_work());
         send.accepted = true;
         assert!(send.has_work());
+    }
+
+    fn ids(count: u8) -> Vec<[u8; 16]> {
+        (1..=count).map(|n| [n; 16]).collect()
+    }
+
+    /// Blocks sent by each of `ids`, all of them always ready, over `ticks`
+    /// passes of `per_tick` blocks.
+    fn served(ids: &[[u8; 16]], per_tick: usize, ticks: usize) -> Vec<usize> {
+        let mut sent = vec![0; ids.len()];
+        let mut last = None;
+        for _ in 0..ticks {
+            let mut turns = SendTurns::new(ids.to_vec(), last);
+            for _ in 0..per_tick {
+                let id = turns.next(|_| true).expect("all ready");
+                sent[ids.iter().position(|each| *each == id).unwrap()] += 1;
+                last = Some(id);
+            }
+        }
+        sent
+    }
+
+    /// Whatever the allowance, everyone asked for blocks sends some.
+    #[test]
+    fn uploads_take_turns_however_little_there_is_to_share() {
+        assert_eq!(served(&ids(4), 1, 40), [10; 4], "less than a turn a pass");
+        assert_eq!(served(&ids(4), 5, 40), [50; 4]);
+        assert_eq!(served(&ids(3), 3 * XFER_SEND_TURN_BLOCKS, 5), [5 * XFER_SEND_TURN_BLOCKS; 3]);
+        assert_eq!(served(&ids(1), 100, 1), [100], "alone, it has everything");
+        let full = served(&ids(16), crate::network::ember::channel::XFER_BLOCKS_OUT_PER_SEC, 1);
+        assert!(full.iter().all(|sent| *sent >= XFER_SEND_TURN_BLOCKS), "{full:?}");
+    }
+
+    #[test]
+    fn a_turn_passes_over_those_with_nothing_to_send() {
+        let mut turns = SendTurns::new(ids(3), Some([1; 16]));
+        assert_eq!(turns.next(|_| true), Some([2; 16]), "after the last one that sent");
+        assert_eq!(turns.next(|id| *id == [1; 16]), Some([1; 16]));
+        assert_eq!(turns.next(|_| false), None);
+        turns.drop_current();
+        let mut left: Vec<[u8; 16]> = (0..2 * XFER_SEND_TURN_BLOCKS).filter_map(|_| turns.next(|_| true)).collect();
+        left.dedup();
+        assert_eq!(left.len(), 2, "one gone, the other two still have turns");
+        assert_eq!(SendTurns::new(ids(3), Some([9; 16])).next(|_| true), Some([1; 16]), "one since ended");
+        assert_eq!(SendTurns::new(Vec::new(), None).next(|_| true), None);
+    }
+
+    /// A request for blocks the file has stands for an accept that was lost.
+    #[test]
+    fn a_block_request_accepts_an_offer_once() {
+        let size = 3 * XFER_BLOCK_SIZE as u64;
+        let send = || SendState::new([1; 16], [2; 32], [3; 32], "a.bin".into(), size, PathBuf::from("a.bin"));
+        let mut asked = send();
+        assert!(!asked.take_request(3, 1), "past the end of the file");
+        assert!(!asked.take_request(0, 0));
+        assert!(!asked.accepted && !asked.has_work());
+        assert!(asked.take_request(0, 2));
+        assert!(asked.accepted && asked.has_work());
+        assert!(!asked.take_request(2, 1), "only the first says so");
+        let mut told = send();
+        told.accepted = true;
+        assert!(!told.take_request(0, 1));
+        assert!(told.has_work());
     }
 }

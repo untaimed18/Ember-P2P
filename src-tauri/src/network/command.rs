@@ -3716,7 +3716,14 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::PublishEmberRecord { record, tx } => {
+            // An owner's edit or ban. The command has told them it is done, so
+            // one that does not go is retried as the owner loop's own are,
+            // rather than waiting hours for the next republish.
+            let snapshot_of = owner_snapshot_room(&record);
             if !settings.ember_native_enabled {
+                if let Some(channel_id) = snapshot_of {
+                    bring_owner_snapshot_forward(state, channel_id);
+                }
                 let _ = tx.send(Err("Ember-native transport is disabled".to_string()));
                 return;
             }
@@ -3725,6 +3732,9 @@ async fn handle_command_inner(
             let publish_id = match start_own_channel_publish(state, *record) {
                 Some(id) => id,
                 None => {
+                    if let Some(channel_id) = snapshot_of {
+                        bring_owner_snapshot_forward(state, channel_id);
+                    }
                     let _ = tx.send(Err(format!(
                         "Too many active Ember DHT publishes ({})",
                         state.ember_publish.active_count()
@@ -3732,6 +3742,10 @@ async fn handle_command_inner(
                     return;
                 }
             };
+            // Before the drive below, which can end the publish.
+            if let Some(channel_id) = snapshot_of {
+                state.owner_snapshot_publishes.insert(publish_id, channel_id);
+            }
             let (result_tx, result_rx) = oneshot::channel();
             state
                 .ember_dht_pending_publishes
@@ -3744,7 +3758,7 @@ async fn handle_command_inner(
             drive_ember_publish(socket, state, publish_id).await;
         }
 
-        NetworkCommand::FindEmberKeys { keys, tx } => {
+        NetworkCommand::FindEmberKeys { keys, publisher, tx } => {
             if !settings.ember_native_enabled {
                 let _ = tx.send(Err("Ember-native transport is disabled".to_string()));
                 return;
@@ -3777,6 +3791,9 @@ async fn handle_command_inner(
                     return;
                 }
             };
+            if let (Some(publisher), Some(search)) = (publisher, state.ember_search.get_mut(search_id)) {
+                search.set_record_filter(ember::dht::search::published_by(publisher));
+            }
             seed_ember_local_records(state, search_id, &primary_hash, &extras);
             seed_ember_session_search_contacts(state, search_id);
             let (records_tx, records_rx) = oneshot::channel();
@@ -3909,6 +3926,8 @@ async fn handle_command_inner(
                 return;
             }
             let now = chrono::Utc::now().timestamp();
+            // Its leave notice is owed as well, and goes on the next tick.
+            state.channel_departures_now |= departed;
             flood_channel_presence_beacon(socket, state, db, channel_id, departed, now).await;
             if let Some(done) = done {
                 let _ = done.send(());
@@ -4079,6 +4098,18 @@ async fn handle_command_inner(
                 ember::channel::XferCancel::User,
             );
             send_xfer_frame(socket, state, db, channel_id, peer, &plain).await;
+            // A library offers its file again until it hears back: with this
+            // and what went before it lost, that would come up as a prompt.
+            if direction == "receive" {
+                let no = ember::channel::encode_xfer_reply(
+                    &key,
+                    &me,
+                    &peer,
+                    &xfer_id,
+                    ember::channel::XferReply::Decline,
+                );
+                super::channel_xfer::remember_declined_xfer(xfer_id, channel_id, peer, no);
+            }
             emit_xfer_update(
                 app_handle,
                 &xfer_id,

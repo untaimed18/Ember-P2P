@@ -217,13 +217,62 @@ impl RoomMarks {
     }
 }
 
+/// How long a leave is remembered: the longest an earlier presence record of
+/// theirs can still be stored and found, its life and the epoch it is under.
+const DEPARTURE_KEPT_SECS: i64 = 60 * 60;
+
+/// When a member left: their own stamp on it, and when we heard.
+#[derive(Debug, Clone, Copy)]
+struct Departure {
+    signed_at: i64,
+    noted_at: i64,
+}
+
 /// The marks of every room this device is in.
 #[derive(Debug, Default)]
 pub(crate) struct PresenceMarks {
     rooms: HashMap<[u8; 16], RoomMarks>,
+    /// Members who left, by room. Apart from `rooms`, whose marks go with the
+    /// member and are copied for every roster drawn.
+    departures: HashMap<[u8; 16], HashMap<[u8; 32], Departure>>,
 }
 
 impl PresenceMarks {
+    /// `member` left, by a notice of their own stamped `signed_at`.
+    ///
+    /// Their row goes at once, but the record they had published before stays on
+    /// the network for most of an hour, and the next walk that found it without
+    /// the notice put them back.
+    pub(crate) fn note_departure(&mut self, channel_id: [u8; 16], member: &[u8; 32], signed_at: i64, now: i64) {
+        let room = self.departures.entry(channel_id).or_default();
+        room.retain(|_, left| (0..DEPARTURE_KEPT_SECS).contains(&now.saturating_sub(left.noted_at)));
+        if room.len() >= CHANNEL_MEMBERS_MAX && !room.contains_key(member) {
+            if let Some(oldest) = room.iter().min_by_key(|(_, left)| left.noted_at).map(|(pk, _)| *pk) {
+                room.remove(&oldest);
+            }
+        }
+        let left = room.entry(*member).or_insert(Departure { signed_at, noted_at: now });
+        left.signed_at = left.signed_at.max(signed_at);
+        left.noted_at = now;
+    }
+
+    /// Whether `member` has left since they signed something at `stamp`.
+    pub(crate) fn left_since(&self, channel_id: &[u8; 16], member: &[u8; 32], stamp: i64) -> bool {
+        self.departures
+            .get(channel_id)
+            .and_then(|room| room.get(member))
+            .is_some_and(|left| stamp <= left.signed_at)
+    }
+
+    /// They signed something newer than their leave: they are back.
+    fn returned(&mut self, channel_id: &[u8; 16], member: &[u8; 32], stamp: i64) {
+        if let Some(room) = self.departures.get_mut(channel_id) {
+            if room.get(member).is_some_and(|left| stamp > left.signed_at) {
+                room.remove(member);
+            }
+        }
+    }
+
     /// A frame from `member` that proves itself. `at` is when it says they were
     /// here, on our clock and never ahead of it; `signed_at` their own stamp on
     /// it, or 0 where the proof does not cover one.
@@ -235,6 +284,7 @@ impl PresenceMarks {
         signed_at: i64,
         now: i64,
     ) -> Heard {
+        self.returned(&channel_id, member, signed_at);
         let room = self.rooms.entry(channel_id).or_default();
         let Some(mark) = room.mark_mut(member, now) else {
             return Heard::Noted;
@@ -362,6 +412,7 @@ impl PresenceMarks {
     /// before closing. Its stamp is kept either way, so that a sign-off from
     /// before it is known for old, but it is no sign that we hear them.
     pub(crate) fn record_seen(&mut self, channel_id: &[u8; 16], member: &[u8; 32], stamp: i64, now: i64) {
+        self.returned(channel_id, member, stamp);
         let room = self.rooms.entry(*channel_id).or_default();
         let Some(mark) = room.mark_mut(member, now) else {
             return;
@@ -400,6 +451,7 @@ impl PresenceMarks {
     /// We left the room.
     pub(crate) fn forget_room(&mut self, channel_id: &[u8; 16]) {
         self.rooms.remove(channel_id);
+        self.departures.remove(channel_id);
     }
 
     pub(crate) fn room(&self, channel_id: &[u8; 16]) -> RoomMarks {
@@ -493,6 +545,42 @@ pub(crate) fn present_count<'a>(
 mod tests {
     use super::super::ember::channel::PRESENCE_BEAT_SECS;
     use super::*;
+
+    /// A leave outlasts the record published before it, however late a walk
+    /// finds that, and yields to anything they signed since.
+    #[test]
+    fn a_member_who_left_is_brought_back_only_by_something_newer() {
+        let mut marks = PresenceMarks::default();
+        let (room, ann, bob, now) = ([1u8; 16], [2u8; 32], [3u8; 32], 1_800_000_000);
+        marks.note_departure(room, &ann, 500, now);
+        marks.forget_member(&room, &ann);
+        assert!(marks.left_since(&room, &ann, 400) && marks.left_since(&room, &ann, 500));
+        assert!(!marks.left_since(&room, &ann, 501), "back since");
+        assert!(!marks.left_since(&room, &bob, 400) && !marks.left_since(&[9; 16], &ann, 400));
+        marks.note_departure(room, &ann, 450, now);
+        assert!(marks.left_since(&room, &ann, 500), "an older copy of it changes nothing");
+
+        marks.heard(room, &ann, now, 500, now);
+        assert!(marks.left_since(&room, &ann, 500), "signed before they left");
+        marks.heard(room, &ann, now, 600, now);
+        assert!(!marks.left_since(&room, &ann, 400), "forgotten once they return");
+        marks.note_departure(room, &bob, 500, now);
+        marks.record_seen(&room, &bob, 501, now);
+        assert!(!marks.left_since(&room, &bob, 400));
+
+        marks.note_departure(room, &ann, 700, now);
+        marks.note_departure(room, &bob, 700, now + DEPARTURE_KEPT_SECS);
+        assert!(!marks.left_since(&room, &ann, 700), "past the life of their last record");
+        for n in 0..CHANNEL_MEMBERS_MAX as u32 {
+            let mut member = [0xEEu8; 32];
+            member[..4].copy_from_slice(&n.to_le_bytes());
+            marks.note_departure(room, &member, 700, now + DEPARTURE_KEPT_SECS + 1);
+        }
+        assert_eq!(marks.departures[&room].len(), CHANNEL_MEMBERS_MAX);
+        assert!(!marks.left_since(&room, &bob, 700), "the oldest gives way");
+        marks.forget_room(&room);
+        assert!(marks.departures.is_empty());
+    }
 
     const ROOM: [u8; 16] = [7; 16];
     const ANN: [u8; 32] = [1; 32];

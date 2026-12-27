@@ -11,7 +11,7 @@ import {
   type RoomDmThread,
 } from '$lib/api/roomDm';
 import { activeChatTab, addChatTab, chatDockOpen, closeTab, openChat } from '$lib/stores/chatTabs';
-import { ignoreMemberEverywhere, pushIgnoredNow } from '$lib/stores/channels';
+import { ignoreMemberEverywhere, isMemberIgnored, pushIgnoredNow, type IgnoredMember } from '$lib/stores/channels';
 import { addActionToast, removeToast, toastError } from '$lib/stores/toast';
 import { notify } from '$lib/notifications';
 import { translateError } from '$lib/i18n';
@@ -78,6 +78,17 @@ export function dmThreadsWithoutTab(threads: RoomDmThread[], tabKeys: Iterable<s
   return threads.filter(
     (t) => t.state === 'open' && (t.last_at > 0 || t.unread > 0) && !open.has(dmTabKey(t.member_pubkey)),
   );
+}
+
+/** Whether `member` cannot be written to for being ignored: in every room that
+ *  could carry it, since a message goes round one they are ignored in. */
+export function dmMemberIgnored(
+  list: IgnoredMember[],
+  member: string,
+  thread: Pick<RoomDmThread, 'shared_rooms'> | null,
+): boolean {
+  const rooms = thread?.shared_rooms ?? [];
+  return rooms.length > 0 ? rooms.every((room) => isMemberIgnored(list, member, room)) : isMemberIgnored(list, member);
 }
 
 const graphemes: Intl.Segmenter | null =

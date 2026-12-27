@@ -98,6 +98,38 @@ pub(super) fn channel_chat_author_ok(
     )
 }
 
+/// Whether a line or revision is refused for its room's budget for senders not
+/// on the roster ([`ember::channel::stranger_line_allow`]), which it is charged
+/// to otherwise. Never ours, a member's or the owner's.
+#[allow(clippy::too_many_arguments)]
+fn stranger_line_refused(
+    state: &mut NetworkState,
+    db: &Database,
+    channel_id: [u8; 16],
+    author: &[u8; 32],
+    line_id: &[u8; 16],
+    revision: i64,
+    signed_at: i64,
+    form: ember::channel::ChatForm,
+) -> bool {
+    type Spent = (HashMap<[u8; 16], std::collections::VecDeque<std::time::Instant>>, ember::channel::ChatTwinCredits);
+    static SPENT: std::sync::OnceLock<parking_lot::Mutex<Spent>> = std::sync::OnceLock::new();
+    if *author == state.local_ed25519_pubkey || channel_member_on_roster(state, db, channel_id, author) {
+        return false;
+    }
+    let owner = cached_channel_view(state, db, channel_id).map(|view| view.row.owner_pubkey);
+    if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(&hex::encode(author))) {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let mut spent = SPENT.get_or_init(Default::default).lock();
+    let (rooms, credits) = &mut *spent;
+    // Only rooms this device is in get this far.
+    ember::channel::prune_rate_windows(rooms, now, ember::channel::STRANGER_LINES_WINDOW);
+    let times = rooms.entry(channel_id).or_default();
+    !ember::channel::stranger_line_allow(times, credits, channel_id, author, line_id, revision, signed_at, form, now)
+}
+
 fn chat_twin_credits() -> &'static parking_lot::Mutex<ember::channel::ChatTwinCredits> {
     static CREDITS: std::sync::OnceLock<parking_lot::Mutex<ember::channel::ChatTwinCredits>> =
         std::sync::OnceLock::new();
@@ -1085,9 +1117,9 @@ pub(super) async fn handle_inbound_channel_gossip(
                 held_v2_reserve_progress(state, db, &gossip, &channel_id_hex, &plain, &from_id)
             {
                 if banned {
-                    note_catch_up_past_banned(state, db, Some(progress)).await;
+                    note_catch_up_past_banned(state, Some(progress));
                 } else {
-                    note_catch_up_progress(db, progress).await;
+                    note_catch_up_progress(progress, false);
                 }
             }
             return;
@@ -1138,7 +1170,7 @@ pub(super) async fn handle_inbound_channel_gossip(
         } else if let Some((_, _, _, offset, count)) =
             ember::channel::decode_xfer_block_request(body)
         {
-            apply_xfer_block_request(state, xfer_id, sender, offset, count);
+            apply_xfer_block_request(state, app_handle, xfer_id, sender, offset, count);
         } else if let Some((offer, sealed)) = ember::channel::decode_xfer_offer(body)
             .map(|offer| (offer, false))
             .or_else(|| ember::channel::decode_xfer_offer_sealed(&key, body).map(|offer| (offer, true)))
@@ -1155,7 +1187,10 @@ pub(super) async fn handle_inbound_channel_gossip(
                 debug!("Ember Transfer: ignored an offer in {channel_id_hex} under a retired key");
             }
         } else if ember::channel::decode_xfer_seen(body).is_some() {
-            // Only a sender holding a plain offer back, 1.7.1 to 1.7.8, acts on it.
+            // Ends the repeats of an offer made out of our library. Of the
+            // rest only a sender holding a plain offer back, 1.7.1 to 1.7.8,
+            // acts on it.
+            super::room_library::offer_heard(state, &xfer_id, &sender);
             debug!(
                 "Ember Transfer: the recipient of {} read its sealed offer",
                 hex::encode(xfer_id)
@@ -1818,6 +1853,7 @@ async fn handle_inbound_channel_chat(
         gossip.channel_id,
         &from_id,
         gossip.ttl,
+        line_id,
         gossip.timestamp,
         gossip.timestamp,
     );
@@ -1836,7 +1872,7 @@ async fn handle_inbound_channel_chat(
             .unwrap_or(true)
     {
         if let Some(progress) = catch_up {
-            note_catch_up_progress(db, progress).await;
+            note_catch_up_progress(progress, false);
         }
         return;
     }
@@ -1851,8 +1887,9 @@ async fn handle_inbound_channel_chat(
     // neighbor sends because we asked are not their author flooding: a reply
     // brings several minutes of one person's lines at once, and refusing the
     // fifth left it out for good, the frontier having moved past it.
+    let asked_for = answers_our_catch_up_ask(state, gossip, &from_id);
     if fresh
-        && !answers_our_catch_up_ask(state, gossip, &from_id)
+        && !asked_for
         && !channel_chat_author_ok(
             state,
             gossip.channel_id,
@@ -1872,7 +1909,25 @@ async fn handle_inbound_channel_chat(
     if channel_member_banned(state, db, gossip.channel_id, &sender_pk) {
         // Not kept, but passed: a page of nothing but these would otherwise
         // be asked for again every round, and all that followed never reached.
-        note_catch_up_past_banned(state, db, catch_up).await;
+        note_catch_up_past_banned(state, catch_up);
+        return;
+    }
+    // Whatever its date: an old one is charged to nobody above, and is stored
+    // all the same.
+    if !asked_for
+        && stranger_line_refused(
+            state,
+            db,
+            gossip.channel_id,
+            &sender_pk,
+            &line_id,
+            0,
+            gossip.timestamp,
+            chat_form,
+        )
+    {
+        forget_channel_gossip(state, &dedup_key);
+        debug!("Ember channel gossip: {channel_id_hex} is over its budget for senders not on its roster");
         return;
     }
     // A member already on the roster who is still on the previous epoch keeps
@@ -1905,6 +1960,7 @@ async fn handle_inbound_channel_chat(
     };
     let roster_room = ChatRosterRoom::of(ch);
     let (ttl, received_at) = (gossip.ttl, chrono::Utc::now().timestamp());
+    let room_id = gossip.channel_id;
     // The same derivation `insert_channel_message` stores, so the event and the
     // row agree on what this line answers.
     let reply_to = ember::channel::chat_reply_parent_hex(&cleaned, &msg_id_hex);
@@ -1996,7 +2052,10 @@ async fn handle_inbound_channel_chat(
                         ttl,
                         now,
                         received_at,
-                    );
+                    ) && !super::channel_presence::marks()
+                        .lock()
+                        // Said before they left, and here after the notice.
+                        .left_since(&room_id, &sender_pk, now);
                     ChatLineIngest::Stored {
                         row_id,
                         // A parent that fails to read is a quote drawn as
@@ -2032,7 +2091,7 @@ async fn handle_inbound_channel_chat(
     if let Some(progress) = catch_up
         .filter(|_| !matches!(ingest, ChatLineIngest::Failed(_) | ChatLineIngest::NotAuthor))
     {
-        note_catch_up_progress(db, progress).await;
+        note_catch_up_progress(progress, matches!(ingest, ChatLineIngest::Stored { .. }));
     }
     let relay = ingest.relays(variant);
     match ingest {
@@ -3767,11 +3826,13 @@ pub(super) async fn handle_inbound_channel_edit(
         gossip.channel_id,
         &from_id,
         gossip.ttl,
+        edit.target_msg_id,
         edit.original_timestamp,
         edit.original_timestamp.max(edit.edited_at),
     );
+    let asked_for = answers_our_catch_up_ask(state, gossip, &from_id);
     if fresh
-        && !answers_our_catch_up_ask(state, gossip, &from_id)
+        && !asked_for
         && !channel_chat_author_ok(
             state,
             gossip.channel_id,
@@ -3789,11 +3850,27 @@ pub(super) async fn handle_inbound_channel_edit(
     let sender_hex = hex::encode(edit.sender);
     if channel_member_banned(state, db, gossip.channel_id, &edit.sender) {
         // As for a chat line.
-        note_catch_up_past_banned(state, db, catch_up).await;
+        note_catch_up_past_banned(state, catch_up);
         return;
     }
-    // A catch-up revision can create the line it revises, so it is held to the
-    // same rule as a chat line under a retired key.
+    // A revision can create the line it revises, so it is held to the same
+    // budget as a chat line, and the same rule under a retired key.
+    if !asked_for
+        && stranger_line_refused(
+            state,
+            db,
+            gossip.channel_id,
+            &edit.sender,
+            &edit.target_msg_id,
+            edit.edited_at,
+            edit.edited_at,
+            form,
+        )
+    {
+        forget_channel_gossip(state, &dedup_key);
+        debug!("Ember channel edit: {channel_id_hex} is over its budget for senders not on its roster");
+        return;
+    }
     if opened == ember::channel::OpenedUnder::Retired
         && !channel_member_on_roster(state, db, gossip.channel_id, &edit.sender)
     {
@@ -3869,7 +3946,12 @@ pub(super) async fn handle_inbound_channel_edit(
             | crate::storage::database::ChannelEditOutcome::Paired { .. })
     );
     if let Some(progress) = catch_up.filter(|_| held) {
-        note_catch_up_progress(db, progress).await;
+        let new = matches!(
+            outcome,
+            Ok(crate::storage::database::ChannelEditOutcome::Applied(_)
+                | crate::storage::database::ChannelEditOutcome::Created(_))
+        );
+        note_catch_up_progress(progress, new);
     }
     match outcome {
         Ok(crate::storage::database::ChannelEditOutcome::Applied(id)) => {
@@ -4210,8 +4292,11 @@ pub(super) async fn reply_channel_history_sync(
     // next round asks again — but spending the budget on lines first and
     // reactions with what is left is the order that makes a room readable
     // soonest.
-    let mut budget = ember::channel::CHANNEL_HISTORY_SYNC_FRAME_MAX;
+    let mut budget = CATCH_UP_LINE_FRAMES;
     let mut served: Vec<String> = Vec::with_capacity(rows.len());
+    let page_full = rows.len() >= ember::channel::CHANNEL_HISTORY_SYNC_MAX;
+    let mut served_through = since_ts;
+    let mut cut_short = false;
     for row in rows {
         if budget == 0 {
             break;
@@ -4319,38 +4404,95 @@ pub(super) async fn reply_channel_history_sync(
             budget -= 1;
         }
         if stopped {
+            cut_short = true;
             break;
         }
+        served_through = served_through.max(row.timestamp);
         served.push(row.msg_id);
     }
-    if budget > 0 && !served.is_empty() {
-        reply_channel_reaction_sync(socket, state, db, ch, to, channel_id, &key, &served, budget)
-            .await;
+    if cut_short {
+        return;
+    }
+    let more_lines = page_full || budget == 0;
+    budget += CATCH_UP_REACTION_FRAMES;
+    if !served.is_empty() {
+        // One is left for those on other lines, below.
+        let others = usize::from(since_ts > 0);
+        let frames = budget - others;
+        let want = frames.saturating_mul(ember::channel::CHANNEL_REACTION_MAX_PER_FRAME);
+        let Ok(on_served) = db.list_channel_reactions_for_sync(&ch.channel_id, &served, want as i64) else {
+            return;
+        };
+        let Some(left) = send_channel_reactions(socket, state, db, to, channel_id, &key, on_served, frames).await else {
+            return;
+        };
+        budget = left + others;
+    }
+    // Then what was said since of lines they hold already, which no page of
+    // lines brings: a reaction to one from before they left was never sent.
+    let frames = budget.min(CATCH_UP_WINDOW_REACTION_FRAMES);
+    if since_ts > 0 && frames > 0 {
+        let through = reaction_window_end(more_lines, served_through);
+        let want = frames.saturating_mul(ember::channel::CHANNEL_REACTION_MAX_PER_FRAME);
+        let Ok(mut since) =
+            db.list_channel_reactions_between(&ch.channel_id, since_ts, through, &served, want as i64)
+        else {
+            return;
+        };
+        // A recent one is charged to its member once a frame, so a member's
+        // are kept together.
+        since.sort_by(|a, b| a.1.cmp(&b.1).then(a.3.cmp(&b.3)));
+        send_channel_reactions(socket, state, db, to, channel_id, &key, since, frames).await;
     }
 }
 
-/// Hand a catching-up member the reactions on the lines we just served.
+/// Frames of a catch-up reply kept for reactions. Lines held in both forms take
+/// two each, and a page of them left none: the next page's reactions start
+/// where it ended, so those of its own stretch never went.
+const CATCH_UP_REACTION_FRAMES: usize = 2;
+
+/// The most frames of a reply its lines take. A neighbor on 1.9.2 or earlier
+/// may use all of them.
+const CATCH_UP_LINE_FRAMES: usize = ember::channel::CHANNEL_HISTORY_SYNC_FRAME_MAX - CATCH_UP_REACTION_FRAMES;
+
+const _: () = assert!(
+    ember::channel::CHANNEL_HISTORY_SYNC_MAX <= CATCH_UP_LINE_FRAMES,
+    "a page of lines held in one form must fit"
+);
+
+/// Frames of a catch-up reply that reactions to lines outside it may take: a
+/// quiet room is answered with the same ones every few minutes.
+const CATCH_UP_WINDOW_REACTION_FRAMES: usize = 4;
+
+/// The last time a reply's reactions to other lines are taken from. While
+/// more lines follow, the last one it served, so that each page brings the
+/// reactions of its own stretch and the next goes on from there.
+fn reaction_window_end(more_lines: bool, served_through: i64) -> i64 {
+    if more_lines {
+        served_through
+    } else {
+        i64::MAX
+    }
+}
+
+/// Hand a catching-up member `rows` of reactions, in at most `budget` frames.
+/// Returns how many are left, or `None` once one did not go out.
 ///
 /// Batched hard, because one datagram per reaction would exhaust the receiver's
 /// per-hop allowance on a busy room before any of them landed. Cleared reactions
 /// travel too: a member who missed both a reaction and its withdrawal needs the
 /// withdrawal, or they show a thumb its owner has taken back.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn reply_channel_reaction_sync(
+async fn send_channel_reactions(
     socket: &UdpSocket,
     state: &mut NetworkState,
     db: &Arc<Database>,
-    ch: &crate::storage::database::StoredChannel,
     to: [u8; 32],
     channel_id: [u8; 16],
     key: &[u8; 32],
-    served: &[String],
+    rows: Vec<(String, String, u8, i64, String)>,
     mut budget: usize,
-) {
-    let want = budget.saturating_mul(ember::channel::CHANNEL_REACTION_MAX_PER_FRAME);
-    let Ok(rows) = db.list_channel_reactions_for_sync(&ch.channel_id, served, want as i64) else {
-        return;
-    };
+) -> Option<usize> {
     let mut batch: Vec<ember::channel::ChannelReaction> = Vec::new();
     let mut flush_at = ember::channel::CHANNEL_REACTION_MAX_PER_FRAME;
     for (msg_id_hex, member_hex, reaction, reacted_at, sig_hex) in rows {
@@ -4378,19 +4520,23 @@ pub(super) async fn reply_channel_reaction_sync(
         });
         if batch.len() >= flush_at {
             if !send_channel_reaction_batch(socket, state, db, channel_id, to, key, &batch).await {
-                return;
+                return None;
             }
             batch.clear();
             budget -= 1;
             if budget == 0 {
-                return;
+                return Some(0);
             }
             flush_at = ember::channel::CHANNEL_REACTION_MAX_PER_FRAME;
         }
     }
     if !batch.is_empty() && budget > 0 {
-        send_channel_reaction_batch(socket, state, db, channel_id, to, key, &batch).await;
+        if !send_channel_reaction_batch(socket, state, db, channel_id, to, key, &batch).await {
+            return None;
+        }
+        budget -= 1;
     }
+    Some(budget)
 }
 
 /// Seal and unicast one reaction batch. Returns whether it went out.
@@ -4432,8 +4578,9 @@ pub(super) async fn send_channel_reaction_batch(
 /// How long this neighbor's last ask holds before we may ask again.
 ///
 /// The short walk interval while catch-up lines have landed since we asked
-/// them — a backlog is being fed to us and the next batch is waiting — and the
-/// idle interval otherwise. Falling back to `interval` when no mark is
+/// them — a backlog is being fed to us and the next batch is waiting — or while
+/// a stretch asked for again waits to be settled, and the idle interval
+/// otherwise. Falling back to `interval` when no mark is
 /// recorded keeps a fresh stamp behaving exactly as it did before.
 ///
 /// A neighbor whose last attempts found no path at all is on its own backoff
@@ -4461,7 +4608,7 @@ pub(super) fn history_sync_gate(
         .copied()
         .unwrap_or(0);
     let mark = state.channel_history_sync_mark.get(&(channel_id, *peer)).copied();
-    if ember::channel::history_sync_walking(mark, ingested) {
+    if ember::channel::history_sync_walking(mark, ingested) || catch_up_goes_on(&channel_id, peer) {
         walk
     } else {
         interval
@@ -4479,6 +4626,8 @@ struct CatchUpProgress {
     channel_id: [u8; 16],
     peer: [u8; 32],
     through: i64,
+    /// The line the frame carries, in either form.
+    line_id: [u8; 16],
 }
 
 /// The catch-up progress a frame is, when it is part of a reply from a
@@ -4501,6 +4650,7 @@ fn catch_up_progress(
     channel_id: [u8; 16],
     from_id: &ember::dht::EmberNodeId,
     ttl: u8,
+    line_id: [u8; 16],
     timestamp: i64,
     dated: i64,
 ) -> Option<CatchUpProgress> {
@@ -4511,6 +4661,7 @@ fn catch_up_progress(
         channel_id,
         peer,
         through: timestamp.min(now),
+        line_id,
     })
 }
 
@@ -4555,7 +4706,7 @@ fn held_v2_reserve_progress(
     if !settled {
         return None;
     }
-    catch_up_progress(state, gossip.channel_id, from_id, gossip.ttl, timestamp, dated)
+    catch_up_progress(state, gossip.channel_id, from_id, gossip.ttl, line_id, timestamp, dated)
         .map(|progress| (progress, banned))
 }
 
@@ -4594,20 +4745,140 @@ fn catch_up_predates_ask(dated: i64, asked: i64) -> bool {
 const MAX_CATCH_UP_ROOMS: usize = 256;
 const MAX_CATCH_UP_NEIGHBORS_PER_ROOM: usize = 128;
 
-type CatchUpFrontierMap =
-    HashMap<[u8; 16], HashMap<[u8; 32], (i64, std::time::Instant)>>;
+/// How often one stretch is asked for again before going on without what it
+/// may have lacked.
+const CATCH_UP_REPEATS: u8 = 3;
+
+/// One neighbor's catch-up in one room, this run.
+///
+/// A reply is up to forty datagrams, oldest line first, and any of them can be
+/// lost. Going on from the newest that arrived left one lost before it out for
+/// good, since nothing before that was asked for again. So a stretch is asked
+/// for once more when its reply brought something new and was not a whole one,
+/// and only a reply that adds nothing to it, or a whole one, moves on.
+#[derive(Debug)]
+struct NeighborWalk {
+    /// Where it is asked from: all before is settled.
+    since: i64,
+    /// The newest and oldest line heard since that ask.
+    reached: i64,
+    lowest: i64,
+    /// Whether any of them was new here.
+    stored: bool,
+    /// The lines heard since that ask, and the frames they came in.
+    lines: Vec<[u8; 16]>,
+    frames: usize,
+    /// How often this stretch has been asked for again.
+    repeats: u8,
+    /// Whether it ever answered.
+    heard: bool,
+    at: std::time::Instant,
+}
+
+impl NeighborWalk {
+    fn from(since: i64, now: std::time::Instant) -> Self {
+        Self {
+            since,
+            reached: since,
+            lowest: i64::MAX,
+            stored: false,
+            lines: Vec::new(),
+            frames: 0,
+            repeats: 0,
+            heard: false,
+            at: now,
+        }
+    }
+
+    /// Take in one frame of its reply. Returns whether it reached further than
+    /// the ones before.
+    fn note(&mut self, line_id: [u8; 16], through: i64, stored: bool, now: std::time::Instant) -> bool {
+        self.heard = true;
+        self.at = now;
+        self.frames += 1;
+        self.stored |= stored;
+        self.lowest = self.lowest.min(through);
+        if self.lines.len() < ember::channel::CHANNEL_HISTORY_SYNC_MAX && !self.lines.contains(&line_id) {
+            self.lines.push(line_id);
+        }
+        let further = through > self.reached;
+        self.reached = self.reached.max(through);
+        further
+    }
+
+    /// Whether the next ask is known to go on from here: a stretch asked for
+    /// again was answered. That answer mostly holds nothing new, which is what
+    /// settles it, and counted as a neighbor with nothing more to send.
+    fn goes_on(&self) -> bool {
+        self.repeats > 0 && self.reached > self.since
+    }
+
+    /// Where to ask from next, given what the last ask brought. No answer
+    /// changes nothing.
+    fn next_since(&mut self) -> i64 {
+        let whole =
+            self.lines.len() >= ember::channel::CHANNEL_HISTORY_SYNC_MAX || self.frames >= CATCH_UP_LINE_FRAMES;
+        if whole && self.reached == self.since && self.since > 0 {
+            // A whole reply of one second's lines: asked from there again, the
+            // same would come every time. A responder steps past such a second
+            // itself, but counts its lines and not the frames they take.
+            self.since = self.since.saturating_add(1);
+            self.repeats = 0;
+        } else if self.reached > self.since {
+            if !self.stored || whole || self.repeats >= CATCH_UP_REPEATS {
+                self.since = self.reached;
+                self.repeats = 0;
+            } else {
+                self.repeats += 1;
+                // Asked from nothing it is the newest lines that come, others
+                // by now: from the oldest of these it is the same stretch.
+                if self.since == 0 {
+                    self.since = self.lowest;
+                }
+            }
+        }
+        self.reached = self.since;
+        self.lowest = i64::MAX;
+        self.stored = false;
+        self.lines.clear();
+        self.frames = 0;
+        self.since
+    }
+}
+
+type CatchUpWalks = HashMap<[u8; 16], HashMap<[u8; 32], NeighborWalk>>;
 
 /// How far catch-up has carried us with each neighbor, this run, keyed by room
 /// so per-message updates stay O(room_neighbors) and bounded in memory.
-fn catch_up_frontiers() -> &'static parking_lot::Mutex<CatchUpFrontierMap> {
-    static FRONTIERS: std::sync::OnceLock<parking_lot::Mutex<CatchUpFrontierMap>> =
-        std::sync::OnceLock::new();
+fn catch_up_frontiers() -> &'static parking_lot::Mutex<CatchUpWalks> {
+    static FRONTIERS: std::sync::OnceLock<parking_lot::Mutex<CatchUpWalks>> = std::sync::OnceLock::new();
     FRONTIERS.get_or_init(Default::default)
 }
 
 pub(crate) fn forget_catch_up_frontiers(channel_id: &[u8; 16]) {
     catch_up_frontiers().lock().remove(channel_id);
     rooms_from_nothing().lock().remove(channel_id);
+}
+
+/// [`NeighborWalk::goes_on`] of `peer`'s walk in a room.
+fn catch_up_goes_on(channel_id: &[u8; 16], peer: &[u8; 32]) -> bool {
+    catch_up_frontiers().lock().get(channel_id).and_then(|room| room.get(peer)).is_some_and(NeighborWalk::goes_on)
+}
+
+/// How long a neighbor may go without answering before the room's stored mark
+/// stops waiting for it: three idle asks. One that left early in a long session
+/// held the mark there, and the next run went over everything since at the idle
+/// pace, all of it held, before it came to what was missed.
+const CATCH_UP_MARK_WAITS: std::time::Duration =
+    std::time::Duration::from_secs(3 * ember::channel::CHANNEL_HISTORY_SYNC_SECS);
+
+/// How far every neighbor heard from lately has settled.
+fn settled_mark(room: &HashMap<[u8; 32], NeighborWalk>, now: std::time::Instant) -> Option<i64> {
+    room.values()
+        .filter(|walk| walk.heard && walk.since > 0)
+        .filter(|walk| now.saturating_duration_since(walk.at) < CATCH_UP_MARK_WAITS)
+        .map(|walk| walk.since)
+        .min()
 }
 
 /// Rooms that this run began to catch up on with none of their history held.
@@ -4623,18 +4894,41 @@ fn rooms_from_nothing() -> &'static parking_lot::Mutex<HashSet<[u8; 16]>> {
     ROOMS.get_or_init(Default::default)
 }
 
-/// Where to ask `peer` for catch-up from: its own frontier, or else nothing in
-/// a room of [`rooms_from_nothing`], or else the room's stored mark, or else
-/// `start` ([`Database::channel_catch_up_start`]).
-fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], start: i64) -> i64 {
-    if let Some((frontier, _)) = catch_up_frontiers()
-        .lock()
-        .get(&channel_id)
-        .and_then(|room| room.get(peer))
-        .copied()
-    {
-        return frontier;
+/// Where to ask `peer` for catch-up from now: on from its own walk
+/// ([`NeighborWalk::next_since`]), or for one not asked yet this run from
+/// [`first_catch_up_since`].
+///
+/// The stored mark, which only seeds the next run, is the furthest that every
+/// neighbor heard from lately has settled ([`settled_mark`]), so it never runs
+/// ahead of one still walking a backlog.
+async fn next_catch_up_since(db: &Arc<Database>, channel_id: [u8; 16], peer: [u8; 32], start: i64) -> i64 {
+    let walked = {
+        let mut walks = catch_up_frontiers().lock();
+        walks.get_mut(&channel_id).and_then(|room| {
+            let walk = room.get_mut(&peer)?;
+            let before = walk.since;
+            let since = walk.next_since();
+            let mark = (since != before).then(|| settled_mark(room, std::time::Instant::now())).flatten();
+            Some((since, mark))
+        })
+    };
+    let Some((since, mark)) = walked else {
+        let since = first_catch_up_since(db, channel_id, start);
+        begin_catch_up_walk(channel_id, peer, since);
+        return since;
+    };
+    if let Some(mark) = mark {
+        let db = db.clone();
+        let channel = hex::encode(channel_id);
+        let _ = tokio::task::spawn_blocking(move || db.advance_channel_history_synced_through(&channel, mark)).await;
     }
+    since
+}
+
+/// Where a neighbor not asked yet this run is asked from: nothing in a room of
+/// [`rooms_from_nothing`], or else the room's stored mark, or else `start`
+/// ([`Database::channel_catch_up_start`]).
+fn first_catch_up_since(db: &Database, channel_id: [u8; 16], start: i64) -> i64 {
     if rooms_from_nothing().lock().contains(&channel_id) {
         return 0;
     }
@@ -4648,62 +4942,46 @@ fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], start: i
     }
 }
 
-/// Record catch-up progress for a line now held here, and return whether it
-/// moved that neighbor's frontier. The stored mark, which only seeds the next
-/// run, is the lowest frontier among the neighbors heard from, so it never
-/// runs ahead of one still walking a backlog.
-async fn note_catch_up_progress(db: &Arc<Database>, progress: CatchUpProgress) -> bool {
-    let (lowest, moved) = {
-        let mut frontiers = catch_up_frontiers().lock();
-        let now = std::time::Instant::now();
-        if frontiers.len() >= MAX_CATCH_UP_ROOMS && !frontiers.contains_key(&progress.channel_id) {
-            if let Some(oldest_room) = frontiers
-                .iter()
-                .min_by_key(|(_, peers)| peers.values().map(|(_, at)| *at).max())
-                .map(|(id, _)| *id)
-            {
-                frontiers.remove(&oldest_room);
-            }
+/// Start `peer`'s walk in a room, making room for it among those kept.
+fn begin_catch_up_walk(channel_id: [u8; 16], peer: [u8; 32], since: i64) {
+    let mut walks = catch_up_frontiers().lock();
+    if walks.len() >= MAX_CATCH_UP_ROOMS && !walks.contains_key(&channel_id) {
+        let stalest = walks
+            .iter()
+            .min_by_key(|(_, peers)| peers.values().map(|walk| walk.at).max())
+            .map(|(id, _)| *id);
+        if let Some(stalest) = stalest {
+            walks.remove(&stalest);
         }
-        let room = frontiers.entry(progress.channel_id).or_default();
-        if room.len() >= MAX_CATCH_UP_NEIGHBORS_PER_ROOM && !room.contains_key(&progress.peer) {
-            if let Some(oldest_peer) = room
-                .iter()
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(pk, _)| *pk)
-            {
-                room.remove(&oldest_peer);
-            }
-        }
-        let before = room.get(&progress.peer).map(|(through, _)| *through);
-        let entry = room.entry(progress.peer).or_insert((progress.through, now));
-        entry.0 = entry.0.max(progress.through);
-        entry.1 = now;
-        let moved = before.is_none_or(|before| progress.through > before);
-        (room.values().map(|(through, _)| *through).min(), moved)
-    };
-    if let Some(lowest) = lowest {
-        let db = db.clone();
-        let channel = hex::encode(progress.channel_id);
-        let _ = tokio::task::spawn_blocking(move || db.advance_channel_history_synced_through(&channel, lowest))
-            .await;
     }
-    moved
+    let room = walks.entry(channel_id).or_default();
+    if room.len() >= MAX_CATCH_UP_NEIGHBORS_PER_ROOM && !room.contains_key(&peer) {
+        if let Some(stalest) = room.iter().min_by_key(|(_, walk)| walk.at).map(|(pk, _)| *pk) {
+            room.remove(&stalest);
+        }
+    }
+    room.insert(peer, NeighborWalk::from(since, std::time::Instant::now()));
+}
+
+/// Record that a line of a neighbor's reply is held here, `stored` when it was
+/// not before, and return whether it reached further than those before it.
+fn note_catch_up_progress(progress: CatchUpProgress, stored: bool) -> bool {
+    catch_up_frontiers()
+        .lock()
+        .get_mut(&progress.channel_id)
+        .and_then(|room| room.get_mut(&progress.peer))
+        .is_some_and(|walk| walk.note(progress.line_id, progress.through, stored, std::time::Instant::now()))
 }
 
 /// [`note_catch_up_progress`] for a line not kept because its author is
-/// banned. Counts as backlog arriving while it moves the frontier, so the
-/// next page is asked for soon rather than an idle interval on; the last line
-/// of a backlog is served again every round and moves nothing.
-async fn note_catch_up_past_banned(
-    state: &mut NetworkState,
-    db: &Arc<Database>,
-    progress: Option<CatchUpProgress>,
-) {
+/// banned. Counts as backlog arriving while it reaches further, so the next
+/// page is asked for soon rather than an idle interval on; the last line of a
+/// backlog is served again every round and reaches nowhere.
+fn note_catch_up_past_banned(state: &mut NetworkState, progress: Option<CatchUpProgress>) {
     let Some(progress) = progress else {
         return;
     };
-    if note_catch_up_progress(db, progress).await {
+    if note_catch_up_progress(progress, false) {
         let count = state.channel_history_sync_ingested.entry(progress.channel_id).or_insert(0);
         *count = count.saturating_add(1);
     }
@@ -4840,13 +5118,13 @@ pub(super) async fn maybe_sync_channel_history(
         // away would otherwise put the whole backlog behind it, never to be
         // asked for. A room with no mark yet starts from the newest line when
         // it holds any of its history, and from nothing when all it holds was
-        // said since we joined. See `catch_up_since`.
+        // said since we joined. See `next_catch_up_since`.
         let signing = ember::crypto::signing_key_from_bytes(&state.local_ed25519_seed);
         for pk in due {
             if attempts >= ember::channel::CHANNEL_HISTORY_SYNC_ATTEMPTS_PER_TICK {
                 break;
             }
-            let since = catch_up_since(db, channel_id, &pk, start).clamp(0, wall);
+            let since = next_catch_up_since(db, channel_id, pk, start).await.clamp(0, wall);
             let stamp_key = (channel_id, pk);
             let ts = chrono::Utc::now().timestamp();
             let mut msg_id = [0u8; 16];
@@ -4994,38 +5272,138 @@ mod tests {
         assert!(catch_up_line_ok(room, peer, asked + std::time::Duration::from_secs(1)));
     }
 
-    /// Progress says whether it moved the frontier, which is what keeps a
-    /// banned member's last line, served every round, from being taken for
-    /// backlog still arriving.
-    #[tokio::test]
-    async fn catch_up_progress_says_whether_it_moved_the_frontier() {
-        let path = std::env::temp_dir().join(format!(
-            "ember-catch-up-moved-{}-{}.db",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let db = Arc::new(Database::open_at(&path).expect("open db"));
-        let channel_id: [u8; 16] = rand::random();
-        let progress = |peer: u8, through: i64| CatchUpProgress {
-            channel_id,
-            peer: [peer; 32],
-            through,
-        };
-        assert!(note_catch_up_progress(&db, progress(1, 100)).await, "the first");
-        assert!(!note_catch_up_progress(&db, progress(1, 100)).await, "the same line again");
-        assert!(!note_catch_up_progress(&db, progress(1, 90)).await);
-        assert!(note_catch_up_progress(&db, progress(1, 101)).await);
-        assert!(note_catch_up_progress(&db, progress(2, 50)).await, "each neighbor its own");
-        forget_catch_up_frontiers(&channel_id);
-        drop(db);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    /// A neighbor holding `held` lines, one a second from 1, answering as
+    /// every build since 1.7.0 does. `lost` says which frames never arrive.
+    /// Returns the lines that did, and the asks it took to go quiet. While
+    /// lines are missing, the next ask must not wait for the idle interval.
+    fn walk_with(start: i64, held: i64, mut lost: impl FnMut() -> bool) -> (HashSet<i64>, usize) {
+        let page = ember::channel::CHANNEL_HISTORY_SYNC_MAX as i64;
+        let mut walk = NeighborWalk::from(start, std::time::Instant::now());
+        let mut kept = HashSet::new();
+        let (mut asks, mut quiet) = (0, 0);
+        while quiet < 2 {
+            let since = walk.next_since();
+            asks += 1;
+            assert!(asks < 1_000, "never settles");
+            let first = if since > 0 { since } else { (held - page + 1).max(1) };
+            let mut new = false;
+            for at in first..(first + page).min(held + 1) {
+                if !lost() {
+                    let stored = kept.insert(at);
+                    new |= stored;
+                    walk.note([at as u8; 16], at, stored, std::time::Instant::now());
+                }
+            }
+            quiet = if new { 0 } else { quiet + 1 };
+            let all = start == 0 || kept.len() as i64 == held - start + 1;
+            assert!(all || new || walk.goes_on(), "ask {asks} left the next page to the idle interval");
         }
+        (kept, asks)
+    }
+
+    /// A reply with a frame missing is asked for again, so every line arrives,
+    /// for few asks more than when none is lost.
+    #[test]
+    fn a_line_lost_from_a_catch_up_reply_is_asked_for_again() {
+        let all: HashSet<i64> = (1..=300).collect();
+        let (kept, clean) = walk_with(1, 300, || false);
+        assert_eq!(kept, all);
+        assert!(clean <= 13, "about one ask a page: {clean}");
+
+        // The tenth of every forty.
+        let mut n = 0;
+        let (kept, asks) = walk_with(1, 300, || {
+            n += 1;
+            n % 40 == 10
+        });
+        assert_eq!(kept, all);
+        assert!(asks <= clean * 3, "{asks} asks");
+
+        // Another frame of each page lost from its repeat, which so adds what
+        // the first lacked and is short itself.
+        let mut n = 0;
+        let (kept, _) = walk_with(1, 300, || {
+            n += 1;
+            n % 33 == 7
+        });
+        assert_eq!(kept, all);
+
+        // One in the first page only, and nobody else to fill it.
+        let mut n = 0;
+        let (kept, _) = walk_with(1, 60, || {
+            n += 1;
+            n == 10
+        });
+        assert_eq!(kept, (1..=60).collect());
+
+        // From nothing it is the newest page that comes, whole in the end.
+        let mut n = 0;
+        let (kept, _) = walk_with(0, 300, || {
+            n += 1;
+            n == 20
+        });
+        assert_eq!(kept, (269..=300).collect());
+    }
+
+    /// Silence, a whole reply, one that adds nothing, and a stretch that is
+    /// never complete each settle it as they should.
+    #[test]
+    fn a_neighbors_walk_moves_on_only_from_what_is_settled() {
+        let now = std::time::Instant::now();
+        let mut walk = NeighborWalk::from(100, now);
+        assert_eq!(walk.next_since(), 100);
+        assert_eq!(walk.next_since(), 100, "no answer changes nothing");
+
+        assert!(walk.note([1; 16], 150, true, now));
+        assert!(!walk.note([1; 16], 150, false, now), "its other form reaches no further");
+        assert_eq!(walk.next_since(), 100, "short, and brought something: once more");
+        walk.note([1; 16], 150, false, now);
+        assert_eq!(walk.next_since(), 150, "nothing added");
+        assert!(!walk.note([1; 16], 150, false, now), "the last line again");
+        assert_eq!(walk.next_since(), 150);
+
+        for n in 0..ember::channel::CHANNEL_HISTORY_SYNC_MAX as i64 {
+            walk.note([n as u8; 16], 200 + n, true, now);
+        }
+        assert_eq!(walk.next_since(), 231, "a whole reply lacks nothing");
+
+        for n in 0..CATCH_UP_REPEATS {
+            walk.note([n; 16], 300, true, now);
+            assert_eq!(walk.next_since(), 231);
+        }
+        walk.note([9; 16], 300, true, now);
+        assert_eq!(walk.next_since(), 300, "asked for often enough");
+
+        // One second's lines, in both forms, fill a reply that gets nowhere.
+        for n in 0..CATCH_UP_LINE_FRAMES {
+            assert_eq!(walk.since, 300);
+            walk.note([n as u8 / 2; 16], 300, true, now);
+        }
+        assert!(!walk.goes_on());
+        assert_eq!(walk.next_since(), 301, "past it");
+    }
+
+    /// The stored mark waits for a neighbor still walking, not for one that has
+    /// not been heard from in a while.
+    #[test]
+    fn a_neighbor_that_left_does_not_hold_the_catch_up_mark() {
+        let now = std::time::Instant::now();
+        let later = now + CATCH_UP_MARK_WAITS;
+        let mut room = HashMap::new();
+        for (peer, since, at) in [(1u8, 100, now), (2, 900, later), (3, 0, later)] {
+            let mut walk = NeighborWalk::from(since, now);
+            walk.note([peer; 16], since, false, at);
+            room.insert([peer; 32], walk);
+        }
+        room.insert([4; 32], NeighborWalk::from(50, later));
+        assert_eq!(settled_mark(&room, now), Some(100), "never answered, or from nothing: not counted");
+        assert_eq!(settled_mark(&room, later), Some(900));
     }
 
     /// In a room joined with nothing held, a neighbor not asked yet is asked
-    /// from nothing even once another newcomer's reply has set the room's mark;
-    /// in a later run the mark is where we left off.
+    /// from nothing even once another newcomer's reply has set the room's
+    /// mark, and in a later run the mark is where we left off. The mark waits
+    /// for what is settled.
     #[tokio::test]
     async fn every_neighbor_of_a_new_member_is_asked_from_nothing_first() {
         let path = std::env::temp_dir().join(format!(
@@ -5037,23 +5415,40 @@ mod tests {
         let channel_id: [u8; 16] = rand::random();
         let channel = hex::encode(channel_id);
         db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None).unwrap();
+        let mark = || db.channel_history_synced_through(&channel).unwrap();
         let (newcomer, regular) = ([1u8; 32], [2u8; 32]);
         let start = db.channel_catch_up_start(&channel).unwrap();
-        assert_eq!(catch_up_since(&db, channel_id, &newcomer, start), 0);
-        let told = CatchUpProgress { channel_id, peer: newcomer, through: 5_000 };
-        assert!(note_catch_up_progress(&db, told).await);
-        assert_eq!(db.channel_history_synced_through(&channel).unwrap(), Some(5_000));
-        assert_eq!(catch_up_since(&db, channel_id, &newcomer, start), 5_000, "its own frontier");
-        assert_eq!(catch_up_since(&db, channel_id, &regular, start), 0);
+        assert_eq!(next_catch_up_since(&db, channel_id, newcomer, start).await, 0);
+        let told = |through: i64| CatchUpProgress { channel_id, peer: newcomer, through, line_id: [through as u8; 16] };
+        assert!(note_catch_up_progress(told(5_000), true));
+        assert!(note_catch_up_progress(told(5_010), true));
+        assert_eq!(mark(), None, "nothing settled yet");
+        assert_eq!(next_catch_up_since(&db, channel_id, newcomer, start).await, 5_000, "the same lines once more");
+        note_catch_up_progress(told(5_000), false);
+        note_catch_up_progress(told(5_010), false);
+        assert_eq!(next_catch_up_since(&db, channel_id, newcomer, start).await, 5_010);
+        assert_eq!(mark(), Some(5_010));
+        assert_eq!(next_catch_up_since(&db, channel_id, regular, start).await, 0);
 
         // As after a restart.
         forget_catch_up_frontiers(&channel_id);
-        assert_eq!(catch_up_since(&db, channel_id, &regular, start), 5_000);
-        assert_eq!(catch_up_since(&db, rand::random(), &regular, 700), 700, "holds history, has no mark");
+        assert_eq!(next_catch_up_since(&db, channel_id, regular, start).await, 5_010);
+        forget_catch_up_frontiers(&channel_id);
+        let other: [u8; 16] = rand::random();
+        assert_eq!(next_catch_up_since(&db, other, regular, 700).await, 700, "holds history, has no mark");
+        forget_catch_up_frontiers(&other);
         drop(db);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    /// A page that more lines follow brings the reactions of its own stretch,
+    /// and the last page all that came after.
+    #[test]
+    fn a_replys_reactions_go_as_far_as_its_lines() {
+        assert_eq!(reaction_window_end(true, 700), 700);
+        assert_eq!(reaction_window_end(false, 700), i64::MAX);
     }
 
     /// However many actions are kept, each goes in its turn, no moderator's

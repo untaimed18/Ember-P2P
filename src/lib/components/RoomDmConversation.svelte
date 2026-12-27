@@ -36,12 +36,14 @@
     cancelHeldDmAnswer,
     declineDmRequest,
     dmAnswersHeld,
+    dmMemberIgnored,
     dmTabKey,
     dmThreads,
     keepDmTab,
     refreshDmThreads,
     viewingDm,
   } from '$lib/stores/roomDm';
+  import { ignoredMembers } from '$lib/stores/channels';
   import { activeChatHash, friendRequests, friendsList } from '$lib/stores/friends';
   import { clearDraft, getDraft, registerDraftFlusher, setDraft } from '$lib/stores/chatTabs';
   import { addFriendInMainWindow, friendsAddPath, showInMainWindow } from '$lib/chatPopout';
@@ -117,6 +119,7 @@
     if (thread?.state === 'request') return null;
     if (justDeclined) return say(m.channels_dm_you_declined({ name: shownName }));
     if (thread?.is_friend || friendRelation === 'mutual') return say(m.channels_dm_is_friend());
+    if (dmMemberIgnored($ignoredMembers, who, thread)) return say(m.channels_dm_ignored());
     if (policyOff) return say(m.channels_dm_policy_off());
     if (thread?.peer_state === 'declined') return say(m.channels_dm_peer_declined({ name: shownName }));
     if (thread && !thread.can_send) {
@@ -251,7 +254,7 @@
 
   /** Read the page before the oldest message shown, keeping the view where it
    *  was. Paged by that message's timestamp and stored row, since timestamps
-   *  are the sender's and can repeat. One not read back from storage has no
+   *  can repeat. One not read back from storage has no
    *  row, so the page then takes its timestamp in and the merge drops what is
    *  shown already. */
   async function loadOlder() {

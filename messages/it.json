@@ -4687,6 +4687,7 @@
   "error_channels_message_size_invalid": "Questo messaggio è vuoto o troppo lungo. Accorcialo e riprova.",
   "error_channels_message_too_long_to_send": "Questo messaggio è troppo lungo per essere inviato in un canale. Accorcialo e riprova.",
   "error_channels_ban_protected": "I moderatori non possono bannare altri moderatori né revocare un ban del proprietario",
+  "error_channels_dm_ignored": "Stai ignorando questo membro",
   "error_channels_xfer_source_changed": "Il file è stato modificato o spostato prima di poter essere offerto",
   "error_channels_reply_target_invalid": "Il messaggio a cui stai rispondendo non è in questo canale",
   "error_channels_create_failed": "Impossibile creare il canale: {detail}",

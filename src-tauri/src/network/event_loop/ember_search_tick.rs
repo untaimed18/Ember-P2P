@@ -122,6 +122,12 @@ pub(in crate::network) async fn on_ember_search_tick(
     // Ahead of the idle guard: a queued lookup is not one of the maps it reads.
     top_up_awaited_target_lookups(udp_socket, state).await;
 
+    // And a room left a moment ago, whose notice the maintenance tick would
+    // only publish within the minute.
+    if std::mem::take(&mut state.channel_departures_now) {
+        publish_channel_departures(udp_socket, state, db, settings, identity).await;
+    }
+
     // Key-epoch records whose target lookup has landed (see
     // `hold_key_record_in`); nothing to do while none has.
     if !state.ember_key_records_ready.is_empty() {

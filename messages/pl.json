@@ -4721,6 +4721,7 @@
   "error_channels_message_size_invalid": "Ta wiadomość jest pusta lub za długa. Skróć ją i spróbuj ponownie.",
   "error_channels_message_too_long_to_send": "Ta wiadomość jest za długa, aby wysłać ją do kanału. Skróć ją i spróbuj ponownie.",
   "error_channels_ban_protected": "Moderatorzy nie mogą banować innych moderatorów ani zdejmować banów nałożonych przez właściciela",
+  "error_channels_dm_ignored": "Ignorujesz tego członka",
   "error_channels_xfer_source_changed": "Plik został zmieniony lub przeniesiony, zanim można było go zaproponować",
   "error_channels_reply_target_invalid": "Wiadomości, na którą odpowiadasz, nie ma w tym kanale",
   "error_channels_create_failed": "Nie udało się utworzyć kanału: {detail}",

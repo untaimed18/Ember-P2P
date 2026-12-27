@@ -100,6 +100,9 @@ export interface ChannelMemberInfo {
   room_heard_since?: number;
   room_heard_at?: number;
   banned: boolean;
+  /** The ban is the owner's, which a moderator may not lift. Absent from
+   *  older backends. */
+  banned_by_owner?: boolean;
   is_self: boolean;
   moderator: boolean;
   /** BLAKE3(pubkey)[..16] hex, same identity friends use. Empty if the key is invalid. */

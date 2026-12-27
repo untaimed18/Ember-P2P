@@ -50,6 +50,7 @@ function thread(overrides: Partial<RoomDmThread> = {}): RoomDmThread {
     last_text: 'hi',
     last_at: 1,
     can_send: true,
+    shared_rooms: ['c0'.repeat(16)],
     is_friend: false,
     friend_code: '',
     ...overrides,

@@ -4687,6 +4687,7 @@
   "error_channels_message_size_invalid": "這則訊息為空或太長。請縮短後重試。",
   "error_channels_message_too_long_to_send": "此訊息太長，無法傳送到頻道。請縮短後再試一次。",
   "error_channels_ban_protected": "版主不能封鎖其他版主，也不能解除擁有者設定的封鎖",
+  "error_channels_dm_ignored": "你已忽略該成員",
   "error_channels_xfer_source_changed": "檔案在提供之前已被變更或移動",
   "error_channels_reply_target_invalid": "你回覆的訊息不在此頻道中",
   "error_channels_create_failed": "無法建立頻道：{detail}",

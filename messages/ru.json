@@ -4687,6 +4687,7 @@
   "error_channels_message_size_invalid": "Сообщение пустое или слишком длинное. Сократите его и попробуйте снова.",
   "error_channels_message_too_long_to_send": "Это сообщение слишком длинное для отправки в канал. Сократите его и попробуйте снова.",
   "error_channels_ban_protected": "Модераторы не могут блокировать других модераторов или снимать блокировку, установленную владельцем",
+  "error_channels_dm_ignored": "Вы игнорируете этого участника",
   "error_channels_xfer_source_changed": "Файл был изменён или перемещён до того, как его удалось предложить",
   "error_channels_reply_target_invalid": "Сообщения, на которое вы отвечаете, нет в этом канале",
   "error_channels_create_failed": "Не удалось создать канал: {detail}",

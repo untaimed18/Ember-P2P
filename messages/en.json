@@ -4721,6 +4721,7 @@
   "error_channels_message_size_invalid": "This message is empty or too long. Shorten it and try again.",
   "error_channels_message_too_long_to_send": "This message is too long to send to a channel. Shorten it and try again.",
   "error_channels_ban_protected": "Moderators cannot ban other moderators or lift a ban the owner set",
+  "error_channels_dm_ignored": "You ignore this member",
   "error_channels_xfer_source_changed": "The file changed or was moved before it could be offered",
   "error_channels_reply_target_invalid": "The message you are replying to is not in this channel",
   "error_channels_create_failed": "Could not create the channel: {detail}",

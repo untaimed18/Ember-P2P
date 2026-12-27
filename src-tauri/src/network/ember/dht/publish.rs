@@ -1041,7 +1041,10 @@ impl ChannelRecordMeta {
 pub struct ChannelPresenceMember {
     pub publisher_key: [u8; 32],
     pub nickname: String,
+    /// When they were here, on our clock once the walk has clamped it.
     pub timestamp: i64,
+    /// Their own stamp on it, as signed: to be compared with others of theirs.
+    pub signed_at: i64,
     pub noise_pub: [u8; 32],
     /// True when this is a leave tombstone (`CHANNEL_FLAG_DEPARTED`).
     pub departed: bool,
@@ -1059,14 +1062,15 @@ pub struct ChannelPresenceMember {
 /// first, a prev-epoch live announce ingested after a current-epoch
 /// tombstone re-inserts a departed member, and a prev-epoch tombstone
 /// deletes a rejoiner. Equal timestamps prefer the tombstone so a
-/// same-second leave cannot be revived by parse order.
+/// same-second leave cannot be revived by parse order. By the stamps they
+/// signed: two from a fast clock are both clamped to now.
 pub fn keep_latest_presence_member(
     latest: &mut HashMap<[u8; 32], ChannelPresenceMember>,
     member: ChannelPresenceMember,
 ) {
     match latest.get(&member.publisher_key) {
-        Some(prev) if prev.timestamp > member.timestamp => {}
-        Some(prev) if prev.timestamp == member.timestamp && prev.departed && !member.departed => {}
+        Some(prev) if prev.signed_at > member.signed_at => {}
+        Some(prev) if prev.signed_at == member.signed_at && prev.departed && !member.departed => {}
         _ => {
             latest.insert(member.publisher_key, member);
         }
@@ -2632,6 +2636,7 @@ impl SignedRecord {
             publisher_key: rec.publisher_key,
             nickname,
             timestamp: rec.timestamp,
+            signed_at: rec.timestamp,
             noise_pub,
             departed: meta.is_departed(),
             language: languages.primary,
@@ -2687,6 +2692,7 @@ impl SignedRecord {
             publisher_key: opened.member_pubkey,
             nickname: opened.nickname,
             timestamp: rec.timestamp,
+            signed_at: rec.timestamp,
             noise_pub: opened.noise_pub,
             departed: meta.is_departed(),
             language: languages.primary,
@@ -4595,6 +4601,7 @@ mod tests {
                 publisher_key: pk,
                 nickname: String::new(),
                 timestamp,
+                signed_at: timestamp,
                 noise_pub: [0u8; 32],
                 departed,
                 language: None,

@@ -2863,6 +2863,43 @@ pub fn chat_author_allow(
     credits.note_paid(key, form, now);
     true
 }
+/// Lines and revisions one room takes from senders not on its roster, all of
+/// them together, in [`STRANGER_LINES_WINDOW`].
+///
+/// The limit per author stops nobody who mints a key a line, which costs
+/// nothing in a public room. Two a second leaves a newcomer whose arrival has
+/// not reached us, and a room past its roster's cap, enough to talk.
+pub const STRANGER_LINES_PER_WINDOW: usize = 20;
+pub const STRANGER_LINES_WINDOW: Duration = Duration::from_secs(10);
+
+/// Whether a line or revision from a sender not on the roster is within its
+/// room's budget, charging it if so. `credits` is apart from the ones
+/// [`chat_author_allow`] keeps; the two forms of a line count once here too.
+#[allow(clippy::too_many_arguments)]
+pub fn stranger_line_allow(
+    times: &mut VecDeque<Instant>,
+    credits: &mut ChatTwinCredits,
+    channel_id: [u8; 16],
+    author: &[u8; 32],
+    line_id: &[u8; 16],
+    revision: i64,
+    signed_at: i64,
+    form: ChatForm,
+    now: Instant,
+) -> bool {
+    let twinned = revision != 0 || chat_msg_id_binds(&channel_id, line_id, author, signed_at);
+    let key = ChatTwinCredits::key(&channel_id, author, line_id, revision, signed_at);
+    if twinned && credits.take(&key, form, now) {
+        return true;
+    }
+    if !rate_window_allow(times, now, STRANGER_LINES_WINDOW, STRANGER_LINES_PER_WINDOW) {
+        return false;
+    }
+    if twinned {
+        credits.note_paid(key, form, now);
+    }
+    true
+}
 const TYPING_SIG_DOMAIN: &[u8] = b"ember-channel-typing-author-v1\0";
 const PRESENCE_BEACON_SIG_DOMAIN: &[u8] = b"ember-channel-presence-beacon-v1\0";
 const MOD_ACTION_BAN: u8 = 1;
@@ -8639,6 +8676,24 @@ mod tests {
             decode_channel_mod_action(&unsigned, &CHAT_CHANNEL, &CHAT_MSG_ID, CHAT_TS).is_none(),
             "unsigned mod frames are refused"
         );
+    }
+
+    #[test]
+    fn strangers_share_one_budget_a_room_and_a_lines_two_forms_count_once() {
+        let now = Instant::now();
+        let mut times = VecDeque::new();
+        let mut credits = ChatTwinCredits::default();
+        let mut allow = |author: u8, line: &[u8; 16], signed_at: i64, form: ChatForm, at: Instant| {
+            stranger_line_allow(&mut times, &mut credits, CHAT_CHANNEL, &[author; 32], line, 7, signed_at, form, at)
+        };
+        for n in 0..STRANGER_LINES_PER_WINDOW as u8 {
+            assert!(allow(n, &[n; 16], 100, ChatForm::Legacy, now), "a key a line");
+        }
+        assert!(!allow(99, &[99; 16], 100, ChatForm::Legacy, now));
+        assert!(allow(0, &[0; 16], 100, ChatForm::V2, now), "the other form of one paid for");
+        assert!(!allow(0, &[0; 16], 100, ChatForm::V2, now), "once");
+        let later = now + STRANGER_LINES_WINDOW + Duration::from_millis(1);
+        assert!(allow(99, &[99; 16], 100, ChatForm::Legacy, later));
     }
 
     #[test]

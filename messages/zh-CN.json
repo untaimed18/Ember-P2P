@@ -4687,6 +4687,7 @@
   "error_channels_message_size_invalid": "这条消息为空或太长。请缩短后重试。",
   "error_channels_message_too_long_to_send": "此消息太长，无法发送到频道。请缩短后重试。",
   "error_channels_ban_protected": "版主不能封禁其他版主，也不能解除所有者设置的封禁",
+  "error_channels_dm_ignored": "你已忽略该成员",
   "error_channels_xfer_source_changed": "文件在提供之前已被更改或移动",
   "error_channels_reply_target_invalid": "你回复的消息不在此频道中",
   "error_channels_create_failed": "无法创建频道：{detail}",

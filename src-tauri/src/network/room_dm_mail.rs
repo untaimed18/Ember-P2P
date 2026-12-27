@@ -188,6 +188,11 @@ async fn collect(
             for (index, entries) in taken {
                 let ids: Vec<[u8; 16]> = entries.iter().map(|(msg_id, _, _)| *msg_id).collect();
                 if leave_receipt(base_url, seed, &members[index].key, day, &ids).await {
+                    // Whatever a live copy of these drew is said here.
+                    let told: Vec<(String, String)> =
+                        ids.iter().map(|id| (members[index].hex.clone(), hex::encode(id))).collect();
+                    let task_db = db.clone();
+                    let _ = tokio::task::spawn_blocking(move || task_db.dm_receipts_settled(&told)).await;
                     for (_, mailbox, item_id) in entries {
                         clear.entry(mailbox).or_default().push(item_id);
                     }

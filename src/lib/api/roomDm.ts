@@ -17,6 +17,8 @@ export interface RoomDmThread {
   last_at: number;
   /** A room both are still in carries it. */
   can_send: boolean;
+  /** The rooms that could carry it, the one it goes through first. */
+  shared_rooms: string[];
   /** They are a friend: friend chat is the place to talk. */
   is_friend: boolean;
   /** Their `ember2:` friend code, for Add friend once no room carries the

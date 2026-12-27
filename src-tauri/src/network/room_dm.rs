@@ -74,7 +74,15 @@ fn owe_collects(peer: &[u8; 32]) -> bool {
     told.insert(*peer)
 }
 
-pub(super) fn dm_ignored(member_hex: &str, channel_hex: &str) -> bool {
+/// Whether `payload` from a member we ignore is dropped unread. All but a
+/// receipt: it is about a message of ours, keeps nothing of theirs and tells
+/// them nothing, and without it what they have read shows as not delivered.
+/// Receipts from the mailbox are taken from them too.
+fn dropped_when_ignored(payload: &DmPayload) -> bool {
+    !matches!(payload, DmPayload::Receipt { .. })
+}
+
+pub(crate) fn dm_ignored(member_hex: &str, channel_hex: &str) -> bool {
     ignored_in(&dm_policy().read().ignored, member_hex, channel_hex)
 }
 
@@ -151,6 +159,11 @@ fn pending_replies() -> &'static std::sync::Mutex<PendingReplies> {
 const MAX_PENDING_REPLIES: usize = 512;
 /// A reply waits this long, give or take, before it goes out.
 const DM_REPLY_DELAY_SECS: std::ops::RangeInclusive<u64> = 10..=90;
+/// And this long for one still owed from the last run: the rooms are given
+/// time to connect, and all of them going as Ember opens would say as much.
+const DM_OWED_DELAY_SECS: std::ops::RangeInclusive<u64> = 30..=180;
+/// Receipts owed from the last run taken up at a start.
+const DM_OWED_AT_START: usize = 200;
 /// Replies sent per tick of the loop's one-second timer, from every member
 /// together.
 const DM_REPLIES_PER_TICK: usize = 2;
@@ -159,11 +172,68 @@ const DM_REPLIES_PER_TICK: usize = 2;
 /// who sent each frame of kind 66, so a receipt that followed a message at
 /// once would say whom the message was for.
 fn queue_reply(channel_id: [u8; 16], peer: [u8; 32], payload: DmPayload) {
-    let delay = rand::Rng::gen_range(&mut rand::thread_rng(), DM_REPLY_DELAY_SECS);
+    queue_reply_within(DM_REPLY_DELAY_SECS, channel_id, peer, payload);
+}
+
+fn queue_reply_within(
+    delay_secs: std::ops::RangeInclusive<u64>,
+    channel_id: [u8; 16],
+    peer: [u8; 32],
+    payload: DmPayload,
+) {
+    let delay = rand::Rng::gen_range(&mut rand::thread_rng(), delay_secs);
     let due = std::time::Instant::now() + std::time::Duration::from_secs(delay);
     let mut pending = pending_replies().lock().unwrap_or_else(|e| e.into_inner());
-    if pending.len() < MAX_PENDING_REPLIES {
-        pending.push((due, channel_id, peer, payload));
+    hold_reply(&mut pending, (due, channel_id, peer, payload));
+}
+
+/// Add a reply to those held back, unless there is no room or the same one
+/// already waits: a resend drew it again.
+fn hold_reply(pending: &mut PendingReplies, reply: (std::time::Instant, [u8; 16], [u8; 32], DmPayload)) {
+    let (_, room, peer, payload) = &reply;
+    let waits = pending.iter().any(|(_, r, p, held)| r == room && p == peer && held == payload);
+    if !waits && pending.len() < MAX_PENDING_REPLIES {
+        pending.push(reply);
+    }
+}
+
+/// Whether the receipts owed from before were taken up since Ember started,
+/// or was turned back on.
+static OWED_TAKEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Queue the receipts the last run owed and did not send.
+async fn take_up_owed_receipts(db: &Arc<Database>) {
+    if OWED_TAKEN_UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let task_db = db.clone();
+    let now = chrono::Utc::now().timestamp();
+    let owed = tokio::task::spawn_blocking(move || task_db.dm_receipts_owed(now, DM_OWED_AT_START))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    for (channel, member, message_id) in owed {
+        let (mut room, mut peer, mut id) = ([0u8; 16], [0u8; 32], [0u8; 16]);
+        if hex::decode_to_slice(&channel, &mut room).is_err()
+            || hex::decode_to_slice(&member, &mut peer).is_err()
+            || hex::decode_to_slice(&message_id, &mut id).is_err()
+            || !dm_reply_allowed(&peer, false)
+        {
+            continue;
+        }
+        queue_reply_within(DM_OWED_DELAY_SECS, room, peer, DmPayload::Receipt { id });
+        if owe_collects(&peer) {
+            queue_reply_within(DM_OWED_DELAY_SECS, room, peer, DmPayload::Collects);
+        }
+    }
+}
+
+/// The receipt `frame` is, as it is kept while owed.
+fn receipt_of(frame: &PacedFrame) -> Option<(String, String)> {
+    match &frame.payload {
+        DmPayload::Receipt { id } => Some((hex::encode(frame.peer), hex::encode(id))),
+        _ => None,
     }
 }
 
@@ -318,6 +388,8 @@ pub(crate) fn drop_replies_to(peer: &[u8; 32]) {
 /// is locked, and what waited would go out late, on terms that may no longer
 /// hold, once it is back. Messages go again with their next resend.
 pub(super) fn forget_queued_frames() {
+    // Receipts are still owed, and are taken up again once it is back.
+    OWED_TAKEN_UP.store(false, std::sync::atomic::Ordering::Relaxed);
     pending_replies().lock().unwrap_or_else(|e| e.into_inner()).clear();
     dm_pace().lock().unwrap_or_else(|e| e.into_inner()).waiting.clear();
 }
@@ -442,6 +514,7 @@ async fn read_dm_checks(state: &mut NetworkState, db: &Arc<Database>, frames: &[
 /// has come, a few at a time, each only while it still holds
 /// ([`DmChecks::goes`]). From the network loop's one-second timer.
 pub(super) async fn send_due_replies(socket: &UdpSocket, state: &mut NetworkState, db: &Arc<Database>) {
+    take_up_owed_receipts(db).await;
     let now = std::time::Instant::now();
     let paced = dm_pace().lock().unwrap_or_else(|e| e.into_inner()).due(now);
     let replies: Vec<PacedFrame> = {
@@ -468,15 +541,27 @@ pub(super) async fn send_due_replies(socket: &UdpSocket, state: &mut NetworkStat
     }
     let policy_off = dm_policy_off();
     let checks = read_dm_checks(state, db, &[paced.as_slice(), replies.as_slice()].concat(), policy_off).await;
+    // Receipts that went, or that nobody is to get any more. One left waiting
+    // on its room's pace stays owed until it goes.
+    let mut settled = Vec::new();
     for frame in paced {
-        if checks.goes(&frame, policy_off) && seal_and_send(socket, state, db, frame.room, frame.peer, &frame.payload).await {
+        if !checks.goes(&frame, policy_off) {
+            settled.extend(receipt_of(&frame));
+        } else if seal_and_send(socket, state, db, frame.room, frame.peer, &frame.payload).await {
             dm_pace().lock().unwrap_or_else(|e| e.into_inner()).went_at(frame.room, std::time::Instant::now());
+            settled.extend(receipt_of(&frame));
         }
     }
     for frame in replies {
-        if checks.goes(&frame, policy_off) {
-            send_paced(socket, state, db, frame.room, frame.peer, &frame.payload, DmFrameKind::Reply).await;
+        if !checks.goes(&frame, policy_off)
+            || send_paced(socket, state, db, frame.room, frame.peer, &frame.payload, DmFrameKind::Reply).await
+        {
+            settled.extend(receipt_of(&frame));
         }
+    }
+    if !settled.is_empty() {
+        let task_db = db.clone();
+        let _ = tokio::task::spawn_blocking(move || task_db.dm_receipts_settled(&settled)).await;
     }
 }
 
@@ -524,7 +609,7 @@ pub(super) async fn on_private_message(
     let member = hex::encode(ext.sender);
     // Before anything is kept or answered: an ignored member learns nothing,
     // not even that the message arrived.
-    if dm_ignored(&member, channel_id_hex) {
+    if dropped_when_ignored(&payload) && dm_ignored(&member, channel_id_hex) {
         return;
     }
     match payload {
@@ -534,22 +619,32 @@ pub(super) async fn on_private_message(
             let task_db = db.clone();
             let (channel, from, mid, body, at) =
                 (channel_id_hex.to_string(), member.clone(), message_id.clone(), text.clone(), gossip.timestamp);
+            let sender = ext.sender;
             let outcome = tokio::task::spawn_blocking(move || {
                 // Only a member the room's roster holds: their name comes from
                 // there, and a stranger has no standing to ask.
                 let name = task_db.dm_member_in_room(&channel, &from).ok().flatten()?;
                 let kept = task_db.dm_record_incoming(&from, &name, &channel, &mid, &body, at, &policy, now);
-                Some((name, kept))
+                // Noted with the message, so that closing Ember before the
+                // receipt goes does not lose it.
+                let receipt = matches!(kept, Ok(DmIncoming::Stored { .. } | DmIncoming::Duplicate))
+                    && dm_reply_allowed(&sender, false);
+                if receipt {
+                    if let Err(e) = task_db.dm_owe_receipt(&channel, &from, &mid, now) {
+                        debug!("Room private message: could not note a receipt owed: {e}");
+                    }
+                }
+                Some((name, kept, receipt))
             })
             .await
             .ok()
             .flatten();
-            let Some((name, kept)) = outcome else {
+            let Some((name, kept, receipt)) = outcome else {
                 return;
             };
             match kept {
                 Ok(DmIncoming::Stored { request, new_thread }) => {
-                    if dm_reply_allowed(&ext.sender, false) {
+                    if receipt {
                         queue_reply(gossip.channel_id, ext.sender, DmPayload::Receipt { id });
                         if owe_collects(&ext.sender) {
                             queue_reply(gossip.channel_id, ext.sender, DmPayload::Collects);
@@ -562,14 +657,14 @@ pub(super) async fn on_private_message(
                             "name": name,
                             "message_id": message_id,
                             "text": text,
-                            "timestamp": gossip.timestamp,
+                            "timestamp": now,
                             "request": request,
                             "new_thread": new_thread,
                         }),
                     );
                 }
                 Ok(DmIncoming::Duplicate) => {
-                    if dm_reply_allowed(&ext.sender, false) {
+                    if receipt {
                         queue_reply(gossip.channel_id, ext.sender, DmPayload::Receipt { id });
                     }
                 }
@@ -799,6 +894,39 @@ mod tests {
         }
         assert!(!dm_reply_allowed(&other, false));
         assert!(dm_reply_allowed(&[0x79u8; 32], false), "per member");
+    }
+
+    #[test]
+    fn only_a_receipt_is_taken_from_someone_ignored() {
+        let id = [1u8; 16];
+        assert!(!dropped_when_ignored(&DmPayload::Receipt { id }));
+        for payload in [
+            DmPayload::Message { id, text: "hi".into() },
+            DmPayload::Accept,
+            DmPayload::Decline,
+            DmPayload::Collects,
+            DmPayload::Expire { id, ttl_secs: 300 },
+        ] {
+            assert!(dropped_when_ignored(&payload), "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_already_waiting_is_not_held_twice() {
+        let mut pending = PendingReplies::new();
+        let now = std::time::Instant::now();
+        let (room, other, peer) = ([1u8; 16], [2u8; 16], [9u8; 32]);
+        hold_reply(&mut pending, (now, room, peer, receipt(1)));
+        hold_reply(&mut pending, (now + std::time::Duration::from_secs(5), room, peer, receipt(1)));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, now, "the first keeps its time");
+        hold_reply(&mut pending, (now, room, peer, receipt(2)));
+        hold_reply(&mut pending, (now, other, peer, receipt(1)));
+        assert_eq!(pending.len(), 3);
+        for n in 0..MAX_PENDING_REPLIES {
+            hold_reply(&mut pending, (now, other, [(n / 256) as u8; 32], receipt(n as u8)));
+        }
+        assert_eq!(pending.len(), MAX_PENDING_REPLIES);
     }
 
     fn receipt(n: u8) -> DmPayload {

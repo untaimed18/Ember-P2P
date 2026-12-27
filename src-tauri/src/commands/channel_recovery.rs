@@ -163,7 +163,8 @@ pub(crate) enum Probe {
 pub(crate) trait RecoveryEnv: Sync {
     fn db(&self) -> Arc<Database>;
     fn identity(&self) -> Arc<NodeIdentity>;
-    fn probe(&self, key: [u8; 16]) -> impl Future<Output = Probe> + Send;
+    /// Look `key` up, for `publisher`'s records alone when one is named.
+    fn probe(&self, key: [u8; 16], publisher: Option<[u8; 32]>) -> impl Future<Output = Probe> + Send;
     fn ember_enabled(&self) -> impl Future<Output = bool> + Send;
     /// The registry's deleted rooms, lowercase hex; `None` when it could not
     /// say.
@@ -184,8 +185,8 @@ impl RecoveryEnv for AppState {
         self.identity.clone()
     }
 
-    fn probe(&self, key: [u8; 16]) -> impl Future<Output = Probe> + Send {
-        probe(self, key)
+    fn probe(&self, key: [u8; 16], publisher: Option<[u8; 32]>) -> impl Future<Output = Probe> + Send {
+        probe(self, key, publisher)
     }
 
     async fn ember_enabled(&self) -> bool {
@@ -238,11 +239,11 @@ impl Probe {
 }
 
 /// One DHT lookup, told apart into "here", "not here" and "cannot say".
-async fn probe(state: &AppState, key: [u8; 16]) -> Probe {
+async fn probe(state: &AppState, key: [u8; 16], publisher: Option<[u8; 32]>) -> Probe {
     let (tx, rx) = tokio::sync::oneshot::channel();
     if state
         .network_tx
-        .try_send(NetworkCommand::FindEmberKeys { keys: vec![key], tx })
+        .try_send(NetworkCommand::FindEmberKeys { keys: vec![key], publisher, tx })
         .is_err()
     {
         return Probe::Unknown;
@@ -313,13 +314,18 @@ fn handed_off(handoffs: &[Vec<u8>], ident: &ChannelIdentity) -> bool {
 /// rather than dropping it, since whether the silence was long enough is the
 /// members' call.
 fn nominee_claimed(claims: &[Vec<u8>], ident: &ChannelIdentity, snapshot: &ChannelModeration) -> bool {
-    let Some(nominee) = snapshot.tail.successor_nominee.filter(|n| *n != [0u8; 32]) else {
+    let Some(nominee) = nominee_of(snapshot) else {
         return false;
     };
     claims.iter().any(|blob| {
         SignedRecord::parse_channel_succession_claim(blob, &ident.channel_id)
             .is_some_and(|(claimant, ..)| claimant == nominee)
     })
+}
+
+/// Whom the snapshot names to take the room over, if anyone.
+fn nominee_of(snapshot: &ChannelModeration) -> Option<[u8; 32]> {
+    snapshot.tail.successor_nominee.filter(|nominee| *nominee != [0u8; 32])
 }
 
 /// The name a public room is listed under, from its own signed listing.
@@ -405,18 +411,16 @@ async fn examine<E: RecoveryEnv>(
     // Twice for the snapshot, from two walks, and the newer kept: a node that
     // missed the owner's later stores still serves an earlier one, and the
     // epoch in an older snapshot is one the room has already moved past.
-    let (first, second, handoff, claim) = tokio::join!(
-        env.probe(channel::moderation_key(&ident.channel_id)),
-        env.probe(channel::moderation_key(&ident.channel_id)),
-        env.probe(channel::handoff_key(&ident.channel_id)),
-        env.probe(channel::claim_key(&ident.channel_id)),
+    let (first, second, handoff) = tokio::join!(
+        env.probe(channel::moderation_key(&ident.channel_id), None),
+        env.probe(channel::moderation_key(&ident.channel_id), None),
+        env.probe(channel::handoff_key(&ident.channel_id), None),
     );
     if handed_off(handoff.records(), ident) {
         return Slot::Gone;
     }
-    // Without both answers a room handed on, or taken over, could be run
-    // again as if it never was.
-    if !handoff.settles_absence() || !claim.settles_absence() {
+    // Without an answer a room handed on could be run again as if it never was.
+    if !handoff.settles_absence() {
         return Slot::Unsettled;
     }
     // One walk that reached few nodes can return a snapshot the owner has
@@ -429,8 +433,13 @@ async fn examine<E: RecoveryEnv>(
     let Some(snapshot) = newest_moderation(&records, ident) else {
         return Slot::Unsettled;
     };
-    if nominee_claimed(claim.records(), ident, &snapshot) {
-        return Slot::Unsettled;
+    // Nor one taken over. Asked last, for only then is it known whose claim
+    // would count: anybody can file one, and enough of them hid the nominee's.
+    if let Some(nominee) = nominee_of(&snapshot) {
+        let claim = env.probe(channel::claim_key(&ident.channel_id), Some(nominee)).await;
+        if !claim.settles_absence() || nominee_claimed(claim.records(), ident, &snapshot) {
+            return Slot::Unsettled;
+        }
     }
     // The registry list is what says a room was deleted once its records
     // lapse; without it a room is not put back, only carried for later.
@@ -460,7 +469,7 @@ async fn restore_room<E: RecoveryEnv>(
     // until the owner renames the room; members keep the name they have.
     let known_name = match snapshot.tail.room_name.clone() {
         Some(name) if !name.trim().is_empty() => Some(name),
-        _ if !private => match env.probe(channel::index_key_for_channel(&ident.channel_id)).await {
+        _ if !private => match env.probe(channel::index_key_for_channel(&ident.channel_id), None).await {
             Probe::Found(records, _) => listed_name(&records, ident),
             Probe::Absent => None,
             // Asked and not answered is not "unnamed": a stand-in would stop
@@ -607,7 +616,7 @@ async fn catch_up_own_epochs<E: RecoveryEnv>(env: &E, ident: &ChannelIdentity, f
     let mut first = OwnCopy::Unknown;
     for epoch in from..from.saturating_add(OWN_EPOCH_LOOKAHEAD + 1) {
         let key = channel::epoch_key(&ident.channel_id, &env.identity().ed25519_public_key, epoch);
-        let found = match env.probe(key).await {
+        let found = match env.probe(key, None).await {
             Probe::Found(records, _) => {
                 let db = env.db();
                 let identity = env.identity();
@@ -682,7 +691,7 @@ fn placeholder_name(id_hex: &str) -> String {
 async fn read_owned_rooms_list<E: RecoveryEnv>(env: &E) -> Option<Vec<OwnedRoomSalt>> {
     let our_pk = env.identity().ed25519_public_key;
     let key = channel::owned_rooms_key(&our_pk);
-    let (first, second) = tokio::join!(env.probe(key), env.probe(key));
+    let (first, second) = tokio::join!(env.probe(key, None), env.probe(key, None));
     let mut records = first.records().to_vec();
     records.extend_from_slice(second.records());
     if let Some(mut salts) = merged_lists(&records, &our_pk) {
@@ -1082,6 +1091,8 @@ mod tests {
         records: std::collections::HashMap<[u8; 16], Vec<Vec<u8>>>,
         deleted: HashSet<String>,
         asked: parking_lot::Mutex<Vec<[u8; 16]>>,
+        /// Those of them asked for one publisher's records alone.
+        asked_for_one: parking_lot::Mutex<Vec<[u8; 16]>>,
         entered: parking_lot::Mutex<Vec<String>>,
     }
 
@@ -1099,8 +1110,11 @@ mod tests {
         fn identity(&self) -> Arc<NodeIdentity> {
             self.identity.clone()
         }
-        async fn probe(&self, key: [u8; 16]) -> Probe {
+        async fn probe(&self, key: [u8; 16], publisher: Option<[u8; 32]>) -> Probe {
             self.asked.lock().push(key);
+            if publisher.is_some() {
+                self.asked_for_one.lock().push(key);
+            }
             match self.records.get(&key) {
                 Some(records) => Probe::Found(records.clone(), true),
                 None => Probe::Absent,
@@ -1158,6 +1172,7 @@ mod tests {
             records: Default::default(),
             deleted: HashSet::new(),
             asked: Default::default(),
+            asked_for_one: Default::default(),
             entered: Default::default(),
         };
 
@@ -1227,6 +1242,35 @@ mod tests {
             .collect();
         assert_eq!(pads.len(), 5, "three rooms read as eight");
         assert!(net.asked.lock().iter().all(|key| !pads.contains(key)), "padding is never looked up");
+        assert!(net.asked_for_one.lock().is_empty(), "nobody is named to claim any of them");
+
+        // One its nominee has claimed is not put back, and the claim is looked
+        // for by whose it would be.
+        let heir = signing_key_from_bytes(&[0x51; 32]);
+        let heir_pk = heir.verifying_key().to_bytes();
+        let taken = room(&[0x55u8; 16]);
+        let mut tail = crate::commands::channels::new_room_tail(pubkey, None, "Taken");
+        tail.successor_nominee = Some(heir_pk);
+        tail.claim_after_days = Some(30);
+        let at = chrono::Utc::now().timestamp() - 60;
+        net.publish(
+            SignedRecord::channel_moderation_at(
+                "", "", &[], &[], &tail, taken.channel_id, taken.pubkey, false, &taken.signing_key, at,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(examine(&net, &taken, Some(&HashSet::new())).await, Slot::Live(..)), "named, not claimed");
+        assert_eq!(*net.asked_for_one.lock(), [channel::claim_key(&taken.channel_id)]);
+        let successor = ChannelIdentity::generate();
+        net.publish(SignedRecord::channel_succession_claim(
+            taken.channel_id,
+            taken.pubkey,
+            &successor.pubkey,
+            at,
+            false,
+            &heir,
+        ));
+        assert!(matches!(examine(&net, &taken, Some(&HashSet::new())).await, Slot::Unsettled));
 
         // Later the registry lists the public room as deleted while this
         // device runs it: the owner is asked, and the room keeps running.
@@ -1298,7 +1342,7 @@ mod tests {
             fn identity(&self) -> Arc<NodeIdentity> {
                 self.identity.clone()
             }
-            async fn probe(&self, _key: [u8; 16]) -> Probe {
+            async fn probe(&self, _key: [u8; 16], _publisher: Option<[u8; 32]>) -> Probe {
                 Probe::Unknown
             }
             async fn ember_enabled(&self) -> bool {

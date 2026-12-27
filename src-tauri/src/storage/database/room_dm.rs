@@ -21,6 +21,9 @@ pub const DM_MAILED_RESEND_SECS: i64 = 30 * 60;
 /// gone (a timer, a deleted conversation, pruning): a resend or a mailbox
 /// copy, which can come for a week, must not bring it back.
 const DM_SEEN_KEEP_SECS: i64 = 8 * 86_400;
+/// How long a receipt that could not be sent stays owed: as long as its
+/// sender may still be waiting for one, a message left in the mailbox.
+const DM_RECEIPT_OWED_SECS: i64 = 7 * 86_400;
 /// Messages a request holds before the user answers it. Past this, more are
 /// dropped unanswered: someone not yet accepted gets a few lines, not a disk.
 pub const DM_REQUEST_MESSAGES_MAX: i64 = 20;
@@ -188,8 +191,64 @@ impl Database {
                 seen_at INTEGER NOT NULL,
                 PRIMARY KEY (member_pubkey, message_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_room_dm_seen_at ON room_dm_seen(seen_at);",
+            CREATE INDEX IF NOT EXISTS idx_room_dm_seen_at ON room_dm_seen(seen_at);
+            CREATE TABLE IF NOT EXISTS room_dm_receipts_owed (
+                member_pubkey TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                owed_at INTEGER NOT NULL,
+                PRIMARY KEY (member_pubkey, message_id)
+            );",
         )?;
+        Ok(())
+    }
+
+    /// Note that `member` is owed a receipt for a message, through
+    /// `channel_id`, until [`Self::dm_receipts_settled`]. A receipt waits a
+    /// random while before it goes, so as not to say whom the message was for,
+    /// and closing Ember in that time lost it.
+    pub fn dm_owe_receipt(&self, channel_id: &str, member: &str, message_id: &str, now: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_room_dm_locked(&conn)?;
+        conn.execute(
+            "INSERT INTO room_dm_receipts_owed (member_pubkey, message_id, channel_id, owed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(member_pubkey, message_id) DO UPDATE SET
+                channel_id = excluded.channel_id, owed_at = excluded.owed_at",
+            params![member.to_ascii_lowercase(), message_id, channel_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Receipts owed and not yet sent, the oldest `limit`:
+    /// `(channel_id, member, message_id)`.
+    pub fn dm_receipts_owed(&self, now: i64, limit: usize) -> anyhow::Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock();
+        Self::ensure_room_dm_locked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, member_pubkey, message_id FROM room_dm_receipts_owed
+             WHERE owed_at > ?1 ORDER BY owed_at, message_id LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now - DM_RECEIPT_OWED_SECS, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// These receipts went, or are not to go: `(member, message_id)`.
+    pub fn dm_receipts_settled(&self, receipts: &[(String, String)]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_room_dm_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        for (member, message_id) in receipts {
+            tx.execute(
+                "DELETE FROM room_dm_receipts_owed WHERE member_pubkey = ?1 AND message_id = ?2",
+                params![member.to_ascii_lowercase(), message_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -459,6 +518,10 @@ impl Database {
             "DELETE FROM room_dm_seen WHERE seen_at < ?1",
             params![now.saturating_sub(DM_SEEN_KEEP_SECS)],
         )?;
+        tx.execute(
+            "DELETE FROM room_dm_receipts_owed WHERE owed_at <= ?1",
+            params![now.saturating_sub(DM_RECEIPT_OWED_SECS)],
+        )?;
         tx.commit()?;
         Ok(members)
     }
@@ -546,6 +609,11 @@ impl Database {
     /// A message from `member` arrived through `channel_id`. Decides, in one
     /// write, whether it is kept and how the thread moves; the caller has
     /// already dropped an ignored sender.
+    ///
+    /// Dated `now`, when it got here, so that it sorts among ours by one
+    /// clock: by the sender's, a few minutes out, an answer stood above what
+    /// it answered. `said_at` is the sender's own time, which only orders it
+    /// against their Accept or Decline.
     #[allow(clippy::too_many_arguments)]
     pub fn dm_record_incoming(
         &self,
@@ -554,12 +622,12 @@ impl Database {
         channel_id: &str,
         message_id: &str,
         text: &str,
-        timestamp: i64,
+        said_at: i64,
         policy: &str,
         now: i64,
     ) -> anyhow::Result<DmIncoming> {
         let member = member.to_ascii_lowercase();
-        let body = self.seal_dm_body(message_id, &member, "in", timestamp, text)?;
+        let body = self.seal_dm_body(message_id, &member, "in", now, text)?;
         let conn = self.conn.lock();
         Self::ensure_room_dm_locked(&conn)?;
         // "Off" takes nothing, not even a resend of what an open conversation
@@ -663,13 +731,13 @@ impl Database {
                     peer_answered_at = CASE WHEN state = 'open' AND ?5 >= peer_answered_at THEN ?5 ELSE peer_answered_at END,
                     channel_id = ?3, updated_at = ?4, unread = unread + 1
                  WHERE member_pubkey = ?1",
-                params![member, name, channel_id, now, timestamp],
+                params![member, name, channel_id, now, said_at],
             )?;
         }
         tx.execute(
             "INSERT INTO room_dm_messages (message_id, member_pubkey, direction, body, ts, status, channel_id, received_at)
-             VALUES (?1, ?2, 'in', ?3, ?4, 'received', ?5, ?6)",
-            params![message_id, member, body, timestamp, channel_id, now],
+             VALUES (?1, ?2, 'in', ?3, ?4, 'received', ?5, ?4)",
+            params![message_id, member, body, now, channel_id],
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO room_dm_seen (member_pubkey, message_id, seen_at) VALUES (?1, ?2, ?3)",
@@ -1021,8 +1089,7 @@ impl Database {
 
     /// A conversation's newest `limit` messages, oldest first, before the
     /// cursor: messages older than `before`, or with `before_seq` too, those at
-    /// that timestamp with a lower row as well. Timestamps are the sender's and
-    /// can repeat, so a cursor of the timestamp alone could not page past more
+    /// that timestamp with a lower row as well. Timestamps can repeat, so a cursor of the timestamp alone could not page past more
     /// than `limit` sharing one. Rows that do not open are passed over, not
     /// counted, so fewer than `limit` means none older are left to show.
     pub fn dm_messages(
@@ -1138,6 +1205,8 @@ impl Database {
         if removed > 0 {
             tx.execute("DELETE FROM room_dm_messages WHERE member_pubkey = ?1", params![member])?;
         }
+        // Whether or not there was one: nothing is to tell them it was seen.
+        tx.execute("DELETE FROM room_dm_receipts_owed WHERE member_pubkey = ?1", params![member])?;
         tx.commit()?;
         Ok(removed > 0)
     }
@@ -1195,17 +1264,17 @@ mod tests {
         drop_db(db, path);
     }
 
-    /// Timestamps are the sender's and can repeat: paging by timestamp and
-    /// row reaches every message, however many share one.
+    /// Timestamps can repeat: paging by timestamp and row reaches every
+    /// message, however many share one.
     #[test]
     fn paging_gets_past_messages_that_share_a_timestamp() {
         let (db, path) = db("paging");
+        db.dm_record_incoming(ANN, "Ann", ROOM, "old", "older", 400, ROOM_DM_POLICY_ANYONE, 400).unwrap();
         for i in 0..5 {
             let id = format!("m{i}");
-            let got = db.dm_record_incoming(ANN, "Ann", ROOM, &id, &format!("t{i}"), 500, ROOM_DM_POLICY_ANYONE, 1_000 + i).unwrap();
+            let got = db.dm_record_incoming(ANN, "Ann", ROOM, &id, &format!("t{i}"), 500, ROOM_DM_POLICY_ANYONE, 500).unwrap();
             assert!(matches!(got, DmIncoming::Stored { .. }), "{got:?}");
         }
-        db.dm_record_incoming(ANN, "Ann", ROOM, "old", "older", 400, ROOM_DM_POLICY_ANYONE, 2_000).unwrap();
 
         let mut seen: Vec<String> = Vec::new();
         let mut page = db.dm_messages(ANN, 2, None, None).unwrap();
@@ -1214,6 +1283,22 @@ mod tests {
             page = db.dm_messages(ANN, 2, Some(oldest.timestamp), Some(oldest.seq)).unwrap();
         }
         assert_eq!(seen, vec!["older", "t0", "t1", "t2", "t3", "t4"]);
+        drop_db(db, path);
+    }
+
+    /// An answer from a clock minutes slow or fast sorts after what it
+    /// answers, and is what the list shows.
+    #[test]
+    fn a_reply_sorts_by_when_it_came_whatever_its_senders_clock_says() {
+        let (db, path) = db("arrival");
+        db.dm_record_outgoing(ANN, "Ann", ROOM, "o1", "lunch?", 1_000, 1_160, 2_200).unwrap();
+        db.dm_record_incoming(ANN, "Ann", ROOM, "m1", "yes", 1_030 - 180, ROOM_DM_POLICY_ASK, 1_030).unwrap();
+        db.dm_record_outgoing(ANN, "Ann", ROOM, "o2", "at one?", 1_060, 1_220, 2_260).unwrap();
+        db.dm_record_incoming(ANN, "Ann", ROOM, "m2", "fine", 1_090 + 240, ROOM_DM_POLICY_ASK, 1_090).unwrap();
+        db.dm_record_outgoing(ANN, "Ann", ROOM, "o3", "see you", 1_120, 1_280, 2_320).unwrap();
+        let texts: Vec<String> = db.dm_messages(ANN, 10, None, None).unwrap().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["lunch?", "yes", "at one?", "fine", "see you"]);
+        assert_eq!(db.dm_thread(ANN, 1_130).unwrap().unwrap().last_text, "see you");
         drop_db(db, path);
     }
 
@@ -1584,6 +1669,36 @@ mod tests {
 
         db.dm_prune_declined(6 + DM_DECLINE_MEMORY_SECS).unwrap();
         assert!(db.dm_thread(ANN, 6 + DM_DECLINE_MEMORY_SECS).unwrap().is_none(), "a refusal run out leaves nothing");
+        drop_db(db, path);
+    }
+
+    /// A receipt is owed until it goes, once a message, for as long as its
+    /// sender may wait for it, and not to someone being ignored.
+    #[test]
+    fn a_receipt_is_owed_until_it_goes_runs_out_or_is_forgotten() {
+        let (db, path) = db("owed-receipts");
+        let bob = "bb22";
+        db.dm_owe_receipt(ROOM, &ANN.to_uppercase(), "m1", 100).unwrap();
+        db.dm_owe_receipt("other", ANN, "m1", 130).unwrap();
+        db.dm_owe_receipt(ROOM, bob, "m1", 110).unwrap();
+        db.dm_owe_receipt(ROOM, bob, "m2", 120).unwrap();
+        let owed = |now: i64| -> Vec<(String, String)> {
+            db.dm_receipts_owed(now, 10).unwrap().into_iter().map(|(_, member, id)| (member, id)).collect()
+        };
+        let row = |member: &str, id: &str| (member.to_string(), id.to_string());
+        assert_eq!(owed(200), [row(bob, "m1"), row(bob, "m2"), row(ANN, "m1")]);
+        assert_eq!(db.dm_receipts_owed(200, 10).unwrap()[2].0, "other", "through the room it last came by");
+        assert_eq!(db.dm_receipts_owed(200, 1).unwrap().len(), 1);
+
+        db.dm_receipts_settled(&[row(&bob.to_uppercase(), "m1")]).unwrap();
+        assert_eq!(owed(200), [row(bob, "m2"), row(ANN, "m1")]);
+        db.dm_forget_request(ANN).unwrap();
+        assert_eq!(owed(200), [row(bob, "m2")], "with no request there to forget");
+
+        let later = 120 + DM_RECEIPT_OWED_SECS;
+        assert!(owed(later).is_empty());
+        db.dm_expire_due(later).unwrap();
+        assert!(owed(200).is_empty(), "and gone");
         drop_db(db, path);
     }
 

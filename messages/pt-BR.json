@@ -4687,6 +4687,7 @@
   "error_channels_message_size_invalid": "Esta mensagem está vazia ou longa demais. Encurte-a e tente novamente.",
   "error_channels_message_too_long_to_send": "Esta mensagem é longa demais para enviar a um canal. Encurte-a e tente novamente.",
   "error_channels_ban_protected": "Moderadores não podem banir outros moderadores nem remover um banimento do dono",
+  "error_channels_dm_ignored": "Você ignora este membro",
   "error_channels_xfer_source_changed": "O arquivo foi alterado ou movido antes de poder ser oferecido",
   "error_channels_reply_target_invalid": "A mensagem à qual você está respondendo não está neste canal",
   "error_channels_create_failed": "Não foi possível criar o canal: {detail}",

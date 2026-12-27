@@ -5,6 +5,7 @@ import {
   clampUtf8Bytes,
   confusableSkeleton,
   disambiguatedMemberName,
+  nameLookalikes,
   formatBytes,
   formatCalendarDate,
   formatClockTime,
@@ -381,11 +382,11 @@ describe('disambiguatedMemberName', () => {
   const key = 'ab'.repeat(32);
 
   it('leaves a unique nickname alone', () => {
-    expect(disambiguatedMemberName('Ada', key, ['Ada', 'Grace'])).toBe('Ada');
+    expect(disambiguatedMemberName('Ada', key, nameLookalikes(['Ada', 'Grace']))).toBe('Ada');
   });
 
   it('appends a key fragment when two members share a nickname', () => {
-    const shown = disambiguatedMemberName('Ada', key, ['Ada', 'ada', 'Grace']);
+    const shown = disambiguatedMemberName('Ada', key, nameLookalikes(['Ada', 'ada', 'Grace']));
     expect(shown).not.toBe('Ada');
     expect(shown).toContain(shortPubkey(key));
   });
@@ -400,9 +401,19 @@ describe('disambiguatedMemberName', () => {
       ['Ada', 'Ad\u03b1'], // Greek α
       ['Alice', 'Al\u00efce'], // accented i
     ]) {
-      expect(disambiguatedMemberName(a, key, [a, b])).toContain(shortPubkey(key));
-      expect(disambiguatedMemberName(b, key, [a, b])).toContain(shortPubkey(key));
+      expect(disambiguatedMemberName(a, key, nameLookalikes([a, b]))).toContain(shortPubkey(key));
+      expect(disambiguatedMemberName(b, key, nameLookalikes([a, b]))).toContain(shortPubkey(key));
     }
+  });
+});
+
+describe('nameLookalikes', () => {
+  it('counts names that look alike together and leaves blanks out', () => {
+    const counts = nameLookalikes(['Ada', ' ada ', 'Ad\u03b1', 'Grace', '', '  ', undefined, null]);
+    expect(counts.get(confusableSkeleton('Ada'))).toBe(3);
+    expect(counts.get(confusableSkeleton('Grace'))).toBe(1);
+    expect(counts.size).toBe(2);
+    expect(disambiguatedMemberName('', 'ab'.repeat(32), counts)).toBe(shortPubkey('ab'.repeat(32)));
   });
 });
 

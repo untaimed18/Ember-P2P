@@ -621,27 +621,31 @@ export function mixesLookalikeScripts(name: string): boolean {
   return scripts > 1;
 }
 
+/** How many of `names` look like each other, by what they look like
+ *  ({@link confusableSkeleton}); blank ones are left out. */
+export function nameLookalikes(names: readonly (string | undefined | null)[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const raw of names) {
+    const name = (raw ?? '').trim();
+    if (!name) continue;
+    const key = confusableSkeleton(name);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** Roster / chat label: append a short id when the nickname is shared in-room,
- *  or only looks the same as another member's. */
+ *  or only looks the same as another member's. `lookalikes` is
+ *  {@link nameLookalikes} of the room's nicknames, this one among them. */
 export function disambiguatedMemberName(
   nickname: string | undefined | null,
   pubkey: string,
-  roomNicknames: readonly (string | undefined | null)[],
+  lookalikes: ReadonlyMap<string, number>,
 ): string {
   const nick = (nickname ?? '').trim();
   if (!nick) return shortPubkey(pubkey);
-  const key = confusableSkeleton(nick);
-  let hits = 0;
-  for (const other of roomNicknames) {
-    const name = (other ?? '').trim();
-    if (name && confusableSkeleton(name) === key) {
-      hits += 1;
-      if (hits > 1) {
-        return `${nick} (${shortPubkey(pubkey)})`;
-      }
-    }
-  }
-  return nick;
+  const shared = (lookalikes.get(confusableSkeleton(nick)) ?? 0) > 1;
+  return shared ? `${nick} (${shortPubkey(pubkey)})` : nick;
 }
 
 /** One run of message text, or one link found inside it. */

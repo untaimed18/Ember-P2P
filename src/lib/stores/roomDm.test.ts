@@ -4,7 +4,7 @@ import { get } from 'svelte/store';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 
-const { dmMemberOf, dmPreview, dmRequests, dmTabKey, dmThreads, dmThreadsWithoutTab, dmUnread, refreshDmThreads } =
+const { dmMemberIgnored, dmMemberOf, dmPreview, dmRequests, dmTabKey, dmThreads, dmThreadsWithoutTab, dmUnread, refreshDmThreads } =
   await import('./roomDm');
 const { chatTabs } = await import('./chatTabs');
 const { invoke } = await import('@tauri-apps/api/core');
@@ -24,6 +24,7 @@ function thread(overrides: Partial<RoomDmThread>): RoomDmThread {
     last_text: '',
     last_at: 0,
     can_send: true,
+    shared_rooms: ['c0'.repeat(16)],
     is_friend: false,
     friend_code: '',
     ...overrides,
@@ -37,6 +38,20 @@ describe('room private conversations', () => {
     expect(dmMemberOf(key)).toBe(MEMBER.toLowerCase());
     expect(dmMemberOf('aa'.repeat(16)), 'a friend tab is not one').toBeNull();
     expect(dmMemberOf(null)).toBeNull();
+  });
+
+  // A message goes round a room they are ignored in while another carries it.
+  it('is stopped by an ignore only when it covers every shared room', () => {
+    const [here, there] = ['c0', 'c1'].map((x) => x.repeat(16));
+    const pubkey = MEMBER.toLowerCase();
+    const inHere = [{ pubkey, name: 'Lin', rooms: [here] }];
+    const everywhere = [{ pubkey, name: 'Lin' }];
+    expect(dmMemberIgnored(inHere, MEMBER, thread({ shared_rooms: [here] }))).toBe(true);
+    expect(dmMemberIgnored(inHere, MEMBER, thread({ shared_rooms: [here, there] }))).toBe(false);
+    expect(dmMemberIgnored(everywhere, MEMBER, thread({ shared_rooms: [here, there] }))).toBe(true);
+    expect(dmMemberIgnored(everywhere, MEMBER, null)).toBe(true);
+    expect(dmMemberIgnored(inHere, MEMBER, null), 'the send decides').toBe(false);
+    expect(dmMemberIgnored([], MEMBER, thread({}))).toBe(false);
   });
 
   // Someone's first messages wait on an answer; they show as a request, and
