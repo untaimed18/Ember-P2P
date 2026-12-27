@@ -3,7 +3,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use super::dead_sources::{
-    FILEREASKTIME_SECS, KAD_CALLBACK_REASK_SECS, MIN_REQUESTTIME_SECS,
+    DIRECT_CALLBACK_REASK_SECS, FILEREASKTIME_SECS, KAD_CALLBACK_REASK_SECS, MIN_REQUESTTIME_SECS,
     SOURCECLIENTREASKS_SECS as SOURCECLIENTREASKS_I64,
 };
 use super::messages::build_answer_sources1_versioned;
@@ -212,6 +212,16 @@ fn source_state_blocks_outbound_tcp(state: &DownloadSourceState) -> bool {
     )
 }
 
+/// How a firewalled peer that takes UDP is asked to connect to us: by
+/// `OP_DIRECTCALLBACKREQ` to its own port, with no buddy between (KAD source
+/// type 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectCallback {
+    /// The KAD port its record named, which the port in its Hello need not be.
+    pub udp_port: u16,
+    pub connect_options: u8,
+}
+
 /// A single download source tracked across connection attempts.
 #[derive(Debug, Clone)]
 pub struct DownloadSourceEntry {
@@ -237,6 +247,9 @@ pub struct DownloadSourceEntry {
     pub callback_buddy_port: Option<u16>,
     /// KAD callback verification token (`TAG_BUDDYHASH` = NOT LowID peer KAD id).
     pub callback_buddy_hash: Option<[u8; 16]>,
+    /// Set on a peer that is asked to call back itself. A row has this or a
+    /// buddy, not both.
+    pub callback_direct: Option<DirectCallback>,
     /// Ember Noise pubkey of the HighID buddy named in a firewalled source
     /// record. When set, the consume path sends Ember `CALLBACK_REQ` instead
     /// of KAD `CallbackReq`.
@@ -306,17 +319,19 @@ pub struct DownloadSourceEntry {
     /// The port its last such connection came from, which is what the worker
     /// that took the connection reports under.
     session_port: Option<u16>,
-    /// Another buddy a record named for this peer while the one on the row had
-    /// got through; see [`PerFileSourceList::recall_firewalled`].
+    /// Another route a record named for this peer: a buddy, while the one on
+    /// the row had got through, or the peer itself, beside a buddy that is still
+    /// being tried. See [`PerFileSourceList::recall_firewalled`].
     spare_buddy: Option<CallbackBuddy>,
 }
 
-/// The callback buddy fields of a [`DownloadSourceEntry`], as one.
-#[derive(Debug, Clone)]
+/// The callback route fields of a [`DownloadSourceEntry`], as one.
+#[derive(Debug, Clone, Default)]
 struct CallbackBuddy {
     ip: Option<Ipv4Addr>,
     port: Option<u16>,
     hash: Option<[u8; 16]>,
+    direct: Option<DirectCallback>,
     ember_noise: Option<[u8; 32]>,
     ember_id: Option<[u8; 16]>,
     ember_publisher: Option<[u8; 16]>,
@@ -326,8 +341,12 @@ struct CallbackBuddy {
 
 impl CallbackBuddy {
     /// Whether both lead to the same peer through the same buddy. An Ember
-    /// buddy is known by its key; its address and endorsement get renewed.
+    /// buddy is known by its key; its address and endorsement get renewed. With
+    /// no buddy the route is the peer itself, whatever port it moved to.
     fn same_route(&self, other: &Self) -> bool {
+        if self.direct.is_some() || other.direct.is_some() {
+            return self.direct.is_some() == other.direct.is_some();
+        }
         if self.ember_noise.is_some() || other.ember_noise.is_some() {
             return self.ember_noise == other.ember_noise && self.ember_publisher == other.ember_publisher;
         }
@@ -357,6 +376,7 @@ impl DownloadSourceEntry {
             callback_buddy_ip: None,
             callback_buddy_port: None,
             callback_buddy_hash: None,
+            callback_direct: None,
             callback_ember_buddy_noise: None,
             callback_ember_buddy_id: None,
             callback_ember_publisher: None,
@@ -389,6 +409,7 @@ impl DownloadSourceEntry {
             ip: self.callback_buddy_ip,
             port: self.callback_buddy_port,
             hash: self.callback_buddy_hash,
+            direct: self.callback_direct,
             ember_noise: self.callback_ember_buddy_noise,
             ember_id: self.callback_ember_buddy_id,
             ember_publisher: self.callback_ember_publisher,
@@ -401,6 +422,7 @@ impl DownloadSourceEntry {
         self.callback_buddy_ip = buddy.ip;
         self.callback_buddy_port = buddy.port;
         self.callback_buddy_hash = buddy.hash;
+        self.callback_direct = buddy.direct;
         self.callback_ember_buddy_noise = buddy.ember_noise;
         self.callback_ember_buddy_id = buddy.ember_id;
         self.callback_ember_publisher = buddy.ember_publisher;
@@ -540,6 +562,21 @@ impl DownloadSourceEntry {
         matches!(self.state, DownloadSourceState::WaitCallbackKad)
             && !self.callback_route_exhausted()
             && self.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
+    }
+
+    /// The same for a peer asked to call back itself, at the pace it accepts.
+    pub fn direct_callback_reask_due(&self) -> bool {
+        self.callback_direct.is_some()
+            && matches!(self.state, DownloadSourceState::WaitCallbackKad)
+            && !self.callback_route_exhausted()
+            && self.last_asked.elapsed().as_secs() >= DIRECT_CALLBACK_REASK_SECS as u64
+    }
+
+    /// Whether there is a way to ask this peer to connect to us.
+    fn has_callback_route(&self) -> bool {
+        self.callback_direct.is_some()
+            || (self.callback_buddy_ip.is_some()
+                && (self.callback_buddy_hash.is_some() || self.callback_ember_buddy_noise.is_some()))
     }
 
     /// Ember `CALLBACK_REQ` reask: same cadence as KAD, but requires the
@@ -898,9 +935,7 @@ impl PerFileSourceList {
             s.spare_buddy = None;
             return;
         }
-        let has_buddy = s.callback_buddy_ip.is_some()
-            && (s.callback_buddy_hash.is_some() || s.callback_ember_buddy_noise.is_some());
-        if !has_buddy || !(s.called_back || s.callback_reasks_sent > 0) {
+        if !s.has_callback_route() || !(s.called_back || s.callback_reasks_sent > 0) {
             return;
         }
         s.called_back = true;
@@ -924,9 +959,24 @@ impl PerFileSourceList {
     /// a record named one: the peer may have changed buddies. The old one
     /// becomes the spare, so a made-up record costs it half a run at most.
     ///
+    /// One that has never called back moves to its spare route halfway too, once.
+    ///
     /// Leaves alone a peer `has_session` finds connected, whatever its row says.
     pub fn recall_firewalled(&mut self, has_session: impl Fn(Option<[u8; 16]>, Ipv4Addr) -> bool) {
         const HALF_RUN_SECS: u64 = KAD_CALLBACK_REASK_SECS as u64 * (MAX_CALLBACK_REASKS as u64 / 2);
+        for s in self.sources.iter_mut().filter(|s| {
+            // By the clock, not by the requests sent: none go to a buddy that
+            // is gone. The last one gets its time to be answered.
+            !s.called_back
+                && matches!(s.state, DownloadSourceState::WaitCallbackKad)
+                && !s.callback_route_exhausted()
+                && s.state_changed.elapsed().as_secs() >= HALF_RUN_SECS
+                && s.last_asked.elapsed().as_secs() >= KAD_CALLBACK_REASK_SECS as u64
+        }) {
+            if let Some(spare) = s.spare_buddy.take() {
+                s.set_buddy(spare);
+            }
+        }
         for s in self.sources.iter_mut().filter(|s| s.called_back) {
             if has_session(s.source_user_hash, s.ip) {
                 continue;
@@ -1545,17 +1595,14 @@ impl PerFileSourceList {
                     ip: Some(buddy_ip),
                     port: Some(buddy_port),
                     hash: Some(buddy_hash),
-                    ember_noise: None,
-                    ember_id: None,
-                    ember_publisher: None,
-                    ember_token: None,
-                    ember_endorsed_until: None,
+                    ..CallbackBuddy::default()
                 };
                 return s.note_record_buddy(ip, port, source_user_hash, buddy);
             }
             s.callback_buddy_ip = Some(buddy_ip);
             s.callback_buddy_port = Some(buddy_port);
             s.callback_buddy_hash = Some(buddy_hash);
+            s.callback_direct = None;
             // The two callback routes share `callback_buddy_ip`/`_port` but
             // carry their own identity, so leaving the Ember fields set here
             // would describe the KAD buddy's address with the Ember buddy's
@@ -1585,6 +1632,64 @@ impl PerFileSourceList {
         target_idx.is_some()
     }
 
+    /// [`Self::set_kad_callback_buddy`] for a peer that is asked to call back
+    /// itself. Without a row its place in the peer's queue went unrecorded: the
+    /// connection that granted the slot was taken for a stranger's, and the
+    /// peer was asked again only when a KAD search next found it.
+    pub fn set_direct_callback(
+        &mut self,
+        ip: Ipv4Addr,
+        port: u16,
+        direct: DirectCallback,
+        source_user_hash: Option<[u8; 16]>,
+        is_new: bool,
+    ) -> bool {
+        let Some(s) = self.find_mut(ip, port, source_user_hash) else {
+            return false;
+        };
+        let route = CallbackBuddy { direct: Some(direct), ..CallbackBuddy::default() };
+        if s.called_back {
+            return s.note_record_buddy(ip, port, source_user_hash, route);
+        }
+        // One search can return the record of a peer that has a buddy now and an
+        // older one from before. The buddy gets its half of the requests first.
+        if s.has_callback_route() && !s.buddy().same_route(&route) && !s.callback_route_exhausted() {
+            s.spare_buddy = Some(route);
+            return false;
+        }
+        s.set_buddy(route);
+        s.spare_buddy = None;
+        if source_user_hash.is_some() {
+            s.source_user_hash = source_user_hash;
+        }
+        // One that let a whole run of requests pass gets another when a search
+        // finds it again, an hour or more later: it may have been offline. Not
+        // held to the reask interval, which a dial made in between restarts.
+        let mut ask = is_new;
+        if !callback_park_would_interrupt(&s.state) {
+            ask |= s.callback_route_exhausted()
+                && s.last_asked.elapsed().as_secs() >= DIRECT_CALLBACK_REASK_SECS as u64;
+            s.state = DownloadSourceState::WaitCallbackKad;
+            s.state_changed = Instant::now();
+        }
+        if ask {
+            s.arm_callback_reask();
+        }
+        true
+    }
+
+    /// Whether the row at `(ip, port)` waits for a peer we can ask to connect.
+    pub fn awaits_callback(&self, ip: Ipv4Addr, port: u16) -> bool {
+        self.find(ip, port, None)
+            .is_some_and(|s| matches!(s.state, DownloadSourceState::WaitCallbackKad) && s.has_callback_route())
+    }
+
+    /// Whether the row at `(ip, port)` should be sent an
+    /// `OP_DIRECTCALLBACKREQ` now.
+    pub fn direct_callback_due(&self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) -> bool {
+        self.find(ip, port, user_hash).is_some_and(|s| s.direct_callback_reask_due())
+    }
+
     /// Record Ember callback buddy metadata from a signed firewalled source
     /// record and transition to `WaitCallbackKad` (same parked-until-connect-back
     /// state the KAD path uses).
@@ -1611,6 +1716,7 @@ impl PerFileSourceList {
                     ip: Some(buddy_ip),
                     port: Some(buddy_port),
                     hash: None,
+                    direct: None,
                     ember_noise: Some(buddy_noise),
                     ember_id: Some(buddy_node_id).filter(|id| *id != [0u8; 16]),
                     ember_publisher: Some(publisher_id),
@@ -1638,6 +1744,7 @@ impl PerFileSourceList {
             // describes the Ember buddy, so a stale KAD buddy hash on the same
             // row would point the KAD route at the wrong host.
             s.callback_buddy_hash = None;
+            s.callback_direct = None;
             if source_user_hash.is_some() {
                 s.source_user_hash = source_user_hash;
             }
@@ -1705,6 +1812,7 @@ impl PerFileSourceList {
                     | DownloadSourceState::LowToLowIp
                     | DownloadSourceState::EmberRelay
             ) || s.callback_buddy_ip.is_some()
+                || s.callback_direct.is_some()
         })
     }
 
@@ -1833,9 +1941,7 @@ impl PerFileSourceList {
             if !matches!(s.state, DownloadSourceState::LowToLowIp) {
                 continue;
             }
-            let has_callback_route = s.callback_buddy_ip.is_some()
-                && (s.callback_buddy_hash.is_some() || s.callback_ember_buddy_noise.is_some());
-            if has_callback_route {
+            if s.has_callback_route() {
                 s.state = DownloadSourceState::WaitCallbackKad;
                 s.arm_callback_reask();
             } else if !s.ip.is_unspecified() && s.tcp_port != 0 && !s.callback_addr_unverified_claim
@@ -2113,7 +2219,7 @@ impl PerFileSourceList {
                 && s.fail_count >= RETIRE_FAIL_COUNT
                 && !s.ip.is_unspecified();
             if retire {
-                retired.push((s.ip, s.tcp_port, s.callback_buddy_ip.is_some()));
+                retired.push((s.ip, s.tcp_port, s.callback_buddy_ip.is_some() || s.callback_direct.is_some()));
             }
             !retire
         });
@@ -4885,6 +4991,116 @@ mod tests {
         pfs.set_on_queue(FIREWALLED, 52_000, None, None);
         assert!(pfs.sources[0].holds_queue_place());
         assert_eq!(pfs.sources[0].udp_port, 4672, "kept when the Hello names none");
+    }
+
+    /// A peer with no buddy, asked by `OP_DIRECTCALLBACKREQ`, had no row at
+    /// all. Its queue place was unknown, so the connection that granted us the
+    /// slot was served as a stranger's and the slot was lost.
+    #[test]
+    fn a_peer_asked_directly_keeps_our_queue_place_and_is_asked_again() {
+        let direct = DirectCallback { udp_port: 34_184, connect_options: 0x0B };
+        let mut pfs = PerFileSourceList::new([0x4C; 16], MAX_SOURCES_PER_FILE);
+        let record = |pfs: &mut PerFileSourceList| {
+            let is_new = pfs.add_source_with_identity(FIREWALLED, 4662, 34_184, Some(FIREWALLED_USER));
+            pfs.set_direct_callback(FIREWALLED, 4662, direct, Some(FIREWALLED_USER), is_new)
+        };
+        assert!(record(&mut pfs));
+        assert!(pfs.direct_callback_due(FIREWALLED, 4662, None), "asked at once");
+        assert!(!pfs.callback_reask_due(FIREWALLED, 4662, None), "there is no buddy to ask");
+        assert!(pfs.dialable_sources().is_empty());
+        pfs.mark_callback_requested(FIREWALLED, 4662, Some(FIREWALLED_USER));
+        pfs.sources[0].last_asked = ago(KAD_CALLBACK_REASK_SECS);
+        assert!(!pfs.direct_callback_due(FIREWALLED, 4662, None), "it would ignore one this soon");
+
+        // It connects from another port, and queues us.
+        pfs.note_called_back(FIREWALLED_USER, FIREWALLED, 8_738, 4672, true, false);
+        pfs.set_connecting(FIREWALLED, 8_738, None);
+        pfs.set_on_queue(FIREWALLED, 8_738, Some(3), None);
+        assert_eq!(pfs.sources.len(), 1);
+        assert!(pfs.sources[0].holds_queue_place(), "so its next connection is known for a grant");
+        assert_eq!(pfs.sources[0].callback_direct, Some(direct), "still asked at the port KAD named");
+
+        // Found again by a search meanwhile: the wait is not cut short.
+        record(&mut pfs);
+        assert!(pfs.sources[0].holds_queue_place());
+        assert!(!pfs.direct_callback_due(FIREWALLED, 4662, None));
+
+        // The reask interval is over: asked to call back, never dialled.
+        pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
+        assert!(pfs.dialable_sources().is_empty());
+        pfs.recall_firewalled(|_, _| false);
+        assert!(pfs.direct_callback_due(FIREWALLED, 4662, None));
+    }
+
+    /// Firewalled ourselves, nobody can call us back. Once we are reachable the
+    /// peer is asked, not dialled.
+    #[test]
+    fn a_parked_direct_callback_peer_is_asked_once_we_are_reachable() {
+        let mut pfs = PerFileSourceList::new([0x4C; 16], MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_with_identity(FIREWALLED, 4662, 34_184, Some(FIREWALLED_USER)));
+        let direct = DirectCallback { udp_port: 34_184, connect_options: 0x0B };
+        assert!(pfs.set_direct_callback(FIREWALLED, 4662, direct, Some(FIREWALLED_USER), true));
+        pfs.set_low_to_low(FIREWALLED, 4662, None);
+        assert!(!pfs.direct_callback_due(FIREWALLED, 4662, None));
+        assert_eq!(pfs.release_low_to_low_parks(), 1);
+        assert!(pfs.direct_callback_due(FIREWALLED, 4662, None));
+        assert!(pfs.dialable_sources().is_empty());
+    }
+
+    /// Offline for a whole run of requests, then found by a later search.
+    #[test]
+    fn a_direct_callback_peer_that_never_answered_is_asked_again_when_found_later() {
+        let direct = DirectCallback { udp_port: 34_184, connect_options: 0x0B };
+        let mut pfs = PerFileSourceList::new([0x4C; 16], MAX_SOURCES_PER_FILE);
+        assert!(pfs.add_source_with_identity(FIREWALLED, 4662, 34_184, Some(FIREWALLED_USER)));
+        let found = |pfs: &mut PerFileSourceList, is_new| {
+            assert!(pfs.set_direct_callback(FIREWALLED, 4662, direct, Some(FIREWALLED_USER), is_new));
+            pfs.direct_callback_due(FIREWALLED, 4662, None)
+        };
+        assert!(found(&mut pfs, true));
+        pfs.sources[0].callback_reasks_sent = MAX_CALLBACK_REASKS;
+        pfs.sources[0].last_asked = ago(DIRECT_CALLBACK_REASK_SECS - 10);
+        assert!(!found(&mut pfs, false), "it would ignore one this soon");
+
+        // Its requests spent, it was dialled in vain before the next search.
+        pfs.set_connecting(FIREWALLED, 4662, None);
+        pfs.set_failed_with_penalty(FIREWALLED, 4662, 1, None);
+        pfs.sources[0].last_asked = ago(14 * 60);
+        assert!(found(&mut pfs, false));
+        assert_eq!(pfs.sources[0].callback_reasks_sent, 0);
+    }
+
+    /// A search returned a peer's buddy record and one from when it had none.
+    /// The second replaced the first, and every request went to a closed port.
+    #[test]
+    fn a_direct_route_waits_behind_a_buddy_still_being_tried() {
+        let direct = DirectCallback { udp_port: 34_184, connect_options: 0x0B };
+        let mut pfs = awaiting_callback();
+        assert!(!pfs.set_direct_callback(FIREWALLED, 4662, direct, Some(FIREWALLED_USER), false));
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(ITS_BUDDY));
+        assert_eq!(pfs.sources[0].callback_direct, None);
+
+        // The buddy had its half of the time, and nobody called. How many
+        // requests it was sent does not matter: it may be gone.
+        pfs.sources[0].state_changed = ago(KAD_CALLBACK_REASK_SECS * 3);
+        pfs.sources[0].last_asked = ago(10);
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_direct, None, "the last request may still be answered");
+        pfs.sources[0].last_asked = ago(DIRECT_CALLBACK_REASK_SECS);
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_buddy_ip, None);
+        assert_eq!(pfs.sources[0].callback_direct, Some(direct));
+        assert!(pfs.direct_callback_due(FIREWALLED, 4662, None));
+        pfs.recall_firewalled(|_, _| false);
+        assert_eq!(pfs.sources[0].callback_direct, Some(direct), "and keeps the rest");
+
+        // A newer buddy takes over from it.
+        pfs.set_kad_callback_buddy(
+            FIREWALLED, 4662, ITS_BUDDY, 4672, [0xAA; 16], Some(FIREWALLED_USER), false,
+        );
+        assert_eq!(pfs.sources[0].callback_buddy_ip, Some(ITS_BUDDY));
+        assert_eq!(pfs.sources[0].callback_direct, None);
     }
 
     #[test]

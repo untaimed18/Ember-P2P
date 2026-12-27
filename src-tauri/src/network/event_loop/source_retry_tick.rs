@@ -17,7 +17,7 @@ fn tick_due(at: std::time::Instant, now: std::time::Instant, interval: std::time
 }
 
 /// Whether a peer called back now could not be asked for `file_hash`.
-fn callback_would_be_wasted(
+pub(super) fn callback_would_be_wasted(
     transfer_id: &str,
     user_hash: Option<[u8; 16]>,
     ip: Ipv4Addr,
@@ -286,6 +286,49 @@ pub(in crate::network) async fn on_source_retry_tick(
                     hex::encode(job.file_hash),
                 );
             }
+        }
+    }
+
+    // Peers asked to call back themselves, with no buddy to go through. Not
+    // while we are firewalled: they could not reach us.
+    if network_ready_for_sources(state) && !ember_tcp_firewalled_or_presumed(state) {
+        let mut due = Vec::new();
+        for (tid, pfs) in &state.per_file_sources {
+            if !state.pending_downloads.contains_key(tid) && !state.active_source_senders.contains_key(tid) {
+                continue;
+            }
+            for src in pfs.sources.iter().filter(|src| src.direct_callback_reask_due()) {
+                if let (Some(direct), false) = (
+                    src.callback_direct,
+                    callback_would_be_wasted(tid, src.source_user_hash, src.ip, src.tcp_port, &pfs.file_hash),
+                ) {
+                    due.push((tid.clone(), pfs.file_hash, src.ip, src.tcp_port, src.source_user_hash, direct));
+                }
+            }
+        }
+        for (tid, file_hash, ip, port, user_hash, direct) in due {
+            if !is_source_admissible(state, ip, port, user_hash.as_ref())
+                || !send_direct_callback_req(udp_socket, state, ip, direct, user_hash).await
+            {
+                continue;
+            }
+            if let Some(pfs) = state.per_file_sources.get_mut(&tid) {
+                pfs.mark_callback_requested(ip, port, user_hash);
+            }
+            register_or_refresh_pending_kad_callback(
+                pending_kad_callbacks,
+                ip,
+                port,
+                file_hash,
+                user_hash,
+                // Only KAD answers name such a peer.
+                crate::types::SourceOrigin::Kad,
+            )
+            .await;
+            state.callback_row_pending_since.insert(
+                (tid, upload_server::kad_callback_display_key(ip, user_hash), port),
+                std::time::Instant::now(),
+            );
         }
     }
 

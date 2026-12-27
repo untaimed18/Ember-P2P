@@ -1196,70 +1196,69 @@ pub(in crate::network) async fn on_search_poll_tick(
                 }
             }
 
-            // Send OP_DIRECTCALLBACKREQ for direct-callback sources.
-            if !direct_callback_sources.is_empty() {
+            // Ask the direct-callback sources to connect to us. Each is on the
+            // download's own list, as the buddy ones are, so its queue place is
+            // kept and the source retry tick asks it again when it is due.
+            if let Some(fh) = resolved_file_hash {
+                let we_are_unreachable = ember_tcp_firewalled_or_presumed(state);
                 for ds in &direct_callback_sources {
-                    let addr = SocketAddr::new(ds.ip.into(), ds.udp_port);
-                    let mut pkt = vec![OP_EMULEPROT, ed2k::messages::OP_DIRECTCALLBACKREQ];
-                    // Tell the peer the STUN-confirmed public port
-                    // to connect back to, not the raw local bind
-                    // port (same reasoning as CallbackReq/HelloRes).
-                    pkt.extend_from_slice(&advertised_tcp_port(state).to_le_bytes());
-                    pkt.extend_from_slice(&state.user_hash);
-                    pkt.push(build_kad_connect_options(state) & 0x07);
-                    // Match eMule: when the peer advertises crypt support and we
-                    // have crypt enabled, obfuscate OP_DIRECTCALLBACKREQ with the
-                    // ED2K client UDP layer keyed on the source's user hash and our
-                    // public IP. Many modern clients silently drop a plain
-                    // direct-callback request. Falls back to plaintext if we lack
-                    // the source's user hash or our own external IP (the receiver
-                    // would otherwise derive a non-matching key).
-                    let obf_pkt = if state.obfuscation_enabled
-                        && (ds.connect_options & 0x01) != 0
-                    {
-                        match (ds.source_user_hash, state.external_ip) {
-                            (Some(uh), Some(eip)) => Some(
-                                kad::obfuscation::encrypt_client_ed2k_packet(
-                                    &pkt,
-                                    &uh,
-                                    eip.octets(),
-                                ),
-                            ),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let send_ok = match &obf_pkt {
-                        Some(enc) => udp_socket.send_to(enc, addr).await.is_ok(),
-                        None => udp_socket.send_to(&pkt, addr).await.is_ok(),
-                    };
-                    if send_ok {
-                        info!(
-                            "Sent OP_DIRECTCALLBACKREQ to type-6 source {}:{} (tcp_port={}, obfuscated={})",
-                            ds.ip,
-                            ds.udp_port,
-                            ds.tcp_port,
-                            obf_pkt.is_some(),
-                        );
-                        // Register only after a successful send — same
-                        // track-after-send rule as buddy CallbackReq.
-                        if let Some(fh) = resolved_file_hash {
-                            register_or_refresh_pending_kad_callback(
-                                pending_kad_callbacks,
-                                ds.ip,
-                                ds.tcp_port,
-                                fh,
-                                ds.source_user_hash,
-                                crate::types::SourceOrigin::Kad,
-                            ).await;
-                        }
-                    } else {
-                        warn!(
-                            "Failed to send OP_DIRECTCALLBACKREQ to type-6 source {}:{}",
-                            ds.ip, ds.udp_port
-                        );
+                    if !is_source_admissible(state, ds.ip, ds.tcp_port, ds.source_user_hash.as_ref()) {
+                        continue;
                     }
+                    let direct = ed2k::sources::DirectCallback {
+                        udp_port: ds.udp_port,
+                        connect_options: ds.connect_options,
+                    };
+                    let max_sources = state.max_sources_per_file;
+                    let pfs = state
+                        .per_file_sources
+                        .entry(transfer_id.clone())
+                        .or_insert_with(|| ed2k::sources::PerFileSourceList::new(fh, max_sources));
+                    let is_new =
+                        pfs.add_source_with_identity(ds.ip, ds.tcp_port, ds.udp_port, ds.source_user_hash);
+                    // It could not call us, so one we may be able to dial is
+                    // not set aside for what may be an old record.
+                    if we_are_unreachable
+                        && !is_new
+                        && !pfs.source_is_firewalled(ds.ip, ds.tcp_port, ds.source_user_hash)
+                    {
+                        continue;
+                    }
+                    let listed =
+                        pfs.set_direct_callback(ds.ip, ds.tcp_port, direct, ds.source_user_hash, is_new);
+                    if listed && we_are_unreachable {
+                        pfs.set_low_to_low(ds.ip, ds.tcp_port, ds.source_user_hash);
+                    }
+                    let due = listed && pfs.direct_callback_due(ds.ip, ds.tcp_port, ds.source_user_hash);
+                    if is_new {
+                        state.ember_payload_dirty = true;
+                    }
+                    if !due
+                        || super::source_retry_tick::callback_would_be_wasted(
+                            &transfer_id,
+                            ds.source_user_hash,
+                            ds.ip,
+                            ds.tcp_port,
+                            &fh,
+                        )
+                        || !send_direct_callback_req(udp_socket, state, ds.ip, direct, ds.source_user_hash).await
+                    {
+                        continue;
+                    }
+                    if let Some(pfs) = state.per_file_sources.get_mut(&transfer_id) {
+                        pfs.mark_callback_requested(ds.ip, ds.tcp_port, ds.source_user_hash);
+                    }
+                    // Register only after a successful send — same
+                    // track-after-send rule as buddy CallbackReq.
+                    register_or_refresh_pending_kad_callback(
+                        pending_kad_callbacks,
+                        ds.ip,
+                        ds.tcp_port,
+                        fh,
+                        ds.source_user_hash,
+                        crate::types::SourceOrigin::Kad,
+                    )
+                    .await;
                 }
             }
 

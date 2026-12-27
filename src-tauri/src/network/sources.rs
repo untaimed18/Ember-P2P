@@ -152,7 +152,9 @@ pub(super) async fn handle_epx_sources(
                     }
                     if broker_started {
                         pfs.set_ember_relay(ip, port, None);
-                    } else {
+                    } else if !pfs.awaits_callback(ip, port) {
+                        // Parked, one being asked to call back was released
+                        // again with its requests uncounted.
                         pfs.set_low_to_low(ip, port, None);
                     }
                 }
@@ -1187,6 +1189,46 @@ pub(super) async fn send_kad_callback_req(
         Ok(_) => true,
         Err(e) => {
             warn!("Failed to send KAD CallbackReq to {buddy_addr}: {e}");
+            false
+        }
+    }
+}
+
+/// Ask a firewalled peer that takes UDP to connect to us
+/// (`OP_DIRECTCALLBACKREQ`). Returns whether the request went out.
+pub(super) async fn send_direct_callback_req(
+    udp_socket: &UdpSocket,
+    state: &NetworkState,
+    ip: Ipv4Addr,
+    direct: ed2k::sources::DirectCallback,
+    user_hash: Option<[u8; 16]>,
+) -> bool {
+    let addr = SocketAddr::new(ip.into(), direct.udp_port);
+    let mut pkt = vec![OP_EMULEPROT, ed2k::messages::OP_DIRECTCALLBACKREQ];
+    // Tell the peer the STUN-confirmed public port to connect back to, not the
+    // raw local bind port (same reasoning as CallbackReq/HelloRes).
+    pkt.extend_from_slice(&advertised_tcp_port(state).to_le_bytes());
+    pkt.extend_from_slice(&state.user_hash);
+    pkt.push(build_kad_connect_options(state) & 0x07);
+    // Match eMule: when the peer advertises crypt support and we have crypt
+    // enabled, obfuscate the request with the ED2K client UDP layer keyed on
+    // the source's user hash and our public IP. Many modern clients silently
+    // drop a plain one. Falls back to plaintext if we lack the source's user
+    // hash or our own external IP (the receiver would otherwise derive a
+    // non-matching key).
+    let obf_pkt = match (user_hash, state.external_ip) {
+        (Some(uh), Some(eip)) if state.obfuscation_enabled && (direct.connect_options & 0x01) != 0 => {
+            Some(kad::obfuscation::encrypt_client_ed2k_packet(&pkt, &uh, eip.octets()))
+        }
+        _ => None,
+    };
+    match udp_socket.send_to(obf_pkt.as_deref().unwrap_or(&pkt), addr).await {
+        Ok(_) => {
+            info!("Sent OP_DIRECTCALLBACKREQ to type-6 source {addr} (obfuscated={})", obf_pkt.is_some());
+            true
+        }
+        Err(e) => {
+            warn!("Failed to send OP_DIRECTCALLBACKREQ to type-6 source {addr}: {e}");
             false
         }
     }

@@ -105,7 +105,7 @@ pub(in crate::network) async fn on_ember_refresh_tick(
                         .take(ember::MAX_EPX_SOURCES_PER_FILE)
                         .map(|s| {
                             let mut flags = 0u8;
-                            if epx_advertises_source_firewalled(&s.state) {
+                            if epx_advertises_source_firewalled(&s.state) || s.is_called_back() {
                                 flags |= ember::SOURCE_FLAG_FIREWALLED;
                             }
                             if local_relay_ip == Some(s.ip) {
@@ -169,7 +169,7 @@ pub(in crate::network) async fn on_ember_refresh_tick(
                         .take(ember::MAX_EPX_SOURCES_PER_FILE)
                         .map(|s| {
                             let mut flags = 0u8;
-                            if epx_advertises_source_firewalled(&s.state) {
+                            if epx_advertises_source_firewalled(&s.state) || s.is_called_back() {
                                 flags |= ember::SOURCE_FLAG_FIREWALLED;
                             }
                             if local_relay_ip == Some(s.ip) {

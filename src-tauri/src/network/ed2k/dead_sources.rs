@@ -49,6 +49,9 @@ pub const PENDING_KAD_CALLBACK_SECS: i64 = FILEREASKTIME_SECS;
 /// source stuck on "Waiting for callback" for the rest of the session. 90s
 /// stays safely inside eMule's per-minute budget while retrying promptly.
 pub const KAD_CALLBACK_REASK_SECS: i64 = 90;
+/// The same for `OP_DIRECTCALLBACKREQ`, which goes to the source itself. eMule
+/// ignores a second one from an address within three minutes.
+pub const DIRECT_CALLBACK_REASK_SECS: i64 = 200;
 /// eMule: SOURCECLIENTREASKS — normal source re-ask interval (40 minutes)
 pub const SOURCECLIENTREASKS_SECS: i64 = 2400;
 /// eMule: DOWNLOADTIMEOUT — no data timeout (100 seconds)
