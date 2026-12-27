@@ -3541,7 +3541,7 @@
   <div class="header-actions">
     <!-- Each button holds both of its labels in one cell and shows one, so it
          is as wide as the longer either way and its neighbours never move. -->
-    <button class="ghost refresh-btn" onclick={handleDiscover} disabled={discovering}>
+    <button class="ghost" onclick={handleDiscover} disabled={discovering}>
       <span class="label-stack">
         <span class="label-alt" class:shown={discovering}>
           <span class="spinner xs" aria-hidden="true"></span>
@@ -3564,19 +3564,29 @@
     >
       <span class="label-stack">
         <span class="label-alt" class:shown={composeMode === 'join'}>{m.common_cancel()}</span>
-        <span class="label-alt" class:shown={composeMode !== 'join'}>{m.channels_join_title()}</span>
+        <span class="label-alt" class:shown={composeMode !== 'join'}>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.5 2.5h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-3"/><polyline points="6.5 5 9.5 8 6.5 11"/><line x1="9.5" y1="8" x2="2.5" y2="8"/>
+          </svg>
+          {m.channels_join_title()}
+        </span>
       </span>
     </button>
+    <!-- With its form open it is the way out, and looks as Join does then. -->
     <button
-      class="add-btn primary"
-      class:active-toggle={composeMode === 'create'}
+      class={composeMode === 'create' ? 'ghost active-toggle' : 'primary'}
       onclick={() => toggleCompose('create')}
       disabled={needsUsername && composeMode !== 'create'}
       title={needsUsername && composeMode !== 'create' ? m.channels_username_required() : undefined}
     >
       <span class="label-stack">
         <span class="label-alt" class:shown={composeMode === 'create'}>{m.common_cancel()}</span>
-        <span class="label-alt" class:shown={composeMode !== 'create'}>{m.channels_create()}</span>
+        <span class="label-alt" class:shown={composeMode !== 'create'}>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/>
+          </svg>
+          {m.channels_create()}
+        </span>
       </span>
     </button>
   </div>
@@ -3613,6 +3623,17 @@
       </div>
     </div>
   {/if}
+
+  {#snippet publicGlyph()}
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14M8 2C6.2 3.7 5.4 5.7 5.4 8s.8 4.3 2.6 6"/>
+    </svg>
+  {/snippet}
+  {#snippet privateGlyph()}
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="3" y="7" width="10" height="6.5" rx="1.5"/><path d="M5.3 7V5a2.7 2.7 0 0 1 5.4 0v2"/>
+    </svg>
+  {/snippet}
 
   {#snippet dmRequestRow(request: RoomDmThread, className: string)}
     <!-- Someone in a room wrote privately first. Nothing of it counts as
@@ -3702,20 +3723,22 @@
       <DialogCardTitle icon="user">{m.channels_username_title()}</DialogCardTitle>
       <p class="form-hint">{m.channels_username_hint()}</p>
       <div class="add-form-inner">
-        <input
-          value={usernameDraft}
-          placeholder={m.channels_username_placeholder()}
-          maxlength={CHANNEL_USERNAME_MAX}
-          spellcheck="false"
-          autocomplete="username"
-          autocapitalize="off"
-          aria-label={m.channels_username_aria()}
-          use:autoFocus
-          oninput={(e) => {
-            usernameDraft = sanitizeChannelUsernameInput(e.currentTarget.value);
-          }}
-        />
-        <span class="name-count" aria-hidden="true">{[...usernameDraft].length}/{CHANNEL_USERNAME_MAX}</span>
+        <div class="counted-input username-input">
+          <input
+            value={usernameDraft}
+            placeholder={m.channels_username_placeholder()}
+            maxlength={CHANNEL_USERNAME_MAX}
+            spellcheck="false"
+            autocomplete="username"
+            autocapitalize="off"
+            aria-label={m.channels_username_aria()}
+            use:autoFocus
+            oninput={(e) => {
+              usernameDraft = sanitizeChannelUsernameInput(e.currentTarget.value);
+            }}
+          />
+          <span class="name-count" aria-hidden="true">{[...usernameDraft].length}/{CHANNEL_USERNAME_MAX}</span>
+        </div>
         <button type="submit" disabled={!isValidChannelUsername(usernameDraft) || claimingUsername}>
           {claimingUsername ? m.channels_saving() : m.channels_username_save()}
         </button>
@@ -3730,35 +3753,57 @@
       }}
     >
       <DialogCardTitle icon="hash">{m.channels_create_title()}</DialogCardTitle>
-      <div class="add-form-inner">
-        <input
-          bind:value={createName}
-          placeholder={m.channels_name_placeholder()}
-          maxlength={CHANNEL_NAME_MAX}
-          aria-label={m.channels_name_placeholder()}
-          use:autoFocus
-        />
-        <!-- The field simply stops accepting input at the cap, which reads as
-             a broken key without a count next to it. `maxlength` already
-             tells a screen reader the limit, so this is for the eye only. -->
-        <span class="name-count" class:over={createNameTooLong} aria-hidden="true">{[...createName].length}/{CHANNEL_NAME_MAX}</span>
-        <ToggleSwitch bind:checked={createPrivate} label={m.channels_private_label()} />
-        <button type="submit" disabled={!createName.trim() || createNameTooLong || creating}>{creating ? m.channels_creating() : m.channels_create()}</button>
+      <div class="create-fields">
+        <div class="field name-field">
+          <label class="field-label" for="create-channel-name">{m.channels_name_placeholder()}</label>
+          <div class="counted-input">
+            <input
+              id="create-channel-name"
+              bind:value={createName}
+              maxlength={CHANNEL_NAME_MAX}
+              autocomplete="off"
+              aria-invalid={createNameTooLong || undefined}
+              aria-describedby={createNameTooLong ? 'create-name-too-long' : undefined}
+              use:autoFocus
+            />
+            <!-- The field simply stops accepting input at the cap, which reads as
+                 a broken key without a count in it. `maxlength` already tells a
+                 screen reader the limit, so this is for the eye only. -->
+            <span class="name-count" class:over={createNameTooLong} aria-hidden="true">{[...createName].length}/{CHANNEL_NAME_MAX}</span>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label" id="create-visibility-label">{m.channels_visibility_label()}</span>
+          <div class="visibility-choice" role="radiogroup" aria-labelledby="create-visibility-label" aria-describedby="create-visibility-note">
+            <label class:chosen={!createPrivate}>
+              <input type="radio" name="create-visibility" value={false} bind:group={createPrivate} />
+              {@render publicGlyph()}
+              {m.channels_public_badge()}
+            </label>
+            <label class:chosen={createPrivate}>
+              <input type="radio" name="create-visibility" value={true} bind:group={createPrivate} />
+              {@render privateGlyph()}
+              {m.channels_private_label()}
+            </label>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="create-channel-language">{m.channels_language_label()}</label>
+          <ChannelLanguagePicker id="create-channel-language" bind:value={createLanguage} disabled={creating} />
+        </div>
+        <button type="submit" class="primary" disabled={!createName.trim() || createNameTooLong || creating}>{creating ? m.channels_creating() : m.channels_create()}</button>
       </div>
       {#if createNameTooLong}
-        <p class="form-hint name-too-long" role="status">{m.channels_name_too_long_bytes()}</p>
+        <p class="form-hint name-too-long" id="create-name-too-long" role="status">{m.channels_name_too_long_bytes()}</p>
       {/if}
-      <div class="create-language">
-        <span class="create-language-label" aria-hidden="true">{m.channels_language_label()}</span>
-        <ChannelLanguagePicker bind:value={createLanguage} disabled={creating} />
-      </div>
       <!-- Said at the moment the choice is made, not buried in a panel. A
            public room's content key is derived from the address in its
            public listing, so discovering the room is the same as being able
            to read it — which changes what people put in one. -->
-      {#if !createPrivate}
-        <p class="form-hint public-readable">{m.channels_public_readable()}</p>
-      {/if}
+      <p class="visibility-note" class:public={!createPrivate} id="create-visibility-note" aria-live="polite">
+        {#if createPrivate}{@render privateGlyph()}{:else}{@render publicGlyph()}{/if}
+        <span>{createPrivate ? m.channels_private_readable() : m.channels_public_readable()}</span>
+      </p>
     </form>
   {:else if composeMode === 'join'}
     <form
@@ -3832,12 +3877,12 @@
           title={needsUsername ? m.channels_username_required() : undefined}
         >{m.channels_create()}</button>
         <button
-          class="ghost"
+          class="empty-action ghost"
           onclick={() => toggleCompose('join')}
           disabled={needsUsername}
           title={needsUsername ? m.channels_username_required() : undefined}
         >{m.channels_join_title()}</button>
-        <button class="ghost" onclick={handleDiscover} disabled={discovering}>{m.channels_discover()}</button>
+        <button class="empty-action ghost" onclick={handleDiscover} disabled={discovering}>{m.channels_discover()}</button>
       </div>
     </div>
   {:else}
@@ -5785,22 +5830,17 @@
     white-space: nowrap;
   }
 
+  /* Stretched: the spinner Discover holds makes it a hair taller. */
   .header-actions {
     display: flex;
-    align-items: center;
+    align-items: stretch;
     gap: 8px;
     flex-wrap: wrap;
     justify-content: flex-end;
   }
 
-  /* Same icon and spinner as Discover on the Feeds page. */
-  .refresh-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .refresh-btn svg {
+  .header-actions svg {
+    flex-shrink: 0;
     width: 13px;
     height: 13px;
   }
@@ -5827,34 +5867,6 @@
   .header-actions .ghost.active-toggle {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
-  }
-
-  .add-btn.primary {
-    padding: 6px 14px;
-    border: 1px solid var(--accent);
-    border-radius: var(--radius-md);
-    background: var(--accent);
-    color: var(--on-accent);
-    cursor: pointer;
-    font-family: inherit;
-    font-weight: 600;
-    font-size: var(--font-size-sm);
-  }
-
-  .add-btn.primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-    border-color: var(--accent-hover);
-  }
-
-  .add-btn.primary.active-toggle {
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-    color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  }
-
-  .add-btn.primary.active-toggle:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    border-color: var(--accent);
   }
 
   .channels-page {
@@ -6030,7 +6042,7 @@
   .add-form-inner {
     display: flex;
     gap: 10px;
-    align-items: center;
+    align-items: stretch;
     flex-wrap: wrap;
   }
 
@@ -6046,26 +6058,143 @@
     letter-spacing: 0.2px;
   }
 
-  .public-readable {
-    margin: 10px 0 0;
+  /* One line of labelled fields, each as wide as what goes in it, that wraps
+     where there is no room. All one height, whatever each is made of. */
+  .create-fields {
+    --field-height: 34px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px 14px;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .name-field {
+    flex: 0 1 320px;
+    min-width: 220px;
+  }
+
+  .field-label {
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .create-fields input:not([type='radio']),
+  .create-fields > button,
+  .create-fields :global(.lang-trigger),
+  .visibility-choice {
+    box-sizing: border-box;
+    height: var(--field-height);
+  }
+
+  /* The count sits inside the box it counts. */
+  .counted-input {
+    position: relative;
+    display: flex;
+    min-width: 0;
+  }
+
+  .counted-input input {
+    flex: 1;
+    min-width: 0;
+    padding-right: 52px;
+  }
+
+  .counted-input .name-count {
+    position: absolute;
+    top: 50%;
+    right: 10px;
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+
+  .username-input {
+    flex: 0 1 240px;
+  }
+
+  /* As the switch on the Feeds page looks. */
+  .visibility-choice {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-tertiary);
+  }
+
+  .visibility-choice label {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    border-radius: calc(var(--radius-md) - 2px);
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .visibility-choice label:hover {
+    color: var(--text-primary);
+  }
+
+  .visibility-choice label.chosen {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), inset 0 1px 0 var(--surface-highlight);
+  }
+
+  .visibility-choice label:has(input:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* There for the keyboard and screen readers; the label is what is seen. */
+  .visibility-choice input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .visibility-choice svg,
+  .visibility-note svg {
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+  }
+
+  .visibility-note {
+    display: flex;
+    gap: 8px;
+    margin: 12px 0 0;
+    font-size: var(--font-size-sm);
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .visibility-note svg {
+    margin-top: 1px;
+    color: var(--text-muted);
+  }
+
+  .visibility-note.public svg {
     color: var(--warning);
   }
 
-  .create-language {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-  }
-
-  .name-too-long + .create-language {
-    margin-top: 0;
-  }
-
-  .create-language-label {
-    font-size: var(--font-size-sm);
-    color: var(--text-secondary);
+  .create-fields + .name-too-long {
+    margin: 8px 0 0;
   }
 
   .name-count {
