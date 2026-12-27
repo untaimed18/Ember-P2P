@@ -18,6 +18,7 @@
   ],
   "max_plausible_sources": 65535,
   "max_source_addrs": 64,
+  "max_other_names": 20,
   "result_key_cases": [
     {
       "name": "the ed2k hash wins over every fallback",

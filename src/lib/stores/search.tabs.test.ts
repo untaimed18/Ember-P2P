@@ -235,6 +235,34 @@ describe('peer-supplied text', () => {
   });
 });
 
+describe('the other names of a file', () => {
+  const named = (name: string, origin = 'KAD', other_names?: string[]): SearchResult => {
+    const base = row('ee', 100, origin);
+    return { ...base, file: { ...base.file, name }, clean_name: name, other_names };
+  };
+
+  it('keeps each name once, first seen first, beside the one shown', () => {
+    const { requestId } = openSearchTab('names', 'global');
+    appendSearchResults(requestId, [named('clip.avi', 'KAD', ['setup.exe'])]);
+    appendSearchResults(requestId, [named('holiday.avi', 'Server', ['clip.avi', 'setup.exe']), named('clip.avi', 'UDP')]);
+    expect(tabRows(requestId)[0].file.name).toBe('clip.avi');
+    expect(tabRows(requestId)[0].other_names).toEqual(['setup.exe', 'holiday.avi']);
+
+    // The library's name takes over, and the one shown until then stays.
+    appendSearchResults(requestId, [named('mine.avi', 'Local')]);
+    expect(tabRows(requestId)[0].file.name).toBe('mine.avi');
+    expect(tabRows(requestId)[0].other_names).toEqual(['clip.avi', 'setup.exe', 'holiday.avi']);
+  });
+
+  it('has none for a file always sent under one name, and holds only so many', () => {
+    const { requestId } = openSearchTab('names', 'global');
+    appendSearchResults(requestId, [named('clip.avi'), named('clip.avi', 'Server')]);
+    expect(tabRows(requestId)[0].other_names).toBeUndefined();
+    appendSearchResults(requestId, Array.from({ length: 50 }, (_, i) => named(`name ${i}.avi`)));
+    expect(tabRows(requestId)[0].other_names).toHaveLength(20);
+  });
+});
+
 describe('rows claiming another size for a hash', () => {
   it('are left alone by a spam mark on the hash', () => {
     const { requestId } = openSearchTab('movie', 'global');

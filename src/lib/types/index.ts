@@ -245,6 +245,8 @@ export interface SearchResult {
   spam_rating: number;
   is_spam: boolean;
   clean_name: string;
+  /** Other names the file is shared under, as sent, first seen first. */
+  other_names?: string[];
   /** KAD, Server, UDP, Local, Notes, or combined labels from the backend */
   result_origin?: string;
   /** Connected eD2k server or UDP reply IP this hit was scored against. */

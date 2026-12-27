@@ -391,6 +391,8 @@ pub(super) fn convert_search_results_matching(
 
             if name_spam_penalty(&p.name) < name_spam_penalty(&existing.file.name) {
                 crate::search::merge::rename_result(existing, p.name);
+            } else {
+                crate::search::merge::note_other_name(existing, &p.name);
             }
             if existing.file_type.is_empty() && !p.file_type.is_empty() {
                 existing.file_type = p.file_type;
@@ -473,6 +475,7 @@ pub(super) fn convert_search_results_matching(
                     spam_rating: 0,
                     is_spam: false,
                     clean_name: String::new(),
+                    other_names: Vec::new(),
                     result_origin: crate::search::merge::ORIGIN_KAD.to_string(),
                     origin_server_ip: None,
                     spam_reasons: Vec::new(),
@@ -602,6 +605,7 @@ pub(super) fn convert_note_search_results(
                 spam_rating: 0,
                 is_spam: false,
                 clean_name: String::new(),
+                other_names: Vec::new(),
                 result_origin: crate::search::merge::ORIGIN_NOTES.to_string(),
                 origin_server_ip: None,
                 spam_reasons: Vec::new(),
@@ -1508,6 +1512,12 @@ mod convert_tests {
         assert_eq!(results[0].file.name, clean);
         assert_eq!(results[0].file.extension, "zip");
         assert_eq!(results[0].file_type, "Arc");
+        assert_eq!(results[0].other_names, [padded]);
+
+        // The other way round, and each other name once.
+        let results = convert_search_results(&[entry(clean), entry(padded), entry(padded)], |_| true);
+        assert_eq!(results[0].file.name, clean);
+        assert_eq!(results[0].other_names, [padded]);
     }
 
     fn with_size(name: &str, size: u32) -> kad::messages::SearchResultEntry {

@@ -1762,7 +1762,11 @@ pub(super) fn fold_ember_keyword_rows<'a>(
                 continue;
             };
             counted_rows.extend(group.iter().map(|claim| ((*hash, size), claim.publisher)));
-            results.push(ember_keyword_row(*hash, size, name, media, group.len() as u32, digest_hex.clone()));
+            let mut row = ember_keyword_row(*hash, size, name, media, group.len() as u32, digest_hex.clone());
+            for claim in &group {
+                crate::search::merge::note_other_name(&mut row, &claim.name);
+            }
+            results.push(row);
         }
         if let Some((digest, responders)) = corroborated_ember_digest_with_count(votes) {
             corroborated.push((*hash, digest, responders));
@@ -1859,6 +1863,7 @@ fn ember_keyword_row(
         spam_rating: 0,
         is_spam: false,
         clean_name: String::new(),
+        other_names: Vec::new(),
         result_origin: crate::search::merge::ORIGIN_EMBER.to_string(),
         origin_server_ip: None,
         spam_reasons: Vec::new(),
@@ -3414,6 +3419,7 @@ mod ember_keyword_match_tests {
         };
         let tie = row(&[claim(1, "ubuntu a.iso", 100, None), claim(2, "ubuntu b.iso", 100, None)]);
         assert_eq!(tie.file.name, "ubuntu a.iso");
+        assert_eq!(tie.other_names, ["ubuntu b.iso"], "the name not shown is kept beside it");
         // One publisher's several records are one vote.
         let repeats = row(&[
             claim(1, "ubuntu a.iso", 100, None),

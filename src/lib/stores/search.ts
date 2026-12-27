@@ -537,6 +537,23 @@ const MAX_PLAUSIBLE_SOURCES = 65535;
  * and shipped over IPC only to be dropped on arrival. */
 const MAX_SOURCE_ADDRS = 64;
 
+/** Other names kept for one row: names are free, so a reply could hang any
+ *  number of them on a file. Pinned with `MAX_OTHER_NAMES` in merge.rs. */
+const MAX_OTHER_NAMES = 20;
+
+/** Every name either row knows the file by, without the one shown. */
+function mergeOtherNames(shown: string, existing: SearchResult, incoming: SearchResult): string[] | undefined {
+  const names = new Set([
+    existing.file.name,
+    ...(existing.other_names ?? []),
+    incoming.file.name,
+    ...(incoming.other_names ?? []),
+  ]);
+  names.delete(shown);
+  names.delete('');
+  return names.size > 0 ? [...names].slice(0, MAX_OTHER_NAMES) : undefined;
+}
+
 /** Whether a row carries anything that explains a spam verdict — the prose list
  *  or the coded one, since `spamReasonTexts` renders from either. */
 function hasSpamExplanation(row: SearchResult): boolean {
@@ -678,6 +695,7 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
       incomingName === preferredName
         ? incoming.clean_name || existing.clean_name
         : existing.clean_name,
+    other_names: mergeOtherNames(preferredName, existing, incoming),
     result_origin: combineOrigin(existing.result_origin || '', incoming.result_origin || ''),
   };
 }

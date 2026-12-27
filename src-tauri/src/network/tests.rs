@@ -1346,6 +1346,7 @@ fn sample_search_result(hash: &str) -> SearchResult {
         spam_rating: 0,
         is_spam: false,
         clean_name: String::new(),
+        other_names: Vec::new(),
         result_origin: "KAD".to_string(),
         origin_server_ip: None,
         spam_reasons: Vec::new(),

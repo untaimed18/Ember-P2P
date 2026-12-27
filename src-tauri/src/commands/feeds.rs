@@ -4621,6 +4621,7 @@ fn feed_item_result(item: &FeedItem) -> crate::types::SearchResult {
         spam_rating: 0,
         is_spam: false,
         clean_name: String::new(),
+        other_names: Vec::new(),
         result_origin: crate::search::merge::ORIGIN_EMBER.to_string(),
         origin_server_ip: None,
         spam_reasons: Vec::new(),

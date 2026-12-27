@@ -169,6 +169,7 @@ pub(in crate::network) async fn on_server_tick(
                             spam_rating: 0,
                             is_spam: false,
                             clean_name: String::new(),
+                            other_names: Vec::new(),
                             result_origin: crate::search::merge::ORIGIN_SERVER_TCP.to_string(),
                             origin_server_ip: None,
                             spam_reasons: Vec::new(),

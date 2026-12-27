@@ -69,6 +69,7 @@
   import { get } from 'svelte/store';
   import { listen } from '@tauri-apps/api/event';
   import type { SearchResult, SpamExplanation } from '$lib/types';
+  import { fitColumns, moveColumnEdge, readColumnWidths, type ColumnWidths, type SizableColumn } from '$lib/columnWidths';
   import { formatNumber, formatDecimal, formatSize, formatLiveSpeed, copyToClipboard, sizeUnitLabel, compareFileNames, formatRelativeTime, formatDateWithYear } from '$lib/utils';
   import { EMBER_DIAG_FAILURE_THRESHOLD, EMBER_JOIN_TIMEOUT_MS } from '$lib/emberJoin';
   import { setToastMessage, toastsFor } from '$lib/stores/toast';
@@ -804,6 +805,54 @@
     return stripDisplayControls(result.clean_name).trim() || stripDisplayControls(result.file.name);
   }
 
+  /** The names a file is also shared under, as they can be shown: none that
+   *  reads the same as the row's own or as another. */
+  function otherNames(result: SearchResult): string[] {
+    if (!result.other_names?.length) return [];
+    const names = new Set(result.other_names.map((name) => stripDisplayControls(name).trim()));
+    names.delete('');
+    names.delete(stripDisplayControls(result.file.name).trim());
+    names.delete(displayName(result));
+    return [...names];
+  }
+
+  /** Whether `name` is for another kind of file than the row's own name, a
+   *  program among videos for one. */
+  function isOtherKind(result: SearchResult, name: string): boolean {
+    const own = resultTypeKey(result);
+    const kind = fileTypeKey(extensionFromPath(name));
+    return !!own && !!kind && own !== kind;
+  }
+
+  /** The row whose other names are open, and where. Fixed to the window and
+   *  drawn outside the table, whose cells clip what does not fit. */
+  let namesOpen = $state<{ key: string; style: string } | null>(null);
+  let namesPopoverEl: HTMLDivElement | undefined = $state();
+  let namesOpenResult = $derived.by(() => {
+    const key = namesOpen?.key;
+    return key ? (filteredResults.find((r) => resultKey(r) === key) ?? null) : null;
+  });
+  const NAMES_POPOVER_ROOM_PX = 260;
+
+  function toggleOtherNames(result: SearchResult, anchor: HTMLElement) {
+    const key = resultKey(result);
+    if (namesOpen?.key === key) {
+      namesOpen = null;
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    const right = Math.max(8, window.innerWidth - rect.right);
+    const above = rect.bottom + NAMES_POPOVER_ROOM_PX > window.innerHeight && rect.top > window.innerHeight - rect.bottom;
+    // From whichever side leaves it the more room.
+    const across = rect.left < window.innerWidth / 2 ? `left: ${Math.max(8, rect.left)}px;` : `right: ${right}px;`;
+    namesOpen = {
+      key,
+      style: above
+        ? `${across} bottom: ${window.innerHeight - rect.top + 4}px; max-height: ${rect.top - 12}px;`
+        : `${across} top: ${rect.bottom + 4}px; max-height: ${window.innerHeight - rect.bottom - 12}px;`,
+    };
+  }
+
   function resultTypeKey(result: SearchResult) {
     return fileTypeKey(result.file.extension || extensionFromPath(result.file.name ?? ''));
   }
@@ -927,6 +976,150 @@
   let syntaxHelpEl = $state<HTMLDetailsElement | undefined>(undefined);
   let tableHelpEl = $state<HTMLDetailsElement | undefined>(undefined);
 
+  type ColumnKey = 'name' | 'size' | 'type' | 'origin' | 'sources' | MediaColumn | 'history';
+  type ResultColumn = SizableColumn & {
+    key: ColumnKey;
+    cls: string;
+    readonly label: string;
+    readonly hint?: string;
+  };
+  /** The columns between the tick box and the download button, as they stand
+   *  in the table. `width` is each one's share beside the others once the user
+   *  sizes any; until then the stylesheet's percentages hold.
+   *
+   *  The Sources header says what the number is, because the number is
+   *  reliably lower than what the Transfers pane shows once the download
+   *  starts, and that difference reads as a bug. A search carries whatever
+   *  estimate the answering node happened to hold; starting the download asks
+   *  every network for sources directly. eMule's search list is the same, and
+   *  for the same reason. */
+  const RESULT_COLUMNS: ResultColumn[] = [
+    { key: 'name', cls: 'col-name', get label() { return m.search_col_name(); }, width: 420, minWidth: 110 },
+    { key: 'size', cls: 'col-size', get label() { return m.search_col_size(); }, width: 100, minWidth: 72 },
+    { key: 'type', cls: 'col-type', get label() { return m.search_col_type(); }, width: 90, minWidth: 48 },
+    { key: 'origin', cls: 'col-origin', get label() { return m.search_col_source(); }, width: 120, minWidth: 64 },
+    { key: 'sources', cls: 'col-sources', get label() { return m.search_col_sources(); }, get hint() { return m.search_col_sources_hint(); }, width: 70, minWidth: 48 },
+    { key: 'complete', cls: 'col-complete', get label() { return m.search_col_complete_sources(); }, get hint() { return m.search_col_complete_sources_hint(); }, width: 70, minWidth: 48 },
+    { key: 'first_seen', cls: 'col-first-seen', get label() { return m.search_col_first_seen(); }, get hint() { return m.search_col_first_seen_hint(); }, width: 100, minWidth: 56 },
+    { key: 'length', cls: 'col-length', get label() { return m.search_col_length(); }, width: 80, minWidth: 48 },
+    { key: 'bitrate', cls: 'col-bitrate', get label() { return m.search_col_bitrate(); }, width: 80, minWidth: 48 },
+    { key: 'codec', cls: 'col-codec', get label() { return m.search_col_codec(); }, width: 70, minWidth: 48 },
+    { key: 'artist', cls: 'col-artist', get label() { return m.search_col_artist(); }, width: 110, minWidth: 56 },
+    { key: 'album', cls: 'col-album', get label() { return m.search_col_album(); }, width: 110, minWidth: 56 },
+    { key: 'title', cls: 'col-title', get label() { return m.search_col_title(); }, width: 110, minWidth: 56 },
+    { key: 'history', cls: 'col-history', get label() { return m.search_th_history(); }, width: 100, minWidth: 64 },
+  ];
+  let shownColumns = $derived(
+    RESULT_COLUMNS.filter((c) => (c.key in columnVis ? columnVis[c.key as MediaColumn] : true)),
+  );
+
+  /** The tick box and download button columns, which stay as they are. */
+  const CHECK_COLUMN_PX = 32;
+  const ACTION_COLUMN_PX = 36;
+  /** Widths the user set, or null while the table lays itself out. */
+  let columnWidths = $state.raw<ColumnWidths | null>(null);
+  /** The widths while an edge is being dragged. */
+  let dragWidths = $state.raw<ColumnWidths | null>(null);
+  let resizingColumn = $state<ColumnKey | null>(null);
+  let resultsTableWidth = $state(0);
+  let columnRoom = $derived(resultsTableWidth - CHECK_COLUMN_PX - ACTION_COLUMN_PX);
+  let fittedWidths = $derived(
+    dragWidths ?? (columnWidths && columnRoom > 0 ? fitColumns(shownColumns, columnWidths, columnRoom) : null),
+  );
+
+  /** Each shown column's width as it is on screen, whoever set it. */
+  function measuredWidths(): ColumnWidths | null {
+    const cells = resultsTableEl?.tHead?.rows.item(0)?.cells;
+    if (!cells || cells.length !== shownColumns.length + 2) return null;
+    return Object.fromEntries(shownColumns.map((c, i) => [c.key, cells[i + 1].getBoundingClientRect().width]));
+  }
+
+  /** Keep the widths a drag or a double-click ended on. Columns not shown keep
+   *  what they had. */
+  function keepWidths(widths: ColumnWidths) {
+    columnWidths = { ...columnWidths, ...widths };
+    // A row whose network labels had wrapped is one line high from now on.
+    scheduleRowWindowUpdate();
+  }
+
+  let endColumnResize: (() => void) | null = null;
+
+  function beginColumnResize(event: MouseEvent, index: number) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    endColumnResize?.();
+    const start = measuredWidths();
+    if (!start) return;
+    const columns = shownColumns;
+    const startX = event.clientX;
+    const { cursor, userSelect } = document.body.style;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    resizingColumn = columns[index].key;
+    const onMove = (e: MouseEvent) => {
+      dragWidths = moveColumnEdge(columns, start, index, e.clientX - startX);
+    };
+    const onUp = () => {
+      const widths = dragWidths;
+      endColumnResize?.();
+      if (widths) keepWidths(widths);
+    };
+    endColumnResize = () => {
+      document.body.style.cursor = cursor;
+      document.body.style.userSelect = userSelect;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      endColumnResize = null;
+      resizingColumn = null;
+      dragWidths = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  }
+
+  /** What a cell's contents take up, clipped or not. */
+  function contentWidth(cell: HTMLElement): number {
+    const style = getComputedStyle(cell);
+    const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    const line = cell.querySelector<HTMLElement>('.name-cell-wrap');
+    if (line) {
+      // Its parts are shrunk to fit, so each is asked for its own full width.
+      const parts = [...line.children].filter((part): part is Element => part.getClientRects().length > 0);
+      const gap = parseFloat(getComputedStyle(line).columnGap) || 0;
+      return padding + parts.reduce((sum, part) => sum + Math.max(part.scrollWidth, part.getBoundingClientRect().width), 0)
+        + gap * Math.max(0, parts.length - 1);
+    }
+    const range = document.createRange();
+    range.selectNodeContents(cell.querySelector('.th-label') ?? cell);
+    // The network labels run past the box that holds them.
+    const chips = cell.querySelector('.origin-chips')?.scrollWidth ?? 0;
+    return padding + Math.max(chips, range.getBoundingClientRect().width);
+  }
+
+  /** Double-clicking an edge fits the column to the widest of the rows drawn. */
+  function fitColumnToContents(event: MouseEvent, index: number) {
+    event.preventDefault();
+    event.stopPropagation();
+    const start = measuredWidths();
+    if (!start || !resultsTableEl) return;
+    const { key, minWidth } = shownColumns[index];
+    let wanted = minWidth;
+    for (const row of resultsTableEl.querySelectorAll<HTMLTableRowElement>('thead tr, tr.result-row')) {
+      const cell = row.cells.item(index + 1);
+      if (cell) wanted = Math.max(wanted, Math.ceil(contentWidth(cell)) + 2);
+    }
+    keepWidths(moveColumnEdge(shownColumns, start, index, wanted - start[key]));
+  }
+
+  function resetColumns() {
+    columnWidths = null;
+    columnVis = { ...DEFAULT_COLUMN_VIS };
+    scheduleRowWindowUpdate();
+  }
+
   function toggleColumn(key: MediaColumn) {
     // Reassign (rather than mutate in place) so the persistence $effect, which
     // tracks `columnVis` by reference, re-runs and saves the change.
@@ -942,7 +1135,7 @@
     // At the pointer, not under the Columns button: that button scrolls away
     // with the results while the sticky header stays, so once scrolled the
     // menu opened above the viewport and only the dead keyboard showed it.
-    const panelHeight = MEDIA_COLUMNS.length * 32 + 16;
+    const panelHeight = (MEDIA_COLUMNS.length + 1) * 32 + 16;
     columnMenuAt = {
       x: Math.max(8, Math.min(e.clientX, window.innerWidth - 200)),
       y: Math.max(8, Math.min(e.clientY, window.innerHeight - panelHeight - 8)),
@@ -1060,6 +1253,7 @@
     miscTimers.add(id);
   }
 
+  onDestroy(() => endColumnResize?.());
   onDestroy(() => {
     destroyed = true;
     if (filterDebounceTimer) {
@@ -1354,6 +1548,7 @@
         }
         columnVis = next;
       }
+      columnWidths = readColumnWidths(RESULT_COLUMNS, p.columnWidths);
       if (
         typeof p.filterText === 'string'
         && p.filterText.length <= MAX_SEARCH_FILTER_TEXT
@@ -1395,6 +1590,7 @@
         filterText: ($appSettings?.save_search_history ?? true) ? filterText.slice(0, MAX_SEARCH_FILTER_TEXT) : '',
         columnVis,
         columnVisRev: COLUMN_VIS_REV,
+        columnWidths,
         hideSpam,
         hideOwned,
         showAdvancedFilters,
@@ -1411,7 +1607,7 @@
     void chosenSearchMethod; void searchFileType;
     void filterType; void filterColumn; void filterExtension;
     void filterMinSize; void filterMaxSize; void filterMinUnit; void filterMaxUnit;
-    void filterMinSources; void filterMinComplete; void filterText; void $appSettings?.save_search_history; void columnVis;
+    void filterMinSources; void filterMinComplete; void filterText; void $appSettings?.save_search_history; void columnVis; void columnWidths;
     void hideSpam; void hideOwned; void showAdvancedFilters;
     void sortField; void sortDir;
     persistPrefs();
@@ -2427,11 +2623,9 @@
   let rowWindowEnd = $state(0);
   let rowWindowRaf: number | null = null;
 
-  /** Columns the table is currently rendering, for the spacer rows' `colspan`.
-   *  Fixed part: checkbox, name, size, type, origin, sources, history, action. */
-  let renderedColumnCount = $derived(
-    8 + MEDIA_COLUMNS.reduce((n, c) => n + (columnVis[c.key] ? 1 : 0), 0),
-  );
+  /** Columns the table is currently rendering, for the spacer rows' `colspan`:
+   *  those shown, the tick box and the download button. */
+  let renderedColumnCount = $derived(shownColumns.length + 2);
 
   /** True once an empty window has scheduled a follow-up measure. Stops that
    *  follow-up from rescheduling itself if the rows are not in the DOM yet. */
@@ -3573,6 +3767,7 @@
   function onResultsScroll() {
     // Fixed to the viewport, the tooltip would stay put while its row moved.
     if (spamTooltipKey !== null) closeSpamTooltip();
+    namesOpen = null;
     scheduleRowWindowUpdate();
     const tabId = get(activeSearchTabId);
     if (tabId && resultsScrollEl) searchPageView.scrollByTab.set(tabId, resultsScrollEl.scrollTop);
@@ -5005,12 +5200,29 @@
 
 </script>
 
+{#snippet otherNamesList(result: SearchResult)}
+  {@const names = otherNames(result)}
+  <div class="names-title">{m.search_other_names_title()}</div>
+  <ul class="names-list">
+    {#each names as name (name)}
+      <li class:other-kind={isOtherKind(result, name)}><bdi dir="auto">{name}</bdi></li>
+    {/each}
+  </ul>
+  {#if names.some((name) => isOtherKind(result, name))}
+    <p class="names-warning">{m.search_other_names_mixed()}</p>
+  {/if}
+{/snippet}
+
 <svelte:document
   onpointerdown={(e) => {
     const inside = (el: HTMLElement | undefined) => e.target instanceof Node && !!el?.contains(e.target);
     // Open, the Columns menu also holds off the row keys, so a click that
     // only dismissed it visually would leave the keyboard dead.
     if (showColumnMenu && !inside(columnMenuEl)) showColumnMenu = false;
+    // Its own button closes it by being clicked again.
+    if (namesOpen && !inside(namesPopoverEl) && !(e.target instanceof Element && e.target.closest('.other-names-btn'))) {
+      namesOpen = null;
+    }
     for (const help of [syntaxHelpEl, tableHelpEl]) {
       if (help?.open && !inside(help)) help.open = false;
     }
@@ -5029,6 +5241,10 @@
     }
     if (showColumnMenu) {
       showColumnMenu = false;
+      e.preventDefault();
+      e.stopPropagation();
+    } else if (namesOpen) {
+      namesOpen = null;
       e.preventDefault();
       e.stopPropagation();
     } else if (spamTooltipKey || showSpamHelp) {
@@ -5723,6 +5939,7 @@
                 <span>{col.label}</span>
               </label>
             {/each}
+            <button type="button" class="column-menu-item column-menu-reset" onclick={resetColumns}>{m.transfers_reset_columns()}</button>
           </div>
         </details>
         <button
@@ -5766,15 +5983,26 @@
          window points at nothing. -->
     <table
       class="search-results-table"
+      class:columns-sized={fittedWidths !== null}
       role="grid"
       tabindex="0"
       aria-label={m.search_results_grid_aria()}
       aria-rowcount={filteredResults.length + 1}
       aria-activedescendant={cursorRowId}
       bind:this={resultsTableEl}
+      bind:clientWidth={resultsTableWidth}
       onpointerenter={() => (pointerOverResults = true)}
       onpointerleave={() => (pointerOverResults = false)}
     >
+      {#if fittedWidths}
+        <colgroup>
+          <col style="width: {CHECK_COLUMN_PX}px" />
+          {#each shownColumns as column (column.key)}
+            <col style="width: {fittedWidths[column.key]}px" />
+          {/each}
+          <col style="width: {ACTION_COLUMN_PX}px" />
+        </colgroup>
+      {/if}
       <thead oncontextmenu={openColumnMenuFromHeader}>
         <tr aria-rowindex="1">
           <th class="col-check">
@@ -5788,68 +6016,33 @@
               title={m.search_select_all_results()}
             />
           </th>
-          <th class="sortable col-name" role="columnheader" aria-sort={sortField === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('name')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('name'))}>
-            {m.search_col_name()}{sortIndicator('name')}
-          </th>
-          <th class="sortable col-size" role="columnheader" aria-sort={sortField === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('size')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('size'))}>
-            {m.search_col_size()}{sortIndicator('size')}
-          </th>
-          <th class="sortable col-type" role="columnheader" aria-sort={sortField === 'type' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('type')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('type'))}>
-            {m.search_col_type()}{sortIndicator('type')}
-          </th>
-          <th class="sortable col-origin" role="columnheader" aria-sort={sortField === 'origin' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('origin')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('origin'))}>
-            {m.search_col_source()}{sortIndicator('origin')}
-          </th>
-          <!-- The header says what the number is, because the number is
-               reliably lower than what the Transfers pane shows once the
-               download starts, and that difference reads as a bug. A search
-               carries whatever estimate the answering node happened to hold;
-               starting the download asks every network for sources directly.
-               eMule's search list is the same, and for the same reason. -->
-          <th class="sortable col-sources" role="columnheader" title={m.search_col_sources_hint()} aria-sort={sortField === 'sources' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('sources')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('sources'))}>
-            {m.search_col_sources()}{sortIndicator('sources')}
-          </th>
-          {#if columnVis.complete}
-            <th class="sortable col-complete" role="columnheader" title={m.search_col_complete_sources_hint()} aria-sort={sortField === 'complete' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('complete')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('complete'))}>
-              {m.search_col_complete_sources()}{sortIndicator('complete')}
+          {#each shownColumns as column, index (column.key)}
+            {@const sortKey = column.key === 'history' ? null : column.key}
+            <th
+              class={column.cls}
+              class:sortable={sortKey !== null}
+              class:resizing={resizingColumn === column.key}
+              role="columnheader"
+              title={column.hint}
+              aria-sort={sortKey === null ? undefined : sortField !== sortKey ? 'none' : sortDir === 'asc' ? 'ascending' : 'descending'}
+              tabindex={sortKey === null ? undefined : 0}
+              onclick={() => sortKey && toggleSort(sortKey)}
+              onkeydown={(e) => sortKey && (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort(sortKey))}
+            >
+              <span class="th-label">{column.label}{sortKey ? sortIndicator(sortKey) : ''}</span>
+              {#if index < shownColumns.length - 1}
+                <button
+                  type="button"
+                  class="col-resize-handle"
+                  tabindex="-1"
+                  aria-label={m.transfers_resize_column({ name: column.label })}
+                  onmousedown={(e) => beginColumnResize(e, index)}
+                  ondblclick={(e) => fitColumnToContents(e, index)}
+                  onclick={(e) => e.stopPropagation()}
+                ></button>
+              {/if}
             </th>
-          {/if}
-          {#if columnVis.first_seen}
-            <th class="sortable col-first-seen" role="columnheader" title={m.search_col_first_seen_hint()} aria-sort={sortField === 'first_seen' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('first_seen')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('first_seen'))}>
-              {m.search_col_first_seen()}{sortIndicator('first_seen')}
-            </th>
-          {/if}
-          {#if columnVis.length}
-            <th class="sortable col-length" role="columnheader" aria-sort={sortField === 'length' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('length')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('length'))}>
-              {m.search_col_length()}{sortIndicator('length')}
-            </th>
-          {/if}
-          {#if columnVis.bitrate}
-            <th class="sortable col-bitrate" role="columnheader" aria-sort={sortField === 'bitrate' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('bitrate')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('bitrate'))}>
-              {m.search_col_bitrate()}{sortIndicator('bitrate')}
-            </th>
-          {/if}
-          {#if columnVis.codec}
-            <th class="sortable col-codec" role="columnheader" aria-sort={sortField === 'codec' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('codec')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('codec'))}>
-              {m.search_col_codec()}{sortIndicator('codec')}
-            </th>
-          {/if}
-          {#if columnVis.artist}
-            <th class="sortable col-artist" role="columnheader" aria-sort={sortField === 'artist' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('artist')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('artist'))}>
-              {m.search_col_artist()}{sortIndicator('artist')}
-            </th>
-          {/if}
-          {#if columnVis.album}
-            <th class="sortable col-album" role="columnheader" aria-sort={sortField === 'album' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('album')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('album'))}>
-              {m.search_col_album()}{sortIndicator('album')}
-            </th>
-          {/if}
-          {#if columnVis.title}
-            <th class="sortable col-title" role="columnheader" aria-sort={sortField === 'title' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'} tabindex="0" onclick={() => toggleSort('title')} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleSort('title'))}>
-              {m.search_col_title()}{sortIndicator('title')}
-            </th>
-          {/if}
-          <th class="col-history">{m.search_th_history()}</th>
+          {/each}
           <th class="col-action" aria-label={m.search_th_actions_aria()}></th>
         </tr>
       </thead>
@@ -5917,6 +6110,20 @@
               <div class="name-cell-wrap">
                 <FileTypeIcon kind={resultTypeKey(result)} size={18} />
                 <button class="ghost link-btn" onclick={() => showFileDetails(result)}><bdi dir="auto">{displayName(result)}</bdi></button>
+                {#if result.other_names?.length}
+                  {@const names = otherNames(result)}
+                  {#if names.length > 0}
+                    <button
+                      type="button"
+                      class="other-names-btn"
+                      class:other-kind={names.some((name) => isOtherKind(result, name))}
+                      title={m.search_other_names_title()}
+                      aria-label={m.search_other_names_aria({ name: displayName(result), count: formatNumber(names.length) })}
+                      aria-expanded={namesOpen?.key === rKey}
+                      onclick={(e) => toggleOtherNames(result, e.currentTarget)}
+                    >+{formatNumber(names.length)}</button>
+                  {/if}
+                {/if}
                 {#if dlTransfer}
                   <span class="badge sm {dlBadgeClass(dlTransfer)}" title="{dlBadgeLabel(dlTransfer)}: {dlTransfer.file_name}">
                     {dlBadgeLabel(dlTransfer)}
@@ -6135,6 +6342,18 @@
       </div>
     {/if}
 
+    {#if namesOpen && namesOpenResult}
+      {@const result = namesOpenResult}
+      <div
+        class="names-popover"
+        role="group"
+        aria-label={m.search_other_names_title()}
+        style={namesOpen.style}
+        bind:this={namesPopoverEl}
+      >
+        {@render otherNamesList(result)}
+      </div>
+    {/if}
     {#if contextMenu}
       <button
         type="button"
@@ -6379,6 +6598,9 @@
                 {m.search_detail_original_name()}
                 <bdi dir="auto">{selectedOriginalName}</bdi>
               </span>
+            {/if}
+            {#if otherNames(selectedResult).length > 0}
+              <div class="detail-other-names">{@render otherNamesList(selectedResult)}</div>
             {/if}
           </div>
 
@@ -7282,6 +7504,16 @@
     cursor: pointer;
   }
 
+  .column-menu-reset {
+    width: 100%;
+    margin-top: 4px;
+    border: 0;
+    border-top: 1px solid var(--ctx-border);
+    border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+    background: transparent;
+    text-align: left;
+  }
+
   .column-menu-item:hover {
     background: var(--bg-hover);
   }
@@ -7423,6 +7655,12 @@
     vertical-align: middle;
   }
 
+  /* In a column the user made narrow, clipped rather than stacked: every row
+     would grow taller to show what the cell's tooltip says. */
+  .columns-sized .origin-chips {
+    flex-wrap: nowrap;
+  }
+
   .origin-chip {
     font-size: 9px;
     font-weight: 600;
@@ -7558,6 +7796,51 @@
   .search-results-table th {
     padding: 6px 10px;
     font-size: var(--font-size-xs);
+  }
+
+  .th-label {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .search-results-table th.resizing {
+    color: var(--text-primary);
+  }
+
+  /* Over the column's right edge; the header cell is sticky, which anchors it. */
+  .col-resize-handle {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 9px;
+    height: 100%;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    cursor: col-resize;
+  }
+
+  .col-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    right: 0;
+    width: 1px;
+    background: transparent;
+    transition: background var(--transition-fast) ease;
+  }
+
+  thead:hover .col-resize-handle::after {
+    background: var(--border);
+  }
+
+  .col-resize-handle:hover::after,
+  th.resizing .col-resize-handle::after {
+    background: var(--accent);
   }
 
   .search-results-table td {
@@ -7978,6 +8261,80 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .other-names-btn {
+    flex-shrink: 0;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--font-size-2xs);
+    font-weight: 600;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .other-names-btn:hover,
+  .other-names-btn[aria-expanded='true'] {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .other-names-btn.other-kind {
+    border-color: color-mix(in srgb, var(--warning) 55%, var(--border));
+    color: var(--warning);
+  }
+
+  .names-popover {
+    position: fixed;
+    z-index: 9999;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: min(620px, calc(100vw - 16px));
+    overflow-y: auto;
+    padding: 10px 12px;
+    border: 1px solid var(--ctx-border);
+    border-radius: var(--radius-md);
+    background: var(--ctx-surface);
+    box-shadow: var(--ctx-shadow);
+    font-size: var(--font-size-sm);
+    animation: ctx-menu-in 0.12s ease-out;
+  }
+
+  .names-title {
+    color: var(--text-muted);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+  }
+
+  .names-list {
+    margin: 4px 0 0;
+    padding: 0;
+    list-style: none;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .names-list li {
+    padding: 2px 0;
+  }
+
+  .names-list li.other-kind {
+    color: var(--warning);
+  }
+
+  .names-warning {
+    margin: 6px 0 0;
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+  }
+
+  .detail-other-names {
+    margin-top: 6px;
+    font-size: var(--font-size-sm);
   }
 
   .spam-flag-wrap {

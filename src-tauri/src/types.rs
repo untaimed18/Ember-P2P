@@ -645,6 +645,11 @@ pub struct SearchResult {
     pub is_spam: bool,
     #[serde(default)]
     pub clean_name: String,
+    /// Other names the file is shared under, as sent: every one seen beside
+    /// `file.name`, first seen first, at most
+    /// [`crate::search::merge::MAX_OTHER_NAMES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_names: Vec<String>,
     /// Where the hit came from: `KAD`, `Server`, `UDP`, `Local`, `Notes`, or combined (e.g. `KAD · Server`).
     #[serde(default)]
     pub result_origin: String,

@@ -248,9 +248,27 @@ fn vote_name(votes: &mut NameVotes, name: &str) {
     entry.0 = entry.0.saturating_add(1);
 }
 
+/// Other names kept for one row. A hash is public and names are free, so one
+/// reply could otherwise hang any number of them on a file. Pinned for the
+/// frontend's own merge by `scripts/fixtures/merge-contract.json`.
+pub const MAX_OTHER_NAMES: usize = 20;
+
+/// Keep `name` as another one `result`'s file is shared under.
+pub(crate) fn note_other_name(result: &mut SearchResult, name: &str) {
+    if name.is_empty()
+        || name == result.file.name
+        || result.other_names.len() >= MAX_OTHER_NAMES
+        || result.other_names.iter().any(|held| held == name)
+    {
+        return;
+    }
+    result.other_names.push(name.to_string());
+}
+
 /// Give a row a new display name, carrying its extension and file type over to
 /// it. The type column and the type filter both read these, so a row renamed
-/// from `clip.avi` to `album.zip` must not go on being a video.
+/// from `clip.avi` to `album.zip` must not go on being a video. The name it had
+/// joins the others.
 pub(crate) fn rename_result(result: &mut SearchResult, name: String) {
     let extension = name
         .rsplit_once('.')
@@ -265,7 +283,14 @@ pub(crate) fn rename_result(result: &mut SearchResult, name: String) {
         result.file_type.clear();
     }
     result.file.extension = extension;
-    result.file.name = name;
+    let before = std::mem::replace(&mut result.file.name, name);
+    result.other_names.retain(|held| *held != result.file.name && *held != before);
+    if !before.is_empty() && before != result.file.name {
+        // First, and in place of the last when there is no more room: it was
+        // the row's own name.
+        result.other_names.insert(0, before);
+        result.other_names.truncate(MAX_OTHER_NAMES);
+    }
 }
 
 /// Most advertised name, with the first-seen name breaking a tie.
@@ -396,6 +421,11 @@ fn merge_into(existing: &mut SearchResult, incoming: SearchResult) {
     // cross-source majority.
     if existing.file.name.is_empty() && !incoming.file.name.is_empty() {
         existing.file.name = incoming.file.name;
+    } else {
+        note_other_name(existing, &incoming.file.name);
+    }
+    for name in &incoming.other_names {
+        note_other_name(existing, name);
     }
     existing.file.ember_file_hash = pick_ember_digest(
         &existing.file.ember_file_hash,
@@ -637,6 +667,7 @@ mod tests {
             spam_rating: 0,
             is_spam: false,
             clean_name: String::new(),
+            other_names: Vec::new(),
             result_origin: origin.into(),
             origin_server_ip: None,
             spam_reasons: Vec::new(),
@@ -882,6 +913,28 @@ mod tests {
             vec![named("ff", "clip.avi.HD.REPACK.scr", ORIGIN_KAD)],
         );
         assert_eq!(merged[0].file.name, "clip.avi");
+    }
+
+    /// Every name a file is shared under stays with its row, whichever is
+    /// shown: one that is nothing like the rest is how a fake gives itself away.
+    #[test]
+    fn a_merged_row_keeps_the_names_it_does_not_show() {
+        let mut early = named("ab", "clip.avi", ORIGIN_KAD);
+        early.other_names = vec!["setup.exe".into(), "holiday.avi".into()];
+        let merged = merge_search_vecs(
+            vec![early, named("ab", "holiday.avi", ORIGIN_SERVER_TCP)],
+            vec![named("ab", "holiday.avi", ORIGIN_SERVER_UDP), named("ab", "", ORIGIN_EMBER)],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].file.name, "holiday.avi");
+        assert_eq!(merged[0].other_names, ["clip.avi", "setup.exe"]);
+
+        let many = (0..MAX_OTHER_NAMES * 2).map(|n| named("cd", &format!("name {n}.avi"), ORIGIN_KAD)).collect();
+        let merged = merge_search_vecs(many, vec![named("cd", "name 39.avi", ORIGIN_SERVER_TCP)]);
+        assert_eq!(merged[0].file.name, "name 39.avi");
+        assert_eq!(merged[0].other_names.len(), MAX_OTHER_NAMES);
+        assert_eq!(merged[0].other_names[0], "name 0.avi", "the name it had until the vote");
+        assert_eq!(merge_contract_fixture()["max_other_names"].as_u64(), Some(MAX_OTHER_NAMES as u64));
     }
 
     fn sized(hash: &str, size: u64, name: &str, origin: &str) -> SearchResult {

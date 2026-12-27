@@ -243,6 +243,14 @@ test("the source-address cap matches the fixture on both sides", () => {
   assert.equal(Number(declared[1]), fixture.max_source_addrs);
 });
 
+test("both sides keep the same number of a file's other names", () => {
+  const rust = readFileSync(rustMergePath, "utf8").match(/pub const MAX_OTHER_NAMES: usize = (\d+);/);
+  const declared = store.match(/const MAX_OTHER_NAMES = (\d+)/);
+  assert.ok(rust && declared, "MAX_OTHER_NAMES is no longer declared on both sides");
+  assert.equal(Number(rust[1]), fixture.max_other_names);
+  assert.equal(Number(declared[1]), fixture.max_other_names);
+});
+
 test("the source-address cap stays within what a download will accept", () => {
   // The cap exists to bound a payload, so it must not sit above the point
   // where the addresses stop being usable: `start_download` truncates the
