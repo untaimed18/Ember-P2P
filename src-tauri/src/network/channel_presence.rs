@@ -61,6 +61,9 @@ pub(crate) struct MemberMark {
     /// Newest stamp of anything they signed. Compared only with other stamps
     /// of theirs, so a clock that runs fast or slow does not matter.
     newest_signed: i64,
+    /// The latest time, on our clock, that a frame of theirs heard this session
+    /// moved their roster row to.
+    row_at: i64,
     /// When we last passed a sign-off of theirs on as a flood.
     sign_off_flooded_at: i64,
 }
@@ -256,6 +259,23 @@ impl PresenceMarks {
         left.noted_at = now;
     }
 
+    /// What time a leave signed at `signed_at`, `at` on our clock, takes a
+    /// roster row up to.
+    ///
+    /// The row holds when we last saw them, by our clock for some frames, so a
+    /// leave from a clock running slow was older than it and did nothing. While
+    /// nothing newer of theirs is known, by their own stamps, it also takes what
+    /// they did before it here. No further: a row from an earlier session can be
+    /// of a return this one has not heard of.
+    pub(crate) fn leave_reaches(&self, channel_id: &[u8; 16], member: &[u8; 32], signed_at: i64, at: i64) -> i64 {
+        let mark = self.rooms.get(channel_id).map(|room| room.mark(member)).unwrap_or_default();
+        if mark.newest_signed > 0 && signed_at >= mark.newest_signed {
+            at.max(mark.row_at)
+        } else {
+            at
+        }
+    }
+
     /// Whether `member` has left since they signed something at `stamp`.
     pub(crate) fn left_since(&self, channel_id: &[u8; 16], member: &[u8; 32], stamp: i64) -> bool {
         self.departures
@@ -297,6 +317,10 @@ impl PresenceMarks {
             mark.signed_off_at = 0;
         }
         mark.newest_signed = mark.newest_signed.max(signed_at);
+        // Only beside a stamp of theirs, which is what a leave is held to.
+        if mark.newest_signed > 0 {
+            mark.row_at = mark.row_at.max(at);
+        }
         // Old when it got here, a late relay or a slow clock: they were around,
         // but it does not show we are hearing them. Counting it as live would
         // hold the short window against somebody whose clock is minutes behind.
@@ -523,6 +547,18 @@ pub(crate) fn awake_members(channel_id: &[u8; 16], members: &[[u8; 32]], local: 
     }
 }
 
+/// `members` without those who have signed off, whoever that leaves: for
+/// passing something on through one, which a closed app never does.
+pub(crate) fn not_signed_off(channel_id: &[u8; 16], members: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let marks = marks().lock();
+    let room = marks.rooms.get(channel_id);
+    members
+        .iter()
+        .filter(|pk| room.is_none_or(|room| room.mark(pk).signed_off_at == 0))
+        .copied()
+        .collect()
+}
+
 /// How many of a roster are in the room: `(member key in hex, last_seen)` of
 /// everyone not banned, ourselves among them if we have a row. We are there
 /// whatever our row says, since it moves only with our own announcements.
@@ -657,6 +693,38 @@ mod tests {
         sign_off(&mut marks, &ANN, T + 40, T + 40);
         marks.record_seen(&ROOM, &ANN, T + 41, T + 45);
         assert_eq!(presence(&marks, &ANN, T + 41, T + 45), MemberPresence::Online, "a newer record will do");
+    }
+
+    /// Ten minutes slow, they leave: the row was moved to our time by what they
+    /// did here, and the leave still takes it. One from before something newer
+    /// of theirs does not, nor one that only something older still is known
+    /// beside, as when old frames are played again after a start.
+    #[test]
+    fn a_leave_from_a_slow_clock_reaches_the_row() {
+        let mut marks = PresenceMarks::default();
+        let slow = 600;
+        assert_eq!(marks.leave_reaches(&ROOM, &ANN, T - slow, T - slow), T - slow, "nothing to go by");
+        marks.heard(ROOM, &ANN, T, T - slow, T);
+        assert_eq!(marks.leave_reaches(&ROOM, &ANN, T + 5 - slow, T + 5 - slow), T);
+        assert_eq!(marks.leave_reaches(&ROOM, &ANN, T - 60 - slow, T - 60 - slow), T - 60 - slow);
+
+        marks.heard(ROOM, &BEN, T - 150, T - 150, T);
+        assert_eq!(marks.leave_reaches(&ROOM, &BEN, T - 100, T - 100), T - 100, "his return since is on the row");
+    }
+
+    #[test]
+    fn those_who_signed_off_pass_nothing_on() {
+        let room = [0x5Au8; 16];
+        assert_eq!(not_signed_off(&room, &[ANN, BEN]), [ANN, BEN], "nothing known of the room");
+        sign_off_in(room, &ANN);
+        assert_eq!(not_signed_off(&room, &[ANN, BEN]), [BEN]);
+        sign_off_in(room, &BEN);
+        assert!(not_signed_off(&room, &[ANN, BEN]).is_empty(), "nobody, rather than all of them");
+        marks().lock().forget_room(&room);
+    }
+
+    fn sign_off_in(room: [u8; 16], member: &[u8; 32]) {
+        assert_eq!(marks().lock().sign_off(room, member, T, T, T), SignOff::Applied);
     }
 
     /// Their stamps are compared with each other, never with our clock.

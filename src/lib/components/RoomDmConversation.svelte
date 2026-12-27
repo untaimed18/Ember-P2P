@@ -391,7 +391,10 @@
               const update = event.payload;
               if (update.member_pubkey !== who) return;
               messages = messages.map((row) =>
-                row.direction === 'out' && row.message_id === update.message_id
+                row.direction === 'out'
+                && row.message_id === update.message_id
+                // Said late: what has arrived is not being sent.
+                && !(row.status === 'delivered' && update.status === 'sending')
                   ? { ...row, status: update.status, mailboxed: update.mailboxed ?? row.mailboxed }
                   : row,
               );

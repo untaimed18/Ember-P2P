@@ -4719,7 +4719,6 @@
   "error_channels_moderation_failed": "Impossible de lire ou de mettre à jour les paramètres de ce salon : {detail}",
   "error_channels_moderation_too_large": "Cette modification ne tient pas dans un seul enregistrement publié. Raccourcissez le message d’accueil ou retirez des bannissements ou des modérateurs.",
   "error_channels_ban_failed": "Impossible de mettre à jour la liste de bannissement : {detail}",
-  "error_channels_ban_stuck": "Le bannissement ou le débannissement a été enregistré sur cet appareil, mais le salon n’a pas été prévenu et l’annulation a échoué. La modification peut encore s’appliquer ici.",
   "error_channels_not_moderator": "Seuls le propriétaire ou un modérateur peuvent faire cela",
   "error_channels_mod_self": "Vous ne pouvez pas vous nommer modérateur",
   "error_channels_mod_list_full": "La liste des modérateurs est pleine (max. {detail})",

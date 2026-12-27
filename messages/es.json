@@ -4719,7 +4719,6 @@
   "error_channels_moderation_failed": "No se pudieron leer ni actualizar los ajustes de este canal: {detail}",
   "error_channels_moderation_too_large": "Este cambio no cabe en un solo registro publicado. Acorta el mensaje de bienvenida o quita algunos bloqueos o moderadores.",
   "error_channels_ban_failed": "No se pudo actualizar la lista de bloqueos: {detail}",
-  "error_channels_ban_stuck": "El bloqueo o desbloqueo se guardó en este dispositivo, pero no se avisó al canal y no se pudo deshacer. El cambio puede seguir activo aquí.",
   "error_channels_not_moderator": "Solo el propietario o un moderador puede hacer eso",
   "error_channels_mod_self": "No puedes nombrarte moderador",
   "error_channels_mod_list_full": "La lista de moderadores está llena (máx. {detail})",

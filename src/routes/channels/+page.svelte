@@ -1316,7 +1316,10 @@
       if (target?.closest('.add-form')) return;
       // So would a message being edited in the open room; go back to it, as
       // Reply does, to be saved or cancelled first.
-      const edit = document.querySelector<HTMLElement>('.bubble-edit-input');
+      // One open in the chat dock is not in the way.
+      const edit = [...document.querySelectorAll<HTMLElement>('.bubble-edit-input')].find(
+        (input) => !input.closest('.chat-dock'),
+      );
       if (edit) {
         e.preventDefault();
         edit.focus();

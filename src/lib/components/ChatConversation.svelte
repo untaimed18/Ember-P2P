@@ -95,7 +95,15 @@
     visibleTypists,
     type Typists,
   } from '$lib/channelTyping';
-  import { EarlyRoomDeliveries, stepSlowModeAnnouncer, type SlowModeAnnouncer } from '$lib/conversationState';
+  import {
+    EarlyRoomDeliveries,
+    keepEdit,
+    noteSlowModeWait,
+    slowModeWaitUntil,
+    stepSlowModeAnnouncer,
+    takeKeptEdit,
+    type SlowModeAnnouncer,
+  } from '$lib/conversationState';
   import { portal } from '$lib/actions/portal';
   import { rovingToolbar } from '$lib/actions/rovingToolbar';
   import { ctxMenuPosition } from '$lib/actions/ctxMenu';
@@ -827,12 +835,54 @@
   /** The edit was opened with ↑ from the composer, so closing it goes back
    *  there: the reader was typing, not reading back. */
   let editFromComposer = false;
+  /** An edit left unfinished and opened again: its text is not selected, or
+   *  the first key would replace it. `'quietly'` leaves the focus and the
+   *  scroll position alone. */
+  let editReopened: false | 'focused' | 'quietly' = false;
 
   function startEdit(msg: ConvMessage, fromComposer = false) {
     editingId = msg.id;
     editDraft = msg.message;
     editError = null;
     editFromComposer = fromComposer;
+    editReopened = false;
+  }
+
+  /** Keep the edit open in the conversation being left, as its draft is. */
+  function keepOpenEdit(key: string) {
+    if (editingId === null) return;
+    const line = messages.find((message) => message.id === editingId);
+    if (line && editDraft.trim() !== line.message) {
+      keepEdit(key, { id: editingId, original: line.message, text: editDraft });
+    }
+  }
+
+  /** Open again the edit that was left here, unless its line was revised since,
+   *  here or on another device. One whose time ran out opens too: the editor
+   *  says so, and the words can still be copied. */
+  function reopenKeptEdit(key: string) {
+    // The lines did not load, or another was opened while they were loading.
+    if (loadError || editingId !== null) return;
+    const kept = takeKeptEdit(key);
+    if (!kept) return;
+    const line = messages.find((message) => message.id === kept.id);
+    if (!line) {
+      // Further back than what is loaded: for another visit.
+      keepEdit(key, kept);
+      return;
+    }
+    if (line.message !== kept.original) return;
+    startEdit(line);
+    editDraft = kept.text;
+    // Not from under someone already writing, nor past lines not read yet.
+    const quietly = !!inputText.trim() || unreadMarkerId !== null;
+    editReopened = quietly ? 'quietly' : 'focused';
+    if (quietly) return;
+    void tick().then(() => {
+      if (editingId === kept.id && messagesContainerEl?.querySelector('.conv-bubble.editing')) {
+        landOn('.conv-bubble.editing');
+      }
+    });
   }
 
   const utf8 = new TextEncoder();
@@ -1208,10 +1258,11 @@
   $effect(() => {
     if (editingId === null) return;
     const el = editInputEl;
-    if (!el) return;
+    if (!el || editReopened === 'quietly') return;
     untrack(() => {
       el.focus();
-      el.select();
+      if (editReopened) el.setSelectionRange(el.value.length, el.value.length);
+      else el.select();
     });
     // After the editor has grown to its text, so its buttons come into view too.
     const raf = requestAnimationFrame(() =>
@@ -1509,7 +1560,10 @@
           const listenerOk = await setupListener(gen, friend, channel);
           if (gen !== loadGen) return;
           await loadMessages(gen, friend, channel);
-          if (gen === loadGen) liveError = !listenerOk;
+          if (gen === loadGen) {
+            liveError = !listenerOk;
+            reopenKeptEdit(key);
+          }
           // Friends only: rooms have their own transfer system.
           if (!channel && gen === loadGen) await setupAttachments(gen, friend);
         } finally {
@@ -1530,7 +1584,10 @@
       if (unlistenTyping) { unlistenTyping(); unlistenTyping = null; }
       if (unlistenRead) { unlistenRead(); unlistenRead = null; } unlistenChatSignals();
       if (unlistenAttach) { unlistenAttach(); unlistenAttach = null; }
-      if (key) setDraft(key, draftToKeep(key));
+      if (key) {
+        setDraft(key, draftToKeep(key));
+        keepOpenEdit(key);
+      }
       flushRoomDraft();
       releaseChannelOnScreen?.();
       releaseChannelOnScreen = null;
@@ -1673,6 +1730,8 @@
           channel_id: string;
           sender_pubkey: string;
           direction: string;
+          /** Ours, sent from another device. */
+          own?: boolean;
           message: string;
           timestamp: number;
           msg_id?: string;
@@ -1710,11 +1769,11 @@
             reply_parent_deleted: event.payload.reply_parent_deleted === true,
           }];
           commitLiveMessages(next, event.payload.direction === 'sent' || wasPinned);
-          noteMissedMessage(wasPinned, event.payload.direction, event.payload.sender_pubkey);
+          if (!event.payload.own) noteMissedMessage(wasPinned, event.payload.direction, event.payload.sender_pubkey);
           // Not while the open is still seeking back for the first unread line:
           // clearing `read` now would stop that seek short and misplace the
           // divider. The read after the load covers this line too.
-          if (event.payload.direction === 'received' && markerResolved) {
+          if (event.payload.direction === 'received' && !event.payload.own && markerResolved) {
             noteReceivedLive(event.payload.id, event.payload.sender_pubkey);
           }
         });
@@ -2181,7 +2240,10 @@
     const listenerOk = await setupListener(gen, hash, channel);
     if (gen !== loadGen) return;
     await loadMessages(gen, hash, channel);
-    if (gen === loadGen) liveError = !listenerOk;
+    if (gen === loadGen) {
+      liveError = !listenerOk;
+      reopenKeptEdit(conversationKey);
+    }
     // The bumped generation silenced the old attachment listener along with
     // the rest, so it has to be registered again too.
     if (!channel && gen === loadGen) await setupAttachments(gen, hash);
@@ -3334,7 +3396,8 @@
   async function resendChannelMessage(msg: ConvMessage) {
     const channel = channelId;
     if (!channel || sending || resendingId !== null) return;
-    if (youAreBanned || youAreKeyBehind) return;
+    if (youAreBanned || youAreKeyBehind || announceOnly || slowModeLeft > 0) return;
+    const waitSecs = slowModeSecs;
     const at = messages.findIndex((message) => message.id === msg.id);
     if (at === -1) return;
     const restore = messages[at];
@@ -3348,6 +3411,7 @@
       // transcript dropped it. A delete that fails after a successful send
       // leaves a visible duplicate instead, which is recoverable.
       const sent = await resendReply(restore.reply_to, (replyTo) => sendChannelMessage(channel, restore.message, replyTo));
+      if (waitSecs > 0) startSlowModeWait(channel, waitSecs);
       await deleteChannelMessage(channel, msg.id).catch((e) =>
         console.warn('ChatConversation: could not drop the abandoned room line', e),
       );
@@ -3365,6 +3429,7 @@
         );
       }
     } catch (e: unknown) {
+      waitAsRefused(channel, e);
       if (channel === channelId) {
         if (!messages.some((message) => message.id === restore.id)) {
           const next = [...messages];
@@ -3426,11 +3491,8 @@
           if (reply && replyTarget?.msgId === reply.msgId) replyTarget = null;
           if (inputText === raw) inputText = '';
           scrollToOwnLine();
-          if (waitSecs > 0) {
-            nextSendAt = Date.now() + waitSecs * 1000;
-            slowModeNow = Date.now();
-          }
         }
+        if (waitSecs > 0) startSlowModeWait(channel, waitSecs);
         discardRoomDraft(channel);
         return;
       }
@@ -3455,18 +3517,7 @@
         if (key === conversationKey && replyTarget?.msgId === reply.msgId) replyTarget = null;
       }
       if (channel) {
-        // The backend carries the seconds still owed in the error's context, so
-        // a refusal starts the same countdown a successful send would — which
-        // covers the cases this side cannot predict, like another device of
-        // ours having posted, or a clock that disagrees.
-        const coded = codedErrorOf(e);
-        if (coded?.code === 'channels_slow_mode') {
-          const remaining = Number(coded.context);
-          if (Number.isFinite(remaining) && remaining > 0 && channel === channelId) {
-            nextSendAt = Date.now() + remaining * 1000;
-            slowModeNow = Date.now();
-          }
-        }
+        waitAsRefused(channel, e);
         if (shown) sendError = failed;
         else toastError(failed);
         // Still in the composer, so it is a draft again: the write the send
@@ -4147,13 +4198,36 @@
     }
   });
 
-  /** The room changed, so a wait owed to the previous one does not follow. */
+  /** The room changed: a wait owed to the previous one does not follow, and
+   *  what is left of this one's goes on. */
   $effect(() => {
     conversationKey;
     untrack(() => {
-      nextSendAt = 0;
+      slowModeNow = Date.now();
+      nextSendAt = channelId ? slowModeWaitUntil(channelId, slowModeSecs, slowModeNow) : 0;
     });
   });
+
+  /** Our line went out, or was refused for being early: `secs` until the next
+   *  may, wherever the reader has gone since. */
+  function startSlowModeWait(channel: string, secs: number) {
+    const now = Date.now();
+    noteSlowModeWait(channel, now + secs * 1000);
+    if (channel !== channelId) return;
+    nextSendAt = now + secs * 1000;
+    slowModeNow = now;
+  }
+
+  /** The backend carries the seconds still owed in the error's context, so a
+   *  refusal starts the same countdown a successful send would — which covers
+   *  the cases this side cannot predict, like another device of ours having
+   *  posted, or a clock that disagrees. */
+  function waitAsRefused(channel: string, e: unknown) {
+    const coded = codedErrorOf(e);
+    if (coded?.code !== 'channels_slow_mode') return;
+    const remaining = Number(coded.context);
+    if (Number.isFinite(remaining) && remaining > 0) startSlowModeWait(channel, remaining);
+  }
 
   let slowModeWaiting = $derived(slowModeLeft > 0);
   let slowModeAnnouncement = $state('');
@@ -4971,7 +5045,7 @@
               <button
                 class="bubble-resend"
                 type="button"
-                disabled={resendingId !== null || sending || youAreBanned || youAreKeyBehind}
+                disabled={resendingId !== null || sending || youAreBanned || youAreKeyBehind || announceOnly || slowModeLeft > 0}
                 onclick={() => resendChannelMessage(row.msg)}
                 title={m.chat_resend()}
                 aria-label={m.chat_resend()}

@@ -6,6 +6,9 @@
 #[cfg(feature = "desktop")]
 use tauri_plugin_dialog::DialogExt;
 
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
 use crate::app_state::AppState;
 use crate::commands::errors::{bounded_send, coded, coded_ctx};
 use crate::network::ember::room_library::{EntryKind, LibraryAnswer, LibraryRequest, ENTRY_ID_LEN, QUERY_MAX_BYTES};
@@ -15,6 +18,26 @@ use crate::sharing::room_library::{CatalogStats, RoomLibrary};
 use super::channels::{
     channel_transfer_recipient, load_joined_channel, parse_channel_id, self_banned_from,
 };
+
+/// Pages asked of one member in any stretch this long: under the forty in ten
+/// seconds they answer. The rest are dropped without a word, which reads as
+/// their being offline.
+const ASK_PACE: (Duration, usize) = (Duration::from_secs(10), 30);
+
+type AskTimes = HashMap<([u8; 16], [u8; 32]), VecDeque<Instant>>;
+
+/// How long the next page asked of `owner` has to wait, its place taken.
+fn ask_turn(asked: &mut AskTimes, owner: ([u8; 16], [u8; 32]), now: Instant) -> Duration {
+    let (window, most) = ASK_PACE;
+    asked.retain(|_, times| times.back().is_some_and(|at| *at + window > now));
+    let times = asked.entry(owner).or_default();
+    while times.len() > most {
+        times.pop_front();
+    }
+    let at = if times.len() < most { now } else { now.max(times[times.len() - most] + window) };
+    times.push_back(at);
+    at.saturating_duration_since(now)
+}
 
 /// The user's own library for one room.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -323,6 +346,13 @@ pub async fn browse_room_library(
     while query.len() > QUERY_MAX_BYTES {
         query.pop();
     }
+    let wait = {
+        static ASKED: std::sync::OnceLock<parking_lot::Mutex<AskTimes>> = std::sync::OnceLock::new();
+        ask_turn(&mut ASKED.get_or_init(Default::default).lock(), (channel_id, peer), Instant::now())
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     bounded_send(
         &state.network_tx,
@@ -415,6 +445,24 @@ pub async fn fetch_room_library_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However fast pages are asked for, no ten seconds hold more than the
+    /// owner answers, and another owner's are not held up.
+    #[test]
+    fn library_pages_are_asked_for_at_a_pace_the_owner_answers() {
+        let mut asked = AskTimes::new();
+        let (ann, bob) = (([1; 16], [1; 32]), ([1; 16], [2; 32]));
+        let now = Instant::now();
+        let (window, most) = ASK_PACE;
+        let sent: Vec<Instant> = (0..100).map(|_| now + ask_turn(&mut asked, ann, now)).collect();
+        assert!(sent[..most].iter().all(|at| *at == now), "the first go at once");
+        for pair in sent.windows(most + 1) {
+            assert!(pair[most].duration_since(pair[0]) >= window);
+        }
+        assert_eq!(ask_turn(&mut asked, bob, now), Duration::ZERO);
+        let later = *sent.last().unwrap() + window;
+        assert_eq!(ask_turn(&mut asked, ann, later), Duration::ZERO, "and at once again after a rest");
+    }
 
     #[test]
     fn shown_text_loses_controls_and_direction_marks() {

@@ -1,3 +1,9 @@
+<script module lang="ts">
+  /** Fetches asked for from each library this session, kept while it is closed:
+   *  opened again, a file still on its way was offered as if it were not. */
+  const askedBefore = new Map<string, Record<string, string>>();
+</script>
+
 <script lang="ts">
   // Another member's room library: their folders for this room, a search
   // across them, and Download, which fetches a file as a room transfer.
@@ -81,6 +87,7 @@
   let returnFocusEl: HTMLElement | null = null;
   let motion = $derived(prefersReducedMotion.current ? 0 : 1);
 
+  let libraryKey = $derived(`${channelId}:${memberPubkey}`);
   let folder = $derived(trail.length > 0 ? trail[trail.length - 1].id : null);
   let searching = $derived(query.trim().length > 0);
 
@@ -213,6 +220,7 @@
       const xferId = await fetchRoomLibraryFile(channelId, memberPubkey, entry);
       if (unmounted || seq !== sessionSeq) return;
       requested = { ...requested, [entry.id]: xferId };
+      askedBefore.set(libraryKey, { ...askedBefore.get(libraryKey), [entry.id]: xferId });
       toastSuccess(m.channels_library_download_queued({ name: entry.name }));
     } catch (e: unknown) {
       if (!unmounted && seq === sessionSeq) error = translateError(e, m.browse_download_failed());
@@ -232,7 +240,13 @@
       trail = [];
       query = '';
       asking = new Set();
-      requested = {};
+      requested = Object.fromEntries(
+        Object.entries(askedBefore.get(libraryKey) ?? {}).filter(([, xferId]) => {
+          const status = $channelTransfers[xferId]?.status;
+          return !!status && status !== 'complete' && !ENDED_WITHOUT_FILE.has(status);
+        }),
+      );
+      askedBefore.set(libraryKey, requested);
       arrived = new Set();
       error = null;
       void load();

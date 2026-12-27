@@ -17296,6 +17296,13 @@ impl Database {
         Ok(new_id)
     }
 
+    /// Mark one line read: one of ours, come back from another device.
+    pub fn mark_channel_line_read(&self, id: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE channel_messages SET read = 1 WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Lines of a full room that senders not on its roster may keep.
     const CHANNEL_MESSAGES_FROM_STRANGERS: i64 = Self::CHANNEL_MESSAGES_PER_CHANNEL / 2;
 

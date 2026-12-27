@@ -25,6 +25,10 @@ const DM_SEND_PER_ROOM_MINUTE: usize = 20;
 /// How long a message of ours is tried before it is marked not delivered:
 /// a recipient online in that time gets it.
 const DM_GIVE_UP_SECS: i64 = 20 * 60;
+/// How long one that was still going when Ember closed is tried after the next
+/// start, and how old it may be for that.
+const DM_RESUME_SECS: i64 = 6 * 60;
+const DM_RESUME_WRITTEN_WITHIN: i64 = 24 * 60 * 60;
 /// How often the resend loop looks.
 const DM_RESEND_TICK: std::time::Duration = std::time::Duration::from_secs(30);
 /// Rooms looked through for one both members are in.
@@ -490,6 +494,7 @@ pub async fn retry_room_dm(
     hex::decode_to_slice(message_id.trim(), &mut id)
         .map_err(|_| coded("channels_dm_failed", "Could not send the message"))?;
     let message_id = hex::encode(id);
+    crate::commands::channels::require_ember(&state).await?;
     refuse_when_off(&state).await?;
     let db = state.db.clone();
     let ours = hex::encode(state.identity.ed25519_public_key);
@@ -598,6 +603,7 @@ pub(crate) fn clean_ignored_members(members: Vec<IgnoredMember>) -> Vec<IgnoredM
 /// enough as not delivered. Runs for the life of the app.
 pub fn spawn_resends(app: crate::host::AppHandle) {
     crate::host::async_runtime::spawn(async move {
+        let mut starting = true;
         loop {
             tokio::time::sleep(DM_RESEND_TICK).await;
             let Some(state) = app.try_state::<AppState>() else {
@@ -610,8 +616,13 @@ pub fn spawn_resends(app: crate::host::AppHandle) {
             let ours = hex::encode(state.identity.ed25519_public_key);
             let now = chrono::Utc::now().timestamp();
             let off = state.config.read().await.settings.room_dm_policy == crate::types::ROOM_DM_POLICY_OFF;
+            // Ahead of giving up on those whose time ran out meanwhile.
+            let resume = std::mem::take(&mut starting);
             let work = tokio::task::spawn_blocking(move || {
                 let _ = db.dm_prune_declined(now);
+                if resume {
+                    let _ = db.dm_resume_sending(now - DM_RESUME_WRITTEN_WITHIN, now, now + DM_RESUME_SECS);
+                }
                 // Turned off: nothing of ours goes out any more, and what was
                 // still going says so rather than waiting out its time.
                 if off {

@@ -4719,7 +4719,6 @@
   "error_channels_moderation_failed": "Não foi possível ler ou atualizar as configurações deste canal: {detail}",
   "error_channels_moderation_too_large": "Esta alteração não cabe em um único registro publicado. Encurte a mensagem de boas-vindas ou remova alguns banimentos ou moderadores.",
   "error_channels_ban_failed": "Não foi possível atualizar a lista de banidos: {detail}",
-  "error_channels_ban_stuck": "O banimento ou o desbanimento foi salvo neste dispositivo, mas o canal não foi notificado e não foi possível desfazê-lo. A alteração ainda pode estar em vigor aqui.",
   "error_channels_not_moderator": "Só o dono ou um moderador pode fazer isso",
   "error_channels_mod_self": "Você não pode se nomear moderador",
   "error_channels_mod_list_full": "A lista de moderadores está cheia (máx. {detail})",

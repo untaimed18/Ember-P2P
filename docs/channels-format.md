@@ -178,9 +178,12 @@ rather than a longer old one.
 | 27 | `ROOM_FRIEND_REQUEST_PLAIN_VERSION` | in use | Friend request addressed by a pairwise tag |
 | 28 | `XFER_SEEN_PLAIN_VERSION` | in use | "Your sealed offer arrived and I can read it"; still sent to every sealed offer's sender for the sake of 1.7.1 to 1.7.8 ones, and ignored on arrival from 1.8.0 |
 | 29 | `HANDOFF_READY_PROVEN_PLAIN_VERSION` | in use | Handoff-ready plus the successor key's signature; 201 bytes |
-| 30–63 | — | unassigned | The code says they "stay unassigned" |
+| 30 | `LIBRARY_REQUEST_PLAIN_VERSION` | in use (from 1.8.0) | [Room library](#room-libraries-30-31-and-kind-67) request, sealed to one member |
+| 31 | `LIBRARY_ANSWER_PLAIN_VERSION` | in use (from 1.8.0) | The answer to a 30 |
+| 32–63 | — | unassigned | The code says they "stay unassigned" |
 | 64–255 | `EXT_KIND_MIN` and up | extension | See below |
 | 66 | `EXT_KIND_PRIVATE_MESSAGE` | in use (from 1.7.5) | [Private message](#private-messages-kind-66), sealed to one member |
+| 67 | `EXT_KIND_ROOM_LIBRARY` | in use (from 1.8.0) | A member's [room library](#room-libraries-30-31-and-kind-67) opening or closing |
 
 The transfer frames (9, 10, 11, 13, 14, 21, 25, 26, 28) share a header,
 `version(1) || sender(32) || target(32) || xfer_id(16)` (`XFER_HEADER_LEN`, 81),
@@ -266,6 +269,34 @@ rest of its frame read as usual; the member is shown until their last beacon
 ages out, as before. A flag bit given a meaning later has to change `state` in
 the same way.
 
+### Room libraries (30, 31 and kind 67)
+
+From 1.8.0, in private rooms only. One member browses the files another keeps
+for that room and asks for one of them. Code: `ember/room_library.rs` for the
+frames, `network/room_library.rs` for who is answered.
+
+30 is a request and 31 its answer, both addressed to one member and never
+passed on: `version(1) || sender(32) || target(32) || request_id(16) ||
+nonce(24) || ciphertext`. The key comes from the pair's identities and the room
+(`LibraryKey::derive`), and the ciphertext is XChaCha20-Poly1305 with
+`"ember-room-library-v1\0" || version || channel_id || header` as associated
+data, the header being everything before the nonce. The plaintext is
+`type(1) || len(2) || fields`, padded to `REQUEST_PLAIN_LEN` (160) or
+`ANSWER_PLAIN_LEN` (992).
+
+- **Requests:** 1 a page of a folder or of a search, 2 a file.
+- **Answers:** 1 a page, 2 the library is closed, 3 no such folder, 4 the file
+  is being readied, 5 refused (1 gone, 2 busy, 3 could not be read).
+
+A file asked for is then offered as an ordinary transfer (26) whose `xfer_id`
+is the request's id. A member is answered at most 40 pages in 10 seconds and
+12 files a minute (`LIST_RATE`, `FETCH_RATE`); a page over the rate gets no
+answer.
+
+Kind 67 is an [extension frame](#extension-frames) to the whole room saying
+whether its author's library is open: `version(1) = 1 || open(1)`. It is not
+displayable.
+
 ## Extension frames
 
 Every plaintext whose first byte is `EXT_KIND_MIN` (64) or more is laid out as
@@ -292,7 +323,9 @@ them a meaning.
 (`EXT_KIND_CHAT_LINE`) and 65 (`EXT_KIND_CHAT_EDIT`), the second version of
 the chat line and of its revision, under [Chat v2](#chat-v2-kinds-64-and-65),
 and 66 (`EXT_KIND_PRIVATE_MESSAGE`), under
-[Private messages](#private-messages-kind-66). 67–255 are unassigned. A kind
+[Private messages](#private-messages-kind-66). From 1.8.0 it holds 67
+(`EXT_KIND_ROOM_LIBRARY`) too, under
+[Room libraries](#room-libraries-30-31-and-kind-67). 68–255 are unassigned. A kind
 is added to that list by the build that first
 gives it a meaning; `ext_kind_understood` is true for those kinds only, and a
 `channel_newer_frames` row of such a kind stops counting once a build knows it.
@@ -614,8 +647,8 @@ Body: `version(1) = 1 || tag(16) || nonce(24) || ciphertext`.
   bucket a receipt does.
 
 **Room mail (type 6, from 1.8.0).** A member who collects room mail says so
-with a type 6 frame beside its first receipt to each member in a session;
-the sender keeps that word for 30 days (`room_dm_mail_peers`). One of ours
+with a type 6 frame beside a receipt, at most once an hour to each member
+(up to 1.9.2, beside its first receipt in a session); the sender keeps that word for 30 days (`room_dm_mail_peers`). One of ours
 still unanswered two minutes after it went, to a member who said so, is left
 on the rendezvous server the way chat mail is (`network::room_dm_mail`): the
 same server calls and the same sealed `MailboxPayload`, in boxes of their own

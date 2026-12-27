@@ -4799,6 +4799,19 @@ async fn apply_local_mod_ban(
     target: [u8; 32],
     banned: bool,
 ) -> Result<(), String> {
+    // Everything the announcement needs comes first, its place in the queue
+    // included. Undoing a saved ban meant writing its opposite, which within the
+    // same second lost to it and left the ban on this device alone.
+    let cannot_announce = || coded("channels_ban_failed", "Could not announce the ban");
+    let join_secret = join_secret_for_channel(state, row).await.ok_or_else(cannot_announce)?;
+    let channel_id_bytes: [u8; 16] = hex::decode(&row.channel_id)
+        .ok()
+        .and_then(|id| id.try_into().ok())
+        .ok_or_else(cannot_announce)?;
+    let announcement = state
+        .network_tx
+        .try_reserve()
+        .map_err(|e| coded_ctx("network_busy", "Network busy", e))?;
     let ts = chrono::Utc::now().timestamp();
     let db = state.db.clone();
     let id = row.channel_id.clone();
@@ -4815,88 +4828,6 @@ async fn apply_local_mod_ban(
             "The ban list was not updated",
         ));
     }
-
-    async fn rollback(
-        state: &AppState,
-        row: &StoredChannel,
-        target: [u8; 32],
-        banned: bool,
-        ts: i64,
-    ) -> Result<(), String> {
-        let db = state.db.clone();
-        let id = row.channel_id.clone();
-        let target_hex = hex::encode(target);
-        let rollback_banned = !banned;
-        let rollback_ts = ts.saturating_add(1);
-        let outcome = tokio::task::spawn_blocking(move || {
-            db.apply_channel_ban_action(&id, &target_hex, rollback_banned, rollback_ts)
-        })
-        .await;
-        match outcome {
-            Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => {
-                tracing::error!(
-                    channel_id = %row.channel_id,
-                    member = %hex::encode(target),
-                    "ban was saved locally but rolling it back did not take"
-                );
-                Err(coded(
-                    "channels_ban_stuck",
-                    "The ban was saved but could not be announced, and rolling it back failed",
-                ))
-            }
-            Ok(Err(e)) => {
-                tracing::error!(
-                    channel_id = %row.channel_id,
-                    member = %hex::encode(target),
-                    error = %e,
-                    "ban was saved locally but rolling it back failed"
-                );
-                Err(coded_ctx(
-                    "channels_ban_stuck",
-                    "The ban was saved but could not be announced, and rolling it back failed",
-                    e,
-                ))
-            }
-            Err(e) => {
-                tracing::error!(
-                    channel_id = %row.channel_id,
-                    member = %hex::encode(target),
-                    error = %e,
-                    "ban was saved locally but rolling it back failed"
-                );
-                Err(coded_ctx(
-                    "channels_ban_stuck",
-                    "The ban was saved but could not be announced, and rolling it back failed",
-                    e,
-                ))
-            }
-        }
-    }
-
-    let Some(join_secret) = join_secret_for_channel(state, row).await else {
-        rollback(state, row, target, banned, ts).await?;
-        return Err(coded(
-            "channels_ban_failed",
-            "Could not announce the ban",
-        ));
-    };
-    let mut channel_id_bytes = [0u8; 16];
-    let Ok(id_bytes) = hex::decode(&row.channel_id) else {
-        rollback(state, row, target, banned, ts).await?;
-        return Err(coded(
-            "channels_ban_failed",
-            "Could not announce the ban",
-        ));
-    };
-    if id_bytes.len() != 16 {
-        rollback(state, row, target, banned, ts).await?;
-        return Err(coded(
-            "channels_ban_failed",
-            "Could not announce the ban",
-        ));
-    }
-    channel_id_bytes.copy_from_slice(&id_bytes);
     let mut msg_id = [0u8; 16];
     OsRng.fill_bytes(&mut msg_id);
     let plain = channel::encode_channel_mod_action(
@@ -4918,15 +4849,7 @@ async fn apply_local_mod_ban(
         channel::CHANNEL_MSG_TTL_DEFAULT,
         ts,
     );
-    if let Err(e) = state
-        .network_tx
-        .try_send(NetworkCommand::FanoutChannelGossip {
-            body: gossip.encode(),
-        })
-    {
-        rollback(state, row, target, banned, ts).await?;
-        return Err(coded_ctx("network_busy", "Network busy", e));
-    }
+    announcement.send(NetworkCommand::FanoutChannelGossip { body: gossip.encode() });
     // Kept for an owner who is away or missed it, and sent to them when they
     // are next heard (`resend_mod_actions_to_owner`).
     let db = state.db.clone();

@@ -57,21 +57,34 @@ pub(crate) fn set_collects_room_mail(collects: bool) {
     COLLECTS_ROOM_MAIL.store(collects, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether `peer` is yet to hear this session that we collect room mail,
-/// marking it told. Said once a session, with a receipt: a sender keeps what
-/// it heard for a while, and it costs a frame of ours in the room.
+/// How long before a sender is told again that we collect room mail. Nothing
+/// answers it, so one lost on the way was not made up for until the next start.
+const COLLECTS_AGAIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+type CollectsTold = HashMap<[u8; 32], std::time::Instant>;
+
+/// Whether `peer` is to hear now that we collect room mail, marking it told.
+/// Said with a receipt, at most once an hour: a sender keeps what it heard for
+/// a while, and it costs a frame of ours in the room.
 fn owe_collects(peer: &[u8; 32]) -> bool {
-    static TOLD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>> =
-        std::sync::OnceLock::new();
-    const MAX_TOLD: usize = 4096;
+    static TOLD: std::sync::OnceLock<std::sync::Mutex<CollectsTold>> = std::sync::OnceLock::new();
     if !COLLECTS_ROOM_MAIL.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
     let mut told = TOLD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    collects_due(&mut told, peer, std::time::Instant::now())
+}
+
+fn collects_due(told: &mut CollectsTold, peer: &[u8; 32], now: std::time::Instant) -> bool {
+    const MAX_TOLD: usize = 4096;
+    if told.get(peer).is_some_and(|at| now.saturating_duration_since(*at) < COLLECTS_AGAIN) {
+        return false;
+    }
     if told.len() >= MAX_TOLD {
         told.clear();
     }
-    told.insert(*peer)
+    told.insert(*peer, now);
+    true
 }
 
 /// Whether `payload` from a member we ignore is dropped unread. All but a
@@ -869,6 +882,17 @@ async fn seal_and_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sender_is_told_again_now_and_then_that_we_collect_room_mail() {
+        let mut told = CollectsTold::default();
+        let now = std::time::Instant::now();
+        assert!(collects_due(&mut told, &[1; 32], now));
+        assert!(!collects_due(&mut told, &[1; 32], now + COLLECTS_AGAIN / 2));
+        assert!(collects_due(&mut told, &[2; 32], now + COLLECTS_AGAIN / 2));
+        assert!(collects_due(&mut told, &[1; 32], now + COLLECTS_AGAIN));
+        assert!(!collects_due(&mut told, &[1; 32], now + COLLECTS_AGAIN));
+    }
 
     #[test]
     fn an_ignored_member_is_dropped_everywhere_or_in_the_rooms_named() {

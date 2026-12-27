@@ -4753,7 +4753,6 @@
   "error_channels_moderation_failed": "Die Einstellungen dieses Kanals konnten nicht gelesen oder aktualisiert werden: {detail}",
   "error_channels_moderation_too_large": "Diese Änderung passt nicht in einen veröffentlichten Datensatz. Kürzen Sie die Willkommensnachricht oder entfernen Sie Sperren oder Moderatoren.",
   "error_channels_ban_failed": "Sperrliste konnte nicht aktualisiert werden: {detail}",
-  "error_channels_ban_stuck": "Die Sperre oder Aufhebung wurde auf diesem Gerät gespeichert, aber der Kanal wurde nicht benachrichtigt und das Rückgängigmachen ist fehlgeschlagen. Die Änderung kann hier noch gelten.",
   "error_channels_not_moderator": "Nur der Eigentümer oder ein Moderator darf das",
   "error_channels_mod_self": "Sie können sich nicht selbst zum Moderator machen",
   "error_channels_mod_list_full": "Die Moderatorenliste ist voll (max. {detail})",

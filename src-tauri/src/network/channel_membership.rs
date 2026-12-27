@@ -4556,12 +4556,14 @@ pub(super) async fn apply_channel_presence_beacons(
             // timestamped, so a leave cannot delete a row a newer rejoin wrote.
             // Noted ahead of it: a walk being written off the loop checks for
             // the note after its own write.
-            channel_presence::marks()
-                .lock()
-                .note_departure(channel_id, &beacon.member, beacon.timestamp, now);
+            let reaches = {
+                let mut marks = channel_presence::marks().lock();
+                marks.note_departure(channel_id, &beacon.member, beacon.timestamp, now);
+                marks.leave_reaches(&channel_id, &beacon.member, beacon.timestamp, at)
+            };
             if status.is_some()
                 && db
-                    .remove_channel_member(&ch.channel_id, &member_hex, at)
+                    .remove_channel_member(&ch.channel_id, &member_hex, reaches)
                     .unwrap_or(false)
             {
                 roster_changed = true;
@@ -9326,10 +9328,12 @@ pub(super) fn ingest_channel_presence_records(
             }
             // Also of somebody not on the roster, as after a restart: their
             // earlier record alone, found by the next walk, would add them.
-            channel_presence::marks()
-                .lock()
-                .note_departure(channel_id, &member.publisher_key, member.signed_at, now);
-            match db.remove_channel_member(&channel_id_hex, &pk_hex, member.timestamp) {
+            let reaches = {
+                let mut marks = channel_presence::marks().lock();
+                marks.note_departure(channel_id, &member.publisher_key, member.signed_at, now);
+                marks.leave_reaches(&channel_id, &member.publisher_key, member.signed_at, member.timestamp)
+            };
+            match db.remove_channel_member(&channel_id_hex, &pk_hex, reaches) {
                 Ok(true) => {
                     channel_presence::marks()
                         .lock()

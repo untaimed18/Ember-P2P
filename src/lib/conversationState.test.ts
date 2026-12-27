@@ -1,5 +1,33 @@
 import { describe, expect, it } from 'vitest';
-import { EarlyRoomDeliveries, stepSlowModeAnnouncer, type SlowModeAnnouncer } from './conversationState';
+import {
+  EarlyRoomDeliveries,
+  keepEdit,
+  noteSlowModeWait,
+  slowModeWaitUntil,
+  stepSlowModeAnnouncer,
+  takeKeptEdit,
+  type SlowModeAnnouncer,
+} from './conversationState';
+
+describe('what a conversation keeps while another is open', () => {
+  it('hands an unfinished edit back once, to its own conversation', () => {
+    const edit = { id: 7, original: 'half', text: 'half a thou' };
+    keepEdit('room', edit);
+    expect(takeKeptEdit('other')).toBeNull();
+    expect(takeKeptEdit('room')).toEqual(edit);
+    expect(takeKeptEdit('room')).toBeNull();
+  });
+
+  it('goes on with what is left of a slow-mode wait', () => {
+    noteSlowModeWait('room', 40_000);
+    expect(slowModeWaitUntil('room', 30, 20_000)).toBe(40_000);
+    expect(slowModeWaitUntil('other', 30, 20_000)).toBe(0);
+    expect(slowModeWaitUntil('room', 5, 20_000), 'shortened since').toBe(25_000);
+    expect(slowModeWaitUntil('room', 30, 40_000), 'over').toBe(0);
+    noteSlowModeWait('room', 60_000);
+    expect(slowModeWaitUntil('room', 0, 50_000), 'turned off since').toBe(0);
+  });
+});
 
 describe('EarlyRoomDeliveries', () => {
   it('applies a report that beat the send to the row it names, once', () => {
@@ -60,7 +88,8 @@ describe('stepSlowModeAnnouncer', () => {
     ).toEqual(['started', 'clear', null, 'started']);
   });
 
-  it('clears on a switch even into a room already waiting, then follows it', () => {
-    expect(run([['room-b', true], ['room-b', true], ['room-b', false]])).toEqual(['clear', 'started', 'ready']);
+  it('clears on a switch into a room already waiting, and says when that wait is over', () => {
+    expect(run([['room-b', true], ['room-b', false]])).toEqual(['clear', 'ready']);
+    expect(run([['room-b', true], ['room-b', true], ['room-b', false]])).toEqual(['clear', null, 'ready']);
   });
 });

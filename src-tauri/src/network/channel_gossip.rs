@@ -723,14 +723,19 @@ pub(super) async fn overlay_forward_channel_gossip(
     missing: &[[u8; 32]],
     roster: &[[u8; 32]],
 ) -> bool {
-    let (hops, via_members) = overlay_channel_hops(state, missing, roster);
+    let (hops, via_members) = overlay_channel_hops(state, channel_id, missing, roster);
     overlay_send_channel_gossip(socket, state, channel_id, body, missing, &hops, via_members).await
 }
 
 /// Live-session hops an overlay relay for `missing` could go through, and
 /// whether they are room members rather than the non-member fallback.
+///
+/// Not one who has closed Ember: their session outlives them here by a while,
+/// and a frame handed to it counted as sent though nobody was there to pass it
+/// on.
 pub(super) fn overlay_channel_hops(
     state: &NetworkState,
+    channel_id: &[u8; 16],
     missing: &[[u8; 32]],
     roster: &[[u8; 32]],
 ) -> (Vec<ember::dht::EmberContact>, bool) {
@@ -738,7 +743,7 @@ pub(super) fn overlay_channel_hops(
     // random routing-table contacts drop the envelope. Prefer other members
     // we already have a live session with.
     let local = state.local_ed25519_pubkey;
-    let hops: Vec<ember::dht::EmberContact> = roster
+    let hops: Vec<ember::dht::EmberContact> = channel_presence::not_signed_off(channel_id, roster)
         .iter()
         .filter(|pk| **pk != local && !missing.iter().any(|m| m == *pk))
         .filter_map(|pk| {
@@ -1462,9 +1467,14 @@ pub(super) async fn handle_inbound_channel_gossip(
             debug!("Ember channel gossip: refused a moderator action on a protected member in {channel_id_hex}");
             return;
         }
-        let applied = db
-            .apply_channel_ban_action(&channel_id_hex, &target_hex, banned, gossip.timestamp)
-            .unwrap_or(false);
+        let applied = match db.apply_channel_ban_action(&channel_id_hex, &target_hex, banned, gossip.timestamp) {
+            Ok(applied) => applied,
+            Err(e) => {
+                debug!("Ember channel gossip: could not save a moderator action in {channel_id_hex}: {e}");
+                forget_unsaved_gossip(state, &dedup_key, &gossip.msg_id, &plain);
+                return;
+            }
+        };
         // Every moderator holds it for the owner, not only the one who acted,
         // who may be gone by the time the owner is back.
         if applied
@@ -1535,6 +1545,7 @@ pub(super) async fn handle_inbound_channel_gossip(
             from_id,
             opened,
             dedup_key,
+            &plain,
         )
         .await;
         return;
@@ -1588,6 +1599,7 @@ pub(super) async fn handle_inbound_channel_gossip(
                     opened,
                     variant,
                     dedup_key,
+                    &plain,
                 )
                 .await;
             }
@@ -1608,6 +1620,7 @@ pub(super) async fn handle_inbound_channel_gossip(
                     from_id,
                     opened,
                     dedup_key,
+                    &plain,
                 )
                 .await;
             }
@@ -1684,6 +1697,7 @@ pub(super) async fn handle_inbound_channel_gossip(
         opened,
         variant,
         dedup_key,
+        &plain,
     )
     .await;
 }
@@ -1834,6 +1848,7 @@ async fn handle_inbound_channel_chat(
     opened: ember::channel::OpenedUnder,
     variant: bool,
     dedup_key: [u8; 16],
+    plain: &[u8],
 ) {
     let channel_id_hex = channel_id_hex.to_string();
     let InboundChatLine {
@@ -1888,8 +1903,10 @@ async fn handle_inbound_channel_chat(
     // brings several minutes of one person's lines at once, and refusing the
     // fifth left it out for good, the frontier having moved past it.
     let asked_for = answers_our_catch_up_ask(state, gossip, &from_id);
+    let again = gossip_unsaved_before(state, &gossip.msg_id, plain);
     if fresh
         && !asked_for
+        && !again
         && !channel_chat_author_ok(
             state,
             gossip.channel_id,
@@ -1961,6 +1978,8 @@ async fn handle_inbound_channel_chat(
     let roster_room = ChatRosterRoom::of(ch);
     let (ttl, received_at) = (gossip.ttl, chrono::Utc::now().timestamp());
     let room_id = gossip.channel_id;
+    // Ours, sent from another device: not news to whoever wrote it.
+    let own = sender_pk == state.local_ed25519_pubkey;
     // The same derivation `insert_channel_message` stores, so the event and the
     // row agree on what this line answers.
     let reply_to = ember::channel::chat_reply_parent_hex(&cleaned, &msg_id_hex);
@@ -2013,7 +2032,7 @@ async fn handle_inbound_channel_chat(
                         &msg_id_hex,
                         now,
                         stored_sig,
-                        false,
+                        own,
                     )
                 }
                 KeptChatForm::V2(frame) => {
@@ -2026,7 +2045,12 @@ async fn handle_inbound_channel_chat(
                         &cleaned,
                         frame,
                     ) {
-                        Ok(ChannelV2LineOutcome::Created(row_id)) => Ok(row_id),
+                        Ok(ChannelV2LineOutcome::Created(row_id)) => {
+                            if own {
+                                let _ = db.mark_channel_line_read(row_id);
+                            }
+                            Ok(row_id)
+                        }
                         Ok(ChannelV2LineOutcome::Paired { id, text_changed }) => {
                             return ChatLineIngest::Paired {
                                 row_id: id,
@@ -2093,7 +2117,7 @@ async fn handle_inbound_channel_chat(
     {
         note_catch_up_progress(progress, matches!(ingest, ChatLineIngest::Stored { .. }));
     }
-    let relay = ingest.relays(variant);
+    let relay = ingest.relays(variant) && !again;
     match ingest {
         ChatLineIngest::Known => {}
         ChatLineIngest::Unpaired => {
@@ -2184,6 +2208,7 @@ async fn handle_inbound_channel_chat(
                     "channel_id": channel_id_hex,
                     "sender_pubkey": sender_hex,
                     "direction": "received",
+                    "own": own,
                     // The body. The stored copy keeps the signed trailer.
                     "message": ember::channel::chat_display_text(&cleaned),
                     // The author's signed send time (`now` above is
@@ -2207,6 +2232,7 @@ async fn handle_inbound_channel_chat(
         }
         ChatLineIngest::Failed(e) => {
             debug!("Ember channel gossip: persist failed for {channel_id_hex}: {e}");
+            forget_unsaved_gossip(state, &dedup_key, &gossip.msg_id, plain);
         }
     }
     if let Some(next) = gossip.decremented_ttl().filter(|_| fresh && relay) {
@@ -2770,6 +2796,40 @@ fn note_gossip_proven(msg_id: &[u8; 16], plain: &[u8]) {
         if let Some(old) = order.pop_front() {
             keys.remove(&old);
         }
+    }
+}
+
+/// What a frame that could not be saved is remembered under, apart from the
+/// ids it was let go under.
+fn unsaved_gossip_key(msg_id: &[u8; 16], plain: &[u8]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ember-channel-unsaved-gossip\0");
+    hasher.update(msg_id);
+    hasher.update(plain);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    key
+}
+
+/// Whether a copy of this frame came before and could not be saved. It was
+/// charged to its author and passed on then, and is neither again: every
+/// neighbour sends one, and a full disk would have spent the author's rate on
+/// each.
+fn gossip_unsaved_before(state: &NetworkState, msg_id: &[u8; 16], plain: &[u8]) -> bool {
+    state.channel_gossip_seen.contains_key(&unsaved_gossip_key(msg_id, plain))
+}
+
+/// Let a frame in again whose contents could not be saved: a full disk or a
+/// busy database passes, and left as seen, no copy of it was taken until
+/// Ember restarted.
+fn forget_unsaved_gossip(state: &mut NetworkState, dedup_key: &[u8; 16], msg_id: &[u8; 16], plain: &[u8]) {
+    let _ = remember_channel_gossip(state, unsaved_gossip_key(msg_id, plain));
+    forget_channel_gossip(state, dedup_key);
+    let key = proven_gossip_key(msg_id, plain);
+    let mut guard = proven_gossip().lock();
+    let (keys, order) = &mut *guard;
+    if keys.remove(&key) {
+        order.retain(|held| *held != key);
     }
 }
 
@@ -3624,7 +3684,7 @@ async fn send_channel_unicast_on(
     // a node that current builds make drop it, so here it would be charged to
     // the relay allowance and counted as a path for nothing.
     let roster = channel_member_pubkeys_cached(state, db, channel_id);
-    let (hops, via_members) = overlay_channel_hops(state, &[peer], &roster);
+    let (hops, via_members) = overlay_channel_hops(state, &channel_id, &[peer], &roster);
     if hops.is_empty() || !via_members {
         return ChannelUnicast::NoPath;
     }
@@ -3811,6 +3871,7 @@ pub(super) async fn handle_inbound_channel_edit(
     from_id: ember::dht::EmberNodeId,
     opened: ember::channel::OpenedUnder,
     dedup_key: [u8; 16],
+    plain: &[u8],
 ) {
     let form = if v2.is_some() {
         ember::channel::ChatForm::V2
@@ -3831,8 +3892,10 @@ pub(super) async fn handle_inbound_channel_edit(
         edit.original_timestamp.max(edit.edited_at),
     );
     let asked_for = answers_our_catch_up_ask(state, gossip, &from_id);
+    let again = gossip_unsaved_before(state, &gossip.msg_id, plain);
     if fresh
         && !asked_for
+        && !again
         && !channel_chat_author_ok(
             state,
             gossip.channel_id,
@@ -3848,6 +3911,7 @@ pub(super) async fn handle_inbound_channel_edit(
         return;
     }
     let sender_hex = hex::encode(edit.sender);
+    let own = edit.sender == state.local_ed25519_pubkey;
     if channel_member_banned(state, db, gossip.channel_id, &edit.sender) {
         // As for a chat line.
         note_catch_up_past_banned(state, catch_up);
@@ -3898,7 +3962,7 @@ pub(super) async fn handle_inbound_channel_edit(
     // author's budget on every hop), and one its author did not sign is
     // forged. Our own clock or our own delete refusing it is still no reason
     // to keep it from a neighbour.
-    let mut relay = true;
+    let mut relay = !again;
     let edit_sig = if v2.is_some() {
         String::new()
     } else {
@@ -3926,6 +3990,9 @@ pub(super) async fn handle_inbound_channel_edit(
                 now,
                 v2.as_ref(),
             );
+            if let (true, Ok(crate::storage::database::ChannelEditOutcome::Created(id))) = (own, &outcome) {
+                let _ = db.mark_channel_line_read(*id);
+            }
             let reply = matches!(outcome, Ok(crate::storage::database::ChannelEditOutcome::Created(_)))
                 .then(|| ember::channel::chat_reply_parent_hex(&cleaned, &target_hex))
                 .flatten()
@@ -3984,6 +4051,7 @@ pub(super) async fn handle_inbound_channel_edit(
                     "channel_id": channel_id_hex,
                     "sender_pubkey": sender_hex,
                     "direction": "received",
+                    "own": own,
                     "message": ember::channel::chat_display_text(&cleaned),
                     "timestamp": edit.original_timestamp,
                     "msg_id": target_hex,
@@ -4016,7 +4084,7 @@ pub(super) async fn handle_inbound_channel_edit(
             }
         }
         Ok(outcome) => {
-            relay = !matches!(
+            relay &= !matches!(
                 outcome,
                 crate::storage::database::ChannelEditOutcome::NotNewer
                     | crate::storage::database::ChannelEditOutcome::NotAuthor
@@ -4025,6 +4093,7 @@ pub(super) async fn handle_inbound_channel_edit(
         }
         Err(error) => {
             debug!("Ember channel edit in {channel_id_hex} failed: {error}");
+            forget_unsaved_gossip(state, &dedup_key, &gossip.msg_id, plain);
         }
     }
     if !relay {

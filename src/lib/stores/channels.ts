@@ -1567,12 +1567,14 @@ export async function initChannelsStore() {
         message?: string;
         sender_pubkey?: string;
         reply_to_me?: boolean;
+        /** Ours, sent from another device: stored as read. */
+        own?: boolean;
         /** The author's signed send time, Unix seconds. */
         timestamp?: number;
       }>('ember:channel-message', (event) => {
         const channelId = validChannelId(event.payload?.channel_id);
         if (!channelId) return;
-        if (event.payload.direction && event.payload.direction !== 'received') {
+        if (event.payload.own || (event.payload.direction && event.payload.direction !== 'received')) {
           return;
         }
         const sentAt = event.payload.timestamp;

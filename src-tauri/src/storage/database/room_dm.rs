@@ -310,7 +310,8 @@ impl Database {
     }
 
     /// A message of ours was left in `member`'s room-mail box: it is no longer
-    /// resent live, and waits for its receipt until `give_up_at`.
+    /// resent live, and waits for its receipt until `give_up_at`. Returns
+    /// whether it still waits: it may have been delivered while it was left.
     pub fn dm_note_mailed(
         &self,
         member: &str,
@@ -319,7 +320,7 @@ impl Database {
         item_id: &str,
         now: i64,
         give_up_at: i64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let member = member.to_ascii_lowercase();
         let conn = self.conn.lock();
         Self::ensure_room_dm_locked(&conn)?;
@@ -329,13 +330,13 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![member, message_id, mailbox, item_id, now],
         )?;
-        tx.execute(
+        let waiting = tx.execute(
             "UPDATE room_dm_messages SET next_attempt_at = ?4, give_up_at = MAX(give_up_at, ?3)
              WHERE member_pubkey = ?1 AND direction = 'out' AND message_id = ?2 AND status = 'sending'",
             params![member, message_id, give_up_at, now + DM_MAILED_RESEND_SECS],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(waiting > 0)
     }
 
     /// Copies left in the mailbox whose message no longer waits for one: it
@@ -981,6 +982,21 @@ impl Database {
         Ok(())
     }
 
+    /// Give ours that were still being sent when Ember closed until
+    /// `give_up_at`, and an attempt at once: their time ran out with nobody
+    /// trying. Only those written after `since`, so that nothing said days ago
+    /// goes out unasked.
+    pub fn dm_resume_sending(&self, since: i64, now: i64, give_up_at: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_room_dm_locked(&conn)?;
+        conn.execute(
+            "UPDATE room_dm_messages SET give_up_at = ?3, next_attempt_at = MIN(next_attempt_at, ?2)
+             WHERE direction = 'out' AND status = 'sending' AND ts > ?1 AND give_up_at < ?3",
+            params![since, now, give_up_at],
+        )?;
+        Ok(())
+    }
+
     /// Ours that went unanswered for as long as they are tried, now marked
     /// failed: `(member, message_id)`.
     pub fn dm_fail_unanswered(&self, now: i64) -> anyhow::Result<Vec<(String, String)>> {
@@ -1204,6 +1220,9 @@ impl Database {
         )?;
         if removed > 0 {
             tx.execute("DELETE FROM room_dm_messages WHERE member_pubkey = ?1", params![member])?;
+            // Nor that they were ever here: once no longer ignored, the same
+            // message sent again was answered as delivered and never shown.
+            tx.execute("DELETE FROM room_dm_seen WHERE member_pubkey = ?1", params![member])?;
         }
         // Whether or not there was one: nothing is to tell them it was seen.
         tx.execute("DELETE FROM room_dm_receipts_owed WHERE member_pubkey = ?1", params![member])?;
@@ -1261,6 +1280,24 @@ mod tests {
         assert_eq!(next, DmIncoming::Stored { request: false, new_thread: false });
         let texts: Vec<String> = db.dm_messages(ANN, 10, None, None).unwrap().into_iter().map(|m| m.text).collect();
         assert_eq!(texts, vec!["hi there", "thanks"]);
+        drop_db(db, path);
+    }
+
+    /// Closed for an hour with a message still going: it gets a few minutes and
+    /// an attempt at once, and one from days ago does not.
+    #[test]
+    fn a_message_ember_closed_on_is_tried_again_after_a_start() {
+        let (db, path) = db("resume");
+        let now = 1_000_000;
+        db.dm_record_outgoing(ANN, "Ann", ROOM, "old", "last week", now - 200_000, now - 199_900, now - 198_800).unwrap();
+        db.dm_record_outgoing(ANN, "Ann", ROOM, "o1", "on my way", now - 3_600, now - 3_480, now - 2_400).unwrap();
+        db.dm_record_outgoing(ANN, "Ann", ROOM, "new", "just now", now - 60, now + 90, now + 1_140).unwrap();
+        db.dm_resume_sending(now - 86_400, now, now + 300).unwrap();
+        assert_eq!(db.dm_fail_unanswered(now).unwrap(), [(ANN.to_string(), "old".to_string())]);
+        let due: Vec<String> = db.dm_due_resends(now).unwrap().into_iter().map(|d| d.message_id).collect();
+        assert_eq!(due, ["o1"]);
+        assert_eq!(db.dm_fail_unanswered(now + 300).unwrap().len(), 1, "and given up on after that");
+        assert_eq!(db.dm_fail_unanswered(now + 1_140).unwrap().len(), 1, "one with longer to go keeps it");
         drop_db(db, path);
     }
 
@@ -1464,7 +1501,7 @@ mod tests {
         assert_eq!(due.iter().map(|d| d.message_id.as_str()).collect::<Vec<_>>(), vec!["o1"]);
         assert!(db.dm_mail_due(220, 120, 100).unwrap().is_empty(), "a word heard too long ago");
 
-        db.dm_note_mailed(ANN, "o1", "aa", "bb", 220, 220 + 7 * 86_400).unwrap();
+        assert!(db.dm_note_mailed(ANN, "o1", "aa", "bb", 220, 220 + 7 * 86_400).unwrap());
         assert!(db.dm_mail_due(300, 120, 1_000).unwrap().is_empty(), "left once");
         assert!(
             db.dm_due_resends(220 + DM_MAILED_RESEND_SECS - 1).unwrap().iter().all(|r| r.message_id != "o1"),
@@ -1483,6 +1520,10 @@ mod tests {
         assert!(db.dm_mail_stale().unwrap().is_empty());
 
         assert!(db.dm_mark_delivered(ANN, "o1").unwrap());
+        assert!(
+            !db.dm_note_mailed(ANN, "o1", "aa", "bb", 220, 220 + 7 * 86_400).unwrap(),
+            "delivered while it was being left"
+        );
         let stale = db.dm_mail_stale().unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!((stale[0].2.as_str(), stale[0].3.as_str(), stale[0].4), ("aa", "bb", 220));
@@ -1718,6 +1759,13 @@ mod tests {
             db.dm_record_incoming(ANN, "Ann", ROOM, "m3", "hi", 8, ROOM_DM_POLICY_ASK, 8).unwrap(),
             DmIncoming::Stored { request: true, new_thread: true },
             "no longer ignored, they ask again rather than draw a decline"
+        );
+        assert!(
+            matches!(
+                db.dm_record_incoming(ANN, "Ann", ROOM, "m1", "psst", 9, ROOM_DM_POLICY_ASK, 9).unwrap(),
+                DmIncoming::Stored { .. }
+            ),
+            "one from before, sent again, is shown"
         );
 
         let bob = "bb22";

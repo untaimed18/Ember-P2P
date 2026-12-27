@@ -99,7 +99,7 @@ pub(super) async fn send_xfer_frame(
         }
     }
     let roster = channel_member_pubkeys_cached(state, db, channel_id);
-    let (hops, via_members) = overlay_channel_hops(state, &[peer], &roster);
+    let (hops, via_members) = overlay_channel_hops(state, &channel_id, &[peer], &roster);
     overlay_send_channel_gossip(socket, state, &channel_id, &body, &[peer], &hops, via_members).await
 }
 

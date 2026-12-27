@@ -4719,7 +4719,6 @@
   "error_channels_moderation_failed": "無法讀取或更新此頻道的設定：{detail}",
   "error_channels_moderation_too_large": "此變更無法放入單筆發布記錄。請縮短歡迎訊息，或移除部分封鎖或管理員。",
   "error_channels_ban_failed": "無法更新封鎖名單：{detail}",
-  "error_channels_ban_stuck": "封鎖或解除封鎖已儲存在本裝置上，但未能通知頻道，且無法復原。此變更可能仍在本機生效。",
   "error_channels_not_moderator": "只有頻道擁有者或管理員可以這麼做",
   "error_channels_mod_self": "不能將自己設為管理員",
   "error_channels_mod_list_full": "管理員名單已滿（最多 {detail} 人）",

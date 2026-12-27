@@ -4719,7 +4719,6 @@
   "error_channels_moderation_failed": "Impossibile leggere o aggiornare le impostazioni di questo canale: {detail}",
   "error_channels_moderation_too_large": "Questa modifica non entra in un solo record pubblicato. Accorcia il messaggio di benvenuto o rimuovi alcuni bandi o moderatori.",
   "error_channels_ban_failed": "Impossibile aggiornare l'elenco dei bandi: {detail}",
-  "error_channels_ban_stuck": "Il blocco o lo sblocco è stato salvato su questo dispositivo, ma il canale non è stato avvisato e non è stato possibile annullarlo. La modifica potrebbe essere ancora in vigore qui.",
   "error_channels_not_moderator": "Solo il proprietario o un moderatore può farlo",
   "error_channels_mod_self": "Non puoi nominarti moderatore",
   "error_channels_mod_list_full": "L'elenco dei moderatori è pieno (max {detail})",

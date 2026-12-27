@@ -4719,7 +4719,6 @@
   "error_channels_moderation_failed": "无法读取或更新此频道的设置：{detail}",
   "error_channels_moderation_too_large": "此更改无法放入单条发布记录。请缩短欢迎消息，或移除部分封禁或管理员。",
   "error_channels_ban_failed": "无法更新封禁名单：{detail}",
-  "error_channels_ban_stuck": "封禁或解封已保存在本设备上，但未能通知频道，且无法撤销。此更改可能仍在本地生效。",
   "error_channels_not_moderator": "只有频道所有者或管理员可以这样做",
   "error_channels_mod_self": "不能将自己设为管理员",
   "error_channels_mod_list_full": "管理员名单已满（最多 {detail} 人）",

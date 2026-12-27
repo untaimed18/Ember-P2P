@@ -24,7 +24,7 @@ use crate::storage::database::{DmIncoming, DM_STATE_REQUEST};
 /// its first resend, by when a recipient online has had it.
 const MAIL_AFTER_SECS: i64 = 2 * 60;
 /// How long a member's word that it collects is taken for. It is said again
-/// with the first receipt of every session.
+/// with a receipt, at most once an hour.
 const COLLECTS_FOR_SECS: i64 = 30 * 86_400;
 /// Days of boxes collected from, and how long a message left there waits for
 /// its receipt: as long as the server keeps an entry.
@@ -448,8 +448,13 @@ async fn deposit(db: &Arc<Database>, app_handle: &crate::host::AppHandle, base_u
         .await;
         // Not recorded, so the next round would leave it again: take this
         // copy back. One that stays is only shown once there.
-        if !matches!(noted, Ok(Ok(()))) {
+        let Ok(Ok(waiting)) = noted else {
             let _ = rendezvous::chat_mailbox_delete(base_url, &mailbox, &[item]).await;
+            continue;
+        };
+        // Delivered live meanwhile: it is not waiting in a mailbox, and the
+        // copy there is taken back on the next round.
+        if !waiting {
             continue;
         }
         let _ = app_handle.emit(

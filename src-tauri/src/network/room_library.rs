@@ -232,6 +232,8 @@ pub(super) struct LibraryState {
     over_rate: HashMap<([u8; 16], [u8; 32]), usize>,
     /// Offers of ours whose asker has not said they arrived.
     offers: HashMap<[u8; 16], OfferRepeat>,
+    /// Files of ours on their way in, by transfer id: whose, and which.
+    arriving: HashMap<[u8; 16], ([u8; 16], [u8; 32], EntryId)>,
     /// Fetches being readied, by transfer id, with the member each is for.
     preparing: HashMap<[u8; 16], ([u8; 16], [u8; 32])>,
     /// Transfers we are sending out of a library: the room, and the library
@@ -257,6 +259,7 @@ impl LibraryState {
             ask_rates: HashMap::new(),
             over_rate: HashMap::new(),
             offers: HashMap::new(),
+            arriving: HashMap::new(),
             preparing: HashMap::new(),
             serving: HashMap::new(),
             upkeep_at: None,
@@ -318,6 +321,14 @@ impl LibraryState {
             .filter(|(_, (room, folders))| *room == channel_id && !library.serves_from(folders))
             .map(|(xfer_id, _)| *xfer_id)
             .collect()
+    }
+
+    /// The transfer `request`'s file is already coming in on, if any. Those no
+    /// longer `running` are forgotten.
+    fn arriving(&mut self, request: &PullRequest, running: impl Fn(&[u8; 16]) -> bool) -> Option<[u8; 16]> {
+        self.arriving.retain(|id, _| running(id));
+        let wanted = (request.channel_id, request.peer, request.file);
+        self.arriving.iter().find(|(_, file)| **file == wanted).map(|(id, _)| *id)
     }
 
     /// Queue a fetch: the transfer id it will arrive under, and whether it is
@@ -1048,6 +1059,12 @@ pub(super) fn queue_pull(
     app_handle: &crate::host::AppHandle,
     request: PullRequest,
 ) -> Result<[u8; 16], String> {
+    // Already on its way in: a second copy of it is not what was meant.
+    let (pending, receiving, finishing) = (&state.xfer_pending, &state.xfer_recv, &state.xfer_finishing);
+    let running = |id: &[u8; 16]| pending.contains_key(id) || receiving.contains_key(id) || finishing.contains_key(id);
+    if let Some(xfer_id) = state.room_library.arriving(&request, running) {
+        return Ok(xfer_id);
+    }
     let xfer_id = ember::channel::mint_xfer_id(chrono::Utc::now().timestamp());
     let (xfer_id, new) = state.room_library.queue(request, xfer_id, Instant::now())?;
     if new {
@@ -1182,6 +1199,7 @@ pub(super) async fn accept_pulled_offer(
         received_at: Instant::now(),
     };
     state.xfer_pending.insert(xfer_id, pending(name.clone()));
+    state.room_library.arriving.insert(xfer_id, (channel_id, offer.sender, pull.file));
     let (tx, rx) = oneshot::channel();
     begin_xfer_accept(state, db, app_handle, xfer_id, pending(name), pull.download_folder, tx);
     let work = state.room_library.work_tx.clone();

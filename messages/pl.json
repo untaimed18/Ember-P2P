@@ -4753,7 +4753,6 @@
   "error_channels_moderation_failed": "Nie udało się odczytać ani zaktualizować ustawień tego kanału: {detail}",
   "error_channels_moderation_too_large": "Ta zmiana nie mieści się w jednym opublikowanym rekordzie. Skróć wiadomość powitalną albo usuń część banów lub moderatorów.",
   "error_channels_ban_failed": "Nie udało się zaktualizować listy banów: {detail}",
-  "error_channels_ban_stuck": "Ban lub jego zdjęcie zapisano na tym urządzeniu, ale kanał nie został powiadomiony, a wycofanie zmiany się nie powiodło. Zmiana może nadal obowiązywać na tym urządzeniu.",
   "error_channels_not_moderator": "Tylko właściciel lub moderator może to zrobić",
   "error_channels_mod_self": "Nie możesz mianować siebie moderatorem",
   "error_channels_mod_list_full": "Lista moderatorów jest pełna (maks. {detail})",
