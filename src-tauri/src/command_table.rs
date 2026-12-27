@@ -274,6 +274,7 @@ ember_macros::command_table! {
     commands::channels::set_channel_draft,
     commands::channels::gather_channels,
     commands::channels::cached_channels,
+    commands::channels::refresh_channel_sizes,
     commands::channels::update_channel_moderation,
     commands::channels::rename_channel,
     commands::channels::ban_channel_member,

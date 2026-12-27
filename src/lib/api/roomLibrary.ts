@@ -20,6 +20,8 @@ export interface RoomLibraryStats {
   truncated: boolean;
   /** Library folders that could not be read. */
   unreadable: string[];
+  /** Folders left out because Ember saves downloads in them. */
+  downloads: string[];
 }
 
 export interface RoomLibraryInfo {

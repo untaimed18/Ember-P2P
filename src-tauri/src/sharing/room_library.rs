@@ -5,7 +5,10 @@
 //! Kept apart from sharing in both directions. A folder in a room library is
 //! never shared on eD2K, KAD or Ember: no walk of a shared folder enters one
 //! ([`holds`], read by `sharing::indexer`), and one cannot be added inside,
-//! around or as a shared folder or a download folder ([`check_new_folder`]).
+//! around or as a shared folder or a download folder ([`check_new_folder`]),
+//! nor a download folder be moved to one ([`overlaps_download_folder`]). Where
+//! that came about before it was refused, a listing leaves out the folders
+//! Ember saves downloads in ([`set_download_roots`]).
 //! Its files go in no index, known.met, keyword or source record, and are
 //! served to nobody but a member of the room, through a room transfer.
 //!
@@ -149,6 +152,87 @@ pub fn holds(path: &Path) -> bool {
         .any(|folder| crate::security::path_within_dir(&path, folder))
 }
 
+/// Whether the download folder `folder` would be, hold or sit inside a folder
+/// in any room's library. Blocking: it resolves the folder.
+pub fn overlaps_download_folder(folder: &Path) -> bool {
+    let libraries = all_folders();
+    if libraries.is_empty() {
+        return false;
+    }
+    let canonical = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    libraries.iter().any(|library| {
+        let library = Path::new(library);
+        crate::commands::settings::shared_paths_overlap(&canonical, library)
+            || crate::commands::settings::shared_paths_overlap(folder, library)
+    })
+}
+
+fn download_roots() -> &'static RwLock<Vec<String>> {
+    static ROOTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
+/// Take the download folders now in force, whose `Temp`, `Downloads` and
+/// `Feeds` no listing enters.
+pub fn set_download_roots(roots: &[String]) {
+    let roots: Vec<String> = roots.iter().filter(|root| !root.trim().is_empty()).cloned().collect();
+    {
+        let mut held = download_roots().write();
+        if *held == roots {
+            return;
+        }
+        *held = roots;
+    }
+    catalogs().lock().clear();
+}
+
+/// How long a download folder that could not be resolved is left before it is
+/// tried again.
+const UNRESOLVED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// What the download folder `root` resolves to. Remembered, and a share taken as
+/// spelled: every listing asks, one at a time, and one that is offline can take
+/// longer to say so than the member browsing waits. Blocking.
+fn resolved_root(root: &str) -> Option<PathBuf> {
+    static RESOLVED: OnceLock<Mutex<HashMap<String, (Option<PathBuf>, Instant)>>> = OnceLock::new();
+    if crate::security::is_network_path(root) {
+        return None;
+    }
+    let held = RESOLVED.get_or_init(Default::default);
+    if let Some((resolved, at)) = held.lock().get(root) {
+        if resolved.is_some() || at.elapsed() < UNRESOLVED_FOR {
+            return resolved.clone();
+        }
+    }
+    let resolved = Path::new(root).canonicalize().ok();
+    held.lock().insert(root.to_string(), (resolved.clone(), Instant::now()));
+    resolved
+}
+
+/// The folders Ember saves downloads in, in each of `roots`, as spelled and as
+/// resolved. Blocking.
+fn receiving_dirs(roots: &[String]) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for root in roots {
+        let spelled = PathBuf::from(root);
+        let resolved = resolved_root(root);
+        for base in std::iter::once(spelled).chain(resolved) {
+            // The last two are passed over by name wherever a walk meets them;
+            // named here for a library folder that is one of them.
+            for name in [
+                "Temp",
+                "Downloads",
+                crate::sharing::feed_downloads::FEEDS_DIR,
+                crate::network::chat_attach::CHAT_FILES_DIR,
+                crate::network::ember::xfer::CHANNEL_FILES_DIR,
+            ] {
+                dirs.push(base.join(name).to_string_lossy().into_owned());
+            }
+        }
+    }
+    dirs
+}
+
 /// Why a folder cannot go in a room's library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderRefusal {
@@ -255,6 +339,8 @@ pub struct CatalogStats {
     pub truncated: bool,
     /// Library folders that could not be read.
     pub unreadable: Vec<String>,
+    /// Folders left out for being where Ember saves downloads.
+    pub downloads: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,8 +443,14 @@ fn sort_children(children: &mut [EntryId], folders: &HashMap<EntryId, CatalogFol
 }
 
 impl Catalog {
-    /// Walk `folders` for the room `channel_id`. Blocking.
+    /// Walk `folders` for the room `channel_id`, passing over where Ember saves
+    /// downloads. Blocking.
     pub fn build(channel_id: &str, folders: &[String]) -> Self {
+        let roots = download_roots().read().clone();
+        Self::build_without(channel_id, folders, &receiving_dirs(&roots))
+    }
+
+    fn build_without(channel_id: &str, folders: &[String], left_out: &[String]) -> Self {
         let mut catalog = Catalog {
             built_at: Instant::now(),
             walked: folders.to_vec(),
@@ -402,7 +494,7 @@ impl Catalog {
         }
         let single = roots.len() == 1;
         for (id, root) in &roots {
-            if !catalog.walk(channel_id, *id, root, single) {
+            if !catalog.walk(channel_id, *id, root, single, left_out) {
                 catalog.stats.unreadable.push(root.to_string_lossy().into_owned());
             }
         }
@@ -422,7 +514,15 @@ impl Catalog {
 
     /// Walk one library folder into the catalog. `false` when the folder
     /// itself could not be listed.
-    fn walk(&mut self, channel_id: &str, root_id: EntryId, root: &Path, single: bool) -> bool {
+    fn walk(&mut self, channel_id: &str, root_id: EntryId, root: &Path, single: bool, left_out: &[String]) -> bool {
+        let saves_here = |path: &Path| {
+            let path = path.to_string_lossy();
+            left_out.iter().any(|dir| crate::security::path_within_dir(&path, dir))
+        };
+        if saves_here(root) {
+            self.stats.downloads.push(root.to_string_lossy().into_owned());
+            return true;
+        }
         let mut stack: Vec<(EntryId, PathBuf, usize)> = vec![(root_id, root.to_path_buf(), 0)];
         let mut listed_root = false;
         while let Some((folder_id, dir, depth)) = stack.pop() {
@@ -461,6 +561,10 @@ impl Catalog {
                         || crate::sharing::is_index_skip_dir_name(&raw_name)
                         || crate::sharing::is_private_receive_dir_name(&raw_name)
                     {
+                        continue;
+                    }
+                    if saves_here(&path) {
+                        self.stats.downloads.push(path.to_string_lossy().into_owned());
                         continue;
                     }
                     let name = wire_name(&raw_name);
@@ -669,7 +773,10 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("ember-room-library-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            // As library folders are stored: the temp directory can be spelled
+            // with short names, which match nothing resolved.
+            let resolved = dir.canonicalize().unwrap();
+            Self(PathBuf::from(crate::commands::share_browser::display_fs_path(&resolved)))
         }
 
         fn path(&self) -> &Path {
@@ -872,6 +979,65 @@ mod tests {
         assert_eq!(check(&free, &apart), Err(FolderRefusal::TooMany));
         let apart = KeptApart { shared: &none, room: &none };
         assert_eq!(check_new_folder_with(&free, &apart, |_| true), Err(FolderRefusal::System));
+    }
+
+    /// A download folder in or around a library, from before that was
+    /// refused: what the user keeps there is still listed, and nothing Ember
+    /// saves is, however the download folder is spelled.
+    #[test]
+    fn a_listing_leaves_out_where_ember_saves_downloads() {
+        let dir = Scratch::new();
+        let shelf = dir.path().join("Shelf");
+        write(&shelf.join("mine.txt"), 1);
+        write(&shelf.join("Temp").join("part.txt"), 1);
+        write(&shelf.join("Downloads").join("Movies").join("new.mkv"), 1);
+        write(&shelf.join("Feeds").join("A feed").join("post.txt"), 1);
+        write(&shelf.join("Kept").join("Downloads").join("old.txt"), 1);
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let everything = |catalog: &Catalog| {
+            let mut names: Vec<String> = catalog.files.values().map(|file| file.name.clone()).collect();
+            names.sort();
+            names
+        };
+        let resolved = shelf.canonicalize().unwrap();
+        for root in [&shelf, &resolved] {
+            let left_out = receiving_dirs(&[text(root)]);
+            let catalog = Catalog::build_without(ROOM, &[text(&shelf)], &left_out);
+            assert_eq!(everything(&catalog), vec!["mine.txt", "old.txt"]);
+            // `Temp` is passed over by name wherever it is, so is not told of.
+            assert_eq!(catalog.stats.downloads.len(), 2);
+            assert!(catalog.stats.unreadable.is_empty());
+
+            // The library folder is itself where they are saved, or in it.
+            for folder in [shelf.join("Downloads"), shelf.join("Downloads").join("Movies")] {
+                let catalog = Catalog::build_without(ROOM, &[text(&folder)], &left_out);
+                assert!(catalog.files.is_empty());
+                assert_eq!(catalog.stats.downloads, vec![text(&folder)]);
+            }
+        }
+        let elsewhere = receiving_dirs(&[text(&dir.path().join("Elsewhere"))]);
+        assert_eq!(
+            everything(&Catalog::build_without(ROOM, &[text(&shelf)], &elsewhere)),
+            vec!["mine.txt", "new.mkv", "old.txt", "post.txt"],
+            "all but `Temp` when they are saved somewhere else"
+        );
+    }
+
+    #[test]
+    fn a_download_folder_stays_out_of_every_library() {
+        let dir = Scratch::new();
+        let shelf = dir.path().join("Shelf");
+        std::fs::create_dir_all(shelf.join("Inner")).unwrap();
+        let channel = "1123456789abcdef0123456789abcdef";
+        let folder = crate::commands::share_browser::display_fs_path(&shelf.canonicalize().unwrap());
+        set(channel, RoomLibrary { open: false, folders: vec![folder] });
+        assert!(overlaps_download_folder(&shelf));
+        assert!(overlaps_download_folder(&shelf.join("Inner")));
+        assert!(overlaps_download_folder(&shelf.join("Not made yet")));
+        assert!(overlaps_download_folder(dir.path()), "around it");
+        assert!(!overlaps_download_folder(&dir.path().join("Shelf 2")));
+        set(channel, RoomLibrary::default());
+        assert!(!overlaps_download_folder(&shelf));
     }
 
     #[test]

@@ -1081,10 +1081,14 @@ pub(super) async fn handle_inbound_channel_gossip(
             // catch-up reply re-serves v2 lines exactly so, and still carries
             // its neighbor forward: without that, a page of lines first heard
             // live would be asked for again and again.
-            if let Some(progress) =
+            if let Some((progress, banned)) =
                 held_v2_reserve_progress(state, db, &gossip, &channel_id_hex, &plain, &from_id)
             {
-                note_catch_up_progress(db, progress).await;
+                if banned {
+                    note_catch_up_past_banned(state, db, Some(progress)).await;
+                } else {
+                    note_catch_up_progress(db, progress).await;
+                }
             }
             return;
         }
@@ -1426,6 +1430,18 @@ pub(super) async fn handle_inbound_channel_gossip(
         let applied = db
             .apply_channel_ban_action(&channel_id_hex, &target_hex, banned, gossip.timestamp)
             .unwrap_or(false);
+        // Every moderator holds it for the owner, not only the one who acted,
+        // who may be gone by the time the owner is back.
+        if applied
+            && !ch.is_owner
+            && channel_roster_snapshot(state, db, gossip.channel_id).is_moderator(&state.local_ed25519_pubkey)
+        {
+            if let Err(e) =
+                db.keep_channel_mod_action(&channel_id_hex, &target_hex, banned, &gossip.msg_id, gossip.timestamp, &plain)
+            {
+                debug!("Ember channel gossip: could not keep a moderator action for the owner: {e}");
+            }
+        }
         if banned {
             // A moderator cannot rotate the room key — the epoch record is
             // signed by the room identity, and only the owner holds its seed —
@@ -1831,8 +1847,12 @@ async fn handle_inbound_channel_chat(
         chrono::Utc::now().timestamp(),
     );
     // Ahead of any DB work, and ahead of the relay below: a member flooding a
-    // room must not be forwarded on by us, or the mesh amplifies it.
+    // room must not be forwarded on by us, or the mesh amplifies it. Lines a
+    // neighbor sends because we asked are not their author flooding: a reply
+    // brings several minutes of one person's lines at once, and refusing the
+    // fifth left it out for good, the frontier having moved past it.
     if fresh
+        && !answers_our_catch_up_ask(state, gossip, &from_id)
         && !channel_chat_author_ok(
             state,
             gossip.channel_id,
@@ -1850,6 +1870,9 @@ async fn handle_inbound_channel_chat(
         return;
     }
     if channel_member_banned(state, db, gossip.channel_id, &sender_pk) {
+        // Not kept, but passed: a page of nothing but these would otherwise
+        // be asked for again every round, and all that followed never reached.
+        note_catch_up_past_banned(state, db, catch_up).await;
         return;
     }
     // A member already on the roster who is still on the previous epoch keeps
@@ -2129,6 +2152,220 @@ async fn handle_inbound_channel_chat(
     }
     if let Some(next) = gossip.decremented_ttl().filter(|_| fresh && relay) {
         fanout_channel_gossip_body(socket, state, db, next.encode(), Some(from_id)).await;
+    }
+}
+
+/// The first wait before a moderator action is sent to the owner again; each
+/// further one doubles it, up to [`MOD_RESEND_MAX_WAIT`].
+const MOD_RESEND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const MOD_RESEND_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// One moderator's actions sent to the owner in one go. Recent ones are charged
+/// to that moderator there, [`ember::channel::CHANNEL_GOSSIP_PER_AUTHOR_PER_SEC`]
+/// of them, and the rest refused.
+const MOD_RESEND_PER_AUTHOR: usize = ember::channel::CHANNEL_GOSSIP_PER_AUTHOR_PER_SEC - 1;
+/// Between two goes, long enough that they do not share a second there.
+const MOD_RESEND_NEXT: std::time::Duration = std::time::Duration::from_millis(1_200);
+/// Before trying again an owner no path reached, and how long to go on: they
+/// were just heard, and the way to them may take a moment to form.
+const MOD_RESEND_NO_PATH: std::time::Duration = std::time::Duration::from_secs(5);
+const MOD_RESEND_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When each kept moderator action last went to the owner, and how often, and
+/// the rooms whose owner still has some coming.
+#[derive(Default)]
+struct ModResends {
+    sent: HashMap<([u8; 16], [u8; 16]), (u32, std::time::Instant)>,
+    unfinished: HashMap<[u8; 16], UnfinishedModResend>,
+}
+
+#[derive(Clone, Copy)]
+struct UnfinishedModResend {
+    owner: [u8; 32],
+    next: std::time::Instant,
+    until: std::time::Instant,
+}
+
+/// How one go at sending a room's kept actions ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModResendGo {
+    Done,
+    /// More are due than one go may send.
+    More,
+    /// No path to the owner, or nothing left of this second's allowance.
+    Unreached,
+}
+
+impl ModResends {
+    /// Those of `owed` to send in this go, and whether more are due after it.
+    fn this_go(
+        &self,
+        channel_id: [u8; 16],
+        owed: Vec<crate::storage::database::KeptModAction>,
+        now: std::time::Instant,
+    ) -> (Vec<crate::storage::database::KeptModAction>, bool) {
+        let mut by_author: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut more = false;
+        let go = owed
+            .into_iter()
+            .filter(|action| self.due(channel_id, action.msg_id, now))
+            .filter(|action| {
+                // The moderator's key, which their frame starts with.
+                let author = action.plain.get(1..33).unwrap_or_default().to_vec();
+                let count = by_author.entry(author).or_insert(0);
+                *count += 1;
+                let may = *count <= MOD_RESEND_PER_AUTHOR;
+                more |= !may;
+                may
+            })
+            .collect();
+        (go, more)
+    }
+
+    /// Note how a go ended: a room with more to send comes round again.
+    fn ended(&mut self, channel_id: [u8; 16], owner: [u8; 32], go: ModResendGo, now: std::time::Instant) {
+        let wait = match go {
+            ModResendGo::Done => {
+                self.unfinished.remove(&channel_id);
+                return;
+            }
+            ModResendGo::More => MOD_RESEND_NEXT,
+            ModResendGo::Unreached => MOD_RESEND_NO_PATH,
+        };
+        let entry = self.unfinished.entry(channel_id).or_insert(UnfinishedModResend {
+            owner,
+            next: now,
+            until: now + MOD_RESEND_FOR,
+        });
+        entry.owner = owner;
+        entry.next = now + wait;
+    }
+
+    /// The rooms whose next go is due now, those out of time dropped.
+    fn rooms_due(&mut self, now: std::time::Instant) -> Vec<([u8; 16], [u8; 32])> {
+        self.unfinished.retain(|_, room| now < room.until);
+        self.unfinished
+            .iter()
+            .filter(|(_, room)| room.next <= now)
+            .map(|(id, room)| (*id, room.owner))
+            .collect()
+    }
+
+    fn due(&self, channel_id: [u8; 16], msg_id: [u8; 16], now: std::time::Instant) -> bool {
+        self.sent.get(&(channel_id, msg_id)).is_none_or(|(sent, at)| {
+            let wait = MOD_RESEND_WAIT
+                .saturating_mul(1 << sent.saturating_sub(1).min(16))
+                .min(MOD_RESEND_MAX_WAIT);
+            now.saturating_duration_since(*at) >= wait
+        })
+    }
+
+    fn sent(&mut self, channel_id: [u8; 16], msg_id: [u8; 16], now: std::time::Instant) {
+        self.sent
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < MOD_RESEND_MAX_WAIT * 2);
+        let (sent, at) = self.sent.entry((channel_id, msg_id)).or_insert((0, now));
+        *sent = sent.saturating_add(1);
+        *at = now;
+    }
+
+    /// The owner of this room is back after being away, so all of it is due.
+    fn owner_returned(&mut self, channel_id: [u8; 16]) {
+        self.sent.retain(|(room, _), _| *room != channel_id);
+        self.unfinished.remove(&channel_id);
+    }
+}
+
+fn mod_resends() -> &'static parking_lot::Mutex<ModResends> {
+    static RESENDS: std::sync::OnceLock<parking_lot::Mutex<ModResends>> = std::sync::OnceLock::new();
+    RESENDS.get_or_init(Default::default)
+}
+
+/// The room's owner was just heard: send them the moderator actions their
+/// snapshot does not yet cover, exactly as their moderators signed them.
+///
+/// A moderator's ban is flooded once. An owner who was away never heard it,
+/// and the snapshot they sign on coming back, a whole state newer than the
+/// ban, lifted it for everybody. It is only taken when it gets there before
+/// that snapshot is signed, so this goes out on the owner's first beacon, and
+/// what one go cannot send follows on the next ticks
+/// ([`finish_mod_resends`]). Kept until a snapshot newer than the action is
+/// applied here, which carried it or was the owner's word against it.
+pub(super) async fn resend_mod_actions_to_owner(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    ch: &crate::storage::database::StoredChannel,
+    channel_id: [u8; 16],
+    owner: [u8; 32],
+    returned: bool,
+) {
+    if ch.is_owner
+        || !ch.in_room_now()
+        || !channel_roster_snapshot(state, db, channel_id).is_moderator(&state.local_ed25519_pubkey)
+    {
+        return;
+    }
+    if returned {
+        mod_resends().lock().owner_returned(channel_id);
+    }
+    let ended = send_kept_mod_actions(socket, state, db, ch, channel_id, owner).await;
+    mod_resends().lock().ended(channel_id, owner, ended, std::time::Instant::now());
+}
+
+/// The rooms whose owner still has moderator actions coming, a go each. Run
+/// every second; nothing to do in all but a few of them.
+pub(super) async fn finish_mod_resends(socket: &UdpSocket, state: &mut NetworkState, db: &Arc<Database>) {
+    let due = mod_resends().lock().rooms_due(std::time::Instant::now());
+    for (channel_id, owner) in due {
+        let ended = match cached_channel_view(state, db, channel_id) {
+            Some(view) if view.row.in_room_now() && !view.row.is_owner && !db.chat_locked() => {
+                send_kept_mod_actions(socket, state, db, &view.row, channel_id, owner).await
+            }
+            _ => ModResendGo::Done,
+        };
+        mod_resends().lock().ended(channel_id, owner, ended, std::time::Instant::now());
+    }
+}
+
+async fn send_kept_mod_actions(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    ch: &crate::storage::database::StoredChannel,
+    channel_id: [u8; 16],
+    owner: [u8; 32],
+) -> ModResendGo {
+    let owed = db.channel_mod_actions_owed(&ch.channel_id).unwrap_or_default();
+    let now = std::time::Instant::now();
+    let (go, more) = mod_resends().lock().this_go(channel_id, owed, now);
+    if go.is_empty() {
+        return ModResendGo::Done;
+    }
+    let Some(key) = channel_content_key(db, ch) else {
+        return ModResendGo::Done;
+    };
+    for action in go {
+        // Under its own id and time, which its signature covers.
+        let gossip = ember::channel::ChannelGossip::sealed(
+            channel_id,
+            action.msg_id,
+            &key,
+            action.signed_at.max(0) as u64,
+            &action.plain,
+            1,
+            action.signed_at,
+        );
+        if send_channel_gossip_unicast(socket, state, db, channel_id, owner, gossip.encode()).await
+            != ChannelUnicast::Sent
+        {
+            // The rest would meet the same.
+            return ModResendGo::Unreached;
+        }
+        mod_resends().lock().sent(channel_id, action.msg_id, now);
+    }
+    if more {
+        ModResendGo::More
+    } else {
+        ModResendGo::Done
     }
 }
 
@@ -2545,18 +2782,45 @@ fn catch_up_reaction_entries_ok(
     asked_at: std::time::Instant,
     count: usize,
 ) -> bool {
-    type SpentPerAsk = HashMap<([u8; 16], [u8; 32]), (std::time::Instant, usize)>;
     static SPENT: std::sync::OnceLock<parking_lot::Mutex<SpentPerAsk>> = std::sync::OnceLock::new();
     let mut spent = SPENT.get_or_init(Default::default).lock();
+    charge_catch_up_ask(&mut spent, (channel_id, peer), asked_at, count, CATCH_UP_REACTION_ENTRIES_PER_ASK)
+}
+
+/// Whether one more chat line or revision fits what the ask sent to `peer` at
+/// `asked_at` may bring in without its author being charged for it: as many
+/// frames as a reply has. Charges it if so.
+fn catch_up_line_ok(channel_id: [u8; 16], peer: [u8; 32], asked_at: std::time::Instant) -> bool {
+    static SPENT: std::sync::OnceLock<parking_lot::Mutex<SpentPerAsk>> = std::sync::OnceLock::new();
+    let mut spent = SPENT.get_or_init(Default::default).lock();
+    charge_catch_up_ask(
+        &mut spent,
+        (channel_id, peer),
+        asked_at,
+        1,
+        ember::channel::CHANNEL_HISTORY_SYNC_FRAME_MAX,
+    )
+}
+
+/// What each catch-up ask, by room and neighbor, has brought in so far.
+type SpentPerAsk = HashMap<([u8; 16], [u8; 32]), (std::time::Instant, usize)>;
+
+fn charge_catch_up_ask(
+    spent: &mut SpentPerAsk,
+    ask: ([u8; 16], [u8; 32]),
+    asked_at: std::time::Instant,
+    count: usize,
+    cap: usize,
+) -> bool {
     let now = std::time::Instant::now();
     // Past the reply window nothing is taken for a reply, so nothing is charged.
     spent.retain(|_, (asked, _)| now.saturating_duration_since(*asked) < CATCH_UP_REPLY_WINDOW);
-    let (asked, used) = spent.entry((channel_id, peer)).or_insert((asked_at, 0));
+    let (asked, used) = spent.entry(ask).or_insert((asked_at, 0));
     if *asked != asked_at {
         *asked = asked_at;
         *used = 0;
     }
-    if *used + count > CATCH_UP_REACTION_ENTRIES_PER_ASK {
+    if *used + count > cap {
         return false;
     }
     *used += count;
@@ -3497,7 +3761,17 @@ pub(super) async fn handle_inbound_channel_edit(
     // A stale revision is a catch-up re-serve or a replay: neither charged to
     // its author nor passed on.
     let fresh = ember::channel::gossip_fresh_for_relay(edit.edited_at, chrono::Utc::now().timestamp());
+    // Dated by the revision: a live edit of an older line is no reply either.
+    let catch_up = catch_up_progress(
+        state,
+        gossip.channel_id,
+        &from_id,
+        gossip.ttl,
+        edit.original_timestamp,
+        edit.original_timestamp.max(edit.edited_at),
+    );
     if fresh
+        && !answers_our_catch_up_ask(state, gossip, &from_id)
         && !channel_chat_author_ok(
             state,
             gossip.channel_id,
@@ -3514,6 +3788,8 @@ pub(super) async fn handle_inbound_channel_edit(
     }
     let sender_hex = hex::encode(edit.sender);
     if channel_member_banned(state, db, gossip.channel_id, &edit.sender) {
+        // As for a chat line.
+        note_catch_up_past_banned(state, db, catch_up).await;
         return;
     }
     // A catch-up revision can create the line it revises, so it is held to the
@@ -3592,17 +3868,7 @@ pub(super) async fn handle_inbound_channel_edit(
             | crate::storage::database::ChannelEditOutcome::NotNewer
             | crate::storage::database::ChannelEditOutcome::Paired { .. })
     );
-    // Dated by the revision: a live edit of an older line is no reply either.
-    if let Some(progress) = catch_up_progress(
-        state,
-        gossip.channel_id,
-        &from_id,
-        gossip.ttl,
-        edit.original_timestamp,
-        edit.original_timestamp.max(edit.edited_at),
-    )
-    .filter(|_| held)
-    {
+    if let Some(progress) = catch_up.filter(|_| held) {
         note_catch_up_progress(db, progress).await;
     }
     match outcome {
@@ -4249,16 +4515,17 @@ fn catch_up_progress(
 }
 
 /// [`catch_up_progress`] for a v2 line or revision served again whose frame
-/// already proved genuine here. Only for a line held here: one refused when it
-/// first came is still missing. Changes nothing itself.
+/// already proved genuine here, and whether its author is banned. Only for a
+/// line held here, or one a ban keeps out: any other refused when it first
+/// came is still missing. Changes nothing itself.
 fn held_v2_reserve_progress(
-    state: &NetworkState,
+    state: &mut NetworkState,
     db: &Database,
     gossip: &ember::channel::ChannelGossip,
     channel_id_hex: &str,
     plain: &[u8],
     from_id: &ember::dht::EmberNodeId,
-) -> Option<CatchUpProgress> {
+) -> Option<(CatchUpProgress, bool)> {
     // Ahead of the signature check and the query: most repeats are no reply.
     catch_up_neighbor(state, gossip.channel_id, from_id, gossip.ttl)?;
     if plain.first().is_none_or(|kind| *kind < ember::channel::EXT_KIND_MIN) {
@@ -4280,10 +4547,16 @@ fn held_v2_reserve_progress(
     } else {
         return None;
     };
-    db.channel_message_known(channel_id_hex, &hex::encode(line_id), &hex::encode(sender), timestamp)
-        .unwrap_or(false)
-        .then(|| catch_up_progress(state, gossip.channel_id, from_id, gossip.ttl, timestamp, dated))
-        .flatten()
+    let banned = channel_member_banned(state, db, gossip.channel_id, &sender);
+    let settled = banned
+        || db
+            .channel_message_known(channel_id_hex, &hex::encode(line_id), &hex::encode(sender), timestamp)
+            .unwrap_or(false);
+    if !settled {
+        return None;
+    }
+    catch_up_progress(state, gossip.channel_id, from_id, gossip.ttl, timestamp, dated)
+        .map(|progress| (progress, banned))
 }
 
 /// The neighbor a reply-shaped frame came from directly, and when we last
@@ -4334,11 +4607,26 @@ fn catch_up_frontiers() -> &'static parking_lot::Mutex<CatchUpFrontierMap> {
 
 pub(crate) fn forget_catch_up_frontiers(channel_id: &[u8; 16]) {
     catch_up_frontiers().lock().remove(channel_id);
+    rooms_from_nothing().lock().remove(channel_id);
 }
 
-/// Where to ask `peer` for catch-up from: its own frontier, or else the room's
-/// stored mark, or else `fallback`.
-fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], fallback: i64) -> i64 {
+/// Rooms that this run began to catch up on with none of their history held.
+///
+/// The first neighbor to reply sets the room's mark, and may itself have come
+/// only a minute before us: asked from its mark, those who have been there for
+/// weeks were never asked for what came before it. So each is asked from
+/// nothing the first time. For this run only: a mark from an earlier one is
+/// where we left off, and asking past it from nothing would bring the newest
+/// lines alone and leave a gap behind them.
+fn rooms_from_nothing() -> &'static parking_lot::Mutex<HashSet<[u8; 16]>> {
+    static ROOMS: std::sync::OnceLock<parking_lot::Mutex<HashSet<[u8; 16]>>> = std::sync::OnceLock::new();
+    ROOMS.get_or_init(Default::default)
+}
+
+/// Where to ask `peer` for catch-up from: its own frontier, or else nothing in
+/// a room of [`rooms_from_nothing`], or else the room's stored mark, or else
+/// `start` ([`Database::channel_catch_up_start`]).
+fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], start: i64) -> i64 {
     if let Some((frontier, _)) = catch_up_frontiers()
         .lock()
         .get(&channel_id)
@@ -4347,17 +4635,25 @@ fn catch_up_since(db: &Database, channel_id: [u8; 16], peer: &[u8; 32], fallback
     {
         return frontier;
     }
-    db.channel_history_synced_through(&hex::encode(channel_id))
-        .ok()
-        .flatten()
-        .unwrap_or(fallback)
+    if rooms_from_nothing().lock().contains(&channel_id) {
+        return 0;
+    }
+    match db.channel_history_synced_through(&hex::encode(channel_id)) {
+        Ok(Some(mark)) => mark,
+        Ok(None) if start == 0 => {
+            rooms_from_nothing().lock().insert(channel_id);
+            0
+        }
+        _ => start,
+    }
 }
 
-/// Record catch-up progress for a line now held here. The stored mark, which
-/// only seeds the next run, is the lowest frontier among the neighbors heard
-/// from, so it never runs ahead of one still walking a backlog.
-async fn note_catch_up_progress(db: &Arc<Database>, progress: CatchUpProgress) {
-    let lowest = {
+/// Record catch-up progress for a line now held here, and return whether it
+/// moved that neighbor's frontier. The stored mark, which only seeds the next
+/// run, is the lowest frontier among the neighbors heard from, so it never
+/// runs ahead of one still walking a backlog.
+async fn note_catch_up_progress(db: &Arc<Database>, progress: CatchUpProgress) -> bool {
+    let (lowest, moved) = {
         let mut frontiers = catch_up_frontiers().lock();
         let now = std::time::Instant::now();
         if frontiers.len() >= MAX_CATCH_UP_ROOMS && !frontiers.contains_key(&progress.channel_id) {
@@ -4379,10 +4675,12 @@ async fn note_catch_up_progress(db: &Arc<Database>, progress: CatchUpProgress) {
                 room.remove(&oldest_peer);
             }
         }
+        let before = room.get(&progress.peer).map(|(through, _)| *through);
         let entry = room.entry(progress.peer).or_insert((progress.through, now));
         entry.0 = entry.0.max(progress.through);
         entry.1 = now;
-        room.values().map(|(through, _)| *through).min()
+        let moved = before.is_none_or(|before| progress.through > before);
+        (room.values().map(|(through, _)| *through).min(), moved)
     };
     if let Some(lowest) = lowest {
         let db = db.clone();
@@ -4390,6 +4688,36 @@ async fn note_catch_up_progress(db: &Arc<Database>, progress: CatchUpProgress) {
         let _ = tokio::task::spawn_blocking(move || db.advance_channel_history_synced_through(&channel, lowest))
             .await;
     }
+    moved
+}
+
+/// [`note_catch_up_progress`] for a line not kept because its author is
+/// banned. Counts as backlog arriving while it moves the frontier, so the
+/// next page is asked for soon rather than an idle interval on; the last line
+/// of a backlog is served again every round and moves nothing.
+async fn note_catch_up_past_banned(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    progress: Option<CatchUpProgress>,
+) {
+    let Some(progress) = progress else {
+        return;
+    };
+    if note_catch_up_progress(db, progress).await {
+        let count = state.channel_history_sync_ingested.entry(progress.channel_id).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Whether a chat line or revision is part of a reply to a catch-up request of
+/// ours, and within what one reply can hold. Charges it to that ask if so.
+fn answers_our_catch_up_ask(
+    state: &NetworkState,
+    gossip: &ember::channel::ChannelGossip,
+    from_id: &ember::dht::EmberNodeId,
+) -> bool {
+    catch_up_neighbor(state, gossip.channel_id, from_id, gossip.ttl)
+        .is_some_and(|(peer, asked_at)| catch_up_line_ok(gossip.channel_id, peer, asked_at))
 }
 
 /// Count a stored line toward the room's catch-up progress when it arrived
@@ -4490,8 +4818,8 @@ pub(super) async fn maybe_sync_channel_history(
             continue;
         };
         let wall = chrono::Utc::now().timestamp();
-        let latest = db
-            .latest_channel_message_timestamp(&ch.channel_id)
+        let start = db
+            .channel_catch_up_start(&ch.channel_id)
             .unwrap_or(0)
             .min(wall)
             .max(0);
@@ -4510,14 +4838,15 @@ pub(super) async fn maybe_sync_channel_history(
         // The frontier is what catch-up has carried us through with each
         // neighbor, not the newest line held: one live line arriving after time
         // away would otherwise put the whole backlog behind it, never to be
-        // asked for. A room with no mark yet starts from the newest line, as
-        // before. See `catch_up_since`.
+        // asked for. A room with no mark yet starts from the newest line when
+        // it holds any of its history, and from nothing when all it holds was
+        // said since we joined. See `catch_up_since`.
         let signing = ember::crypto::signing_key_from_bytes(&state.local_ed25519_seed);
         for pk in due {
             if attempts >= ember::channel::CHANNEL_HISTORY_SYNC_ATTEMPTS_PER_TICK {
                 break;
             }
-            let since = catch_up_since(db, channel_id, &pk, latest).clamp(0, wall);
+            let since = catch_up_since(db, channel_id, &pk, start).clamp(0, wall);
             let stamp_key = (channel_id, pk);
             let ts = chrono::Utc::now().timestamp();
             let mut msg_id = [0u8; 16];
@@ -4649,6 +4978,163 @@ mod tests {
         assert!(catch_up_reaction_entries_ok(room, [0xC4u8; 32], asked, 1));
         let again = asked + std::time::Duration::from_secs(1);
         assert!(catch_up_reaction_entries_ok(room, peer, again, 1));
+    }
+
+    /// A whole reply's lines come in on one ask without charging their
+    /// author, and no more than that; the next ask starts afresh.
+    #[test]
+    fn a_catch_up_ask_brings_in_one_replys_worth_of_lines() {
+        let (room, peer) = ([0xD2u8; 16], [0xD3u8; 32]);
+        let asked = std::time::Instant::now();
+        for _ in 0..ember::channel::CHANNEL_HISTORY_SYNC_FRAME_MAX {
+            assert!(catch_up_line_ok(room, peer, asked));
+        }
+        assert!(!catch_up_line_ok(room, peer, asked));
+        assert!(catch_up_line_ok(room, [0xD4u8; 32], asked), "another neighbor's ask is its own");
+        assert!(catch_up_line_ok(room, peer, asked + std::time::Duration::from_secs(1)));
+    }
+
+    /// Progress says whether it moved the frontier, which is what keeps a
+    /// banned member's last line, served every round, from being taken for
+    /// backlog still arriving.
+    #[tokio::test]
+    async fn catch_up_progress_says_whether_it_moved_the_frontier() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-catch-up-moved-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Arc::new(Database::open_at(&path).expect("open db"));
+        let channel_id: [u8; 16] = rand::random();
+        let progress = |peer: u8, through: i64| CatchUpProgress {
+            channel_id,
+            peer: [peer; 32],
+            through,
+        };
+        assert!(note_catch_up_progress(&db, progress(1, 100)).await, "the first");
+        assert!(!note_catch_up_progress(&db, progress(1, 100)).await, "the same line again");
+        assert!(!note_catch_up_progress(&db, progress(1, 90)).await);
+        assert!(note_catch_up_progress(&db, progress(1, 101)).await);
+        assert!(note_catch_up_progress(&db, progress(2, 50)).await, "each neighbor its own");
+        forget_catch_up_frontiers(&channel_id);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// In a room joined with nothing held, a neighbor not asked yet is asked
+    /// from nothing even once another newcomer's reply has set the room's mark;
+    /// in a later run the mark is where we left off.
+    #[tokio::test]
+    async fn every_neighbor_of_a_new_member_is_asked_from_nothing_first() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-catch-up-nothing-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let db = Arc::new(Database::open_at(&path).expect("open db"));
+        let channel_id: [u8; 16] = rand::random();
+        let channel = hex::encode(channel_id);
+        db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None).unwrap();
+        let (newcomer, regular) = ([1u8; 32], [2u8; 32]);
+        let start = db.channel_catch_up_start(&channel).unwrap();
+        assert_eq!(catch_up_since(&db, channel_id, &newcomer, start), 0);
+        let told = CatchUpProgress { channel_id, peer: newcomer, through: 5_000 };
+        assert!(note_catch_up_progress(&db, told).await);
+        assert_eq!(db.channel_history_synced_through(&channel).unwrap(), Some(5_000));
+        assert_eq!(catch_up_since(&db, channel_id, &newcomer, start), 5_000, "its own frontier");
+        assert_eq!(catch_up_since(&db, channel_id, &regular, start), 0);
+
+        // As after a restart.
+        forget_catch_up_frontiers(&channel_id);
+        assert_eq!(catch_up_since(&db, channel_id, &regular, start), 5_000);
+        assert_eq!(catch_up_since(&db, rand::random(), &regular, 700), 700, "holds history, has no mark");
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// However many actions are kept, each goes in its turn, no moderator's
+    /// faster than the owner takes them.
+    #[test]
+    fn kept_moderator_actions_all_go_a_few_of_each_moderators_at_a_time() {
+        let action = |author: u8, n: u8| crate::storage::database::KeptModAction {
+            msg_id: [n; 16],
+            signed_at: i64::from(n),
+            plain: [&[2u8][..], &[author; 32][..], &[1u8; 97][..]].concat(),
+        };
+        let owed: Vec<_> = (0..20).map(|n| action(1, n)).chain((20..24).map(|n| action(2, n))).collect();
+        let (room, owner) = ([4u8; 16], [5u8; 32]);
+        let mut resends = ModResends::default();
+        let mut now = std::time::Instant::now();
+        let mut sent = Vec::new();
+        for _ in 0..7 {
+            let (go, more) = resends.this_go(room, owed.clone(), now);
+            for author in [1u8, 2] {
+                let count = go.iter().filter(|action| action.plain[1] == author).count();
+                assert!(count < ember::channel::CHANNEL_GOSSIP_PER_AUTHOR_PER_SEC);
+            }
+            for action in &go {
+                resends.sent(room, action.msg_id, now);
+                sent.push(action.msg_id);
+            }
+            let ended = if more { ModResendGo::More } else { ModResendGo::Done };
+            resends.ended(room, owner, ended, now);
+            assert!(resends.rooms_due(now).is_empty(), "not again within the same second");
+            now += MOD_RESEND_NEXT;
+            assert_eq!(resends.rooms_due(now), if more { vec![(room, owner)] } else { Vec::new() });
+        }
+        assert_eq!(sent.len(), owed.len(), "each once");
+        assert!(resends.unfinished.is_empty());
+    }
+
+    /// An owner no path reaches yet is tried again for a while, not for good.
+    #[test]
+    fn an_owner_not_reached_is_tried_again_for_a_minute() {
+        let (room, owner) = ([6u8; 16], [7u8; 32]);
+        let mut resends = ModResends::default();
+        let start = std::time::Instant::now();
+        let mut now = start;
+        let mut tries = 0;
+        resends.ended(room, owner, ModResendGo::Unreached, now);
+        while !resends.unfinished.is_empty() {
+            now += std::time::Duration::from_secs(1);
+            if !resends.rooms_due(now).is_empty() {
+                tries += 1;
+                resends.ended(room, owner, ModResendGo::Unreached, now);
+            }
+        }
+        assert_eq!(now - start, MOD_RESEND_FOR);
+        assert_eq!(tries, 11);
+    }
+
+    /// A kept moderator action goes to the owner at once, then less and less
+    /// often while they stay, and at once again when they come back.
+    #[test]
+    fn a_kept_moderator_action_is_resent_with_growing_waits() {
+        let mut resends = ModResends::default();
+        let (room, other, action) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        let start = std::time::Instant::now();
+        assert!(resends.due(room, action, start));
+        resends.sent(room, action, start);
+        assert!(!resends.due(room, action, start + MOD_RESEND_WAIT / 2));
+        let second = start + MOD_RESEND_WAIT;
+        assert!(resends.due(room, action, second));
+        resends.sent(room, action, second);
+        assert!(!resends.due(room, action, second + MOD_RESEND_WAIT));
+        assert!(resends.due(room, action, second + MOD_RESEND_WAIT * 2));
+        let mut at = second;
+        for _ in 0..40 {
+            at += MOD_RESEND_MAX_WAIT;
+            assert!(resends.due(room, action, at), "never longer than the longest wait");
+            resends.sent(room, action, at);
+        }
+        resends.sent(other, action, at);
+        resends.owner_returned(room);
+        assert!(resends.due(room, action, at));
+        assert!(!resends.due(other, action, at), "only the room they came back to");
     }
 
     /// A decoy sent first under a frame's id — junk, or a genuine frame of

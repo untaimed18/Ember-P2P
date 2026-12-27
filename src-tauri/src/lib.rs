@@ -1206,6 +1206,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // Before the library is scanned or a download restored: both must
     // know which downloads, and which folders, are feeds' and private.
     sharing::feed_downloads::set_roots(&settings.download_roots());
+    sharing::room_library::set_download_roots(&settings.download_roots());
     match db.transfer_feed_folders() {
         Ok(rows) => sharing::feed_downloads::load(rows),
         Err(error) => tracing::error!("Could not read which downloads are from feeds: {error}"),

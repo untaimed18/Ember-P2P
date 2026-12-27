@@ -299,6 +299,16 @@ pub enum RecoveredChannel {
     Moved,
 }
 
+/// A moderator's ban or unban, as signed, kept for a room's owner; see
+/// [`Database::keep_channel_mod_action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptModAction {
+    pub msg_id: [u8; 16],
+    pub signed_at: i64,
+    /// The signed frame, before sealing.
+    pub plain: Vec<u8>,
+}
+
 /// The rows of `channel_newer_frames` that still say something: of a room this
 /// device holds, and for a key, an epoch past the one the room reads under. A
 /// row for a room deleted by a build that never knew the table, or for an
@@ -10813,6 +10823,11 @@ impl Database {
                 "DELETE FROM channel_owner_bans WHERE channel_id = ?1",
                 params![channel_id],
             )?;
+            Self::ensure_channel_mod_actions_locked(&tx)?;
+            tx.execute(
+                "DELETE FROM channel_kept_mod_actions WHERE channel_id = ?1",
+                params![channel_id],
+            )?;
             Self::ensure_channel_history_sync_locked(&tx)?;
             tx.execute(
                 "DELETE FROM channel_history_sync WHERE channel_id = ?1",
@@ -10964,6 +10979,11 @@ impl Database {
             "DELETE FROM channel_owner_bans WHERE channel_id = ?1 AND member_pubkey NOT IN (
                  SELECT member_pubkey FROM channel_members WHERE channel_id = ?1
              )",
+            params![channel_id],
+        )?;
+        Self::ensure_channel_mod_actions_locked(&tx)?;
+        tx.execute(
+            "DELETE FROM channel_kept_mod_actions WHERE channel_id = ?1",
             params![channel_id],
         )?;
         Self::ensure_channel_drafts_locked(&tx)?;
@@ -11842,7 +11862,27 @@ impl Database {
         // The device the room is recovered from published its v1 membership
         // records, and a cut-over already taken here marked only the rooms
         // this database held then.
-        if matches!(outcome, RecoveredChannel::Adopted | RecoveredChannel::Inserted) {
+        //
+        // Not for a room put back from nothing. A rotation seals the new key
+        // to the roster held here, which is then the moderators and whoever
+        // is online: every other member would come back to a key they were
+        // never given and need a new invite. All it would gain them is that a
+        // storer could no longer link the ids they used before 1.8. Nor for the
+        // second rotation, which a member still on 1.7.x would bring on: the
+        // roster may be no fuller then.
+        if outcome == RecoveredChannel::Inserted {
+            Self::ensure_channel_relinks_locked(&tx)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO channel_relink_rotations (channel_id, at) VALUES (?1, ?2)",
+                params![channel_id, chrono::Utc::now().timestamp()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO channel_cut_over_exempt (channel_id)
+                 SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM channel_cut_overs WHERE name = ?2)",
+                params![channel_id, crate::network::ember::channel::V1_CUT_OVER],
+            )?;
+        }
+        if outcome == RecoveredChannel::Adopted {
             Self::ensure_channel_cut_overs_locked(&tx)?;
             tx.execute(
                 "UPDATE channels SET rotate_pending = 1
@@ -15381,6 +15421,99 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// Moderators' bans and unbans the room's owner may not have heard, by the
+    /// member each names, created on first use like `channel_owner_bans`.
+    fn ensure_channel_mod_actions_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS channel_kept_mod_actions (
+                channel_id TEXT NOT NULL,
+                member_pubkey TEXT NOT NULL,
+                banned INTEGER NOT NULL,
+                msg_id TEXT NOT NULL,
+                signed_at INTEGER NOT NULL,
+                dated INTEGER NOT NULL,
+                plain BLOB NOT NULL,
+                PRIMARY KEY (channel_id, member_pubkey)
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// Moderator actions kept per room. Bans have a cap of their own, and an
+    /// unban can name anybody, so it is unbans this holds down.
+    const KEPT_MOD_ACTIONS_PER_ROOM: i64 = 64;
+
+    /// Keep a moderator's signed action for the room's owner, in place of an
+    /// older one naming the same member. Nothing for a room we own. Past
+    /// [`Self::KEPT_MOD_ACTIONS_PER_ROOM`] the oldest unbans go first.
+    ///
+    /// `dated` is its time held to no later than our clock, as the ban itself
+    /// is ([`Self::apply_channel_ban_action`]). Going by the signed time, a ban
+    /// from a clock that runs ahead outlived the owner's lifting it.
+    pub fn keep_channel_mod_action(
+        &self,
+        channel_id: &str,
+        member_pubkey: &str,
+        banned: bool,
+        msg_id: &[u8; 16],
+        signed_at: i64,
+        plain: &[u8],
+    ) -> anyhow::Result<()> {
+        let dated = signed_at.min(chrono::Utc::now().timestamp());
+        let conn = self.conn.lock();
+        Self::ensure_channel_mod_actions_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO channel_kept_mod_actions
+                (channel_id, member_pubkey, banned, msg_id, signed_at, dated, plain)
+             SELECT ?1, lower(?2), ?3, ?4, ?5, ?6, ?7
+             WHERE EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1 AND is_owner = 0 AND deleted = 0)
+             ON CONFLICT(channel_id, member_pubkey) DO UPDATE SET
+                banned = excluded.banned, msg_id = excluded.msg_id, signed_at = excluded.signed_at,
+                dated = excluded.dated, plain = excluded.plain
+             WHERE excluded.dated >= channel_kept_mod_actions.dated",
+            params![channel_id, member_pubkey, banned, hex::encode(msg_id), signed_at, dated, plain],
+        )?;
+        tx.execute(
+            "DELETE FROM channel_kept_mod_actions WHERE channel_id = ?1 AND member_pubkey NOT IN (
+                 SELECT member_pubkey FROM channel_kept_mod_actions WHERE channel_id = ?1
+                 ORDER BY banned DESC, dated DESC, member_pubkey LIMIT ?2
+             )",
+            params![channel_id, Self::KEPT_MOD_ACTIONS_PER_ROOM],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The kept actions the owner's latest snapshot does not cover, bans first
+    /// and then the oldest. Those it does cover go as it is applied: it carried
+    /// them, or was the owner's word against them.
+    pub fn channel_mod_actions_owed(&self, channel_id: &str) -> anyhow::Result<Vec<KeptModAction>> {
+        let conn = self.conn.lock();
+        Self::ensure_channel_mod_actions_locked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT k.msg_id, k.signed_at, k.plain FROM channel_kept_mod_actions k
+             JOIN channels c ON c.channel_id = k.channel_id
+             WHERE k.channel_id = ?1 AND k.dated >= c.moderation_updated_at
+             ORDER BY k.banned DESC, k.dated, k.member_pubkey",
+        )?;
+        let rows = stmt
+            .query_map(params![channel_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(msg_id, signed_at, plain)| {
+                Some(KeptModAction {
+                    msg_id: <[u8; 16]>::try_from(hex::decode(msg_id).ok()?).ok()?,
+                    signed_at,
+                    plain,
+                })
+            })
+            .collect())
+    }
+
     /// Whether a delegated moderator's ban or unban naming `target_pubkey`
     /// (hex) must be refused in this room.
     ///
@@ -16126,6 +16259,12 @@ impl Database {
         if is_owner {
             Self::lift_owned_bans_past_cap_locked(tx, channel_id, timestamp)?;
         }
+        // The owner has had their say on whatever moderators did before it.
+        Self::ensure_channel_mod_actions_locked(tx)?;
+        tx.execute(
+            "DELETE FROM channel_kept_mod_actions WHERE channel_id = ?1 AND dated < ?2",
+            params![channel_id, timestamp],
+        )?;
         // Which bans now stand on the owner's word: those this snapshot carried
         // and that took (a newer moderator unban outranks it), and none that no
         // longer stand at all.
@@ -16570,6 +16709,9 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS channel_cut_overs (
                 name TEXT PRIMARY KEY,
                 at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS channel_cut_over_exempt (
+                channel_id TEXT PRIMARY KEY
             );",
         )?;
         Ok(())
@@ -16581,7 +16723,9 @@ impl Database {
     /// transaction, so a crash between them cannot rotate a room twice or not
     /// at all. A room created later needs none: it never had a record the
     /// cut-over retires. One taken over is owed its rotation by the takeover,
-    /// and one recovered onto this device by `adopt_recovered_owned_channel`.
+    /// and one held as a member and made ours again by
+    /// `adopt_recovered_owned_channel`, which keeps out of this any room it
+    /// put back from nothing, before or after.
     pub fn take_channel_cut_over_rotations(&self, cut_over: &str, now: i64) -> anyhow::Result<usize> {
         let mut conn = self.conn.lock();
         Self::ensure_channel_cut_overs_locked(&conn)?;
@@ -16596,9 +16740,11 @@ impl Database {
         }
         let marked = tx.execute(
             "UPDATE channels SET rotate_pending = 1
-             WHERE is_owner = 1 AND visibility = 'private' AND deleted = 0",
+             WHERE is_owner = 1 AND visibility = 'private' AND deleted = 0
+               AND channel_id NOT IN (SELECT channel_id FROM channel_cut_over_exempt)",
             [],
         )?;
+        tx.execute("DELETE FROM channel_cut_over_exempt", [])?;
         tx.execute(
             "INSERT INTO channel_cut_overs (name, at) VALUES (?1, ?2)",
             params![cut_over, now],
@@ -16612,7 +16758,8 @@ impl Database {
     /// they began, when this device last walked the room's presence, and how
     /// long its walks have watched since the last sighting;
     /// `channel_relink_rotations` the rooms that have had the second rotation,
-    /// which each gets once. Both per database: a second device of ours keeps
+    /// which each gets once, and those that are to have none
+    /// (`adopt_recovered_owned_channel`). Both per database: a second device of ours keeps
     /// its own and may rotate the room once more itself, which costs only
     /// that rotation.
     fn ensure_channel_relinks_locked(conn: &Connection) -> anyhow::Result<()> {
@@ -17823,6 +17970,10 @@ impl Database {
     /// author's own signature, and this node cannot produce one on their behalf.
     /// That is the point rather than a shortcoming — it is what stops a member
     /// answering a catch-up with a conversation nobody had.
+    ///
+    /// Nor are the lines of anyone banned here now. A requester drops those
+    /// unkept, and one on 1.9.2 or earlier does not count them as progress: a
+    /// page of nothing else was all it was ever sent again.
     pub fn list_channel_messages_for_sync(
         &self,
         channel_id: &str,
@@ -17848,7 +17999,10 @@ impl Database {
                 let saturated: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM channel_messages
                      WHERE channel_id = ?1 AND timestamp = ?2
-                       AND (author_sig <> '' OR edit_sig <> '' OR v2_sig <> '')",
+                       AND (author_sig <> '' OR edit_sig <> '' OR v2_sig <> '')
+                       AND sender_pubkey NOT IN (
+                           SELECT member_pubkey FROM channel_members WHERE channel_id = ?1 AND banned = 1
+                       )",
                     params![channel_id, since_ts],
                     |row| row.get(0),
                 )?;
@@ -17877,6 +18031,9 @@ impl Database {
                  FROM channel_messages
                  WHERE channel_id = ?1 AND timestamp >= ?2
                    AND (author_sig <> '' OR edit_sig <> '' OR v2_sig <> '')
+                   AND sender_pubkey NOT IN (
+                           SELECT member_pubkey FROM channel_members WHERE channel_id = ?1 AND banned = 1
+                       )
                  {order}
                  LIMIT ?3 OFFSET ?4"
             ))?;
@@ -18681,6 +18838,32 @@ impl Database {
             |row| row.get(0),
         )?;
         Ok(ts)
+    }
+
+    /// Where catch-up starts in a room no reply has carried us through yet: the
+    /// newest line held, or 0, which asks for the room's latest lines, when
+    /// everything held was said since we joined.
+    ///
+    /// The newest line alone put a new member who spoke first, or heard one
+    /// live line, up to date from that moment, and what had been said before
+    /// they came was never asked for. The slack is for lines sent just before
+    /// we joined that reached us as live ones.
+    pub fn channel_catch_up_start(&self, channel_id: &str) -> anyhow::Result<i64> {
+        let holds_history: bool = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_messages m
+                     JOIN channels c ON c.channel_id = m.channel_id
+                     WHERE m.channel_id = ?1 AND m.timestamp < c.joined_at - ?2)",
+                params![channel_id, crate::network::ember::channel::CHANNEL_GOSSIP_RELAY_FRESH_SECS],
+                |row| row.get(0),
+            )?
+        };
+        if holds_history {
+            self.latest_channel_message_timestamp(channel_id)
+        } else {
+            Ok(0)
+        }
     }
 
     /// Reclaim unused pages freed by DELETE operations.
@@ -24272,6 +24455,107 @@ mod tests {
         drop_scratch_db(db, path);
     }
 
+    /// A new member's first word, or a live line heard before the first
+    /// catch-up, does not stand for the room's history; a line from before
+    /// they came does.
+    #[test]
+    fn catch_up_starts_from_nothing_until_some_history_is_held() {
+        let (db, path) = scratch_db("catch-up-start");
+        let channel = "cf".repeat(16);
+        db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None)
+            .unwrap();
+        let joined = db.get_channel(&channel).unwrap().unwrap().joined_at;
+        assert_eq!(db.channel_catch_up_start(&channel).unwrap(), 0, "an empty room");
+        let line = |id: u8, at: i64| {
+            db.insert_channel_message(
+                &channel,
+                &"aa".repeat(32),
+                "received",
+                "hello",
+                &hex::encode([id; 16]),
+                at,
+                "",
+                false,
+            )
+            .unwrap();
+        };
+        line(1, joined + 5);
+        line(2, joined - 60);
+        assert_eq!(db.channel_catch_up_start(&channel).unwrap(), 0, "only what was said as we came");
+        line(3, joined - 86_400);
+        assert_eq!(db.channel_catch_up_start(&channel).unwrap(), joined + 5);
+        drop_scratch_db(db, path);
+    }
+
+    /// A moderator's action is kept, the latest per member, until the owner's
+    /// snapshot is newer than it, and not at all in a room we own.
+    #[test]
+    fn a_moderators_action_is_kept_until_the_owners_snapshot_passes_it() {
+        let (db, path) = scratch_db("mod-actions");
+        let (joined, owned) = ("d0".repeat(16), "d1".repeat(16));
+        db.insert_channel(&joined, &"ee".repeat(32), "Room", "public", false, None, None)
+            .unwrap();
+        db.insert_channel(&owned, &"ef".repeat(32), "Ours", "public", true, Some(&[5; 32]), None)
+            .unwrap();
+        let (one, two) = ("AB".repeat(32), "cd".repeat(32));
+        db.keep_channel_mod_action(&joined, &one, true, &[1; 16], 100, b"ban one").unwrap();
+        db.keep_channel_mod_action(&joined, &two, true, &[2; 16], 110, b"ban two").unwrap();
+        db.keep_channel_mod_action(&joined, &one.to_lowercase(), false, &[3; 16], 120, b"unban one").unwrap();
+        db.keep_channel_mod_action(&joined, &one, true, &[1; 16], 100, b"ban one").unwrap();
+        db.keep_channel_mod_action(&owned, &one, true, &[4; 16], 100, b"ban one").unwrap();
+        let ids = |channel: &str| -> Vec<[u8; 16]> {
+            db.channel_mod_actions_owed(channel)
+                .unwrap()
+                .into_iter()
+                .map(|action| action.msg_id)
+                .collect()
+        };
+        assert_eq!(ids(&joined), vec![[2; 16], [3; 16]], "the older of the two on one member gives way");
+        assert!(ids(&owned).is_empty(), "the owner has nobody to tell");
+        assert_eq!(db.channel_mod_actions_owed(&joined).unwrap()[1].plain, b"unban one");
+
+        // The owner takes one dated in the same second, so it is still owed.
+        let snapshot = |at: i64| {
+            db.apply_channel_moderation(&joined, "", "", at, &[], &[], None, None, None, None, None, None)
+                .unwrap()
+        };
+        assert!(snapshot(110));
+        assert_eq!(ids(&joined), vec![[2; 16], [3; 16]]);
+        assert!(snapshot(111));
+        assert_eq!(ids(&joined), vec![[3; 16]]);
+
+        // From a clock that runs ahead: past the owner's snapshot all the same.
+        let now = chrono::Utc::now().timestamp();
+        db.keep_channel_mod_action(&joined, &two, true, &[5; 16], now + 250, b"ban two").unwrap();
+        assert_eq!(db.channel_mod_actions_owed(&joined).unwrap()[0].signed_at, now + 250, "sent as signed");
+        assert!(snapshot(now + 30));
+        assert!(ids(&joined).is_empty());
+
+        // Unbans can name anybody, and do not crowd out a ban.
+        db.keep_channel_mod_action(&joined, &two, true, &[6; 16], now + 60, b"ban two").unwrap();
+        assert!(ids(&joined).is_empty(), "held to our clock, it is older than that snapshot");
+        db.conn
+            .lock()
+            .execute("UPDATE channels SET moderation_updated_at = 0 WHERE channel_id = ?1", params![joined])
+            .unwrap();
+        let ban = |db: &Database| {
+            db.conn.lock().execute("DELETE FROM channel_kept_mod_actions", []).unwrap();
+            db.keep_channel_mod_action(&joined, &two, true, &[6; 16], 50, b"ban two").unwrap();
+        };
+        ban(&db);
+        for n in 0..100u8 {
+            db.keep_channel_mod_action(&joined, &hex::encode([n; 32]), false, &[n; 16], 1_000 + i64::from(n), b"unban")
+                .unwrap();
+        }
+        let kept = ids(&joined);
+        assert_eq!(kept.len() as i64, Database::KEPT_MOD_ACTIONS_PER_ROOM);
+        assert_eq!(kept[0], [6; 16], "the ban, and first");
+        assert!(kept.contains(&[99; 16]) && !kept.contains(&[0; 16]), "the newest of the rest");
+        db.delete_channel(&joined, None).unwrap();
+        assert!(ids(&joined).is_empty());
+        drop_scratch_db(db, path);
+    }
+
     /// Forgetting a room whose leave notice had not landed, and deleting a room
     /// we own while inside it, both leave the notice owed with the key it needs.
     #[test]
@@ -29109,7 +29393,8 @@ mod tests {
         }
         db.tombstone_channel(&hex::encode(deleted_private.channel_id)).unwrap();
 
-        // A room recovered before the cut-over is taken is marked by the take.
+        // A room put back from nothing before the cut-over is taken: its members
+        // hold a key this device could not give the new one to, so no rotation.
         let early = ChannelIdentity::generate();
         let early_id = hex::encode(early.channel_id);
         assert_eq!(
@@ -29119,9 +29404,9 @@ mod tests {
         );
         assert!(!db.channel_rotate_is_pending(&early_id).unwrap(), "not owed before the take");
 
-        assert_eq!(db.take_channel_cut_over_rotations(V1_CUT_OVER, 100).unwrap(), 2);
+        assert_eq!(db.take_channel_cut_over_rotations(V1_CUT_OVER, 100).unwrap(), 1);
         assert!(db.channel_rotate_is_pending(&hex::encode(owned_private.channel_id)).unwrap());
-        assert!(db.channel_rotate_is_pending(&early_id).unwrap());
+        assert!(!db.channel_rotate_is_pending(&early_id).unwrap());
         assert!(!db.channel_rotate_is_pending(&hex::encode(owned_public.channel_id)).unwrap());
         assert!(!db.channel_rotate_is_pending(&hex::encode(joined_private.channel_id)).unwrap());
         assert!(!db.channel_rotate_is_pending(&hex::encode(deleted_private.channel_id)).unwrap());
@@ -29132,8 +29417,8 @@ mod tests {
         assert_eq!(db.take_channel_cut_over_rotations(V1_CUT_OVER, 200).unwrap(), 0);
         assert!(!db.channel_rotate_is_pending(&hex::encode(owned_private.channel_id)).unwrap());
 
-        // Recovered after the take: private rooms are owed their rotation,
-        // public ones nothing, and one already held with its seed nothing more.
+        // Recovered from nothing after the take: owed nothing either, and one
+        // already held with its seed nothing more.
         let late_private = ChannelIdentity::generate();
         let late_public = ChannelIdentity::generate();
         for (room, visibility) in [(&late_private, "private"), (&late_public, "public")] {
@@ -29151,8 +29436,28 @@ mod tests {
                 RecoveredChannel::Inserted
             );
         }
-        assert!(db.channel_rotate_is_pending(&hex::encode(late_private.channel_id)).unwrap());
+        assert!(!db.channel_rotate_is_pending(&hex::encode(late_private.channel_id)).unwrap());
         assert!(!db.channel_rotate_is_pending(&hex::encode(late_public.channel_id)).unwrap());
+        // Nor later, for a member seen on 1.7.x.
+        let late_id = hex::encode(late_private.channel_id);
+        db.insert_channel_key_epoch(&late_id, 1, &[1; 32]).unwrap();
+        db.note_channel_v1_walk(&late_id, V1_CUT_OVER, 1, true, 300, 30).unwrap();
+        assert!(!db.take_channel_relink_rotation(&late_id, 10_000, 100, 1_000).unwrap());
+        // One held as a member and made ours again has its roster, so is owed it.
+        assert_eq!(
+            db.adopt_recovered_owned_channel(
+                &hex::encode(joined_private.channel_id),
+                &hex::encode(joined_private.pubkey),
+                "Joined",
+                "private",
+                &joined_private.seed(),
+                None,
+                &[0x43; 16],
+            )
+            .unwrap(),
+            RecoveredChannel::Adopted
+        );
+        assert!(db.channel_rotate_is_pending(&hex::encode(joined_private.channel_id)).unwrap());
         assert_eq!(
             db.adopt_recovered_owned_channel(&early_id, &hex::encode(early.pubkey), "Early", "private", &early.seed(), None, &[0x41; 16])
                 .unwrap(),
@@ -32421,6 +32726,34 @@ mod tests {
             stepped.iter().all(|row| row.timestamp > 1_000),
             "a saturated watermark second must be stepped over, not served again"
         );
+
+        // A banned member's run is left out, so what follows it is served.
+        let spammer = "5f".repeat(32);
+        for n in 0..3u8 {
+            db.insert_channel_message(
+                &channel_id,
+                &spammer,
+                "received",
+                "spam",
+                &format!("{:02x}", 0x50 + n).repeat(16),
+                1_100 + i64::from(n),
+                &"11".repeat(64),
+                false,
+            )
+            .unwrap();
+        }
+        let served = |db: &Database| -> Vec<i64> {
+            db.list_channel_messages_for_sync(&channel_id, 1_100, 2)
+                .unwrap()
+                .iter()
+                .map(|row| row.timestamp)
+                .collect()
+        };
+        assert_eq!(served(&db), vec![1_100, 1_101]);
+        assert!(db
+            .apply_channel_ban_action(&channel_id, &spammer, true, chrono::Utc::now().timestamp())
+            .unwrap());
+        assert_eq!(served(&db), vec![2_000, 3_000]);
         drop(db);
 
         remove_test_database(&path);

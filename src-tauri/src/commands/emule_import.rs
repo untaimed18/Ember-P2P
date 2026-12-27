@@ -181,6 +181,9 @@ pub async fn stage_emule_import(
             "eMule's Incoming folder cannot be Ember's download folder",
             &refused.0,
         ),
+        None if e.is::<emule_import::IncomingFolderInRoomLibrary>() => {
+            coded("settings_download_folder_room_library", e.to_string())
+        }
         None => coded_ctx("emule_import_stage_failed", "Could not prepare the import", e),
     })
 }

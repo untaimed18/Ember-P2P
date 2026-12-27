@@ -82,7 +82,7 @@
     type RateSamples,
   } from '$lib/xferRate';
   import { toastsFor } from '$lib/stores/toast';
-  const { toast, toastError, toastSuccess } = toastsFor('channels');
+  const { toast, toastError, toastSuccess, toastWarning } = toastsFor('channels');
   import { aroundPlaceholder, translateError } from '$lib/i18n';
   import { isServer } from '$lib/runtime';
   import { plural } from '$lib/plural';
@@ -112,6 +112,8 @@
     enterChannel,
     forgetChannel,
     gatherChannels,
+    refreshChannelSizes,
+    type ChannelSizeUpdate,
     getChannelInvite,
     joinChannel,
     leaveChannel,
@@ -245,6 +247,16 @@
    *  per-row lookups below pay for tracking a list that can run to hundreds. */
   let discovered: GatheredChannelInfo[] = $state.raw([]);
   let discoveredById = $derived(new Map(discovered.map((item) => [item.channel_id, item])));
+  /** Sizes Discover ranks on: each room's first known one, brought up to date
+   *  only when a walk ends. The counts themselves change every few seconds, and
+   *  ranking on those would move the rows under the pointer. */
+  let directoryCounts: ReadonlyMap<string, number | null> = $state.raw(new Map());
+  /** How often the counts of rooms we are not in are looked up. */
+  const ROOM_SIZES_MS = 30_000;
+  let sizingRooms = false;
+  let sizeRoomsAgain = false;
+  /** Set as the page goes, for work still waiting on an answer. */
+  let pageGone = false;
   let copyingInvite = $state(false);
   let deletingOwned = $state(false);
   let transferring = $state(false);
@@ -1051,13 +1063,10 @@
   let storedChannelIds = $derived(new Set(channelList.map((c) => c.channel_id)));
   /**
    * Largest rooms first; see `rankRooms`. Joined rooms rank on their whole
-   * roster (`roster_count`), Discover rooms on the size the directory
-   * reports. Neither is the chip's present-now count, which moves as people
-   * come and go and would shuffle the list under the pointer.
+   * roster (`roster_count`), Discover rooms on `directoryCounts`. Neither is
+   * the chip's present-now count, which moves as people come and go and would
+   * shuffle the list under the pointer.
    */
-  let directoryCounts = $derived(
-    new Map([...discoveredById].map(([id, item]) => [id, item.member_count])),
-  );
   let sortedChannels = $derived(rankRooms(directoryList, directoryCounts));
   let visibleChannels = $derived.by(() => {
     const q = listQuery.trim().toLowerCase();
@@ -1651,7 +1660,21 @@
     listCollapsedLoaded = true;
     loadChannels();
     void refreshDirectory(false);
-    // A background browse is sixteen DHT walks plus sizing; skip it while the
+    const sizesTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshRoomSizes();
+    }, ROOM_SIZES_MS);
+    const onSizesVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void refreshRoomSizes();
+    };
+    document.addEventListener('visibilitychange', onSizesVisibilityChange);
+    let unlistenSizes: UnlistenFn | undefined;
+    listen<ChannelSizeUpdate>('ember:channel-size', (event) => applyRoomSize(event.payload))
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenSizes = fn;
+      })
+      .catch((e) => console.error('Failed to register channel-size listener:', e));
+    // A background browse is sixteen DHT walks; skip it while the
     // window is hidden or in the tray, like every other poll in the app, and
     // catch up once on the way back if a tick was skipped.
     let gatherMissedWhileHidden = false;
@@ -1849,6 +1872,7 @@
         byId.set(item.channel_id, withKnownMemberCount(item, byId.get(item.channel_id)));
       }
       discovered = [...byId.values()];
+      void refreshRoomSizes();
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -1875,6 +1899,10 @@
       cancelled = true;
       clearInterval(presenceTimer);
       document.removeEventListener('visibilitychange', tickPresenceClock);
+      pageGone = true;
+      clearInterval(sizesTimer);
+      document.removeEventListener('visibilitychange', onSizesVisibilityChange);
+      unlistenSizes?.();
       clearInterval(gatherTimer);
       document.removeEventListener('visibilitychange', onGatherVisibilityChange);
       unlistenMembers?.();
@@ -2390,6 +2418,43 @@
     }
   }
 
+  function rankOnCurrentSizes() {
+    directoryCounts = new Map(discovered.map((item) => [item.channel_id, item.member_count]));
+  }
+
+  /** Ask for the sizes of the rooms Discover lists. Each arrives on its own
+   *  event. Asked again at once when more rooms turned up meanwhile. */
+  async function refreshRoomSizes() {
+    if (sizingRooms) {
+      sizeRoomsAgain = true;
+      return;
+    }
+    sizingRooms = true;
+    try {
+      do {
+        sizeRoomsAgain = false;
+        const rooms = discovered.filter((item) => !item.joined && !item.private);
+        if (rooms.length > 0) await refreshChannelSizes(rooms);
+      } while (sizeRoomsAgain && !pageGone);
+    } catch {
+      // Not connected yet, or the network is busy: the next round asks again.
+    } finally {
+      sizingRooms = false;
+    }
+  }
+
+  function applyRoomSize(size: ChannelSizeUpdate) {
+    const { channel_id, member_count, friends_present } = size;
+    const known = discoveredById.get(channel_id);
+    if (!known || (known.member_count === member_count && known.friends_present === friends_present)) return;
+    if (directoryCounts.get(channel_id) == null) {
+      directoryCounts = new Map(directoryCounts).set(channel_id, member_count);
+    }
+    discovered = discovered.map((item) =>
+      item.channel_id === channel_id ? { ...item, member_count, friends_present } : item,
+    );
+  }
+
   async function refreshDirectory(notifyEmpty: boolean) {
     // A browse walks sixteen index shards and then sizes what it found, which
     // on a slow network can outlast the interval that started it. Without this
@@ -2413,16 +2478,21 @@
       if (discovered.length === 0) {
         try {
           discovered = await cachedChannels();
+          rankOnCurrentSizes();
         } catch {
           // A cold cache is the normal first run, not a failure to report.
         }
       }
+      void refreshRoomSizes();
       const result = await gatherChannels(gatherWalk);
       const prior = new Map(discovered.map((item) => [item.channel_id, item]));
       newCount = result.filter((item) => !item.joined && !prior.has(item.channel_id)).length;
       discovered = result.map((item) =>
         withKnownMemberCount(item, prior.get(item.channel_id)),
       );
+      rankOnCurrentSizes();
+      // The rooms this walk turned up have no size yet.
+      void refreshRoomSizes();
       await refreshChannels();
       found = result;
     } catch (e) {
@@ -2708,7 +2778,8 @@
     if (moderationBusy || roomGone(id)) return;
     moderatingMember = memberPubkey;
     try {
-      await banChannelMember(id, memberPubkey);
+      const ownerAway = await banChannelMember(id, memberPubkey);
+      if (ownerAway) toastWarning(m.channels_ban_owner_away());
       await refreshMembers(id, true);
       // Worth saying out loud: the removal also killed every invite link the
       // owner has ever handed out for this room.

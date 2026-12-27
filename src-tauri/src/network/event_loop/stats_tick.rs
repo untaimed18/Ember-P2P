@@ -161,6 +161,7 @@ pub(in crate::network) async fn on_stats_tick(
         flush_channel_member_touches(state, db);
         emit_channel_presence_deltas(state, app_handle);
         maybe_sync_channel_history(udp_socket, state, db, settings).await;
+        channel_gossip::finish_mod_resends(udp_socket, state, db).await;
         drain_channel_origin_retry(udp_socket, state, db).await;
         // After the drain, so a verdict reached on this tick is
         // reported on this tick rather than the next.

@@ -1954,6 +1954,26 @@ async fn save_settings_pass(
             "Choose the download folder with Browse before saving",
         ));
     }
+    // Before the release folder follows it there. Only a change: the walk of a
+    // library leaves out downloads where the two already overlap, and refusing
+    // every save until that is sorted out would help nobody.
+    if !settings.download_folder.is_empty()
+        && normalized_path_components(std::path::Path::new(&settings.download_folder))
+            != normalized_path_components(std::path::Path::new(&old_settings.download_folder))
+    {
+        let folder = std::path::PathBuf::from(&settings.download_folder);
+        let in_a_library =
+            tokio::task::spawn_blocking(move || crate::sharing::room_library::overlaps_download_folder(&folder))
+                .await
+                .map_err(|e| coded_ctx("settings_validation_task_failed", "Validation failed", e))?;
+        if in_a_library {
+            return Err(coded(
+                "settings_download_folder_room_library",
+                "That folder is in a room library, or is inside or around one, so the room could see \
+                 what is downloaded",
+            ));
+        }
+    }
     let release_folder_change = sync_release_share_folder(&mut settings).await?;
     refuse_unoffered_choices(&settings, &old_settings)?;
     {

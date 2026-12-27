@@ -63,6 +63,16 @@ const PREPARING_MAX: usize = 2;
 const LIST_RATE: (Duration, usize) = (Duration::from_secs(10), 40);
 /// Fetches one member may ask for, per window.
 const FETCH_RATE: (Duration, usize) = (Duration::from_secs(60), 12);
+/// Fetches we ask one member for, per window: under what they allow, since an
+/// owner on 1.9.2 or earlier drops the rest without a word.
+const ASK_RATE: (Duration, usize) = (Duration::from_secs(60), 10);
+/// How long a fetch over the rate waits to be told so. Builds up to 1.9.2 have
+/// no pace of their own: told at once, they asked for the next, and the next,
+/// and used up every fetch's tries in minutes. Inside the time they wait for an
+/// answer ([`FETCH_ANSWER_WAIT`]), which holds the receive that paces them.
+const BUSY_AFTER: Duration = Duration::from_secs(25);
+/// Asks in a row a member may leave unanswered before a fetch is given up on.
+const SILENT_TRIES: u32 = 3;
 /// How often the slower upkeep runs: lapsed announcements, rate windows, and
 /// announcing our own libraries again.
 const UPKEEP_EVERY: Duration = Duration::from_secs(1);
@@ -75,7 +85,7 @@ enum PullStage {
     /// Asked; no answer yet.
     Asked { at: Instant, tries: u32 },
     /// The owner is readying it; the offer follows.
-    Preparing { at: Instant },
+    Preparing { at: Instant, tries: u32 },
 }
 
 /// A file asked for from a member's library, by the transfer id it will
@@ -89,6 +99,8 @@ pub(super) struct Pull {
     pub(super) size: u64,
     download_folder: std::path::PathBuf,
     queued_at: Instant,
+    /// Asks in a row that went unanswered.
+    silent: u32,
     stage: PullStage,
 }
 
@@ -103,6 +115,19 @@ impl Pull {
     /// Asked for, so holding one of the receives the transfer cap allows.
     fn holds_a_receive(&self) -> bool {
         !matches!(self.stage, PullStage::Queued { .. })
+    }
+
+    /// Asked for at some time, so an answer or the offer may still come even
+    /// while it waits to be asked for again.
+    fn was_asked(&self) -> bool {
+        self.tries() > 0
+    }
+
+    /// How many times it has been asked for.
+    fn tries(&self) -> u32 {
+        match self.stage {
+            PullStage::Queued { tries, .. } | PullStage::Asked { tries, .. } | PullStage::Preparing { tries, .. } => tries,
+        }
     }
 }
 
@@ -157,6 +182,12 @@ pub(super) enum LibraryWork {
         xfer_id: [u8; 16],
         reason: FetchRefusal,
     },
+    /// A fetch over the rate, now due its answer.
+    OverRate {
+        channel_id: [u8; 16],
+        peer: [u8; 32],
+        xfer_id: [u8; 16],
+    },
     /// Taking up a fetched file's offer failed.
     AcceptFailed { xfer_id: [u8; 16], error: String },
 }
@@ -181,6 +212,10 @@ pub(super) struct LibraryState {
     announced: HashMap<[u8; 16], (Instant, u32)>,
     list_rates: HashMap<([u8; 16], [u8; 32]), VecDeque<Instant>>,
     fetch_rates: HashMap<([u8; 16], [u8; 32]), VecDeque<Instant>>,
+    /// When we asked each member for fetches of ours, over the last window.
+    ask_rates: HashMap<([u8; 16], [u8; 32]), VecDeque<Instant>>,
+    /// Fetches over the rate waiting for [`BUSY_AFTER`], by member.
+    over_rate: HashMap<([u8; 16], [u8; 32]), usize>,
     /// Fetches being readied, by transfer id, with the member each is for.
     preparing: HashMap<[u8; 16], ([u8; 16], [u8; 32])>,
     /// Transfers we are sending out of a library: the room, and the library
@@ -203,11 +238,33 @@ impl LibraryState {
             announced: HashMap::new(),
             list_rates: HashMap::new(),
             fetch_rates: HashMap::new(),
+            ask_rates: HashMap::new(),
+            over_rate: HashMap::new(),
             preparing: HashMap::new(),
             serving: HashMap::new(),
             upkeep_at: None,
             work_tx,
             work_rx,
+        }
+    }
+
+    /// Whether one more fetch over the rate is to be answered, late: as many of
+    /// one member's as they can have asked for at once. Counts it if so.
+    fn hold_over_rate(&mut self, channel_id: [u8; 16], peer: [u8; 32]) -> bool {
+        let held = self.over_rate.entry((channel_id, peer)).or_insert(0);
+        if *held >= ember::channel::XFER_MAX_ACTIVE {
+            return false;
+        }
+        *held += 1;
+        true
+    }
+
+    fn over_rate_answered(&mut self, channel_id: [u8; 16], peer: [u8; 32]) {
+        if let Some(held) = self.over_rate.get_mut(&(channel_id, peer)) {
+            *held -= 1;
+            if *held == 0 {
+                self.over_rate.remove(&(channel_id, peer));
+            }
         }
     }
 
@@ -250,6 +307,7 @@ impl LibraryState {
                 size: request.size,
                 download_folder: request.download_folder,
                 queued_at: now,
+                silent: 0,
                 stage: PullStage::Queued { not_before: None, tries: 0 },
             },
         );
@@ -260,7 +318,7 @@ impl LibraryState {
     /// offer it may still bring is turned down.
     fn give_up(&mut self, xfer_id: &[u8; 16], now: Instant) -> Option<Pull> {
         let pull = self.pulls.remove(xfer_id)?;
-        if pull.holds_a_receive() {
+        if pull.was_asked() {
             self.cancelled.insert(*xfer_id, now);
         }
         Some(pull)
@@ -285,7 +343,7 @@ impl LibraryState {
         let ours = self
             .pulls
             .get(&xfer_id)
-            .is_some_and(|pull| pull.channel_id == channel_id && pull.peer == sender && pull.holds_a_receive());
+            .is_some_and(|pull| pull.channel_id == channel_id && pull.peer == sender && pull.was_asked());
         if ours {
             if let Some(pull) = self.pulls.remove(&xfer_id) {
                 return OfferClaim::Pull(pull);
@@ -298,34 +356,69 @@ impl LibraryState {
     }
 
     /// The owner's answer to a fetch of ours. Returns the fetch and the status
-    /// it moves to when that is worth showing: back in the queue, or given up.
+    /// it moves to when that is worth showing: back in the queue, asked for
+    /// after all, or given up. `full` when no receive is free.
     fn on_fetch_answer(
         &mut self,
         channel_id: [u8; 16],
         sender: [u8; 32],
         xfer_id: [u8; 16],
         answer: &LibraryAnswer,
+        full: bool,
         now: Instant,
     ) -> Option<(Pull, &'static str)> {
         let pull = self.pulls.get_mut(&xfer_id)?;
-        if pull.channel_id != channel_id || pull.peer != sender || !pull.holds_a_receive() {
+        if pull.channel_id != channel_id || pull.peer != sender || !pull.was_asked() {
             return None;
         }
+        pull.silent = 0;
+        let tries = pull.tries();
         match answer {
             LibraryAnswer::Preparing => {
-                pull.stage = PullStage::Preparing { at: now };
-                None
+                // Late, for one back in the queue. Taking it up holds a
+                // receive again, and an owner that answered every fetch so
+                // would hold more than there are, from everyone else.
+                let late = !pull.holds_a_receive();
+                if late && full {
+                    return None;
+                }
+                pull.stage = PullStage::Preparing { at: now, tries };
+                late.then(|| (pull.clone(), "requested"))
             }
             LibraryAnswer::Refused(FetchRefusal::Busy) => {
-                let tries = match pull.stage {
-                    PullStage::Asked { tries, .. } => tries,
-                    _ => 0,
-                };
                 pull.stage = PullStage::Queued { not_before: Some(now + FETCH_RETRY_AFTER), tries };
                 Some((pull.clone(), "queued"))
             }
             _ => self.give_up(&xfer_id, now).map(|pull| (pull, "unavailable")),
         }
+    }
+
+    /// A fetch whose offer came while no receive was free, back in the queue.
+    fn put_back(&mut self, xfer_id: [u8; 16], mut pull: Pull, now: Instant) -> Pull {
+        let tries = pull.tries();
+        pull.stage = PullStage::Queued { not_before: Some(now + FETCH_RETRY_AFTER), tries };
+        self.pulls.insert(xfer_id, pull.clone());
+        pull
+    }
+
+    /// Fetches nobody answered, back in the queue to be asked for again: the
+    /// request or its answer may have been lost on the way, or dropped by an
+    /// owner on 1.9.2 or earlier who had been asked too often. One left
+    /// unanswered [`SILENT_TRIES`] times is left for [`Self::lapse`].
+    fn ask_again(&mut self, now: Instant) -> Vec<([u8; 16], Pull)> {
+        let mut again = Vec::new();
+        for (id, pull) in &mut self.pulls {
+            let PullStage::Asked { at, tries } = pull.stage else {
+                continue;
+            };
+            if now.saturating_duration_since(at) <= FETCH_ANSWER_WAIT || pull.silent + 1 >= SILENT_TRIES {
+                continue;
+            }
+            pull.silent += 1;
+            pull.stage = PullStage::Queued { not_before: Some(now + FETCH_RETRY_AFTER), tries };
+            again.push((*id, pull.clone()));
+        }
+        again
     }
 
     /// Fetches whose wait has run out, given up on.
@@ -336,7 +429,7 @@ impl LibraryState {
             .iter()
             .filter(|(_, pull)| match pull.stage {
                 PullStage::Asked { at, .. } => now.saturating_duration_since(at) > FETCH_ANSWER_WAIT,
-                PullStage::Preparing { at } => now.saturating_duration_since(at) > FETCH_PREPARE_WAIT,
+                PullStage::Preparing { at, .. } => now.saturating_duration_since(at) > FETCH_PREPARE_WAIT,
                 PullStage::Queued { tries, .. } => tries >= FETCH_TRIES,
             })
             .map(|(id, _)| *id)
@@ -351,18 +444,39 @@ impl LibraryState {
         self.pulls.values().filter(|pull| pull.holds_a_receive()).count()
     }
 
-    /// Fetches to ask for now, oldest first, at most `free` of them.
+    /// Fetches to ask for now, at most `free` of them, and of one member no
+    /// more than [`ASK_RATE`] leaves. Oldest first, those left unanswered
+    /// behind the rest: a member who has gone offline answers none of theirs,
+    /// and each holds a receive while it waits.
     fn due(&self, free: usize, now: Instant) -> Vec<[u8; 16]> {
-        let mut due: Vec<([u8; 16], Instant)> = self
+        let mut due: Vec<([u8; 16], (u32, Instant))> = self
             .pulls
             .iter()
             .filter(|(_, pull)| {
                 matches!(pull.stage, PullStage::Queued { not_before, .. } if not_before.is_none_or(|at| at <= now))
             })
-            .map(|(id, pull)| (*id, pull.queued_at))
+            .map(|(id, pull)| (*id, (pull.silent, pull.queued_at)))
             .collect();
-        due.sort_by_key(|(_, queued_at)| *queued_at);
-        due.into_iter().take(free).map(|(id, _)| id).collect()
+        due.sort_by_key(|(_, order)| *order);
+        let mut left: HashMap<([u8; 16], [u8; 32]), usize> = HashMap::new();
+        due.into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                let Some(owner) = self.pulls.get(id).map(|pull| (pull.channel_id, pull.peer)) else {
+                    return false;
+                };
+                let left = left.entry(owner).or_insert_with(|| {
+                    let recent = self.ask_rates.get(&owner).map_or(0, |asks| {
+                        asks.iter().filter(|at| now.saturating_duration_since(**at) < ASK_RATE.0).count()
+                    });
+                    ASK_RATE.1.saturating_sub(recent)
+                });
+                let may = *left > 0;
+                *left = left.saturating_sub(1);
+                may
+            })
+            .take(free)
+            .collect()
     }
 
     /// Note that a fetch was asked for, or could not be sent and waits to be
@@ -375,6 +489,11 @@ impl LibraryState {
         };
         if sent {
             pull.stage = PullStage::Asked { at: now, tries };
+            let asks = self.ask_rates.entry((pull.channel_id, pull.peer)).or_default();
+            asks.push_back(now);
+            while asks.len() > ASK_RATE.1 {
+                asks.pop_front();
+            }
             Some(pull.clone())
         } else {
             pull.stage = PullStage::Queued { not_before: Some(now + FETCH_RETRY_AFTER), tries };
@@ -587,12 +706,29 @@ async fn on_request(
         return;
     }
     let now = Instant::now();
+    // The same fetch again while its file is readied: they missed that it is.
+    // Ahead of the rate, whose answer would send them back to their queue.
+    if matches!(request, LibraryRequest::Fetch { .. })
+        && state.room_library.preparing.get(&request_id) == Some(&(channel_id, sender))
+    {
+        send_answer(socket, state, db, channel_id, sender, request_id, &LibraryAnswer::Preparing).await;
+        return;
+    }
     let (rates, (window, limit)) = match request {
         LibraryRequest::List { .. } => (&mut state.room_library.list_rates, LIST_RATE),
         LibraryRequest::Fetch { .. } => (&mut state.room_library.fetch_rates, FETCH_RATE),
     };
     if !ember::channel::rate_window_allow(rates.entry((channel_id, sender)).or_default(), now, window, limit) {
         debug!("Room library: a member is asking faster than the rate allows");
+        // Told so, a fetch goes back in their queue; unanswered, builds up to
+        // 1.9.2 gave the file up for lost. Told late, see `BUSY_AFTER`.
+        if matches!(request, LibraryRequest::Fetch { .. }) && state.room_library.hold_over_rate(channel_id, sender) {
+            let work = state.room_library.work_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(BUSY_AFTER).await;
+                let _ = work.send(LibraryWork::OverRate { channel_id, peer: sender, xfer_id: request_id });
+            });
+        }
         return;
     }
     // No stamp of the sender's own: what authenticates the request covers none.
@@ -622,8 +758,8 @@ async fn on_request(
         LibraryRequest::Fetch { file, size } => {
             let xfer_id = request_id;
             let library = &state.room_library;
-            // The same fetch again, while its file is readied or sent: the
-            // answer it is waiting for is already on its way. Or an id the
+            // The same fetch again, while its file is sent: the answer it is
+            // waiting for is already on its way. Or an id the
             // asker chose that a transfer here already goes by, in either
             // direction: the transfer maps are keyed by it, so it is not
             // offered a second time under one.
@@ -690,6 +826,11 @@ async fn on_request(
     }
 }
 
+/// Receives running, being readied, or held for the offer of a fetch.
+fn receives_held(state: &NetworkState) -> usize {
+    state.xfer_recv.len() + state.xfer_accepting.len() + state.room_library.held_receives()
+}
+
 fn on_answer(
     state: &mut NetworkState,
     app_handle: &crate::host::AppHandle,
@@ -698,6 +839,7 @@ fn on_answer(
     request_id: [u8; 16],
     answer: LibraryAnswer,
 ) {
+    let full = receives_held(state) >= ember::channel::XFER_MAX_ACTIVE;
     let library = &mut state.room_library;
     if answer == LibraryAnswer::Closed && library.forget(channel_id, sender) {
         emit_heard(app_handle, &channel_id, &sender, false);
@@ -712,7 +854,7 @@ fn on_answer(
         }
         return;
     }
-    if let Some((pull, status)) = library.on_fetch_answer(channel_id, sender, request_id, &answer, Instant::now()) {
+    if let Some((pull, status)) = library.on_fetch_answer(channel_id, sender, request_id, &answer, full, Instant::now()) {
         emit_pull(app_handle, &request_id, &pull, status);
     }
 }
@@ -973,6 +1115,16 @@ pub(super) async fn accept_pulled_offer(
         emit_pull(app_handle, &xfer_id, &pull, "unavailable");
         return;
     }
+    // Late, for a fetch back in the queue, whose receive others have since
+    // taken. Busy rather than no: it is not remembered as an answer, so the
+    // file can still be asked for and offered under this id.
+    if receives_held(state) >= ember::channel::XFER_MAX_ACTIVE {
+        let reply = ember::channel::encode_xfer_reply(&key, &me, &offer.sender, &xfer_id, ember::channel::XferReply::Busy);
+        send_xfer_frame(socket, state, db, channel_id, offer.sender, &reply).await;
+        let pull = state.room_library.put_back(xfer_id, pull, Instant::now());
+        emit_pull(app_handle, &xfer_id, &pull, "queued");
+        return;
+    }
     let pending = |name: String| ember::xfer::PendingOffer {
         channel_id,
         peer: offer.sender,
@@ -1012,6 +1164,9 @@ pub(super) async fn drive_room_libraries(
         .room_library
         .asks
         .retain(|_, ask| now.saturating_duration_since(ask.sent_at) < ASK_WAIT);
+    for (xfer_id, pull) in state.room_library.ask_again(now) {
+        emit_pull(app_handle, &xfer_id, &pull, "queued");
+    }
     for (xfer_id, pull) in state.room_library.lapse(now) {
         emit_pull(app_handle, &xfer_id, &pull, "unavailable");
     }
@@ -1019,8 +1174,7 @@ pub(super) async fn drive_room_libraries(
     state.room_library.serving.retain(|xfer_id, _| sending.contains_key(xfer_id));
 
     // Fetches whose turn has come, oldest first, while receives are free.
-    let held = state.xfer_recv.len() + state.xfer_accepting.len() + state.room_library.held_receives();
-    let free = ember::channel::XFER_MAX_ACTIVE.saturating_sub(held);
+    let free = ember::channel::XFER_MAX_ACTIVE.saturating_sub(receives_held(state));
     for xfer_id in state.room_library.due(free, now) {
         let Some((channel_id, peer, request)) = state
             .room_library
@@ -1048,8 +1202,8 @@ pub(super) async fn drive_room_libraries(
         emit_heard(app_handle, &channel_id, &member, false);
     }
     let library = &mut state.room_library;
-    for rates in [&mut library.list_rates, &mut library.fetch_rates] {
-        ember::channel::prune_rate_windows(rates, now, FETCH_RATE.0.max(LIST_RATE.0));
+    for rates in [&mut library.list_rates, &mut library.fetch_rates, &mut library.ask_rates] {
+        ember::channel::prune_rate_windows(rates, now, FETCH_RATE.0.max(LIST_RATE.0).max(ASK_RATE.0));
     }
     let open = crate::sharing::room_library::open_rooms();
     state.room_library.announced.retain(|room, _| open.contains(room));
@@ -1093,6 +1247,20 @@ async fn apply_work(
                 && channel_member_on_roster(state, db, channel_id, &peer)
             {
                 send_answer(socket, state, db, channel_id, peer, xfer_id, &LibraryAnswer::Refused(reason)).await;
+            }
+        }
+        LibraryWork::OverRate { channel_id, peer, xfer_id } => {
+            state.room_library.over_rate_answered(channel_id, peer);
+            // Asked again since and taken on: busy would send it back.
+            if state.room_library.preparing.contains_key(&xfer_id) || state.xfer_send.contains_key(&xfer_id) {
+                return;
+            }
+            let room = cached_channel_view(state, db, channel_id).map(|view| view.row);
+            if room.is_some_and(|row| room_allows_library(state, db, &row, channel_id))
+                && channel_member_on_roster(state, db, channel_id, &peer)
+            {
+                let busy = LibraryAnswer::Refused(FetchRefusal::Busy);
+                send_answer(socket, state, db, channel_id, peer, xfer_id, &busy).await;
             }
         }
         LibraryWork::Offer { offer, folders } => {
@@ -1219,7 +1387,7 @@ mod tests {
         assert!(matches!(library.claim(ROOM, STRANGER, first), OfferClaim::None));
         assert!(matches!(library.claim(OTHER_ROOM, OWNER, first), OfferClaim::None));
         // The owner readies it, then offers it.
-        assert!(library.on_fetch_answer(ROOM, OWNER, first, &LibraryAnswer::Preparing, now).is_none());
+        assert!(library.on_fetch_answer(ROOM, OWNER, first, &LibraryAnswer::Preparing, false, now).is_none());
         let OfferClaim::Pull(pull) = library.claim(ROOM, OWNER, first) else {
             panic!("the offer of a fetch asked for is ours");
         };
@@ -1273,7 +1441,7 @@ mod tests {
             assert_eq!(library.due(4, now), vec![fetch]);
             library.asked(&fetch, true, now);
             let (_, status) = library
-                .on_fetch_answer(ROOM, OWNER, fetch, &LibraryAnswer::Refused(FetchRefusal::Busy), now)
+                .on_fetch_answer(ROOM, OWNER, fetch, &LibraryAnswer::Refused(FetchRefusal::Busy), false, now)
                 .unwrap();
             assert_eq!(status, "queued");
             assert!(library.due(4, now).is_empty(), "waits before it is asked again");
@@ -1296,7 +1464,7 @@ mod tests {
         ] {
             let fetch = queued(&mut library, n, now);
             library.asked(&fetch, true, now);
-            let (_, status) = library.on_fetch_answer(ROOM, OWNER, fetch, &answer, now).unwrap();
+            let (_, status) = library.on_fetch_answer(ROOM, OWNER, fetch, &answer, false, now).unwrap();
             assert_eq!(status, "unavailable");
             // An offer it was already readying is turned down, not prompted for.
             assert!(matches!(library.claim(ROOM, OWNER, fetch), OfferClaim::Cancelled));
@@ -1310,8 +1478,8 @@ mod tests {
         let fetch = queued(&mut library, 1, now);
         library.asked(&fetch, true, now);
         let gone = LibraryAnswer::Refused(FetchRefusal::Gone);
-        assert!(library.on_fetch_answer(ROOM, STRANGER, fetch, &gone, now).is_none());
-        assert!(library.on_fetch_answer(OTHER_ROOM, OWNER, fetch, &gone, now).is_none());
+        assert!(library.on_fetch_answer(ROOM, STRANGER, fetch, &gone, false, now).is_none());
+        assert!(library.on_fetch_answer(OTHER_ROOM, OWNER, fetch, &gone, false, now).is_none());
         assert_eq!(library.pulls.len(), 1);
     }
 
@@ -1323,8 +1491,10 @@ mod tests {
         let readying = queued(&mut library, 2, now);
         library.asked(&silent, true, now);
         library.asked(&readying, true, now);
-        library.on_fetch_answer(ROOM, OWNER, readying, &LibraryAnswer::Preparing, now);
+        library.on_fetch_answer(ROOM, OWNER, readying, &LibraryAnswer::Preparing, false, now);
+        library.pulls.get_mut(&silent).unwrap().silent = SILENT_TRIES - 1;
         let later = now + FETCH_ANSWER_WAIT + Duration::from_secs(1);
+        assert!(library.ask_again(later).is_empty(), "asked often enough");
         let lapsed: Vec<[u8; 16]> = library.lapse(later).into_iter().map(|(id, _)| id).collect();
         assert_eq!(lapsed, vec![silent], "a file being readied has longer");
         assert!(matches!(library.claim(ROOM, OWNER, silent), OfferClaim::Cancelled));
@@ -1336,6 +1506,146 @@ mod tests {
         library.give_up(&gone, now);
         library.lapse(now + CANCELLED_FOR + Duration::from_secs(1));
         assert!(matches!(library.claim(ROOM, OWNER, gone), OfferClaim::None));
+    }
+
+    /// An ask or its answer can be lost, so an unanswered fetch goes round
+    /// again; one asked for that many times unanswered is given up on, and an
+    /// answer in between starts the count over.
+    #[test]
+    fn an_unanswered_fetch_is_asked_for_again_before_it_is_given_up_on() {
+        let mut library = LibraryState::new();
+        let mut now = Instant::now();
+        let fetch = queued(&mut library, 1, now);
+        let mut unanswered = |library: &mut LibraryState| {
+            assert_eq!(library.due(4, now), vec![fetch]);
+            library.asked(&fetch, true, now);
+            now += FETCH_ANSWER_WAIT + Duration::from_secs(1);
+            let again = library.ask_again(now).len();
+            let lapsed = library.lapse(now).len();
+            now += FETCH_RETRY_AFTER;
+            (again, lapsed)
+        };
+        assert_eq!(unanswered(&mut library), (1, 0));
+        let busy = LibraryAnswer::Refused(FetchRefusal::Busy);
+        library.on_fetch_answer(ROOM, OWNER, fetch, &busy, false, Instant::now() - FETCH_RETRY_AFTER);
+        for _ in 1..SILENT_TRIES {
+            assert_eq!(unanswered(&mut library), (1, 0));
+        }
+        assert_eq!(unanswered(&mut library), (0, 1));
+    }
+
+    /// Back in the queue after being asked for, a fetch still knows the
+    /// owner's late answer and its offer for its own, rather than leaving the
+    /// offer to be prompted for.
+    #[test]
+    fn a_late_answer_finds_the_fetch_it_is_for() {
+        let mut library = LibraryState::new();
+        let now = Instant::now();
+        let later = now + FETCH_ANSWER_WAIT + Duration::from_secs(1);
+        let (offered, readying, dropped) =
+            (queued(&mut library, 1, now), queued(&mut library, 2, now), queued(&mut library, 3, now));
+        for fetch in [offered, readying, dropped] {
+            library.asked(&fetch, true, now);
+        }
+        assert_eq!(library.ask_again(later).len(), 3);
+        assert_eq!(library.held_receives(), 0);
+        assert!(matches!(library.claim(ROOM, OWNER, offered), OfferClaim::Pull(_)));
+        library.on_fetch_answer(ROOM, OWNER, readying, &LibraryAnswer::Preparing, false, later);
+        assert!(matches!(library.pulls[&readying].stage, PullStage::Preparing { .. }));
+        library.give_up(&dropped, later);
+        assert!(matches!(library.claim(ROOM, OWNER, dropped), OfferClaim::Cancelled));
+    }
+
+    /// Late answers do not hold more receives than there are, an offer with
+    /// none free goes back in the queue with its tries, and none of it is a
+    /// fresh start.
+    #[test]
+    fn a_late_answer_takes_no_receive_when_none_is_free() {
+        let mut library = LibraryState::new();
+        let now = Instant::now();
+        let later = now + FETCH_ANSWER_WAIT + Duration::from_secs(1);
+        let fetch = queued(&mut library, 1, now);
+        library.asked(&fetch, true, now);
+        library.ask_again(later);
+        assert!(library.on_fetch_answer(ROOM, OWNER, fetch, &LibraryAnswer::Preparing, true, later).is_none());
+        assert_eq!(library.held_receives(), 0);
+        let (_, status) = library
+            .on_fetch_answer(ROOM, OWNER, fetch, &LibraryAnswer::Preparing, false, later)
+            .expect("shown as asked for again");
+        assert_eq!(status, "requested");
+        assert_eq!(library.held_receives(), 1);
+        // One that already holds its receive is readied however full it is.
+        assert!(library.on_fetch_answer(ROOM, OWNER, fetch, &LibraryAnswer::Preparing, true, later).is_none());
+        assert_eq!(library.held_receives(), 1);
+
+        let OfferClaim::Pull(pull) = library.claim(ROOM, OWNER, fetch) else {
+            panic!("ours");
+        };
+        let pull = library.put_back(fetch, pull, later);
+        assert_eq!(pull.tries(), 1);
+        assert!(library.due(4, later).is_empty());
+        assert_eq!(library.due(4, later + FETCH_RETRY_AFTER), vec![fetch]);
+        assert!(matches!(library.claim(ROOM, OWNER, fetch), OfferClaim::Pull(_)), "still ours");
+    }
+
+    /// Fetches of a member who has gone quiet wait behind those not tried yet.
+    #[test]
+    fn an_unanswered_fetch_waits_behind_untried_ones() {
+        let mut library = LibraryState::new();
+        let now = Instant::now();
+        let silent = queued(&mut library, 1, now);
+        library.asked(&silent, true, now);
+        let mut other = request(2);
+        other.peer = STRANGER;
+        library.queue(other, id(2), now + Duration::from_secs(5)).unwrap();
+        let later = now + FETCH_ANSWER_WAIT + Duration::from_secs(1);
+        library.ask_again(later);
+        assert_eq!(library.due(1, later + FETCH_RETRY_AFTER), vec![id(2)]);
+        assert_eq!(library.due(2, later + FETCH_RETRY_AFTER), vec![id(2), silent]);
+    }
+
+    /// As many over-rate fetches of one member are answered as they can have
+    /// asked at once, within the time an asker waits.
+    #[test]
+    fn over_rate_fetches_are_answered_late_and_a_few_at_a_time() {
+        assert!(BUSY_AFTER < FETCH_ANSWER_WAIT);
+        let mut library = LibraryState::new();
+        for _ in 0..ember::channel::XFER_MAX_ACTIVE {
+            assert!(library.hold_over_rate(ROOM, STRANGER));
+        }
+        assert!(!library.hold_over_rate(ROOM, STRANGER));
+        assert!(library.hold_over_rate(OTHER_ROOM, STRANGER));
+        library.over_rate_answered(ROOM, STRANGER);
+        assert!(library.hold_over_rate(ROOM, STRANGER));
+        for _ in 0..ember::channel::XFER_MAX_ACTIVE {
+            library.over_rate_answered(ROOM, STRANGER);
+        }
+        library.over_rate_answered(OTHER_ROOM, STRANGER);
+        assert!(library.over_rate.is_empty());
+    }
+
+    /// One member is asked no faster than they answer, and waiting on them
+    /// does not hold up what others have.
+    #[test]
+    fn one_member_is_not_asked_faster_than_they_allow() {
+        assert!(ASK_RATE.1 < FETCH_RATE.1 && ASK_RATE.0 >= FETCH_RATE.0);
+        let mut library = LibraryState::new();
+        let now = Instant::now();
+        for n in 0..30u8 {
+            library.queue(request(n), id(n), now + Duration::from_millis(u64::from(n))).unwrap();
+        }
+        let mut other = request(100);
+        other.peer = STRANGER;
+        library.queue(other, id(100), now + Duration::from_secs(1)).unwrap();
+        let first = library.due(usize::MAX, now);
+        assert_eq!(first.len(), ASK_RATE.1 + 1);
+        assert!(first.contains(&id(100)));
+        for fetch in first.iter().take(4) {
+            library.asked(fetch, true, now);
+            library.claim(ROOM, OWNER, *fetch);
+        }
+        assert_eq!(library.due(usize::MAX, now).len(), ASK_RATE.1 - 4 + 1);
+        assert_eq!(library.due(usize::MAX, now + ASK_RATE.0).len(), ASK_RATE.1 + 1);
     }
 
     #[test]

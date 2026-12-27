@@ -463,8 +463,27 @@ export interface GatheredChannelBatch {
   channels: GatheredChannelInfo[];
 }
 
+/** One `ember:channel-size` payload. */
+export interface ChannelSizeUpdate {
+  channel_id: string;
+  member_count: number;
+  friends_present: number;
+}
+
+/** Look up how many members are present in public rooms this device is not in.
+ *  Each is sent on `ember:channel-size` as it is read. A long list is worked
+ *  through over several calls, and a room asked about moments ago is skipped. */
+export async function refreshChannelSizes(
+  rooms: readonly Pick<GatheredChannelInfo, 'channel_id' | 'pubkey'>[],
+): Promise<void> {
+  return invoke('refresh_channel_sizes', {
+    rooms: rooms.map(({ channel_id, pubkey }) => ({ channel_id, pubkey })),
+  });
+}
+
 /** What the last walk found, from the local cache and without touching the
- *  network. Hints only — the walk that follows is what confirms them. */
+ *  network, with the member counts read since Ember started. Hints only — the
+ *  walk that follows is what confirms them. */
 export async function cachedChannels(): Promise<GatheredChannelInfo[]> {
   return invoke('cached_channels');
 }
@@ -484,7 +503,9 @@ export async function renameChannel(channelId: string, name: string): Promise<Ch
   return invoke('rename_channel', { channelId, name });
 }
 
-export async function banChannelMember(channelId: string, memberPubkey: string): Promise<void> {
+/** True when the ban waits on an owner who is offline: they decide the room's
+ *  bans, and may undo a moderator's they never heard of. */
+export async function banChannelMember(channelId: string, memberPubkey: string): Promise<boolean> {
   return invoke('ban_channel_member', { channelId, memberPubkey });
 }
 

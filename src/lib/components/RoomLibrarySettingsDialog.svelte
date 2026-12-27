@@ -299,6 +299,9 @@
               {#each info.stats.unreadable as folder (folder)}
                 <p class="note warn"><bdi dir="auto">{m.channels_library_unreadable({ path: folder })}</bdi></p>
               {/each}
+              {#each info.stats.downloads as folder (folder)}
+                <p class="note warn"><bdi dir="auto">{m.channels_library_downloads_hidden({ path: folder })}</bdi></p>
+              {/each}
             </section>
           {/if}
         {/if}

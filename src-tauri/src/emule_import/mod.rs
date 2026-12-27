@@ -1396,6 +1396,19 @@ impl std::fmt::Display for IncomingFolderRefused {
 
 impl std::error::Error for IncomingFolderRefused {}
 
+/// eMule's Incoming folder, chosen as Ember's download folder, is in, inside or
+/// around a room's library.
+#[derive(Debug)]
+pub struct IncomingFolderInRoomLibrary;
+
+impl std::fmt::Display for IncomingFolderInRoomLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("eMule's Incoming folder is in a room library, or is inside or around one")
+    }
+}
+
+impl std::error::Error for IncomingFolderInRoomLibrary {}
+
 /// eMule's Incoming folder, as the download folder an import would set.
 fn incoming_download_folder(scan: &Scan) -> Option<String> {
     scan.prefs
@@ -1419,6 +1432,13 @@ fn stage_scan(
         if let Some(folder) = incoming_download_folder(scan) {
             if crate::commands::settings::validate_download_folder(&folder).is_err() {
                 return Err(IncomingFolderRefused(folder).into());
+            }
+            // As a settings save has it: only when that would move it there.
+            let parts = |path: &str| crate::commands::settings::normalized_path_components(Path::new(path));
+            if parts(&folder) != parts(current_download_folder)
+                && crate::sharing::room_library::overlaps_download_folder(Path::new(&folder))
+            {
+                return Err(IncomingFolderInRoomLibrary.into());
             }
         }
     }

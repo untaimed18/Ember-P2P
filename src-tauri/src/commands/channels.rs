@@ -3820,25 +3820,33 @@ pub(crate) async fn self_banned_from(
 /// (`owner_pubkey` empty) or the owner has no roster row at all: both mean this
 /// device has no evidence the owner is present, and absence of evidence has to
 /// read as absent for the caller's refusal to be worth anything.
-async fn owner_is_present(state: &AppState, row: &StoredChannel) -> bool {
+///
+/// Second, whether the roster shows them as here: sooner to call them gone,
+/// which suits a warning and not a refusal.
+async fn owner_standing(state: &AppState, row: &StoredChannel) -> (bool, bool) {
+    const ABSENT: (bool, bool) = (false, false);
     if row.owner_pubkey.is_empty() {
-        return false;
+        return ABSENT;
     }
     let db = state.db.clone();
     let id = row.channel_id.clone();
     let Ok(Ok(members)) = tokio::task::spawn_blocking(move || db.list_channel_members(&id)).await
     else {
-        return false;
+        return ABSENT;
     };
     let Ok(channel_id) = channel_id_bytes(&row.channel_id) else {
-        return false;
+        return ABSENT;
     };
     let marks = channel_presence::marks().lock().room(&channel_id);
     let now = chrono::Utc::now().timestamp();
-    members.iter().any(|member| {
-        member.member_pubkey.eq_ignore_ascii_case(&row.owner_pubkey)
-            && channel_presence::may_be_there(member.last_seen, marks.mark_hex(&member.member_pubkey), now)
-    })
+    members
+        .iter()
+        .find(|member| member.member_pubkey.eq_ignore_ascii_case(&row.owner_pubkey))
+        .map_or(ABSENT, |owner| {
+            let may_be_there = channel_presence::may_be_there(owner.last_seen, marks.mark_hex(&owner.member_pubkey), now);
+            let shown = marks.presence_hex(&owner.member_pubkey, owner.last_seen, now);
+            (may_be_there, shown != channel_presence::MemberPresence::Offline)
+        })
 }
 
 async fn moderation_power(
@@ -4890,6 +4898,18 @@ async fn apply_local_mod_ban(
         rollback(state, row, target, banned, ts).await?;
         return Err(coded_ctx("network_busy", "Network busy", e));
     }
+    // Kept for an owner who is away or missed it, and sent to them when they
+    // are next heard (`resend_mod_actions_to_owner`).
+    let db = state.db.clone();
+    let id = row.channel_id.clone();
+    let target_hex = hex::encode(target);
+    let kept = tokio::task::spawn_blocking(move || {
+        db.keep_channel_mod_action(&id, &target_hex, banned, &msg_id, ts, &plain)
+    })
+    .await;
+    if !matches!(kept, Ok(Ok(()))) {
+        tracing::warn!(channel_id = %row.channel_id, "could not keep a moderator action for the room's owner");
+    }
     // Only once the ban is both saved and announced. The gossip path tears these
     // down on the receiving side, but the device that issued the ban never sees
     // its own frame — so without this the moderator who evicted somebody was the
@@ -5132,13 +5152,16 @@ pub async fn rename_channel(
     channel_info_from_id(&state, &channel_id).await
 }
 
+/// Ban a member. Returns whether the ban waits on an owner who looks away: a
+/// moderator's, that the owner's next snapshot could lift if it is signed
+/// before the ban reaches them.
 #[ember_macros::command]
 pub async fn ban_channel_member(
     window: crate::host::WebviewWindow,
     state: crate::host::State<'_, AppState>,
     channel_id: String,
     member_pubkey: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     crate::commands::chat_window::require_main_window(&window)?;
     require_ember(&state).await?;
     if state.db.chat_locked() {
@@ -5321,7 +5344,8 @@ pub async fn ban_channel_member(
         // who found the room already has, so a ban there never claimed to take
         // reading rights away in the first place.
         refuse_protected_ban_target(&state, &channel_id, &pk).await?;
-        if row.visibility == CHANNEL_KIND_PRIVATE && !owner_is_present(&state, &row).await {
+        let (owner_present, owner_shown) = owner_standing(&state, &row).await;
+        if row.visibility == CHANNEL_KIND_PRIVATE && !owner_present {
             return Err(coded(
                 "channels_ban_owner_offline",
                 "Removing someone from a private room needs the room's owner online: \
@@ -5330,8 +5354,9 @@ pub async fn ban_channel_member(
             ));
         }
         apply_local_mod_ban(&state, &row, pk, true).await?;
+        return Ok(!owner_shown);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[ember_macros::command]
@@ -5914,18 +5939,18 @@ pub async fn claim_channel_ownership(
     channel_info_from_id(&state, &successor_id_hex).await
 }
 
-/// How many rooms one Discover pass will ask the network to size. Each costs a
-/// FIND_VALUE, so this is the ceiling on what browsing adds to a walk.
+/// How many rooms one round of sizing asks the network about. Each costs a
+/// FIND_VALUE or two, so this is the ceiling on what an open page adds. The
+/// rooms left out are the first of the next round.
 const MAX_PRESENCE_PROBE_ROOMS: usize = 24;
 
-/// Probe FIND_VALUEs started at once. The search manager holds 64 slots and
-/// a walk lasts 60s unless cancelled; 24 in parallel plus shard walks used
-/// to fill the table so new searches were silently rejected.
-const PRESENCE_PROBE_CONCURRENCY: usize = 6;
+/// Rooms sized at once. The search manager holds 64 slots and a walk lasts 60s
+/// unless cancelled; 24 in parallel plus shard walks used to fill the table so
+/// new searches were silently rejected.
+const PRESENCE_PROBE_CONCURRENCY: usize = 4;
 
-/// How long to wait for those counts. Far shorter than a shard walk's budget:
-/// the size is a decoration on a listing the browse has already produced, so a
-/// slow answer should be dropped rather than hold the whole result back.
+/// How long to wait for a room's presence. Far shorter than a shard walk's
+/// budget: another round asks again soon.
 const PRESENCE_PROBE_TIMEOUT_MS: u64 = 6_000;
 
 /// How recently a member must have announced themselves to be counted. Two
@@ -5934,110 +5959,218 @@ const PRESENCE_PROBE_TIMEOUT_MS: u64 = 6_000;
 /// which is all anyone is in a room we are not in.
 const PRESENCE_FRESH_SECS: i64 = channel::PRESENCE_FRESH_SECS;
 
-/// Count who is announcing themselves in public rooms we have not joined.
+/// Shortest gap between two lookups of one room's size, under the page's own
+/// period so a timer that runs a little early still gets a round.
+const ROOM_SIZE_MIN_GAP: Duration = Duration::from_secs(25);
+
+/// How long a size is shown without a newer one. Past it, none of those it
+/// counted is known to be there still.
+const ROOM_SIZE_KEEP: Duration = Duration::from_secs(PRESENCE_FRESH_SECS as u64);
+
+/// Rooms remembered. Public listings are free to publish.
+const MAX_ROOM_SIZES: usize = 2_048;
+
+/// What is known of the size of a public room we are not in.
+#[derive(Clone, Copy, Default)]
+struct RoomSize {
+    /// Members present, how many of them are friends, and when that was read.
+    read: Option<(i64, i64, std::time::Instant)>,
+    /// When it was last looked up, whether or not that got an answer.
+    asked: Option<std::time::Instant>,
+}
+
+impl RoomSize {
+    fn known(&self, now: std::time::Instant) -> Option<(i64, i64)> {
+        self.read
+            .filter(|(_, _, at)| now.saturating_duration_since(*at) < ROOM_SIZE_KEEP)
+            .map(|(count, friends, _)| (count, friends))
+    }
+}
+
+/// Room sizes by channel id, for as long as Ember runs. The page used to be
+/// the only place that had them, so leaving it lost them all, and they came
+/// back only once a whole Discover walk had finished.
+fn room_sizes() -> &'static parking_lot::Mutex<std::collections::HashMap<String, RoomSize>> {
+    static SIZES: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, RoomSize>>> =
+        std::sync::OnceLock::new();
+    SIZES.get_or_init(Default::default)
+}
+
+/// Put the sizes known now on `rows`.
+fn add_known_sizes(rows: &mut [GatheredChannelInfo]) {
+    let sizes = room_sizes().lock();
+    let now = std::time::Instant::now();
+    for row in rows {
+        if let Some((count, friends)) = sizes.get(&row.channel_id).and_then(|size| size.known(now)) {
+            row.member_count = Some(count);
+            row.friends_present = Some(friends);
+        }
+    }
+}
+
+/// The rooms of `rooms` to size this round, marked as asked: those never asked
+/// about first, then those asked longest ago, so a directory longer than one
+/// round is worked through rather than its first rooms asked every time.
+fn rooms_to_size(
+    sizes: &mut std::collections::HashMap<String, RoomSize>,
+    rooms: Vec<([u8; 16], [u8; 32])>,
+    now: std::time::Instant,
+) -> Vec<([u8; 16], [u8; 32])> {
+    if sizes.len() > MAX_ROOM_SIZES {
+        sizes.retain(|_, size| {
+            size.asked.is_some_and(|at| now.saturating_duration_since(at) < ROOM_SIZE_KEEP)
+        });
+    }
+    let mut due: Vec<_> = rooms
+        .into_iter()
+        .map(|room| (sizes.get(&hex::encode(room.0)).and_then(|size| size.asked), room))
+        .filter(|(asked, _)| asked.is_none_or(|at| now.saturating_duration_since(at) >= ROOM_SIZE_MIN_GAP))
+        .collect();
+    due.sort_by_key(|(asked, _)| *asked);
+    due.truncate(MAX_PRESENCE_PROBE_ROOMS);
+    for (_, (id, _)) in &due {
+        sizes.entry(hex::encode(id)).or_default().asked = Some(now);
+    }
+    due.into_iter().map(|(_, room)| room).collect()
+}
+
+/// The presence epochs in which a member who is here may have announced
+/// themselves last. The key changes every 15 minutes and a member announces
+/// every 10, so for most of an epoch some are still under the one before:
+/// looking only under the current one, the count fell to nothing at each change
+/// and took minutes to climb back.
+fn presence_epochs_to_count(now: i64) -> Vec<i64> {
+    let epoch = channel::presence_epoch(now);
+    let into = now - epoch * channel::PRESENCE_EPOCH_SECS;
+    if into <= channel::PRESENCE_REPUBLISH_SECS + channel::PRESENCE_RETRY_SECS {
+        vec![epoch, epoch - 1]
+    } else {
+        vec![epoch]
+    }
+}
+
+/// How many members the presence records in `blobs` show in a room now, and how
+/// many of them are friends: a public room's presence names each member by the
+/// identity key the friends list holds. A member's newest record stands, and
+/// between two as new, the one that says they left.
+fn count_present(
+    blobs: &[Vec<u8>],
+    channel_id: &[u8; 16],
+    friends: &std::collections::HashSet<[u8; 32]>,
+    now: i64,
+) -> (i64, i64) {
+    let mut newest: std::collections::HashMap<[u8; 32], (i64, bool)> = std::collections::HashMap::new();
+    for member in blobs
+        .iter()
+        .filter_map(|blob| SignedRecord::parse_channel_presence_member(blob, channel_id, None))
+    {
+        let said = (member.timestamp, member.departed);
+        newest
+            .entry(member.publisher_key)
+            .and_modify(|held| *held = (*held).max(said))
+            .or_insert(said);
+    }
+    let present = newest
+        .iter()
+        .filter(|(_, (at, departed))| !*departed && now.saturating_sub(*at) <= PRESENCE_FRESH_SECS);
+    let (mut count, mut friends_here) = (0, 0);
+    for (key, _) in present {
+        count += 1;
+        friends_here += i64::from(friends.contains(key));
+    }
+    (count, friends_here)
+}
+
+/// Whether a count stands. One that few nodes answered for says who is there,
+/// not who is missing, so it may not lower what is known, nor call a room empty.
+fn size_stands(count: i64, settled: bool, known: Option<i64>) -> bool {
+    settled || count >= known.unwrap_or(1)
+}
+
+/// Read one room's size. `None` when the network did not answer well enough
+/// to tell.
 ///
 /// A public room's presence key folds in `public_join_secret`, which *is* the
 /// channel pubkey, and its presence extra is unsealed — so a directory listing
 /// alone is enough to read the room's size. Private rooms fold in a real secret
 /// and stay uncountable on purpose, which is why they never reach here.
 ///
-/// Only the current epoch is asked for. A member who last announced under the
-/// previous key is missed for up to one republish interval. Rooms that time
-/// out or never answer stay `None`; a completed walk with no fresh live
-/// records is stamped 0. Each count comes with how many of those present are
-/// friends: a public room's presence names each member by the identity key
-/// the friends list holds.
-async fn probe_public_member_counts(
+/// One walk per key: extra FIND_VALUE keys intersect by `file_hash`, which
+/// would drop members who are only under one of them.
+async fn read_room_size(
     state: &AppState,
-    rooms: &[(String, String)],
-) -> Option<std::collections::HashMap<String, (i64, i64)>> {
-    use std::collections::{HashMap, HashSet};
-
+    channel_id: [u8; 16],
+    pubkey: [u8; 32],
+    friends: &std::collections::HashSet<[u8; 32]>,
+) -> Result<Option<(i64, i64)>, String> {
     let now = chrono::Utc::now().timestamp();
-    let epoch = channel::presence_epoch(now);
-    let mut wanted: HashMap<[u8; 16], String> = HashMap::new();
-    for (id_hex, pk_hex) in rooms.iter().take(MAX_PRESENCE_PROBE_ROOMS) {
-        let Some(id) = hex::decode(id_hex)
-            .ok()
-            .and_then(|b| <[u8; 16]>::try_from(b).ok())
-        else {
-            continue;
+    let secret = channel::public_join_secret(&pubkey);
+    let walks = futures::future::join_all(presence_epochs_to_count(now).into_iter().map(|epoch| {
+        let key = channel::presence_key(&channel_id, &secret, epoch);
+        find_raw_keys_counted(state, vec![key], PRESENCE_PROBE_TIMEOUT_MS)
+    }))
+    .await;
+    let mut blobs = Vec::new();
+    let mut settled = true;
+    for walk in walks {
+        let Some((found, responded)) = walk? else {
+            return Ok(None);
         };
-        let Some(pk) = hex::decode(pk_hex)
-            .ok()
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-        else {
-            continue;
-        };
-        let key = channel::presence_key(&id, &channel::public_join_secret(&pk), epoch);
-        wanted.insert(key, id_hex.clone());
+        settled &= responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE;
+        blobs.extend(found);
     }
-    if wanted.is_empty() {
-        return None;
+    let (count, friends_here) = count_present(&blobs, &channel_id, friends, now);
+    let known = room_sizes()
+        .lock()
+        .get(&hex::encode(channel_id))
+        .and_then(|size| size.known(std::time::Instant::now()))
+        .map(|(count, _)| count);
+    Ok(size_stands(count, settled, known).then_some((count, friends_here)))
+}
+
+/// A public room the page wants the size of.
+#[derive(serde::Deserialize)]
+pub struct RoomToSize {
+    pub channel_id: String,
+    pub pubkey: String,
+}
+
+/// One room's size, sent on `ember:channel-size` as soon as it is read.
+#[derive(Clone, serde::Serialize)]
+struct ChannelSizeUpdate {
+    channel_id: String,
+    member_count: i64,
+    friends_present: i64,
+}
+
+/// Look up how many members are present in `rooms`, public rooms we are not
+/// in, a round at a time (see [`rooms_to_size`]). Apart from the Discover walk,
+/// whose sixteen shards can take most of a minute: a size is worth having
+/// sooner and more often than a new listing.
+#[ember_macros::command]
+pub async fn refresh_channel_sizes(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    rooms: Vec<RoomToSize>,
+) -> Result<(), String> {
+    use futures::StreamExt;
+
+    require_ember(&state).await?;
+    let rooms: Vec<([u8; 16], [u8; 32])> = rooms
+        .into_iter()
+        .take(MAX_ROOM_SIZES)
+        .filter_map(|room| {
+            let pubkey = <[u8; 32]>::try_from(hex::decode(&room.pubkey).ok()?).ok()?;
+            let id = <[u8; 16]>::try_from(hex::decode(&room.channel_id).ok()?).ok()?;
+            (channel::channel_id_from_pubkey(&pubkey) == id).then_some((id, pubkey))
+        })
+        .collect();
+    let due = rooms_to_size(&mut room_sizes().lock(), rooms, std::time::Instant::now());
+    if due.is_empty() {
+        return Ok(());
     }
-    // One FIND_VALUE per presence key, the same pattern as the public-index
-    // shard walks. Batching independent rooms into extras AND-filters by
-    // file_hash, and MAX_FIND_VALUE_KEYS would truncate the rest to a
-    // confirmed 0 the UI treated as authoritative. A few at a time so the
-    // 64-slot search table is not filled by one Discover pass.
-    // Unordered: an ordered buffer keeps a finished walk's slot until every
-    // walk ahead of it is done, so one slow key would stall the rest.
-    let walks: Vec<_> = {
-        use futures::StreamExt;
-        futures::stream::iter(wanted.keys().copied())
-            .map(|key| async move {
-                (key, find_raw_keys_within(state, vec![key], PRESENCE_PROBE_TIMEOUT_MS).await)
-            })
-            .buffer_unordered(PRESENCE_PROBE_CONCURRENCY)
-            .collect()
-            .await
-    };
-    let mut members: HashMap<String, HashMap<[u8; 32], (i64, bool)>> = HashMap::new();
-    let mut answered: HashSet<String> = HashSet::new();
-    let mut any_answer = false;
-    for (key, walk) in walks {
-        let Some(blobs) = walk.unwrap_or(None) else {
-            continue;
-        };
-        any_answer = true;
-        let Some(id_hex) = wanted.get(&key) else {
-            continue;
-        };
-        answered.insert(id_hex.clone());
-        let Some(channel_id) = hex::decode(id_hex)
-            .ok()
-            .and_then(|b| <[u8; 16]>::try_from(b).ok())
-        else {
-            continue;
-        };
-        let per_room = members.entry(id_hex.clone()).or_default();
-        for blob in blobs {
-            if let Some(member) =
-                SignedRecord::parse_channel_presence_member(&blob, &channel_id, None)
-            {
-                match per_room.get(&member.publisher_key) {
-                    Some((ts, departed))
-                        if *ts > member.timestamp
-                            || (*ts == member.timestamp && *departed && !member.departed) => {}
-                    _ => {
-                        per_room.insert(
-                            member.publisher_key,
-                            (member.timestamp, member.departed),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    // Hearing nothing at all cannot be told apart from not being able to ask.
-    if !any_answer {
-        return None;
-    }
-    // A walked key that completed — including tombstone-only or empty —
-    // reports 0 rather than leaving the previous count on screen forever.
-    // Timeouts stay absent so the UI does not treat 0 as authoritative.
-    let friend_keys: HashSet<[u8; 32]> = {
-        let db = state.db.clone();
+    let db = state.db.clone();
+    let friends: std::collections::HashSet<[u8; 32]> =
         tokio::task::spawn_blocking(move || db.get_friend_public_keys())
             .await
             .ok()
@@ -6045,25 +6178,36 @@ async fn probe_public_member_counts(
             .unwrap_or_default()
             .into_iter()
             .map(|(_, key)| key)
-            .collect()
-    };
-    let mut out = HashMap::new();
-    for id in answered {
-        let present: Vec<&[u8; 32]> = members
-            .get(&id)
-            .map(|seen| {
-                seen.iter()
-                    .filter(|(_, (ts, departed))| {
-                        !*departed && now.saturating_sub(*ts) <= PRESENCE_FRESH_SECS
-                    })
-                    .map(|(key, _)| key)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let friends = present.iter().filter(|key| friend_keys.contains(**key)).count() as i64;
-        out.insert(id, (present.len() as i64, friends));
+            .collect();
+    let (state, friends) = (&*state, &friends);
+    // Unordered: an ordered buffer keeps a finished walk's slot until every
+    // walk ahead of it is done, so one slow key would stall the rest.
+    let mut reads = futures::stream::iter(due)
+        .map(|(id, pubkey)| async move { (id, read_room_size(state, id, pubkey, friends).await) })
+        .buffer_unordered(PRESENCE_PROBE_CONCURRENCY);
+    while let Some((id, read)) = reads.next().await {
+        let channel_id = hex::encode(id);
+        match read {
+            Ok(Some((member_count, friends_present))) => {
+                room_sizes().lock().entry(channel_id.clone()).or_default().read =
+                    Some((member_count, friends_present, std::time::Instant::now()));
+                let _ = app.emit(
+                    "ember:channel-size",
+                    ChannelSizeUpdate { channel_id, member_count, friends_present },
+                );
+            }
+            Ok(None) => {}
+            // Refused, not unanswered: the search table was full. First in the
+            // next round.
+            Err(error) => {
+                tracing::debug!(%channel_id, %error, "room size lookup refused");
+                if let Some(size) = room_sizes().lock().get_mut(&channel_id) {
+                    size.asked = None;
+                }
+            }
+        }
     }
-    Some(out)
+    Ok(())
 }
 
 /// Turn one shard's raw `FOUND_VALUE` blobs into public room listings, each
@@ -6359,11 +6503,13 @@ pub async fn gather_channels(
 
     let walk: String = walk.chars().take(GATHER_WALK_MAX).collect();
     let emit = |channels: &[GatheredChannelInfo]| {
+        let mut channels = channels.to_vec();
+        add_known_sizes(&mut channels);
         let _ = app.emit(
             "ember:channels-found",
             GatheredChannelBatch {
                 walk: &walk,
-                channels,
+                channels: &channels,
             },
         );
     };
@@ -6521,26 +6667,6 @@ pub async fn gather_channels(
         out.extend(carried);
     }
 
-    // A room the user has not joined shows no roster, so the directory is the
-    // only place its size can come from. Rooms we are already in are skipped:
-    // their own member table is both cheaper and more accurate.
-    let probe: Vec<(String, String)> = out
-        .iter()
-        .filter(|c| !c.private && !c.joined)
-        .map(|c| (c.channel_id.clone(), c.pubkey.clone()))
-        .collect();
-    if !probe.is_empty() {
-        if let Some(counts) = probe_public_member_counts(&state, &probe).await {
-            for item in out.iter_mut() {
-                if let Some((count, friends)) = counts.get(&item.channel_id) {
-                    item.member_count = Some(*count);
-                    item.friends_present = Some(*friends);
-                }
-            }
-            emit(&out);
-        }
-    }
-
     let listings: Vec<CachedChannel> = out
         .iter()
         .filter(|c| !carried_ids.contains(&c.channel_id))
@@ -6567,6 +6693,8 @@ pub async fn gather_channels(
     }
     *last_walk_rooms().lock() =
         Some((std::time::Instant::now(), out.iter().map(|c| c.channel_id.clone()).collect()));
+    // Read apart from this walk, by `refresh_channel_sizes`.
+    add_known_sizes(&mut out);
 
     Ok(out)
 }
@@ -6605,7 +6733,7 @@ pub async fn cached_channels(
         .map(|c| c.channel_id.clone())
         .chain(listed_deleted)
         .collect();
-    Ok(cached
+    let mut rows: Vec<GatheredChannelInfo> = cached
         .into_iter()
         .filter(|c| !hidden.contains(&c.channel_id))
         .map(|c| GatheredChannelInfo {
@@ -6614,14 +6742,15 @@ pub async fn cached_channels(
             pubkey: c.pubkey,
             name: c.name,
             private: false,
-            // Nobody's presence is cached, so the size stays unknown until the
-            // walk this cache is standing in for comes back.
+            // Not cached on disk: a size from before a restart says nothing.
             member_count: None,
             language: c.language,
             friends_present: None,
             listed_since: (c.first_seen > 0).then_some(c.first_seen),
         })
-        .collect())
+        .collect();
+    add_known_sizes(&mut rows);
+    Ok(rows)
 }
 
 /// Queue a signed record on the Ember DHT without waiting for STORE (or even
@@ -6681,19 +6810,10 @@ pub(crate) async fn publish_signed_record(
 
 /// `None` means the caller timed out (or the waiter was dropped) before the
 /// search completed. `Some(blobs)` — including empty — means the walk finished.
-async fn find_raw_keys_within(
-    state: &AppState,
-    keys: Vec<[u8; 16]>,
-    timeout_ms: u64,
-) -> Result<Option<Vec<Vec<u8>>>, String> {
-    Ok(find_raw_keys_counted(state, keys, timeout_ms)
-        .await?
-        .map(|(records, _)| records))
-}
-
-/// [`find_raw_keys_within`], also saying how many nodes answered the walk.
-/// An empty result is only evidence of absence when enough of them did: a
-/// walk whose contacts have all left finishes just as empty.
+/// Every record under `keys`, and how many nodes answered the walk, or `None`
+/// when it did not finish in time. An empty result is only evidence of absence
+/// when enough of them did: a walk whose contacts have all left finishes just
+/// as empty.
 pub(crate) async fn find_raw_keys_counted(
     state: &AppState,
     keys: Vec<[u8; 16]>,
@@ -7942,6 +8062,101 @@ mod tests {
         // room that never had a name already shows.
         assert_eq!(discovered_room_name("\u{200B}\u{FEFF}", &id), &id[..8]);
         assert_eq!(discovered_room_name("", &id), &id[..8]);
+    }
+
+    use ed25519_dalek::SigningKey;
+
+    fn presence_blob(room: &SigningKey, member: &SigningKey, departed: bool, at: i64) -> Vec<u8> {
+        let pubkey = room.verifying_key().to_bytes();
+        let record = SignedRecord::channel_presence_v1_at(
+            "Ann",
+            Default::default(),
+            channel::channel_id_from_pubkey(&pubkey),
+            pubkey,
+            &channel::public_join_secret(&pubkey),
+            false,
+            channel::presence_epoch(at),
+            departed,
+            &[7u8; 32],
+            member,
+            at,
+        );
+        [record.data.clone(), record.signature.to_vec()].concat()
+    }
+
+    /// A member can be under both epochs' keys, and counts once, by the newest
+    /// thing they said.
+    #[test]
+    fn a_rooms_size_counts_each_member_once_by_their_newest_record() {
+        let key = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+        let room = key(1);
+        let id = channel::channel_id_from_pubkey(&room.verifying_key().to_bytes());
+        let (ann, bob, cho, dee) = (key(2), key(3), key(4), key(5));
+        let now = chrono::Utc::now().timestamp();
+        let blobs = [
+            presence_blob(&room, &ann, false, now - 700),
+            presence_blob(&room, &ann, false, now - 60),
+            presence_blob(&room, &bob, false, now - 700),
+            presence_blob(&room, &bob, true, now - 60),
+            presence_blob(&room, &cho, false, now - PRESENCE_FRESH_SECS - 5),
+            presence_blob(&room, &dee, false, now - 30),
+            b"not a record".to_vec(),
+        ];
+        let friends = std::collections::HashSet::from([
+            dee.verifying_key().to_bytes(),
+            bob.verifying_key().to_bytes(),
+        ]);
+        assert_eq!(count_present(&blobs, &id, &friends, now), (2, 1), "Ann and Dee; Bob left, Cho is stale");
+        assert_eq!(count_present(&blobs, &[9u8; 16], &friends, now), (0, 0), "another room's");
+    }
+
+    /// The count dropped to nothing every 15 minutes, when the key changed and
+    /// nobody had announced under the new one yet.
+    #[test]
+    fn both_presence_epochs_count_until_everyone_has_announced_in_the_new_one() {
+        let start = 1_000 * channel::PRESENCE_EPOCH_SECS;
+        assert_eq!(presence_epochs_to_count(start), [1_000, 999]);
+        assert_eq!(presence_epochs_to_count(start + channel::PRESENCE_REPUBLISH_SECS), [1_000, 999]);
+        assert_eq!(presence_epochs_to_count(start + channel::PRESENCE_EPOCH_SECS - 1), [1_000]);
+        // Whoever is present announced in one of the epochs looked under.
+        for into in 0..channel::PRESENCE_EPOCH_SECS {
+            let announced = channel::presence_epoch(start + into - channel::PRESENCE_REPUBLISH_SECS);
+            assert!(presence_epochs_to_count(start + into).contains(&announced), "{into}s in");
+        }
+    }
+
+    #[test]
+    fn a_thin_answer_neither_empties_a_room_nor_lowers_its_size() {
+        assert!(size_stands(0, true, Some(4)), "enough nodes answered: they have gone");
+        assert!(!size_stands(0, false, None));
+        assert!(!size_stands(3, false, Some(4)));
+        assert!(size_stands(5, false, Some(4)));
+        assert!(size_stands(2, false, None));
+    }
+
+    /// Only the first 24 rooms of a directory were ever sized.
+    #[test]
+    fn a_long_directory_is_sized_a_round_at_a_time() {
+        let rooms: Vec<([u8; 16], [u8; 32])> = (0..40u8).map(|i| ([i; 16], [i; 32])).collect();
+        let mut sizes = std::collections::HashMap::new();
+        let start = std::time::Instant::now();
+        let first = rooms_to_size(&mut sizes, rooms.clone(), start);
+        assert_eq!(first, rooms[..MAX_PRESENCE_PROBE_ROOMS]);
+        let second = rooms_to_size(&mut sizes, rooms.clone(), start);
+        assert_eq!(second, rooms[MAX_PRESENCE_PROBE_ROOMS..], "the rest, and none twice so soon");
+        assert!(rooms_to_size(&mut sizes, rooms.clone(), start).is_empty());
+
+        let later = start + ROOM_SIZE_MIN_GAP;
+        assert_eq!(rooms_to_size(&mut sizes, rooms, later).len(), MAX_PRESENCE_PROBE_ROOMS);
+    }
+
+    #[test]
+    fn a_room_size_is_kept_until_it_says_nothing_any_more() {
+        let read_at = std::time::Instant::now();
+        let size = RoomSize { read: Some((4, 1, read_at)), asked: Some(read_at) };
+        assert_eq!(size.known(read_at + ROOM_SIZE_KEEP / 2), Some((4, 1)));
+        assert_eq!(size.known(read_at + ROOM_SIZE_KEEP), None);
+        assert_eq!(RoomSize::default().known(read_at), None);
     }
 
     fn listing(id: &str, name: &str, language: &str) -> GatheredChannelInfo {

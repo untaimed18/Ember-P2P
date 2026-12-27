@@ -2236,8 +2236,10 @@ mod beacon_flood_cap_tests {
 #[cfg(test)]
 mod presence_beat_tests {
     use super::rendezvous_room_selection_tests::room;
-    use super::{beat_stamp_due_at, rooms_due_a_beat};
-    use crate::network::ember::channel::{schedule_due, PRESENCE_ARRIVAL_RETRY_SECS, PRESENCE_BEAT_SECS};
+    use super::{beat_stamp_due_at, rooms_due_a_beat, rooms_longest_waiting, CHANNEL_MODERATION_FETCH_PER_TICK};
+    use crate::network::ember::channel::{
+        schedule_due, MODERATION_FETCH_SECS, PRESENCE_ARRIVAL_RETRY_SECS, PRESENCE_BEAT_SECS,
+    };
     use crate::storage::database::StoredChannel;
     use std::collections::HashMap;
 
@@ -2259,6 +2261,31 @@ mod presence_beat_tests {
         }
         assert_eq!(beat_at.len(), rooms.len());
         assert_eq!(longest, rooms.len() as i64);
+    }
+
+    /// Two rooms looked up a minute and each due again after five: with more
+    /// rooms than fit in that, every one still gets its turn, the quiet ones
+    /// at the end of the list included.
+    #[test]
+    fn a_quiet_room_is_still_looked_up_when_there_are_many() {
+        let rooms: Vec<StoredChannel> = (0..30).map(|n| room(n, true)).collect();
+        let mut asked = HashMap::new();
+        let mut last_turn = HashMap::new();
+        let mut longest = 0;
+        for tick in 0..120 {
+            let now = NOW + tick * 60;
+            let due = rooms_longest_waiting(rooms.iter(), &asked, now, |_| MODERATION_FETCH_SECS);
+            let turn: Vec<[u8; 16]> =
+                due.into_iter().take(CHANNEL_MODERATION_FETCH_PER_TICK).map(|(id, _)| id).collect();
+            for id in turn {
+                asked.insert(id, now);
+                if let Some(before) = last_turn.insert(id, now) {
+                    longest = longest.max(now - before);
+                }
+            }
+        }
+        assert_eq!(asked.len(), rooms.len());
+        assert_eq!(longest, 60 * (rooms.len() / CHANNEL_MODERATION_FETCH_PER_TICK) as i64);
     }
 
     #[test]
@@ -3859,14 +3886,30 @@ fn rooms_due_a_beat<'a>(
     beat_at: &HashMap<[u8; 16], i64>,
     now: i64,
 ) -> Vec<([u8; 16], &'a crate::storage::database::StoredChannel)> {
-    let mut due: Vec<(i64, [u8; 16], &crate::storage::database::StoredChannel)> = channels
-        .iter()
-        .filter(|ch| ch.in_room_now())
+    rooms_longest_waiting(channels.iter().filter(|ch| ch.in_room_now()), beat_at, now, |_| {
+        ember::channel::PRESENCE_BEAT_SECS
+    })
+}
+
+/// Those of `rooms` due something done every `interval` seconds, `done_at`
+/// being when each last had it, the longest without it first.
+///
+/// For every loop that does only a few rooms a tick. The roster is ordered by
+/// activity, and walked in that order the first rooms came due again before
+/// the rest had a turn: past about ten, a quiet room was never asked about
+/// again, so its bans, its new key and its new owner never arrived.
+fn rooms_longest_waiting<'a>(
+    rooms: impl Iterator<Item = &'a crate::storage::database::StoredChannel>,
+    done_at: &HashMap<[u8; 16], i64>,
+    now: i64,
+    interval: impl Fn(&crate::storage::database::StoredChannel) -> i64,
+) -> Vec<([u8; 16], &'a crate::storage::database::StoredChannel)> {
+    let mut due: Vec<(i64, [u8; 16], &crate::storage::database::StoredChannel)> = rooms
         .filter_map(|ch| {
             let channel_id = <[u8; 16]>::try_from(hex::decode(&ch.channel_id).ok()?).ok()?;
-            let last = beat_at.get(&channel_id).copied().unwrap_or(0);
+            let last = done_at.get(&channel_id).copied().unwrap_or(0);
             // A stamp ahead of the clock says nothing, so it counts as none.
-            ember::channel::schedule_due(last, now, ember::channel::PRESENCE_BEAT_SECS)
+            ember::channel::schedule_due(last, now, interval(ch))
                 .then_some((if last > now { 0 } else { last }, channel_id, ch))
         })
         .collect();
@@ -4257,6 +4300,11 @@ pub(super) async fn apply_channel_presence_beacons(
     // this frame changed are tracked beside it instead.
     let snapshot = channel_roster_snapshot(state, db, channel_id);
     let mut written: HashMap<[u8; 32], Option<bool>> = HashMap::new();
+    let owner = hex::decode(&ch.owner_pubkey)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok());
+    // Whether the owner is among them, and was away until now.
+    let mut owner_heard: Option<bool> = None;
     for beacon in beacons {
         if beacon.member == state.local_ed25519_pubkey {
             // Ours to know better. Not passed on: we are the answer to it.
@@ -4366,6 +4414,11 @@ pub(super) async fn apply_channel_presence_beacons(
             }
             continue;
         }
+        if owner == Some(beacon.member) && now.saturating_sub(at) <= ember::channel::PRESENCE_MESH_FRESH_SECS {
+            // Before the touch below, which is what makes them present.
+            let mark = channel_presence::marks().lock().room(&channel_id).mark(&beacon.member);
+            owner_heard = Some(!channel_presence::may_be_there(snapshot.last_seen(&beacon.member), mark, now));
+        }
         if status.is_some() {
             // Buffered like every other liveness touch, and flushed in one
             // transaction by `flush_channel_member_touches`, which is also
@@ -4431,6 +4484,9 @@ pub(super) async fn apply_channel_presence_beacons(
         if let Some(next) = gossip.decremented_ttl() {
             fanout_channel_gossip_body(socket, state, db, next.encode(), Some(from_id)).await;
         }
+    }
+    if let (Some(owner), Some(returned)) = (owner, owner_heard) {
+        super::channel_gossip::resend_mod_actions_to_owner(socket, state, db, ch, channel_id, owner, returned).await;
     }
 }
 
@@ -4800,26 +4856,15 @@ pub(super) async fn maybe_refresh_channel_moderation(
             Some(true) => started += 1,
         }
     }
-    for ch in channels.iter() {
-        if !ch.in_room_now() {
-            continue;
-        }
+    let due = rooms_longest_waiting(
+        channels.iter().filter(|ch| ch.in_room_now()),
+        &state.channel_moderation_fetch_at,
+        now,
+        |_| ember::channel::MODERATION_FETCH_SECS,
+    );
+    for (channel_id, ch) in due {
         if started >= CHANNEL_MODERATION_FETCH_PER_TICK {
             break;
-        }
-        let Ok(id_bytes) = hex::decode(&ch.channel_id) else {
-            continue;
-        };
-        let Ok(channel_id) = <[u8; 16]>::try_from(id_bytes) else {
-            continue;
-        };
-        let last = state
-            .channel_moderation_fetch_at
-            .get(&channel_id)
-            .copied()
-            .unwrap_or(0);
-        if !ember::channel::schedule_due(last, now, ember::channel::MODERATION_FETCH_SECS) {
-            continue;
         }
         match start_channel_moderation_fetch(socket, state, ch, channel_id, now).await {
             None => break,
@@ -7977,33 +8022,33 @@ pub(super) async fn maybe_refresh_channel_key_epoch(
     let Some(channels) = channels_lite_cached(state, db) else {
         return;
     };
-    let due: Vec<([u8; 16], crate::storage::database::StoredChannel)> = channels
-        .iter()
-        .filter(|ch| {
-            // A room we own whether or not we are in it: its owner pass and
-            // settings pass run either way, and sign from the keys held here.
-            // Never one deleted here, whose keys the delete purged.
-            (ch.in_room_now() || ch.is_owner)
-                && !ch.deleted
-                && ch.visibility == ember::channel::CHANNEL_KIND_PRIVATE
-                && ch.key_epoch_wanted > 0
-                && ch.successor_id.is_empty()
-        })
-        .filter_map(|ch| {
-            let channel_id = <[u8; 16]>::try_from(hex::decode(&ch.channel_id).ok()?).ok()?;
-            let last = state.channel_epoch_fetch_at.get(&channel_id).copied().unwrap_or(0);
+    let sealed_rooms = channels.iter().filter(|ch| {
+        // A room we own whether or not we are in it: its owner pass and
+        // settings pass run either way, and sign from the keys held here.
+        // Never one deleted here, whose keys the delete purged.
+        (ch.in_room_now() || ch.is_owner)
+            && !ch.deleted
+            && ch.visibility == ember::channel::CHANNEL_KIND_PRIVATE
+            && ch.key_epoch_wanted > 0
+            && ch.successor_id.is_empty()
+    });
+    // The longest waiting first: a room whose key never comes, one we were
+    // banned from, is due every minute and would hold its slot for good.
+    let due: Vec<([u8; 16], crate::storage::database::StoredChannel)> =
+        rooms_longest_waiting(sealed_rooms, &state.channel_epoch_fetch_at, now, |ch| {
             // An owner mints its keys, so it is looked at rarely — unless
             // another device of this identity rotated past it, and it fetches
             // the key back from the copy sealed to this identity, then the
             // epochs in between ([`channel_epoch_lookup`] asks). A stored key
             // clears the stamp, so those follow at once.
-            let interval = if ch.is_owner && ch.key_epoch_wanted <= ch.key_epoch {
+            if ch.is_owner && ch.key_epoch_wanted <= ch.key_epoch {
                 CHANNEL_EPOCH_MISS_RETRY_SECS
             } else {
                 CHANNEL_EPOCH_FETCH_SECS
-            };
-            ember::channel::schedule_due(last, now, interval).then(|| (channel_id, ch.clone()))
+            }
         })
+        .into_iter()
+        .map(|(channel_id, ch)| (channel_id, ch.clone()))
         .collect();
     state
         .channel_epoch_missed
@@ -8412,36 +8457,23 @@ pub(super) async fn maybe_refresh_channel_handoff(
         HashSet::new()
     };
     let mut started = 0usize;
-    for ch in channels.iter() {
+    let followed = channels.iter().filter(|ch| {
+        ch.successor_id.is_empty()
+            && (ch.in_room_now() || !(ch.deleted || ch.is_owner || !seeded.contains(&ch.channel_id)))
+    });
+    let due = rooms_longest_waiting(followed, &state.channel_handoff_fetch_at, now, |_| {
+        ember::channel::HANDOFF_FETCH_SECS
+    });
+    for (channel_id, ch) in due {
         let walked_out = !ch.in_room_now();
-        if walked_out && (ch.deleted || ch.is_owner || !seeded.contains(&ch.channel_id)) {
-            continue;
-        }
         if started >= CHANNEL_HANDOFF_FETCH_PER_TICK {
             break;
         }
-        if !ch.successor_id.is_empty() {
-            continue;
-        }
-        let Ok(id_bytes) = hex::decode(&ch.channel_id) else {
-            continue;
-        };
-        let Ok(channel_id) = <[u8; 16]>::try_from(id_bytes) else {
-            continue;
-        };
         if state
             .ember_channel_handoff_searches
             .values()
             .any(|id| *id == channel_id)
         {
-            continue;
-        }
-        let last = state
-            .channel_handoff_fetch_at
-            .get(&channel_id)
-            .copied()
-            .unwrap_or(0);
-        if !ember::channel::schedule_due(last, now, ember::channel::HANDOFF_FETCH_SECS) {
             continue;
         }
         let key = ember::channel::handoff_key(&channel_id);
