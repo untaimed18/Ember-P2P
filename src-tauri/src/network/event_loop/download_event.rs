@@ -1660,12 +1660,13 @@ pub(in crate::network) async fn on_download_event(
                 peer_user_hash: uh,
                 peer_connect_options: co,
             };
-            let stats = inject_source_into_active_transfers(
+            let stats = inject_source_on_word(
                 state,
                 *file_hash,
                 &matching_ids,
                 &ds,
                 0,
+                SourceWord::Unvouched,
             );
             injected += stats.injected;
         }
@@ -1677,11 +1678,15 @@ pub(in crate::network) async fn on_download_event(
         }
     }
     // Inject Ember Peer Exchange sources into matching active downloads
-    if let DownloadEvent::EmberSources { ref transfer_id, ref entries, ref aich_roots, ref ember_peers, ref relay_attestations, from_ember_hash } = event {
+    if let DownloadEvent::EmberSources { ref transfer_id, ref entries, ref aich_roots, ref ember_peers, ref relay_attestations, from_ember_hash, from_ip } = event {
         // The same predicate the DHT source path uses, so one source is not
         // brokered when gossiped and asked to call back when found by search.
         let we_are_unreachable = ember_tcp_firewalled(state);
-        handle_epx_sources(state, transfer_manager, source_manager, local_index, entries, aich_roots, ember_peers, relay_attestations, from_ember_hash, &format!("download {transfer_id}"), false, we_are_unreachable, &HashMap::new()).await;
+        if check_and_record_epx_rate(&mut state.ember_epx_rate, from_ip) {
+            handle_epx_sources(state, transfer_manager, source_manager, local_index, entries, aich_roots, ember_peers, relay_attestations, from_ember_hash, &format!("download {transfer_id}"), ember::ingest::SourceTeller::Peer, we_are_unreachable, &HashMap::new()).await;
+        } else {
+            debug!("Ignoring EPX from {from_ip}: too many lists lately");
+        }
     }
 
     if let DownloadEvent::EmberPeerDiscovered { ip, tcp_port, udp_port } = event {
@@ -1784,6 +1789,7 @@ pub(in crate::network) async fn on_download_event(
             .flatten();
         if let Some(v4) = peer_v4 {
             if let Some(pfs) = state.per_file_sources.get_mut(transfer_id) {
+                let shared = pfs.share_rank(v4, port);
                 match status.as_str() {
                     // `v4` at this call site always comes from an active
                     // per-source connection worker (see `DownloadEvent::
@@ -1827,6 +1833,10 @@ pub(in crate::network) async fn on_download_event(
                     "not_asked" => pfs.set_not_asked(v4, port, None),
                     "too_many_conns" => pfs.set_too_many_conns(v4, port, None),
                     _ => {}
+                }
+                // What we tell other Ember users depends on how a source does.
+                if pfs.share_rank(v4, port) != shared {
+                    state.ember_payload_dirty = true;
                 }
             }
         }
@@ -2134,12 +2144,13 @@ pub(in crate::network) async fn on_download_event(
                         let mgr = transfer_manager.read().await;
                         matching_active_transfer_ids_for_hash(state, &mgr, &hash_hex)
                     };
-                    inject_source_into_active_transfers(
+                    inject_source_on_word(
                         state,
                         *file_hash,
                         &matching_ids,
                         &src,
                         udp_port,
+                        SourceWord::Unvouched,
                     );
                 } else {
                     debug!(

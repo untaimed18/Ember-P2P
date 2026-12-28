@@ -31,21 +31,6 @@ pub(super) fn ember_udp_ip_filter_allows(
     true
 }
 
-/// The node ID of the verified contact behind the Noise session `session_key`
-/// at `from`, if we hold one. An unverified gossip entry at the address names
-/// whatever node ID its introducer chose, so crediting it would let a peer
-/// charge its frames to someone else.
-pub(super) fn verified_session_node_id(
-    routing: &ember::dht::routing::RoutingTable,
-    from: SocketAddr,
-    session_key: &[u8; 32],
-) -> Option<[u8; 16]> {
-    routing
-        .contact_at(from)
-        .filter(|c| c.is_verified() && c.noise_pub == *session_key)
-        .map(|c| c.node_id.0)
-}
-
 /// Security gate for inbound Ember-native UDP: unroutable sources, LAN/CGNAT
 /// under `block_private_ips` (unless introduced over a live session), the ban
 /// list and a per-IP rate limit. The event loop's Ember fast-path dispatches
@@ -162,9 +147,6 @@ pub(super) async fn handle_ember_native_udp(
     data: &[u8],
     from: SocketAddr,
     state: &mut NetworkState,
-    transfer_manager: &Arc<RwLock<TransferManager>>,
-    source_manager: &Arc<RwLock<SourceManager>>,
-    local_index: &Arc<RwLock<LocalIndex>>,
     db: &Arc<Database>,
     app_handle: &crate::host::AppHandle,
     bandwidth_limiter: &Arc<BandwidthLimiter>,
@@ -174,9 +156,6 @@ pub(super) async fn handle_ember_native_udp(
         data,
         from,
         state,
-        transfer_manager,
-        source_manager,
-        local_index,
         db,
         app_handle,
         bandwidth_limiter,
@@ -197,9 +176,6 @@ pub(super) async fn handle_ember_native_udp_inner(
     data: &[u8],
     from: SocketAddr,
     state: &mut NetworkState,
-    transfer_manager: &Arc<RwLock<TransferManager>>,
-    source_manager: &Arc<RwLock<SourceManager>>,
-    local_index: &Arc<RwLock<LocalIndex>>,
     db: &Arc<Database>,
     app_handle: &crate::host::AppHandle,
     bandwidth_limiter: &Arc<BandwidthLimiter>,
@@ -299,17 +275,7 @@ pub(super) async fn handle_ember_native_udp_inner(
         if is_epx && refuse_non_dht(state) {
             continue;
         }
-        handle_ember_control_message(
-            socket,
-            control,
-            from,
-            outcome.remote_noise_pub,
-            state,
-            transfer_manager,
-            source_manager,
-            local_index,
-        )
-        .await;
+        handle_ember_control_message(control, from, state);
     }
 }
 
@@ -319,19 +285,10 @@ pub(super) async fn handle_ember_native_udp_inner(
 /// carry more than one: the frame that proves a source address routable also
 /// releases whatever the peer's `IK_INIT` was holding. An early return has to
 /// abandon just that frame, not the rest of the batch.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_ember_control_message(
-    socket: &UdpSocket,
+pub(super) fn handle_ember_control_message(
     control: ember::transport::EmberControlMessage,
     from: SocketAddr,
-    // Static key of the session that decrypted this frame. Always `Some` for a
-    // decoded control frame: `dispatch_incoming` only produces controls from
-    // `Message` / `HandshakeComplete`, both of which set it.
-    remote_noise_pub: Option<[u8; 32]>,
     state: &mut NetworkState,
-    transfer_manager: &Arc<RwLock<TransferManager>>,
-    source_manager: &Arc<RwLock<SourceManager>>,
-    local_index: &Arc<RwLock<LocalIndex>>,
 ) {
     use ember::transport::EmberControlMessage;
 
@@ -356,171 +313,11 @@ pub(super) async fn handle_ember_control_message(
                 );
             }
         }
-        EmberControlMessage::ExchangeRequest => {
-            // Scope both the authentication check and the reply to the session
-            // that actually decrypted this request. Sessions are keyed by
-            // `(addr, static key)` and several identities can hold slots at one
-            // address, so the address-scoped check would let an XX peer borrow a
-            // neighbour's IK, and an unkeyed `prepare_outgoing` would seal the
-            // answer to whichever session sorts highest — not the asker.
-            let Some(session_key) = remote_noise_pub else {
-                debug!("ember-udp: EPX exchange request from {from} carried no session key");
-                return;
-            };
-            if !state
-                .ember_transport
-                .session_is_ik_authenticated(&from, &session_key)
-            {
-                debug!(
-                    "ember-udp: refusing EPX exchange request from unauthenticated XX session {from}"
-                );
-                return;
-            }
-            if !check_and_record_udp_epx_rate(&mut state.ember_udp_epx_req_rate, from) {
-                debug!(
-                    "ember-udp: rate-limiting EPX ExchangeRequest from {from} ({} per {:?} window)",
-                    ember::MAX_EPX_PACKETS_PER_CONNECTION,
-                    EPX_UDP_RATE_WINDOW,
-                );
-                return;
-            }
-            state.ember_diagnostics.ember_exchange_requests_received = state
-                .ember_diagnostics
-                .ember_exchange_requests_received
-                .saturating_add(1);
-
-            // Answer with the datagram-sized build of our EPX payload, not
-            // the TCP one: `MAX_EPX_PAYLOAD` (64KB) assumes a stream, and a
-            // UDP reply over that budget is dropped by the receiver before
-            // decryption — which looks like a successful send here and like
-            // silence there. `build_udp_exchange_payload` packs the same
-            // entries to `MAX_EPX_UDP_PAYLOAD` instead, so a busy node sends
-            // fewer files rather than nothing at all.
-            let payload_arc = state.ember_udp_payload.clone();
-            // The builder honours the budget, so this is a backstop against a
-            // future change to the framing overhead rather than an expected
-            // path. Counted, because silently skipping is exactly the failure
-            // mode this replaced.
-            if payload_arc.len() > ember::MAX_EPX_UDP_PAYLOAD {
-                state.ember_diagnostics.epx_udp_oversized_skipped = state
-                    .ember_diagnostics
-                    .epx_udp_oversized_skipped
-                    .saturating_add(1);
-                debug!(
-                    "ember-udp: EPX payload unexpectedly over the datagram budget ({} bytes > {} budget); skipping ExchangeData reply to {from}",
-                    payload_arc.len(),
-                    ember::MAX_EPX_UDP_PAYLOAD,
-                );
-                return;
-            }
-            if payload_arc.is_empty() {
-                debug!(
-                    "ember-udp: no EPX payload built yet; skipping ExchangeData reply to {from}"
-                );
-                return;
-            }
-            let msg = EmberControlMessage::ExchangeData {
-                payload: (*payload_arc).clone(),
-            }
-            .encode();
-            match state
-                .ember_transport
-                .prepare_outgoing(from, Some(&session_key), &msg)
-            {
-                ember::transport::OutgoingResult::Ready { packet } => {
-                    if let Err(e) = send_ember_udp(socket, &packet, from, &state.epx_overhead).await
-                    {
-                        debug!("ember-udp: failed to send ExchangeData reply to {from}: {e}");
-                    } else {
-                        state.ember_diagnostics.ember_exchange_sent = state
-                            .ember_diagnostics
-                            .ember_exchange_sent
-                            .saturating_add(1);
-                    }
-                }
-                // The session is established (we just decrypted the
-                // request), so anything other than Ready is unexpected —
-                // log and drop rather than queue a stale reply.
-                _ => {
-                    debug!("ember-udp: no ready session to answer ExchangeRequest from {from}");
-                }
-            }
-        }
-        EmberControlMessage::ExchangeData { payload } => {
-            // Session-scoped for the same reason as `ExchangeRequest`: the
-            // sources in this payload are trusted as far as the sender's
-            // authentication goes, so it must be the sender's own.
-            let Some(session_key) = remote_noise_pub else {
-                debug!("ember-udp: EPX ExchangeData from {from} carried no session key");
-                return;
-            };
-            if !state
-                .ember_transport
-                .session_is_ik_authenticated(&from, &session_key)
-            {
-                debug!(
-                    "ember-udp: refusing EPX ExchangeData from unauthenticated XX session {from}"
-                );
-                return;
-            }
-            if !check_and_record_udp_epx_rate(&mut state.ember_udp_epx_rate, from) {
-                debug!(
-                    "ember-udp: rate-limiting EPX ExchangeData from {from} ({} per {:?} window)",
-                    ember::MAX_EPX_PACKETS_PER_CONNECTION,
-                    EPX_UDP_RATE_WINDOW,
-                );
-                return;
-            }
-            state.ember_diagnostics.ember_exchange_received = state
-                .ember_diagnostics
-                .ember_exchange_received
-                .saturating_add(1);
-
-            // Reuse the exact eD2K-TCP EPX ingestion path so UDP-delivered
-            // source/peer hints get the same validation, dedup, AICH
-            // pinning, relay-attestation verification and mesh learning.
-            match ember::parse_exchange_payload(&payload) {
-                Ok(result)
-                    if !result.files.is_empty()
-                        || !result.peers.is_empty()
-                        || !result.relay_attestations.is_empty() =>
-                {
-                    let (entries, aich_roots) = ed2k::transfer::epx_result_to_entries(&result);
-                    let ember_peers: Vec<(Ipv4Addr, u16)> =
-                        result.peers.iter().map(|p| (p.ip, p.tcp_port)).collect();
-                    // The Noise session proves who we are talking to but
-                    // carries no Ember identity, so any relay attestations are
-                    // charged against the routing table's binding for this
-                    // address. A peer we hold no contact for stays uncharged,
-                    // bounded by the global relay-pool cap alone.
-                    let from_ember_hash =
-                        verified_session_node_id(state.ember_dht.routing(), from, &session_key);
-                    let we_are_unreachable = ember_tcp_firewalled(state);
-                    let injected = handle_epx_sources(
-                        state,
-                        transfer_manager,
-                        source_manager,
-                        local_index,
-                        &entries,
-                        &aich_roots,
-                        &ember_peers,
-                        &result.relay_attestations,
-                        from_ember_hash,
-                        "ember-udp",
-                        false,
-                        we_are_unreachable,
-                        &HashMap::new(),
-                    )
-                    .await;
-                    debug!("ember-udp: ingested EPX from {from} ({injected} sources injected)");
-                }
-                Ok(_) => {
-                    // Well-formed but empty (peer had nothing to share).
-                }
-                Err(e) => {
-                    debug!("ember-udp: failed to parse EPX payload from {from}: {e}");
-                }
-            }
+        // No release has ever asked for an exchange over UDP, and answering
+        // gave our downloads to anyone who did. The kinds stay assigned, so that
+        // one is not taken for something else.
+        EmberControlMessage::ExchangeRequest | EmberControlMessage::ExchangeData { .. } => {
+            debug!("ember-udp: ignoring an EPX frame from {from}");
         }
     }
 }

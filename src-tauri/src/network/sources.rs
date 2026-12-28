@@ -21,7 +21,7 @@ pub(super) async fn handle_epx_sources(
     // Only used to charge relay attestations to an introducer.
     from_ember_hash: Option<[u8; 16]>,
     label: &str,
-    include_pending_downloads: bool,
+    teller: ember::ingest::SourceTeller,
     we_are_unreachable: bool,
     // What a relay needs to reach a firewalled source, by `(ip, tcp_port)`.
     // Only our own DHT lookups know it; a peer's exchange carries neither.
@@ -52,17 +52,24 @@ pub(super) async fn handle_epx_sources(
     // is still held by the global cap alone.
     admit_relay_attestations(state, relay_attestations, now_unix, from_ember_hash, label);
 
+    let mut seen_files: HashSet<[u8; 16]> = HashSet::new();
+    let mut looked_at = 0usize;
     for (file_hash, sources) in entries {
+        // Naming one file over and over got past the limit on its sources. Our
+        // own lookups may have several records of one.
+        if !seen_files.insert(*file_hash) && teller == ember::ingest::SourceTeller::Peer {
+            continue;
+        }
         total_sources_offered += sources.len();
         let matching_ids = {
             let mgr = transfer_manager.read().await;
             let hash_hex = hex::encode(file_hash);
             let mut ids = matching_active_transfer_ids_for_hash(state, &mgr, &hash_hex);
-            if include_pending_downloads {
-                for (tid, pd) in &state.pending_downloads {
-                    if pd.file_hash == hash_hex && !ids.contains(tid) {
-                        ids.push(tid.clone());
-                    }
+            // One still looking for its first source has no worker, and needs
+            // these most. The source retry tick starts it once it has one.
+            for (tid, pd) in &state.pending_downloads {
+                if pd.file_hash == hash_hex && !pd.control.is_cancelled() && !ids.contains(tid) {
+                    ids.push(tid.clone());
                 }
             }
             ids
@@ -71,9 +78,13 @@ pub(super) async fn handle_epx_sources(
             continue;
         }
         for &(ip, port, udp_port, flags) in sources {
-            if total_sources_this_event >= ember::MAX_EPX_TOTAL_SOURCES {
+            // Each one looked at is work, whether or not it is any use.
+            if total_sources_this_event >= ember::MAX_EPX_TOTAL_SOURCES
+                || looked_at >= ember::MAX_EPX_SOURCES_LOOKED_AT
+            {
                 break;
             }
+            looked_at += 1;
             if flags & ember::SOURCE_FLAG_RELAY_CAPABLE != 0 {
                 // Flag alone never admits a relay candidate — ERAT trailer
                 // verification above is the only broker path. The peer is
@@ -89,6 +100,7 @@ pub(super) async fn handle_epx_sources(
             // back.
             let verdict = {
                 let mut admission = ember::ingest::SourceAdmission {
+                    teller,
                     we_are_unreachable,
                     external_ip: state.external_ip,
                     dead_sources: &mut state.dead_sources,
@@ -127,6 +139,27 @@ pub(super) async fn handle_epx_sources(
             if flags & ember::SOURCE_FLAG_FIREWALLED != 0 {
                 let mut stored_new = false;
                 for transfer_id in &matching_ids {
+                    let pfs = state
+                        .per_file_sources
+                        .entry(transfer_id.clone())
+                        .or_insert_with(|| {
+                            ed2k::sources::PerFileSourceList::new(
+                                *file_hash,
+                                state.max_sources_per_file,
+                            )
+                        });
+                    let stored_here = pfs.add_source_full(ip, port, udp_port);
+                    if stored_here {
+                        stored_new = true;
+                        pfs.mark_unverified_claim(ip, port);
+                    } else if !pfs.relay_may_help(ip, port) {
+                        // Known, and in use some other way: the record says
+                        // nothing we should break that off for.
+                        continue;
+                    }
+                    // Without a relay, one that is only known some other way
+                    // keeps its own chances.
+                    let set_aside = pfs.is_set_aside(ip, port) || stored_here;
                     let broker_started = ember_firewalled_source_should_broker(flags, ip, port)
                         && start_ember_low_to_low_broker(
                         state,
@@ -137,31 +170,18 @@ pub(super) async fn handle_epx_sources(
                         relay_targets.get(&(ip, port)).copied().unwrap_or_default(),
                     )
                     .await;
-                    let pfs = state
-                        .per_file_sources
-                        .entry(transfer_id.clone())
-                        .or_insert_with(|| {
-                            ed2k::sources::PerFileSourceList::new(
-                                *file_hash,
-                                state.max_sources_per_file,
-                            )
-                        });
-                    if pfs.add_source_full(ip, port, udp_port) {
-                        stored_new = true;
-                        pfs.mark_unverified_claim(ip, port);
-                    }
+                    let Some(pfs) = state.per_file_sources.get_mut(transfer_id) else {
+                        continue;
+                    };
                     if broker_started {
                         pfs.set_ember_relay(ip, port, None);
-                    } else if !pfs.awaits_callback(ip, port) {
-                        // Parked, one being asked to call back was released
-                        // again with its requests uncounted.
+                    } else if set_aside {
                         pfs.set_low_to_low(ip, port, None);
                     }
                 }
                 if stored_new {
                     state.ember_payload_dirty = true;
-                    // Counted against the per-event ceiling like an injection,
-                    // so a flood of firewalled entries cannot buy unlimited work.
+                    // Counted against the per-event ceiling like an injection.
                     total_sources_this_event += 1;
                     *per_hash_persisted
                         .entry(hex::encode(file_hash))
@@ -191,14 +211,28 @@ pub(super) async fn handle_epx_sources(
                 peer_user_hash,
                 peer_connect_options,
             };
-            let stats = inject_source_into_active_transfers(
+            let stats = inject_source_on_word(
                 state,
                 *file_hash,
                 &matching_ids,
                 &ds,
                 udp_port,
+                match teller {
+                    ember::ingest::SourceTeller::Peer => SourceWord::Hearsay,
+                    ember::ingest::SourceTeller::OwnLookup => SourceWord::Listed,
+                },
             );
             total_injected += stats.injected;
+            // Taken, for a worker or for a download that has none yet: what
+            // is only offered again must not use up the ceiling.
+            total_sources_this_event += stats.injected.max(stats.persisted);
+            if stats.persisted > 0 {
+                // One waiting for its first source is looked at again at once.
+                let hash_hex = hex::encode(file_hash);
+                for pd in state.pending_downloads.values_mut().filter(|pd| pd.file_hash == hash_hex) {
+                    pd.last_search_at = None;
+                }
+            }
             // Persist EPX accepts into SourceManager so pause→resume can
             // reseed from SM (PFS-only peers were previously lost).
             if stats.injected > 0 || stats.persisted > 0 {
@@ -212,18 +246,6 @@ pub(super) async fn handle_epx_sources(
                     // Ember Peer Exchange: another peer passed it on.
                     Some(crate::types::SourceOrigin::Exchange),
                 );
-            }
-            // Only count sources that were actually new injections
-            // against the per-event ceiling. The earlier behaviour
-            // counted every source the EPX packet listed even when
-            // `inject_source_into_active_transfers` deduped it as a
-            // re-announcement; an attacker could then flood EPX with
-            // many duplicate sources to saturate `MAX_EPX_TOTAL_SOURCES`
-            // and force legitimate later-in-packet unique sources to
-            // be dropped without being processed. Using `injected`
-            // makes the cap track effective work, not packet bytes.
-            if stats.injected > 0 {
-                total_sources_this_event += stats.injected;
             }
             if stats.persisted > 0 {
                 let hex = hex::encode(file_hash);
@@ -577,12 +599,13 @@ pub(super) async fn redial_due_active_sources(
             };
             // Checks the filter, bans and reputation, and marks the row as
             // taken so the next tick does not hand it over again.
-            let stats = inject_source_into_active_transfers(
+            let stats = inject_source_on_word(
                 state,
                 file_hash,
                 std::slice::from_ref(tid),
                 &source,
                 udp_port,
+                SourceWord::Unvouched,
             );
             if stats.injected > 0 {
                 handed_over += 1;
@@ -643,7 +666,15 @@ pub(super) fn drain_active_source_overflow(state: &mut NetworkState) -> Vec<(Str
         let mut closed = false;
 
         if let Some(queue) = state.active_source_overflow.get_mut(&transfer_id) {
+            let rows = state.per_file_sources.get(&transfer_id);
             while let Some(source) = queue.pop_front() {
+                // Its row made way for another source meanwhile. Dialled all
+                // the same, nothing it answered would be kept.
+                if let (Some(rows), Ok(ip)) = (rows, source.peer_ip.parse()) {
+                    if !rows.has_source(ip, source.peer_port) {
+                        continue;
+                    }
+                }
                 match sender.try_send(source) {
                     Ok(()) => injected += 1,
                     Err(tokio::sync::mpsc::error::TrySendError::Full(source)) => {
@@ -1425,6 +1456,20 @@ pub(super) fn build_all_getsources_packets_multi(
     packets
 }
 
+/// On whose word a source is given to a download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceWord {
+    /// A server, KAD, the Ember Network or our own contact with the peer lists
+    /// it as one that can be dialled.
+    Listed,
+    /// Another user's, in an EPX list.
+    Hearsay,
+    /// Nobody's in particular: another user's in an eMule source exchange, or
+    /// one we knew of ourselves. It says nothing new of a source we know.
+    Unvouched,
+}
+
+/// Give `transfer_ids` a source that is [`SourceWord::Listed`].
 pub(super) fn inject_source_into_active_transfers(
     state: &mut NetworkState,
     file_hash: [u8; 16],
@@ -1432,6 +1477,18 @@ pub(super) fn inject_source_into_active_transfers(
     source: &DownloadSource,
     udp_port: u16,
 ) -> ActiveSourceInjectionStats {
+    inject_source_on_word(state, file_hash, transfer_ids, source, udp_port, SourceWord::Listed)
+}
+
+pub(super) fn inject_source_on_word(
+    state: &mut NetworkState,
+    file_hash: [u8; 16],
+    transfer_ids: &[String],
+    source: &DownloadSource,
+    udp_port: u16,
+    word: SourceWord,
+) -> ActiveSourceInjectionStats {
+    let hearsay = word == SourceWord::Hearsay;
     let mut stats = ActiveSourceInjectionStats {
         matched_transfers: transfer_ids.len(),
         ..Default::default()
@@ -1471,7 +1528,12 @@ pub(super) fn inject_source_into_active_transfers(
                 });
             let already_known = pfs.has_source(v4, source.peer_port);
             if already_known {
-                pfs.learn_udp_port(v4, source.peer_port, udp_port);
+                if !hearsay {
+                    pfs.learn_udp_port(v4, source.peer_port, udp_port);
+                }
+                if word == SourceWord::Listed && pfs.note_listed_reachable(v4, source.peer_port) {
+                    state.ember_payload_dirty = true;
+                }
                 // Worker may have soft-dropped this peer (no free parts).
                 // Re-inject only when PFS says another attempt is due.
                 pfs.is_eligible_for_reinject(v4, source.peer_port)
@@ -1484,7 +1546,11 @@ pub(super) fn inject_source_into_active_transfers(
                 // lapses, as eMule's `IsDeadSource` keeps it from being re-added.
                 false
             } else {
-                let added = pfs.add_source_full(v4, source.peer_port, udp_port);
+                let added = if hearsay {
+                    pfs.add_hearsay_source(v4, source.peer_port, udp_port)
+                } else {
+                    pfs.add_source_full(v4, source.peer_port, udp_port)
+                };
                 if added {
                     stats.persisted += 1;
                     state.ember_payload_dirty = true;

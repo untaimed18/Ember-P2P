@@ -861,15 +861,6 @@ pub struct EmberDiagnostics {
     /// `EmberControlMessage::Pong` packets we received in response to
     /// a ping we initiated.
     pub ember_pongs_received: u32,
-    /// `EmberControlMessage::ExchangeRequest` packets we received and
-    /// answered with our current EPX payload over the Noise channel.
-    pub ember_exchange_requests_received: u32,
-    /// `EmberControlMessage::ExchangeData` payloads we sent over the
-    /// Noise channel (replies to a request).
-    pub ember_exchange_sent: u32,
-    /// `EmberControlMessage::ExchangeData` payloads we received over the
-    /// Noise channel and fed into the shared EPX source-ingestion path.
-    pub ember_exchange_received: u32,
     /// Local Noise X25519 public key advertised by `EmberTransport`,
     /// hex-encoded. Surfaces here so the harness can dial this node
     /// without needing a separate identity command.
@@ -1378,13 +1369,6 @@ pub struct EmberDiagnostics {
     /// so a peer feeding us junk shows up here rather than silently.
     #[serde(default)]
     pub epx_sources_filtered: u32,
-    /// UDP EPX replies dropped before sending because the payload could not
-    /// fit one Ember datagram. The TCP builder has no per-datagram ceiling and
-    /// there is no fragmentation here, so on a node with a busy download list
-    /// this can be *every* reply — a silent no-op that otherwise looks
-    /// identical to having no peers ask.
-    #[serde(default)]
-    pub epx_udp_oversized_skipped: u32,
     /// Inbound DHT records refused because the store is holding its maximum
     /// number of distinct keys. Unlike the byte budget there is no eviction
     /// here, so a sustained count means new keys — including ones this node is

@@ -100,11 +100,13 @@ Shared files are published as keyword records (findable by name) and source reco
 
 EPX is an Ember-exclusive extension to the eMule protocol that accelerates source discovery between Ember peers.
 
-EPX and the [Ember Network](#ember-network) are separate mechanisms that are easy to conflate. EPX is an extra opcode on the *eMule* wire, exchanged with Ember peers you are already transferring with; the Ember Network is a whole overlay with its own DHT and its own transport. They work independently — EPX still helps with the overlay switched off.
+EPX and the [Ember Network](#ember-network) are separate mechanisms that are easy to conflate. EPX is an extra opcode on the *eMule* wire, exchanged with Ember peers you are already transferring with; the Ember Network is a whole overlay with its own DHT and its own transport. They work independently: EPX helps with any Ember peer you are transferring with, whether or not it is in your routing table.
 
 ### How it works
 
-When two Ember clients connect (during a download or upload), they exchange compact lists of the files they are currently downloading along with the sources they know about for each file. If the receiving peer is downloading one of those files, it immediately gains new sources it may not have found through KAD or eD2K alone.
+When one Ember client asks another for a file, both send the sources they know for that file, if they are downloading it themselves. Each gains sources it may not have found through KAD or eD2K alone.
+
+A peer is only told about files it has named on that connection: it asked for the file, was asked for it, or listed it. Connecting is not enough: as on the other networks, someone has to know a file already to find out that you are downloading it, and how many they can try is limited. Ember 1.9.2 and older still send their whole list; from such a list, Ember answers for the files both are downloading. Friends-only files and private feed downloads are never included.
 
 ### Wire protocol
 
@@ -130,9 +132,9 @@ peer_count    (u16 LE)
     tcp_port  (u16 LE)
 ```
 
-v4 is layout-identical to v3 and adds only a new per-source flag bit
-(`relay-capable = 0x04`) used by the LowID-to-LowID broker; v3 parsers
-ignore unknown flag bits, so v4 payloads are backward-compatible. v3
+v4 is layout-identical to v3 and adds a per-source flag bit
+(`relay-capable = 0x04`) and the ERAT trailer below. A parser rejects a
+version newer than its own, so a v3 client reads no v4 payload. v3
 additions over v2: per-file AICH root hashes for corruption recovery,
 UDP port and capability flags per source, and a peer discovery section
 for Ember mesh building. v2 and v3 payloads are still accepted.
@@ -145,15 +147,17 @@ for Ember mesh building. v2 and v3 payloads are still accepted.
 | Max sources per file | 100 |
 | Max payload size | 64 KB |
 | Max packets per TCP connection | 3 |
+| Max packets per address in 5 minutes | 20 |
 | Max total sources per event | 2,000 |
+| Untried sources taken from others | a quarter of a file's source list, 3 ports per address |
 | Max relay attestations (ERAT trailer) | 16 |
 | Relay attestation max TTL | 30 minutes |
 
 Private/reserved IPs and zero-port entries are silently dropped, as is our own address when a peer hands it back. These caps prevent abuse from poisoned or malicious payloads.
 
-The 64 KB ceiling applies to the TCP path, which streams. UDP EPX has to fit one Noise datagram, so it is packed to a separate, much smaller budget derived from the transport's frame size — the same files and sources in the same wire format, just fewer of them.
+A source known only from another user's list makes way for one from a server, KAD or the Ember Network, and is passed on only once it has answered. Sources marked firewalled are not sent, and are ignored when received: the list has no room to say how to reach them.
 
-TCP EPX ingest and send require the Ember HELLO handshake plus a verified BLAKE3 binding between the peer's advertised Ed25519 public key and its Ember hash. That binding is an offline consistency check rather than proof the peer holds the matching private key — an attacker who observed the pair on the wire can replay it — so it is deliberately a lower bar than the proof-of-possession required for chat, browse and other friend privileges. EPX carries source data only, bounded by the caps above, and never grants those privileges. UDP EPX (`ExchangeData`) requires an authenticated Noise_IK session. The per-source `relay-capable` flag is advisory only — relay candidates are admitted solely from verified ERAT trailers.
+EPX ingest and send require the Ember HELLO handshake plus a verified BLAKE3 binding between the peer's advertised Ed25519 public key and its Ember hash. That binding is an offline consistency check rather than proof the peer holds the matching private key — an attacker who observed the pair on the wire can replay it — so it is deliberately a lower bar than the proof-of-possession required for chat, browse and other friend privileges. EPX carries source data only, bounded by the caps above, and never grants those privileges. The per-source `relay-capable` flag is advisory only — relay candidates are admitted solely from verified ERAT trailers.
 
 ### ERAT — relay attestation trailer (v4)
 
@@ -169,7 +173,7 @@ count             (u16 LE, max 16)
     relay_port      (u16 LE)
     expires_at      (u64 LE, unix seconds)
     capability_bits (u32 LE; bit 0 = relay v1)
-    reserved        (u16 LE)
+    signature_len   (u16 LE, always 64)
     signature       (64 bytes Ed25519 over a domain-separated payload)
 ```
 
@@ -345,7 +349,7 @@ eMule users and eD2K servers see your nickname followed by `[https://emberp2p.or
 - **Ember Network** — Ember's own encrypted, server-less overlay for peer discovery, keyword search, publishing, and source lookup. On by default, joins automatically, runs alongside KAD and eD2K (see [above](#ember-network)).
 - **KAD Network & eD2K Servers** — The decentralized KAD DHT bootstraps on launch and needs no setup; traditional eD2K servers stay opt-in. A community `server.met` can be downloaded from emule-security.org, and fresh KAD `nodes.dat` bootstrap contacts can be fetched from **Bootstrap** on the KAD Network page (From URL → Use the default list) when KAD will not connect.
 - **Auto-Connect Server** — Optionally reconnect your last eD2K server on launch; with no server history, it falls back to eMule Sunrise.
-- **EPX Source Exchange** — Ember peers share source lists with each other for faster downloads (see above).
+- **EPX Source Exchange** — two Ember users who want the same file pass each other its sources, for faster downloads (see above).
 - **Connection Doctor** — Settings > Network checks the local ports, Windows Firewall, UPnP, the router's address (to spot carrier-grade NAT), Kad, the eD2K server ID, NAT type, the Ember Network and the clock, has the rendezvous server test your ports from outside, and gives one plain verdict with at most three fixes. It can retry UPnP or add the firewall rules itself, and the status bar links to it while you have a Low ID or are firewalled on Kad. When traffic leaves through a VPN it points to the VPN's own port forwarding instead of the router's UPnP, and the firewall rules it adds open every port for Ember's own executable, so a port change needs no new rules.
 - **NAT Traversal** — UPnP automatic port mapping, firewall detection, KAD buddy relay for LowID peers, and EPX peer-relay (ERAT) for LowID↔LowID paths when attestations allow.
 - **STUN Port Keep-Alive** — Periodic STUN plus a TCP hold from the listen port keeps NAT mappings alive and advertises the discovered public ports for HighID. Aimed at CGNAT and full-cone NAT without UPnP; auto-suspends on symmetric or unstable remapping.

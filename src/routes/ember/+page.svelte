@@ -660,7 +660,6 @@
     { id: 'epx-events', k: m.ember_stat_epx_events(), v: formatNumber(diag?.epx_events_received ?? 0) },
     { id: 'epx-offered', k: m.ember_stat_epx_sources_offered(), v: formatNumber(diag?.epx_sources_offered ?? 0) },
     { id: 'epx-filtered', k: m.ember_stat_epx_sources_filtered(), v: formatNumber(diag?.epx_sources_filtered ?? 0) },
-    { id: 'epx-udp-oversized', k: m.ember_stat_epx_udp_oversized(), v: formatNumber(diag?.epx_udp_oversized_skipped ?? 0) },
     { id: 'store-key-cap', k: m.ember_stat_store_key_cap(), v: formatNumber(diag?.ember_dht_store_key_cap_rejections ?? 0) },
     { id: 'reject-verify', k: m.ember_stat_store_reject_verify(), v: formatNumber(diag?.ember_dht_store_reject_verify ?? 0) },
     { id: 'reject-sig', k: m.ember_stat_store_reject_signature(), v: formatNumber(diag?.ember_dht_store_reject_signature ?? 0) },

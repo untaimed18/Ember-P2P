@@ -77,45 +77,39 @@ pub(super) fn prune_stale_ember_peers_at(
     map.retain(|_, ts| now.duration_since(*ts) < KNOWN_EMBER_PEER_TTL);
 }
 
-/// Rolling window for the UDP EPX rate limit. Chosen to match the TCP EPX
-/// re-send cadence (`EPX_RESEND_INTERVAL` in transfer.rs/upload.rs/
-/// multi_source.rs) so a well-behaved peer requesting a fresh exchange
-/// roughly once per rebuild cycle never trips it.
-pub(super) const EPX_UDP_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
-/// Hard cap on `NetworkState::ember_udp_epx_rate` size, bounding memory
-/// under a flood of distinct source addresses.
-pub(super) const MAX_EMBER_UDP_EPX_RATE_ENTRIES: usize = 2000;
+/// Rolling window for the EPX rate limit per address.
+pub(super) const EPX_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+/// Exchanges taken from one address in that window. A connection is held to
+/// `ember::MAX_EPX_PACKETS_PER_CONNECTION`; several downloads from one peer, or
+/// peers behind one address, have several connections.
+pub(super) const MAX_EPX_PER_ADDRESS: u32 = 20;
+/// Hard cap on `NetworkState::ember_epx_rate` size, bounding memory under a
+/// flood of distinct source addresses.
+pub(super) const MAX_EPX_RATE_ENTRIES: usize = 2000;
 
-/// Returns `true` if `addr` is still under `ember::MAX_EPX_PACKETS_PER_CONNECTION`
-/// accepted `ExchangeData` packets within the current `EPX_UDP_RATE_WINDOW`,
-/// and records this acceptance. TCP EPX gets this cap for free from
-/// `MAX_EPX_PACKETS_PER_CONNECTION` resetting whenever the TCP connection
-/// closes; a Noise_IK UDP session has no such natural connection boundary,
-/// so an authenticated peer could otherwise send unlimited `ExchangeData`
-/// packets bounded only by `MAX_EPX_TOTAL_SOURCES` per packet.
-///
-/// Charged to the source IP, not the socket address: a new source port is
-/// only a new Noise session away, so a per-port budget would be a fresh budget
-/// for the asking. Peers sharing one public address share its allowance.
-pub(super) fn check_and_record_udp_epx_rate(
+/// Returns `true` if `ip` is still under [`MAX_EPX_PER_ADDRESS`] exchanges in
+/// the current [`EPX_RATE_WINDOW`], and records this one. The limit per
+/// connection is a fresh one for whoever reconnects, and each list is work for
+/// the network loop.
+pub(super) fn check_and_record_epx_rate(
     map: &mut HashMap<IpAddr, (u32, std::time::Instant)>,
-    addr: SocketAddr,
+    ip: IpAddr,
 ) -> bool {
     let now = std::time::Instant::now();
-    let ip = addr.ip().to_canonical();
+    let ip = ip.to_canonical();
     if let Some((count, window_start)) = map.get_mut(&ip) {
-        if now.duration_since(*window_start) >= EPX_UDP_RATE_WINDOW {
+        if now.duration_since(*window_start) >= EPX_RATE_WINDOW {
             *count = 1;
             *window_start = now;
             return true;
         }
-        if *count >= ember::MAX_EPX_PACKETS_PER_CONNECTION as u32 {
+        if *count >= MAX_EPX_PER_ADDRESS {
             return false;
         }
         *count += 1;
         return true;
     }
-    if map.len() >= MAX_EMBER_UDP_EPX_RATE_ENTRIES {
+    if map.len() >= MAX_EPX_RATE_ENTRIES {
         if let Some(oldest_key) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
             map.remove(&oldest_key);
         }

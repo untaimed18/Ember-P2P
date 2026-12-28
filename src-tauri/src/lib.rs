@@ -727,11 +727,8 @@ pub fn run() {
                 handler
             }
             // Harness-only commands, reachable by hand from devtools and never
-            // called by the UI. They dial arbitrary peers and ask them for
-            // sources, so a release build has no reason to carry them as
-            // callable IPC. `ember_ping_peer` and `ember_request_sources` were
-            // registered unconditionally while the rest of this list was
-            // already gated; that was an oversight rather than a decision.
+            // called by the UI. They dial arbitrary peers, so a release build
+            // has no reason to carry them as callable IPC.
             #[cfg(debug_assertions)]
             let handler = typed(command_table::desktop_handler!(harness));
             #[cfg(not(debug_assertions))]

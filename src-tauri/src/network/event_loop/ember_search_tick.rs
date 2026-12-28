@@ -657,7 +657,7 @@ pub(in crate::network) async fn on_ember_search_tick(
                 // Our own DHT lookup results, not a peer's forward.
                 None,
                 "ember-dht",
-                true,
+                ember::ingest::SourceTeller::OwnLookup,
                 we_are_unreachable,
                 &relay_targets,
             )

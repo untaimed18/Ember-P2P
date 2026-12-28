@@ -455,10 +455,9 @@ pub(crate) fn noise_key_is_low_order(key: &[u8; 32]) -> bool {
 /// transport packets are far smaller than this; the cap prevents an oversized
 /// UDP datagram from driving proportional allocation during handshake parsing.
 ///
-/// `pub(crate)` so send-side callers (the EPX `ExchangeData` reply in
-/// `network/mod.rs`) can size-check a plaintext payload against the same
-/// cap this module enforces on receive, instead of duplicating the magic
-/// number and risking drift.
+/// `pub(crate)` so send-side callers can size-check a plaintext payload
+/// against the same cap this module enforces on receive, instead of
+/// duplicating the magic number and risking drift.
 pub(crate) const MAX_EMBER_DATAGRAM_BYTES: usize = 4096;
 
 /// An established encrypted session with a remote peer.
@@ -494,7 +493,6 @@ struct NoiseSession {
     /// touched again. Being able to order sessions by *arrival* rather than by use
     /// is what makes [`EmberTransport::trim_sessions_at`] correct — see there.
     established: Instant,
-    ik_authenticated: bool,
     /// Whether the peer has proven it can *receive* at this socket address.
     ///
     /// Authentication and return-routability are different questions: a
@@ -534,7 +532,6 @@ impl NoiseSession {
     fn new(
         transport: snow::StatelessTransportState,
         remote_noise_pub: [u8; 32],
-        ik_authenticated: bool,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -545,7 +542,6 @@ impl NoiseSession {
             last_inbound: now,
             unanswered: None,
             established: now,
-            ik_authenticated,
             addr_validated: false,
             probe_nonce: None,
             send_nonce: 0,
@@ -1808,25 +1804,6 @@ impl EmberTransport {
         }
     }
 
-    /// Whether the one session identified by `remote_noise_pub` completed
-    /// Noise_IK.
-    ///
-    /// Scoped to a session rather than an address: sessions are keyed by
-    /// `(addr, static key)` and up to [`MAX_SESSIONS_PER_ADDR`] identities can
-    /// hold slots at the same address, so asking "does *anyone* here hold IK"
-    /// would let an unauthenticated XX peer borrow a neighbour's
-    /// authentication. Callers acting on a frame they just decrypted should ask
-    /// about the key that decrypted it.
-    pub fn session_is_ik_authenticated(
-        &self,
-        addr: &SocketAddr,
-        remote_noise_pub: &[u8; 32],
-    ) -> bool {
-        self.sessions
-            .get(&(*addr, *remote_noise_pub))
-            .is_some_and(|session| session.ik_authenticated)
-    }
-
     /// Process an incoming Ember-encrypted UDP packet.
     pub fn process_incoming(&mut self, data: &[u8], from: SocketAddr) -> IncomingResult {
         // `dispatch_incoming` is the only wired-up caller today and already
@@ -2880,7 +2857,7 @@ impl EmberTransport {
             }
         };
 
-        let mut session = NoiseSession::new(transport, remote_noise_pub, true);
+        let mut session = NoiseSession::new(transport, remote_noise_pub);
         // Clear any stale pending handshake for this address (e.g. an
         // earlier XX attempt we initiated before this IK init arrived).
         // Left in place, it lingers until the 30s pending-cleanup sweep
@@ -3197,7 +3174,7 @@ impl EmberTransport {
         // We started this handshake: message 2 could only be produced by a
         // peer that read the message 1 we sent to this address, so the
         // address is proven.
-        let mut session = NoiseSession::new(transport, remote_noise_pub, true).validated();
+        let mut session = NoiseSession::new(transport, remote_noise_pub).validated();
 
         // Send queued messages. `prepare_outgoing` already refuses to park a
         // payload behind an IK handshake aimed elsewhere, so this filter is
@@ -3713,7 +3690,7 @@ impl EmberTransport {
         };
         // We started this handshake and the peer answered, so the address is
         // proven (see `handle_ik_resp`).
-        let mut session = NoiseSession::new(transport, remote_noise_pub, false).validated();
+        let mut session = NoiseSession::new(transport, remote_noise_pub).validated();
 
         // Send remaining queued messages (skipping the first if it rode in msg3)
         let mut packets = vec![resp_buf];
@@ -3821,7 +3798,7 @@ impl EmberTransport {
         };
         // Message 3 can only be produced by a peer that read the message 2 we
         // sent to this address, so the address is proven.
-        let mut session = NoiseSession::new(transport, remote_noise_pub, false).validated();
+        let mut session = NoiseSession::new(transport, remote_noise_pub).validated();
 
         // Drain any application payloads that the local app tried to
         // send while we were still in the msg2→msg3 window. Each one

@@ -417,9 +417,6 @@ export interface EmberDiagnostics {
   ember_pings_sent: number;
   ember_pings_received: number;
   ember_pongs_received: number;
-  ember_exchange_requests_received: number;
-  ember_exchange_sent: number;
-  ember_exchange_received: number;
   local_noise_public_key: string;
   /** Our 128-bit Ember DHT node ID (hex), equal to the ember_hash. */
   ember_dht_node_id: string;
@@ -663,11 +660,6 @@ export interface EmberDiagnostics {
    * feeding us junk shows up here.
    */
   epx_sources_filtered?: number;
-  /**
-   * UDP EPX replies dropped before sending because the payload could not fit
-   * one Ember datagram. Otherwise indistinguishable from nobody asking.
-   */
-  epx_udp_oversized_skipped?: number;
   /**
    * Inbound DHT records refused because the store already holds its maximum
    * number of distinct keys. This cap has no eviction path.

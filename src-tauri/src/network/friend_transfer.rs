@@ -2315,20 +2315,6 @@ mod friend_transfer_tests {
     }
 
     #[test]
-    fn epx_marks_ember_relay_as_firewalled() {
-        use ed2k::sources::DownloadSourceState::*;
-        assert!(epx_advertises_source_firewalled(&WaitCallbackKad));
-        assert!(epx_advertises_source_firewalled(&LowToLowIp));
-        assert!(
-            epx_advertises_source_firewalled(&EmberRelay),
-            "broker-parked firewalled contacts must not be gossiped as HighID"
-        );
-        assert!(!epx_advertises_source_firewalled(&New));
-        assert!(!epx_advertises_source_firewalled(&Failed));
-        assert!(!epx_advertises_source_firewalled(&FriendConnect));
-    }
-
-    #[test]
     fn ember_udp_fail_closed_still_admits_known_peers() {
         // Strangers wait until ipfilter.dat is applied.
         assert!(!ember_udp_ip_filter_allows(

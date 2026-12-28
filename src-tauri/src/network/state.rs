@@ -799,7 +799,7 @@ pub(super) struct NetworkState {
     pub(super) shared_ip_filter: kad::ip_filter::SharedIpFilter,
     /// Lock-free KAD upload wire bytes (drained into StatsManager each second)
     pub(super) kad_upload_overhead: crate::storage::statistics::SharedKadUploadOverhead,
-    /// Ember Peer Exchange wire bytes (TCP EPX + Ember UDP Exchange*).
+    /// Ember Peer Exchange wire bytes (`OP_EMBER_SOURCEEXCHANGE`).
     /// Same Arc as `StatsManager::epx_counters`.
     pub(super) epx_overhead: crate::storage::statistics::SharedSxOverheadCounters,
     /// Ember DHT (and Ember-native handshake / transport ping) wire bytes.
@@ -884,15 +884,6 @@ pub(super) struct NetworkState {
     pub(super) share_browsing_shared: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the EPX payload needs rebuilding (set on source changes, cleared after rebuild)
     pub(super) ember_payload_dirty: bool,
-    /// The same EPX payload packed to fit one Ember UDP datagram.
-    ///
-    /// Built from the same entries as `shared_ember_payload` on each rebuild,
-    /// because the TCP payload it parallels is sized for a stream and cannot
-    /// be sent as a datagram — see [`ember::MAX_EPX_UDP_PAYLOAD`]. Kept on
-    /// `NetworkState` rather than behind an `Arc<RwLock<_>>` like its TCP
-    /// counterpart because only the network task's UDP handler reads it; the
-    /// TCP one is shared with every spawned transfer task.
-    pub(super) ember_udp_payload: Arc<Vec<u8>>,
     /// Known Ember peer addresses for peer discovery mesh building.
     /// Value is the last time we saw this peer (either by direct connect or
     /// via EPX from another peer). Stale entries are pruned by
@@ -1234,24 +1225,9 @@ pub(super) struct NetworkState {
     pub(super) ember_publish_beat_failed: u32,
     /// The storer's counters as of the previous store heartbeat.
     pub(super) ember_store_beat: EmberStoreBeat,
-    /// Per-peer rate limit for UDP EPX `ExchangeData` ingestion —
-    /// `(accepted_count_in_window, window_start)`. Unlike TCP EPX, which
-    /// resets `MAX_EPX_PACKETS_PER_CONNECTION` naturally when the TCP
-    /// connection closes, an authenticated Noise_IK UDP session has no
-    /// "connection" to bound the count, so a single IK-authenticated peer
-    /// could otherwise send unlimited `ExchangeData` packets. Bounded by
-    /// `MAX_EMBER_UDP_EPX_RATE_ENTRIES` with LRU-by-window-start eviction,
-    /// mirroring `known_ember_peers`. Keyed by source IP; see
-    /// `check_and_record_udp_epx_rate`.
-    pub(super) ember_udp_epx_rate: HashMap<IpAddr, (u32, std::time::Instant)>,
-    /// The same budget applied to inbound `ExchangeRequest`, which is the frame
-    /// that makes us *build and send* an EPX payload. Only the receive side was
-    /// bounded, so an authenticated peer could drive an unlimited number of
-    /// multi-kilobyte replies out of us with tiny requests. Kept as its own map
-    /// rather than sharing `ember_udp_epx_rate` so the two directions of one
-    /// exchange cannot eat each other's allowance — a peer legitimately sends us
-    /// data and asks for ours inside the same window.
-    pub(super) ember_udp_epx_req_rate: HashMap<IpAddr, (u32, std::time::Instant)>,
+    /// EPX lists taken per address, `(count, window start)`; see
+    /// `check_and_record_epx_rate`.
+    pub(super) ember_epx_rate: HashMap<IpAddr, (u32, std::time::Instant)>,
     /// Diagnostic counters surfaced via `get_ember_diagnostics`. Increment
     /// from inside `network/mod.rs` (EPX events, peer-count snapshots) or
     /// from `ConnectionBroker::stats()` for broker-owned counters.

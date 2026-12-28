@@ -58,7 +58,6 @@ pub(in crate::network) async fn on_ember_refresh_tick(
         &ed25519_secret_key,
         ed25519_pubkey,
     );
-    let local_relay_ip = local_relay_attestation.as_ref().map(|a| a.relay_ip);
 
     let entries = {
         let restricted = {
@@ -68,134 +67,49 @@ pub(in crate::network) async fn on_ember_refresh_tick(
         let mgr = transfer_manager.read().await;
         let sm = source_manager.read().await;
         let mut file_entries = Vec::new();
-        let mut seen_hashes = HashSet::new();
 
-        // Include active/queued downloads
+        // Finished downloads have left both lists, and their sources with them.
         for transfer in mgr.active.values().chain(mgr.queue.iter()) {
-            if transfer.direction != TransferDirection::Download {
+            if transfer.direction != TransferDirection::Download
+                || matches!(transfer.status, TransferStatus::Completed | TransferStatus::Failed)
+                || !transfer_may_advertise_partial(known_files, &restricted, transfer)
+            {
                 continue;
             }
-            if matches!(transfer.status, TransferStatus::Completed | TransferStatus::Failed) {
+            let Some(file_hash) = parse_ed2k_hash16(&transfer.file_hash) else {
                 continue;
-            }
-            if !transfer_may_advertise_partial(known_files, &restricted, transfer) {
-                continue;
-            }
-            let hash_bytes = match hex::decode(&transfer.file_hash) {
-                Ok(b) if b.len() == 16 => {
-                    let mut h = [0u8; 16];
-                    h.copy_from_slice(&b);
-                    h
-                }
-                _ => continue,
             };
-            seen_hashes.insert(transfer.file_hash.clone());
-            let aich_root = state.aich_root_map.get(&hash_bytes).copied();
-            let sources: Vec<ember::EmberSource> = state
-                .per_file_sources
-                .get(&transfer.id)
-                .map(|pfs| {
-                    pfs.sources
-                        .iter()
-                        .filter(|s| s.tcp_port > 0
-                            && !s.ip.is_unspecified()
-                            && !s.ip.is_private()
-                            && !s.ip.is_loopback()
-                            && !s.ip.is_link_local())
-                        .take(ember::MAX_EPX_SOURCES_PER_FILE)
-                        .map(|s| {
-                            let mut flags = 0u8;
-                            if epx_advertises_source_firewalled(&s.state) || s.is_called_back() {
-                                flags |= ember::SOURCE_FLAG_FIREWALLED;
-                            }
-                            if local_relay_ip == Some(s.ip) {
-                                flags |= ember::SOURCE_FLAG_RELAY_CAPABLE;
-                            }
-                            if sm.get_connect_options(&hash_bytes, s.ip, s.tcp_port).is_some_and(|co| co & 0x07 != 0) {
-                                flags |= ember::SOURCE_FLAG_OBFUSCATION;
-                            }
-                            ember::EmberSource {
-                                ip: s.ip,
-                                tcp_port: s.tcp_port,
-                                udp_port: s.udp_port,
-                                flags,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            file_entries.push(ember::EmberFileEntry {
-                file_hash: hash_bytes,
-                file_size: transfer.total_size,
-                aich_root,
-                sources,
+            let sources = state.per_file_sources.get(&transfer.id).map_or_else(Vec::new, |pfs| {
+                pfs.sources_to_share()
+                    .into_iter()
+                    .filter(|s| {
+                        // After a restart only the registry still knows that
+                        // another user told us of a source.
+                        let untried_word = matches!(
+                            s.state,
+                            ed2k::sources::DownloadSourceState::New
+                                | ed2k::sources::DownloadSourceState::Connecting
+                                | ed2k::sources::DownloadSourceState::TooManyConns
+                        ) && sm.get_source_origin(&file_hash, s.ip, s.tcp_port)
+                            == Some(crate::types::SourceOrigin::Exchange);
+                        !untried_word && !sm.is_session_only_port(&file_hash, s.ip, s.tcp_port)
+                    })
+                    .take(ember::MAX_EPX_SOURCES_PER_FILE)
+                    .map(|s| {
+                        let crypt = sm.get_connect_options(&file_hash, s.ip, s.tcp_port);
+                        let flags = if crypt.is_some_and(|co| co & 0x07 != 0) {
+                            ember::SOURCE_FLAG_OBFUSCATION
+                        } else {
+                            0
+                        };
+                        ember::EmberSource { ip: s.ip, tcp_port: s.tcp_port, udp_port: s.udp_port, flags }
+                    })
+                    .collect()
             });
-        }
-
-        // Include completed (seeded) files that have known sources
-        for transfer in mgr.active.values().chain(mgr.queue.iter()) {
-            if transfer.status != TransferStatus::Completed {
-                continue;
-            }
-            if !transfer_may_advertise_partial(known_files, &restricted, transfer) {
-                continue;
-            }
-            if seen_hashes.contains(&transfer.file_hash) {
-                continue;
-            }
-            if file_entries.len() >= ember::MAX_EPX_FILES {
-                break;
-            }
-            let hash_bytes = match hex::decode(&transfer.file_hash) {
-                Ok(b) if b.len() == 16 => {
-                    let mut h = [0u8; 16];
-                    h.copy_from_slice(&b);
-                    h
-                }
-                _ => continue,
-            };
-            let aich_root = state.aich_root_map.get(&hash_bytes).copied();
-            let sources: Vec<ember::EmberSource> = state
-                .per_file_sources
-                .get(&transfer.id)
-                .map(|pfs| {
-                    pfs.sources
-                        .iter()
-                        .filter(|s| s.tcp_port > 0
-                            && !s.ip.is_unspecified()
-                            && !s.ip.is_private()
-                            && !s.ip.is_loopback()
-                            && !s.ip.is_link_local())
-                        .take(ember::MAX_EPX_SOURCES_PER_FILE)
-                        .map(|s| {
-                            let mut flags = 0u8;
-                            if epx_advertises_source_firewalled(&s.state) || s.is_called_back() {
-                                flags |= ember::SOURCE_FLAG_FIREWALLED;
-                            }
-                            if local_relay_ip == Some(s.ip) {
-                                flags |= ember::SOURCE_FLAG_RELAY_CAPABLE;
-                            }
-                            if sm.get_connect_options(&hash_bytes, s.ip, s.tcp_port).is_some_and(|co| co & 0x07 != 0) {
-                                flags |= ember::SOURCE_FLAG_OBFUSCATION;
-                            }
-                            ember::EmberSource {
-                                ip: s.ip,
-                                tcp_port: s.tcp_port,
-                                udp_port: s.udp_port,
-                                flags,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if sources.is_empty() {
-                continue;
-            }
-            seen_hashes.insert(transfer.file_hash.clone());
             file_entries.push(ember::EmberFileEntry {
-                file_hash: hash_bytes,
+                file_hash,
                 file_size: transfer.total_size,
-                aich_root,
+                aich_root: state.aich_root_map.get(&file_hash).copied(),
                 sources,
             });
         }
@@ -238,21 +152,8 @@ pub(in crate::network) async fn on_ember_refresh_tick(
             .set_current_attestation_hash(hash, attestation.expires_at_unix);
     }
 
-    let payload = ember::build_exchange_payload_with_relay_attestations(
-        &entries,
-        &ember_peers,
-        &relay_attestations,
-    );
-    // Same entries, datagram-sized. Built here rather than per
-    // request so an inbound `ExchangeRequest` stays cheap to
-    // answer, and from the same inputs so the two payloads cannot
-    // describe different sources.
-    state.ember_udp_payload = Arc::new(ember::build_udp_exchange_payload(
-        &entries,
-        &ember_peers,
-        &relay_attestations,
-    ));
-    *shared_ember_payload.write().await = Arc::new(payload);
+    *shared_ember_payload.write().await =
+        Arc::new(ember::exchange::EmberShare::new(entries, ember_peers, relay_attestations));
     ember_payload_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     state.ember_payload_dirty = false;
 }

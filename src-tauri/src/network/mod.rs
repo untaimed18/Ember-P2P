@@ -1264,7 +1264,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             ))
         },
         ember_payload_dirty: true,
-        ember_udp_payload: Arc::new(Vec::new()),
         known_ember_peers: HostPortMap::new(),
         ember_noise_keys: HashMap::new(),
         ember_keyless_peers: HostPortMap::new(),
@@ -1338,8 +1337,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             ember_publish_beat_acked: 0,
             ember_publish_beat_failed: 0,
             ember_store_beat: EmberStoreBeat::default(),
-        ember_udp_epx_rate: HashMap::new(),
-        ember_udp_epx_req_rate: HashMap::new(),
+        ember_epx_rate: HashMap::new(),
         ember_diagnostics: EmberDiagnostics::default(),
         ember_verified_highwater: EmberVerifiedHighwater::default(),
         ember_verified_highwater_dirty: false,
@@ -2170,7 +2168,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // (declared with other deferred startup state) and drained one chunk/turn.
 
     let shared_ember_payload: ember::SharedEmberPayload =
-        Arc::new(RwLock::new(Arc::new(Vec::new())));
+        Arc::new(RwLock::new(Arc::default()));
     let ember_payload_generation: ember::EmberPayloadGeneration =
         Arc::new(std::sync::atomic::AtomicU64::new(0));
 
@@ -3398,9 +3396,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                                 data,
                                 from,
                                 &mut state,
-                                &transfer_manager,
-                                &source_manager,
-                                &local_index,
                                 &db,
                                 &app_handle,
                                 &bandwidth_limiter,

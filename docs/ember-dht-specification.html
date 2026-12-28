@@ -993,15 +993,15 @@ footer.doc-end {
   <tbody>
     <tr><td>CONTROL_VERSION</td><td>0xC1</td><td>Leading byte of every control frame</td></tr>
     <tr><td>PING / PONG</td><td>1 / 2</td><td>Nonce (<code>u64</code> LE), so the frame is exactly 10 bytes. A <code>PONG</code> echoes the <code>PING</code>’s nonce and must be sent: it is the return-routability proof of §4.2 (not DHT PING)</td></tr>
-    <tr><td>EXCHANGE_REQUEST</td><td>3</td><td>Empty; ask for UDP EPX payload</td></tr>
-    <tr><td>EXCHANGE_DATA</td><td>4</td><td>EPX wire payload, packed to the datagram budget</td></tr>
+    <tr><td>EXCHANGE_REQUEST</td><td>3</td><td>Reserved. Asked for an EPX payload over UDP; no release sent it. Ignored after 1.9.2</td></tr>
+    <tr><td>EXCHANGE_DATA</td><td>4</td><td>Reserved. The answer to it. Ignored after 1.9.2</td></tr>
   </tbody>
 </table>
 <div class="callout note">
   <span class="label">EPX is not EmberDHT</span>
   Ember Peer Exchange (opcode <code>0xF0</code> on the eMule extended protocol)
   is a separate mechanism: source lists exchanged with peers you are already
-  transferring with. It works with the overlay switched off. This specification
+  transferring with. This specification
   covers the DHT overlay only.
 </div>
 

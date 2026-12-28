@@ -5674,123 +5674,47 @@ fn record_known_ember_peer_returns_true_for_new_entries() {
     assert_eq!(map.len(), 1);
 }
 
-fn udp_peer(last: u8) -> SocketAddr {
-    SocketAddr::from(([80, 2, 2, last], 4672))
+fn epx_sender(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(80, 2, 2, last))
 }
 
-/// The budget a peer gets before its UDP exchanges are refused. Answering
-/// one costs a payload build and a send, so an unmetered peer could make
-/// us do that work as fast as it can ask.
+/// Each list is work for the network loop, and reconnecting was all it took to
+/// be allowed three more.
 #[test]
-fn udp_epx_allows_a_peers_budget_then_refuses() {
+fn an_address_gets_a_budget_of_epx_lists_that_refills() {
     let mut map = HashMap::new();
-    let addr = udp_peer(1);
-
-    for attempt in 1..=ember::MAX_EPX_PACKETS_PER_CONNECTION {
-        assert!(
-            check_and_record_udp_epx_rate(&mut map, addr),
-            "request {attempt} is within budget"
-        );
+    let noisy = epx_sender(1);
+    for attempt in 1..=MAX_EPX_PER_ADDRESS {
+        assert!(check_and_record_epx_rate(&mut map, noisy), "list {attempt} is within budget");
     }
-    assert!(
-        !check_and_record_udp_epx_rate(&mut map, addr),
-        "one past the budget must be refused"
-    );
-}
-
-/// Budgets are per address, so a noisy peer cannot mute a quiet one.
-#[test]
-fn udp_epx_budgets_are_not_shared_between_peers() {
-    let mut map = HashMap::new();
-    let noisy = udp_peer(2);
-    for _ in 0..=ember::MAX_EPX_PACKETS_PER_CONNECTION {
-        check_and_record_udp_epx_rate(&mut map, noisy);
-    }
-    assert!(!check_and_record_udp_epx_rate(&mut map, noisy));
-
-    assert!(
-        check_and_record_udp_epx_rate(&mut map, udp_peer(3)),
-        "a different peer starts with its own budget"
-    );
-}
-
-/// The window rolls: a peer that waited out its window is served again,
-/// which is what keeps the limit from permanently muting a legitimate
-/// peer whose re-send cadence happens to line up with it.
-#[test]
-fn udp_epx_budget_refills_after_the_window() {
-    let mut map = HashMap::new();
-    let addr = udp_peer(4);
-    for _ in 0..ember::MAX_EPX_PACKETS_PER_CONNECTION {
-        assert!(check_and_record_udp_epx_rate(&mut map, addr));
-    }
-    assert!(!check_and_record_udp_epx_rate(&mut map, addr));
+    assert!(!check_and_record_epx_rate(&mut map, noisy));
+    // The v4-mapped form of the same host is the same host.
+    let mapped = IpAddr::V6(Ipv4Addr::new(80, 2, 2, 1).to_ipv6_mapped());
+    assert!(!check_and_record_epx_rate(&mut map, mapped));
+    assert!(check_and_record_epx_rate(&mut map, epx_sender(2)), "others keep their own");
 
     // Back-date the window rather than sleeping through five minutes.
     let stale = std::time::Instant::now()
-        .checked_sub(EPX_UDP_RATE_WINDOW)
+        .checked_sub(EPX_RATE_WINDOW)
         .expect("clock far enough from boot to back-date");
-    map.get_mut(&addr.ip()).unwrap().1 = stale;
-
-    assert!(
-        check_and_record_udp_epx_rate(&mut map, addr),
-        "the window has rolled, so the peer is served again"
-    );
-    assert_eq!(
-        map.get(&addr.ip()).unwrap().0,
-        1,
-        "and its budget starts over rather than resuming mid-window"
-    );
+    map.get_mut(&noisy).unwrap().1 = stale;
+    assert!(check_and_record_epx_rate(&mut map, noisy));
+    assert_eq!(map[&noisy].0, 1, "its budget starts over");
 }
 
-/// The map is capped so a flood of distinct addresses cannot grow it
-/// without bound. The cost, worth stating explicitly: eviction is by age,
-/// so a large enough flood can push out a real peer's counter and hand it
-/// a fresh budget. Memory is the bound being defended here, not fairness.
+/// The map is capped so a flood of distinct addresses cannot grow it without
+/// bound. Eviction is by age, so a large enough flood can hand a peer a fresh
+/// budget: memory is the bound being defended here, not fairness.
 #[test]
-fn udp_epx_rate_map_is_bounded_by_evicting_the_oldest() {
+fn the_epx_budgets_are_bounded_by_evicting_the_oldest() {
     let mut map = HashMap::new();
-    let first = SocketAddr::from(([10, 0, 0, 1], 4672));
-    assert!(check_and_record_udp_epx_rate(&mut map, first));
-
-    for i in 0..MAX_EMBER_UDP_EPX_RATE_ENTRIES {
-        let i = i as u32;
-        let addr = SocketAddr::from((
-            [11, (i >> 16) as u8, (i >> 8) as u8, (i & 0xFF) as u8],
-            4672,
-        ));
-        check_and_record_udp_epx_rate(&mut map, addr);
+    let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    assert!(check_and_record_epx_rate(&mut map, first));
+    for i in 0..MAX_EPX_RATE_ENTRIES as u32 {
+        check_and_record_epx_rate(&mut map, IpAddr::V4(Ipv4Addr::from(0x0B00_0000 + i)));
     }
-
-    assert!(
-        map.len() <= MAX_EMBER_UDP_EPX_RATE_ENTRIES,
-        "the map must stay within its cap"
-    );
-    assert!(
-        !map.contains_key(&first.ip()),
-        "the oldest entry is the one given up"
-    );
-}
-
-/// A new source port is only a new Noise session away, so the budget belongs
-/// to the host: rotating ports must not buy a fresh one.
-#[test]
-fn udp_epx_budget_survives_source_port_rotation() {
-    let mut map = HashMap::new();
-    let ip = Ipv4Addr::new(80, 2, 2, 9);
-    for port in 0..u16::from(ember::MAX_EPX_PACKETS_PER_CONNECTION) {
-        assert!(check_and_record_udp_epx_rate(
-            &mut map,
-            SocketAddr::from((ip, 40_000 + port))
-        ));
-    }
-    assert!(!check_and_record_udp_epx_rate(
-        &mut map,
-        SocketAddr::from((ip, 50_000))
-    ));
-    // The v4-mapped form of the same host is the same host.
-    let mapped = SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), 50_001);
-    assert!(!check_and_record_udp_epx_rate(&mut map, mapped));
+    assert!(map.len() <= MAX_EPX_RATE_ENTRIES);
+    assert!(!map.contains_key(&first), "the oldest entry is the one given up");
 }
 
 #[test]
@@ -7161,29 +7085,6 @@ fn a_friend_is_only_ever_told_about_contacts_that_answered_us() {
     let answer = ember_friend_contact_answer(&table, &target);
     assert_eq!(answer.len(), 1);
     assert_eq!(answer[0].node_id, proven.node_id);
-}
-
-#[test]
-fn an_epx_sender_is_only_credited_with_a_verified_contact_on_its_own_session_key() {
-    let mut table =
-        ember::dht::routing::RoutingTable::new(ember::dht::EmberNodeId([0xFF; 16]), false);
-
-    // Gossip filed the victim's node ID at the sender's address.
-    let mut planted = test_ember_contact(2, [10, 2, 0, 20], 4672);
-    planted.last_seen = 0;
-    table.add_contact(planted.clone());
-    let sender_key = [0x77; 32];
-    assert_eq!(verified_session_node_id(&table, planted.addr, &sender_key), None);
-    assert_eq!(verified_session_node_id(&table, planted.addr, &planted.noise_pub), None);
-
-    let proven = test_ember_contact(3, [10, 3, 0, 30], 4672);
-    table.add_contact(proven.clone());
-    assert_eq!(
-        verified_session_node_id(&table, proven.addr, &proven.noise_pub),
-        Some(proven.node_id.0)
-    );
-    // Same address, another session: not that contact's frames.
-    assert_eq!(verified_session_node_id(&table, proven.addr, &sender_key), None);
 }
 
 /// Every friend has to get a turn. The ask interval equals the maintenance

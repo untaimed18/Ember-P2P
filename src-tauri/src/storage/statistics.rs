@@ -37,14 +37,12 @@ pub struct TransferStats {
     pub overhead_kad: u64,
     pub overhead_source_exchange: u64,
     pub overhead_file_request: u64,
-    /// Ember Peer Exchange (`OP_EMBER_SOURCEEXCHANGE` on eD2K TCP, plus
-    /// Ember-native UDP `ExchangeRequest` / `ExchangeData`). Split from
+    /// Ember Peer Exchange (`OP_EMBER_SOURCEEXCHANGE`). Split from
     /// Source Exchange so classic SX and EPX can be read separately.
     pub overhead_epx: u64,
     /// Ember DHT application traffic: Noise-wrapped FIND/STORE/PING
     /// frames, handshake packets that exist to carry them, and
-    /// Ember-native transport Ping/Pong on that same channel. Ember
-    /// UDP EPX is counted under `overhead_epx`, not here.
+    /// Ember-native transport Ping/Pong on that same channel.
     pub overhead_ember_dht: u64,
 
     /// Payload rates over the last few minutes and the last hour, for the
@@ -563,16 +561,14 @@ pub enum OverheadCategory {
     FileRequest,
     Server,
     SourceExchange,
-    /// Ember Peer Exchange: TCP `OP_EMBER_SOURCEEXCHANGE` and Ember-native
-    /// UDP `ExchangeRequest` / `ExchangeData`. Fed via
+    /// Ember Peer Exchange: `OP_EMBER_SOURCEEXCHANGE`. Fed via
     /// `StatsManager::epx_counters` (drained on the same 1s tick as
-    /// `sx_counters`) so upload/transfer/multi_source and the Ember UDP
-    /// path bump a lock-free atomic instead of taking the stats mutex
+    /// `sx_counters`) so upload/transfer/multi_source bump a lock-free atomic instead of taking the stats mutex
     /// per packet.
     Epx,
     /// Ember DHT (FIND/STORE/PING and the Noise handshake / transport
     /// Ping-Pong that carry those frames). Fed via
-    /// `StatsManager::ember_dht_counters`. Ember UDP EPX is `Epx`.
+    /// `StatsManager::ember_dht_counters`.
     EmberDht,
 }
 

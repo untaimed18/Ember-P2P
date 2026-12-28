@@ -4,6 +4,7 @@ pub mod attach_tcp;
 pub mod broker;
 pub mod channel;
 pub mod crypto;
+pub mod exchange;
 pub mod feed;
 pub mod ingest;
 pub mod mapping_keepalive;
@@ -20,7 +21,7 @@ pub mod udp_mux;
 // working use of them, moving a file between two channel members.
 // `reputation` is persisted and consulted by the live eD2K/EPX paths in
 // network/mod.rs (ban/credit events); `transport` backs the Ember UDP
-// control-message dispatch (Ping/ExchangeRequest, is_ember_packet routing)
+// control-message dispatch (Ping/Pong, is_ember_packet routing)
 // used by those same paths.
 pub mod dht;
 pub mod reputation;
@@ -41,28 +42,10 @@ pub const MAX_EPX_FILES: usize = 200;
 pub const MAX_EPX_SOURCES_PER_FILE: usize = 100;
 pub const MAX_EPX_PAYLOAD: usize = 65536;
 
-/// Payload ceiling for EPX carried over the Ember UDP transport.
-///
-/// [`MAX_EPX_PAYLOAD`] sizes the TCP path, which streams and has no
-/// per-datagram ceiling. UDP has no fragmentation here, so a reply must
-/// survive `ExchangeData` framing (a 2-byte control header) plus Noise
-/// transport overhead inside a single
-/// [`transport::MAX_EMBER_DATAGRAM_BYTES`] packet. Anything larger is dropped
-/// by the receiver *before* decryption, which looks to the sender like a
-/// successful send and to the peer like silence.
-///
-/// Building to this cap rather than checking against it afterwards is the
-/// difference between a smaller answer and no answer: the TCP-sized payload of
-/// a node with a real download list routinely exceeds a datagram, so the
-/// check alone meant an active node never answered a UDP exchange at all.
-pub const MAX_EPX_UDP_PAYLOAD: usize = transport::MAX_EMBER_DATAGRAM_BYTES
-    - dht::messages::TRANSPORT_OVERHEAD
-    - EXCHANGE_DATA_HEADER_SIZE;
-
-/// `EmberControlMessage::ExchangeData` prefix: control version + kind.
-const EXCHANGE_DATA_HEADER_SIZE: usize = 2;
 /// Max total sources accepted from a single EPX event (anti-poisoning)
 pub const MAX_EPX_TOTAL_SOURCES: usize = 2000;
+/// Max sources looked at in one, known and refused ones included.
+pub const MAX_EPX_SOURCES_LOOKED_AT: usize = 5000;
 /// Max EPX packets accepted per TCP connection (anti-flood)
 pub const MAX_EPX_PACKETS_PER_CONNECTION: u8 = 3;
 /// Max ember peers in peer discovery section
@@ -140,12 +123,18 @@ pub struct ExchangeResult {
     pub relay_attestations: Vec<RelayAttestation>,
 }
 
-/// Pre-serialized exchange payload shared across download/upload tasks.
-/// Inner Arc<Vec<u8>> allows cheap cloning (pointer copy instead of 64KB data copy).
-pub type SharedEmberPayload = Arc<RwLock<Arc<Vec<u8>>>>;
+impl ExchangeResult {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.peers.is_empty() && self.relay_attestations.is_empty()
+    }
+}
 
-/// Generation counter incremented each time the EPX payload is rebuilt.
-/// Send sites compare against their last-sent generation to detect changes.
+/// What we could share over EPX, for the download and upload tasks. Each
+/// connection takes from it what its peer may know (see [`exchange`]).
+pub type SharedEmberPayload = Arc<RwLock<Arc<exchange::EmberShare>>>;
+
+/// Counts the rebuilds of [`SharedEmberPayload`], for a connection to tell
+/// whether anything changed since it last sent.
 pub type EmberPayloadGeneration = Arc<AtomicU64>;
 
 /// Build the current (v4) EPX wire-format payload.
@@ -177,22 +166,8 @@ pub fn build_exchange_payload_with_relay_attestations(
     build_exchange_payload_within(entries, peers, relay_attestations, MAX_EPX_PAYLOAD)
 }
 
-/// The same payload packed to fit one Ember UDP datagram.
-///
-/// Identical wire format — a peer parses it with `parse_exchange_payload` and
-/// cannot tell which transport built it. Only the size budget differs, so a
-/// busy node answers a UDP exchange with as many files and sources as fit
-/// instead of declining to answer at all. See [`MAX_EPX_UDP_PAYLOAD`].
-pub fn build_udp_exchange_payload(
-    entries: &[EmberFileEntry],
-    peers: &[EmberPeer],
-    relay_attestations: &[RelayAttestation],
-) -> Vec<u8> {
-    build_exchange_payload_within(entries, peers, relay_attestations, MAX_EPX_UDP_PAYLOAD)
-}
-
-/// Shared packer. `budget` is the hard ceiling on the returned payload; files,
-/// then peers, then attestations are dropped in that order to respect it.
+/// `budget` is the hard ceiling on the returned payload; files, then peers,
+/// then attestations are dropped in that order to respect it.
 fn build_exchange_payload_within(
     entries: &[EmberFileEntry],
     peers: &[EmberPeer],
@@ -761,7 +736,7 @@ mod tests {
         )
     }
 
-    /// A file list far larger than a datagram, as a busy node would have.
+    /// Many files with many sources, as a busy node would have.
     fn crowded_entries(files: usize, sources_per_file: usize) -> Vec<EmberFileEntry> {
         (0..files)
             .map(|f| EmberFileEntry {
@@ -775,89 +750,19 @@ mod tests {
             .collect()
     }
 
-    /// The bug this guards: the UDP path reused the TCP payload, which for any
-    /// node with a real download list exceeds a datagram. The receiver drops
-    /// an oversized datagram before decrypting it, so the reply looked sent
-    /// and arrived as silence — an active node never answered a UDP exchange.
+    /// A list cut to fit still reads, and keeps room for the relay offer.
     #[test]
-    fn a_udp_payload_fits_one_datagram_where_the_tcp_one_cannot() {
-        let entries = crowded_entries(200, 100);
-        let peers: Vec<EmberPeer> = (0..MAX_EPX_PEERS)
-            .map(|i| EmberPeer {
-                ip: Ipv4Addr::new(90, 1, i as u8, 2),
-                tcp_port: 4662,
-            })
-            .collect();
-        let attestations = vec![make_attestation(1_700_000_600)];
-
-        let tcp = build_exchange_payload_with_relay_attestations(&entries, &peers, &attestations);
-        assert!(
-            tcp.len() > MAX_EPX_UDP_PAYLOAD,
-            "this fixture must be the case the TCP builder handles and UDP cannot"
-        );
-
-        let udp = build_udp_exchange_payload(&entries, &peers, &attestations);
-        assert!(
-            udp.len() <= MAX_EPX_UDP_PAYLOAD,
-            "UDP payload is {} bytes, over the {MAX_EPX_UDP_PAYLOAD} budget",
-            udp.len()
-        );
-        assert!(!udp.is_empty(), "a smaller answer, not no answer");
-    }
-
-    /// Pins the arithmetic tying the payload budget to the transport, so a
-    /// change to either framing cannot silently reintroduce undeliverable
-    /// replies. Mirrors the DHT's `a_full_found_value_frame_fits_a_datagram`.
-    #[test]
-    fn a_full_udp_payload_still_fits_after_framing() {
-        let udp = build_udp_exchange_payload(
+    fn a_crowded_payload_is_cut_to_fit_and_still_parses() {
+        let attestation = make_attestation(1_700_000_600);
+        let payload = build_exchange_payload_with_relay_attestations(
             &crowded_entries(200, 100),
             &[],
-            &[make_attestation(1_700_000_600)],
-        );
-        let datagram = udp.len() + EXCHANGE_DATA_HEADER_SIZE + dht::messages::TRANSPORT_OVERHEAD;
-        assert!(
-            datagram <= transport::MAX_EMBER_DATAGRAM_BYTES,
-            "framed datagram would be {datagram} bytes, over the transport cap"
-        );
-    }
-
-    /// Truncating for the datagram must not produce a payload the peer cannot
-    /// read: same wire format, so a receiver cannot tell which transport built
-    /// it, and the ERAT trailer still survives the tighter budget.
-    #[test]
-    fn a_truncated_udp_payload_still_parses() {
-        let attestation = make_attestation(1_700_000_600);
-        let udp = build_udp_exchange_payload(
-            &crowded_entries(200, 100),
-            &[EmberPeer {
-                ip: Ipv4Addr::new(90, 1, 1, 2),
-                tcp_port: 4662,
-            }],
             std::slice::from_ref(&attestation),
         );
-
-        let parsed = parse_exchange_payload(&udp).expect("a truncated build must still parse");
-        assert!(!parsed.files.is_empty(), "some files must survive");
-        assert_eq!(
-            parsed.relay_attestations,
-            vec![attestation],
-            "the ERAT reserve must hold under the smaller budget too"
-        );
-    }
-
-    /// The TCP path is untouched by the split: it still packs to the large
-    /// budget rather than inheriting the datagram one.
-    #[test]
-    fn the_tcp_builder_still_uses_the_full_budget() {
-        let tcp =
-            build_exchange_payload_with_relay_attestations(&crowded_entries(200, 100), &[], &[]);
-        assert!(
-            tcp.len() > MAX_EPX_UDP_PAYLOAD * 4,
-            "TCP payload was {} bytes, suspiciously close to the datagram budget",
-            tcp.len()
-        );
-        assert!(tcp.len() <= MAX_EPX_PAYLOAD);
+        assert!(payload.len() <= MAX_EPX_PAYLOAD);
+        let parsed = parse_exchange_payload(&payload).expect("a truncated build must still parse");
+        assert!(!parsed.files.is_empty() && parsed.files.len() < 200);
+        assert_eq!(parsed.relay_attestations, vec![attestation]);
     }
 
     /// The standalone block the friend-session relay offer carries must round

@@ -22,6 +22,15 @@ use super::{SOURCE_FLAG_FIREWALLED, SOURCE_FLAG_RELAY_CAPABLE};
 use crate::network::ed2k::dead_sources::DeadSourceList;
 use crate::network::kad::ip_filter::IpFilter;
 
+/// Who told us of a set of sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceTeller {
+    /// Another Ember user, in its EPX list. Nothing vouches for any of it.
+    Peer,
+    /// Our own lookup on the Ember Network, whose records are signed.
+    OwnLookup,
+}
+
 /// Why an offered EPX source was not injected into a download.
 ///
 /// Named rather than a bare `bool` so the ingest path can say which rule
@@ -31,6 +40,10 @@ use crate::network::kad::ip_filter::IpFilter;
 pub enum SourceRejection {
     /// The peer is firewalled, so are we, and it offered no relay path.
     NoRouteToFirewalledPeer,
+    /// Another user says the peer is firewalled. Its list cannot say how to
+    /// reach one, so all we could do is set the source aside, and with it any
+    /// chance of using it should the word be wrong.
+    FirewalledByHearsay,
     /// Our own address, handed back to us.
     SelfAddress,
     /// Already known not to answer for this file.
@@ -46,6 +59,7 @@ impl SourceRejection {
     pub fn as_str(self) -> &'static str {
         match self {
             SourceRejection::NoRouteToFirewalledPeer => "no-route-to-firewalled-peer",
+            SourceRejection::FirewalledByHearsay => "firewalled-by-hearsay",
             SourceRejection::SelfAddress => "self-address",
             SourceRejection::KnownDead => "known-dead",
             SourceRejection::IpFiltered => "ip-filtered",
@@ -60,6 +74,7 @@ impl SourceRejection {
 /// filters need `&mut` (each keeps hit counters), so holding this across the
 /// injection that follows would conflict with the rest of the state.
 pub struct SourceAdmission<'a> {
+    pub teller: SourceTeller,
     /// True when we cannot accept an inbound connection — firewalled or LowID.
     /// A firewalled peer is then unreachable unless it offers a relay path.
     pub we_are_unreachable: bool,
@@ -82,6 +97,9 @@ impl SourceAdmission<'_> {
         port: u16,
         flags: u8,
     ) -> Result<(), SourceRejection> {
+        if flags & SOURCE_FLAG_FIREWALLED != 0 && self.teller == SourceTeller::Peer {
+            return Err(SourceRejection::FirewalledByHearsay);
+        }
         // Two firewalled peers cannot reach each other. The relay-capable bit
         // keeps the source eligible for the Ember LowID↔LowID broker (the same
         // `attempt_low_to_low` path KAD uses for Ember-capable sources) instead
@@ -135,6 +153,7 @@ mod tests {
         banned: HashSet<Ipv4Addr>,
         unreachable: bool,
         external_ip: Option<Ipv4Addr>,
+        teller: SourceTeller,
     }
 
     impl Fixture {
@@ -145,11 +164,13 @@ mod tests {
                 banned: HashSet::new(),
                 unreachable: false,
                 external_ip: None,
+                teller: SourceTeller::OwnLookup,
             }
         }
 
         fn check(&mut self, ip: Ipv4Addr, flags: u8) -> Result<(), SourceRejection> {
             SourceAdmission {
+                teller: self.teller,
                 we_are_unreachable: self.unreachable,
                 external_ip: self.external_ip,
                 dead_sources: &mut self.dead,
@@ -186,6 +207,17 @@ mod tests {
             f.check(ip(11), SOURCE_FLAG_FIREWALLED),
             Err(SourceRejection::NoRouteToFirewalledPeer)
         );
+    }
+
+    /// Setting a source aside on another user's word cost us good ones.
+    #[test]
+    fn another_users_word_that_a_source_is_firewalled_is_not_taken() {
+        let mut f = Fixture::new();
+        f.teller = SourceTeller::Peer;
+        for flags in [SOURCE_FLAG_FIREWALLED, SOURCE_FLAG_FIREWALLED | SOURCE_FLAG_RELAY_CAPABLE] {
+            assert_eq!(f.check(ip(13), flags), Err(SourceRejection::FirewalledByHearsay));
+        }
+        assert_eq!(f.check(ip(13), 0), Ok(()));
     }
 
     /// The relay-capable bit keeps a firewalled source alive for the Ember
@@ -262,6 +294,7 @@ mod tests {
 
         let other = [9u8; 16];
         let verdict = SourceAdmission {
+            teller: SourceTeller::Peer,
             we_are_unreachable: false,
             external_ip: None,
             dead_sources: &mut f.dead,

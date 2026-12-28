@@ -434,7 +434,6 @@ ember_macros::command_table! {
     #[server] commands::collections::create_collection_for_download,
     #[server] commands::emule_import::choose_emule_folder_path,
     #[harness] commands::peers::ember_ping_peer,
-    #[harness] commands::peers::ember_request_sources,
     #[harness] commands::peers::add_ember_dht_contact,
     #[harness] commands::peers::ember_dht_ping_peer,
     #[harness] commands::peers::ember_dht_find_node,

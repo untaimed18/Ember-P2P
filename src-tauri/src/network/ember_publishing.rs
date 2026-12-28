@@ -3539,20 +3539,6 @@ pub(super) fn ember_source_uses_callback(
         && !buddy_blocked_or_banned
 }
 
-/// PFS states whose declared IP must not be gossiped as a HighID EPX source.
-///
-/// `EmberRelay` is the LowID↔LowID broker park. Omitting it here advertised
-/// Ember DHT firewalled contacts as ordinary dialable sources after ingest
-/// started the broker.
-pub(super) fn epx_advertises_source_firewalled(state: &ed2k::sources::DownloadSourceState) -> bool {
-    matches!(
-        state,
-        ed2k::sources::DownloadSourceState::WaitCallbackKad
-            | ed2k::sources::DownloadSourceState::LowToLowIp
-            | ed2k::sources::DownloadSourceState::EmberRelay
-    )
-}
-
 /// A firewalled source that asked downloaders to use the Ember broker
 /// (`SOURCE_FLAG_RELAY_CAPABLE`), on a path with no callback to offer. Same
 /// gate KAD uses via `is_ember_capable` before `attempt_low_to_low`.

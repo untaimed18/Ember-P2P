@@ -1704,6 +1704,16 @@ impl Drop for PeerConnection {
     }
 }
 
+/// The port to pass an Ember peer on with: the one its Hello names, or else the
+/// one we reached it at. 0 where it reached us and named none, as the port that
+/// connection came from is open to nobody.
+fn ember_listen_port(hello_port: u16, session_port: u16, we_dialled: bool) -> u16 {
+    match hello_port {
+        0 if we_dialled => session_port,
+        port => port,
+    }
+}
+
 /// Max *silence* tolerated on a single handshake-phase packet read
 /// (hello / emule-info / file-status / hashset). The timer resets whenever a
 /// packet arrives, so a responsive peer is never cut off. Kept far below the
@@ -7043,7 +7053,7 @@ async fn download_parts_from_source(
     // "neither side has the other's key yet" case complete without
     // deadlock.
     let mut pending_peer_challenge: Option<(u32, u8)> = None;
-    let mut epx_packets_received: u8 = 0;
+    let mut epx = crate::network::ember::exchange::EpxSession::default();
 
     let is_sx_rejected = |ip: &Ipv4Addr, port: u16| -> bool {
         if let Some(ext_ip) = sx_external_ip {
@@ -7869,8 +7879,11 @@ async fn download_parts_from_source(
     // advertises an Ed25519 pubkey whose BLAKE3 prefix matches their
     // claimed `ember_hash` (`verify_ember_hash_binding`) — a cheap offline
     // check that proves nothing about possession of the key, so it gates
-    // EPX and the mesh but never friend privileges or `verified`.
-    let mut ember_hash_binding_verified = false;
+    // EPX and the mesh but never friend privileges or `verified`. A friend's
+    // own connection, over Noise, has proved more than that already, and no
+    // HELLO follows on it.
+    let mut ember_hash_binding_verified =
+        friend_connect_back.is_some() && friend_connect_back == peer_ember_hash;
     // The Ember hash this session's binding check passed for, and whether
     // SecIdent verified this session: together they keep the binding for the
     // Known Ember Peers tab without an address to tie them (see
@@ -7945,6 +7958,79 @@ async fn download_parts_from_source(
                 }
             }
         };
+    }
+
+    // Ember Peer Exchange, the same from every read loop. Ember-only, and only
+    // with a HELLO whose key binds to its hash; friend privileges still require
+    // secure_v2. A failed write leaves half a packet on the stream, so it ends
+    // the session, as what a lost connection is at that `$stage`.
+    macro_rules! send_epx_if_due {
+        ($stage:literal) => {
+            if hello_caps.is_ember && ember_hash_binding_verified {
+                let generation = ember_payload_generation.load(std::sync::atomic::Ordering::Relaxed);
+                let now = std::time::Instant::now();
+                if epx.due(generation, now) {
+                    let ours = ember_payload.read().await.clone();
+                    if let Some(payload) = epx.take(&ours, generation, now) {
+                        debug!("Sending EPX to source {} ({} bytes)", _src_idx, payload.len());
+                        let write = write_packet_async_ms(
+                            &mut *writer,
+                            OP_EMULEPROT,
+                            OP_EMBER_SOURCEEXCHANGE,
+                            &payload,
+                        );
+                        match tokio::time::timeout(crate::network::ember::exchange::EPX_WRITE_TIMEOUT, write).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return Err(anyhow::Error::new(e).context($stage)),
+                            Err(_) => anyhow::bail!("{}: the peer stopped reading", $stage),
+                        }
+                        epx_overhead.record_upload((6 + payload.len()) as u64);
+                    }
+                }
+            }
+        };
+    }
+    macro_rules! take_epx {
+        ($payload:expr) => {{
+            let payload: &[u8] = $payload;
+            epx_overhead.record_download((6 + payload.len()) as u64);
+            if !epx.admit() {
+                debug!("Ignoring excess EPX packet from source {}", _src_idx);
+            } else {
+                match crate::network::ember::parse_exchange_payload(payload) {
+                    Ok(result) => {
+                        debug!(
+                            "Received EPX from source {} ({} files, {} peers, {} relay attestations)",
+                            _src_idx,
+                            result.files.len(),
+                            result.peers.len(),
+                            result.relay_attestations.len()
+                        );
+                        epx.name_listed(&result, &ember_payload.read().await.clone(), addr.ip());
+                        if let (Some(etx), false) = (&event_tx, result.is_empty()) {
+                            let (entries, aich_roots) =
+                                super::transfer::epx_result_to_entries(&result);
+                            let _ = etx
+                                .send(DownloadEvent::EmberSources {
+                                    transfer_id: transfer_id.clone(),
+                                    entries,
+                                    aich_roots,
+                                    ember_peers: result
+                                        .peers
+                                        .iter()
+                                        .map(|p| (p.ip, p.tcp_port))
+                                        .collect(),
+                                    relay_attestations: result.relay_attestations,
+                                    from_ember_hash: peer_ember_hash,
+                                    from_ip: addr.ip(),
+                                })
+                                .await;
+                        }
+                    }
+                    Err(e) => debug!("Failed to parse EPX from source {}: {e}", _src_idx),
+                }
+            }
+        }};
     }
 
     // Handle pre-file-control packets which may arrive before file requests
@@ -8187,51 +8273,10 @@ async fn download_parts_from_source(
                 early_upload_accept = true;
                 debug!("Received early AcceptUploadReq from source {}", _src_idx);
             }
-            // EPX is Ember-only; gate on HELLO + hash↔pubkey binding.
-            // Friend privileges still require secure_v2.
             (OP_EMULEPROT, OP_EMBER_SOURCEEXCHANGE)
-                if hello_caps.is_ember
-                    && ember_hash_binding_verified
-                    && epx_packets_received
-                        < crate::network::ember::MAX_EPX_PACKETS_PER_CONNECTION =>
+                if hello_caps.is_ember && ember_hash_binding_verified =>
             {
-                epx_overhead.record_download((6 + payload.len()) as u64);
-                epx_packets_received += 1;
-                info!(
-                    "Received early EPX from source {} during pre-file-control ({} bytes)",
-                    _src_idx,
-                    payload.len()
-                );
-                match crate::network::ember::parse_exchange_payload(&payload) {
-                    Ok(result)
-                        if !result.files.is_empty()
-                            || !result.peers.is_empty()
-                            || !result.relay_attestations.is_empty() =>
-                    {
-                        let (epx_entries, aich_roots) =
-                            super::transfer::epx_result_to_entries(&result);
-                        let relay_attestations = result.relay_attestations.clone();
-                        let epx_peers = result
-                            .peers
-                            .into_iter()
-                            .map(|p| (p.ip, p.tcp_port))
-                            .collect();
-                        if let Some(ref etx) = event_tx {
-                            let _ = etx
-                                .send(DownloadEvent::EmberSources {
-                                    transfer_id: transfer_id.clone(),
-                                    entries: epx_entries,
-                                    aich_roots,
-                                    ember_peers: epx_peers,
-                                    relay_attestations,
-                                    from_ember_hash: peer_ember_hash,
-                                })
-                                .await;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => debug!("Failed to parse early EPX from source {}: {e}", _src_idx),
-                }
+                take_epx!(&payload);
             }
             (OP_EMULEPROT, OP_EMBER_FRIEND_REQ) if hello_caps.is_ember => {
                 if let (Some(eh), Some(ref etx)) = (peer_ember_hash, &event_tx) {
@@ -8396,9 +8441,6 @@ async fn download_parts_from_source(
     // us their Ember-Hello during the pre-file-control loop above are
     // identified already (`sent_ember_hello`).
 
-    // Ember Peer Exchange: share sources after HELLO hash↔pubkey binding.
-    // Snapshot the generation we sent so the periodic-resend loop below
-    // can correctly detect rebuilds during file-status-wait / queue-wait.
     info!(
         "Source {}: is_ember={}, mod_version='{}', ember_hash={}, binding={}",
         _src_idx,
@@ -8409,37 +8451,10 @@ async fn download_parts_from_source(
             .unwrap_or_else(|| "none".to_string()),
         ember_hash_binding_verified
     );
-    let mut initial_epx_sent_generation: Option<u64> = None;
-    if hello_caps.is_ember && ember_hash_binding_verified {
-        let sent_gen = ember_payload_generation.load(std::sync::atomic::Ordering::Relaxed);
-        let epx_data = ember_payload.read().await.clone();
-        if !epx_data.is_empty() {
-            info!(
-                "Sending EPX to verified Ember source {} ({} bytes, gen {})",
-                _src_idx,
-                epx_data.len(),
-                sent_gen
-            );
-            let _ = write_packet_async_ms(
-                &mut *writer,
-                OP_EMULEPROT,
-                OP_EMBER_SOURCEEXCHANGE,
-                &epx_data,
-            )
-            .await;
-            epx_overhead.record_upload((6 + epx_data.len()) as u64);
-            initial_epx_sent_generation = Some(sent_gen);
-        } else {
-            info!(
-                "EPX payload empty, skipping EPX send to source {}",
-                _src_idx
-            );
-        }
-    }
     // Feed the peer-discovery mesh once Ember HELLO binding verifies.
     if hello_caps.is_ember && ember_hash_binding_verified && !mesh_discovered_emitted {
         if let std::net::IpAddr::V4(v4) = addr.ip() {
-            let peer_tcp = addr.port();
+            let peer_tcp = ember_listen_port(hello_caps.tcp_port, addr.port(), _global_conn_permit.is_some());
             if peer_tcp > 0 && !crate::security::is_bogus_v4(v4) {
                 if let Some(ref etx) = event_tx {
                     let _ = etx
@@ -8671,6 +8686,11 @@ async fn download_parts_from_source(
     // the vanilla request sequence still goes first; one whose HELLO comes
     // later, from the file-status wait below.
     send_key_link_challenge!();
+
+    // Having asked for the file, the peer knows we want it, so the sources we
+    // have of it are no secret from it.
+    epx.name_file(*file_hash);
+    send_epx_if_due!("stage:file_status_wait");
 
     // Read responses (consume the deferred packet first)
     let mut got_status = single_part;
@@ -8934,52 +8954,13 @@ async fn download_parts_from_source(
             on_key_link_frame!(sub_type, body);
             continue;
         }
-        // Ember-only; gated on HELLO + hash↔pubkey binding.
         if proto == OP_EMULEPROT
             && opcode == OP_EMBER_SOURCEEXCHANGE
             && hello_caps.is_ember
             && ember_hash_binding_verified
-            && epx_packets_received < crate::network::ember::MAX_EPX_PACKETS_PER_CONNECTION
         {
-            epx_overhead.record_download((6 + _payload.len()) as u64);
-            epx_packets_received += 1;
-            info!(
-                "Received EPX from source {} during file-status-wait ({} bytes)",
-                _src_idx,
-                _payload.len()
-            );
-            match crate::network::ember::parse_exchange_payload(&_payload) {
-                Ok(result)
-                    if !result.files.is_empty()
-                        || !result.peers.is_empty()
-                        || !result.relay_attestations.is_empty() =>
-                {
-                    let (epx_entries, aich_roots) = super::transfer::epx_result_to_entries(&result);
-                    let relay_attestations = result.relay_attestations.clone();
-                    let epx_peers = result
-                        .peers
-                        .into_iter()
-                        .map(|p| (p.ip, p.tcp_port))
-                        .collect();
-                    if let Some(ref etx) = event_tx {
-                        let _ = etx
-                            .send(DownloadEvent::EmberSources {
-                                transfer_id: transfer_id.clone(),
-                                entries: epx_entries,
-                                aich_roots,
-                                ember_peers: epx_peers,
-                                relay_attestations,
-                                from_ember_hash: peer_ember_hash,
-                            })
-                            .await;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => debug!(
-                    "Failed to parse EPX from source {} during file-status-wait: {e}",
-                    _src_idx
-                ),
-            }
+            take_epx!(&_payload);
+            send_epx_if_due!("stage:file_status_wait");
             continue;
         }
         if hello_caps.is_ember && proto == OP_EMULEPROT && opcode == OP_EMBER_FRIEND_REQ {
@@ -9094,7 +9075,11 @@ async fn download_parts_from_source(
                             }
                             if hello_caps.is_ember && !mesh_discovered_emitted {
                                 if let std::net::IpAddr::V4(v4) = addr.ip() {
-                                    let peer_tcp = addr.port();
+                                    let peer_tcp = ember_listen_port(
+                                        hello_caps.tcp_port,
+                                        addr.port(),
+                                        _global_conn_permit.is_some(),
+                                    );
                                     if peer_tcp > 0 && !crate::security::is_bogus_v4(v4) {
                                         if let Some(ref etx) = event_tx {
                                             let _ = etx
@@ -9109,33 +9094,7 @@ async fn download_parts_from_source(
                                     }
                                 }
                             }
-                            if hello_caps.is_ember && initial_epx_sent_generation.is_none() {
-                                let sent_gen = ember_payload_generation
-                                    .load(std::sync::atomic::Ordering::Relaxed);
-                                let epx_data = ember_payload.read().await.clone();
-                                if !epx_data.is_empty() {
-                                    info!(
-                                        "Sending EPX to newly bound Ember source {} ({} bytes, gen {})",
-                                        _src_idx,
-                                        epx_data.len(),
-                                        sent_gen
-                                    );
-                                    if write_packet_async_ms(
-                                        &mut *writer,
-                                        OP_EMULEPROT,
-                                        OP_EMBER_SOURCEEXCHANGE,
-                                        &epx_data,
-                                    )
-                                    .await
-                                    .is_ok()
-                                    {
-                                        epx_overhead.record_upload((6 + epx_data.len()) as u64);
-                                        initial_epx_sent_generation = Some(sent_gen);
-                                    }
-                                } else {
-                                    initial_epx_sent_generation = Some(sent_gen);
-                                }
-                            }
+                            send_epx_if_due!("stage:file_status_wait");
                         } else {
                             tracing::warn!(
                                 "Ember binding: source {} at {} advertised pubkey does not BLAKE3-bind to ember_hash={} (file-status-wait, possible spoof)",
@@ -9696,6 +9655,11 @@ async fn download_parts_from_source(
                             on_key_link_frame!(sub_type, body);
                         }
                     }
+                    Ok((OP_EMULEPROT, OP_EMBER_SOURCEEXCHANGE, payload))
+                        if hello_caps.is_ember && ember_hash_binding_verified =>
+                    {
+                        take_epx!(&payload);
+                    }
                     Ok((proto, opcode, _)) => {
                         debug!("Source {} waiting for hashset, got proto=0x{proto:02X} op=0x{opcode:02X} — skipping", _src_idx);
                     }
@@ -10038,6 +10002,7 @@ async fn download_parts_from_source(
                     "stage:queue_detached detached under connection pressure (rank {last_rank:?})"
                 );
             }
+            send_epx_if_due!("stage:queue_detached connection lost while queued");
             // Packets the AICH wait above parked come first. Then poll on a
             // short tick so the pressure/detach check and the overall
             // queue-wait timeout are both evaluated while we wait. A tick
@@ -10181,6 +10146,12 @@ async fn download_parts_from_source(
                 super::key_link::key_link_frame(proto, opcode, &payload)
             {
                 on_key_link_frame!(sub_type, body);
+            } else if proto == OP_EMULEPROT
+                && opcode == OP_EMBER_SOURCEEXCHANGE
+                && hello_caps.is_ember
+                && ember_hash_binding_verified
+            {
+                take_epx!(&payload);
             } else {
                 info!("Source {} ({}) queue wait: unhandled packet proto=0x{:02X} op=0x{:02X} ({} bytes)",
                     _src_idx, addr, proto, opcode, payload.len());
@@ -10592,16 +10563,6 @@ async fn download_parts_from_source(
             // `conn_got_any_data` carries the connection-wide answer for the
             // status badge.
             let mut got_any_data = false;
-            let mut last_epx_resend = std::time::Instant::now();
-            // Use the generation we sent at handshake time as the resend
-            // baseline so any rebuild that happened during file-status / queue
-            // wait gets re-sent on the first periodic check. Falls back to
-            // current generation when we never sent an initial EPX (peer is
-            // not Ember, or our payload was empty at the time).
-            let mut last_epx_generation = initial_epx_sent_generation.unwrap_or_else(|| {
-                ember_payload_generation.load(std::sync::atomic::Ordering::Relaxed)
-            });
-            const EPX_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
             // Receive loop. Exits when:
             //   * `peer_out_of_parts` was signalled by the remote, OR
@@ -10696,44 +10657,7 @@ async fn download_parts_from_source(
                     );
                 }
 
-                // Periodic EPX re-send: if payload has been rebuilt and 5min elapsed
-                if hello_caps.is_ember
-                    && ember_hash_binding_verified
-                    && last_epx_resend.elapsed() >= EPX_RESEND_INTERVAL
-                {
-                    let current_gen =
-                        ember_payload_generation.load(std::sync::atomic::Ordering::Relaxed);
-                    if current_gen != last_epx_generation {
-                        let epx_data = ember_payload.read().await.clone();
-                        if !epx_data.is_empty() {
-                            debug!(
-                                "Re-sending EPX to multi-source peer {} (gen {}->{}, {} bytes)",
-                                _src_idx,
-                                last_epx_generation,
-                                current_gen,
-                                epx_data.len()
-                            );
-                            // Only advance the generation marker on a successful
-                            // write so a failed send is retried next interval
-                            // (mirrors upload.rs).
-                            if write_packet_async_ms(
-                                &mut *writer,
-                                OP_EMULEPROT,
-                                OP_EMBER_SOURCEEXCHANGE,
-                                &epx_data,
-                            )
-                            .await
-                            .is_ok()
-                            {
-                                last_epx_generation = current_gen;
-                                epx_overhead.record_upload((6 + epx_data.len()) as u64);
-                            }
-                        } else {
-                            last_epx_generation = current_gen;
-                        }
-                    }
-                    last_epx_resend = std::time::Instant::now();
-                }
+                send_epx_if_due!("stage:data_wait");
 
                 // A shorter budget until the first data packet, so a peer that
                 // accepts but never sends is not waited on for 100s.
@@ -11855,56 +11779,10 @@ async fn download_parts_from_source(
                         sx_overhead.record_download((6 + payload.len()) as u64);
                         take_source_answer(opcode, &payload, peer_source_exchange_ver, file_hash, &transfer_id, source_mgr.as_ref(), event_tx.as_ref(), &is_sx_rejected, _src_idx).await;
                     }
-                    // EPX is Ember-only; gate on HELLO + hash↔pubkey binding.
-                    // Friend privileges still require secure_v2.
                     (OP_EMULEPROT, OP_EMBER_SOURCEEXCHANGE)
                         if hello_caps.is_ember && ember_hash_binding_verified =>
                     {
-                        epx_overhead.record_download((6 + payload.len()) as u64);
-                        if epx_packets_received
-                            >= crate::network::ember::MAX_EPX_PACKETS_PER_CONNECTION
-                        {
-                            debug!(
-                                "Ignoring excess EPX packet from multi-source peer {}",
-                                _src_idx
-                            );
-                        } else {
-                            epx_packets_received += 1;
-                            match crate::network::ember::parse_exchange_payload(&payload) {
-                                Ok(result)
-                                    if !result.files.is_empty()
-                                        || !result.peers.is_empty()
-                                        || !result.relay_attestations.is_empty() =>
-                                {
-                                    info!("Received Ember Peer Exchange from multi-source peer {} ({} files, {} peers, {} relay attestations)", _src_idx, result.files.len(), result.peers.len(), result.relay_attestations.len());
-                                    let (epx_entries, aich_roots) =
-                                        super::transfer::epx_result_to_entries(&result);
-                                    let relay_attestations = result.relay_attestations.clone();
-                                    let ember_peers = result
-                                        .peers
-                                        .into_iter()
-                                        .map(|p| (p.ip, p.tcp_port))
-                                        .collect();
-                                    if let Some(ref etx) = event_tx {
-                                        let _ = etx
-                                            .send(DownloadEvent::EmberSources {
-                                                transfer_id: transfer_id.clone(),
-                                                entries: epx_entries,
-                                                aich_roots,
-                                                ember_peers,
-                                                relay_attestations,
-                                                from_ember_hash: peer_ember_hash,
-                                            })
-                                            .await;
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(e) => debug!(
-                                    "Failed to parse Ember exchange from peer {}: {e}",
-                                    _src_idx
-                                ),
-                            }
-                        }
+                        take_epx!(&payload);
                     }
                     (OP_EMULEPROT, OP_EMBER_FRIEND_REQ) if hello_caps.is_ember => {
                         if let (Some(eh), Some(ref etx)) = (peer_ember_hash, &event_tx) {
@@ -16362,6 +16240,14 @@ mod new_connection_window_tests {
 #[cfg(test)]
 mod session_policy_tests {
     use super::*;
+
+    #[test]
+    fn an_ember_peer_is_passed_on_with_a_port_others_can_reach() {
+        assert_eq!(ember_listen_port(4662, 51_000, false), 4662);
+        assert_eq!(ember_listen_port(4662, 4663, true), 4662);
+        assert_eq!(ember_listen_port(0, 4663, true), 4663);
+        assert_eq!(ember_listen_port(0, 51_000, false), 0, "it dialled us from there");
+    }
     use std::time::{Duration, Instant};
 
     #[test]

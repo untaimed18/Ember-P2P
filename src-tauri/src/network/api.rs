@@ -900,20 +900,6 @@ pub enum NetworkCommand {
     RunEmberMaintenance {
         tx: oneshot::Sender<Result<EmberMaintenanceResult, String>>,
     },
-    /// Send an Ember-native `ExchangeRequest` over the Noise transport,
-    /// asking the peer to reply with its current EPX source/peer payload
-    /// (which we then ingest via the shared `handle_epx_sources` path).
-    /// Pubkey resolution mirrors `SendEmberPing`: explicit value wins,
-    /// otherwise the KAD-fed Noise-key cache is consulted. The reply is
-    /// delivered asynchronously on the receive loop, so the oneshot only
-    /// reports whether the request was dispatched.
-    /// Compiled out of release: the Tauri command is `debug_assertions`-only.
-    #[cfg(debug_assertions)]
-    SendEmberExchangeRequest {
-        addr: SocketAddr,
-        peer_pubkey: Option<[u8; 32]>,
-        tx: oneshot::Sender<Result<(), String>>,
-    },
     Shutdown {
         /// One process-wide absolute deadline, created by the outer Tauri exit
         /// handler and shared by every network persistence phase.

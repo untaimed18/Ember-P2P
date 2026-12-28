@@ -1359,14 +1359,14 @@ pub(in crate::network) async fn on_search_poll_tick(
                             continue;
                         }
                         let max_sources = state.max_sources_per_file;
-                        let added = state
+                        let pfs = state
                             .per_file_sources
                             .entry(transfer_id.clone())
                             .or_insert_with(|| {
                                 ed2k::sources::PerFileSourceList::new(search_file_hash, max_sources)
-                            })
-                            .add_source_full(ds.ip, ds.tcp_port, ds.udp_port);
-                        if added {
+                            });
+                        let added = pfs.add_source_full(ds.ip, ds.tcp_port, ds.udp_port);
+                        if pfs.note_listed_reachable(ds.ip, ds.tcp_port) || added {
                             state.ember_payload_dirty = true;
                         }
                     }

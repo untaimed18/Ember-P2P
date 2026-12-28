@@ -277,6 +277,10 @@ pub struct DownloadSourceEntry {
     /// user-hash-dedup case [`Self::callback_route_exhausted`] was written for —
     /// a peer we could previously dial, reclassified by a later publish.
     pub callback_addr_unverified_claim: bool,
+    /// Known only from another Ember user's list (EPX), and has yet to answer
+    /// us. Anyone can send such a list, so these take only a share of ours, make
+    /// way for any other source, and are not passed on.
+    hearsay: bool,
     /// `endorsed_until` from the trailer whose endorsement admitted this row.
     ///
     /// Carried so a reask enforces the same expiry the initial dial did. The
@@ -382,6 +386,7 @@ impl DownloadSourceEntry {
             callback_ember_publisher: None,
             callback_ember_token: None,
             callback_addr_unverified_claim: false,
+            hearsay: false,
             callback_ember_endorsed_until: None,
             source_user_hash: None,
             callback_reasks_sent: 0,
@@ -402,6 +407,29 @@ impl DownloadSourceEntry {
     /// [`PerFileSourceList::note_called_back`].
     pub fn is_called_back(&self) -> bool {
         self.called_back
+    }
+
+    /// Where the source comes among those we tell others of, the best first;
+    /// `None` for one we keep to ourselves. See
+    /// [`PerFileSourceList::sources_to_share`].
+    fn share_rank(&self) -> Option<u8> {
+        if self.hearsay
+            || self.callback_addr_unverified_claim
+            || self.called_back
+            || self.tcp_port == 0
+            || crate::security::is_special_use_v4(self.ip)
+        {
+            return None;
+        }
+        match self.state {
+            DownloadSourceState::Downloading => Some(0),
+            DownloadSourceState::OnQueue { .. } => Some(1),
+            DownloadSourceState::NoneNeededParts => Some(2),
+            DownloadSourceState::New
+            | DownloadSourceState::Connecting
+            | DownloadSourceState::TooManyConns => Some(3),
+            _ => None,
+        }
     }
 
     fn buddy(&self) -> CallbackBuddy {
@@ -1229,6 +1257,95 @@ impl PerFileSourceList {
         true
     }
 
+    /// Add a source another Ember user listed, if there is room for more of
+    /// those: a quarter of the list for ones not tried yet, half in all, a few
+    /// ports to an address. Past that, and in a full list, only in place of
+    /// another that did not answer.
+    /// Returns whether it is new.
+    pub fn add_hearsay_source(&mut self, ip: Ipv4Addr, tcp_port: u16, udp_port: u16) -> bool {
+        const MAX_PORTS_PER_IP: usize = 3;
+        if self.has_source(ip, tcp_port) {
+            return false;
+        }
+        // One put off for want of a free part is `Failed` too, but never tried.
+        let failed = |s: &DownloadSourceEntry| {
+            s.hearsay && s.fail_count > 0 && matches!(s.state, DownloadSourceState::Failed)
+        };
+        let hearsay = self.sources.iter().filter(|s| s.hearsay).count();
+        let untried = self.sources.iter().filter(|s| s.hearsay && !failed(s)).count();
+        let ports = self.sources.iter().filter(|s| s.hearsay && s.ip == ip).count();
+        if untried >= (self.max_sources / 4).max(1) || ports >= MAX_PORTS_PER_IP {
+            return false;
+        }
+        if hearsay >= (self.max_sources / 2).max(1) || self.sources.len() >= self.max_sources {
+            let oldest = self
+                .sources
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| failed(s))
+                .min_by_key(|(_, s)| s.state_changed)
+                .map(|(i, _)| i);
+            match oldest {
+                Some(idx) => self.sources.remove(idx),
+                None => return false,
+            };
+        }
+        if !self.add_source_full(ip, tcp_port, udp_port) {
+            return false;
+        }
+        if let Some(s) = self.find_mut(ip, tcp_port, None) {
+            s.hearsay = true;
+        }
+        true
+    }
+
+    /// Where the source at `(ip, port)` comes among those we tell others of, if
+    /// it is one. A change of it changes what we share.
+    pub fn share_rank(&self, ip: Ipv4Addr, port: u16) -> Option<u8> {
+        self.find(ip, port, None).and_then(|s| s.share_rank())
+    }
+
+    /// Another network than EPX lists this source, as one that can be dialled.
+    ///
+    /// It is no longer only what somebody told us. And one we had set aside on
+    /// a firewalled record's word goes back to be dialled: that park never
+    /// comes due, so a source with an out-of-date record, or one made up about
+    /// it, stayed unused for as long as the download ran. Returns whether that
+    /// makes it one to tell others of.
+    pub fn note_listed_reachable(&mut self, ip: Ipv4Addr, tcp_port: u16) -> bool {
+        let Some(s) = self
+            .sources
+            .iter_mut()
+            .find(|s| s.ip == ip && s.tcp_port == tcp_port && !ip.is_unspecified())
+        else {
+            return false;
+        };
+        let shared = s.share_rank().is_some();
+        s.hearsay = false;
+        if s.callback_addr_unverified_claim
+            && !s.called_back
+            && matches!(s.state, DownloadSourceState::LowToLowIp)
+        {
+            s.callback_addr_unverified_claim = false;
+            s.state = DownloadSourceState::New;
+            s.state_changed = Instant::now();
+        }
+        !shared && s.share_rank().is_some()
+    }
+
+    /// The sources worth telling another Ember user of, best first.
+    ///
+    /// Not the ones that failed or turned us away, nor any we know only from
+    /// somebody's word: passed on, a made-up address would travel for ever.
+    /// Nor firewalled ones: a list has no room to say how to reach them, and an
+    /// address marked firewalled only got the source set aside.
+    pub fn sources_to_share(&self) -> Vec<&DownloadSourceEntry> {
+        let mut share: Vec<(u8, &DownloadSourceEntry)> =
+            self.sources.iter().filter_map(|s| s.share_rank().map(|rank| (rank, s))).collect();
+        share.sort_by_key(|(rank, _)| *rank);
+        share.into_iter().map(|(_, s)| s).collect()
+    }
+
     /// Index of a row worth evicting to admit a new source at capacity, or
     /// `None` when every row is still potentially useful.
     ///
@@ -1251,7 +1368,24 @@ impl PerFileSourceList {
             .filter(|(_, s)| permanently_parked(s))
             .min_by_key(|(_, s)| s.state_changed)
             .map(|(i, _)| i)
-            // Tier 1: nothing is permanently parked, so fall back to the
+            // Tier 1: one somebody only told us of, that has not answered. A
+            // list of made-up addresses is otherwise full of rows too new to
+            // have failed enough for the next tier.
+            .or_else(|| {
+                self.sources
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        // A worker about to dial it would find no row for the
+                        // answer.
+                        s.hearsay
+                            && !s.recently_handed_over()
+                            && matches!(s.state, DownloadSourceState::New | DownloadSourceState::Failed)
+                    })
+                    .min_by_key(|(_, s)| s.state_changed)
+                    .map(|(i, _)| i)
+            })
+            // Tier 2: nothing of either, so fall back to the
             // worst-performing row — but only one that has actually earned it.
             .or_else(|| {
                 // The live states are excluded by state, not left to the
@@ -1345,6 +1479,7 @@ impl PerFileSourceList {
             s.state = DownloadSourceState::OnQueue { rank };
             s.state_changed = Instant::now();
             s.fail_count = s.fail_count.saturating_sub(1);
+            s.hearsay = false;
         }
     }
 
@@ -1368,6 +1503,7 @@ impl PerFileSourceList {
             s.state = DownloadSourceState::Downloading;
             s.state_changed = Instant::now();
             s.fail_count = 0;
+            s.hearsay = false;
         }
     }
 
@@ -1444,6 +1580,7 @@ impl PerFileSourceList {
             s.state = DownloadSourceState::NoneNeededParts;
             s.state_changed = Instant::now();
             s.fail_count = s.fail_count.saturating_sub(1);
+            s.hearsay = false;
         }
     }
 
@@ -1715,12 +1852,6 @@ impl PerFileSourceList {
         true
     }
 
-    /// Whether the row at `(ip, port)` waits for a peer we can ask to connect.
-    pub fn awaits_callback(&self, ip: Ipv4Addr, port: u16) -> bool {
-        self.find(ip, port, None)
-            .is_some_and(|s| matches!(s.state, DownloadSourceState::WaitCallbackKad) && s.has_callback_route())
-    }
-
     /// Whether the row at `(ip, port)` should be sent an
     /// `OP_DIRECTCALLBACKREQ` now.
     pub fn direct_callback_due(&self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) -> bool {
@@ -1812,6 +1943,28 @@ impl PerFileSourceList {
         if let Some(s) = self.find_mut(ip, port, None) {
             s.callback_addr_unverified_claim = true;
         }
+    }
+
+    /// Whether the source at `(ip, port)` has nothing to lose by a try through a
+    /// relay: it is set aside, did not answer, or waits for a callback.
+    pub fn relay_may_help(&self, ip: Ipv4Addr, port: u16) -> bool {
+        self.is_set_aside(ip, port)
+            || self.find(ip, port, None).is_some_and(|s| {
+                matches!(
+                    s.state,
+                    DownloadSourceState::Failed
+                        | DownloadSourceState::Unreachable
+                        | DownloadSourceState::WaitCallbackKad
+                )
+            })
+    }
+
+    /// Whether the row at `(ip, port)` is set aside as one neither side can
+    /// dial.
+    pub fn is_set_aside(&self, ip: Ipv4Addr, port: u16) -> bool {
+        self.find(ip, port, None).is_some_and(|s| {
+            matches!(s.state, DownloadSourceState::LowToLowIp | DownloadSourceState::EmberRelay)
+        })
     }
 
     /// Whether the callback route of the row at `(ip, port)` has had all of
@@ -1957,10 +2110,22 @@ impl PerFileSourceList {
     /// broker was trying has moved to `WaitCallbackKad`, and parking it here
     /// would end the callback requests that are now its way in, or hand it a
     /// fresh budget of them when the park is released.
+    ///
+    /// One we knew as reachable goes back to its retries: the park never comes
+    /// due, and nothing but our own becoming reachable would end it.
     pub fn set_relay_failed(&mut self, ip: Ipv4Addr, port: u16) {
         if let Some(s) = self.find_mut(ip, port, None) {
             if matches!(s.state, DownloadSourceState::EmberRelay) {
-                s.state = DownloadSourceState::LowToLowIp;
+                let was_reachable = !s.callback_addr_unverified_claim
+                    && !s.called_back
+                    && !s.has_callback_route()
+                    && s.fail_count > 0
+                    && !s.ip.is_unspecified();
+                s.state = if was_reachable {
+                    DownloadSourceState::Failed
+                } else {
+                    DownloadSourceState::LowToLowIp
+                };
                 s.state_changed = Instant::now();
             }
         }
@@ -1994,8 +2159,14 @@ impl PerFileSourceList {
     }
 
     /// Both sides are Low-ID but Ember relay/hole-punch is being attempted.
+    ///
+    /// A row in the middle of something keeps its state, as with
+    /// [`Self::set_low_to_low`].
     pub fn set_ember_relay(&mut self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) {
         if let Some(s) = self.find_mut(ip, port, user_hash) {
+            if callback_park_would_interrupt(&s.state) {
+                return;
+            }
             s.state = DownloadSourceState::EmberRelay;
             s.state_changed = Instant::now();
         }
@@ -2734,8 +2905,25 @@ impl SourceManager {
     }
 
     /// Whether discovery should still look for sources of `file_hash`.
+    ///
+    /// Sources that other users passed on and we have never spoken to count for
+    /// a quarter of the limit at most: anyone can make up a list of them, and
+    /// one long enough stopped every search for real ones.
     pub fn wants_more_sources(&self, file_hash: &[u8; 16]) -> bool {
-        self.source_count(file_hash) < self.max_sources_for_udp()
+        let known = self.source_count(file_hash);
+        let now = chrono::Utc::now().timestamp();
+        let passed_on = self.sources.get(file_hash).map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|e| {
+                    now.saturating_sub(e.last_seen) < SOURCE_EXPIRY_SECS
+                        && e.origin == Some(crate::types::SourceOrigin::Exchange)
+                        && !e.contacted()
+                })
+                .count()
+        });
+        let discounted = passed_on.saturating_sub(self.max_per_file / 4);
+        known.saturating_sub(discounted) < self.max_sources_for_udp()
     }
 
     /// Drop every remembered source for `file_hash` (friends-only retract).
@@ -6003,6 +6191,229 @@ mod tests {
         assert_eq!(sm.max_sources_for_udp(), 300);
         sm.set_max_per_file(2000);
         assert_eq!(sm.max_sources_for_udp(), 1500);
+    }
+
+    /// One small packet of made-up addresses filled a download's list, so that
+    /// real sources found later were refused.
+    #[test]
+    fn made_up_sources_take_a_share_of_the_list_and_make_way() {
+        let mut pfs = PerFileSourceList::new([0xA7; 16], 40);
+        let ip = |i: u32| Ipv4Addr::from(0x5000_0000 + i * 256 + 1);
+        let taken = (0..200).filter(|i| pfs.add_hearsay_source(ip(*i), 4662, 0)).count();
+        assert_eq!(taken, 10, "a quarter");
+        assert_eq!(pfs.sources.len(), 10);
+
+        for i in 1000..1040 {
+            assert!(pfs.add_source_full(ip(i), 4662, 0), "source {i} finds room");
+        }
+        assert_eq!(pfs.sources.len(), 40);
+        assert!(pfs.sources.iter().all(|s| !s.hearsay), "they went first");
+        assert!(!pfs.add_source_full(ip(2000), 4662, 0), "the rest are as good as any");
+        assert!(!pfs.add_hearsay_source(ip(2001), 4662, 0));
+    }
+
+    /// Dead ones held their places for the hour it takes to give up on them, and
+    /// kept out the good ones of everybody else.
+    #[test]
+    fn a_source_somebody_named_that_is_dead_makes_way_for_the_next() {
+        let mut pfs = PerFileSourceList::new([0xAF; 16], 12);
+        let ip = |i: u8| Ipv4Addr::new(80, 8, 8, i);
+        for i in 1..=3 {
+            assert!(pfs.add_hearsay_source(ip(i), 4662, 0));
+        }
+        assert!(!pfs.add_hearsay_source(ip(4), 4662, 0), "a quarter untried");
+        for i in 1..=3 {
+            pfs.set_failed_with_penalty(ip(i), 4662, 1, None);
+        }
+        assert!(!pfs.add_hearsay_source(ip(1), 4662, 0), "known, and not to be dialled anew");
+        assert!(pfs.add_hearsay_source(ip(4), 4662, 0));
+        assert_eq!(pfs.sources.len(), 4, "with room to spare they stay to be tried again");
+
+        for i in 10..18 {
+            assert!(pfs.add_source_full(ip(i), 4662, 0));
+        }
+        assert!(pfs.add_hearsay_source(ip(5), 4662, 0), "in a full list one of them goes");
+        assert_eq!(pfs.sources.len(), 12);
+        assert!((10..18).all(|i| pfs.has_source(ip(i), 4662)), "and nothing else does");
+        assert!(pfs.has_source(ip(4), 4662));
+
+        // One the worker had no part for has not failed.
+        pfs.set_parts_busy(ip(4), 4662, None);
+        pfs.set_parts_busy(ip(5), 4662, None);
+        let dead = pfs.sources.iter().filter(|s| s.hearsay && s.fail_count > 0).count();
+        for i in 20..30 {
+            pfs.add_hearsay_source(ip(i), 4662, 0);
+        }
+        assert!(pfs.has_source(ip(4), 4662) && pfs.has_source(ip(5), 4662), "{dead} could go");
+    }
+
+    /// Batch after batch of them that fails must not take over the list either.
+    #[test]
+    fn sources_somebody_named_never_take_more_than_half_the_list() {
+        let mut pfs = PerFileSourceList::new([0xB0; 16], 40);
+        for i in 0..200u32 {
+            let ip = Ipv4Addr::from(0x5300_0000 + i);
+            assert!(pfs.add_hearsay_source(ip, 4662, 0));
+            pfs.set_failed_with_penalty(ip, 4662, 1, None);
+        }
+        assert_eq!(pfs.sources.len(), 20);
+    }
+
+    /// One a worker was just handed is not dropped from under it.
+    #[test]
+    fn a_named_source_on_its_way_to_a_dial_keeps_its_row() {
+        let mut pfs = PerFileSourceList::new([0xB1; 16], 4);
+        let (handed, idle) = (Ipv4Addr::new(80, 9, 1, 1), Ipv4Addr::new(80, 9, 1, 2));
+        assert!(pfs.add_hearsay_source(handed, 4662, 0));
+        pfs.claim_for_inject(handed, 4662);
+        for i in 3..6 {
+            assert!(pfs.add_source_full(Ipv4Addr::new(80, 9, 1, i), 4662, 0));
+        }
+        assert!(!pfs.add_source_full(idle, 4662, 0));
+        assert!(pfs.has_source(handed, 4662));
+    }
+
+    /// A source a server listed was set aside for good when a relay, tried
+    /// because it did not answer, failed too.
+    #[test]
+    fn a_reachable_source_is_retried_after_a_relay_try_failed() {
+        let mut pfs = PerFileSourceList::new([0xB2; 16], 40);
+        let (listed, claimed) = (Ipv4Addr::new(80, 9, 2, 1), Ipv4Addr::new(80, 9, 2, 2));
+        assert!(pfs.add_source_full(listed, 4662, 0));
+        pfs.set_failed_with_penalty(listed, 4662, 1, None);
+        assert!(pfs.add_source_full(claimed, 4662, 0));
+        pfs.mark_unverified_claim(claimed, 4662);
+        for ip in [listed, claimed] {
+            pfs.set_ember_relay(ip, 4662, None);
+            pfs.set_relay_failed(ip, 4662);
+        }
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::Failed));
+        assert!(pfs.is_set_aside(claimed, 4662));
+    }
+
+    /// A firewalled source that did not answer, or was not called back from, may
+    /// still be reached through a relay.
+    #[test]
+    fn a_relay_is_tried_for_a_source_with_no_other_way_left() {
+        let mut pfs = awaiting_callback();
+        assert!(pfs.relay_may_help(FIREWALLED, 4662));
+        assert!(!pfs.is_set_aside(FIREWALLED, 4662), "but it is not put aside for it");
+        pfs.set_ember_relay(FIREWALLED, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::EmberRelay));
+        assert!(pfs.relay_may_help(FIREWALLED, 4662));
+        pfs.set_failed_with_penalty(FIREWALLED, 4662, 1, None);
+        assert!(pfs.relay_may_help(FIREWALLED, 4662));
+        pfs.set_on_queue(FIREWALLED, 4662, None, None);
+        assert!(!pfs.relay_may_help(FIREWALLED, 4662));
+    }
+
+    /// One that has answered is a source like any other.
+    #[test]
+    fn a_source_somebody_named_is_kept_once_it_answers() {
+        let mut pfs = PerFileSourceList::new([0xA8; 16], 8);
+        let (queued, silent) = (Ipv4Addr::new(80, 1, 1, 1), Ipv4Addr::new(80, 1, 1, 2));
+        assert!(pfs.add_hearsay_source(queued, 4662, 0));
+        assert!(pfs.add_hearsay_source(silent, 4662, 0));
+        assert!(pfs.sources_to_share().is_empty(), "nor passed on before that");
+        pfs.set_connecting(queued, 4662, None);
+        pfs.set_on_queue(queued, 4662, Some(3), None);
+        pfs.set_failed_with_penalty(silent, 4662, 1, None);
+        assert_eq!(pfs.sources_to_share().iter().map(|s| s.ip).collect::<Vec<_>>(), [queued]);
+
+        for i in 0..7u8 {
+            assert!(pfs.add_source_full(Ipv4Addr::new(80, 2, 2, i + 1), 4662, 0));
+        }
+        assert!(pfs.has_source(queued, 4662));
+        assert!(!pfs.has_source(silent, 4662));
+    }
+
+    /// Many downloaders told of one address on hundreds of ports would all dial
+    /// it.
+    #[test]
+    fn one_address_can_be_named_on_few_ports_only() {
+        let mut pfs = PerFileSourceList::new([0xA9; 16], 400);
+        let victim = Ipv4Addr::new(80, 3, 3, 3);
+        assert_eq!((1..100).filter(|port| pfs.add_hearsay_source(victim, *port, 0)).count(), 3);
+        assert!(pfs.add_source_full(victim, 4662, 0), "a server naming it is another matter");
+    }
+
+    /// A source set aside for being firewalled was never dialled again, though
+    /// a server or KAD said it could be.
+    #[test]
+    fn a_source_set_aside_is_used_once_a_network_lists_it_as_reachable() {
+        let mut pfs = PerFileSourceList::new([0xAA; 16], 400);
+        let ip = Ipv4Addr::new(80, 4, 4, 4);
+        assert!(pfs.add_source_full(ip, 4662, 0));
+        pfs.mark_unverified_claim(ip, 4662);
+        pfs.set_low_to_low(ip, 4662, None);
+        assert!(!pfs.is_eligible_for_reinject(ip, 4662));
+        assert!(pfs.sources_to_share().is_empty(), "nor is the claim passed on");
+
+        pfs.note_listed_reachable(ip, 4662);
+        assert!(pfs.is_eligible_for_reinject(ip, 4662));
+        assert_eq!(pfs.dialable_sources().len(), 1);
+        assert_eq!(pfs.sources_to_share().len(), 1);
+
+        // A peer that called us back has shown that it is firewalled.
+        pfs.mark_unverified_claim(ip, 4662);
+        pfs.set_low_to_low(ip, 4662, None);
+        pfs.sources[0].called_back = true;
+        pfs.note_listed_reachable(ip, 4662);
+        assert!(pfs.is_set_aside(ip, 4662));
+    }
+
+    #[test]
+    fn a_relay_try_does_not_break_off_what_a_source_is_doing() {
+        let mut pfs = PerFileSourceList::new([0xAB; 16], 400);
+        let ip = Ipv4Addr::new(80, 5, 5, 5);
+        assert!(pfs.add_source_full(ip, 4662, 0));
+        pfs.set_on_queue(ip, 4662, Some(2), None);
+        pfs.set_ember_relay(ip, 4662, None);
+        assert!(pfs.sources[0].holds_queue_place());
+        pfs.set_downloading(ip, 4662, None);
+        pfs.set_ember_relay(ip, 4662, None);
+        assert!(matches!(pfs.sources[0].state, DownloadSourceState::Downloading));
+        assert!(!pfs.is_set_aside(ip, 4662));
+    }
+
+    #[test]
+    fn the_sources_passed_on_are_the_working_ones_first() {
+        let mut pfs = PerFileSourceList::new([0xAC; 16], 400);
+        let ip = |i: u8| Ipv4Addr::new(80, 6, 6, i);
+        for i in 1..=6 {
+            assert!(pfs.add_source_full(ip(i), 4662, 0));
+        }
+        pfs.set_failed_with_penalty(ip(2), 4662, 1, None);
+        pfs.set_banned(ip(3), 4662, None);
+        pfs.set_on_queue(ip(4), 4662, None, None);
+        pfs.set_low_to_low(ip(5), 4662, None);
+        pfs.set_downloading(ip(6), 4662, None);
+        assert!(pfs.add_source_full(Ipv4Addr::new(100, 64, 1, 1), 4662, 0));
+        assert_eq!(pfs.sources_to_share().iter().map(|s| s.ip).collect::<Vec<_>>(), [ip(6), ip(4), ip(1)]);
+    }
+
+    /// Sources nobody has spoken to must not end the search for ones that work.
+    #[test]
+    fn untried_sources_from_others_do_not_end_the_search() {
+        use crate::types::SourceOrigin::{Exchange, Kad};
+        let hash = [0xAD; 16];
+        let ip = |i: u32| Ipv4Addr::from(0x5100_0000 + i);
+        let mut sm = SourceManager::new();
+        sm.set_max_per_file(400);
+        for i in 0..390 {
+            sm.register_source(hash, ip(i), 4662, Some(Exchange));
+        }
+        assert!(sm.wants_more_sources(&hash));
+        for i in 0..250 {
+            sm.mark_asked(&hash, ip(i), 4662);
+        }
+        assert!(!sm.wants_more_sources(&hash), "ones we have spoken to count in full");
+
+        let found = [0xAE; 16];
+        for i in 0..300 {
+            sm.register_source(found, ip(i), 4662, Some(Kad));
+        }
+        assert!(!sm.wants_more_sources(&found));
     }
 
     /// Lowering the setting shrinks the source-exchange cache too, dropping

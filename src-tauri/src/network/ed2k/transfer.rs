@@ -949,6 +949,8 @@ pub enum DownloadEvent {
         /// per-introducer cap is what stops one peer filling the relay pool
         /// with self-signed entries, and it needs a name to charge.
         from_ember_hash: Option<[u8; 16]>,
+        /// Where it came from, for the limit on lists per address.
+        from_ip: std::net::IpAddr,
     },
     /// An Ember peer was detected (for peer discovery mesh bootstrap).
     ///
