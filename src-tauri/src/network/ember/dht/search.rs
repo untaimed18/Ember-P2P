@@ -65,6 +65,22 @@ pub const MAX_SEARCH_RESULTS: usize = 300;
 /// that the walk still ends on blobs, having collected four times the rows.
 const MAX_SEARCH_RESULT_BLOBS: usize = MAX_SEARCH_RESULTS * 4;
 
+/// The same two limits for a walk of one shard of a public index
+/// ([`IterativeSearch::mark_index_lookup`]), which is after everything filed
+/// there: what one storer holds under a key at most, and twice that in blobs,
+/// for the copies of one listing that storers hold at different ages.
+///
+/// At [`MAX_SEARCH_RESULTS`], twenty identities filing what a storer takes from
+/// each ended every walk of a shard before a new listing was read.
+const MAX_INDEX_RESULTS: usize = 1000;
+const MAX_INDEX_RESULT_BLOBS: usize = MAX_INDEX_RESULTS * 2;
+
+/// Listings of one publisher an index walk is charged for: as many feeds as an
+/// identity may keep. Twice that are taken, as a storer keeps twice that, so
+/// withdrawals leave room for the feeds listed since; the rest are junk.
+const MAX_LISTINGS_CHARGED_PER_PUBLISHER: usize = crate::network::ember::feed::FEEDS_PER_IDENTITY;
+const MAX_LISTINGS_TAKEN_PER_PUBLISHER: usize = 2 * MAX_LISTINGS_CHARGED_PER_PUBLISHER;
+
 /// Records our own store may seed into a search before the walk begins.
 ///
 /// Half, so the network always has room. The local seed used to be limited to
@@ -329,6 +345,13 @@ const MAX_PAGES_PER_NODE: u8 = (MAX_RESULTS_PER_NODE / RECORDS_PER_UNFRAGMENTED_
 /// search would otherwise have taken — and `SEARCH_TIMEOUT_SECS` still bounds
 /// how many of them actually fit.
 const MAX_PAGES_PER_NODE_EXHAUSTED: u8 = (MAX_SEARCH_RESULTS / RECORDS_PER_UNFRAGMENTED_PAGE) as u8;
+/// The same for an index walk, whose budget is larger: see [`MAX_INDEX_RESULTS`].
+const MAX_INDEX_PAGES_PER_NODE_EXHAUSTED: u8 = 250;
+/// Pages a node of an index walk is granted once nothing binds its share,
+/// before it has to earn more. Twice the ordinary grant: storers hold a shard
+/// in slightly different orders, so finding all of it takes reading most of it
+/// from two of them, and the second reading brings little that is new.
+const MAX_INDEX_PAGES_PER_NODE: u8 = 2 * MAX_PAGES_PER_NODE;
 
 /// Responders that page a one-word keyword search's key from the front, in
 /// order. Any others that hold it read elsewhere in the key: see
@@ -355,7 +378,16 @@ const SPREAD_PAGE_GUESS: u16 = 4;
 /// two responders have read every position it could go to. Orders differ from
 /// storer to storer, so covering the positions is not quite covering the
 /// records; this is what finds most of the rest.
+///
+/// An index walk stops instead once it holds as many listings as its storers
+/// say there are ([`IterativeSearch::holds_what_is_claimed`]), or after
+/// [`LAST_PASS_PAGES_TO_STOP`].
 const BARREN_PAGES_TO_STOP: u8 = 3;
+/// Pages an index walk asks of a node once two responders have read every
+/// position it could go to: enough to find most of what storers holding a
+/// shard in different orders hid, and a bound on what claims that nothing can
+/// meet cost the storers that made none.
+const LAST_PASS_PAGES_TO_STOP: u8 = 12;
 
 /// Pages in a row holding only records without the query's other words before
 /// a node is paged no further.
@@ -510,6 +542,20 @@ pub enum SearchType {
 /// Whether a keyword search would show the record in a value blob
 /// (`record_data || signature`). See [`IterativeSearch::set_record_filter`].
 pub type RecordFilter = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// What a lookup of a raw key is after, which decides when it may end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawLookup {
+    /// Its empty answer is read as "there is none": every node it can reach is
+    /// asked.
+    Exhaustive,
+    /// A record kept on the nodes closest to its key: see
+    /// [`IterativeSearch::mark_settling_lookup`].
+    Settling,
+    /// Everything filed under one shard of a public index: see
+    /// [`IterativeSearch::mark_index_lookup`].
+    Index,
+}
 
 /// Only the records signed by `publisher`: for a key anybody may file under
 /// where one publisher's record is all that is wanted. Without it, junk under
@@ -967,6 +1013,19 @@ pub struct IterativeSearch {
     /// A value lookup that may end as a keyword walk does, as
     /// [`Self::mark_settling_lookup`] records.
     settles: bool,
+    /// A walk of one shard of a public index, as [`Self::mark_index_lookup`]
+    /// records.
+    index_lookup: bool,
+    /// What an index walk has taken of each publisher's listings.
+    listings_taken: HashMap<[u8; 32], PublisherListings>,
+    /// Every listing an index walk holds a copy of, our own store's included.
+    listings_held: HashSet<[u8; 16]>,
+    /// The most records each responder has said it holds under an index
+    /// walk's key, for [`Self::read_whole`].
+    claimed_totals: HashMap<Responder, u16>,
+    /// Pages each node of an index walk was asked for on its last pass: see
+    /// [`LAST_PASS_PAGES_TO_STOP`].
+    last_pass_pages: HashMap<EmberNodeId, u8>,
     /// When this walk last took a record, against [`KEYWORD_SETTLE_SECS`].
     last_new_record: Instant,
     /// Nodes whose first query carried the primary key alone — see
@@ -989,6 +1048,24 @@ pub struct IterativeSearch {
 pub struct KeywordReading {
     pub record: SignedRecord,
     pub name: String,
+}
+
+/// One publisher's listings in an index walk, by the feed or room each names.
+#[derive(Debug, Default)]
+struct PublisherListings {
+    taken: HashSet<[u8; 16]>,
+    charged: HashSet<[u8; 16]>,
+}
+
+/// What an index walk is charged for a listing of `file` by `publisher`: the
+/// same for every copy, whichever age a storer holds it at.
+fn listing_identity(publisher: &[u8; 32], file: &[u8; 16]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(publisher);
+    hasher.update(file);
+    let mut identity = [0u8; 16];
+    identity.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    identity
 }
 
 /// What one result blob buys against [`MAX_SEARCH_RESULTS`].
@@ -1100,6 +1177,11 @@ impl IterativeSearch {
             absorbed_count: 0,
             keyword_lookup: false,
             settles: false,
+            index_lookup: false,
+            listings_taken: HashMap::new(),
+            listings_held: HashSet::new(),
+            claimed_totals: HashMap::new(),
+            last_pass_pages: HashMap::new(),
             last_new_record: Instant::now(),
             broad_nodes: HashSet::new(),
             absorbed_nodes: 0,
@@ -1130,6 +1212,128 @@ impl IterativeSearch {
     /// asking every node it can before it concludes that.
     pub fn mark_settling_lookup(&mut self) {
         self.settles = true;
+    }
+
+    /// Walk one shard of a public index: after everything filed under its key
+    /// rather than any one record.
+    ///
+    /// It ends as a settling lookup does, reads its storers in different places
+    /// ([`Self::spreads_pages`]), takes up to [`MAX_INDEX_RESULTS`], and is
+    /// charged by listing rather than by blob, no publisher for more than
+    /// [`MAX_LISTINGS_CHARGED_PER_PUBLISHER`]. Storers answer oldest first, so
+    /// without these whoever filed first decided what a walk got to read.
+    pub fn mark_index_lookup(&mut self) {
+        self.settles = true;
+        self.index_lookup = true;
+    }
+
+    /// End this walk as `lookup` says.
+    pub fn mark_raw_lookup(&mut self, lookup: RawLookup) {
+        match lookup {
+            RawLookup::Exhaustive => {}
+            RawLookup::Settling => self.mark_settling_lookup(),
+            RawLookup::Index => self.mark_index_lookup(),
+        }
+    }
+
+    /// Distinct results this search may collect.
+    fn result_limit(&self) -> usize {
+        if self.index_lookup { MAX_INDEX_RESULTS } else { MAX_SEARCH_RESULTS }
+    }
+
+    /// Blobs it may hold while collecting them.
+    fn blob_limit(&self) -> usize {
+        if self.index_lookup { MAX_INDEX_RESULT_BLOBS } else { MAX_SEARCH_RESULT_BLOBS }
+    }
+
+    /// Pages one node may be asked for once nothing else is outstanding.
+    fn exhausted_page_limit(&self) -> u8 {
+        if self.index_lookup { MAX_INDEX_PAGES_PER_NODE_EXHAUSTED } else { MAX_PAGES_PER_NODE_EXHAUSTED }
+    }
+
+    /// Whether this walk read all its key holds, so a record it did not find is
+    /// not there: no limit ended it, it holds as many listings as its storers
+    /// say they have, and two of them were read from end to end between those
+    /// that answered. The count alone would let one storer's made-up listings
+    /// stand in for those not read.
+    pub fn read_whole(&self) -> bool {
+        !self.value_budget_full()
+            && self.verified_blobs < MAX_BLOBS_VERIFIED_PER_SEARCH
+            && self.holds_what_is_claimed()
+            && self.read_twice_to(self.claimed_total())
+    }
+
+    /// Whether this walk holds as many listings as its storers say they have.
+    /// Listings, not records: storers hold copies of one signed at different
+    /// times, and each is a record.
+    fn holds_what_is_claimed(&self) -> bool {
+        self.claimed_total() <= self.listings_held.len()
+    }
+
+    /// How many records there are by its storers' word: the second highest
+    /// claim, where two made one, as one is only a claim.
+    fn claimed_total(&self) -> usize {
+        let mut claims: Vec<u16> = self.claimed_totals.values().copied().collect();
+        claims.sort_unstable_by(|a, b| b.cmp(a));
+        let claimed = claims.get(1).or(claims.first()).copied().unwrap_or(0);
+        usize::from(claimed).min(MAX_INDEX_RESULTS)
+    }
+
+    /// Whether each of the first `positions` of the key was read from two
+    /// responders, or from the only one that served any of it.
+    fn read_twice_to(&self, positions: usize) -> bool {
+        let responders: HashSet<Responder> = self.windows_read.iter().map(|window| window.by).collect();
+        let mut readers: Vec<[Option<Responder>; 2]> = vec![[None; 2]; positions];
+        for window in &self.windows_read {
+            let to = usize::from(window.vouched).min(positions);
+            for [first, second] in readers.get_mut(usize::from(window.start)..to).unwrap_or_default() {
+                if first.is_none() {
+                    *first = Some(window.by);
+                } else if *first != Some(window.by) {
+                    *second = Some(window.by);
+                }
+            }
+        }
+        readers.iter().all(|[first, second]| second.is_some() || (first.is_some() && responders.len() == 1))
+    }
+
+    /// Whether an index walk has taken all it will of this publisher's listings
+    /// and this is another. Always false for any other search.
+    fn past_publishers_listings(&self, data: &[u8]) -> bool {
+        self.index_lookup
+            && publisher_key_from_record_data(data)
+                .zip(super::publish::file_hash_from_record_data(data))
+                .is_some_and(|(publisher, file)| {
+                    self.listings_taken.get(&publisher).is_some_and(|listings| {
+                        listings.taken.len() >= MAX_LISTINGS_TAKEN_PER_PUBLISHER && !listings.taken.contains(&file)
+                    })
+                })
+    }
+
+    /// Charge an authentic record this search is taking to its budget.
+    ///
+    /// An index walk is charged once a listing, and for none that is a
+    /// withdrawal or past what its publisher may list: neither puts anything
+    /// on the page. Both still count toward [`Self::blob_limit`].
+    fn charge_budget(&mut self, data: &[u8], blob_digest: &[u8; 32]) {
+        if !self.index_lookup {
+            self.budget_spent.insert(budget_identity(data, blob_digest));
+            return;
+        }
+        let Some((publisher, file)) =
+            publisher_key_from_record_data(data).zip(super::publish::file_hash_from_record_data(data))
+        else {
+            return;
+        };
+        self.listings_held.insert(listing_identity(&publisher, &file));
+        let withdrawn = SignedRecord::feed_listing_withdrawn_in(data);
+        let listings = self.listings_taken.entry(publisher).or_default();
+        listings.taken.insert(file);
+        if withdrawn || (listings.charged.len() >= MAX_LISTINGS_CHARGED_PER_PUBLISHER && !listings.charged.contains(&file)) {
+            return;
+        }
+        listings.charged.insert(file);
+        self.budget_spent.insert(listing_identity(&publisher, &file));
     }
 
     /// Whether [`Self::mark_keyword_lookup`] was called.
@@ -1391,8 +1595,8 @@ impl IterativeSearch {
     /// would otherwise finish the search off the seed plus a couple of answers,
     /// before the walk reached the closer hops holding the rest of the index.
     fn value_budget_full(&self) -> bool {
-        self.budget_spent.len() >= MAX_SEARCH_RESULTS
-            || self.remote_blobs() >= MAX_SEARCH_RESULT_BLOBS
+        self.budget_spent.len() >= self.result_limit()
+            || self.remote_blobs() >= self.blob_limit()
     }
 
     /// Whether this walk still has somewhere to go.
@@ -1481,7 +1685,7 @@ impl IterativeSearch {
         if self.share_binds(node) || !self.offers_mostly_admissible(node) {
             MAX_RESULTS_PER_NODE
         } else {
-            MAX_SEARCH_RESULTS
+            self.result_limit()
         }
     }
 
@@ -1543,9 +1747,10 @@ impl IterativeSearch {
         if self.share_binds(node) {
             return MAX_PAGES_PER_NODE;
         }
+        let granted = if self.index_lookup { MAX_INDEX_PAGES_PER_NODE } else { MAX_PAGES_PER_NODE };
         let queued = self.pages_queued.get(node).copied().unwrap_or(0);
-        if queued < MAX_PAGES_PER_NODE {
-            return MAX_PAGES_PER_NODE;
+        if queued < granted {
+            return granted;
         }
         // Pages this node has actually answered: the opening query, then one per
         // follow-up queued.
@@ -1555,9 +1760,9 @@ impl IterativeSearch {
             delivered += self.held_delivered.get(node).copied().unwrap_or(0);
         }
         if delivered >= served.saturating_mul(MIN_RECORDS_PER_PAGE_TO_CONTINUE) {
-            MAX_PAGES_PER_NODE_EXHAUSTED
+            self.exhausted_page_limit()
         } else {
-            MAX_PAGES_PER_NODE
+            granted
         }
     }
 
@@ -2069,6 +2274,14 @@ impl IterativeSearch {
         if let Some(subnet) = from_subnet.filter(|_| value_answer_expected) {
             self.responder_subnets.insert(*from_id, subnet);
         }
+        // One whose answer had no further page holds what it had served by its
+        // end, which is as much a claim as a total it gives.
+        if self.index_lookup && !value_records.is_empty() {
+            let served = asked_start.saturating_add(value_records.len().min(usize::from(u16::MAX)) as u16);
+            let total = page.map_or(served, |page| page.total_available);
+            let claimed = self.claimed_totals.entry(from_responder).or_insert(0);
+            *claimed = total.max(*claimed);
+        }
         let mut cut_short = false;
         let mut delivered_now = 0usize;
         let next_resume = page
@@ -2204,6 +2417,9 @@ impl IterativeSearch {
                 debug!("Search {}: dropping an expired or future-dated FOUND_VALUE blob", self.id);
                 continue;
             }
+            if self.past_publishers_listings(&data) {
+                continue;
+            }
             if self.verified_blobs >= MAX_BLOBS_VERIFIED_PER_SEARCH {
                 break;
             }
@@ -2236,8 +2452,7 @@ impl IterativeSearch {
             delivered_now += 1;
             self.note_contributor(*from_id);
             if !self.value_budget_full() {
-                self.budget_spent
-                    .insert(budget_identity(&data, &blob_digest));
+                self.charge_budget(&data, &blob_digest);
                 if let Some((file, digest)) = share {
                     *self
                         .publishers_taken
@@ -2514,7 +2729,7 @@ impl IterativeSearch {
         };
         let offered = self.offered_results.get(&self.responder(node)).copied().unwrap_or(0);
         if offered >= self.per_node_result_allowance(node) {
-            if self.share_binds(node) && offered < MAX_SEARCH_RESULTS {
+            if self.share_binds(node) && offered < self.result_limit() {
                 self.park_page(node, resume_at);
             }
             return;
@@ -2522,7 +2737,7 @@ impl IterativeSearch {
         let page_allowance = self.per_node_page_allowance(node);
         let queued = self.pages_queued.get(node).copied().unwrap_or(0);
         if queued >= page_allowance {
-            if self.share_binds(node) && queued < MAX_PAGES_PER_NODE_EXHAUSTED {
+            if self.share_binds(node) && queued < self.exhausted_page_limit() {
                 self.park_page(node, resume_at);
             }
             return;
@@ -2549,11 +2764,12 @@ impl IterativeSearch {
     /// Whether this search shares its key's pages out among the nodes that hold
     /// it (see [`IN_ORDER_READERS`]).
     ///
-    /// One-word keyword searches only. A search with more words is answered
-    /// with its matches first and stops past them, and a room or feed lookup
-    /// wants the newest copy of a record, which any one storer may lack.
+    /// One-word keyword searches and index walks only. A search with more words
+    /// is answered with its matches first and stops past them, and a lookup of
+    /// one room or feed wants the newest copy of a record, which any one storer
+    /// may lack.
     fn spreads_pages(&self) -> bool {
-        self.keyword_lookup && self.keyword_hashes.is_empty()
+        self.index_lookup || (self.keyword_lookup && self.keyword_hashes.is_empty())
     }
 
     /// Whether `node`, which owes this search more than its first page, reads
@@ -2586,7 +2802,17 @@ impl IterativeSearch {
     ///
     /// How much of the key a node may be asked for, and what it may add, are
     /// decided before this and are the same as for any other node.
-    fn next_spread_window(&self, node: &EmberNodeId, next: u16) -> Option<u16> {
+    fn next_spread_window(&mut self, node: &EmberNodeId, next: u16) -> Option<u16> {
+        let (start, last_pass) = self.spread_window(node, next)?;
+        if last_pass {
+            *self.last_pass_pages.entry(*node).or_insert(0) += 1;
+        }
+        Some(start)
+    }
+
+    /// [`Self::next_spread_window`], and whether it is a page of an index walk's
+    /// last pass.
+    fn spread_window(&self, node: &EmberNodeId, next: u16) -> Option<(u16, bool)> {
         let total = usize::from(self.key_totals.get(node).copied().unwrap_or(0)).min(SPREAD_POSITIONS);
         let by = self.responder(node);
         let mut own = vec![false; total];
@@ -2625,7 +2851,7 @@ impl IterativeSearch {
 
         let at = usize::from(next);
         if readers.get(at).is_some_and(|[first, _]| first.is_none()) && !own[at] {
-            return Some(next);
+            return Some((next, false));
         }
         let longest = |wanted: &dyn Fn(&[Option<Responder>; 2]) -> bool| -> Option<u16> {
             let (mut start, mut length, mut run) = (0usize, 0usize, 0usize);
@@ -2649,14 +2875,27 @@ impl IterativeSearch {
         };
         longest(&|[first, _]| first.is_none())
             .or_else(|| longest(&|[first, second]| second.is_none() && *first != Some(by)))
+            .map(|start| (start, false))
             .or_else(|| {
+                // Each its own longest stretch, or all would go back over the
+                // same front of the key for a record that is not in it. Not
+                // with a filter: what that leaves out is not held, so the
+                // claims are never met.
+                if self.index_lookup && self.record_filter.is_none() {
+                    let spent = self.last_pass_pages.get(node).is_some_and(|&pages| pages >= LAST_PASS_PAGES_TO_STOP);
+                    return if spent || self.holds_what_is_claimed() {
+                        None
+                    } else {
+                        longest(&|_| true).map(|start| (start, true))
+                    };
+                }
                 if self.barren_pages.get(node).is_some_and(|&pages| pages >= BARREN_PAGES_TO_STOP) {
                     return None;
                 }
-                own.iter().position(|mine| !mine).and_then(|at| u16::try_from(at).ok())
+                own.iter().position(|mine| !mine).and_then(|at| u16::try_from(at).ok()).map(|start| (start, false))
             })
             // A page is told from a node's first query by its offset.
-            .filter(|&start| start > 0)
+            .filter(|&(start, _)| start > 0)
     }
 
     /// Hold a page the quarter share refused until nothing else is owed. See
@@ -3310,6 +3549,10 @@ impl SearchManager {
                     continue;
                 }
                 *taken += 1;
+            }
+            if search.index_lookup {
+                let listing = publisher_key_from_record_data(&data).zip(super::publish::file_hash_from_record_data(&data));
+                search.listings_held.extend(listing.map(|(publisher, file)| listing_identity(&publisher, &file)));
             }
             search.seen_results.insert(blob_digest);
             search.result_slots.insert(blob_digest, search.results.len());
@@ -7073,8 +7316,7 @@ mod tests {
         let search = sm.get_mut(sid).unwrap();
         match walk {
             Walk::Keyword => search.mark_keyword_lookup(),
-            Walk::Settling => search.mark_settling_lookup(),
-            Walk::Exhaustive => {}
+            Walk::Raw(lookup) => search.mark_raw_lookup(lookup),
         }
         let mut leads: Vec<EmberContact> = (2..6).map(|d| at_distance(target, d, false)).collect();
         let mut asked = 0usize;
@@ -7101,8 +7343,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Walk {
         Keyword,
-        Settling,
-        Exhaustive,
+        Raw(RawLookup),
     }
 
     /// Records live on the k nodes closest to their key. Once those have
@@ -7117,7 +7358,7 @@ mod tests {
         let quiet = Instant::now()
             .checked_sub(std::time::Duration::from_secs(KEYWORD_SETTLE_SECS + 1))
             .expect("the clock reaches back that far");
-        for walk in [Walk::Keyword, Walk::Settling] {
+        for walk in [Walk::Keyword, Walk::Raw(RawLookup::Settling), Walk::Raw(RawLookup::Index)] {
             let settled = walk_past_the_neighbourhood(walk, quiet, None);
             assert_eq!(settled, K_BUCKET_SIZE, "the k closest, and no farther");
 
@@ -7128,7 +7369,7 @@ mod tests {
 
             assert_eq!(walk_past_the_neighbourhood(walk, Instant::now(), None), every_entry);
         }
-        assert_eq!(walk_past_the_neighbourhood(Walk::Exhaustive, quiet, None), every_entry);
+        assert_eq!(walk_past_the_neighbourhood(Walk::Raw(RawLookup::Exhaustive), quiet, None), every_entry);
     }
 
     /// The nodes a search reports having asked never drop: not when a node is
@@ -7479,6 +7720,178 @@ mod tests {
         });
         assert!(search.poll_complete());
         (search.budget_spent.len(), queries)
+    }
+
+    /// The `n`th feed of `publisher` that belongs in the index's first shard,
+    /// listed there or withdrawn, as a value blob.
+    fn listing_blob(publisher: u8, n: usize, withdrawn: bool) -> Vec<u8> {
+        listing_blob_aged(publisher, n, withdrawn, 0)
+    }
+
+    /// [`listing_blob`] signed `age` seconds ago.
+    fn listing_blob_aged(publisher: u8, n: usize, withdrawn: bool, age: i64) -> Vec<u8> {
+        use crate::network::ember::feed::{feed_index_shard, FeedHead};
+        let sk = SigningKey::from_bytes(&[publisher; 32]);
+        let key = sk.verifying_key().to_bytes();
+        let salt = (0u32..)
+            .map(|i| {
+                let mut salt = [publisher; 16];
+                salt[..4].copy_from_slice(&i.to_le_bytes());
+                salt
+            })
+            .filter(|salt| feed_index_shard(&key, salt) == 0)
+            .nth(n)
+            .unwrap();
+        let head = FeedHead {
+            sequence: 1,
+            list_ed2k_hash: [7; 16],
+            list_size: 100,
+            list_blake3: [8; 32],
+            item_count: 1,
+            total_size: 1,
+            title: "Feed".into(),
+            description: String::new(),
+            deleted: false,
+        };
+        let rec = SignedRecord::feed_listing_record(&salt, &head, withdrawn, &sk, chrono::Utc::now().timestamp() - age).unwrap();
+        [rec.data.clone(), rec.signature.to_vec()].concat()
+    }
+
+    /// Walk the first shard as `lookup` with `nodes` storers all holding
+    /// `held`, in nearly the same order. Returns the search, ended.
+    fn walk_shard(held: &[Vec<u8>], nodes: u8, lookup: RawLookup) -> IterativeSearch {
+        let rt = table_with_contacts(make_id(0x00), nodes);
+        let key = EmberNodeId(crate::network::ember::feed::feed_index_key(0));
+        let mut sm = SearchManager::new();
+        let sid = sm.start_find_value(key, vec![], &rt).expect("slot");
+        let search = sm.get_mut(sid).unwrap();
+        search.mark_raw_lookup(lookup);
+        drive_value_search(search, |node, start| {
+            let shuffle = usize::from(node.0[0] & 3);
+            let mut order: Vec<usize> = (0..held.len()).collect();
+            order.sort_by_key(|at| at ^ shuffle);
+            page_of(held, &order, start)
+        });
+        assert!(search.poll_complete());
+        sm.remove(sid).unwrap()
+    }
+
+    fn found_of(search: &IterativeSearch, wanted: &[Vec<u8>]) -> usize {
+        wanted.iter().filter(|blob| search.results.iter().any(|r| r.data == **blob)).count()
+    }
+
+    /// Storers answer oldest first, so twenty identities that filed all a
+    /// storer takes from each ended a walk of the shard before anything listed
+    /// since was read. An index walk reads past them, and says it read it all
+    /// only when it did: with storers holding a shard in different orders, one
+    /// walk may miss a record.
+    #[test]
+    fn a_shard_flooded_by_a_few_identities_still_gives_its_newer_listings() {
+        let mut held: Vec<Vec<u8>> = (1..=20u8)
+            .flat_map(|publisher| (0..MAX_LISTINGS_TAKEN_PER_PUBLISHER).map(move |n| listing_blob(publisher, n, false)))
+            .collect();
+        let newer: Vec<Vec<u8>> = (0x80..0xA8u8).map(|publisher| listing_blob(publisher, 0, false)).collect();
+        held.extend(newer.iter().cloned());
+
+        let plain = walk_shard(&held, 8, RawLookup::Settling);
+        assert!(found_of(&plain, &newer) < newer.len(), "the budget the flood fills");
+        for nodes in [1, 2, 3, 5, 8, 20] {
+            let index = walk_shard(&held, nodes, RawLookup::Index);
+            let found = found_of(&index, &newer);
+            assert!(found + 1 >= newer.len(), "{found} of {} from {nodes} storers", newer.len());
+            assert!(!index.read_whole() || index.results.len() == held.len(), "{nodes} storers");
+        }
+    }
+
+    /// One publisher's listings past what a storer would take from it are
+    /// junk from a storer that made them up, and take no place of another's.
+    /// Withdrawals cost nothing.
+    #[test]
+    fn a_publisher_is_charged_for_the_feeds_it_may_list() {
+        let flood: Vec<Vec<u8>> = (0..40).map(|n| listing_blob(1, n, false)).collect();
+        let withdrawn: Vec<Vec<u8>> = (0..10).map(|n| listing_blob(2, n, true)).collect();
+        let other = vec![listing_blob(3, 0, false)];
+        let held = [flood.clone(), withdrawn.clone(), other.clone()].concat();
+        let search = walk_shard(&held, 1, RawLookup::Index);
+        assert_eq!(found_of(&search, &flood), MAX_LISTINGS_TAKEN_PER_PUBLISHER);
+        assert_eq!((found_of(&search, &withdrawn), found_of(&search, &other)), (10, 1));
+        assert_eq!(search.budget_spent.len(), MAX_LISTINGS_CHARGED_PER_PUBLISHER + 1);
+    }
+
+    /// What a walk did not find is only gone once it holds as many records as
+    /// two storers say there are. One claim alone does not hold it back.
+    #[test]
+    fn a_shard_is_read_whole_when_it_holds_what_its_storers_claim() {
+        // The same where a storer's whole list fits one answer, and it gives no total.
+        for count in [9u8, 3] {
+            let held: Vec<Vec<u8>> = (1..=count).map(|publisher| listing_blob(publisher, 0, false)).collect();
+            assert!(walk_shard(&held, 1, RawLookup::Index).read_whole(), "one storer of {count}");
+            let mut search = walk_shard(&held, 4, RawLookup::Index);
+            assert!(search.read_whole(), "{count}");
+            search.claimed_totals.insert(Responder::Subnet(1), 900);
+            assert!(search.read_whole(), "one storer's word, of {count}");
+            search.claimed_totals.insert(Responder::Subnet(2), 400);
+            assert!(!search.read_whole(), "two storers hold more than was read, of {count}");
+        }
+        assert!(walk_shard(&[], 4, RawLookup::Index).read_whole(), "nothing filed there");
+    }
+
+    /// Older copies of listings held already, or listings one storer makes up,
+    /// do not stand in for the ones a walk did not read.
+    #[test]
+    fn copies_and_made_up_listings_do_not_make_a_shard_read_whole() {
+        let held: Vec<Vec<u8>> = (1..=9u8).map(|publisher| listing_blob(publisher, 0, false)).collect();
+        let mut search = walk_shard(&held, 4, RawLookup::Index);
+        for claimed in [1, 2] {
+            search.claimed_totals.insert(Responder::Subnet(claimed), 12);
+        }
+        let digest = |blob: &[u8]| *blake3::hash(blob).as_bytes();
+        for publisher in 1..=5u8 {
+            let older = listing_blob_aged(publisher, 0, false, 3_600);
+            search.charge_budget(&older, &digest(&older));
+        }
+        assert!(!search.holds_what_is_claimed(), "nine listings, however many copies");
+        for publisher in 0x20..0x25u8 {
+            let made_up = listing_blob(publisher, 0, false);
+            search.charge_budget(&made_up, &digest(&made_up));
+        }
+        assert!(search.holds_what_is_claimed());
+        assert!(!search.read_whole(), "positions nobody read");
+    }
+
+    /// Looking for one publisher's listing in a shard does not read the whole
+    /// of it from every storer, and nor do claims nothing can meet.
+    #[test]
+    fn a_shard_is_not_read_over_and_over() {
+        let held: Vec<Vec<u8>> = (1..=200u8).map(|publisher| listing_blob(publisher, 0, false)).collect();
+        let wanted = SigningKey::from_bytes(&[150; 32]).verifying_key().to_bytes();
+        let walk = |filter: bool, claimed: u16| {
+            let rt = table_with_contacts(make_id(0x00), 16);
+            let key = EmberNodeId(crate::network::ember::feed::feed_index_key(0));
+            let mut sm = SearchManager::new();
+            let sid = sm.start_find_value(key, vec![], &rt).expect("slot");
+            let search = sm.get_mut(sid).unwrap();
+            search.mark_raw_lookup(RawLookup::Index);
+            if filter {
+                search.set_record_filter(published_by(wanted));
+            }
+            let order: Vec<usize> = (0..held.len()).collect();
+            let queries = drive_value_search(search, |node, start| {
+                let (records, mut page) = page_of(&held, &order, start);
+                if let Some(page) = page.as_mut().filter(|_| node.0[0] & 7 == 1) {
+                    page.total_available = page.total_available.max(claimed);
+                }
+                (records, page)
+            });
+            let found = search.results.iter().any(|r| r.data == held[149]);
+            (queries, found)
+        };
+        let every_page = 16 * held.len() / RECORDS_PER_UNFRAGMENTED_PAGE;
+        for (filter, claimed) in [(true, 0), (false, 0), (false, 1_000)] {
+            let (queries, found) = walk(filter, claimed);
+            assert!(found, "filter {filter}, claimed {claimed}");
+            assert!(queries < every_page / 2, "{queries} of {every_page}, filter {filter}, claimed {claimed}");
+        }
     }
 
     /// Replicas of a popular word hold it in much the same order, so paging each

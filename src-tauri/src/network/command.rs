@@ -3696,19 +3696,11 @@ async fn handle_command_inner(
             seed_ember_local_records(state, search_id, primary_hash, &extras);
             seed_ember_session_search_contacts(state, search_id);
 
-            let (records_tx, records_rx) = oneshot::channel();
+            let (answer_tx, answer_rx) = oneshot::channel();
             state
                 .ember_dht_pending_value_lookups
-                .insert(search_id, records_tx);
-            let responded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            state
-                .ember_dht_value_lookup_responded
-                .insert(search_id, responded.clone());
-            let _ = tx.send(Ok(EmberValueLookupPending {
-                search_id,
-                records_rx,
-                responded,
-            }));
+                .insert(search_id, answer_tx);
+            let _ = tx.send(Ok(EmberValueLookupPending { search_id, answer_rx }));
 
             // Kick off the first round (and resolve immediately if the
             // routing table had nothing to seed the shortlist with).
@@ -3758,7 +3750,7 @@ async fn handle_command_inner(
             drive_ember_publish(socket, state, publish_id).await;
         }
 
-        NetworkCommand::FindEmberKeys { keys, publisher, tx } => {
+        NetworkCommand::FindEmberKeys { keys, publisher, lookup, tx } => {
             if !settings.ember_native_enabled {
                 let _ = tx.send(Err("Ember-native transport is disabled".to_string()));
                 return;
@@ -3791,32 +3783,26 @@ async fn handle_command_inner(
                     return;
                 }
             };
-            if let (Some(publisher), Some(search)) = (publisher, state.ember_search.get_mut(search_id)) {
-                search.set_record_filter(ember::dht::search::published_by(publisher));
+            if let Some(search) = state.ember_search.get_mut(search_id) {
+                search.mark_raw_lookup(lookup);
+                if let Some(publisher) = publisher {
+                    search.set_record_filter(ember::dht::search::published_by(publisher));
+                }
             }
             seed_ember_local_records(state, search_id, &primary_hash, &extras);
             seed_ember_session_search_contacts(state, search_id);
-            let (records_tx, records_rx) = oneshot::channel();
+            let (answer_tx, answer_rx) = oneshot::channel();
             state
                 .ember_dht_pending_value_lookups
-                .insert(search_id, records_tx);
-            let responded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            state
-                .ember_dht_value_lookup_responded
-                .insert(search_id, responded.clone());
-            let _ = tx.send(Ok(EmberValueLookupPending {
-                search_id,
-                records_rx,
-                responded,
-            }));
+                .insert(search_id, answer_tx);
+            let _ = tx.send(Ok(EmberValueLookupPending { search_id, answer_rx }));
             drive_ember_search(socket, state, search_id).await;
         }
 
         NetworkCommand::CancelEmberSearch { search_id } => {
-            // The Tauri waiter has already given up. Drop the slot rather
-            // than let FIND_VALUE run to SEARCH_TIMEOUT_SECS (60s) after a
-            // 6s Discover probe. Completing would only send to a dropped
-            // oneshot; the slot is what matters.
+            // The Tauri waiter is out of time. Drop the slot rather than let
+            // FIND_VALUE run to SEARCH_TIMEOUT_SECS (60s) after a 6s Discover
+            // probe. A waiter still listening is handed what was gathered.
             //
             // Same teardown as the expiry backstop. Releasing the slot without
             // releasing everything else keyed by this id let `alloc_id` hand the

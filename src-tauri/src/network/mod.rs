@@ -207,7 +207,7 @@ pub use self::search::SearchMoreOutcome;
 pub(crate) use self::search::clip_note_comment;
 pub use self::server::{clear_server_log_history, server_log_history, ServerLogLine};
 pub use self::state::{
-    EmberMaintenanceResult, EmberPublishPending, EmberPublishResult, EmberValueLookupPending,
+    EmberMaintenanceResult, EmberPublishPending, EmberPublishResult, EmberValueAnswer, EmberValueLookupPending,
 };
 #[cfg(debug_assertions)]
 pub use self::state::{EmberDhtFindPending, EmberDhtLookupPending, EmberPingPending};
@@ -1394,7 +1394,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_contact_silence: Default::default(),
         ember_dht_pending_lookups: HashMap::new(),
         ember_dht_pending_value_lookups: HashMap::new(),
-        ember_dht_value_lookup_responded: HashMap::new(),
         ember_publish: ember::dht::publish::PublishManager::new(),
         ember_dht_publish_requests: HashMap::new(),
         ember_dht_pending_publishes: HashMap::new(),

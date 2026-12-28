@@ -217,6 +217,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "browse_room_library",
     "cancel_feed_download",
     "cancel_finish_action",
+    "check_feed_publish",
     "clear_download_history",
     "confirm_dropped_folders",
     "create_feed",

@@ -869,11 +869,9 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
             if let Some(search) = &search {
                 record_ember_find_value_quality(&mut state.ember_diagnostics, search);
             }
-            // Before the records, so a waiter that has them reads this too.
-            if let Some(responded) = state.ember_dht_value_lookup_responded.remove(&search_id) {
-                let count = search.as_ref().map_or(0, |s| s.responded_count());
-                responded.store(count, std::sync::atomic::Ordering::Release);
-            }
+            // Before the records are taken out of it.
+            let responded = search.as_ref().map_or(0, |s| s.responded_count());
+            let whole = search.as_ref().is_some_and(|s| s.read_whole());
             let held = search
                 .as_mut()
                 .map(|s| std::mem::take(&mut s.results))
@@ -894,7 +892,7 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
             }
             if let Some(tx) = state.ember_dht_pending_value_lookups.remove(&search_id) {
                 // Dev/command value lookup: hand the raw blobs to the waiter.
-                let _ = tx.send(into_blobs(held));
+                let _ = tx.send(EmberValueAnswer { records: into_blobs(held), responded, finished: true, whole });
             } else if let Some((_transfer_id, file_hash)) =
                 state.ember_download_source_searches.remove(&search_id)
             {

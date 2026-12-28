@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 use crate::host::{Emitter, Manager};
 
 use crate::app_state::AppState;
+use crate::commands::channels::find_raw_key;
 use crate::commands::errors::{bounded_send, coded, coded_ctx};
 use crate::network::ed2k::collection::{Collection, CollectionFile};
 use crate::network::ember::dht::publish::SignedRecord;
+use crate::network::ember::dht::search::RawLookup;
 use crate::network::ember::feed::{
     feed_index_key, feed_index_shard, feed_key, generate_feed_salt, next_sequence, tombstone_head, withdrawal_head,
     FeedHead, FeedLink, FeedSalt, FEEDS_PER_IDENTITY, FEED_DESCRIPTION_MAX, FEED_HEAD_TTL_SECS, FEED_ITEMS_MAX,
@@ -27,7 +29,7 @@ use crate::network::{EmberPublishResult, NetworkCommand};
 use crate::sharing::feed_files::{self, FetchOutcome, HiddenShare};
 use crate::sharing::manager::TransferControl;
 use crate::storage::database::{
-    DeletedFeed, DueListing, FeedItem, FollowedFeed, FollowedItem, OwnFeed, OwnPublish, TakenHead,
+    DeletedFeed, DueListing, FeedItem, FollowedFeed, FollowedItem, NewerHead, OwnFeed, OwnPublish, TakenHead,
 };
 use crate::storage::part_folders::DownloadFolders;
 use crate::types::{Transfer, TransferDirection, TransferStatus};
@@ -57,7 +59,7 @@ const LOOKUPS_AT_ONCE_MAX: usize = 8;
 
 const _: () = assert!(
     LOOKUPS_AT_ONCE_MAX * 3 >= LOOKUPS_PER_TICK_MAX,
-    "a tick's most lookups end in three rounds of the slowest, about a minute"
+    "a tick's most lookups end in three rounds of the slowest, about two minutes"
 );
 /// How soon a lookup that reached no node is tried again.
 const LOOKUP_RETRY_SECS: i64 = 5 * 60;
@@ -289,6 +291,8 @@ pub struct OwnFeedInfo {
     pub downloads: HashMap<String, u32>,
     /// How followers can fetch it now.
     pub reach: crate::network::feed_reach::Reach,
+    /// A newer version on the network the user has yet to answer.
+    pub newer: Option<NewerHead>,
 }
 
 async fn own_feed_info(state: &AppState, feed: OwnFeed) -> Result<OwnFeedInfo, String> {
@@ -306,6 +310,7 @@ async fn own_feed_info(state: &AppState, feed: OwnFeed) -> Result<OwnFeedInfo, S
         publisher: hex::encode(state.identity.ed25519_public_key),
         link: link_for(&state.identity.ed25519_public_key, &salt),
         reach: crate::network::feed_reach::reach(&salt),
+        newer: feed.newer_waiting(),
         feed,
         items,
         followers,
@@ -405,18 +410,16 @@ async fn count_followers(state: &AppState, dir: &Path, feed: &OwnFeed) -> Option
     let mut answered = false;
     let lookups = futures::future::join_all(lists.iter().map(|list| {
         let key = crate::network::ember::dht::publish::source_key(list);
-        crate::commands::channels::find_raw_keys_counted(state, vec![key], LOOKUP_TIMEOUT_MS)
+        find_raw_key(state, key, None, RawLookup::Settling, LOOKUP_TIMEOUT_MS)
     }))
     .await;
     for (list, lookup) in lists.iter().zip(lookups) {
-        let Some((blobs, responded)) = lookup.ok().flatten() else {
+        // One out of time would put the count lower than it is.
+        let Some(found) = lookup.ok().filter(|found| found.finished && found.responded > 0) else {
             continue;
         };
-        if responded == 0 {
-            continue;
-        }
         answered = true;
-        followers_in(&blobs, list, &own, &mut followers);
+        followers_in(&found.blobs, list, &own, &mut followers);
     }
     if !answered {
         return None;
@@ -545,6 +548,8 @@ pub async fn create_feed(
     if !made {
         return Err(coded("feeds_too_many", "You already have as many feeds as one identity may"));
     }
+    // Nothing of a feed made now can be on the network.
+    note_head_checked(&salt);
     let db = state.db.clone();
     let feed = blocking(move || db.feed_own(&salt), "feeds_failed", "Could not read feeds")
         .await?
@@ -621,7 +626,13 @@ pub async fn set_feed_listed(
 /// decided before the user took the feed out cannot outrank the withdrawal.
 /// Not waited on: one that does not get out goes again with the next
 /// publish or republish.
+///
+/// No listing of a feed the network has a newer version of: ours, signed now,
+/// would displace that one's with an older head.
 async fn send_listing(state: &AppState, feed: &OwnFeed, now: i64) {
+    if feed.listed && feed.newer_waiting().is_some() {
+        return;
+    }
     let head = own_head(feed);
     let (db, key, published) = (state.db.clone(), feed.salt.clone(), head.is_some());
     let due = tokio::task::spawn_blocking(move || db.feed_own_take_listing(&key, published, now, FEED_LISTING_TTL_SECS))
@@ -727,15 +738,21 @@ pub struct FeedItemInput {
 pub struct SavedFeedItems {
     /// The items saved, in order, as saved.
     pub items: Vec<FeedItem>,
-    /// The names of items no longer shared with everyone (made
-    /// friends-only, or gone from the Library), in the order sent.
+    /// The names of items the user no longer shares with everyone (made
+    /// friends-only, or unshared), in the order sent.
     pub dropped: Vec<String>,
+    /// The names of items saved though the Library does not have them now.
+    pub missing: Vec<String>,
 }
 
-/// Set a feed's items, in order, from files the user shares publicly. Every
-/// item then has at least one source, and a BLAKE3 a follower can check.
-/// An item no longer shared with everyone is left out, not the whole save
-/// refused, as a publish would leave it out.
+/// Set a feed's items, in order, from files the user shares publicly, each
+/// with a BLAKE3 a follower can check. An item no longer shared with everyone
+/// is left out, not the whole save refused.
+///
+/// One the feed held already that the Library does not have now is kept as it
+/// was: its folder may be waiting to be approved again, its drive unplugged, or
+/// the file still being hashed, and dropped here it would be gone from the feed
+/// for good. A publish asks about those (see [`check_feed_publish`]).
 #[ember_macros::command]
 pub async fn set_feed_items(
     state: crate::host::State<'_, AppState>,
@@ -746,18 +763,17 @@ pub async fn set_feed_items(
     if items.len() > FEED_ITEMS_MAX {
         return Err(coded("feeds_too_many_items", "A feed holds at most 2,000 files"));
     }
-    // For the names of items gone from the Library.
     let (db, key) = (state.db.clone(), salt.clone());
-    let held: HashMap<String, String> = blocking(move || db.feed_own_items(&key), "feeds_failed", "Could not read feeds")
+    let held: HashMap<String, FeedItem> = blocking(move || db.feed_own_items(&key), "feeds_failed", "Could not read feeds")
         .await?
         .into_iter()
-        .map(|item| (item.ed2k, item.name))
+        .map(|item| (item.ed2k.clone(), item))
         .collect();
     let mut saved = SavedFeedItems::default();
     let out = {
-        let withheld = withheld_from_edits();
+        let choices = Choices::now();
         let index = state.local_index.read().await;
-        library_items(&index, &withheld, items, &held, &mut saved.dropped)
+        library_items(&index, &choices, items, &held, &mut saved)
     };
     if !saved.dropped.is_empty() && crate::commands::sharing::startup_library_loading() {
         return Err(library_loading());
@@ -782,52 +798,101 @@ pub async fn set_feed_items(
 /// `out`, as the editor saves it, with the items listed `now` that were not
 /// when `held` was read: added from the Library while the save read it,
 /// which the editor's list never had and so cannot have left out.
-fn with_added(mut out: Vec<FeedItem>, held: &HashMap<String, String>, now: Vec<FeedItem>) -> Vec<FeedItem> {
+fn with_added(mut out: Vec<FeedItem>, held: &HashMap<String, FeedItem>, now: Vec<FeedItem>) -> Vec<FeedItem> {
     let saving: std::collections::HashSet<String> = out.iter().map(|item| item.ed2k.clone()).collect();
     out.extend(now.into_iter().filter(|item| !held.contains_key(&item.ed2k) && !saving.contains(&item.ed2k)));
     out
 }
 
 /// Each of `inputs` as a feed item, from the Library: a file shared with
-/// everyone, with the BLAKE3 a follower checks it by. Any other goes in
-/// `dropped` by its Library name, else its name in `held`, else its hash. A
-/// repeat of an earlier input is skipped.
+/// everyone, with the BLAKE3 a follower checks it by. One the user has not
+/// chosen to keep back, but which the Library cannot offer now, is the item
+/// `held` has, named in `saved.missing`. Any other goes in `saved.dropped` by
+/// its Library name, else its name in `held`, else its hash. A repeat of an
+/// earlier input is skipped.
 fn library_items(
     index: &crate::search::index::LocalIndex,
-    withheld: &impl Fn(&str) -> bool,
+    choices: &Choices,
     inputs: impl IntoIterator<Item = FeedItemInput>,
-    held: &HashMap<String, String>,
-    dropped: &mut Vec<String>,
+    held: &HashMap<String, FeedItem>,
+    saved: &mut SavedFeedItems,
 ) -> Vec<FeedItem> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for input in inputs {
-        if !seen.insert(input.ed2k.trim().to_ascii_lowercase()) {
+        let ed2k = input.ed2k.trim().to_ascii_lowercase();
+        if !seen.insert(ed2k.clone()) {
             continue;
         }
-        match library_item(index, withheld, input, held) {
+        let note = item_note(&input.note);
+        match library_item(index, choices, input) {
             Ok(item) => out.push(item),
-            Err(name) => dropped.push(name),
+            Err(name) => match held.get(&ed2k) {
+                Some(item) if !choices.kept_back(index, &ed2k) => {
+                    saved.missing.push(item.name.clone());
+                    out.push(FeedItem { note, ..item.clone() });
+                }
+                held => saved.dropped.push(name.or_else(|| held.map(|item| item.name.clone())).unwrap_or(ed2k)),
+            },
         }
     }
     out
 }
 
-/// One input of [`library_items`]: its feed item, or the name it is
-/// reported dropped by.
+/// What is known of which files the user shares, besides the Library's rows.
+struct Choices {
+    gate: Option<crate::network::feed_direct::PublishGate>,
+    denied: std::sync::Arc<crate::storage::share_intent::DeniedHashes>,
+}
+
+impl Choices {
+    fn now() -> Self {
+        Self {
+            gate: crate::network::feed_direct::publish_gate(),
+            denied: crate::storage::share_intent::denied_hashes_if_ready(),
+        }
+    }
+
+    /// Whether an edit of a feed's items leaves the file out, whatever its row
+    /// says. An edit stays on this computer, so unlike a publish, which checks
+    /// every item again, it does not wait for the network to start or known.met
+    /// to be read.
+    fn withholds(&self, ed2k: &str) -> bool {
+        match &self.gate {
+            Some(gate) => gate.withholds(ed2k),
+            None => denied_to_edits(&self.denied, ed2k),
+        }
+    }
+
+    /// Whether the user chose not to share the file with everyone, so it goes
+    /// from a feed for good. Not one the Library merely does not have; nor,
+    /// while sharing is off for want of an answer or fails closed over a damaged
+    /// catalog, one held back along with every other.
+    fn kept_back(&self, index: &crate::search::index::LocalIndex, ed2k: &str) -> bool {
+        hex_to16(ed2k).is_ok_and(|hash| self.denied.names(&hash))
+            || self.gate.as_ref().is_some_and(|gate| gate.friends_only(ed2k))
+            || index
+                .get_by_hash(ed2k)
+                .is_some_and(|file| file.friends_only || (!file.shared && self.denied.is_by_file()))
+    }
+}
+
+fn item_note(note: &str) -> String {
+    clip(&crate::security::sanitize_remote_text(note, 4096), FEED_NOTE_MAX)
+}
+
+/// One input of [`library_items`]: its feed item, or the name the Library has
+/// for a file it cannot offer to everyone, if any.
 fn library_item(
     index: &crate::search::index::LocalIndex,
-    withheld: &impl Fn(&str) -> bool,
+    choices: &Choices,
     input: FeedItemInput,
-    held: &HashMap<String, String>,
-) -> Result<FeedItem, String> {
+) -> Result<FeedItem, Option<String>> {
     let ed2k = input.ed2k.trim().to_ascii_lowercase();
-    let shared = index
-        .get_by_hash(&ed2k)
-        .filter(|file| file.is_public_listable() && file.ember_file_hash.len() == 64 && !withheld(&ed2k));
+    let row = index.get_by_hash(&ed2k);
+    let shared = row.filter(|file| file.is_public_listable() && file.ember_file_hash.len() == 64 && !choices.withholds(&ed2k));
     let Some(file) = shared else {
-        let name = index.get_by_hash(&ed2k).map(|file| file.name.clone()).or_else(|| held.get(&ed2k).cloned());
-        return Err(name.unwrap_or(ed2k));
+        return Err(row.map(|file| file.name.clone()));
     };
     Ok(FeedItem {
         ed2k,
@@ -835,7 +900,7 @@ fn library_item(
         size: file.size as i64,
         aich: file.aich_hash.clone(),
         blake3: file.ember_file_hash.to_ascii_lowercase(),
-        note: clip(&crate::security::sanitize_remote_text(&input.note, 4096), FEED_NOTE_MAX),
+        note: item_note(&input.note),
     })
 }
 
@@ -867,7 +932,7 @@ pub async fn add_feed_items(
     // Before the edit lock: a library scan can hold the index a while, and
     // every Save and Publish waits on that lock.
     let (found, loading) = {
-        let withheld = withheld_from_edits();
+        let choices = Choices::now();
         let index = state.local_index.read().await;
         let mut seen = std::collections::HashSet::new();
         let found: Vec<(String, Result<FeedItem, String>)> = ed2ks
@@ -875,7 +940,8 @@ pub async fn add_feed_items(
             .map(|ed2k| ed2k.trim().to_ascii_lowercase())
             .filter(|ed2k| seen.insert(ed2k.clone()))
             .map(|ed2k| {
-                let item = library_item(&index, &withheld, FeedItemInput { ed2k: ed2k.clone(), note: String::new() }, &HashMap::new());
+                let item = library_item(&index, &choices, FeedItemInput { ed2k: ed2k.clone(), note: String::new() })
+                    .map_err(|name| name.unwrap_or_else(|| ed2k.clone()));
                 (ed2k, item)
             })
             .collect();
@@ -936,20 +1002,7 @@ fn library_loading() -> String {
     )
 }
 
-/// What an edit of a feed's items leaves out besides what the Library's rows
-/// say. An edit stays on this computer, so unlike a publish, which checks
-/// every item again, it does not wait for the network to start or known.met to
-/// be read.
-fn withheld_from_edits() -> impl Fn(&str) -> bool {
-    let gate = crate::network::feed_direct::publish_gate();
-    let denied = crate::storage::share_intent::denied_hashes_if_ready();
-    move |ed2k: &str| match &gate {
-        Some(gate) => gate.withholds(ed2k),
-        None => denied_to_edits(&denied, ed2k),
-    }
-}
-
-/// [`withheld_from_edits`] by the unshared files alone. While those are not
+/// [`Choices::withholds`] by the unshared files alone. While those are not
 /// known either, every file counts as one, which says nothing about this.
 fn denied_to_edits(denied: &crate::storage::share_intent::DeniedHashes, ed2k: &str) -> bool {
     !denied.is_everything() && hex_to16(ed2k).is_ok_and(|hash| denied.contains(&hash))
@@ -1142,13 +1195,173 @@ fn open_list_collection(publisher: &str, salt: &str, bytes: &[u8]) -> Option<Col
     Collection::from_binary_bytes(&opened).ok()
 }
 
+/// A file of a feed a publish cannot name, for the page to ask about.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LeftOutItem {
+    pub ed2k: String,
+    pub name: String,
+}
+
+/// What publishing a feed now would take out or replace, for the page to ask
+/// about first. Nothing in it is done until [`publish_feed`] is told to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PublishCheck {
+    /// Files the user no longer shares with everyone.
+    pub unshared: Vec<LeftOutItem>,
+    /// Files the Library does not have now. They may be gone, or only waiting
+    /// on their folder, their drive or the hashing.
+    pub missing: Vec<LeftOutItem>,
+    /// A newer version of the feed is on the network.
+    pub newer: Option<NewerHead>,
+    /// The network did not answer in time whether there is one.
+    pub unverified: bool,
+}
+
+/// The files of `items` a publish has to leave out now, by why.
+fn left_out(
+    index: &crate::search::index::LocalIndex,
+    gate: &crate::network::feed_direct::PublishGate,
+    items: &[FeedItem],
+) -> (Vec<LeftOutItem>, Vec<LeftOutItem>) {
+    let choices = Choices::now();
+    items
+        .iter()
+        .filter(|item| !still_public(index, gate, item))
+        .map(|item| LeftOutItem { ed2k: item.ed2k.clone(), name: item.name.clone() })
+        .partition(|item| choices.kept_back(index, &item.ed2k))
+}
+
+/// [`left_out`] by the Library as it stands, or a refusal while it cannot say:
+/// a scan holds the index through a whole re-index, and callers hold locks
+/// every Save, Delete and republish waits on.
+async fn left_out_now(state: &AppState, items: &[FeedItem]) -> Result<(Vec<LeftOutItem>, Vec<LeftOutItem>), String> {
+    let gate = publish_gate()?;
+    let Ok(index) = tokio::time::timeout(INDEX_WAIT, state.local_index.read()).await else {
+        return Err(library_loading());
+    };
+    let (unshared, missing) = left_out(&index, &gate, items);
+    if !(unshared.is_empty() && missing.is_empty()) && crate::commands::sharing::startup_library_loading() {
+        return Err(library_loading());
+    }
+    Ok((unshared, missing))
+}
+
+/// How long what the network last said of a feed's newest head stands for a
+/// publish: another computer with the feed may publish it at any time.
+const HEAD_CHECK_STANDS: Duration = Duration::from_secs(5 * 60);
+
+/// When the network last answered what the newest head of each feed of ours is,
+/// or this device made or published the feed.
+fn heads_checked() -> &'static parking_lot::Mutex<HashMap<String, Instant>> {
+    static CHECKED: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+fn note_head_checked(salt: &str) {
+    heads_checked().lock().insert(salt.to_string(), Instant::now());
+}
+
+fn head_check_stands(salt: &str) -> bool {
+    heads_checked().lock().get(salt).is_some_and(|at| at.elapsed() < HEAD_CHECK_STANDS)
+}
+
+/// The newest head of our feed `salt` the network holds, and whether it
+/// answered: when not, there may be a newer one all the same. A walk that ran
+/// out of time has not, whatever it found, as a storer still to be heard may
+/// hold a newer; nor has one that found nothing with few nodes answering.
+async fn find_own_head(state: &AppState, salt: &FeedSalt) -> (Option<FeedHead>, bool) {
+    let publisher = state.identity.ed25519_public_key;
+    let found = find_raw_key(state, feed_key(&publisher, salt), Some(publisher), RawLookup::Settling, LOOKUP_TIMEOUT_MS)
+        .await
+        .unwrap_or_default();
+    let head = best_head(&found.blobs, &publisher, salt);
+    let enough = if head.is_some() { 1 } else { crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE };
+    let answered = found.finished && found.responded >= enough;
+    if answered {
+        note_head_checked(&hex::encode(salt));
+    }
+    (head, answered)
+}
+
+/// Record that `found` is a head of our feed `salt` this device did not
+/// publish, and tell the page. Called with [`publish_lock`] held.
+async fn note_newer(app: &crate::host::AppHandle, state: &AppState, salt: &str, found: &FeedHead) {
+    let newer = NewerHead { sequence: i64::try_from(found.sequence).unwrap_or(i64::MAX), deleted: found.deleted };
+    let (db, key) = (state.db.clone(), salt.to_string());
+    let noted = tokio::task::spawn_blocking(move || db.feed_own_note_newer(&key, newer)).await;
+    if matches!(noted, Ok(Ok(true))) {
+        tracing::info!("feed {salt}: a newer version is on the network; ours waits for the user to publish it");
+        let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "salt": salt }));
+    }
+}
+
+/// The sequence of the newest head of `feed` known: published here, left
+/// pending, or found on the network.
+fn last_sequence(feed: &OwnFeed) -> i64 {
+    let pending = feed.pending.as_ref().map_or(0, |pending| pending.sequence);
+    let newer = feed.newer.map_or(0, |newer| newer.sequence);
+    feed.sequence.max(pending).max(newer)
+}
+
+/// What publishing the feed as saved would take out or replace.
+///
+/// The feed's newest head is looked up first, unless the network said lately:
+/// after a backup is restored, or with the feed on two computers, the one there
+/// can be newer than any this device knows of, and a publish would replace it
+/// unseen. For a draft too, which may have been published since its backup.
+#[ember_macros::command]
+pub async fn check_feed_publish(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    salt: String,
+) -> Result<PublishCheck, String> {
+    let salt_bytes = hex_salt(&salt)?;
+    let salt = hex::encode(salt_bytes);
+    crate::commands::channels::require_ember(&state).await?;
+    let read = || {
+        let (db, key) = (state.db.clone(), salt.clone());
+        async move {
+            let (feed, items) =
+                blocking(move || Ok((db.feed_own(&key)?, db.feed_own_items(&key)?)), "feeds_failed", "Could not read feeds")
+                    .await?;
+            let feed = feed.ok_or_else(|| coded("feeds_not_found", "That feed could not be found"))?;
+            Ok::<_, String>((feed, items))
+        }
+    };
+    let (mut feed, items) = read().await?;
+    // Before the lookup, so a Library still loading says so at once.
+    let (unshared, missing) = left_out_now(&state, &items).await?;
+    let mut unverified = false;
+    if feed.newer_waiting().is_none() && !head_check_stands(&salt) {
+        let (found, answered) = find_own_head(&state, &salt_bytes).await;
+        unverified = !answered;
+        if let Some(found) = found {
+            let _publishing = publish_lock().lock().await;
+            feed = read().await?.0;
+            if republish_step(&feed, Some(&found)) == Republish::Yield {
+                note_newer(&app, &state, &salt, &found).await;
+                feed = read().await?.0;
+            }
+        }
+    }
+    let newer = feed.newer_waiting();
+    Ok(PublishCheck { unshared, missing, newer, unverified: unverified && newer.is_none() })
+}
+
 /// Write the feed's list, serve it, and publish a head naming it. Holds
 /// [`publish_lock`] throughout, so two publishes never cross.
+///
+/// Refused, changing nothing, while a file it would have to leave out is not in
+/// `leave_out` (eD2K hashes), or a version newer than the one of sequence
+/// `replace_newer` is on the network: [`check_feed_publish`] says which, and the
+/// user agrees to them. Files left out are taken out of the feed once it is sent.
 #[ember_macros::command]
 pub async fn publish_feed(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     salt: String,
+    leave_out: Vec<String>,
+    replace_newer: Option<i64>,
 ) -> Result<OwnFeedInfo, String> {
     let salt_bytes = hex_salt(&salt)?;
     let salt = hex::encode(salt_bytes);
@@ -1157,32 +1370,23 @@ pub async fn publish_feed(
     let author = state.config.read().await.settings.channel_username.trim().to_string();
     let dir = feeds_dir(&app);
     let owner = own_owner(&salt);
-    let (feed, kept) = {
+    let (feed, kept, gone) = {
         let _editing = edit_lock().lock().await;
         let db = state.db.clone();
         let key = salt.clone();
         let (feed, items) =
             blocking(move || Ok((db.feed_own(&key)?, db.feed_own_items(&key)?)), "feeds_failed", "Could not read feeds").await?;
         let feed = feed.ok_or_else(|| coded("feeds_not_found", "That feed could not be found"))?;
-        // A library scan holds the index through a whole re-index, and both
-        // locks are held here: waiting it out would hold up every Save,
-        // Delete and republish behind this Publish.
-        let kept: Vec<FeedItem> = {
-            let gate = publish_gate()?;
-            let Ok(index) = tokio::time::timeout(INDEX_WAIT, state.local_index.read()).await else {
-                return Err(library_loading());
-            };
-            items.iter().filter(|item| still_public(&index, &gate, item)).cloned().collect()
-        };
-        if kept.len() != items.len() {
-            if crate::commands::sharing::startup_library_loading() {
-                return Err(library_loading());
-            }
-            let db = state.db.clone();
-            let (key, kept) = (salt.clone(), kept.clone());
-            blocking(move || db.feed_own_set_items(&key, &kept), "feeds_failed", "Could not save the feed").await?;
+        if feed.newer_waiting().is_some_and(|newer| replace_newer.is_none_or(|agreed| newer.sequence > agreed)) {
+            return Err(coded("feeds_newer_version", "A newer version of this feed is on the network"));
         }
-        (feed, kept)
+        let (unshared, missing) = left_out_now(&state, &items).await?;
+        let gone: std::collections::HashSet<String> = unshared.into_iter().chain(missing).map(|item| item.ed2k).collect();
+        if gone.iter().any(|ed2k| !leave_out.iter().any(|agreed| agreed.eq_ignore_ascii_case(ed2k))) {
+            return Err(coded("feeds_items_unavailable", "Some of this feed's files cannot be published right now"));
+        }
+        let kept: Vec<FeedItem> = items.into_iter().filter(|item| !gone.contains(&item.ed2k)).collect();
+        (feed, kept, gone.into_iter().collect::<Vec<String>>())
     };
 
     // The new list is served beside the feed's others until its head is out.
@@ -1197,9 +1401,9 @@ pub async fn publish_feed(
             if bytes.len() as u64 > MAX_LIST_BYTES {
                 return Ok(None);
             }
-            // After a pending head too, which storers may hold.
-            let last = feed.pending.as_ref().map_or(feed.sequence, |pending| pending.sequence.max(feed.sequence));
-            let sequence = next_sequence(last.max(0) as u64, now_ms()).min(i64::MAX as u64);
+            // After a pending head too, which storers may hold, and any other
+            // the network does.
+            let sequence = next_sequence(last_sequence(&feed).max(0) as u64, now_ms()).min(i64::MAX as u64);
             let head = FeedHead {
                 sequence,
                 list_ed2k_hash: hex_to16(&crate::network::ed2k::hash::ed2k_hash_bytes(&bytes))?,
@@ -1264,15 +1468,21 @@ pub async fn publish_feed(
         withdraw_lists(&state, withdraw_new()).await;
         return Err(coded("feeds_publish_failed", "Could not publish the feed"));
     };
+    // Pending before it is sent: closed or crashed in between, this device
+    // would otherwise take its own head for another's when it next found it.
+    set_pending(&state, &salt, Some(published.clone())).await;
     match send_head(&state, &salt_bytes, record).await {
         Placed::Stored => {
             let _ = state.network_tx.try_send(NetworkCommand::PushFeedHead { blob });
+            take_out_items(&state, &salt, gone).await;
         }
         Placed::Nowhere => {
+            set_pending(&state, &salt, feed.pending.clone()).await;
             withdraw_lists(&state, withdraw_new()).await;
             return Err(publish_unreachable());
         }
         Placed::Unknown => {
+            take_out_items(&state, &salt, gone).await;
             keep_pending(&state, &owner, &feed, &held, new_list.clone(), &published).await;
             refresh_served_files(&state).await;
             return Err(publish_unconfirmed());
@@ -1298,6 +1508,7 @@ pub async fn publish_feed(
             break;
         }
     }
+    note_head_checked(&salt);
     match recorded {
         // The lists before this one are no longer the feed's.
         Ok(true) => withdraw_lists(&state, swap_own_lists(&owner, &held, std::slice::from_ref(&new_list))).await,
@@ -1318,6 +1529,46 @@ pub async fn publish_feed(
         send_listing(&state, feed, now).await;
     }
     own_feed_info(&state, recorded.unwrap_or(feed)).await
+}
+
+/// Record `pending` as `salt`'s pending head, or that it has none. One that
+/// cannot be recorded is no reason not to publish.
+async fn set_pending(state: &AppState, salt: &str, pending: Option<OwnPublish>) {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let (db, key, pending) = (state.db.clone(), salt.to_string(), pending.clone());
+        let set = tokio::task::spawn_blocking(move || db.feed_own_set_pending(&key, pending.as_ref())).await;
+        if matches!(set, Ok(Ok(_))) {
+            return;
+        }
+    }
+    tracing::warn!("feed {salt}: could not record its pending head");
+}
+
+/// Take the files a publish left out, `ed2ks`, out of the feed: its head is
+/// out, so this is what followers have. Any other edit since stays, and so does
+/// a file that could be published again by now, for the next publish: the user
+/// may have put it back in meanwhile.
+async fn take_out_items(state: &AppState, salt: &str, mut ed2ks: Vec<String>) {
+    if ed2ks.is_empty() {
+        return;
+    }
+    let _editing = edit_lock().lock().await;
+    let (db, key) = (state.db.clone(), salt.to_string());
+    let Ok(Ok(items)) = tokio::task::spawn_blocking(move || db.feed_own_items(&key)).await else {
+        return;
+    };
+    // One that cannot be told stays, and is asked about again.
+    let Ok((unshared, missing)) = left_out_now(state, &items).await else {
+        return;
+    };
+    ed2ks.retain(|ed2k| unshared.iter().chain(&missing).any(|item| item.ed2k == *ed2k));
+    let (db, key) = (state.db.clone(), salt.to_string());
+    if !matches!(tokio::task::spawn_blocking(move || db.feed_own_remove_items(&key, &ed2ks)).await, Ok(Ok(()))) {
+        tracing::warn!("feed {salt}: the files its publish left out are still in it");
+    }
 }
 
 /// What the files `items` name come to, as a head says.
@@ -1565,13 +1816,13 @@ fn head_of(published: &OwnPublish) -> Option<FeedHead> {
 }
 
 /// The tombstone a delete of `feed` at `now` (seconds) and `now_ms` keeps
-/// sending, if any head of it may be out: one past every head it published
-/// or left pending, under the title last published. `None` for a feed never
+/// sending, if any head of it may be out: one past every head it published,
+/// left pending or was found to have, under the title last published. `None` for a feed never
 /// published, which no follower can hold. Sent until every head signed
 /// before the delete has lapsed: each is signed under [`publish_lock`],
 /// which the delete holds, so none is signed after `now`.
 fn tombstone_of(feed: &OwnFeed, now: i64, now_ms: u64) -> Option<DeletedFeed> {
-    let last = feed.pending.as_ref().map_or(feed.sequence, |pending| pending.sequence.max(feed.sequence));
+    let last = last_sequence(feed);
     if last <= 0 {
         return None;
     }
@@ -3289,7 +3540,7 @@ pub enum LookupOutcome {
     Unchanged,
     /// Nodes answered, and none holds the feed.
     NotFound,
-    /// No node answered.
+    /// No node answered, or too few in time to say.
     Unreachable,
     /// The newest head names a list larger than Ember takes.
     TooLarge,
@@ -3316,13 +3567,18 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
     let key = feed_key(&publisher_key, &salt_bytes);
     let looked = LookedAt(looking_at.clone());
     let (deleted, held_sequence) = held_head(state, publisher, salt).await;
-    let found = crate::commands::channels::find_raw_keys_counted(state, vec![key], LOOKUP_TIMEOUT_MS)
-        .await
-        .ok()
-        .flatten();
-    let (blobs, mut responded) = found.unwrap_or_default();
-    let mut best = newest_head(&blobs, &publisher_key, &salt_bytes);
-    let later = newest_later_version_head(&blobs, &publisher_key, &salt_bytes);
+    let found = find_raw_key(state, key, Some(publisher_key), RawLookup::Settling, LOOKUP_TIMEOUT_MS).await.unwrap_or_default();
+    let mut responded = found.responded;
+    let mut best = newest_head(&found.blobs, &publisher_key, &salt_bytes);
+    let later = newest_later_version_head(&found.blobs, &publisher_key, &salt_bytes);
+    // Whether the feed's own key was read: the nodes nearest it answered, or a
+    // newer head than the one held was there. One out of time with nothing
+    // newer has not been, as a node still to be heard may hold one, and its
+    // listing being read does not say so.
+    let news = best.as_ref().is_some_and(|head| head.sequence > held_sequence)
+        || later.is_some_and(|sequence| sequence > held_sequence);
+    let checked = news || (found.finished && found.responded > 0);
+    let cut_short = best.is_some() && !checked;
     // The feed's listing in a version only a later build reads, found by the
     // fallback below when nothing readable is.
     let mut later_listed = false;
@@ -3337,15 +3593,12 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
     // tombstone, and once that lapses its key gives nothing on every lookup.
     if best.is_none() && !deleted && listing_fallback_due(&looking_at, now) {
         let shard = feed_index_key(feed_index_shard(&publisher_key, &salt_bytes));
-        let listed = crate::commands::channels::find_raw_keys_counted(state, vec![shard], LOOKUP_TIMEOUT_MS)
-            .await
-            .ok()
-            .flatten();
-        if let Some((blobs, shard_responded)) = listed {
-            listing_read = shard_responded > 0;
-            responded = responded.max(shard_responded);
-            best = newest_listed_head(&blobs, &publisher_key, &salt_bytes);
-            later_listed = best.is_none() && listed_in_later_version(&blobs, &publisher_key, &salt_bytes);
+        let listed = find_raw_key(state, shard, Some(publisher_key), RawLookup::Index, LOOKUP_TIMEOUT_MS).await;
+        if let Ok(listed) = listed {
+            responded = responded.max(listed.responded);
+            best = newest_listed_head(&listed.blobs, &publisher_key, &salt_bytes);
+            later_listed = best.is_none() && listed_in_later_version(&listed.blobs, &publisher_key, &salt_bytes);
+            listing_read = best.is_some() || later_listed || (listed.finished && listed.responded > 0);
             if best.is_some() {
                 tracing::info!("feed {salt}: its head was not at its key; taken from its Discover listing");
             }
@@ -3371,9 +3624,10 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
             listing_fallbacks().lock().remove(&looking_at);
             return LookupOutcome::NotFound;
         }
-        // A lookup no node answered says nothing about the head: it is not
-        // a check, and is tried again sooner than the next one would be.
-        if responded > 0 {
+        // A lookup that did not read the feed's key says nothing about its
+        // head: it is not a check, and is tried again sooner than the next one
+        // would be.
+        if checked {
             missed_lookups().lock().remove(&looking_at);
         } else {
             missed_lookups().lock().insert(looking_at.clone(), now);
@@ -3385,7 +3639,7 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
         }
     }
     let newer = newer || needs_newer().lock().contains(&looking_at);
-    if responded > 0 {
+    if checked {
         let db = state.db.clone();
         let (key_pub, key_salt) = looking_at.clone();
         let _ = tokio::task::spawn_blocking(move || db.feed_checked(&key_pub, &key_salt, now)).await;
@@ -3406,10 +3660,13 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
                 LookupOutcome::Updated
             } else if tombstone || deleted {
                 LookupOutcome::Deleted
+            } else if cut_short {
+                LookupOutcome::Unreachable
             } else {
                 LookupOutcome::Unchanged
             }
         }
+        None if !checked && !deleted => LookupOutcome::Unreachable,
         None if responded == 0 => LookupOutcome::Unreachable,
         None if deleted => LookupOutcome::Deleted,
         None => LookupOutcome::NotFound,
@@ -3509,7 +3766,15 @@ fn newest_listed_head(blobs: &[Vec<u8>], publisher: &[u8; 32], salt: &FeedSalt) 
         .and_then(|(_, (_, head, withdrawn))| (!withdrawn).then_some(head))
 }
 
-/// When a followed feed's last lookup reached no node.
+/// When a followed feed was last looked for, whether or not the lookup read
+/// its key.
+fn last_looked(feed: &FollowedFeed) -> i64 {
+    let missed = missed_lookups().lock().get(&(feed.publisher.clone(), feed.salt.clone())).copied();
+    missed.map_or(feed.checked_at, |at| at.max(feed.checked_at))
+}
+
+/// When a followed feed's last lookup did not read its key: no node answered,
+/// or it ran out of time with nothing found.
 fn missed_lookups() -> &'static parking_lot::Mutex<HashMap<(String, String), i64>> {
     static MISSED: std::sync::OnceLock<parking_lot::Mutex<HashMap<(String, String), i64>>> = std::sync::OnceLock::new();
     MISSED.get_or_init(Default::default)
@@ -4907,7 +5172,8 @@ async fn reshare_held(app: &crate::host::AppHandle, state: &AppState) {
     };
     for salt in resealed {
         tracing::info!("feed {salt}: publishing it again with its list sealed");
-        if let Err(error) = publish_feed(app.clone(), app.state::<AppState>(), salt.clone()).await {
+        // Nobody is there to ask, so it takes nothing out and replaces nothing.
+        if let Err(error) = publish_feed(app.clone(), app.state::<AppState>(), salt.clone(), Vec::new(), None).await {
             tracing::warn!("feed {salt}: could not publish it again sealed, so it waits for Publish: {error}");
         }
     }
@@ -5058,11 +5324,14 @@ enum Republish {
 /// What to do with `feed` when `found` is the newest head of it the DHT
 /// holds. A newer head is the pending one when its sequence and list are.
 /// One naming the pending list or the last published one is ours all the
-/// same, its publish not recorded: a pending head a later publish replaced,
-/// say. Only a newer head naming another list is another device's.
+/// same, its publish not recorded, and so is one naming the list of a pending
+/// head a later publish replaced. Only a newer head naming another list is another device's, and once
+/// one is known ours waits for the user, found again this time or not, unless
+/// the pending one is a publish over it.
 fn republish_step(feed: &OwnFeed, found: Option<&FeedHead>) -> Republish {
+    let waits = feed.newer_waiting().is_some();
     let Some(found) = found.filter(|found| found.sequence > feed.sequence.max(0) as u64) else {
-        return Republish::Send;
+        return if waits { Republish::Yield } else { Republish::Send };
     };
     let pending_list = feed.pending.as_ref().and_then(|pending| hex_to16(&pending.list_ed2k).ok());
     if let Some(pending) = &feed.pending {
@@ -5070,8 +5339,15 @@ fn republish_step(feed: &OwnFeed, found: Option<&FeedHead>) -> Republish {
             return Republish::Adopt(pending.clone());
         }
     }
-    let ours = pending_list.into_iter().chain(hex_to16(&feed.list_ed2k).ok()).any(|hash| hash == found.list_ed2k_hash);
-    if ours {
+    // The newer head known, or one older than a publish over it.
+    if feed.newer.is_some_and(|newer| found.sequence <= newer.sequence.max(0) as u64) {
+        return if waits { Republish::Yield } else { Republish::Send };
+    }
+    let ours = pending_list
+        .into_iter()
+        .chain(std::iter::once(&feed.list_ed2k).chain(&feed.replaced_lists).filter_map(|list| hex_to16(list).ok()))
+        .any(|hash| hash == found.list_ed2k_hash);
+    if ours && !waits {
         Republish::Send
     } else {
         Republish::Yield
@@ -5171,12 +5447,7 @@ async fn republish(app: &crate::host::AppHandle, state: &AppState, salt: &str, n
         republish_retry().lock().insert(salt.to_string(), now + REPUBLISH_SECS);
         return;
     }
-    let publisher = state.identity.ed25519_public_key;
-    let found = crate::commands::channels::find_raw_keys_counted(state, vec![feed_key(&publisher, &salt_bytes)], LOOKUP_TIMEOUT_MS)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|(blobs, _)| best_head(&blobs, &publisher, &salt_bytes));
+    let (found, _) = find_own_head(state, &salt_bytes).await;
     let (record, blob, sent_pending, feed) = {
         let _publishing = publish_lock().lock().await;
         let Some(mut feed) = read_own(state, salt).await.filter(|feed| republish_due(feed, now)) else {
@@ -5185,7 +5456,9 @@ async fn republish(app: &crate::host::AppHandle, state: &AppState, salt: &str, n
         match republish_step(&feed, found.as_ref()) {
             Republish::Send => {}
             Republish::Yield => {
-                tracing::info!("feed {salt} has a newer head from another device; not republishing ours");
+                if let Some(found) = &found {
+                    note_newer(app, state, salt, found).await;
+                }
                 republish_retry().lock().insert(salt.to_string(), now + REPUBLISH_SECS);
                 if feed.sequence > 0 {
                     let (db, key, sequence) = (state.db.clone(), salt.to_string(), feed.sequence);
@@ -5392,8 +5665,9 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
             set_needs_newer(&(publisher.clone(), salt.clone()), false);
         }
     }
-    // Followed feeds: a list owed, or a lookup due, the longest unchecked
-    // first.
+    // Followed feeds: a list owed, or a lookup due, the longest not looked
+    // for first: by the last check instead, feeds whose lookups keep failing
+    // would take every tick's lookups from the rest.
     let db = state.db.clone();
     let mut followed =
         tokio::task::spawn_blocking(move || db.feeds_followed().unwrap_or_default()).await.unwrap_or_default();
@@ -5401,7 +5675,7 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
         fetch_owed(app, state, &feed.publisher, &feed.salt, now).await;
     }
     retry_auto_downloads(app, state, &followed, now).await;
-    followed.sort_by_key(|feed| feed.checked_at);
+    followed.sort_by_cached_key(last_looked);
     let waiting = followed.iter().filter(|feed| !feed.deleted && waiting_fast(feed, now)).count();
     let deleted = followed.iter().filter(|feed| feed.deleted).count();
     let budget = lookups_per_tick(followed.len(), waiting, deleted);
@@ -5411,7 +5685,7 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
         .take(budget)
         .map(|feed| (feed.publisher, feed.salt))
         .collect();
-    // A few at once, so a tick's lookups end within about a minute however
+    // A few at once, so a tick's lookups end within about two minutes however
     // many are due; each waits on the network, not on the others.
     let at_once = lookups_at_once(due.len());
     futures::stream::iter(due)
@@ -5549,10 +5823,9 @@ mod tests {
         }
         let saved = |denied: std::sync::Arc<DeniedHashes>| {
             let inputs = [public, unshared].map(|hash| FeedItemInput { ed2k: hex::encode(hash), note: String::new() });
-            let mut dropped = Vec::new();
-            let withheld = |ed2k: &str| denied_to_edits(&denied, ed2k);
-            let items = library_items(&index, &withheld, inputs, &HashMap::new(), &mut dropped);
-            (items.into_iter().map(|item| item.ed2k).collect::<Vec<_>>(), dropped)
+            let mut saved = SavedFeedItems::default();
+            let items = library_items(&index, &Choices { gate: None, denied }, inputs, &HashMap::new(), &mut saved);
+            (items.into_iter().map(|item| item.ed2k).collect::<Vec<_>>(), saved.dropped)
         };
         assert_eq!(
             saved(DeniedHashes::of(&[unshared])),
@@ -5560,6 +5833,60 @@ mod tests {
         );
         let (items, dropped) = saved(DeniedHashes::everything());
         assert_eq!((items.len(), dropped.len()), (2, 0), "not known is no reason to drop anything");
+    }
+
+    /// A file the feed held that the Library does not have now stays in it as
+    /// it was, with the note as edited; one the user keeps back goes; one the
+    /// feed never held cannot be kept.
+    #[test]
+    fn a_save_keeps_files_only_missing_from_the_library() {
+        use crate::storage::share_intent::DeniedHashes;
+        let mut index = crate::search::index::LocalIndex::new();
+        let mut row = |byte: u8, digest: &str, shared: bool, friends_only: bool| {
+            let row = serde_json::json!({
+                "id": hex::encode([byte; 16]), "name": format!("lib-{byte}"), "path": format!("p{byte}"), "size": 1,
+                "hash": hex::encode([byte; 16]), "ember_file_hash": digest, "extension": "", "modified_at": 0,
+                "shared": shared, "friends_only": friends_only,
+            });
+            index.add_file(serde_json::from_value(row).unwrap());
+        };
+        let digest = "ab".repeat(32);
+        row(1, &digest, true, false);
+        row(2, &digest, true, true);
+        row(3, "", true, false);
+        row(4, &digest, false, false);
+        let held: HashMap<String, FeedItem> = (1..=6u8)
+            .map(|byte| {
+                let ed2k = hex::encode([byte; 16]);
+                let item = FeedItem {
+                    ed2k: ed2k.clone(),
+                    name: format!("held-{byte}"),
+                    size: 9,
+                    aich: String::new(),
+                    blake3: "cd".repeat(32),
+                    note: "old".into(),
+                };
+                (ed2k, item)
+            })
+            .collect();
+        let save = |denied: std::sync::Arc<DeniedHashes>| {
+            let inputs = (1..=7u8).map(|byte| FeedItemInput { ed2k: hex::encode([byte; 16]), note: "new".into() });
+            let mut saved = SavedFeedItems::default();
+            let items = library_items(&index, &Choices { gate: None, denied }, inputs, &held, &mut saved);
+            assert!(items.iter().all(|item| item.note == "new"));
+            (items.into_iter().map(|item| item.name).collect::<Vec<_>>(), saved.dropped, saved.missing)
+        };
+        let unknown = hex::encode([7u8; 16]);
+        let (items, dropped, missing) = save(DeniedHashes::of(&[[6; 16]]));
+        assert_eq!(items, ["lib-1", "held-3", "held-5"]);
+        assert_eq!(dropped, ["lib-2", "lib-4", "held-6", unknown.as_str()], "kept back, or never in the feed");
+        assert_eq!(missing, ["held-3", "held-5"], "not hashed yet, and not in the Library");
+        let (_, dropped, missing) = save(DeniedHashes::everything());
+        assert_eq!(dropped, ["lib-2", unknown.as_str()]);
+        assert_eq!(missing, ["held-3", "held-4", "held-5", "held-6"], "a row says unshared until the choices are read");
+        let (_, dropped, missing) = save(DeniedHashes::failing_closed(&[[6; 16]], &[]));
+        assert_eq!(dropped, ["lib-2", "held-6", unknown.as_str()]);
+        assert_eq!(missing, ["held-1", "held-3", "held-4", "held-5"], "held back with every other, not by the user");
     }
 
     fn followed(auto_item: i64, auto_day: i64) -> FollowedFeed {
@@ -5642,8 +5969,8 @@ mod tests {
         db.feed_own_set_items(&salt, &[listed("a"), listed("b")]).unwrap();
 
         // The save reads what the feed holds, then an Add lands.
-        let held: HashMap<String, String> =
-            db.feed_own_items(&salt).unwrap().into_iter().map(|item| (item.ed2k, item.name)).collect();
+        let held: HashMap<String, FeedItem> =
+            db.feed_own_items(&salt).unwrap().into_iter().map(|item| (item.ed2k.clone(), item)).collect();
         let mut items = db.feed_own_items(&salt).unwrap();
         append_items(&mut items, vec![in_library("c")]).unwrap();
         db.feed_own_set_items(&salt, &items).unwrap();
@@ -6500,8 +6827,10 @@ mod tests {
             published_description: "old words".into(),
             changed: true,
             pending: None,
+            replaced_lists: Vec::new(),
             listed: false,
             listing_sent_at: 0,
+            newer: None,
         };
         let head = own_head(&feed).unwrap();
         assert_eq!((head.title.as_str(), head.description.as_str(), head.sequence), ("Published", "old words", 7));
@@ -6527,8 +6856,10 @@ mod tests {
             published_description: String::new(),
             changed: false,
             pending,
+            replaced_lists: Vec::new(),
             listed: false,
             listing_sent_at: 0,
+            newer: None,
         }
     }
 
@@ -6570,6 +6901,44 @@ mod tests {
         assert_eq!(republish_step(&waiting, Some(&found(12, 0x11))), Republish::Send, "the published list");
         assert_eq!(republish_step(&waiting, Some(&found(12, 0x55))), Republish::Yield);
         assert_eq!(republish_step(&own(7, None), Some(&found(9, 0x11))), Republish::Send, "the published list, nothing pending");
+        let twice = OwnFeed { replaced_lists: vec![hex::encode([0x33; 16])], ..waiting };
+        assert_eq!(republish_step(&twice, Some(&found(8, 0x33))), Republish::Send, "a publish of ours before the pending one");
+        assert_eq!(republish_step(&twice, Some(&found(8, 0x55))), Republish::Yield, "another device's before it");
+    }
+
+    /// Once a newer version is known, ours is not sent again, whether or not
+    /// it is found this time, until the user publishes over it.
+    #[test]
+    fn a_feed_with_a_newer_version_elsewhere_waits_for_the_user() {
+        let newer = |sequence| Some(NewerHead { sequence, deleted: false });
+        let known = OwnFeed { newer: newer(9), ..own(7, None) };
+        assert_eq!(republish_step(&known, None), Republish::Yield, "not found this time");
+        assert_eq!(republish_step(&known, Some(&found(7, 0x11))), Republish::Yield, "only ours found");
+        assert_eq!(republish_step(&known, Some(&found(9, 0x44))), Republish::Yield);
+        assert_eq!(republish_step(&known, Some(&found(12, 0x55))), Republish::Yield, "a newer one still");
+        assert_eq!(known.newer_waiting(), newer(9));
+        assert_eq!(last_sequence(&known), 9, "a publish goes past it");
+        assert_eq!(tombstone_of(&known, 1_900_000_000, 5).unwrap().sequence, 10, "and so does a delete");
+
+        let over = OwnFeed { newer: newer(9), ..own(7, Some(pending(10, 0x66))) };
+        assert_eq!(over.newer_waiting(), None, "answered");
+        assert_eq!(republish_step(&over, None), Republish::Send, "the user published over it");
+        assert_eq!(republish_step(&over, Some(&found(9, 0x44))), Republish::Send);
+        assert_eq!(republish_step(&over, Some(&found(10, 0x66))), Republish::Adopt(pending(10, 0x66)));
+        assert_eq!(republish_step(&over, Some(&found(12, 0x55))), Republish::Yield, "published elsewhere since");
+        assert_eq!(last_sequence(&over), 10);
+    }
+
+    /// Feeds whose lookups keep failing take their turn with the rest.
+    #[test]
+    fn a_feed_whose_lookups_fail_does_not_go_first_every_time() {
+        let failing = FollowedFeed { salt: "0011".into(), publisher: "failing".into(), checked_at: 100, ..followed(0, 0) };
+        let waiting = FollowedFeed { salt: "0012".into(), publisher: "waiting".into(), checked_at: 500, ..followed(0, 0) };
+        assert!(last_looked(&failing) < last_looked(&waiting));
+        let key = (failing.publisher.clone(), failing.salt.clone());
+        missed_lookups().lock().insert(key.clone(), 900);
+        assert!(last_looked(&failing) > last_looked(&waiting));
+        missed_lookups().lock().remove(&key);
     }
 
     /// A delete's tombstone is past every head the feed published or left

@@ -281,6 +281,8 @@ fn cap_per_publisher(mut feeds: Vec<DiscoveredFeed>) -> Vec<DiscoveredFeed> {
 pub struct DiscoverWalkResult {
     pub feeds: Vec<DiscoveredFeedInfo>,
     pub later: usize,
+    /// Part of the index was not read, so a feed not here may still be listed.
+    pub incomplete: bool,
 }
 
 /// Walk the public feed index and return the feeds listed in it. Each shard
@@ -379,7 +381,7 @@ pub async fn discover_feeds(
         .filter_map(|feed| local.info(feed, now))
         .collect();
     sort_for_display(&mut out);
-    Ok(DiscoverWalkResult { feeds: out, later: later_said })
+    Ok(DiscoverWalkResult { feeds: out, later: later_said, incomplete: !unsettled.is_empty() })
 }
 
 /// The feeds the last Discover walk found, from the local cache, for the
@@ -659,22 +661,23 @@ mod tests {
         }
     }
 
-    /// A shard that comes back with as many records as a lookup returns may
-    /// hold more, so its cached feeds are carried forward, as a shard too
-    /// few nodes answered; one that settled without a cached feed drops it.
+    /// A shard not read to its end may hold more, so its cached feeds are
+    /// carried forward, as a shard too few nodes answered; one that settled
+    /// without a cached feed drops it.
     #[test]
-    fn a_shard_that_comes_back_full_carries_its_cached_feeds() {
+    fn a_shard_not_read_whole_carries_its_cached_feeds() {
         use crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE as ENOUGH;
-        use crate::commands::channels::shard_settled;
-        use crate::network::ember::dht::search::MAX_SEARCH_RESULTS as FULL;
-        assert!(shard_settled(ENOUGH, FULL - 1));
-        assert!(!shard_settled(ENOUGH, FULL), "it may hold more than a lookup returns");
-        assert!(!shard_settled(ENOUGH - 1, 0), "too few answered to say it is empty");
+        use crate::commands::channels::{shard_settled, RawFind};
+        let find = |responded, finished, whole| RawFind { blobs: Vec::new(), responded, finished, whole };
+        assert!(shard_settled(&find(ENOUGH, true, true)));
+        assert!(!shard_settled(&find(ENOUGH, true, false)), "it holds more than was read");
+        assert!(!shard_settled(&find(ENOUGH, false, true)), "out of time");
+        assert!(!shard_settled(&find(ENOUGH - 1, true, true)), "too few answered to say it is empty");
 
         let feeds: Vec<DiscoveredFeed> = (1..=60u8).map(|salt| cached(1, salt, 5, NOW)).collect();
         let full = shard_of(&feeds[0]);
         let unsettled: HashSet<u8> = (0..crate::network::ember::feed::FEED_INDEX_SHARDS)
-            .filter(|shard| !shard_settled(ENOUGH, if *shard == full { FULL } else { 0 }))
+            .filter(|shard| !shard_settled(&find(ENOUGH, true, *shard != full)))
             .collect();
         assert_eq!(unsettled, HashSet::from([full]));
         let (carried, lapsed) = sort_cached(feeds.clone(), &unsettled, &Heard::default());

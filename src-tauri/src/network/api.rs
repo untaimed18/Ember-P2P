@@ -715,6 +715,8 @@ pub enum NetworkCommand {
         keys: Vec<[u8; 16]>,
         /// Only this publisher's records, when one is named.
         publisher: Option<[u8; 32]>,
+        /// When the walk may end.
+        lookup: crate::network::ember::dht::search::RawLookup,
         tx: oneshot::Sender<Result<EmberValueLookupPending, String>>,
     },
     /// Fan a sealed channel gossip frame to XOR-closest members we already

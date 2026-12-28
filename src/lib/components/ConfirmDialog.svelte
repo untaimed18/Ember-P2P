@@ -210,4 +210,9 @@
   .confirm-overlay:focus {
     outline: none;
   }
+
+  /* A message of several paragraphs keeps its line breaks. */
+  .confirm-dialog p {
+    white-space: pre-line;
+  }
 </style>

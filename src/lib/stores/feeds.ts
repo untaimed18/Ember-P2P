@@ -84,6 +84,7 @@ export function cleanupFeedsStore(): void {
   lastWalkAt = 0;
   runningWalk = null;
   lastWalkLater = 0;
+  lastWalkIncomplete = false;
   feedsPageMemory.tab = 'following';
   feedsPageMemory.own = null;
 }
@@ -118,11 +119,14 @@ let runningWalk: DiscoverWalk | null = null;
  *  so only when the count moves, so a visit that joins or follows the walk
  *  reads it here. */
 let lastWalkLater = 0;
+/** The last walk could not read all of the index. */
+let lastWalkIncomplete = false;
 
 /** When the last walk began, in milliseconds; 0 before the first. */
 export const lastDiscoverWalkAt = (): number => lastWalkAt;
 export const discoverWalkRunning = (): boolean => runningWalk !== null;
 export const discoverWalkLater = (): number => lastWalkLater;
+export const discoverWalkIncomplete = (): boolean => lastWalkIncomplete;
 /** What the walk's latest shard said of feeds only a newer Ember shows. */
 export const noteDiscoverWalkLater = (count: number): void => {
   lastWalkLater = count;
@@ -142,8 +146,11 @@ export function startDiscoverWalk(): DiscoverWalk {
   const startedAt = Date.now();
   lastWalkAt = startedAt;
   const result = discoverFeeds(walk)
-    .then(({ feeds, later }) => {
-      if (runningWalk?.walk === walk) lastWalkLater = later;
+    .then(({ feeds, later, incomplete }) => {
+      if (runningWalk?.walk === walk) {
+        lastWalkLater = later;
+        lastWalkIncomplete = incomplete;
+      }
       return feeds;
     })
     .catch((e: unknown) => {

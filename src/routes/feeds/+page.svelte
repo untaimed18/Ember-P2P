@@ -31,6 +31,7 @@
     openFeedFolder,
     openFeedItem,
     saveFeedItem,
+    checkFeedPublish,
     publishFeed,
     refreshFeed,
     setDiscoveredFeedHidden,
@@ -50,6 +51,7 @@
     type UnfollowResult,
     type LookupOutcome,
     type OwnFeed,
+    type PublishCheck,
   } from '$lib/api/feeds';
   import { isServer } from '$lib/runtime';
   import {
@@ -71,6 +73,7 @@
   import ToggleSwitch from '$lib/components/ToggleSwitch.svelte';
   import IconX from '$lib/components/IconX.svelte';
   import {
+    discoverWalkIncomplete,
     discoverWalkLater,
     discoverWalkRunning,
     feedsPageMemory,
@@ -1248,6 +1251,8 @@
   let discovering = $state(false);
   /** Feeds the last walk heard listed only by a newer Ember. */
   let discoverLater = $state(discoverWalkLater());
+  /** The last walk could not read all of the index, so none found is not none. */
+  let discoverIncomplete = $state(discoverWalkIncomplete());
   let discoverQuery = $state('');
   let discoverFilter = $state<'all' | 'active'>('all');
   let discoverLimit = $state(DISCOVER_PAGE);
@@ -1429,6 +1434,7 @@
       if (discoverWalk === walk) {
         discovered = sortDiscovered(feeds.filter((f) => !hiddenNow(f)));
         discoverLater = discoverWalkLater();
+        discoverIncomplete = discoverWalkIncomplete();
       }
     } catch (e) {
       if (discoverWalk === walk) toastError(translateError(e, m.error_operation_failed()));
@@ -1607,8 +1613,9 @@
   let editSize = $derived(editItems.reduce((sum, i) => sum + i.size, 0));
   /** No title: neither saved nor published without one. */
   let titleMissing = $derived(!editTitle.trim());
-  /** Published, and nothing saved or typed since: nothing to publish. */
-  let upToDate = $derived(!!mineFeed && mineFeed.published_at > 0 && !mineFeed.changed && !dirty);
+  /** Published, and nothing saved or typed since: nothing to publish. Unless
+   *  the network has a newer version, which this one can be published over. */
+  let upToDate = $derived(!!mineFeed && mineFeed.published_at > 0 && !mineFeed.changed && !mineFeed.newer && !dirty);
   let mineShown = $derived.by(() => {
     const q = listQuery.trim().toLowerCase();
     return q ? mine.filter((f) => f.title.toLowerCase().includes(q)) : mine;
@@ -1779,10 +1786,18 @@
     });
   }
 
+  /** Files saved with the feed although the Library doesn't have them now. */
+  function missingText(names: string[]): string {
+    return plural(names.length, {
+      one: () => m.feeds_items_missing_one({ name: names[0] }),
+      other: () => m.feeds_items_missing_other({ count: formatNumber(names.length), name: names[0] }),
+    });
+  }
+
   async function saveDraft(d: Draft): Promise<boolean> {
     try {
       const details = await setFeedDetails(d.salt, d.title, d.description);
-      const { items, dropped } = await setFeedItems(d.salt, d.items);
+      const { items, dropped, missing } = await setFeedItems(d.salt, d.items);
       // What was kept, which leaves out anything dropped and is cleaned as
       // the backend saves it: as reloaded, or as the save answered when the
       // reload fails.
@@ -1797,6 +1812,8 @@
         savedDraft = draftOf(saved);
       }
       if (dropped.length > 0) toastWarning(droppedText(dropped));
+      // Publishing asks about these itself.
+      if (missing.length > 0 && !publishing) toastWarning(missingText(missing));
       return true;
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
@@ -1821,20 +1838,89 @@
     publishing = true;
     try {
       if (dirty && !(await saveDraft(d))) return;
-      const published = await publishFeed(d.salt);
-      const feed = (await loadMine())?.find((f) => f.salt === d.salt);
-      if (feed && mineSelected === d.salt) selectMine(feed);
-      addActionToast(
-        'success',
-        m.feeds_published_toast(),
-        { label: m.feeds_copy_link(), run: () => void copy(published.link) },
-        () => {},
-      );
+      const check = await checkFeedPublish(d.salt);
+      if (check.unshared.length > 0 || check.missing.length > 0 || check.newer || check.unverified) {
+        // Left meanwhile: nothing was agreed to, so nothing is published.
+        if (!destroyed) publishAsk = { salt: d.salt, check };
+        return;
+      }
+      await sendPublish(d.salt);
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
     } finally {
       publishing = false;
     }
+  }
+
+  /** A publish waiting on the user's word for what it takes out or replaces. */
+  let publishAsk = $state<{ salt: string; check: PublishCheck } | null>(null);
+
+  /** The first few of `names`, for a sentence that also gives their number. */
+  const someNames = (names: string[]) => names.slice(0, 3).join(', ');
+
+  function publishAskTitle({ unshared, missing, newer }: PublishCheck): string {
+    if (newer) return m.feeds_publish_replace_title();
+    return unshared.length + missing.length > 0 ? m.feeds_publish_ask_title() : m.feeds_publish_unverified_title();
+  }
+
+  function publishAskText({ unshared, missing, newer, unverified }: PublishCheck): string {
+    const parts: string[] = [];
+    if (unverified) parts.push(m.feeds_publish_ask_unverified());
+    if (newer) parts.push(newer.deleted ? m.feeds_publish_ask_newer_deleted() : m.feeds_publish_ask_newer());
+    if (unshared.length > 0) {
+      const names = unshared.map((f) => f.name);
+      parts.push(
+        plural(names.length, {
+          one: () => m.feeds_publish_ask_unshared_one({ name: names[0] }),
+          other: () => m.feeds_publish_ask_unshared_other({ count: formatNumber(names.length), name: someNames(names) }),
+        }),
+      );
+    }
+    if (missing.length > 0) {
+      const names = missing.map((f) => f.name);
+      parts.push(
+        plural(names.length, {
+          one: () => m.feeds_publish_ask_missing_one({ name: names[0] }),
+          other: () => m.feeds_publish_ask_missing_other({ count: formatNumber(names.length), name: someNames(names) }),
+        }),
+      );
+    }
+    if (unshared.length + missing.length > 0) parts.push(m.feeds_publish_ask_removed());
+    return parts.join('\n\n');
+  }
+
+  async function publishAgreed() {
+    const ask = publishAsk;
+    publishAsk = null;
+    if (!ask || busy) return;
+    publishing = true;
+    try {
+      const { unshared, missing, newer } = ask.check;
+      await sendPublish(ask.salt, [...unshared, ...missing].map((f) => f.ed2k), newer?.sequence ?? null);
+    } finally {
+      publishing = false;
+    }
+  }
+
+  /** Publish the feed as saved, and show it as it then stands: also when that
+   *  failed, as part of it may have gone through. */
+  async function sendPublish(salt: string, leaveOut: string[] = [], replaceNewer: number | null = null) {
+    let link: string | null = null;
+    try {
+      link = (await publishFeed(salt, leaveOut, replaceNewer)).link;
+    } catch (e) {
+      toastError(translateError(e, m.error_operation_failed()));
+    }
+    const feed = (await loadMine(link === null))?.find((f) => f.salt === salt);
+    if (feed && mineSelected === salt && (link !== null || !dirty)) selectMine(feed);
+    if (link === null) return;
+    const published = link;
+    addActionToast(
+      'success',
+      m.feeds_published_toast(),
+      { label: m.feeds_copy_link(), run: () => void copy(published) },
+      () => {},
+    );
   }
 
   /** What the listing switch shows: the open feed's, or the user's choice
@@ -1877,7 +1963,9 @@
     try {
       const saved = await setFeedListed(feed.salt, on);
       mine = mine.map((f) => (f.salt === saved.salt ? { ...f, listed: saved.listed } : f));
-      if (saved.published_at > 0) toastSuccess(on ? m.feeds_listed_on_toast() : m.feeds_listed_off_toast());
+      // Listed once this version is published over the newer one.
+      if (on && saved.newer) toastWarning(m.feeds_newer_strip());
+      else if (saved.published_at > 0) toastSuccess(on ? m.feeds_listed_on_toast() : m.feeds_listed_off_toast());
     } catch (e) {
       if (mineSelected === feed.salt) listedSwitch = !on;
       toastError(translateError(e, m.error_operation_failed()));
@@ -2875,8 +2963,13 @@
           <div class="empty-card">
             <div class="empty-state">
               <span class="empty-glyph">{@render feedGlyph()}</span>
-              <p class="empty-title">{discovering ? m.feeds_discover_searching() : m.feeds_discover_empty_title()}</p>
-              <p class="empty-sub">{m.feeds_discover_empty_body()}</p>
+              {#if discoverIncomplete && !discovering}
+                <p class="empty-title">{m.feeds_discover_incomplete_title()}</p>
+                <p class="empty-sub">{m.feeds_discover_incomplete_body()}</p>
+              {:else}
+                <p class="empty-title">{discovering ? m.feeds_discover_searching() : m.feeds_discover_empty_title()}</p>
+                <p class="empty-sub">{m.feeds_discover_empty_body()}</p>
+              {/if}
               {#if discoverLater > 0}
                 <p class="empty-sub">{m.feeds_discover_needs_newer({ count: formatNumber(discoverLater) })}</p>
               {/if}
@@ -3145,7 +3238,7 @@
                     <span class="badge sm tone-warning">{m.feeds_badge_unsaved()}</span>
                   {:else if feed.published_at === 0}
                     <span class="badge sm tone-muted">{m.feeds_badge_draft()}</span>
-                  {:else if feed.changed}
+                  {:else if feed.changed || feed.newer}
                     <span class="badge sm tone-warning">{m.feeds_badge_unpublished()}</span>
                   {/if}
                 </button>
@@ -3273,6 +3366,15 @@
                     onchange={(on) => void toggleListed(on)}
                   />
                 </div>
+
+                {#if mineFeed.newer}
+                  <div class="state-strip tone-warning" role="status">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                      <circle cx="8" cy="8" r="6"/><line x1="8" y1="7" x2="8" y2="11"/><line x1="8" y1="5" x2="8" y2="5.1"/>
+                    </svg>
+                    <span>{mineFeed.newer.deleted ? m.feeds_newer_deleted_strip() : m.feeds_newer_strip()}</span>
+                  </div>
+                {/if}
 
                 {#if mineFeed.published_at === 0 || mineFeed.changed || dirty}
                   <div class="state-strip" class:tone-warning={mineFeed.published_at > 0} role="status">
@@ -3412,7 +3514,13 @@
                           <polyline points="3 8 7 12 13 4"/>
                         </svg>
                       {/if}
-                      {upToDate ? m.feeds_publish_up_to_date() : mineFeed.published_at > 0 ? m.feeds_publish_changes() : m.feeds_publish()}
+                      {upToDate
+                        ? m.feeds_publish_up_to_date()
+                        : mineFeed.newer
+                          ? m.feeds_publish_this_version()
+                          : mineFeed.published_at > 0
+                            ? m.feeds_publish_changes()
+                            : m.feeds_publish()}
                     </button>
                   </div>
                 </footer>
@@ -3505,6 +3613,18 @@
   confirmLabel={m.feeds_delete()}
   danger
   onconfirm={() => void doDelete()}
+/>
+
+<ConfirmDialog
+  open={publishAsk !== null}
+  title={publishAsk ? publishAskTitle(publishAsk.check) : ''}
+  message={publishAsk ? publishAskText(publishAsk.check) : ''}
+  confirmLabel={m.feeds_publish_anyway()}
+  danger
+  focusCancel
+  onconfirm={() => void publishAgreed()}
+  oncancel={() => (publishAsk = null)}
+  ondismiss={() => (publishAsk = null)}
 />
 
 <ConfirmDialog

@@ -18,6 +18,7 @@ use crate::network::ember::dht::publish::{
     ChannelLanguages, ModerationTail, SignedRecord, CHANNEL_BAN_LIST_MAX, CHANNEL_MOD_LIST_MAX,
     CHANNEL_NAME_MAX, CHANNEL_PIN_MAX, CHANNEL_WELCOME_MAX,
 };
+use crate::network::ember::dht::search::RawLookup;
 use crate::network::channel_membership::{OfferedKey, OfferedKeyOutcome, RotatingRoom};
 use crate::network::channel_presence::{self, RoomMarks};
 use crate::network::ember::crypto;
@@ -6059,17 +6060,18 @@ async fn read_room_size(
     let secret = channel::public_join_secret(&pubkey);
     let walks = futures::future::join_all(presence_epochs_to_count(now).into_iter().map(|epoch| {
         let key = channel::presence_key(&channel_id, &secret, epoch);
-        find_raw_keys_counted(state, vec![key], PRESENCE_PROBE_TIMEOUT_MS)
+        find_raw_key(state, key, None, RawLookup::Exhaustive, PRESENCE_PROBE_TIMEOUT_MS)
     }))
     .await;
     let mut blobs = Vec::new();
     let mut settled = true;
     for walk in walks {
-        let Some((found, responded)) = walk? else {
+        let walk = walk?;
+        if !walk.finished {
             return Ok(None);
-        };
-        settled &= responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE;
-        blobs.extend(found);
+        }
+        settled &= walk.responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE;
+        blobs.extend(walk.blobs);
     }
     let (count, friends_here) = count_present(&blobs, &channel_id, friends, now);
     let known = room_sizes()
@@ -6353,17 +6355,14 @@ pub(crate) struct ShardWalk {
     /// Enough of the network answered that a listing missing from `blobs`
     /// can be taken as gone. A refused, timed-out or barely answered walk
     /// says nothing about the listings it did not return, and nor does one
-    /// that came back full: a shard holding more than a lookup returns may
-    /// hold the missing ones too, and junk filling it would otherwise erase
-    /// every listing it crowded out.
+    /// that did not read the whole shard: it may hold the missing ones too,
+    /// and junk filling it would otherwise erase every listing it crowded out.
     pub(crate) settled: bool,
 }
 
-/// Whether a shard walk that `responded` nodes answered with `found` blobs
-/// settled (see [`ShardWalk::settled`]).
-pub(crate) fn shard_settled(responded: usize, found: usize) -> bool {
-    responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE
-        && found < crate::network::ember::dht::search::MAX_SEARCH_RESULTS
+/// Whether what a shard walk came to settles it (see [`ShardWalk::settled`]).
+pub(crate) fn shard_settled(find: &RawFind) -> bool {
+    find.finished && find.whole && find.responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE
 }
 
 /// Walk one shard of a public index (rooms' or feeds'), asking once more if
@@ -6371,18 +6370,19 @@ pub(crate) fn shard_settled(responded: usize, found: usize) -> bool {
 ///
 /// Discover asks for all sixteen shards at once on a pool other automatic
 /// work shares, so a refusal is routine; a timeout has already spent the
-/// whole budget and is not repeated.
+/// whole budget and is not repeated, and gives what it found by then.
 pub(crate) async fn walk_index_shard(state: &AppState, shard: u8, key: [u8; 16]) -> ShardWalk {
-    let mut walk = find_raw_keys_counted(state, vec![key], DEFAULT_FIND_TIMEOUT_MS).await;
+    let mut walk = find_raw_key(state, key, None, RawLookup::Index, DEFAULT_FIND_TIMEOUT_MS).await;
     if walk.is_err() {
         tokio::time::sleep(INDEX_SHARD_RETRY_DELAY).await;
-        walk = find_raw_keys_counted(state, vec![key], DEFAULT_FIND_TIMEOUT_MS).await;
+        walk = find_raw_key(state, key, None, RawLookup::Index, DEFAULT_FIND_TIMEOUT_MS).await;
     }
     match walk {
-        Ok(Some((blobs, responded))) => ShardWalk { shard, settled: shard_settled(responded, blobs.len()), blobs },
-        Ok(None) => {
-            tracing::debug!(shard, "index shard walk timed out");
-            ShardWalk { shard, blobs: Vec::new(), settled: false }
+        Ok(find) => {
+            if !find.finished {
+                tracing::debug!(shard, found = find.blobs.len(), "index shard walk timed out");
+            }
+            ShardWalk { shard, settled: shard_settled(&find), blobs: find.blobs }
         }
         Err(error) => {
             tracing::debug!(shard, %error, "index shard walk refused twice");
@@ -6782,47 +6782,60 @@ pub(crate) async fn publish_signed_record(
     }
 }
 
-/// `None` means the caller timed out (or the waiter was dropped) before the
-/// search completed. `Some(blobs)` — including empty — means the walk finished.
-/// Every record under `keys`, and how many nodes answered the walk, or `None`
-/// when it did not finish in time. An empty result is only evidence of absence
-/// when enough of them did: a walk whose contacts have all left finishes just
-/// as empty.
-pub(crate) async fn find_raw_keys_counted(
+/// What a lookup of one raw key came to.
+#[derive(Debug, Default)]
+pub(crate) struct RawFind {
+    /// Every record found under the key, in full or by the time it ran out.
+    pub(crate) blobs: Vec<Vec<u8>>,
+    /// Nodes that answered. An empty result is only evidence of absence when
+    /// enough of them did: a walk whose contacts have all left finishes just as
+    /// empty.
+    pub(crate) responded: usize,
+    /// It ran to its end in time. Otherwise a record missing from `blobs` may
+    /// only not have arrived yet.
+    pub(crate) finished: bool,
+    /// It read all the key holds.
+    pub(crate) whole: bool,
+}
+
+/// How long a lookup out of time waits to be handed what it found. The network
+/// answers a cancel as soon as it reads it.
+const CANCELLED_FIND_WAIT: Duration = Duration::from_secs(2);
+
+/// Look up the records under `key`, only `publisher`'s when one is named, for
+/// at most `timeout_ms`: then what was found so far is the answer.
+pub(crate) async fn find_raw_key(
     state: &AppState,
-    keys: Vec<[u8; 16]>,
+    key: [u8; 16],
+    publisher: Option<[u8; 32]>,
+    lookup: RawLookup,
     timeout_ms: u64,
-) -> Result<Option<(Vec<Vec<u8>>, usize)>, String> {
-    if keys.is_empty() {
-        return Ok(Some((Vec::new(), 0)));
-    }
+) -> Result<RawFind, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     state
         .network_tx
-        .try_send(NetworkCommand::FindEmberKeys { keys, publisher: None, tx })
+        .try_send(NetworkCommand::FindEmberKeys { keys: vec![key], publisher, lookup, tx })
         .map_err(|e| coded_ctx("network_busy", "Network busy", e))?;
-    let pending = await_reply(rx, "channels_gather_failed", "No response from network").await??;
-    let responded = pending.responded.clone();
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(timeout_ms),
-        pending.records_rx,
-    )
-    .await
-    {
-        Ok(Ok(records)) => Ok(Some((
-            records,
-            responded.load(std::sync::atomic::Ordering::Acquire),
-        ))),
-        Ok(Err(_)) => Ok(None),
+    let mut pending = await_reply(rx, "channels_gather_failed", "No response from network").await??;
+    let answer = match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut pending.answer_rx).await {
+        Ok(answer) => answer.unwrap_or_default(),
         Err(_) => {
-            let _ = state
-                .network_tx
-                .try_send(NetworkCommand::CancelEmberSearch {
-                    search_id: pending.search_id,
-                });
-            Ok(None)
+            let cancel = NetworkCommand::CancelEmberSearch { search_id: pending.search_id };
+            if state.network_tx.try_send(cancel).is_err() {
+                return Ok(RawFind::default());
+            }
+            match tokio::time::timeout(CANCELLED_FIND_WAIT, pending.answer_rx).await {
+                Ok(answer) => answer.unwrap_or_default(),
+                Err(_) => Default::default(),
+            }
         }
-    }
+    };
+    Ok(RawFind {
+        blobs: answer.records,
+        responded: answer.responded,
+        finished: answer.finished,
+        whole: answer.whole,
+    })
 }
 
 /// Owner starts a transfer: the named member mints a new channel key; the

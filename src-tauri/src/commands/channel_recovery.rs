@@ -243,7 +243,12 @@ async fn probe(state: &AppState, key: [u8; 16], publisher: Option<[u8; 32]>) -> 
     let (tx, rx) = tokio::sync::oneshot::channel();
     if state
         .network_tx
-        .try_send(NetworkCommand::FindEmberKeys { keys: vec![key], publisher, tx })
+        .try_send(NetworkCommand::FindEmberKeys {
+            keys: vec![key],
+            publisher,
+            lookup: crate::network::ember::dht::search::RawLookup::Exhaustive,
+            tx,
+        })
         .is_err()
     {
         return Probe::Unknown;
@@ -257,19 +262,21 @@ async fn probe(state: &AppState, key: [u8; 16], publisher: Option<[u8; 32]>) -> 
         Ok(Ok(Ok(pending))) => pending,
         _ => return Probe::Unknown,
     };
-    let responded = pending.responded.clone();
-    let enough = || {
-        responded.load(std::sync::atomic::Ordering::Acquire) >= MIN_RESPONDERS_FOR_ABSENCE
-    };
     match tokio::time::timeout(
         std::time::Duration::from_millis(PROBE_TIMEOUT_MS),
-        pending.records_rx,
+        pending.answer_rx,
     )
     .await
     {
-        Ok(Ok(records)) if !records.is_empty() => Probe::Found(records, enough()),
-        Ok(Ok(_)) if enough() => Probe::Absent,
-        Ok(_) => Probe::Unknown,
+        Ok(Ok(answer)) => {
+            let enough = answer.finished && answer.responded >= MIN_RESPONDERS_FOR_ABSENCE;
+            match answer.records {
+                records if !records.is_empty() => Probe::Found(records, enough),
+                _ if enough => Probe::Absent,
+                _ => Probe::Unknown,
+            }
+        }
+        Ok(Err(_)) => Probe::Unknown,
         Err(_) => {
             let _ = state.network_tx.try_send(NetworkCommand::CancelEmberSearch {
                 search_id: pending.search_id,

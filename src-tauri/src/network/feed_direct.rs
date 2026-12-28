@@ -647,6 +647,16 @@ impl PublishGate {
     }
 }
 
+impl PublishGate {
+    /// Whether the user restricted the file of this eD2K hash, in hex, to
+    /// friends.
+    pub fn friends_only(&self, ed2k: &str) -> bool {
+        let mut hash = [0u8; 16];
+        hex::decode_to_slice(ed2k, &mut hash).is_ok()
+            && crate::network::ed2k::upload::friends_only_snapshot_contains(&self.snapshot, &hash)
+    }
+}
+
 /// The gate to publish by, or `None` while it cannot be told which files are
 /// restricted: the network has not started, or not read known.met.
 pub fn publish_gate() -> Option<PublishGate> {

@@ -2216,11 +2216,16 @@ pub(super) fn release_ember_search_state(
     if let Some(tx) = state.ember_dht_pending_lookups.remove(&search_id) {
         let _ = tx.send(Vec::new());
     }
+    // What it had gathered, marked unfinished: a caller out of time still
+    // wants the head or the listings that did arrive.
     if let Some(tx) = state.ember_dht_pending_value_lookups.remove(&search_id) {
-        let _ = tx.send(Vec::new());
+        let answer = state.ember_search.get_mut(search_id).map(|search| {
+            let responded = search.responded_count();
+            let records = std::mem::take(&mut search.results).into_iter().map(|record| record.data).collect();
+            EmberValueAnswer { records, responded, finished: false, whole: false }
+        });
+        let _ = tx.send(answer.unwrap_or_default());
     }
-    // Left at zero: an abandoned walk answers for nothing.
-    state.ember_dht_value_lookup_responded.remove(&search_id);
     // An abandoned download source lookup just means "no sources found this
     // round"; drop its bookkeeping so the map cannot leak across a
     // long-running download.

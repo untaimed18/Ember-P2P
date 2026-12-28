@@ -66,6 +66,11 @@ pub struct OwnFeed {
     /// storers may hold the head; at most one per feed.
     #[serde(skip)]
     pub pending: Option<OwnPublish>,
+    /// The lists of pending heads replaced or forgotten since the last publish
+    /// recorded, eD2K, the newest last. A node may hold one of those heads, and
+    /// found there it is this device's own.
+    #[serde(skip)]
+    pub replaced_lists: Vec<String>,
     /// Listed in the public feed index, for anyone to find in Discover, as
     /// well as by its link.
     pub listed: bool,
@@ -74,6 +79,32 @@ pub struct OwnFeed {
     /// listing has lapsed, and never for a feed no listing named.
     #[serde(skip)]
     pub listing_sent_at: i64,
+    /// A head of it newer than any this device published was found on the
+    /// network. This device sends nothing of the feed until the user publishes
+    /// it again, over that one: see [`Self::newer_waiting`].
+    #[serde(skip)]
+    pub newer: Option<NewerHead>,
+}
+
+impl OwnFeed {
+    /// The newer head the user has yet to answer. One a publish has gone over,
+    /// that publish still pending, no longer holds the feed back.
+    pub fn newer_waiting(&self) -> Option<NewerHead> {
+        let pending = self.pending.as_ref().map_or(0, |pending| pending.sequence);
+        self.newer.filter(|newer| newer.sequence >= pending)
+    }
+}
+
+/// How many of a feed's replaced lists are kept (see [`OwnFeed::replaced_lists`]).
+const REPLACED_LISTS_KEPT: usize = 8;
+
+/// A head of a feed of ours another device of this identity published, or this
+/// one did after the backup its database was restored from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct NewerHead {
+    pub sequence: i64,
+    /// It is a tombstone: the feed was deleted there.
+    pub deleted: bool,
 }
 
 /// A listing or withdrawal of a feed of ours to sign and send now.
@@ -432,6 +463,11 @@ impl Database {
             // What the files a head's list names come to; 0 before this column.
             ("feeds_own", "total_size", "INTEGER NOT NULL DEFAULT 0"),
             ("feeds_own", "pending_total_size", "INTEGER NOT NULL DEFAULT 0"),
+            // A newer head found on the network (see `NewerHead`); 0 for none.
+            ("feeds_own", "newer_sequence", "INTEGER NOT NULL DEFAULT 0"),
+            ("feeds_own", "newer_deleted", "INTEGER NOT NULL DEFAULT 0"),
+            // See `OwnFeed::replaced_lists`; joined by commas.
+            ("feeds_own", "replaced_lists", "TEXT NOT NULL DEFAULT ''"),
             // The folder in `Feeds` its files finish in; empty until the first.
             ("feeds_followed", "folder", "TEXT NOT NULL DEFAULT ''"),
             // When auto-download was last turned on; 0 if not since this column.
@@ -483,7 +519,7 @@ impl Database {
                     created_at, published_at, published_title, published_description, changed,
                     pending_sequence, pending_ed2k, pending_blake3, pending_size, pending_item_count,
                     pending_title, pending_description, listed, listing_sent_at, refreshed_at,
-                    total_size, pending_total_size
+                    total_size, pending_total_size, newer_sequence, newer_deleted, replaced_lists
              FROM feeds_own ORDER BY created_at",
         )?;
         let rows = stmt
@@ -519,9 +555,19 @@ impl Database {
                     published_description: row.get(11)?,
                     changed: row.get::<_, i64>(12)? != 0,
                     pending,
+                    replaced_lists: row
+                        .get::<_, String>(27)?
+                        .split(',')
+                        .filter(|list| !list.is_empty())
+                        .map(str::to_string)
+                        .collect(),
                     listed: row.get::<_, i64>(20)? != 0,
                     listing_sent_at: row.get(21)?,
                     refreshed_at: row.get(22)?,
+                    newer: match row.get::<_, i64>(25)? {
+                        0 => None,
+                        sequence => Some(NewerHead { sequence, deleted: row.get::<_, i64>(26)? != 0 }),
+                    },
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -659,7 +705,9 @@ impl Database {
                     changed = (title != ?8 OR description != ?9 OR ?10), total_size = ?11,
                     pending_sequence = 0, pending_ed2k = '', pending_blake3 = '', pending_size = 0,
                     pending_item_count = 0, pending_title = '', pending_description = '',
-                    pending_total_size = 0
+                    pending_total_size = 0,
+                    newer_sequence = CASE WHEN newer_sequence > ?2 THEN newer_sequence ELSE 0 END,
+                    replaced_lists = ''
              WHERE salt = ?1 AND sequence < ?2",
             params![
                 salt,
@@ -692,11 +740,20 @@ impl Database {
     }
 
     /// Keep `pending` as `salt`'s pending head, in place of any before it,
-    /// or with `None` forget the one kept. `false`, changing nothing, when
+    /// or with `None` forget the one kept. The list of the one before is noted
+    /// (see [`OwnFeed::replaced_lists`]). `false`, changing nothing, when
     /// `pending` is no newer than the head published.
     pub fn feed_own_set_pending(&self, salt: &str, pending: Option<&OwnPublish>) -> anyhow::Result<bool> {
         let conn = self.conn.lock();
         self.ensure_feeds_locked(&conn)?;
+        let conn = conn.unchecked_transaction()?;
+        let before: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT pending_sequence, pending_ed2k, replaced_lists FROM feeds_own WHERE salt = ?1",
+                params![salt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
         let changed = match pending {
             Some(pending) => conn.execute(
                 "UPDATE feeds_own SET pending_sequence = ?2, pending_ed2k = ?3, pending_blake3 = ?4,
@@ -722,6 +779,16 @@ impl Database {
                 params![salt],
             )?,
         };
+        let replaced = before.filter(|(sequence, list, _)| {
+            changed > 0 && *sequence > 0 && !list.is_empty() && pending.is_none_or(|pending| pending.list_ed2k != *list)
+        });
+        if let Some((_, list, held)) = replaced {
+            let mut lists: Vec<&str> = held.split(',').filter(|held| !held.is_empty() && *held != list).collect();
+            lists.push(&list);
+            let kept = lists[lists.len().saturating_sub(REPLACED_LISTS_KEPT)..].join(",");
+            conn.execute("UPDATE feeds_own SET replaced_lists = ?2 WHERE salt = ?1", params![salt, kept])?;
+        }
+        conn.commit()?;
         Ok(changed > 0)
     }
 
@@ -734,6 +801,34 @@ impl Database {
             "UPDATE feeds_own SET refreshed_at = ?3 WHERE salt = ?1 AND sequence = ?2",
             params![salt, sequence, now],
         )?;
+        Ok(())
+    }
+
+    /// Record `newer`, a head of `salt` found on the network past the one
+    /// this device published. Whether that is news.
+    pub fn feed_own_note_newer(&self, salt: &str, newer: NewerHead) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        Ok(conn.execute(
+            "UPDATE feeds_own SET newer_sequence = ?2, newer_deleted = ?3
+             WHERE salt = ?1 AND sequence < ?2 AND newer_sequence < ?2",
+            params![salt, newer.sequence, newer.deleted],
+        )? > 0)
+    }
+
+    /// Take `ed2ks` out of `salt`'s items, the rest staying in their order.
+    pub fn feed_own_remove_items(&self, salt: &str, ed2ks: &[String]) -> anyhow::Result<()> {
+        if ed2ks.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        for ed2k in ed2ks {
+            tx.execute("DELETE FROM feeds_own_items WHERE salt = ?1 AND ed2k = ?2", params![salt, ed2k])?;
+        }
+        tx.execute("UPDATE feeds_own SET changed = 1 WHERE salt = ?1", params![salt])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2114,6 +2209,51 @@ mod tests {
         drop_db(db, path);
     }
 
+    /// A newer head found on the network is kept until this device publishes
+    /// past it, and an older one found later does not replace it.
+    #[test]
+    fn a_newer_head_stands_until_it_is_published_over() {
+        let (db, path) = db("newer");
+        db.feed_own_create("s", "One", "", false, 1, 8).unwrap();
+        assert!(db.feed_own_published("s", &publish(20, "One"), Some(&[]), 5).unwrap());
+        let newer = |sequence, deleted| NewerHead { sequence, deleted };
+        let held = || db.feed_own("s").unwrap().unwrap().newer;
+        assert_eq!(held(), None);
+        assert!(!db.feed_own_note_newer("s", newer(20, false)).unwrap(), "its own head");
+        assert!(db.feed_own_note_newer("s", newer(40, false)).unwrap());
+        assert!(!db.feed_own_note_newer("s", newer(40, false)).unwrap(), "known already");
+        assert!(!db.feed_own_note_newer("s", newer(35, true)).unwrap(), "older than the one known");
+        assert_eq!(held(), Some(newer(40, false)));
+        assert!(db.feed_own_note_newer("s", newer(50, true)).unwrap());
+        assert_eq!(held(), Some(newer(50, true)), "deleted since");
+
+        assert!(db.feed_own_published("s", &publish(45, "One"), Some(&[]), 6).unwrap());
+        assert_eq!(held(), Some(newer(50, true)), "a publish short of it");
+        assert!(db.feed_own_published("s", &publish(60, "One"), Some(&[]), 7).unwrap());
+        assert_eq!(held(), None);
+        drop_db(db, path);
+    }
+
+    /// Files a publish leaves out go once it is out, and an edit saved while it
+    /// was on its way stays, still to be published.
+    #[test]
+    fn items_left_out_of_a_publish_go_and_an_edit_meanwhile_stays() {
+        let (db, path) = db("leftout");
+        db.feed_own_create("s", "One", "", false, 1, 8).unwrap();
+        db.feed_own_set_items("s", &[item("a", "A"), item("gone", "G"), item("b", "B")]).unwrap();
+        let sent = vec![item("a", "A"), item("b", "B")];
+        db.feed_own_remove_items("s", &["gone".to_string()]).unwrap();
+        assert_eq!(db.feed_own_items("s").unwrap(), sent);
+        assert!(db.feed_own_published("s", &publish(20, "One"), Some(&sent), 5).unwrap());
+        assert!(!db.feed_own("s").unwrap().unwrap().changed);
+
+        db.feed_own_set_items("s", &[item("a", "A"), item("gone", "G"), item("c", "C")]).unwrap();
+        db.feed_own_remove_items("s", &["gone".to_string()]).unwrap();
+        assert_eq!(db.feed_own_items("s").unwrap(), vec![item("a", "A"), item("c", "C")]);
+        assert!(db.feed_own("s").unwrap().unwrap().changed);
+        drop_db(db, path);
+    }
+
     #[test]
     fn items_saved_while_a_head_was_out_stay_unpublished() {
         let (db, path) = db("midpublish");
@@ -2143,10 +2283,17 @@ mod tests {
         let replaced = publish(27, "One");
         db.feed_own_set_pending("s", Some(&replaced)).unwrap();
         assert_eq!(db.feed_own("s").unwrap().unwrap().pending, Some(replaced.clone()), "one per feed");
+        assert_eq!(db.feed_own("s").unwrap().unwrap().replaced_lists, ["f"], "but the one before is still ours");
+        for n in 0..20 {
+            db.feed_own_set_pending("s", Some(&OwnPublish { list_ed2k: format!("l{n}"), ..publish(27, "One") })).unwrap();
+        }
+        let lists = db.feed_own("s").unwrap().unwrap().replaced_lists;
+        assert_eq!((lists.len(), lists.last().map(String::as_str)), (REPLACED_LISTS_KEPT, Some("l18")));
 
         assert!(db.feed_own_published("s", &replaced, Some(&[]), 6).unwrap());
         let feed = db.feed_own("s").unwrap().unwrap();
         assert_eq!((feed.sequence, feed.pending), (27, None));
+        assert!(feed.replaced_lists.is_empty(), "older than the head recorded");
 
         db.feed_own_set_pending("s", Some(&publish(30, "One"))).unwrap();
         assert!(db.feed_own_set_pending("s", None).unwrap());

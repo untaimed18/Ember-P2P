@@ -122,17 +122,29 @@ pub(super) struct EmberSourceAddress {
 }
 
 /// Returned by the network task when an iterative `FIND_VALUE` lookup has
-/// started. The Tauri command awaits `records_rx` with a timeout; the
+/// started. The Tauri command awaits `answer_rx` with a timeout; the
 /// waiter resolves with the verified records collected by the search.
 #[derive(Debug)]
 pub struct EmberValueLookupPending {
     pub search_id: u32,
-    pub records_rx: oneshot::Receiver<Vec<Vec<u8>>>,
-    /// Nodes that answered the walk, set before `records_rx` resolves. A walk
-    /// nobody answered — offline, or a routing table of contacts that have
-    /// gone — finishes empty-handed whether or not the record exists, so a
-    /// caller reading "nothing found" as "nothing there" checks this first.
-    pub responded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub answer_rx: oneshot::Receiver<EmberValueAnswer>,
+}
+
+/// What a value lookup came to.
+#[derive(Debug, Default)]
+pub struct EmberValueAnswer {
+    /// The verified record blobs it gathered.
+    pub records: Vec<Vec<u8>>,
+    /// Nodes that answered. A walk nobody answered — offline, or a routing
+    /// table of contacts that have gone — finishes empty-handed whether or not
+    /// the record exists, so a caller reading "nothing found" as "nothing
+    /// there" checks this first.
+    pub responded: usize,
+    /// It ran to its end. One cancelled by a caller out of time hands over what
+    /// it had gathered, which says nothing about what it had not.
+    pub finished: bool,
+    /// It read all its key holds (see `IterativeSearch::read_whole`).
+    pub whole: bool,
 }
 
 pub(super) struct PendingDownload {
@@ -1520,14 +1532,11 @@ pub(super) struct NetworkState {
     /// with an empty set if it times out).
     pub(super) ember_dht_pending_lookups: HashMap<u32, oneshot::Sender<Vec<EmberDhtContactInfo>>>,
     /// Value-lookup (`FIND_VALUE`) waiters keyed by `search_id`. Resolved
-    /// with the verified record blobs the search gathered once it
-    /// converges (or empty if it times out). Kept separate from
+    /// with the verified record blobs the search gathered once it converges, or
+    /// is cancelled (see [`EmberValueAnswer::finished`]). Kept separate from
     /// `ember_dht_pending_lookups` because a value lookup yields records,
     /// not contacts.
-    pub(super) ember_dht_pending_value_lookups: HashMap<u32, oneshot::Sender<Vec<Vec<u8>>>>,
-    /// Where each of those waiters reads how many nodes answered its walk.
-    pub(super) ember_dht_value_lookup_responded:
-        HashMap<u32, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    pub(super) ember_dht_pending_value_lookups: HashMap<u32, oneshot::Sender<EmberValueAnswer>>,
     /// Active keyword/source publishes (slice 5). `PublishManager` tracks
     /// the targeted nodes and their acks; the network task drives it by
     /// sending `STORE_RECORD` frames and feeding `STORE_ACK`s back in.

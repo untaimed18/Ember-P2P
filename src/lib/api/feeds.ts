@@ -43,6 +43,28 @@ export interface OwnFeed {
   /** How followers can fetch it now: through source records (`direct`),
    *  only through Ember's server (`server`), or not at all (`none`). */
   reach: 'unknown' | 'direct' | 'server' | 'none';
+  /** A newer version of it is on the network, from another device or from
+   *  after a restored backup. Ember sends nothing of this one until it is
+   *  published over that. */
+  newer: NewerVersion | null;
+}
+
+export interface NewerVersion {
+  sequence: number;
+  /** The feed was deleted there. */
+  deleted: boolean;
+}
+
+/** What publishing a feed now would take out or replace, to ask about first. */
+export interface PublishCheck {
+  /** Files no longer shared with everyone. */
+  unshared: { ed2k: string; name: string }[];
+  /** Files the Library doesn't have now: gone, or waiting on their folder,
+   *  their drive or the hashing. */
+  missing: { ed2k: string; name: string }[];
+  newer: NewerVersion | null;
+  /** The network did not answer in time whether there is a newer version. */
+  unverified: boolean;
 }
 
 /** A feed this identity follows. */
@@ -235,11 +257,12 @@ export const setFeedDetails = (
 export const setFeedListed = (salt: string, listed: boolean): Promise<OwnFeed> =>
   invoke('set_feed_listed', { salt, listed });
 /** `items`: the files saved, in order, as saved. `dropped`: the names of
- *  files left out because they are no longer shared with everyone. */
+ *  files left out because they are no longer shared with everyone. `missing`:
+ *  the names of files kept although the Library doesn't have them now. */
 export const setFeedItems = (
   salt: string,
   items: { ed2k: string; note: string }[],
-): Promise<{ items: FeedItem[]; dropped: string[] }> => invoke('set_feed_items', { salt, items });
+): Promise<{ items: FeedItem[]; dropped: string[]; missing: string[] }> => invoke('set_feed_items', { salt, items });
 /** Add Library files to the end of a feed, saved as an edit to publish.
  *  `already`: files it lists. `dropped`: names of files not shared with
  *  everyone, or without an Ember digest yet. */
@@ -247,7 +270,18 @@ export const addFeedItems = (
   salt: string,
   ed2ks: string[],
 ): Promise<{ added: number; already: number; dropped: string[] }> => invoke('add_feed_items', { salt, ed2ks });
-export const publishFeed = (salt: string): Promise<OwnFeed> => invoke('publish_feed', { salt });
+/** What {@link publishFeed} would need the user's word for. Looks the feed up
+ *  on the network, unless that was done lately, so it can take a while. */
+export const checkFeedPublish = (salt: string): Promise<PublishCheck> => invoke('check_feed_publish', { salt });
+/** Publish a feed as saved. Refused if it would leave out a file not in
+ *  `leaveOut` (eD2K hashes), or replace a version newer than `replaceNewer`,
+ *  a sequence: ask first, by {@link checkFeedPublish}. */
+export const publishFeed = (
+  salt: string,
+  leaveOut: string[] = [],
+  replaceNewer: number | null = null,
+): Promise<OwnFeed> =>
+  invoke('publish_feed', { salt, leaveOut, replaceNewer });
 export const deleteFeed = (salt: string): Promise<void> => invoke('delete_feed', { salt });
 
 /** Each friend whose key this device holds, by friend hash: their key, which
@@ -313,8 +347,11 @@ export const saveFeedItem = async (publisher: string, salt: string, ed2k: string
 
 /** Walk the public feed index. Shards arrive on {@link FEEDS_FOUND_EVENT}
  *  tagged `walk` as they land; the result is the whole set, with how many
- *  feeds only a newer Ember shows. */
-export const discoverFeeds = (walk: string): Promise<{ feeds: DiscoveredFeed[]; later: number }> =>
+ *  feeds only a newer Ember shows, and whether part of the index was not
+ *  read. */
+export const discoverFeeds = (
+  walk: string,
+): Promise<{ feeds: DiscoveredFeed[]; later: number; incomplete: boolean }> =>
   invoke('discover_feeds', { walk });
 /** What the last walk found, without the network. */
 export const cachedDiscoveredFeeds = (): Promise<DiscoveredFeed[]> => invoke('cached_discovered_feeds');

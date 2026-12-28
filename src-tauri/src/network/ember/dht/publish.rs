@@ -1977,6 +1977,20 @@ impl SignedRecord {
         crate::network::ember::feed::head_sequence(data.get(off + 3..off + 3 + extra_len)?)
     }
 
+    /// Whether `data`, a record body, is a feed listing that withdraws its
+    /// feed: its flags, which every version writes first. Parses nothing else.
+    pub(super) fn feed_listing_withdrawn_in(data: &[u8]) -> bool {
+        use crate::network::ember::feed::FEED_LISTING_WITHDRAWN;
+        let flags = || {
+            let name_len = usize::from(u16::from_le_bytes(data.get(113..115)?.try_into().ok()?));
+            let off = 115 + name_len;
+            let extra_len = usize::from(u16::from_le_bytes(data.get(off + 1..off + 3)?.try_into().ok()?));
+            data.get(off + 3..off + 3 + extra_len)?.first().copied()
+        };
+        data.first() == Some(&RECORD_TYPE_FEED_LISTING)
+            && flags().is_some_and(|flags| flags & FEED_LISTING_WITHDRAWN != 0)
+    }
+
     /// The title (the record's name) and the trailer's extra bytes of a record
     /// framed with the channel trailer.
     fn name_and_trailer_extra(&self) -> Option<(String, &[u8])> {

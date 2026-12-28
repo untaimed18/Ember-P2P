@@ -235,6 +235,7 @@ ember_macros::command_table! {
     commands::feeds::set_feed_items,
     commands::feeds::add_feed_items,
     commands::feeds::publish_feed,
+    commands::feeds::check_feed_publish,
     commands::feeds::delete_feed,
     commands::feeds::list_followed_feeds,
     commands::feeds::follow_feed,

@@ -3373,18 +3373,18 @@ pub async fn ember_dht_find_value(
 
     match tokio::time::timeout(
         std::time::Duration::from_millis(timeout),
-        scheduled.records_rx,
+        scheduled.answer_rx,
     )
     .await
     {
-        Ok(Ok(blobs)) => {
+        Ok(Ok(answer)) => {
             // Re-verify each blob's publisher signature and dedupe by
             // (publisher, file_hash) so the same record relayed by
             // several nodes shows once.
             let mut seen: std::collections::HashSet<([u8; 32], [u8; 16])> =
                 std::collections::HashSet::new();
             let mut records = Vec::new();
-            for blob in &blobs {
+            for blob in &answer.records {
                 if let Some(rec) = SignedRecord::from_value_blob(blob) {
                     if seen.insert((rec.publisher_key, rec.file_hash)) {
                         records.push(EmberDhtRecordInfo {

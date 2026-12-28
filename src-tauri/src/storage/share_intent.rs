@@ -211,6 +211,27 @@ impl DeniedHashes {
         self.everything
     }
 
+    /// Whether this file was unshared itself, rather than held back with every
+    /// other while sharing fails closed.
+    pub fn names(&self, hash: &[u8; 16]) -> bool {
+        self.denied.contains(hash)
+    }
+
+    /// Whether a file not named here may be shared: not while nothing may, nor
+    /// while only the files known to be shared may.
+    pub fn is_by_file(&self) -> bool {
+        !self.everything && self.allowed_only.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failing_closed(denied: &[[u8; 16]], allowed: &[[u8; 16]]) -> Arc<Self> {
+        Arc::new(Self {
+            everything: false,
+            denied: denied.iter().copied().collect(),
+            allowed_only: Some(allowed.iter().copied().collect()),
+        })
+    }
+
     pub(crate) fn everything() -> Arc<Self> {
         Arc::new(Self { everything: true, ..Default::default() })
     }
