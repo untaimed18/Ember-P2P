@@ -1675,7 +1675,7 @@ button.icon-close:active:not(:disabled) {
  * reads as light-from-above and is what separates a flat dark UI from a
  * three-dimensional one.
  */
-[data-theme="dark"] :is(.confirm-overlay, .about-overlay, .share-overlay, .dnd-overlay) {
+[data-theme="dark"] :is(.confirm-overlay, .about-overlay, .share-overlay, .support-overlay, .dnd-overlay) {
   background: var(--overlay-bg);
 }
 /* Every modal backdrop in the app, so a new dialog frosts by joining this
@@ -1684,6 +1684,7 @@ button.icon-close:active:not(:disabled) {
   .confirm-overlay,
   .about-overlay,
   .share-overlay,
+  .support-overlay,
   .dnd-overlay,
   .modal-overlay,
   .close-overlay,

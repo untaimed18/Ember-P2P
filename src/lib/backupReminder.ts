@@ -65,6 +65,17 @@ export function noteBackupReminderShown(storage: StorageLike, now: number): void
   writeTime(storage, QUIET_UNTIL_KEY, now + QUIET_AFTER_REMINDER_MS);
 }
 
+/** When the last reminder was shown (milliseconds), if one was. */
+export function backupReminderShownAt(storage: StorageLike): number | null {
+  const quietUntil = readTime(storage, QUIET_UNTIL_KEY);
+  return quietUntil === null ? null : quietUntil - QUIET_AFTER_REMINDER_MS;
+}
+
+/** When this install was first seen running (milliseconds), if it was. */
+export function firstSeenAt(storage: StorageLike): number | null {
+  return readTime(storage, FIRST_SEEN_KEY);
+}
+
 /** A backup was written, which restarts the three-month clock. */
 export function noteBackupMade(storage: StorageLike, now: number): void {
   writeTime(storage, LAST_BACKUP_KEY, now);

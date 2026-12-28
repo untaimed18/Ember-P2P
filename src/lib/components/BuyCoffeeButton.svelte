@@ -6,7 +6,15 @@
   import { openSupportPage } from '$lib/api/settings';
   import { translateError } from '$lib/i18n';
 
-  let { size = 'md' }: { size?: 'md' | 'sm' } = $props();
+  interface Props {
+    size?: 'md' | 'sm';
+    /** As wide as what it is in. */
+    wide?: boolean;
+    /** The page was opened. */
+    onopened?: () => void;
+  }
+
+  let { size = 'md', wide = false, onopened }: Props = $props();
 
   let error = $state('');
   let opening = $state(false);
@@ -17,6 +25,7 @@
     opening = true;
     try {
       await openSupportPage();
+      onopened?.();
     } catch (e) {
       error = translateError(e);
     } finally {
@@ -25,7 +34,7 @@
   }
 </script>
 
-<span class="coffee">
+<span class="coffee" class:wide>
   <button
     type="button"
     class="coffee-btn"
@@ -53,6 +62,21 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 6px;
+  }
+
+  .coffee.wide {
+    display: flex;
+    align-items: stretch;
+  }
+
+  .coffee.wide .coffee-btn {
+    justify-content: center;
+    padding-block: 11px;
+    font-size: var(--font-size-base);
+  }
+
+  .coffee.wide .coffee-error {
+    text-align: center;
   }
 
   /* Buy Me a Coffee's yellow and ink, kept in both themes: it is their mark,

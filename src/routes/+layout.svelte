@@ -19,7 +19,7 @@
   import { startIpFilterWatch } from '$lib/ipFilterWatch';
   import { startNetworkBindWatch } from '$lib/networkBindWatch';
   import { notify, trackTabFocus } from '$lib/notifications';
-  import { formatBytes, formatNumber } from '$lib/utils';
+  import { formatBytes, formatNumber, isAppFocused } from '$lib/utils';
 
   import { initNetworkStore, cleanupNetworkStore, startStatsPoll } from '$lib/stores/network';
   import { initTransferStore, cleanupTransferStore, startTransferPoll } from '$lib/stores/transfers';
@@ -70,6 +70,8 @@
   const libraryToasts = toastsFor('library');
   import { get } from 'svelte/store';
   import { backupReminderDue, noteBackupReminderShown } from '$lib/backupReminder';
+  import { noteSupportPromptShown, supportPromptDue } from '$lib/supportPrompt';
+  import SupportDialog from '$lib/components/SupportDialog.svelte';
   import { afterNavigate, goto } from '$app/navigation';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import { confirmDroppedFolders, dismissDroppedFolders } from '$lib/api/sharing';
@@ -223,6 +225,29 @@
       () => {},
       20_000,
     );
+  }
+
+  /** After the backup reminder has had its turn. */
+  const SUPPORT_PROMPT_DELAY_MS = 5 * 60 * 1000;
+  const SUPPORT_PROMPT_CHECK_MS = 60 * 1000;
+  let showSupport = $state(false);
+
+  /** See `$lib/supportPrompt` for when this is due. Looked at every minute, as
+   *  it waits for a moment it does not interrupt: in front of the user, with no
+   *  other dialog open and nothing being typed. */
+  function showSupportPromptIfDue() {
+    if (showSupport || showWizard || !isAppFocused()) return;
+    if (document.querySelector('[aria-modal="true"]')) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && (active.isContentEditable || active.matches('input, textarea, select'))) return;
+    try {
+      if (!supportPromptDue(localStorage, Date.now())) return;
+      noteSupportPromptShown(localStorage, Date.now());
+    } catch {
+      // Without storage there is no way to keep it from repeating every launch.
+      return;
+    }
+    showSupport = true;
   }
 
   /** After the startup notices, and before the backup reminder. */
@@ -417,6 +442,8 @@
     let hideTimer: number | undefined;
     let handoffCheckTimer: number | undefined;
     let backupReminderTimer: number | undefined;
+    let supportPromptTimer: number | undefined;
+    let supportPromptCheck: number | undefined;
     let unlistenUpdateCheck: UnlistenFn | null = null;
     let unlistenUpdateResume: UnlistenFn | null = null;
     let unlistenSettingsChanged: UnlistenFn | null = null;
@@ -890,6 +917,10 @@
               // A couple of minutes in, once startup notices have had their
               // turn: a reminder competing with them is one more thing to close.
               backupReminderTimer = window.setTimeout(showBackupReminderIfDue, BACKUP_REMINDER_DELAY_MS);
+              supportPromptTimer = window.setTimeout(() => {
+                showSupportPromptIfDue();
+                supportPromptCheck = window.setInterval(showSupportPromptIfDue, SUPPORT_PROMPT_CHECK_MS);
+              }, SUPPORT_PROMPT_DELAY_MS);
               if (!isServer && !chatWindow) {
                 silentUpdateOfferTimer = window.setTimeout(() => {
                   silentUpdateOfferTimer = offerSilentUpdates();
@@ -966,6 +997,8 @@
       if (hideTimer !== undefined) window.clearTimeout(hideTimer);
       if (handoffCheckTimer !== undefined) window.clearTimeout(handoffCheckTimer);
       if (backupReminderTimer !== undefined) window.clearTimeout(backupReminderTimer);
+      if (supportPromptTimer !== undefined) window.clearTimeout(supportPromptTimer);
+      if (supportPromptCheck !== undefined) window.clearInterval(supportPromptCheck);
       if (silentUpdateOfferTimer !== undefined) window.clearTimeout(silentUpdateOfferTimer);
       if (silentUpdateOfferOnVisible) {
         document.removeEventListener('visibilitychange', silentUpdateOfferOnVisible);
@@ -1112,6 +1145,8 @@
      whole shell, can't reach it. `.app-shell` sets no transform or filter, so
      it is not a containing block for the toast's `position: fixed`. -->
 <Toast />
+
+<SupportDialog bind:open={showSupport} />
 
 {#if isServer}
   <ServerConfirm />

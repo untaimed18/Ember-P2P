@@ -6,6 +6,7 @@ import { withTimeout } from '$lib/utils';
 import { isServer } from '$lib/runtime';
 import { openInNewTab } from '$lib/runtime/web/links';
 import { pickAndUpload } from '$lib/runtime/web/files';
+import { noteSupportPageOpened } from '$lib/supportPrompt';
 
 export type SettingsUpdateOutcome = 'applied' | 'restart_required' | 'deferred';
 export type LiveApplyOutcome = 'applied' | 'deferred' | 'failed';
@@ -274,8 +275,13 @@ export async function openReleaseNotes(version: string): Promise<void> {
 
 /** Open the project's Buy Me a Coffee page. The address is fixed in the backend. */
 export async function openSupportPage(): Promise<void> {
-  if (isServer) return openInNewTab(invoke('support_page_address'));
-  return invoke('open_support_page');
+  if (isServer) await openInNewTab(invoke('support_page_address'));
+  else await invoke('open_support_page');
+  try {
+    noteSupportPageOpened(localStorage, Date.now());
+  } catch {
+    // Without storage nothing asks for support to begin with.
+  }
 }
 
 export async function getEmberWebsiteUrl(): Promise<string> {
