@@ -2452,6 +2452,35 @@ mod lookup_filter_tests {
         assert_eq!(offer.initiator_id, hashed_id(&alice_hash));
         assert_eq!(offer.channel_id, None);
         assert_eq!(offer.feed_salt, None);
+        assert!(!offer.introduction);
+
+        // Someone with bob's code but not on his list names the capability only
+        // that code gives, and is told from one who made theirs up.
+        let secret = [0x5C; crate::network::ember::crypto::INTRO_SECRET_LEN];
+        crate::network::friend_intro::set_own_intro_secret(secret);
+        let introduced = |secret: &[u8; crate::network::ember::crypto::INTRO_SECRET_LEN]| {
+            let capability =
+                crate::network::ember::crypto::derive_sealed_intro_presence_capability(&bob_pub, secret, epoch).0;
+            let envelope = encrypt_relay_mailbox_envelope(
+                &alice_hash,
+                &alice_pub,
+                &bob_hash,
+                &bob_pub,
+                &capability,
+                epoch,
+                &ticket_id,
+                &alice.to_bytes(),
+                "friend-request",
+                None,
+            )
+            .unwrap();
+            decrypt_relay_mailbox_envelope(&bob_hash, &bob.to_bytes(), &capability, &ticket_id, &envelope)
+        };
+        let request = introduced(&secret).unwrap();
+        assert!(request.introduction);
+        assert_eq!(request.initiator_id, hashed_id(&alice_hash));
+        assert!(introduced(&[0x5D; crate::network::ember::crypto::INTRO_SECRET_LEN]).is_err(), "an old code");
+
         let mut tampered = envelope;
         *tampered.last_mut().unwrap() ^= 1;
         assert!(decrypt_relay_mailbox_envelope(
@@ -2519,6 +2548,8 @@ pub struct PendingFriendRelayTicket {
     /// Set when it is a follower asking for the list of our feed with this
     /// salt, under that feed's presence capability.
     pub feed_salt: Option<[u8; 16]>,
+    /// From someone who holds our current Friend Code, to hand us a request.
+    pub introduction: bool,
 }
 
 /// Who a relay mailbox offer is from, and what for.
@@ -2527,6 +2558,7 @@ struct MailboxOffer {
     initiator_id: String,
     channel_id: Option<[u8; 16]>,
     feed_salt: Option<[u8; 16]>,
+    introduction: bool,
 }
 
 /// One bounded page of authenticated self-mailbox offers.
@@ -2655,6 +2687,20 @@ fn decrypt_relay_mailbox_envelope(
             );
             None
         }
+        "friend-request" => {
+            let ours = crate::network::friend_intro::own_intro_secret().map(|secret| {
+                crate::network::ember::crypto::derive_sealed_intro_presence_capability(
+                    &responder_pubkey,
+                    &secret,
+                    epoch,
+                )
+                .0
+            });
+            if ours != Some(*capability) {
+                return Err("relay mailbox capability mismatch".to_string());
+            }
+            None
+        }
         "friend" => {
             let expected = crate::network::ember::crypto::derive_pairwise_presence_capability(
                 responder_secret_key,
@@ -2687,7 +2733,12 @@ fn decrypt_relay_mailbox_envelope(
         }
         _ => return Err("relay mailbox signed context mismatch".to_string()),
     };
-    Ok(MailboxOffer { initiator_id: initiator_id.to_owned(), channel_id, feed_salt })
+    Ok(MailboxOffer {
+        initiator_id: initiator_id.to_owned(),
+        channel_id,
+        feed_salt,
+        introduction: purpose == "friend-request",
+    })
 }
 
 fn sign_relay_ticket_message(secret: &[u8; 32], message: &[u8]) -> Signature {
@@ -2732,6 +2783,28 @@ pub async fn offer_friend_relay_ticket(
     .await
 }
 
+/// Offer a relay to someone whose Friend Code we hold and who has not added us
+/// back, to hand them our friend request, under the capability only that code's
+/// `intro_secret` gives. A build that does not know the purpose ignores it.
+pub async fn offer_introduction_relay_ticket(
+    base_url: &str,
+    initiator_ember_hash: &[u8; 16],
+    responder_ember_hash: &[u8; 16],
+    initiator_pubkey: &[u8; 32],
+    secret_key: &[u8; 32],
+    intro_secret: &[u8; crate::network::ember::crypto::INTRO_SECRET_LEN],
+) -> Result<FriendRelayTicketOffer, String> {
+    offer_relay_ticket(
+        base_url,
+        initiator_ember_hash,
+        responder_ember_hash,
+        initiator_pubkey,
+        secret_key,
+        OfferPurpose::Introduction(intro_secret),
+    )
+    .await
+}
+
 /// Offer a relay to the publisher of the feed `salt`, for its list, under the
 /// feed's presence capability (see
 /// [`crate::network::ember::crypto::derive_feed_presence_capability`]). The
@@ -2761,6 +2834,7 @@ enum OfferPurpose<'a> {
     Friend,
     Channel(&'a [u8; 16]),
     FeedList(&'a [u8; 16]),
+    Introduction(&'a [u8; crate::network::ember::crypto::INTRO_SECRET_LEN]),
 }
 
 /// Offer a rendezvous WebSocket relay bound to a channel presence capability.
@@ -2805,6 +2879,7 @@ async fn offer_relay_ticket(
         OfferPurpose::Friend => "relay ticket offer",
         OfferPurpose::Channel(_) => "channel relay ticket offer",
         OfferPurpose::FeedList(_) => "feed relay ticket offer",
+        OfferPurpose::Introduction(_) => "friend request relay ticket offer",
     };
     let initiator_id = hashed_id(initiator_ember_hash);
     let responder_id = hashed_id(responder_ember_hash);
@@ -2842,11 +2917,15 @@ async fn offer_relay_ticket(
             OfferPurpose::FeedList(salt) => {
                 crate::network::ember::crypto::derive_feed_presence_capability(&responder_pubkey, salt, epoch).0
             }
+            OfferPurpose::Introduction(secret) => {
+                crate::network::ember::crypto::derive_sealed_intro_presence_capability(&responder_pubkey, secret, epoch).0
+            }
         };
         let (purpose_name, channel_id) = match purpose {
             OfferPurpose::Friend => ("friend", None),
             OfferPurpose::Channel(channel_id) => ("channel", Some(channel_id)),
             OfferPurpose::FeedList(_) => ("feed-list", None),
+            OfferPurpose::Introduction(_) => ("friend-request", None),
         };
         let mut ticket_raw = [0u8; 32];
         OsRng.fill_bytes(&mut ticket_raw);
@@ -3367,6 +3446,7 @@ async fn parse_friend_relay_mailbox_response(
                     initiator_id: offer.initiator_id,
                     channel_id: offer.channel_id,
                     feed_salt: offer.feed_salt,
+                    introduction: offer.introduction,
                 });
                 continue;
             }

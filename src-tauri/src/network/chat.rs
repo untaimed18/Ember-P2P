@@ -164,6 +164,9 @@ pub(super) async fn flush_due_chat(
 /// only marked delivered after its packet is accepted by the session channel —
 /// a mid-flush disconnect leaves the remainder queued for the next attempt.
 ///
+/// Nothing goes to a friend who has yet to accept: their Ember would drop it.
+/// It goes once they have.
+///
 /// Best-effort by design: a failure here simply leaves rows queued, so it
 /// never propagates into the session-establishment path that called it.
 /// Returns the ids it delivered.
@@ -203,7 +206,12 @@ pub(super) async fn flush_pending_chat(
                 Vec::new()
             }
         };
-        let pending = db_read.pending_chat_messages(&hash_for_read, MAX_FLUSH_PER_SESSION);
+        let accepted = matches!(db_read.friend_mutual(&hash_for_read), Ok(Some(true)));
+        let pending = if accepted {
+            db_read.pending_chat_messages(&hash_for_read, MAX_FLUSH_PER_SESSION)
+        } else {
+            Ok(Vec::new())
+        };
         // Each one's disappearing timer, to follow it out. A failed lookup
         // sends them without one rather than not at all.
         let ids: Vec<i64> = pending
@@ -265,6 +273,17 @@ pub(super) async fn flush_pending_chat(
             };
             if try_send_frames_together(&sender.tx, frames).is_err() {
                 break;
+            }
+            // Only a friend who tells a message by its id would not show one
+            // sent again twice.
+            if mailbox_ids.contains_key(&id)
+                || (sender.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2) && metas.contains_key(&id))
+            {
+                super::unconfirmed_chat::note(
+                    friend,
+                    sender.session_id(),
+                    super::unconfirmed_chat::Sent::Message(id),
+                );
             }
             sent.push(id);
         }
@@ -775,6 +794,66 @@ pub(super) const EMBER_CHAT_DEDUP_WINDOW_SECS: i64 = 5;
 /// they had to make it.
 pub(super) const CHAT_EDIT_ACCEPT_SECS: i64 = 8 * 24 * 60 * 60;
 
+/// Put back in the queue what a session with `friend` that is over, or was
+/// taken over from, was handed and they were not heard from after, as when it
+/// had died without our knowing. Whether there was any.
+pub(super) async fn requeue_unconfirmed(
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    friend: [u8; 16],
+    unconfirmed: Vec<super::unconfirmed_chat::Sent>,
+) -> bool {
+    use super::unconfirmed_chat::Sent;
+    if unconfirmed.is_empty() {
+        return false;
+    }
+    let hash_hex = hex::encode(friend);
+    let (db_write, hex_write) = (db.clone(), hash_hex.clone());
+    let kept = unconfirmed.clone();
+    let requeued = tokio::task::spawn_blocking(move || {
+        // Removed by them or by us meanwhile: nothing more goes to them.
+        if db_write.friend_mutual(&hex_write)? != Some(true) {
+            return Ok((Vec::new(), false));
+        }
+        let mut messages = Vec::new();
+        let mut signals = false;
+        for sent in unconfirmed {
+            match sent {
+                Sent::Message(id) => messages.push(id),
+                Sent::Signal { kind, message_id } => {
+                    db_write.owe_chat_signal(&hex_write, kind, message_id)?;
+                    signals = true;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>((db_write.requeue_chat_messages(&hex_write, &messages)?, signals))
+    })
+    .await;
+    let (messages, signals) = match requeued {
+        Ok(Ok(requeued)) => requeued,
+        Ok(Err(e)) => {
+            warn!("Could not queue again what a lost session to {hash_hex} took: {e}");
+            super::unconfirmed_chat::hold_over(friend, kept);
+            return false;
+        }
+        Err(e) => {
+            warn!("Queueing again what a lost session to {hash_hex} took failed: {e}");
+            super::unconfirmed_chat::hold_over(friend, kept);
+            return false;
+        }
+    };
+    if !messages.is_empty() {
+        info!("{} chat message(s) to {hash_hex} may not have arrived; queued again", messages.len());
+    }
+    for id in &messages {
+        let _ = app_handle.emit(
+            "ember:chat-delivery",
+            serde_json::json!({ "user_hash": hash_hex, "id": id, "delivery": "queued" }),
+        );
+    }
+    signals || !messages.is_empty()
+}
+
 /// Send `friend` the edits and reactions they are owed, oldest first, once
 /// their session is up and reads them. Each says what the row says now: the
 /// text as last edited, our reaction as it stands (0 when withdrawn). What
@@ -786,12 +865,12 @@ pub(super) async fn flush_chat_signals(
     friend: [u8; 16],
 ) {
     use crate::network::ember::crypto;
-    let Some((session_tx, peer_pubkey)) = ember_sessions
+    let Some((session_tx, peer_pubkey, session_id)) = ember_sessions
         .read()
         .await
         .get(&friend)
         .filter(|h| h.is_fresh() && h.is_secure_v2() && h.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2))
-        .map(|h| (h.tx.clone(), h.peer_ember_pubkey()))
+        .map(|h| (h.tx.clone(), h.peer_ember_pubkey(), h.session_id()))
     else {
         return;
     };
@@ -806,6 +885,10 @@ pub(super) async fn flush_chat_signals(
     // Each owed signal with the frame body it needs, read in one hop.
     type Owed = Vec<(u8, i64, i64, [u8; 16], Option<String>, u8)>;
     let Ok(Ok(owed)) = tokio::task::spawn_blocking(move || {
+        // Their Ember would drop one from us until they accept.
+        if db_read.friend_mutual(&hex_read)? != Some(true) {
+            return Ok(Vec::new());
+        }
         let signals = db_read.owed_chat_signals(&hex_read)?;
         let ids: Vec<i64> = signals.iter().map(|(_, id, _)| *id).collect();
         let metas = db_read.chat_row_meta(&hex_read, &ids)?;
@@ -849,6 +932,11 @@ pub(super) async fn flush_chat_signals(
             {
                 return;
             }
+            super::unconfirmed_chat::note(
+                friend,
+                session_id,
+                super::unconfirmed_chat::Sent::Signal { kind, message_id: id },
+            );
         }
         let db_settle = db.clone();
         let hex_settle = hash_hex.clone();

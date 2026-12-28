@@ -6242,7 +6242,12 @@ async fn handle_command_inner(
                         .filter(|h| h.is_fresh() && h.is_secure_v2())
                         .cloned()
                 };
-                if let Some(sender) = sender {
+                // Someone who has not accepted yet can already be connected,
+                // and their Ember drops chat from anyone not on its list. The
+                // message waits, and goes once they accept.
+                let awaiting_accept =
+                    sender.is_some() && !mutual_friend_hashes.read().await.contains(&friend_eh);
+                if let Some(sender) = sender.filter(|_| !awaiting_accept) {
                     // Every friend session's `EmberSessionHandle` carries
                     // the peer's verified Ed25519 pubkey (see its doc
                     // comment), so encryption is always possible for a
@@ -6338,8 +6343,20 @@ async fn handle_command_inner(
                                 let _ = tx.send(Err(format!("ChatAlreadyQueued:{pending_id}")));
                                 return;
                             };
+                            // Only a friend who tells a message by its id
+                            // would not show one sent again twice.
+                            let told_by_id = mailbox_id.is_some()
+                                || (row_meta.is_some()
+                                    && sender.has_feature(ed2k::messages::EMBER_FEATURE_CHAT_V2));
                             match try_send_frames_together(&sender.tx, frames) {
                                 Ok(()) => {
+                                    if told_by_id {
+                                        super::unconfirmed_chat::note(
+                                            friend_eh,
+                                            sender.session_id(),
+                                            super::unconfirmed_chat::Sent::Message(pending_id),
+                                        );
+                                    }
                                     match mark_outbound_chat_delivered(db.clone(), hash_hex.clone(), pending_id).await
                                     {
                                         Ok(expires_at) => {
@@ -6416,7 +6433,9 @@ async fn handle_command_inner(
                         ed25519_pubkey,
                         true,
                     );
-                    if state.outbound_session_tasks.contains_key(&friend_eh) {
+                    if awaiting_accept {
+                        debug!("Chat remains queued until the friend accepts");
+                    } else if state.outbound_session_tasks.contains_key(&friend_eh) {
                         debug!("Chat remains queued while an existing friend connection attempt finishes");
                     } else {
                         let db2 = db.clone();

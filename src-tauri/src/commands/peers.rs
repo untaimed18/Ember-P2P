@@ -579,7 +579,15 @@ pub async fn remove_friend(
         tracing::debug!("Removal notice deferred to the retry sweep (channel full): {e}");
     }
 
+    // The code of someone whose request is being withdrawn is what reaches them
+    // behind a firewall: kept, in memory, until they have heard.
+    let intro_secret = owes_retraction
+        .then(|| crate::network::friend_intro::friend_intro_secret(&hash))
+        .flatten();
     tear_down_friend(&state, hash).await?;
+    if let Some(secret) = intro_secret {
+        crate::network::friend_intro::remember_friend_intro_secret(hash, secret);
+    }
     // Best effort: the friendship is already gone, and an override left behind
     // only applies if this hash is ever added again.
     if let Err(e) = super::settings::clear_friend_overrides(&app, &state, &hash).await {

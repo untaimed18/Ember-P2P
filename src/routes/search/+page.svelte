@@ -4001,6 +4001,9 @@
         extraSources,
         result.file.ember_file_hash,
         result.file.aich_hash,
+        undefined,
+        undefined,
+        true,
       );
       const hash = result.file.hash;
       justStarted.add(hash);
@@ -5049,6 +5052,9 @@
             extraSources,
             result.file.ember_file_hash,
             result.file.aich_hash,
+            undefined,
+            undefined,
+            true,
           );
           if (res.already_queued) {
             alreadyQueued++;

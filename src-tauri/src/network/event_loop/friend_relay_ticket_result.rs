@@ -4,6 +4,17 @@
 
 use super::*;
 
+/// Everyone blocked, as relay offers name them.
+async fn blocked_ids(db: &Arc<Database>) -> HashSet<String> {
+    let db = db.clone();
+    let rows = tokio::task::spawn_blocking(move || db.get_blocked_friends()).await.ok().and_then(Result::ok);
+    rows.unwrap_or_default()
+        .iter()
+        .filter_map(|(hash, ..)| <[u8; 16]>::try_from(hex::decode(hash).ok()?).ok())
+        .map(|hash| rendezvous::hashed_id(&hash).to_ascii_lowercase())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
     result: FriendRelayTicketPollResult,
@@ -69,6 +80,7 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
     // ticket, each taking the global connection lock on the
     // network loop.
     let mut rosters: HashMap<[u8; 16], Vec<[u8; 32]>> = HashMap::new();
+    let mut blocked: Option<HashSet<String>> = None;
     for offer in offers {
         // A follower of a feed of ours, for its list: the envelope named the
         // feed's own presence capability, so whoever it is holds its link.
@@ -228,15 +240,30 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                     .eq_ignore_ascii_case(&offer.initiator_id)
             })
         };
-        let Some(peer_ember_hash) = peer_ember_hash else {
-            tracing::debug!("Ignoring relay ticket from a non-friend identity");
-            continue;
-        };
-
+        // Not a friend, but with our Friend Code and unable to reach us any
+        // other way: let in for long enough to hand us a request.
         let ticket_id = offer.ticket_id;
-        if !friend_relay_ticket_sessions_in_flight.insert(ticket_id.clone()) {
+        if friend_relay_ticket_sessions_in_flight.contains(&ticket_id) {
             continue;
         }
+        let introduction = if peer_ember_hash.is_some() {
+            None
+        } else {
+            if offer.introduction && blocked.is_none() {
+                blocked = Some(blocked_ids(db).await);
+            }
+            let refused = blocked.as_ref().is_none_or(|ids| ids.contains(&offer.initiator_id.to_ascii_lowercase()));
+            let admitted = (offer.introduction && !refused)
+                .then(|| crate::network::friends::admit_introduction(&offer.initiator_id))
+                .flatten();
+            if admitted.is_none() {
+                tracing::debug!("Ignoring relay ticket from a non-friend identity");
+                continue;
+            }
+            admitted
+        };
+        let peer = peer_ember_hash.map_or_else(|| "someone with our Friend Code".to_string(), hex::encode);
+        friend_relay_ticket_sessions_in_flight.insert(ticket_id.clone());
 
         let rv_url = settings.rendezvous_url.clone();
         let done_tx = friend_relay_ticket_session_done_tx.clone();
@@ -258,11 +285,17 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                 Ok(Ok(token)) => token,
                 Ok(Err(e)) => {
                     tracing::debug!("Friend relay ticket accept failed: {e}");
+                    if let Some(introduction) = introduction {
+                        introduction.never_was();
+                    }
                     let _ = done_tx.send(ticket_id);
                     return;
                 }
                 Err(_) => {
                     tracing::debug!("Friend relay ticket accept timed out");
+                    if let Some(introduction) = introduction {
+                        introduction.never_was();
+                    }
                     let _ = done_tx.send(ticket_id);
                     return;
                 }
@@ -275,8 +308,29 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
             )
             .await
             {
-                Ok(ws) => {
-                    let (reader, writer) = tokio::io::split(ws);
+                Ok(mut ws) => {
+                    type Half<T> = Box<T>;
+                    let (reader, writer): (
+                        Half<dyn tokio::io::AsyncRead + Unpin + Send>,
+                        Half<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                    ) = if let Some(introduction) = introduction {
+                        // Cut off from here, so the session ends as any does
+                        // whose peer hangs up.
+                        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+                        tokio::spawn(async move {
+                            let _place = introduction;
+                            let _ = tokio::time::timeout(
+                                crate::network::friends::INTRODUCTION_SESSION_MAX,
+                                tokio::io::copy_bidirectional(&mut ws, &mut theirs),
+                            )
+                            .await;
+                        });
+                        let (reader, writer) = tokio::io::split(ours);
+                        (Box::new(reader), Box::new(writer))
+                    } else {
+                        let (reader, writer) = tokio::io::split(ws);
+                        (Box::new(reader), Box::new(writer))
+                    };
                     let addr = SocketAddr::new(
                         std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                         0,
@@ -284,8 +338,8 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                     if let Err(e) = relay_inbound_tx
                         .send(upload_server::InboundStreamRequest {
                             peer_addr: addr,
-                            reader: Box::new(reader),
-                            writer: Box::new(writer),
+                            reader,
+                            writer,
                             // Social relay session: the friend that
                             // opened it sends Hello first.
                             serve_friend_ember_hash: None,
@@ -295,13 +349,15 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                         .await
                     {
                         tracing::debug!(
-                            "Friend relay responder handoff failed for {}: {e}",
-                            hex::encode(peer_ember_hash),
+                            "Friend relay responder handoff failed for {peer}: {e}",
                         );
                     }
                 }
                 Err(e) => {
                     tracing::debug!("Friend relay ticket join failed: {e}");
+                    if let Some(introduction) = introduction {
+                        introduction.never_was();
+                    }
                 }
             }
             let _ = done_tx.send(ticket_id);

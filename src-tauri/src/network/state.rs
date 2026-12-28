@@ -1398,6 +1398,10 @@ pub(super) struct NetworkState {
     /// Backoff tracker for friend reconnection: ember_hash -> last attempt time.
     /// Prevents tight reconnect loops when sessions fail immediately.
     pub(super) friend_reconnect_last: HashMap<[u8; 16], std::time::Instant>,
+    /// People told on a session of theirs that we refused or removed them,
+    /// when and which: a request that crossed the answer is not a new one.
+    pub(super) friend_verdicts_answered:
+        HashMap<[u8; 16], (std::time::Instant, crate::network::FriendRequestVerdict)>,
     /// Shared registry of active download trackers — the shutdown path iterates
     /// this to persist `.part.met` files when download tasks are aborted.
     pub(super) tracker_registry: SharedTrackerRegistry,

@@ -521,6 +521,120 @@ fn show_fatal_startup_dialog(message: &str) {
     }
 }
 
+/// Ask, before any window exists, whether to go on without the identity:
+/// `true` only for the button that says so. See [`show_fatal_startup_dialog`].
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+fn ask_to_start_with_new_identity(message: &str) -> bool {
+    let start = "Start with a new identity".to_string();
+    let answer = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title(FATAL_STARTUP_TITLE)
+        .set_description(message)
+        // Quit first: the first button is the one Enter presses.
+        .set_buttons(rfd::MessageButtons::OkCancelCustom("Quit".to_string(), start.clone()))
+        .show();
+    matches!(answer, rfd::MessageDialogResult::Custom(chosen) if chosen == start)
+}
+
+#[cfg(all(feature = "desktop", not(any(windows, target_os = "macos"))))]
+fn ask_to_start_with_new_identity(message: &str) -> bool {
+    // Yes is an exit code of 0 with this printed. kdialog's buttons only tell
+    // by codes a lost connection to the desktop gives too, so it is a list,
+    // which prints the choice, with Quit the one Enter picks.
+    let dialogs: [(&str, &str, Vec<&str>); 2] = [
+        (
+            "zenity",
+            "",
+            vec![
+                "--question", "--no-markup", "--default-cancel", "--title", FATAL_STARTUP_TITLE,
+                "--ok-label", "Start with a new identity", "--cancel-label", "Quit", "--text", message,
+            ],
+        ),
+        (
+            "kdialog",
+            "start",
+            vec![
+                "--title", FATAL_STARTUP_TITLE, "--menu", message,
+                "quit", "Quit", "start", "Start with a new identity",
+            ],
+        ),
+    ];
+    for (program, yes, args) in dialogs {
+        match std::process::Command::new(program).args(&args).output() {
+            Ok(answer) => match answer.status.code() {
+                Some(0) => return String::from_utf8_lossy(&answer.stdout).trim() == yes,
+                Some(1 | 2) => return false,
+                _ => tracing::debug!("{program} could not ask about the identity: {}", answer.status),
+            },
+            Err(error) => tracing::debug!("{program} could not ask about the identity: {error}"),
+        }
+    }
+    show_fatal_startup_dialog(
+        "Ember can't open your identity: the keys your friends, channels, feeds and upload credits know you by. \
+         If your login keyring is locked, unlock it and start Ember again. Otherwise install zenity or kdialog, \
+         and Ember can ask whether to start with a new identity.",
+    );
+    false
+}
+
+/// When there is an identity and it cannot be opened: make a new one, if the
+/// user says so. Without the question Ember closed with nothing shown, and as
+/// a backup is restored from inside Ember, one could not be either.
+///
+/// Before the database is opened: the key of the chat history is most often
+/// lost with the identity, and is replaced with it.
+fn replace_unopenable_identity(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    use storage::identity::{NodeIdentity, UnopenableIdentity};
+    if !NodeIdentity::exists(data_dir) {
+        return Ok(());
+    }
+    let error = match NodeIdentity::load_or_create(data_dir) {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    tracing::error!("Failed to load node identity: {error}");
+    #[cfg(feature = "desktop")]
+    {
+        // The disk, or another program: the identity itself may be fine.
+        if error.downcast_ref::<UnopenableIdentity>().is_none() {
+            show_fatal_startup_dialog(&format!(
+                "Ember can't read or save your identity right now. Nothing has been changed. Check that the \
+                 drive is connected and not full, then start Ember again.\n\nDetails: {error}"
+            ));
+            return Err(error);
+        }
+        let first_try = if cfg!(target_os = "linux") {
+            "If your login keyring is locked, quit, unlock it and start Ember again."
+        } else {
+            "If neither is true, quit and try again first."
+        };
+        let message = format!(
+            "Ember can't open your identity: the keys your friends, channels, feeds and upload credits know you by.\n\n\
+             This can happen after your computer's password was reset, or if Ember's data folder was copied \
+             from another computer or account. {first_try}\n\n\
+             If you have an Ember backup, start with a new identity, then restore the backup in \
+             Settings > Backup & import. It brings your identity back.\n\n\
+             Without a backup, you will be a new person to everyone. You and your friends will have to add each \
+             other again. You may need a new invite to private channels and another channel username, and may no \
+             longer be able to manage channels you created or read old messages. Your downloads and shared files \
+             are not affected.\n\n\
+             What is left of your old identity is kept in Ember's data folder, not deleted.\n\n\
+             Details: {error}"
+        );
+        if ask_to_start_with_new_identity(&message) {
+            let started = NodeIdentity::set_aside(data_dir).and_then(|kept| {
+                tracing::warn!("Starting with a new identity; the old one is kept in {}", kept.display());
+                NodeIdentity::load_or_create(data_dir)
+            });
+            return started.map(|_| ()).inspect_err(|error| {
+                tracing::error!("Could not start with a new identity: {error}");
+                show_fatal_startup_dialog(&format!("Ember could not start with a new identity.\n\n{error}"));
+            });
+        }
+    }
+    Err(error)
+}
+
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1138,6 +1252,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         Err(e) => tracing::error!("Failed to prepare the data dir: {e}"),
     }
 
+    let identity_dir = storage::paths::resolve_data_dir_with_app(&app_handle);
+    // The restored database goes with the restored identity.
+    if restore_applied {
+        storage::identity::NodeIdentity::start_over_done(&identity_dir);
+    }
+    replace_unopenable_identity(&identity_dir)?;
     let db = Arc::new(
         Database::new(&app_handle).map_err(|e| {
             tracing::error!("Failed to initialize database: {e:#}");
@@ -1150,6 +1270,13 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             e
         })?,
     );
+
+    if storage::identity::NodeIdentity::start_over_owed(&identity_dir) {
+        match db.start_over_as_someone_new() {
+            Ok(()) => storage::identity::NodeIdentity::start_over_done(&identity_dir),
+            Err(e) => tracing::error!("Could not part the database from the old identity; trying at the next start: {e}"),
+        }
+    }
 
     // A database that came back from a backup, or was rebuilt, counts
     // only the rooms made before it: the rooms this identity owns are

@@ -1729,6 +1729,9 @@ pub async fn start_download(
     // The `s=` HTTP/HTTPS mirrors of the ed2k link this came from. Validated
     // and capped by `web_sources::register`; anything unusable is dropped.
     web_sources: Option<Vec<String>>,
+    // Started from a search result: the file is on the public network, whatever
+    // a friend who has it too keeps to their friends.
+    found_publicly: Option<bool>,
 ) -> Result<StartDownloadResponse, String> {
     start_download_to(
         app,
@@ -1744,8 +1747,34 @@ pub async fn start_download(
         friend_ember_hash,
         web_sources,
         None,
+        found_publicly.unwrap_or(false),
     )
     .await
+}
+
+/// Whether a download of `file_hash` that names no friend is of a file known
+/// to be friends-only: a friend of ours marked it so, or it was when it was
+/// downloaded before. Not one we share with everyone.
+pub(super) async fn known_friends_only(state: &AppState, file_hash: &str) -> bool {
+    let Some(hash) = hex::decode(file_hash.trim()).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
+        return false;
+    };
+    let known = crate::network::any_friend_marked_friends_only(&hash) || {
+        let (db, hash_hex) = (state.db.clone(), hex::encode(hash));
+        // Not known is taken as restricted: a public file kept to friends can
+        // be shared again, and the other way round cannot be taken back.
+        tokio::task::spawn_blocking(move || db.download_was_friends_only(&hash_hex))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true)
+    };
+    known && !shared_with_everyone(state, &hash).await
+}
+
+async fn shared_with_everyone(state: &AppState, hash: &[u8; 16]) -> bool {
+    let index = state.local_index.read().await;
+    index.get_by_hash(&hex::encode(hash)).is_some_and(|file| !file.friends_only)
 }
 
 /// Mark `transfer_id` as a download from a feed finishing in `folder`: in
@@ -1803,6 +1832,7 @@ pub(crate) async fn start_download_to(
     friend_ember_hash: Option<String>,
     web_sources: Option<Vec<String>>,
     feed: Option<FeedStart>,
+    found_publicly: bool,
 ) -> Result<StartDownloadResponse, String> {
     let feed_folder = feed.as_ref().map(|feed| feed.folder.clone());
     let _download_admission = state.download_admission.lock().await;
@@ -1910,17 +1940,22 @@ pub(crate) async fn start_download_to(
     // download back public, and a publish tick could advertise it meanwhile.
     // The network task still applies its fuller check (known.met included)
     // and can only add the restriction, never lift it.
-    let from_restricting_friend = match (
-        friend_ember_hash,
-        hex::decode(file_hash.trim()).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()),
-    ) {
-        (Some(friend), Some(hash)) if crate::network::friend_marked_friends_only(friend, &hash) => {
-            let index = state.local_index.read().await;
-            !index
-                .get_by_hash(&hex::encode(hash))
-                .is_some_and(|file| !file.friends_only)
+    //
+    // One that names no friend is checked too. A friend's friends-only file
+    // cancelled and started again from Download History, or from its link, was
+    // taken for a public one, and advertised. One found by a search is public,
+    // and a feed's file is as public as its feed, and kept private by its own
+    // rules.
+    let hash = hex::decode(file_hash.trim()).ok().and_then(|b| <[u8; 16]>::try_from(b).ok());
+    let from_restricting_friend = match (friend_ember_hash, hash) {
+        (_, None) => false,
+        // Theirs to say: another friend may keep the same file to theirs.
+        (Some(friend), Some(hash)) => {
+            crate::network::friend_marked_friends_only(friend, &hash)
+                && !shared_with_everyone(&state, &hash).await
         }
-        _ => false,
+        _ if feed.is_some() || found_publicly => false,
+        _ => known_friends_only(&state, &file_hash).await,
     };
 
     let transfer = Transfer {

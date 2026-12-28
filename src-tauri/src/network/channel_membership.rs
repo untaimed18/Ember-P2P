@@ -2783,6 +2783,11 @@ pub(super) async fn maybe_publish_channel_presence(
         // a retired epoch would leave an evicted member able to enumerate the
         // room's membership while the members who rotated could not read it.
         let Some(join_secret) = current_channel_join_secret(db, &ch) else {
+            // Without a key that opens, as behind it above: not left due.
+            let _ = db.touch_channel_presence(
+                &channel_id_hex,
+                now - ember::channel::PRESENCE_REPUBLISH_SECS + ember::channel::PRESENCE_RETRY_SECS,
+            );
             continue;
         };
         let records = ember::dht::publish::SignedRecord::channel_presence_forms(

@@ -81,9 +81,12 @@ under the same key.
 
 `FRIEND_RETRACT`, `FRIEND_DECLINE` and `FRIEND_REMOVED` are verdicts on the
 friendship. Each is sent over a dial of its own (`friend_connect.rs`,
-`send_friend_request_verdict`), retried from a queue for up to a week, and
-taken on the proof of possession alone, because the receiver may no longer
-count the sender as a friend. None of them can ever remove a friendship on
+`send_friend_request_verdict`), over the server relay when no dial reaches
+them (`send_friend_verdict_over_relay`), or on a session the other side opens
+to us while it is owed (`friends.rs`, `answer_owed_verdicts`). A withdrawal is
+followed by a removal, for one who has accepted meanwhile. Each is retried
+from a queue for up to a week, and taken on the proof of possession alone,
+because the receiver may no longer count the sender as a friend. None of them can ever remove a friendship on
 the receiving side: a retraction clears a pending request, a decline a
 one-sided row, and a removal turns a mutual row one-sided.
 
@@ -219,7 +222,11 @@ Friends find each other through the Rendezvous server (`rendezvous.rs`,
 - Pairwise capabilities, one per friend and rotating every 15 minutes, hold
   the address only that friend can look up. The intro capability, derived
   from the intro secret, lets a holder of our `ember3:` code find us before
-  we know their key.
+  we know their key. It also lets them offer us a relayed session under the
+  envelope purpose `friend-request`, when nothing else reaches us: a few are
+  taken at a time, for three minutes each, to hear the request or its
+  withdrawal. A build that
+  does not know the purpose ignores the offer.
 
 ## What is frozen
 

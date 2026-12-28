@@ -383,6 +383,9 @@ pub async fn download_collection_files(
             }
         };
 
+        // As a link's would be: a collection says nothing of who may have it.
+        let friends_only = super::transfers::known_friends_only(&state, &file.hash).await;
+
         let transfer = Transfer {
             id: transfer_id.clone(),
             file_name: safe_name.clone(),
@@ -441,7 +444,7 @@ pub async fn download_collection_files(
             up_part_fill: None,
             up_peer_part_status: None,
             ember_verified: false,
-            friends_only: false,
+            friends_only,
             browsable: None,
             friend_hash: None,
         };

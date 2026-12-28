@@ -9,7 +9,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -420,18 +420,24 @@ fn spawn_record_layer(
     // 512 KiB / 5 MiB whole-frame caps above this transparent byte stream.
     let (mut plain_writer, app_reader) = tokio::io::duplex(DUPLEX_CAPACITY);
     let read_transport = transport;
+    let broken = Arc::new(OnceLock::new());
+    let broke = broken.clone();
     tokio::spawn(async move {
         // Nothing here notices that the application is gone while the peer is
         // quiet, and this task owns half the socket: waiting out the record
         // timeout kept it open minutes past the session it belonged to.
-        let app_gone = tokio::select! {
+        let ended = tokio::select! {
             biased;
-            _ = reader_dropped => true,
-            gone = decrypt_records(&mut *raw_reader, &mut plain_writer, &read_transport) => gone,
+            _ = reader_dropped => ReadEnd::AppGone,
+            ended = decrypt_records(&mut *raw_reader, &mut plain_writer, &read_transport) => ended,
         };
+        // Ahead of the close below, which is what the application sees.
+        if let ReadEnd::Broken(why) = ended {
+            let _ = broke.set(why);
+        }
         let _ = plain_writer.shutdown().await;
         drop(plain_writer);
-        if app_gone {
+        if matches!(ended, ReadEnd::AppGone) {
             linger_until_closed(&mut *raw_reader, sending_done, &sent_bytes).await;
         }
     });
@@ -439,6 +445,7 @@ fn spawn_record_layer(
     SecureStreamParts {
         reader: Box::new(AppReader {
             inner: app_reader,
+            broken,
             _open: reader_open,
         }),
         writer: Box::new(AppWriter {
@@ -489,27 +496,38 @@ async fn encrypt_records<W: AsyncWrite + Unpin + Send + ?Sized>(
     }
 }
 
-/// Open the peer's records for the application until the stream ends. True
-/// when it ended because the application no longer reads.
+/// Why [`decrypt_records`] stopped.
+enum ReadEnd {
+    /// The application no longer reads.
+    AppGone,
+    /// The peer closed the connection.
+    Closed,
+    /// The connection was lost, or carried something that is not a record.
+    Broken(&'static str),
+}
+
+/// Open the peer's records for the application until the stream ends.
 async fn decrypt_records<R: AsyncRead + Unpin + Send + ?Sized>(
     raw_reader: &mut R,
     plain_writer: &mut DuplexStream,
     transport: &Mutex<snow::TransportState>,
-) -> bool {
+) -> ReadEnd {
     loop {
         let len = match tokio::time::timeout(RECORD_TIMEOUT, raw_reader.read_u16()).await {
             Ok(Ok(n)) => n as usize,
-            _ => return false,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return ReadEnd::Closed,
+            Ok(Err(_)) => return ReadEnd::Broken("secure stream lost its connection"),
+            Err(_) => return ReadEnd::Broken("secure stream heard nothing for too long"),
         };
         if len <= NOISE_TAG_LEN || len > MAX_NOISE_MESSAGE {
-            return false;
+            return ReadEnd::Broken("secure stream record has an impossible length");
         }
         let mut ciphertext = vec![0u8; len];
         if !matches!(
             tokio::time::timeout(RECORD_TIMEOUT, raw_reader.read_exact(&mut ciphertext)).await,
             Ok(Ok(_))
         ) {
-            return false;
+            return ReadEnd::Broken("secure stream ended inside a record");
         }
         let mut plaintext = vec![0u8; len - NOISE_TAG_LEN];
         let decrypted = {
@@ -518,12 +536,12 @@ async fn decrypt_records<R: AsyncRead + Unpin + Send + ?Sized>(
                 Ok(n) => n,
                 Err(e) => {
                     tracing::debug!("secure-stream record authentication/replay check failed: {e}");
-                    return false;
+                    return ReadEnd::Broken("secure stream record failed authentication");
                 }
             }
         };
         if plain_writer.write_all(&plaintext[..decrypted]).await.is_err() {
-            return true;
+            return ReadEnd::AppGone;
         }
     }
 }
@@ -556,9 +574,12 @@ async fn linger_until_closed<R: AsyncRead + Unpin + Send + ?Sized>(
 }
 
 /// The application's read half. Dropping it is what ends the record layer's
-/// reader (see [`spawn_record_layer`]).
+/// reader (see [`spawn_record_layer`]). It ends as the connection did: cleanly
+/// where the peer closed it, and as a reset, after all that came before, where
+/// it was lost.
 struct AppReader {
     inner: DuplexStream,
+    broken: Arc<OnceLock<&'static str>>,
     _open: oneshot::Sender<()>,
 }
 
@@ -568,7 +589,14 @@ impl AsyncRead for AppReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let (before, room) = (buf.filled().len(), buf.remaining() > 0);
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if room && matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            if let Some(why) = self.broken.get() {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, *why)));
+            }
+        }
+        polled
     }
 }
 
@@ -734,6 +762,43 @@ mod tests {
             .expect("the drop closes the stream")
             .unwrap();
         assert_eq!(received, data);
+    }
+
+    /// A friend's session counts what it sent as received when the friend closed
+    /// it, so a connection that was lost must not look the same.
+    #[tokio::test]
+    async fn a_lost_connection_reads_as_a_reset_and_a_closed_one_as_an_end() {
+        struct Failing;
+        impl AsyncRead for Failing {
+            fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        let ends = |raw: Box<dyn AsyncRead + Unpin + Send>| async move {
+            let params: snow::params::NoiseParams = "Noise_NN_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+            let mut a = snow::Builder::new(params.clone()).build_initiator().unwrap();
+            let mut b = snow::Builder::new(params).build_responder().unwrap();
+            let (mut wire, mut scratch) = ([0u8; 256], [0u8; 256]);
+            let n = a.write_message(&[], &mut wire).unwrap();
+            b.read_message(&wire[..n], &mut scratch).unwrap();
+            let n = b.write_message(&[], &mut wire).unwrap();
+            a.read_message(&wire[..n], &mut scratch).unwrap();
+            let peer = SecurePeerIdentity { ember_hash: [0; 16], ed25519_public_key: [0; 32] };
+            let mut stream =
+                spawn_record_layer(raw, Box::new(tokio::io::sink()), a.into_transport_mode().unwrap(), peer);
+            tokio::time::timeout(Duration::from_secs(5), stream.reader.read_u8())
+                .await
+                .expect("the stream ends")
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(ends(Box::new(tokio::io::empty())).await, io::ErrorKind::UnexpectedEof);
+        assert_eq!(ends(Box::new(Failing)).await, io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            ends(Box::new(std::io::Cursor::new(vec![0, 40, 1, 2, 3]))).await,
+            io::ErrorKind::ConnectionReset,
+            "cut off inside a record"
+        );
     }
 
     /// Letting go of the read half alone neither stops our own writes nor

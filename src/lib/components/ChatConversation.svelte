@@ -1943,9 +1943,11 @@
           // message; without it the bubble reads "queued" for the whole
           // session even though the row on disk has already given up.
           const delivery = event.payload.delivery;
-          if (delivery !== 'delivered' && delivery !== 'failed') return;
+          // `queued` again: the connection it went out on turned out to be dead.
+          if (delivery !== 'delivered' && delivery !== 'failed' && delivery !== 'queued') return;
           const at = messages.findIndex((mm) => mm.id === event.payload.id);
           if (at === -1) {
+            if (delivery === 'queued') earlyDeliveredIds.delete(event.payload.id);
             // The early-arrival buffer is a delivered-only reconciliation; an
             // abandoned row is already `failed` in the DB, so a later load
             // renders it correctly without help.
@@ -1958,7 +1960,8 @@
           next[at] = {
             ...next[at],
             delivery,
-            expires_at: event.payload.expires_at ?? next[at].expires_at ?? null,
+            // Its timer starts again when it is delivered.
+            expires_at: delivery === 'queued' ? null : (event.payload.expires_at ?? next[at].expires_at ?? null),
           };
           messages = next;
         },

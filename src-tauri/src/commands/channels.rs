@@ -1263,7 +1263,17 @@ pub async fn join_channel(
     let existing = tokio::task::spawn_blocking({
         let db = db.clone();
         let id = channel_id_hex.clone();
-        move || db.get_channel(&id)
+        let (private, secret, epoch) = (invite.private, invite.join_secret, invite.key_epoch);
+        move || {
+            if let (true, Ok(epoch)) = (private, i64::try_from(epoch)) {
+                match db.replace_unreadable_channel_keys(&id, &secret, epoch) {
+                    Ok(true) => tracing::info!(channel_id = %id, "took the invite's key for a room whose own is lost"),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(channel_id = %id, error = %e, "could not replace the room's lost key"),
+                }
+            }
+            db.get_channel(&id)
+        }
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?

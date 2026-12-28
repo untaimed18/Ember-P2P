@@ -316,6 +316,10 @@ fn apply_identity(
         back_up(&data_dir.join(name), backup)?;
     }
     let key = std::fs::read(pending.join("cryptkey.dat"))?;
+    // Sealed for this account as it was staged. One that no longer opens would
+    // leave secure identification off and fail every backup.
+    crate::storage::secret_store::unprotect(&key)
+        .map_err(|e| anyhow::anyhow!("the staged eMule key can no longer be opened: {e}"))?;
     let key_path = data_dir.join("cryptkey.dat");
     crate::security::atomic_write(&key_path, &key, true)?;
     if let Err(e) = crate::storage::identity::NodeIdentity::replace_user_hash(data_dir, hash) {

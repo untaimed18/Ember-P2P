@@ -158,6 +158,66 @@ fn another_session_routes(
         .is_some_and(|handle| handle.session_id() != session_id && handle.is_fresh())
 }
 
+/// Send again what the ended session `session_id` took and `friend` may never
+/// have got: over the session they are on now, if there is one, or else from
+/// the mailbox or their next one.
+#[allow(clippy::too_many_arguments)]
+async fn resend_unconfirmed(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    settings: &AppSettings,
+    ed25519_secret_key: [u8; 32],
+    ed25519_pubkey: [u8; 32],
+    friend: [u8; 16],
+    session_id: u64,
+    another_session: bool,
+) {
+    let unconfirmed = crate::network::unconfirmed_chat::take(session_id);
+    if !requeue_unconfirmed(db, app_handle, friend, unconfirmed).await {
+        return;
+    }
+    if another_session {
+        schedule_chat_flush(state, friend, std::time::Duration::ZERO);
+        flush_chat_signals(db, &state.ember_sessions, &ed25519_secret_key, friend).await;
+    } else {
+        start_chat_mailbox_round(state, db, app_handle, settings, ed25519_secret_key, ed25519_pubkey, true);
+    }
+}
+
+/// As a session with `friend` starts: queue again what another one, which it
+/// may have taken over from, was handed and they may never have got. The flush
+/// that follows sends it ahead of anything newer.
+async fn requeue_from_other_sessions(
+    state: &NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    friend: [u8; 16],
+) {
+    let routed = state.ember_sessions.read().await.get(&friend).map(|session| session.session_id());
+    if let Some(routed) = routed {
+        let unconfirmed = crate::network::unconfirmed_chat::take_from_others(friend, routed);
+        requeue_unconfirmed(db, app_handle, friend, unconfirmed).await;
+    }
+}
+
+/// What a friend is told as a session with them starts, ahead of any chat.
+/// The session itself has handed them our friend request.
+async fn introduce_ourselves(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    settings: &AppSettings,
+    ed25519_secret_key: &[u8; 32],
+    friend: [u8; 16],
+) {
+    let (db_note, hex_note) = (db.clone(), hex::encode(friend));
+    let _ = tokio::task::spawn_blocking(move || db_note.note_friend_request_delivered(&hex_note)).await;
+    on_friend_session_for_mailbox(state, settings, friend).await;
+    announce_ember_features(state, friend).await;
+    chat_attach::on_friend_session(state, friend).await;
+    send_friend_status(state, settings, ed25519_secret_key, friend).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn on_upload_event(
     event: UploadEvent,
@@ -672,10 +732,8 @@ pub(in crate::network) async fn on_upload_event(
             // Ahead of the flush below, which can fill the session's
             // queue and leave no room for it.
             if still_friend {
-                on_friend_session_for_mailbox(state, settings, *ember_hash).await;
-                announce_ember_features(state, *ember_hash).await;
-                chat_attach::on_friend_session(state, *ember_hash).await;
-                send_friend_status(state, settings, &ed25519_secret_key, *ember_hash).await;
+                requeue_from_other_sessions(state, db, app_handle, *ember_hash).await;
+                introduce_ourselves(state, db, settings, &ed25519_secret_key, *ember_hash).await;
                 crate::network::settings::announce_nickname_to_friend(
                     state,
                     ember_hash,
@@ -853,10 +911,8 @@ pub(in crate::network) async fn on_upload_event(
                 // showed the friend online and new sends worked.
                 // Whether we collect goes first, for the reason the
                 // outbound arm gives.
-                on_friend_session_for_mailbox(state, settings, *ember_hash).await;
-                announce_ember_features(state, *ember_hash).await;
-                chat_attach::on_friend_session(state, *ember_hash).await;
-                send_friend_status(state, settings, &ed25519_secret_key, *ember_hash).await;
+                requeue_from_other_sessions(state, db, app_handle, *ember_hash).await;
+                introduce_ourselves(state, db, settings, &ed25519_secret_key, *ember_hash).await;
                 if settings.chat_allowed_with(ember_hash) {
                     let delivered = if chat_flush_awaits_features(&state.ember_sessions, *ember_hash).await {
                         Vec::new()
@@ -892,7 +948,16 @@ pub(in crate::network) async fn on_upload_event(
         _ => {}
     }
 
-    if let UploadEventKind::EmberFriendRequest { ember_hash: req_hash, pubkey, ref nickname, ref peer_ip, peer_port, verified } = event.kind {
+    if let UploadEventKind::EmberFriendRequest { ember_hash: req_hash, pubkey, ref nickname, ref peer_ip, peer_port, verified, ref reply_tx } = event.kind {
+        // Someone we refused or removed, who has not heard: told now, on the
+        // connection they made, which is the only way to reach one we cannot
+        // dial. What they sent is what we already answered.
+        if let Some(reply_tx) = reply_tx.as_ref() {
+            if crate::network::friends::answer_owed_verdicts(state, db, req_hash, reply_tx).await {
+                return;
+            }
+        }
+        let was_mutual = mutual_friend_hashes.read().await.contains(&req_hash);
         process_inbound_friend_request(
             db,
             app_handle,
@@ -906,6 +971,13 @@ pub(in crate::network) async fn on_upload_event(
             verified,
         )
         .await;
+        // They have accepted: what was written to them meanwhile goes now. A
+        // session from before they did starts over, as their Ember dropped what
+        // we said on it.
+        if !was_mutual && mutual_friend_hashes.read().await.contains(&req_hash) {
+            introduce_ourselves(state, db, settings, &ed25519_secret_key, req_hash).await;
+            schedule_chat_flush(state, req_hash, std::time::Duration::ZERO);
+        }
     }
 
     if let UploadEventKind::EmberFriendRetract { ember_hash: retract_hash } = event.kind {
@@ -1824,6 +1896,11 @@ pub(in crate::network) async fn on_upload_event(
         dispatch_browse_head(state, app_handle, dc_eh).await;
         let newer_session_active =
             another_session_routes(&*state.ember_sessions.read().await, dc_eh, session_id);
+        resend_unconfirmed(
+            state, db, app_handle, settings, ed25519_secret_key, ed25519_pubkey,
+            dc_eh, session_id, newer_session_active,
+        )
+        .await;
         if newer_session_active {
             debug!(
                 "Ignoring disconnect from retired friend session {} for {}",
@@ -1872,6 +1949,11 @@ pub(in crate::network) async fn on_upload_event(
     if let UploadEventKind::EmberFriendSessionEnded { ember_hash: dc_eh, session_id } = event.kind {
         let newer_session_active =
             another_session_routes(&*state.ember_sessions.read().await, dc_eh, session_id);
+        resend_unconfirmed(
+            state, db, app_handle, settings, ed25519_secret_key, ed25519_pubkey,
+            dc_eh, session_id, newer_session_active,
+        )
+        .await;
         chat_attach::on_session_ended(state, db, app_handle, dc_eh, newer_session_active).await;
     }
 

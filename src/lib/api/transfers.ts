@@ -57,6 +57,8 @@ export async function startDownload(
   friendEmberHash?: string,
   /** The `s=` HTTP/HTTPS mirrors of the ed2k link this came from. */
   webSources?: string[],
+  /** Started from a search result, so public whatever a friend marks it. */
+  foundPublicly?: boolean,
 ): Promise<StartDownloadResponse> {
   // A source address identifies a peer, not the file. Never let a source-bearing
   // result bypass the mandatory content hash used to identify and verify it.
@@ -75,6 +77,7 @@ export async function startDownload(
     expectedAich: validatedExpectedAich(expectedAich),
     friendEmberHash: friendEmberHash ?? null,
     webSources: webSources?.length ? webSources : null,
+    foundPublicly: foundPublicly ?? false,
   });
 }
 

@@ -106,6 +106,23 @@ struct SecureSessionEntry {
     holds_offers: Arc<std::sync::atomic::AtomicBool>,
     /// The session's feature bits, likewise.
     features: Arc<std::sync::atomic::AtomicU32>,
+    /// Set once the friend runs this session as one to talk over, for
+    /// [`release_session_slot`] to route to it when the one in use ends.
+    route: Option<SessionRoute>,
+}
+
+/// The rest of an [`EmberSessionHandle`], for making another of a session
+/// whose own is not to hand.
+struct SessionRoute {
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    last_activity: Arc<std::sync::atomic::AtomicI64>,
+    peer_ember_pubkey: [u8; 32],
+    /// Weak: held here, a session's registration would keep its own entry.
+    registration: std::sync::Weak<SecureSessionRegistration>,
+    relayed: bool,
+    peer_addr: Option<std::net::SocketAddr>,
+    /// When another session took over from this one.
+    taken_over_at: Option<i64>,
 }
 
 type SecureRevocationIndex = std::sync::Mutex<HashMap<[u8; 16], HashMap<u64, SecureSessionEntry>>>;
@@ -167,6 +184,11 @@ pub fn revoke_all_secure_sessions(ember_hash: [u8; 16]) -> usize {
 /// more impatient — allowing one missed keepalive is enough margin
 /// (2x `KEEPALIVE_INTERVAL` = 180s) without being trigger-happy.
 const EMBER_SESSION_FRESH_SECS: i64 = 180;
+
+/// How long after a session was taken over from it may be gone back to without
+/// the friend having been heard from on it since: one keepalive, and some room.
+/// Longer, and its silence says it died, as when their computer slept.
+const TAKEN_OVER_SILENCE_SECS: i64 = 100;
 
 impl EmberSessionHandle {
     pub fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>, peer_ember_pubkey: [u8; 32]) -> Self {
@@ -315,6 +337,7 @@ impl EmberSessionHandle {
                 honours_friends_only: handle.honours_friends_only.clone(),
                 holds_offers: handle.holds_offers.clone(),
                 features: handle.features.clone(),
+                route: None,
             },
         );
         drop(index);
@@ -341,6 +364,40 @@ impl EmberSessionHandle {
         self.session_id
     }
 
+    /// The friend runs this session as one to talk over: it may be routed to
+    /// when the one in use ends.
+    fn mark_routable(&self) {
+        let Some(registration) = self.secure_registration.as_ref() else {
+            return;
+        };
+        self.with_route(|route| {
+            *route = Some(SessionRoute {
+                tx: self.tx.clone(),
+                last_activity: self.last_activity.clone(),
+                peer_ember_pubkey: self.peer_ember_pubkey,
+                registration: Arc::downgrade(registration),
+                relayed: self.relayed,
+                peer_addr: self.peer_addr,
+                taken_over_at: None,
+            });
+        });
+    }
+
+    fn with_route(&self, change: impl FnOnce(&mut Option<SessionRoute>)) {
+        let (Some(registration), Some(index)) =
+            (self.secure_registration.as_ref(), SECURE_REVOCATION_INDEX.get())
+        else {
+            return;
+        };
+        let mut index = index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = index
+            .get_mut(&registration.ember_hash)
+            .and_then(|sessions| sessions.get_mut(&self.session_id))
+        {
+            change(&mut entry.route);
+        }
+    }
+
     /// Tell the session owner to stop its reader/writer loop and drop the
     /// underlying socket. Removing this handle from `EmberSessionMap` alone
     /// is insufficient because the owner task retains its own sender clone.
@@ -361,6 +418,7 @@ impl EmberSessionHandle {
     /// and the periodic sweep / chat reconnect path will `close()` the
     /// socket mid-upload.
     pub fn touch(&self) {
+        crate::network::unconfirmed_chat::heard(self.session_id);
         self.last_activity.store(
             chrono::Utc::now().timestamp(),
             std::sync::atomic::Ordering::Relaxed,
@@ -390,6 +448,115 @@ impl EmberSessionHandle {
 }
 
 pub type EmberSessionMap = Arc<RwLock<HashMap<[u8; 16], EmberSessionHandle>>>;
+
+/// Route to `friend` over `session` from now on: the one they have just begun
+/// to use. The one it takes over from may be dead without our knowing, after
+/// the friend's computer slept or changed networks. Left open while it is
+/// fresh, as the friend may be sending on it yet, and closed otherwise.
+pub(super) fn claim_session_slot(
+    sessions: &mut HashMap<[u8; 16], EmberSessionHandle>,
+    friend: [u8; 16],
+    session: &EmberSessionHandle,
+) {
+    session.mark_routable();
+    let previous = sessions.insert(friend, session.clone());
+    if let Some(previous) = previous.filter(|previous| previous.session_id != session.session_id) {
+        if !previous.is_fresh() || previous.peer_ember_pubkey != session.peer_ember_pubkey {
+            previous.close();
+        }
+        previous.with_route(|route| {
+            if let Some(route) = route {
+                route.taken_over_at = Some(chrono::Utc::now().timestamp());
+            }
+        });
+    }
+}
+
+/// The friend is alive on `session`, one we talk to them over. If a relayed one
+/// took over from it, go back to it: files only go over a direct connection.
+pub(super) async fn return_to_direct_session(
+    sessions: &EmberSessionMap,
+    friend: [u8; 16],
+    session: &EmberSessionHandle,
+) {
+    let over_relay = |sessions: &HashMap<[u8; 16], EmberSessionHandle>| {
+        sessions
+            .get(&friend)
+            .is_some_and(|routed| routed.relayed && routed.session_id != session.session_id)
+    };
+    if session.relayed || !over_relay(&*sessions.read().await) {
+        return;
+    }
+    let mut sessions = sessions.write().await;
+    if over_relay(&sessions) {
+        claim_session_slot(&mut sessions, friend, session);
+    }
+}
+
+/// `ended` is over: if it is the one `friend` was reached over, route to the
+/// one of their other live sessions last heard from, if there is one.
+pub(super) fn release_session_slot(
+    sessions: &mut HashMap<[u8; 16], EmberSessionHandle>,
+    friend: [u8; 16],
+    ended: &EmberSessionHandle,
+) {
+    // Whether or not it is the one in use: another ending just after it must
+    // not route to it while its task winds down.
+    ended.with_route(|route| *route = None);
+    if !sessions.get(&friend).is_some_and(|current| current.tx.same_channel(&ended.tx)) {
+        return;
+    }
+    match other_live_session(friend, ended.session_id) {
+        Some(next) => {
+            debug!("A friend's session ended; going on over another one of theirs");
+            sessions.insert(friend, next);
+        }
+        None => {
+            sessions.remove(&friend);
+        }
+    }
+}
+
+fn other_live_session(friend: [u8; 16], ended: u64) -> Option<EmberSessionHandle> {
+    // Collected first and dropped once the index is let go: the last handle of
+    // a session takes that lock as it drops.
+    let candidates: Vec<EmberSessionHandle> = {
+        let index = SECURE_REVOCATION_INDEX.get()?;
+        let index = index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = chrono::Utc::now().timestamp();
+        index
+            .get(&friend)
+            .into_iter()
+            .flatten()
+            .filter(|(id, entry)| **id != ended && !*entry.shutdown.borrow())
+            .filter_map(|(id, entry)| {
+                let route = entry.route.as_ref().filter(|route| {
+                    route.taken_over_at.is_none_or(|at| {
+                        now.saturating_sub(at) < TAKEN_OVER_SILENCE_SECS
+                            || route.last_activity.load(Ordering::Relaxed) > at
+                    })
+                })?;
+                Some(EmberSessionHandle {
+                    tx: route.tx.clone(),
+                    session_id: *id,
+                    last_activity: route.last_activity.clone(),
+                    shutdown: entry.shutdown.clone(),
+                    peer_ember_pubkey: route.peer_ember_pubkey,
+                    secure_registration: Some(route.registration.upgrade()?),
+                    relayed: route.relayed,
+                    peer_addr: route.peer_addr,
+                    honours_friends_only: entry.honours_friends_only.clone(),
+                    holds_offers: entry.holds_offers.clone(),
+                    features: entry.features.clone(),
+                })
+            })
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .filter(EmberSessionHandle::is_fresh)
+        .max_by_key(|session| session.last_activity.load(Ordering::Relaxed))
+}
 
 /// What the network loop hears when an upload-side session with `peer` ends:
 /// the slot owner's end as [`UploadEventKind::EmberFriendDisconnected`], and
@@ -3766,6 +3933,10 @@ pub enum UploadEventKind {
         peer_ip: String,
         peer_port: u16,
         verified: bool,
+        /// The session itself, when it proved a key that is no friend's: what
+        /// we still owe them to hear, a refusal or their removal, goes back on
+        /// it (see `friends::answer_owed_verdicts`).
+        reply_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     },
     /// The peer is withdrawing a friend request it sent us and we have not
     /// answered. Only ever clears a queued request — never a friendship — so an
@@ -6985,6 +7156,18 @@ impl UploadHandler {
 
     async fn nickname_snapshot(&self) -> String {
         self.nickname.read().await.clone()
+    }
+
+    /// Tell the network loop a session to talk to `friend` over is up. No
+    /// address for a relayed one.
+    async fn friend_seen(&self, friend: [u8; 16], addr: Option<SocketAddr>, port: u16) {
+        let _ = self
+            .upload_event_tx
+            .send(UploadEvent {
+                transfer_id: String::new(),
+                kind: UploadEventKind::FriendSeen { ember_hash: friend, ip: addr.map(|a| a.ip()), port },
+            })
+            .await;
     }
 
     /// Keep the waiting-list entry's file hash in sync when a peer mid-slot
@@ -10593,28 +10776,23 @@ impl UploadHandler {
                 ember_session_handle = Some(handle.clone());
 
                 if is_friend {
-                    let mut sessions = self.ember_sessions.write().await;
-                    match sessions.get(&eh) {
-                        Some(existing)
-                            if existing.is_fresh()
+                    // While another session is in use, this one waits until
+                    // the friend shows they mean to talk over it, below: it
+                    // may be a notice, or a dial they give up for the other.
+                    // One we dialled to serve a file never is: their download
+                    // reads it, and would drop a message.
+                    if !outbound {
+                        let mut sessions = self.ember_sessions.write().await;
+                        let in_use = sessions.get(&eh).is_some_and(|existing| {
+                            existing.is_fresh()
                                 && existing.is_secure_v2()
-                                && existing.peer_ember_pubkey() == pk =>
-                        {
-                            // Keep the existing canonical outbound router;
-                            // this inbound remains authorized for chat/browse.
-                            owns_ember_slot = false;
-                        }
-                        Some(stale_or_mismatched) => {
-                            stale_or_mismatched.close();
-                            sessions.insert(eh, handle);
-                            owns_ember_slot = true;
-                        }
-                        None => {
-                            sessions.insert(eh, handle);
+                                && existing.peer_ember_pubkey() == pk
+                        });
+                        if !in_use {
+                            claim_session_slot(&mut sessions, eh, &handle);
                             owns_ember_slot = true;
                         }
                     }
-                    drop(sessions);
 
                     // Prefer the Hello listen port over the ephemeral inbound
                     // socket port so this gets recorded as a dialable
@@ -10625,17 +10803,23 @@ impl UploadHandler {
                     } else {
                         peer_addr.port()
                     };
-                    let _ = self
-                        .upload_event_tx
-                        .send(UploadEvent {
-                            transfer_id: String::new(),
-                            kind: UploadEventKind::FriendSeen {
-                                ember_hash: eh,
-                                ip: attach_addr.map(|a| a.ip()),
-                                port: friend_port,
-                            },
-                        })
-                        .await;
+                    let known_at = attach_addr.map(|a| a.ip().to_canonical()).filter(|_| outbound);
+                    if let Some(IpAddr::V4(ip)) = known_at {
+                        // Where they are, but not that they are online: it is
+                        // not talked over, so nothing would mark them offline
+                        // when it ends.
+                        let _ = self
+                            .upload_event_tx
+                            .send(UploadEvent {
+                                transfer_id: String::new(),
+                                kind: UploadEventKind::FriendEndpointDiscovered {
+                                    ember_hash: eh,
+                                    ip,
+                                    port: friend_port,
+                                },
+                            })
+                            .await;
+                    }
                     let nickname = self.nickname_snapshot().await;
                     if write_packet_async(
                         &mut writer,
@@ -10647,6 +10831,10 @@ impl UploadHandler {
                     .is_ok()
                     {
                         friend_request_sent = true;
+                        // After it, as this also says that they have it.
+                        if !outbound {
+                            self.friend_seen(eh, attach_addr, friend_port).await;
+                        }
                     }
                 }
             }
@@ -11072,28 +11260,12 @@ impl UploadHandler {
                     // carry the request when the peer is firewalled.
                     is_friend = true;
                     is_ember_friend = hello_caps.is_ember;
-                    if !owns_ember_slot {
-                        if let Some(handle) = ember_session_handle.as_ref().cloned() {
-                            let mut sessions = self.ember_sessions.write().await;
-                            match sessions.get(&eh) {
-                                Some(existing)
-                                    if existing.is_fresh()
-                                        && existing.is_secure_v2()
-                                        && existing.peer_ember_pubkey()
-                                            == handle.peer_ember_pubkey() =>
-                                {
-                                    owns_ember_slot = false;
-                                }
-                                Some(other) => {
-                                    other.close();
-                                    sessions.insert(eh, handle);
-                                    owns_ember_slot = true;
-                                }
-                                None => {
-                                    sessions.insert(eh, handle);
-                                    owns_ember_slot = true;
-                                }
-                            }
+                    let mut talked_over = false;
+                    if !owns_ember_slot && !outbound {
+                        if let Some(handle) = ember_session_handle.as_ref() {
+                            claim_session_slot(&mut *self.ember_sessions.write().await, eh, handle);
+                            owns_ember_slot = true;
+                            talked_over = true;
                         }
                     }
                     if hello_caps.is_ember && !friend_request_sent {
@@ -11112,6 +11284,12 @@ impl UploadHandler {
                         {
                             friend_request_sent = true;
                         }
+                    }
+                    // After the request, as this also says that they have it.
+                    if talked_over && friend_request_sent {
+                        let port =
+                            if hello_caps.tcp_port > 0 { hello_caps.tcp_port } else { peer_addr.port() };
+                        self.friend_seen(eh, attach_addr, port).await;
                     }
                 }
             }
@@ -11395,6 +11573,15 @@ impl UploadHandler {
                         p
                     }
                     Ok(Some(Err(e))) => {
+                        // Closed from their end, so the connection carried
+                        // what was sent on it. A relay closes for its own
+                        // reasons, and says nothing of the friend.
+                        if let Some(session) = ember_session_handle
+                            .as_ref()
+                            .filter(|_| !relayed && e.kind() == std::io::ErrorKind::UnexpectedEof)
+                        {
+                            crate::network::unconfirmed_chat::heard(session.session_id());
+                        }
                         info!(
                             target: "ember::upload_diag",
                             "session_end {peer_addr} reason=peer_disconnected err={e} \
@@ -15902,6 +16089,23 @@ impl UploadHandler {
                             "Ignoring self-addressed OP_EMBER_FRIEND_REQ from {peer_addr}"
                         );
                     } else if let Some(eh) = peer_ember_hash {
+                        // A friend's Ember says this on the session it goes on
+                        // to use, and on one it dialled to serve us a file,
+                        // which seldom gets here: the download it is for reads
+                        // it. If another session was in use, that one may be
+                        // dead: they are reached over this one now.
+                        if friend_privileges_allowed(secure_v2_authenticated, is_friend)
+                            && !outbound
+                            && !owns_ember_slot
+                        {
+                            if let Some(handle) = ember_session_handle.as_ref() {
+                                claim_session_slot(&mut *self.ember_sessions.write().await, eh, handle);
+                                owns_ember_slot = true;
+                                let port =
+                                    if hello_caps.tcp_port > 0 { hello_caps.tcp_port } else { peer_addr.port() };
+                                self.friend_seen(eh, attach_addr, port).await;
+                            }
+                        }
                         let nick = crate::security::normalize_inbound_friend_nickname(&payload);
                         // `verified` requires proof of the key on this
                         // session, which only a secure-v2 handshake
@@ -15932,6 +16136,7 @@ impl UploadHandler {
                                     peer_addr.port(),
                                 ),
                                 verified,
+                                reply_tx: (verified && !is_friend).then(|| outbound_tx.clone()),
                             },
                         }).await;
                     }
@@ -16508,7 +16713,13 @@ impl UploadHandler {
                     }
                 }
 
-                (OP_EMULEPROT, OP_EMBER_KEEPALIVE) if is_ember_friend && secure_v2_authenticated => {}
+                (OP_EMULEPROT, OP_EMBER_KEEPALIVE) if is_ember_friend && secure_v2_authenticated => {
+                    if let (true, Some(eh), Some(session)) =
+                        (owns_ember_slot, peer_ember_hash, ember_session_handle.as_ref())
+                    {
+                        return_to_direct_session(&self.ember_sessions, eh, session).await;
+                    }
+                }
 
                 _ => {
                     debug!(
@@ -16546,13 +16757,7 @@ impl UploadHandler {
             peer_ember_hash,
             ember_session_handle.as_ref(),
         ) {
-            let mut sessions = self.ember_sessions.write().await;
-            let remove_current = sessions
-                .get(&eh)
-                .is_some_and(|current| current.tx.same_channel(&session.tx));
-            if remove_current {
-                sessions.remove(&eh);
-            }
+            release_session_slot(&mut *self.ember_sessions.write().await, eh, session);
         }
         if let Some(kind) = session_end_event(
             owns_ember_slot,
@@ -18631,6 +18836,105 @@ mod ember_session_handle_tests {
         assert!(EmberSessionHandle::new_secure(channel(), [2; 32], hash).has_feature(browse));
         drop((a, b));
         assert!(!EmberSessionHandle::new_secure(channel(), [2; 32], hash).has_feature(browse));
+    }
+
+    /// A friend whose computer slept comes back on a new connection while the
+    /// old one still counts as fresh. They are reached over the new one, and
+    /// when that ends, over whichever other is still live.
+    #[test]
+    fn a_friends_new_session_takes_over_and_an_older_live_one_steps_back_in() {
+        let friend = [0xEB; 16];
+        let channel = || tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let ((old_tx, _old_rx), (new_tx, _new_rx), (notice_tx, _notice_rx)) = (channel(), channel(), channel());
+        let old = EmberSessionHandle::new_secure(old_tx, [2; 32], friend);
+        let new = EmberSessionHandle::new_secure(new_tx, [2; 32], friend);
+        let notice = EmberSessionHandle::new_secure(notice_tx, [2; 32], friend);
+        let mut sessions = HashMap::new();
+        let routed = |sessions: &HashMap<[u8; 16], EmberSessionHandle>| {
+            sessions.get(&friend).map(EmberSessionHandle::session_id)
+        };
+
+        claim_session_slot(&mut sessions, friend, &old);
+        claim_session_slot(&mut sessions, friend, &new);
+        assert_eq!(routed(&sessions), Some(new.session_id()));
+        assert!(!*old.subscribe_shutdown().borrow(), "the friend may still be sending on it");
+
+        release_session_slot(&mut sessions, friend, &notice);
+        assert_eq!(routed(&sessions), Some(new.session_id()), "another session's end changes nothing");
+        release_session_slot(&mut sessions, friend, &new);
+        assert_eq!(routed(&sessions), Some(old.session_id()));
+        assert!(sessions[&friend].is_secure_v2());
+
+        drop(new);
+        release_session_slot(&mut sessions, friend, &old);
+        assert_eq!(routed(&sessions), None, "the one that only brought a notice is not talked over");
+
+        // A stale one is closed as it is taken over from, and never returned to.
+        let closed = old.subscribe_shutdown();
+        claim_session_slot(&mut sessions, friend, &old);
+        old.backdate_for_test(EMBER_SESSION_FRESH_SECS + 5);
+        let (last_tx, _last_rx) = channel();
+        let last = EmberSessionHandle::new_secure(last_tx, [2; 32], friend);
+        claim_session_slot(&mut sessions, friend, &last);
+        assert!(*closed.borrow());
+        release_session_slot(&mut sessions, friend, &last);
+        assert_eq!(routed(&sessions), None);
+    }
+
+    /// Two sessions that end together, the one not in use first, and one that
+    /// has been silent since it was taken over from: neither is gone back to.
+    #[test]
+    fn a_session_that_is_over_or_went_silent_is_not_gone_back_to() {
+        let friend = [0xEC; 16];
+        let session =
+            || EmberSessionHandle::new_secure(tokio::sync::mpsc::channel::<Vec<u8>>(1).0, [2; 32], friend);
+        let mut sessions = HashMap::new();
+        let routed = |sessions: &HashMap<[u8; 16], EmberSessionHandle>| {
+            sessions.get(&friend).map(EmberSessionHandle::session_id)
+        };
+
+        let (old, new) = (session(), session());
+        claim_session_slot(&mut sessions, friend, &old);
+        claim_session_slot(&mut sessions, friend, &new);
+        release_session_slot(&mut sessions, friend, &old);
+        assert_eq!(routed(&sessions), Some(new.session_id()));
+        release_session_slot(&mut sessions, friend, &new);
+        assert_eq!(routed(&sessions), None, "its task has yet to finish, but it is over");
+
+        let silent_since = |session: &EmberSessionHandle, secs_ago: i64| {
+            session.with_route(|route| {
+                route.as_mut().unwrap().taken_over_at = Some(chrono::Utc::now().timestamp() - secs_ago);
+            });
+        };
+        for (heard_since, back) in [(false, None), (true, Some(old.session_id()))] {
+            claim_session_slot(&mut sessions, friend, &old);
+            claim_session_slot(&mut sessions, friend, &new);
+            silent_since(&old, TAKEN_OVER_SILENCE_SECS + 10);
+            old.backdate_for_test(if heard_since { 5 } else { TAKEN_OVER_SILENCE_SECS + 20 });
+            release_session_slot(&mut sessions, friend, &new);
+            assert_eq!(routed(&sessions), back);
+            sessions.clear();
+        }
+    }
+
+    /// A relayed session takes over from a direct one that may be dead. Heard
+    /// from again, the direct one is gone back to, and never the other way.
+    #[tokio::test]
+    async fn a_live_direct_session_is_gone_back_to_from_a_relayed_one() {
+        let friend = [0xED; 16];
+        let (direct_tx, _direct_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (relay_tx, _relay_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let direct = EmberSessionHandle::new_secure(direct_tx, [2; 32], friend);
+        let relayed = EmberSessionHandle::new_secure(relay_tx, [2; 32], friend).via_relay(true);
+        let sessions: EmberSessionMap = Arc::new(RwLock::new(HashMap::new()));
+        claim_session_slot(&mut *sessions.write().await, friend, &direct);
+        claim_session_slot(&mut *sessions.write().await, friend, &relayed);
+
+        return_to_direct_session(&sessions, friend, &relayed).await;
+        assert_eq!(sessions.read().await[&friend].session_id(), relayed.session_id());
+        return_to_direct_session(&sessions, friend, &direct).await;
+        assert_eq!(sessions.read().await[&friend].session_id(), direct.session_id());
+        assert!(!*relayed.subscribe_shutdown().borrow());
     }
 
     /// Each end of a crossed pair of dials routes through its own and reads

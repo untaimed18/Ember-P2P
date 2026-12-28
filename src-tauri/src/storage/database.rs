@@ -973,7 +973,36 @@ fn claimable_owner_silence(
     })
 }
 
-const CHAT_KEY_FILE: &str = "chat-history.key";
+pub(crate) const CHAT_KEY_FILE: &str = "chat-history.key";
+
+/// Move a chat key that is lost or cannot be opened into `kept`, and put a new
+/// one in its place. For the start of a new identity only, before the database
+/// is opened, and only once no parked copy of it is left: what the old key
+/// sealed then reads as unavailable, and chat and channels work again. Opening the database never does this by itself (see
+/// [`Database::load_or_create_chat_key`]).
+pub(crate) fn replace_unopenable_chat_key(
+    data_dir: &std::path::Path,
+    kept: &std::path::Path,
+) -> anyhow::Result<()> {
+    let path = data_dir.join(CHAT_KEY_FILE);
+    match std::fs::read(&path) {
+        Ok(stored) => {
+            if crate::storage::secret_store::unprotect(&stored).is_ok_and(|key| key.len() == 32) {
+                return Ok(());
+            }
+            std::fs::rename(&path, kept.join(CHAT_KEY_FILE))
+                .map_err(|e| anyhow::anyhow!("could not move {CHAT_KEY_FILE} to {}: {e}", kept.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // There, and only not readable now: it may well open next time.
+        Err(_) => return Ok(()),
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(key.as_mut_slice());
+    let protected = crate::storage::secret_store::protect(key.as_slice())?;
+    crate::security::atomic_write(&path, &protected, true)?;
+    Ok(())
+}
 const CHAT_CIPHERTEXT_PREFIX: &str = "EMBRCHAT1:";
 /// Marks a `chat_messages.body_hash` taken under the chat key; one without it
 /// is a bare hash from an earlier build. See [`Database::chat_body_index`].
@@ -5984,8 +6013,32 @@ impl Database {
         for (file_hash, file_name, file_size, status) in rows {
             Self::record_download_history_in(&tx, file_hash, file_name, *file_size, status)?;
         }
+        Self::prune_download_history_scope_locked(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The files of the download history that were friends-only, in a table of
+    /// their own for the reason [`Self::ensure_chat_timers_locked`] gives. The
+    /// mark is on the transfer, and goes with it when a download is cancelled.
+    fn ensure_download_history_scope_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS download_history_friends_only (
+                file_hash TEXT PRIMARY KEY
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// Whether the download history has `file_hash` as a friends-only file.
+    pub fn download_was_friends_only(&self, file_hash: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        Self::ensure_download_history_scope_locked(&conn)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download_history_friends_only WHERE file_hash = LOWER(?1))",
+            params![file_hash],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn update_transfer_status(&self, transfer_id: &str, status: &str) -> anyhow::Result<()> {
@@ -6333,6 +6386,7 @@ impl Database {
         }
         if let Some((file_hash, file_name, file_size)) = history {
             Self::record_download_history_in(&tx, file_hash, file_name, file_size, "completed")?;
+            Self::prune_download_history_scope_locked(&tx)?;
         }
         if remove_row {
             tx.execute("DELETE FROM transfers WHERE id = ?1", params![transfer_id])?;
@@ -7439,6 +7493,7 @@ impl Database {
         Self::ensure_friend_removal_locked(&tx)?;
         tx.execute("DELETE FROM friends_removed_us WHERE user_hash = ?1", params![user_hash])?;
         tx.execute("DELETE FROM friends_once_mutual WHERE user_hash = ?1", params![user_hash])?;
+        tx.execute("DELETE FROM friend_requests_delivered WHERE user_hash = ?1", params![user_hash])?;
         if let Some((last_ip, last_port)) = mutual {
             tx.execute(
                 "INSERT INTO friend_removal_notices (user_hash, last_ip, last_port, queued_at) \
@@ -7597,6 +7652,7 @@ impl Database {
             "DELETE FROM friends WHERE user_hash = ?1 AND mutual = 0",
             params![user_hash],
         )?;
+        tx.execute("DELETE FROM friend_requests_delivered WHERE user_hash = ?1", params![user_hash])?;
         // As removal does: queued messages would otherwise stay counted as
         // pending, and a `sent` attachment row is a live read grant that a
         // later re-add would bring back.
@@ -7804,9 +7860,136 @@ impl Database {
             );
             CREATE TABLE IF NOT EXISTS friends_once_mutual (
                 user_hash TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS friend_requests_delivered (
+                user_hash TEXT PRIMARY KEY
             );",
         )?;
         Ok(())
+    }
+
+    /// A session with `user_hash` opened, which hands them our friend request:
+    /// remembered for one who has yet to accept, until they are removed or
+    /// refuse.
+    pub fn note_friend_request_delivered(&self, user_hash: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_removal_locked(&conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO friend_requests_delivered (user_hash)
+             SELECT user_hash FROM friends WHERE user_hash = ?1 AND mutual = 0",
+            params![user_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `user_hash` has yet to accept, and our request may never have
+    /// reached them.
+    pub fn friend_request_undelivered(&self, user_hash: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_removal_locked(&conn)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM friends WHERE user_hash = ?1 AND mutual = 0
+                 AND user_hash NOT IN (SELECT user_hash FROM friend_requests_delivered))",
+            params![user_hash],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// We are someone new (see `NodeIdentity::set_aside`): no friend has added
+    /// us, those who asked asked someone else, and nothing the old identity
+    /// owed anyone can be said by this one. Left as they were, they looked like
+    /// friends who are never online, and a code of theirs added again was
+    /// dropped as no longer needed.
+    ///
+    /// Rooms whose keys went with the old chat key are no longer ours to run,
+    /// and private ones are left until an invite brings the key again (see
+    /// [`Self::replace_unreadable_channel_keys`]). What cannot be opened is
+    /// kept, for the key to be put back by hand.
+    pub fn start_over_as_someone_new(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_removal_locked(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "UPDATE friends SET mutual = 0;
+             UPDATE friend_chat_caps SET mailbox = 0;
+             DELETE FROM friend_requests_delivered;
+             DELETE FROM friend_removal_notices;
+             DELETE FROM friend_request_retractions;
+             DELETE FROM friend_request_declines;
+             DELETE FROM friend_requests;",
+        )?;
+        if self.chat_key.is_some() {
+            let rooms: Vec<(String, bool)> = tx
+                .prepare("SELECT channel_id, visibility = ?1 FROM channels WHERE deleted = 0")?
+                .query_map([crate::network::ember::channel::CHANNEL_KIND_PRIVATE], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (room, private) in rooms {
+                if self.load_channel_secret_locked(&tx, &room, "owner_seed", "owner").is_err() {
+                    tx.execute("UPDATE channels SET is_owner = 0 WHERE channel_id = ?1", params![room])?;
+                }
+                if private && self.load_current_channel_secret_locked(&tx, &room).is_err() {
+                    tx.execute(
+                        "UPDATE channels SET in_room = 0, departure_due_at = 0 WHERE channel_id = ?1",
+                        params![room],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        bump_channels_list_generation();
+        Ok(())
+    }
+
+    /// Take the key an invite carries for a private room none of whose keys
+    /// open any more, as a first join would: whether it was. Without this the
+    /// invite was refused for a different key than the one held.
+    pub fn replace_unreadable_channel_keys(
+        &self,
+        channel_id: &str,
+        secret: &[u8; 32],
+        epoch: i64,
+    ) -> anyhow::Result<bool> {
+        let chat_key = self.require_chat_key()?;
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let private_guest: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels
+                           WHERE channel_id = ?1 AND visibility = ?2 AND is_owner = 0 AND deleted = 0)",
+            params![channel_id, crate::network::ember::channel::CHANNEL_KIND_PRIVATE],
+            |row| row.get(0),
+        )?;
+        if !private_guest {
+            return Ok(false);
+        }
+        let join = self.load_channel_secret_locked(&tx, channel_id, "join_secret", "join");
+        let epochs: Vec<(i64, String)> = tx
+            .prepare("SELECT epoch, secret_enc FROM channel_key_epochs WHERE channel_id = ?1")?
+            .query_map([channel_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let opens = matches!(join, Ok(Some(_)))
+            || epochs.iter().any(|(epoch, enc)| {
+                Self::decrypt_channel_secret(chat_key, channel_id, &format!("epoch{epoch}"), enc).is_ok()
+            });
+        if opens || (join.is_ok() && epochs.is_empty()) {
+            return Ok(false);
+        }
+        let enc = Self::encrypt_channel_secret(chat_key, channel_id, "join", secret)?;
+        tx.execute("DELETE FROM channel_key_epochs WHERE channel_id = ?1", params![channel_id])?;
+        tx.execute(
+            "UPDATE channels SET join_secret = ?2, key_epoch = 0, key_epoch_wanted = 0 WHERE channel_id = ?1",
+            params![channel_id, enc],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        if epoch > 0 {
+            self.insert_channel_key_epoch(channel_id, epoch, secret)?;
+        }
+        bump_channel_key_generation(channel_id);
+        Ok(true)
     }
 
     /// What adding, accepting or promoting a friend undoes: a notice still
@@ -7898,6 +8081,7 @@ impl Database {
             "INSERT OR IGNORE INTO friends_once_mutual (user_hash) VALUES (?1)",
             params![user_hash],
         )?;
+        tx.execute("DELETE FROM friend_requests_delivered WHERE user_hash = ?1", params![user_hash])?;
         let failed: Vec<i64> = tx
             .prepare(
                 "UPDATE chat_messages SET delivery = ?2 \
@@ -7990,6 +8174,7 @@ impl Database {
         // Nor the removal notice: a block sends nothing.
         Self::clear_friend_removal_locked(&tx, user_hash)?;
         tx.execute("DELETE FROM friends_once_mutual WHERE user_hash = ?1", params![user_hash])?;
+        tx.execute("DELETE FROM friend_requests_delivered WHERE user_hash = ?1", params![user_hash])?;
         tx.commit()?;
         Ok(())
     }
@@ -9657,6 +9842,32 @@ impl Database {
         Ok(updated)
     }
 
+    /// Queue again messages to `friend_hash` marked delivered that they may
+    /// never have got: not one they have read since. Their timers wait for
+    /// delivery once more. Returns the ones queued.
+    pub fn requeue_chat_messages(&self, friend_hash: &str, ids: &[i64]) -> anyhow::Result<Vec<i64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        Self::ensure_chat_timers_locked(&tx)?;
+        let mut requeued = Vec::with_capacity(ids.len());
+        for id in ids {
+            let changed = tx.execute(
+                "UPDATE chat_messages SET delivery = ?1 \
+                 WHERE id = ?2 AND friend_hash = ?3 AND direction = 'sent' AND delivery = ?4 AND seen = 0",
+                params![CHAT_QUEUED, id, friend_hash, CHAT_DELIVERED],
+            )?;
+            if changed > 0 {
+                tx.execute("UPDATE chat_message_timers SET expires_at = NULL WHERE message_id = ?1", params![id])?;
+                requeued.push(*id);
+            }
+        }
+        tx.commit()?;
+        Ok(requeued)
+    }
+
     /// Start a delivered message's disappearing timer, if it has one that has
     /// not started.
     fn start_sent_timer_locked(conn: &Connection, id: i64, now: i64) -> anyhow::Result<()> {
@@ -11084,7 +11295,9 @@ impl Database {
             let Some(chat_key) = self.chat_key.as_deref() else {
                 return Ok(());
             };
-            let Some(secret) = self.load_current_channel_secret_locked(conn, channel_id)? else {
+            // One that no longer opens leaves nothing to seal the notice with,
+            // as having none does, and must not keep the room from going.
+            let Ok(Some(secret)) = self.load_current_channel_secret_locked(conn, channel_id) else {
                 return Ok(());
             };
             Some(Self::encrypt_channel_secret(chat_key, channel_id, "departure", &secret)?)
@@ -19112,6 +19325,21 @@ impl Database {
                 now
             ],
         )?;
+        Self::ensure_download_history_scope_locked(conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO download_history_friends_only (file_hash)
+             SELECT LOWER(file_hash) FROM transfers WHERE file_hash = ?1 AND friends_only != 0",
+            params![file_hash],
+        )?;
+        // Finished as a file for everyone, it is one from then on.
+        if status == "completed" {
+            conn.execute(
+                "DELETE FROM download_history_friends_only WHERE file_hash = LOWER(?1)
+                   AND EXISTS(SELECT 1 FROM transfers WHERE file_hash = ?1)
+                   AND NOT EXISTS(SELECT 1 FROM transfers WHERE file_hash = ?1 AND friends_only != 0)",
+                params![file_hash],
+            )?;
+        }
         conn.execute(
             "DELETE FROM download_history WHERE file_hash IN (
                 SELECT file_hash FROM download_history
@@ -19119,6 +19347,17 @@ impl Database {
                 LIMIT -1 OFFSET ?1
             )",
             params![MAX_DOWNLOAD_HISTORY_ROWS],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the scope of files no longer in the download history.
+    fn prune_download_history_scope_locked(conn: &Connection) -> anyhow::Result<()> {
+        Self::ensure_download_history_scope_locked(conn)?;
+        conn.execute(
+            "DELETE FROM download_history_friends_only
+             WHERE file_hash NOT IN (SELECT LOWER(file_hash) FROM download_history)",
+            [],
         )?;
         Ok(())
     }
@@ -19310,6 +19549,7 @@ impl Database {
             "DELETE FROM download_history WHERE file_hash IN (?1, ?2, ?3)",
             params![file_hash, file_hash.to_ascii_lowercase(), file_hash.to_ascii_uppercase()],
         )?;
+        Self::prune_download_history_scope_locked(&conn)?;
         Ok(removed > 0)
     }
 
@@ -19320,7 +19560,7 @@ impl Database {
             "DELETE FROM download_history WHERE status = ?1",
             params![status],
         )?;
-        Ok(())
+        Self::prune_download_history_scope_locked(&conn)
     }
 
     /// Count download-history rows by status for the settings summary.
@@ -31568,6 +31808,18 @@ mod tests {
         db.set_chat_delivery(queued, CHAT_DELIVERED).unwrap();
         let sent_at = db.chat_expiries(&friend, &[queued]).unwrap()[0].1;
 
+        // Its connection turned out to be dead: queued again, its timer waiting
+        // again too. Not one the friend has read, nor another friend's.
+        assert!(db.requeue_chat_messages(&other, &[queued]).unwrap().is_empty());
+        assert_eq!(db.requeue_chat_messages(&friend, &[queued, i64::MAX]).unwrap(), vec![queued]);
+        assert!(db.chat_expiries(&friend, &[queued]).unwrap().is_empty());
+        assert_eq!(db.pending_chat_messages(&friend, 9).unwrap().len(), 1);
+        assert!(db.requeue_chat_messages(&friend, &[queued]).unwrap().is_empty(), "queued already");
+        db.set_chat_delivery(queued, CHAT_DELIVERED).unwrap();
+        db.conn.lock().execute("UPDATE chat_messages SET seen = 1 WHERE id = ?1", params![queued]).unwrap();
+        assert!(db.requeue_chat_messages(&friend, &[queued]).unwrap().is_empty(), "they have read it");
+        let sent_at = db.chat_expiries(&friend, &[queued]).unwrap()[0].1.min(sent_at);
+
         // Received: nothing counts until it is read.
         let received = db
             .insert_chat_message_ttl(&friend, "received", "hello", CHAT_DELIVERED, 0)
@@ -31644,6 +31896,135 @@ mod tests {
             .unwrap();
         assert_eq!(names.len(), 1);
         assert_eq!(names[&named.to_ascii_lowercase()], ("Big Buck Bunny.mkv".to_string(), 725_106_140));
+
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// With the chat key lost, rooms nobody here can run or read any more can be
+    /// removed, and a private one joined again by an invite. Rooms whose keys
+    /// still open are left alone.
+    #[test]
+    fn a_new_identity_lets_go_of_rooms_whose_keys_are_lost() {
+        let path = std::env::temp_dir().join(format!("ember-rooms-over-{}.db", uuid::Uuid::new_v4()));
+        let mut db = Database::open_at(&path).expect("open db");
+        let (owned, private, readable) = ("b1".repeat(16), "b2".repeat(16), "b3".repeat(16));
+        let key = "cd".repeat(32);
+        db.insert_channel(&owned, &key, "owned", "public", true, Some(&[1; 32]), None).unwrap();
+        db.insert_channel(&private, &key, "private", "private", false, None, Some(&[2; 32])).unwrap();
+        db.insert_channel_key_epoch(&private, 3, &[3; 32]).unwrap();
+        assert!(!db.replace_unreadable_channel_keys(&private, &[9; 32], 0).unwrap(), "its keys open");
+        db.chat_key = Some(Zeroizing::new([0x77; 32]));
+        db.insert_channel(&readable, &key, "readable", "private", true, Some(&[4; 32]), Some(&[5; 32])).unwrap();
+
+        db.start_over_as_someone_new().unwrap();
+        let room = |db: &Database, id: &str| db.get_channel(id).unwrap().unwrap();
+        assert!(!room(&db, &owned).is_owner && room(&db, &owned).in_room, "a member of it still");
+        assert!(!room(&db, &private).in_room);
+        assert!(room(&db, &readable).is_owner && room(&db, &readable).in_room);
+
+        assert!(!db.replace_unreadable_channel_keys(&owned, &[9; 32], 0).unwrap(), "public");
+        assert!(db.replace_unreadable_channel_keys(&private, &[9; 32], 2).unwrap());
+        assert_eq!(db.load_channel_join_secret(&private).unwrap(), Some([9; 32]));
+        assert_eq!(db.load_channel_key_epochs(&private).unwrap(), vec![(2, [9; 32])]);
+        assert_eq!(room(&db, &private).key_epoch, 2);
+        assert!(!db.replace_unreadable_channel_keys(&private, &[8; 32], 9).unwrap(), "once");
+        assert!(db.delete_channel(&owned, None).unwrap());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Whether a request reached someone is asked until they accept, and again
+    /// from the start for one removed since or by a new identity.
+    #[test]
+    fn a_delivered_friend_request_is_remembered_until_they_are_removed() {
+        let path = std::env::temp_dir().join(format!("ember-request-delivered-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let (waiting, accepted) = ("a1".repeat(16), "a2".repeat(16));
+        for (hash, mutual) in [(&waiting, 0), (&accepted, 1)] {
+            db.conn
+                .lock()
+                .execute(
+                    "INSERT INTO friends (user_hash, nickname, added_at, mutual) VALUES (?1, 'n', 0, ?2)",
+                    params![hash, mutual],
+                )
+                .unwrap();
+        }
+        assert!(db.friend_request_undelivered(&waiting).unwrap());
+        assert!(!db.friend_request_undelivered(&accepted).unwrap(), "they have accepted");
+        assert!(!db.friend_request_undelivered(&"a3".repeat(16)).unwrap(), "not on the list");
+        for hash in [&waiting, &accepted] {
+            db.note_friend_request_delivered(hash).unwrap();
+        }
+        assert!(!db.friend_request_undelivered(&waiting).unwrap());
+
+        Database::clear_friend_removal_locked(&db.conn.lock(), &waiting).unwrap();
+        assert!(!db.friend_request_undelivered(&waiting).unwrap(), "added again, and still has it");
+        let add = |hash: &String| {
+            let sql = "INSERT INTO friends (user_hash, nickname, added_at, mutual) VALUES (?1, 'n', 0, 0)";
+            db.conn.lock().execute(sql, params![hash]).unwrap();
+        };
+        db.remove_friend(&waiting).unwrap();
+        add(&waiting);
+        assert!(db.friend_request_undelivered(&waiting).unwrap(), "removed and added anew");
+        db.note_friend_request_delivered(&waiting).unwrap();
+        db.start_over_as_someone_new().unwrap();
+        for hash in [&waiting, &accepted] {
+            assert_eq!(db.friend_mutual(hash).unwrap(), Some(false));
+            assert!(db.friend_request_undelivered(hash).unwrap(), "a new identity has asked nobody");
+        }
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Cancelling a download deletes the row its friends-only mark is on. The
+    /// history keeps the mark, for when it is started again from there.
+    #[test]
+    fn the_download_history_remembers_friends_only_files() {
+        let path = std::env::temp_dir().join(format!("ember-history-scope-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let (friends, public) = ("ab".repeat(16), "cd".repeat(16));
+        for (id, hash, only) in [("t1", &friends, 1), ("t2", &public, 0)] {
+            db.conn
+                .lock()
+                .execute(
+                    "INSERT INTO transfers (id, file_name, file_hash, peer_id, peer_name, direction, status, started_at, friends_only)
+                     VALUES (?1, 'f.bin', ?2, '', '', 'download', 'queued', 0, ?3)",
+                    params![id, hash, only],
+                )
+                .unwrap();
+        }
+        let cancelled = |hash: &String| (hash.clone(), "f.bin".to_string(), 4, "cancelled");
+        db.record_download_history_batch(&[cancelled(&friends), cancelled(&public)]).unwrap();
+        db.remove_transfers(&["t1".to_string(), "t2".to_string()]).unwrap();
+
+        assert!(db.download_was_friends_only(&friends.to_ascii_uppercase()).unwrap(), "in any case");
+        assert!(!db.download_was_friends_only(&public).unwrap());
+        // Cancelled once more, before anything marked the new download.
+        db.record_download_history_batch(&[cancelled(&friends)]).unwrap();
+        assert!(db.download_was_friends_only(&friends).unwrap());
+        // Finished as a file for everyone, it is one.
+        db.conn
+            .lock()
+            .execute(
+                "INSERT INTO transfers (id, file_name, file_hash, peer_id, peer_name, direction, status, started_at, friends_only)
+                 VALUES ('t3', 'f.bin', ?1, '', '', 'download', 'queued', 0, 0)",
+                params![friends],
+            )
+            .unwrap();
+        db.record_download_history_batch(&[(friends.clone(), "f.bin".to_string(), 4, "completed")]).unwrap();
+        assert!(!db.download_was_friends_only(&friends).unwrap());
+        db.conn.lock().execute("UPDATE transfers SET friends_only = 1 WHERE id = 't3'", []).unwrap();
+        db.record_download_history_batch(&[cancelled(&friends)]).unwrap();
+        assert!(db.download_was_friends_only(&friends).unwrap());
+        db.remove_download_history(&friends).unwrap();
+        assert!(!db.download_was_friends_only(&friends).unwrap(), "nothing is kept of a row removed");
 
         drop(db);
         for suffix in ["", "-wal", "-shm"] {

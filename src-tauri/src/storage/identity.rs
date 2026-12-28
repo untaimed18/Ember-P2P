@@ -38,6 +38,26 @@ fn protection_recovery_step(marker: &[u8]) -> &'static str {
     }
 }
 
+/// There is an identity, or was, and it cannot be opened however often it is
+/// tried: the errors of [`NodeIdentity::load_or_create`] the user may answer
+/// with a new identity. Any other, such as a full disk or a file another
+/// program holds, says nothing against the identity itself.
+#[derive(Debug)]
+pub struct UnopenableIdentity(String);
+
+impl std::fmt::Display for UnopenableIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnopenableIdentity {}
+
+/// Left beside a new identity made in place of one that could not be opened,
+/// until the database has been told (`Database::start_over_as_someone_new`).
+/// It names the folder the old one is kept in.
+const START_OVER_OWED: &str = "identity-start-over.pending";
+
 /// Persistent node identity, equivalent to eMule's preferencesKad.dat + preferences.dat.
 /// The KAD ID and user hash are generated once and reused across sessions so other
 /// nodes recognize us in their routing tables and credit systems.
@@ -189,6 +209,77 @@ impl NodeIdentity {
         id.save(data_dir)
     }
 
+    /// Whether there is an identity, or a trace of one, in `data_dir`.
+    pub fn exists(data_dir: &Path) -> bool {
+        ["identity.json", "identity.json.ember-replace-bak", "identity.protected"]
+            .iter()
+            .any(|name| data_dir.join(name).exists())
+    }
+
+    /// Move an identity that cannot be opened out of the way, for a new one to
+    /// be made in its place, and with it the SecIdent and chat keys if they
+    /// cannot be either: sealed the same way, they are most often lost
+    /// together, and one left there keeps chat and channels locked and every
+    /// backup failing for good. Nothing is deleted: the folder the files are
+    /// kept in is returned.
+    pub fn set_aside(data_dir: &Path) -> anyhow::Result<std::path::PathBuf> {
+        // A key an interrupted save left parked, and that cannot be put back just
+        // now, may be a good one. Written anew over it, it would be lost.
+        let cryptkey = data_dir.join("cryptkey.dat");
+        for path in [&cryptkey, &data_dir.join(crate::storage::database::CHAT_KEY_FILE)] {
+            crate::security::recover_interrupted_replace(path);
+            if crate::security::interrupted_replace_backup_exists(path) {
+                anyhow::bail!(
+                    "{} is in use by another program. Close it, or restart your computer, and start Ember again.",
+                    path.display()
+                );
+            }
+        }
+        let name = format!("identity-set-aside-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let kept = data_dir.join(&name);
+        std::fs::create_dir_all(&kept)?;
+        // Before anything is moved, so a crash from here on does not lose it.
+        crate::security::atomic_write(&data_dir.join(START_OVER_OWED), name.as_bytes(), false)?;
+        let opens = |stored: &[u8]| crate::storage::secret_store::unprotect(stored).is_ok();
+        // Only what is there and cannot be opened: a file that could not be
+        // read just now is left alone.
+        if std::fs::read(&cryptkey).is_ok_and(|stored| !opens(&stored)) {
+            std::fs::rename(&cryptkey, kept.join("cryptkey.dat"))
+                .map_err(|e| anyhow::anyhow!("could not move cryptkey.dat to {}: {e}", kept.display()))?;
+        }
+        crate::storage::database::replace_unopenable_chat_key(data_dir, &kept)?;
+        // The marker last: with the identity gone and it still there, the next
+        // start refuses to make a new one, as it should while this is half done.
+        for name in ["identity.json", "identity.json.ember-replace-bak", "identity.protected"] {
+            match std::fs::rename(data_dir.join(name), kept.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow::anyhow!("could not move {name} to {}: {e}", kept.display())),
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether the database has yet to be told of a new identity made by
+    /// [`Self::set_aside`]. Not when that stopped before the old one was moved:
+    /// it may open after all by now, and then nobody is new.
+    pub fn start_over_owed(data_dir: &Path) -> bool {
+        std::fs::read_to_string(data_dir.join(START_OVER_OWED)).is_ok_and(|name| {
+            let kept = data_dir.join(name.trim());
+            ["identity.json", "identity.protected"].iter().any(|moved| kept.join(moved).exists())
+        })
+    }
+
+    /// It has, or a backup brought back an identity and a database together.
+    pub fn start_over_done(data_dir: &Path) {
+        match std::fs::remove_file(data_dir.join(START_OVER_OWED)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("Could not remove {START_OVER_OWED}: {e}");
+            }
+            _ => {}
+        }
+    }
+
     /// Load identity from disk, or generate and save a new one.
     ///
     /// Identity loss silently rotates `user_hash` / `ember_hash`, which breaks
@@ -229,14 +320,15 @@ impl NodeIdentity {
                         // which file it actually needs back.
                         let scheme = protection_scheme_description(&marker);
                         let recovery = protection_recovery_step(&marker);
-                        anyhow::bail!(
+                        return Err(UnopenableIdentity(format!(
                             "Identity protection downgrade detected at {}: this installation has \
                              previously stored {}, but identity.json is now plaintext. Refusing \
                              the replacement to prevent silent identity takeover. {}",
                             path.display(),
                             scheme,
                             recovery
-                        );
+                        ))
+                        .into());
                     }
                 }
                 let data = match crate::storage::secret_store::unprotect(&raw) {
@@ -275,7 +367,7 @@ impl NodeIdentity {
                                      corrupt";
                         #[cfg(not(target_os = "windows"))]
                         let cause = "could not be unwrapped with this machine's key store";
-                        return Err(anyhow::anyhow!(
+                        return Err(UnopenableIdentity(format!(
                             "Identity file at {} {} ({}). {}Refusing to generate a new identity \
                              automatically because this would permanently reset your KAD ID, \
                              user hash, friend relationships, and upload credits. {}",
@@ -284,7 +376,8 @@ impl NodeIdentity {
                             unwrap_err,
                             backup_note,
                             recovery
-                        ));
+                        ))
+                        .into());
                     }
                 };
                 match serde_json::from_slice::<NodeIdentity>(&data) {
@@ -364,12 +457,16 @@ impl NodeIdentity {
                                 Zeroizing::new(crate::storage::secret_store::protect(&updated)?);
                             crate::security::atomic_write(&path, &protected, true)?;
                         }
-                        if was_protected || migrated {
-                            crate::security::atomic_write(
-                                &protected_marker,
-                                PROTECTION_MARKER,
-                                true,
-                            )?;
+                        // The identity is open: that its marker cannot be
+                        // written, on a full disk say, is no reason to stop.
+                        if (was_protected || migrated)
+                            && !std::fs::read(&protected_marker).is_ok_and(|held| held == PROTECTION_MARKER)
+                        {
+                            if let Err(e) =
+                                crate::security::atomic_write(&protected_marker, PROTECTION_MARKER, true)
+                            {
+                                tracing::warn!("Could not write identity.protected: {e}");
+                            }
                         }
                         info!(
                             "Loaded persistent identity (KAD ID={}…)",
@@ -392,7 +489,7 @@ impl NodeIdentity {
                                 String::new()
                             }
                         };
-                        Err(anyhow::anyhow!(
+                        Err(UnopenableIdentity(format!(
                             "Identity file at {} is corrupt ({}). {}\
                              Refusing to generate a new identity automatically because this would \
                              permanently reset your KAD ID, user hash, friend relationships, and \
@@ -402,6 +499,7 @@ impl NodeIdentity {
                             parse_err,
                             backup_note
                         ))
+                        .into())
                     }
                 }
             }
@@ -421,7 +519,7 @@ impl NodeIdentity {
                     } else {
                         "identity.protected"
                     };
-                    anyhow::bail!(
+                    let missing = format!(
                         "Identity file at {} is missing, but this installation has stored an \
                          identity before ({}). Refusing to generate a new identity automatically \
                          because this would permanently reset your KAD ID, user hash, friend \
@@ -431,6 +529,11 @@ impl NodeIdentity {
                         path.display(),
                         evidence
                     );
+                    // Parked, it is there, and may well be put back next time.
+                    if parked {
+                        anyhow::bail!(missing);
+                    }
+                    return Err(UnopenableIdentity(missing).into());
                 }
                 let id = Self::generate()?;
                 let data = Zeroizing::new(serde_json::to_vec_pretty(&id)?);
@@ -515,6 +618,100 @@ mod tests {
         std::fs::remove_file(dir.join("identity.protected")).unwrap();
         NodeIdentity::load_or_create(&dir).expect("a genuine first run still mints");
         assert!(dir.join("identity.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What the user agrees to when the identity can't be opened: the old one
+    /// kept, whole, and a new one made.
+    #[test]
+    fn an_identity_set_aside_is_kept_and_makes_way_for_a_new_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-identity-aside-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = NodeIdentity::load_or_create(&dir).unwrap();
+        let sealed = std::fs::read(dir.join("identity.json")).unwrap();
+
+        let kept = NodeIdentity::set_aside(&dir).unwrap();
+        assert_eq!(std::fs::read(kept.join("identity.json")).unwrap(), sealed);
+        assert!(kept.join("identity.protected").exists());
+        let new = NodeIdentity::load_or_create(&dir).unwrap();
+        assert_ne!(new.ember_hash, old.ember_hash);
+        // Moved back by hand, it is the identity again.
+        assert_eq!(NodeIdentity::load_or_create(&kept).unwrap().ember_hash, old.ember_hash);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The keys lost with it go too, or chat and channels stay locked and no
+    /// backup can be made; one that still opens stays where it is.
+    #[test]
+    fn keys_that_cannot_be_opened_are_set_aside_with_the_identity() {
+        let dir = std::env::temp_dir().join(format!("ember-identity-keys-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seal = |plain: &[u8]| crate::storage::secret_store::protect(plain).unwrap();
+        let mut lost = seal(&[7; 32]);
+        *lost.last_mut().unwrap() ^= 1;
+        assert!(crate::storage::secret_store::unprotect(&lost).is_err());
+        let chat_key = || {
+            let stored = std::fs::read(dir.join("chat-history.key")).unwrap();
+            crate::storage::secret_store::unprotect(&stored).unwrap().to_vec()
+        };
+
+        // Only an identity that is beyond opening is offered to be replaced.
+        let replaceable = |dir: &Path| {
+            NodeIdentity::load_or_create(dir).unwrap_err().downcast_ref::<UnopenableIdentity>().is_some()
+        };
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("identity.json"), &lost).unwrap();
+        assert!(replaceable(&other));
+        std::fs::remove_file(other.join("identity.json")).unwrap();
+        std::fs::write(other.join("identity.protected"), PROTECTION_MARKER).unwrap();
+        assert!(replaceable(&other), "gone, and there once");
+        // There, and not readable as a file.
+        std::fs::create_dir_all(other.join("identity.json")).unwrap();
+        assert!(!replaceable(&other));
+
+        let usable = seal(b"keypair");
+        std::fs::write(dir.join("cryptkey.dat"), &usable).unwrap();
+        std::fs::write(dir.join("chat-history.key"), seal(&[7; 32])).unwrap();
+        assert!(!NodeIdentity::exists(&dir));
+        NodeIdentity::load_or_create(&dir).unwrap();
+        // A marker another program holds does not stop one that opens.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let marker = dir.join("identity.protected");
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&marker).unwrap();
+            assert!(std::fs::read(&marker).is_err());
+            NodeIdentity::load_or_create(&dir).unwrap();
+            drop(held);
+        }
+        assert!(NodeIdentity::exists(&dir) && !NodeIdentity::start_over_owed(&dir));
+        let first = NodeIdentity::set_aside(&dir).unwrap();
+        assert!(NodeIdentity::start_over_owed(&dir));
+        std::fs::rename(first.join("identity.json"), dir.join("identity.json")).unwrap();
+        std::fs::rename(first.join("identity.protected"), dir.join("identity.protected")).unwrap();
+        assert!(!NodeIdentity::start_over_owed(&dir), "the old one never moved");
+        std::fs::rename(dir.join("identity.json"), first.join("identity.json")).unwrap();
+        std::fs::remove_file(dir.join("identity.protected")).unwrap();
+        assert!(NodeIdentity::start_over_owed(&dir));
+        NodeIdentity::start_over_done(&dir);
+        assert!(!NodeIdentity::start_over_owed(&dir));
+        assert_eq!(std::fs::read(dir.join("cryptkey.dat")).unwrap(), usable);
+        assert_eq!(chat_key(), [7; 32]);
+        let _ = std::fs::remove_dir_all(first);
+
+        std::fs::write(dir.join("cryptkey.dat"), &lost).unwrap();
+        std::fs::write(dir.join("chat-history.key"), &lost).unwrap();
+        let kept = NodeIdentity::set_aside(&dir).unwrap();
+        assert!(!dir.join("cryptkey.dat").exists(), "a new one is made as the network starts");
+        for name in ["cryptkey.dat", "chat-history.key"] {
+            assert_eq!(std::fs::read(kept.join(name)).unwrap(), lost);
+        }
+        assert!(chat_key().len() == 32 && chat_key() != [7; 32]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

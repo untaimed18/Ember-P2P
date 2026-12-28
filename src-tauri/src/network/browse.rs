@@ -350,6 +350,13 @@ pub(crate) fn friend_marked_friends_only(friend: [u8; 16], file_hash: &[u8; 16])
     with_friend_scopes(|scopes| scopes.marks(friend, file_hash))
 }
 
+/// Whether any friend told us `file_hash` is friends-only on their side, for a
+/// download that names none of them: started again from its history, or from a
+/// copied link.
+pub(crate) fn any_friend_marked_friends_only(file_hash: &[u8; 16]) -> bool {
+    with_friend_scopes(|scopes| scopes.friends.values().any(|scope| scope.restricted.contains(file_hash)))
+}
+
 /// Drop what a removed or blocked friend told us. The global overflow flag is
 /// deliberately left set: it stands for restrictions already lost.
 pub(crate) fn forget_friend_scope(friend: [u8; 16]) {

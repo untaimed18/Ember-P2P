@@ -295,7 +295,7 @@ fn keep_dial_refusal(err: anyhow::Error, refused: Option<FriendDialRefused>) -> 
 const RETRACTION_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const RETRACTION_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long the courier holds the socket open after its last frame, waiting for
-/// the peer to hang up first. See the tail of [`send_friend_request_retraction`].
+/// the peer to hang up first. See the tail of [`deliver_friend_request_verdict_over`].
 const RETRACTION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Establishes a persistent outbound friend session. Performs the full
@@ -384,117 +384,16 @@ pub async fn open_and_run_friend_session(
 /// withdrawal has to follow the same greeting every other dial sends — and the
 /// `OP_HELLOANSWER` is read before writing it, because that answer is the proof
 /// the peer accepted the greeting and is now dispatching frames.
-#[allow(clippy::too_many_arguments)]
-pub async fn send_friend_request_retraction(
-    addr: SocketAddr,
-    expected_ember_hash: [u8; 16],
-    our_user_hash: [u8; 16],
-    our_ember_hash: [u8; 16],
-    our_nickname: String,
-    our_client_id: u32,
-    tcp_port: u16,
-    udp_port: u16,
-    obfuscate: bool,
-    ed25519_pubkey: Option<[u8; 32]>,
-    ed25519_secret_key: Option<[u8; 32]>,
-) -> anyhow::Result<()> {
-    send_friend_request_verdict(
-        addr,
-        EMBER_EXT_FRIEND_RETRACT,
-        expected_ember_hash,
-        our_user_hash,
-        our_ember_hash,
-        our_nickname,
-        our_client_id,
-        tcp_port,
-        udp_port,
-        obfuscate,
-        ed25519_pubkey,
-        ed25519_secret_key,
-    )
-    .await
-}
-
-/// Tell `expected_ember_hash` that the friend request *they* sent is refused.
 ///
-/// The same courier as the withdrawal above and for the same reasons — they
-/// are not a friend, so a friend session would refuse the dial, and neither
-/// message is worth loosening that guard for. Only the sub-type differs.
+/// `ext_type` says which verdict it is: a withdrawal of our request, a decline
+/// of theirs, or a notice that we removed them. `still_owed` is asked once they
+/// have answered, right before it is sent: adding them back in the meantime
+/// takes it back, and it would undo the request that adding sent.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_friend_request_decline(
-    addr: SocketAddr,
-    expected_ember_hash: [u8; 16],
-    our_user_hash: [u8; 16],
-    our_ember_hash: [u8; 16],
-    our_nickname: String,
-    our_client_id: u32,
-    tcp_port: u16,
-    udp_port: u16,
-    obfuscate: bool,
-    ed25519_pubkey: Option<[u8; 32]>,
-    ed25519_secret_key: Option<[u8; 32]>,
-) -> anyhow::Result<()> {
-    send_friend_request_verdict(
-        addr,
-        EMBER_EXT_FRIEND_DECLINE,
-        expected_ember_hash,
-        our_user_hash,
-        our_ember_hash,
-        our_nickname,
-        our_client_id,
-        tcp_port,
-        udp_port,
-        obfuscate,
-        ed25519_pubkey,
-        ed25519_secret_key,
-    )
-    .await
-}
-
-/// Tell `expected_ember_hash` we removed them from our friends, so their side
-/// stops sending to someone who no longer takes it. The same courier as the
-/// two above: they are no longer a friend here, so a friend session would
-/// refuse the dial.
-#[allow(clippy::too_many_arguments)]
-pub async fn send_friend_removed_notice(
-    addr: SocketAddr,
-    expected_ember_hash: [u8; 16],
-    our_user_hash: [u8; 16],
-    our_ember_hash: [u8; 16],
-    our_nickname: String,
-    our_client_id: u32,
-    tcp_port: u16,
-    udp_port: u16,
-    obfuscate: bool,
-    ed25519_pubkey: Option<[u8; 32]>,
-    ed25519_secret_key: Option<[u8; 32]>,
-) -> anyhow::Result<()> {
-    send_friend_request_verdict(
-        addr,
-        EMBER_EXT_FRIEND_REMOVED,
-        expected_ember_hash,
-        our_user_hash,
-        our_ember_hash,
-        our_nickname,
-        our_client_id,
-        tcp_port,
-        udp_port,
-        obfuscate,
-        ed25519_pubkey,
-        ed25519_secret_key,
-    )
-    .await
-}
-
-/// The shared dial behind a withdrawal, a decline and a removal notice.
-///
-/// `ext_type` is the only thing that differs between them: both are one
-/// body-less `OP_EMBER_EXT` frame delivered to somebody who is not a friend,
-/// and both depend on the same handshake to prove who is saying it.
-#[allow(clippy::too_many_arguments)]
-async fn send_friend_request_verdict(
+pub async fn send_friend_request_verdict(
     addr: SocketAddr,
     ext_type: u8,
+    still_owed: impl std::future::Future<Output = bool>,
     expected_ember_hash: [u8; 16],
     our_user_hash: [u8; 16],
     our_ember_hash: [u8; 16],
@@ -503,34 +402,123 @@ async fn send_friend_request_verdict(
     tcp_port: u16,
     udp_port: u16,
     obfuscate: bool,
-    ed25519_pubkey: Option<[u8; 32]>,
-    ed25519_secret_key: Option<[u8; 32]>,
+    our_pk: [u8; 32],
+    our_sk: [u8; 32],
 ) -> anyhow::Result<()> {
-    let our_pk =
-        ed25519_pubkey.ok_or_else(|| anyhow::anyhow!(secure_stream::UPGRADE_REQUIRED_ERROR))?;
-    let our_sk =
-        ed25519_secret_key.ok_or_else(|| anyhow::anyhow!(secure_stream::UPGRADE_REQUIRED_ERROR))?;
-
     check_friend_dial(addr)?;
     let stream = tokio::time::timeout(RETRACTION_DIAL_TIMEOUT, crate::net_bind::tcp_connect(addr))
         .await
         .map_err(|_| anyhow::anyhow!("TCP connect timeout"))??;
     super::multi_source::tune_peer_stream(&stream);
     let (raw_r, raw_w) = stream.into_split();
+    deliver_friend_request_verdict_over(
+        Box::new(raw_r),
+        Box::new(raw_w),
+        Some(addr),
+        ext_type,
+        still_owed,
+        expected_ember_hash,
+        our_user_hash,
+        our_ember_hash,
+        our_nickname,
+        our_client_id,
+        tcp_port,
+        udp_port,
+        obfuscate,
+        our_pk,
+        our_sk,
+    )
+    .await
+}
 
+/// How long to try for a relayed session to deliver a verdict over: the wait
+/// for them to take it, and joining it.
+const VERDICT_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Deliver a withdrawal, a decline or a removal notice over the server relay,
+/// to someone no dial of ours reaches. They take it as an offer from a friend,
+/// or, not having added us, as one from someone with their Friend Code.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_friend_verdict_over_relay(
+    rendezvous_url: &str,
+    ext_type: u8,
+    still_owed: impl std::future::Future<Output = bool>,
+    expected_ember_hash: [u8; 16],
+    our_user_hash: [u8; 16],
+    our_ember_hash: [u8; 16],
+    our_nickname: String,
+    our_client_id: u32,
+    tcp_port: u16,
+    udp_port: u16,
+    obfuscate: bool,
+    ed25519_pubkey: [u8; 32],
+    ed25519_secret_key: [u8; 32],
+) -> anyhow::Result<()> {
+    let offered = Arc::new(std::sync::Mutex::new(None));
+    let relayed = relay_friend(
+        rendezvous_url,
+        our_ember_hash,
+        expected_ember_hash,
+        &ed25519_pubkey,
+        &ed25519_secret_key,
+        tokio::time::Instant::now() + VERDICT_RELAY_TIMEOUT,
+        offered.clone(),
+    )
+    .await;
+    let stream = match relayed {
+        Ok(stream) => stream,
+        Err(e) => {
+            abandon_offered_ticket(&offered).await;
+            anyhow::bail!(e);
+        }
+    };
+    let (reader, writer) = tokio::io::split(stream);
+    deliver_friend_request_verdict_over(
+        Box::new(reader),
+        Box::new(writer),
+        None,
+        ext_type,
+        still_owed,
+        expected_ember_hash,
+        our_user_hash,
+        our_ember_hash,
+        our_nickname,
+        our_client_id,
+        tcp_port,
+        udp_port,
+        obfuscate,
+        ed25519_pubkey,
+        ed25519_secret_key,
+    )
+    .await
+}
+
+/// The conversation itself, over a connection already made: to `dialled`, or
+/// through the relay.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_friend_request_verdict_over(
+    raw_r: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    raw_w: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    dialled: Option<SocketAddr>,
+    ext_type: u8,
+    still_owed: impl std::future::Future<Output = bool>,
+    expected_ember_hash: [u8; 16],
+    our_user_hash: [u8; 16],
+    our_ember_hash: [u8; 16],
+    our_nickname: String,
+    our_client_id: u32,
+    tcp_port: u16,
+    udp_port: u16,
+    obfuscate: bool,
+    our_pk: [u8; 32],
+    our_sk: [u8; 32],
+) -> anyhow::Result<()> {
     // `initiate` refuses any peer whose authenticated static key does not match
     // `expected_ember_hash`, so a stale address cannot make us announce a
     // withdrawal to whoever happens to answer on it now.
     let secure = tokio::time::timeout(
         RETRACTION_HANDSHAKE_TIMEOUT,
-        secure_stream::initiate(
-            Box::new(raw_r),
-            Box::new(raw_w),
-            our_ember_hash,
-            expected_ember_hash,
-            our_pk,
-            our_sk,
-        ),
+        secure_stream::initiate(raw_r, raw_w, our_ember_hash, expected_ember_hash, our_pk, our_sk),
     )
     .await
     .map_err(|_| anyhow::anyhow!("secure handshake timeout"))??;
@@ -575,14 +563,34 @@ async fn send_friend_request_verdict(
         .await
         .context("failed to complete the eMule greeting")?;
 
-    write_packet(
-        &mut writer,
-        OP_EMULEPROT,
-        OP_EMBER_EXT,
-        &build_ember_ext(ext_type, &[]),
-    )
-    .await
-    .context("failed to send the friend-request verdict")?;
+    if !still_owed.await {
+        anyhow::bail!("it was taken back before it was sent");
+    }
+    // One who has accepted meanwhile has no request of ours left to take back,
+    // and would keep us as a friend for good; one who has not has no friend to
+    // remove. So a withdrawal says both.
+    let also = (ext_type == EMBER_EXT_FRIEND_RETRACT).then_some(EMBER_EXT_FRIEND_REMOVED);
+    for said in std::iter::once(ext_type).chain(also) {
+        write_packet(&mut writer, OP_EMULEPROT, OP_EMBER_EXT, &build_ember_ext(said, &[]))
+            .await
+            .context("failed to send the friend-request verdict")?;
+    }
+
+    let Some(at) = dialled else {
+        // Through the relay the end of the stream is the server's word, not
+        // theirs: it hangs up on both as either closes, and may drop what it
+        // had yet to pass on. So they are given the time to read it with the
+        // connection open. That it ends sooner, however it does, is them
+        // hanging up on someone who is no friend any more.
+        let _ = tokio::time::timeout(
+            RETRACTION_DRAIN_TIMEOUT,
+            tokio::io::copy(&mut reader, &mut tokio::io::sink()),
+        )
+        .await;
+        let _ = writer.shutdown().await;
+        log_verdict_delivered(ext_type, "over the relay", &expected_ember_hash);
+        return Ok(());
+    };
 
     // This connection has said everything it was opened to say, but it is the
     // peer that has to hang up first. TCP delivers in order, so the peer
@@ -613,20 +621,23 @@ async fn send_friend_request_verdict(
         // is merely slow to hang up. Failing here would re-dial a peer that
         // has already acted on the withdrawal.
         Err(_) => {
-            debug!("Peer at {addr} did not close after the withdrawal; treating it as delivered")
+            debug!("Peer at {at} did not close after the withdrawal; treating it as delivered")
         }
     }
+    log_verdict_delivered(ext_type, &format!("at {at}"), &expected_ember_hash);
+    Ok(())
+}
+
+fn log_verdict_delivered(ext_type: u8, how: &str, to: &[u8; 16]) {
     info!(
-        "Delivered friend-request {} at {} ({})",
+        "Delivered friend-request {} {how} ({})",
         match ext_type {
             EMBER_EXT_FRIEND_DECLINE => "decline",
             EMBER_EXT_FRIEND_REMOVED => "removal",
             _ => "withdrawal",
         },
-        addr,
-        crate::security::short_hash(&expected_ember_hash)
+        crate::security::short_hash(to)
     );
-    Ok(())
 }
 
 /// Like [`open_and_run_friend_session`] but drives the full Ember
@@ -825,7 +836,7 @@ pub async fn run_friend_session_over_transport(
             }
             None => {}
         }
-        sessions.insert(peer_ember_hash, ember_session_handle.clone());
+        super::upload::claim_session_slot(&mut sessions, peer_ember_hash, &ember_session_handle);
     }
 
     // Only send the friend request once the slot is reserved. If
@@ -841,13 +852,11 @@ pub async fn run_friend_session_over_transport(
     )
     .await
     {
-        let mut sessions = ember_sessions.write().await;
-        let remove_current = sessions
-            .get(&peer_ember_hash)
-            .is_some_and(|current| current.tx.same_channel(&ember_session_handle.tx));
-        if remove_current {
-            sessions.remove(&peer_ember_hash);
-        }
+        super::upload::release_session_slot(
+            &mut *ember_sessions.write().await,
+            peer_ember_hash,
+            &ember_session_handle,
+        );
         return Err(anyhow::Error::from(e).context("failed to send OP_EMBER_FRIEND_REQ"));
     }
 
@@ -1109,6 +1118,8 @@ pub async fn run_friend_session_over_transport(
                                             peer_ip: addr.ip().to_string(),
                                             peer_port: session_listen_port,
                                             verified: ember_hash_binding_verified,
+                                            // Dialled as a friend's.
+                                            reply_tx: None,
                                         },
                                     }).await;
                                 }
@@ -1515,7 +1526,14 @@ pub async fn run_friend_session_over_transport(
                                         ),
                                     }
                                 }
-                                (OP_EMULEPROT, OP_EMBER_KEEPALIVE) => {}
+                                (OP_EMULEPROT, OP_EMBER_KEEPALIVE) => {
+                                    super::upload::return_to_direct_session(
+                                        &session_ember_sessions,
+                                        peer_ember_hash,
+                                        &session_ember_session_handle,
+                                    )
+                                    .await;
+                                }
                                 _ => {
                                     debug!("Friend session ignoring proto=0x{proto:02X} op=0x{opcode:02X} from {addr}");
                                 }
@@ -1528,6 +1546,14 @@ pub async fn run_friend_session_over_transport(
                             // (vs. a clean keepalive-stall disconnect) is
                             // invisible at default log verbosity.
                             warn!("Friend session read error from {addr}: {e}");
+                            // Closed from their end, so the connection carried
+                            // what was sent on it. A relay closes for its own
+                            // reasons, and says nothing of the friend.
+                            if !relayed && e.kind() == std::io::ErrorKind::UnexpectedEof {
+                                crate::network::unconfirmed_chat::heard(
+                                    session_ember_session_handle.session_id(),
+                                );
+                            }
                             break;
                         }
                     }
@@ -1586,21 +1612,11 @@ pub async fn run_friend_session_over_transport(
         reader_task.abort();
         let _ = reader_task.await;
 
-        {
-            let mut sessions = session_ember_sessions.write().await;
-            let remove_current = sessions
-                .get(&peer_ember_hash)
-                .is_some_and(|current| current.tx.same_channel(&session_ember_session_handle.tx));
-            if remove_current {
-                sessions.remove(&peer_ember_hash);
-            } else {
-                debug!(
-                    "Friend session to {} ended, but a newer session for {} is active; preserving it",
-                    addr,
-                    crate::security::short_hash(&peer_ember_hash)
-                );
-            }
-        }
+        super::upload::release_session_slot(
+            &mut *session_ember_sessions.write().await,
+            peer_ember_hash,
+            &session_ember_session_handle,
+        );
         let _ = session_ul_event_tx
             .send(UploadEvent {
                 transfer_id: String::new(),
@@ -2581,7 +2597,31 @@ async fn relay_friend(
         ),
     )
     .await
-    .map_err(|_| "friend relay ticket offer timed out".to_string())??;
+    .map_err(|_| "friend relay ticket offer timed out".to_string())?;
+    let offer = match offer {
+        Ok(offer) => offer,
+        // Someone who has not added us back has nothing registered for us. Our
+        // request can still reach them by the code they gave out.
+        Err(refused) if refused.contains("403") => {
+            let Some(secret) = crate::network::friend_intro::friend_intro_secret(&friend_ember_hash) else {
+                return Err(refused);
+            };
+            tokio::time::timeout_at(
+                deadline,
+                crate::network::rendezvous::offer_introduction_relay_ticket(
+                    rendezvous_url,
+                    &our_ember_hash,
+                    &friend_ember_hash,
+                    our_pubkey,
+                    secret_key,
+                    &secret,
+                ),
+            )
+            .await
+            .map_err(|_| "friend request relay ticket offer timed out".to_string())??
+        }
+        Err(e) => return Err(e),
+    };
 
     *offered_ticket
         .lock()
@@ -3172,10 +3212,18 @@ mod tests {
                 Some((EMBER_EXT_FRIEND_RETRACT, &[][..])),
                 "the withdrawal carries its sub-type and nothing else"
             );
+            let (_, _, payload) = read_packet_inner(&mut server_r).await.expect("removal");
+            assert_eq!(
+                parse_ember_ext(&payload),
+                Some((EMBER_EXT_FRIEND_REMOVED, &[][..])),
+                "for a peer who has accepted meanwhile"
+            );
         });
 
-        send_friend_request_retraction(
+        send_friend_request_verdict(
             addr,
+            EMBER_EXT_FRIEND_RETRACT,
+            async { true },
             peer_ember_hash,
             [0x11; 16],
             our_ember_hash,
@@ -3184,8 +3232,8 @@ mod tests {
             4662,
             4672,
             false,
-            Some(our_pk_bytes),
-            Some(our_sk_bytes),
+            our_pk_bytes,
+            our_sk_bytes,
         )
         .await
         .expect("withdrawal must reach a well-behaved peer");
@@ -3194,6 +3242,92 @@ mod tests {
             .await
             .expect("mock peer must not hang")
             .expect("mock peer must not panic");
+    }
+
+    /// Over the relay a verdict counts as delivered though the connection ends
+    /// in a reset, as the server ends it, and one taken back while they were
+    /// answering is not sent.
+    #[tokio::test]
+    async fn a_relayed_verdict_is_delivered_and_one_taken_back_is_not_sent() {
+        /// Reads as the relay's WebSocket does once the server has dropped it.
+        struct EndsInReset<R>(R);
+        impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for EndsInReset<R> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let before = buf.filled().len();
+                let polled = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+                if matches!(polled, std::task::Poll::Ready(Ok(()))) && buf.filled().len() == before {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+                }
+                polled
+            }
+        }
+
+        for owed in [true, false] {
+            let (our_sk, peer_sk) = (SigningKey::generate(&mut OsRng), SigningKey::generate(&mut OsRng));
+            let hash = |sk: &SigningKey| crate::network::ember::crypto::node_id_from_public_key(&sk.verifying_key());
+            let (our_hash, peer_hash) = (hash(&our_sk), hash(&peer_sk));
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let peer = tokio::spawn(async move {
+                let (mut raw_r, raw_w) = tokio::io::split(theirs);
+                let first = raw_r.read_u8().await.expect("discriminator");
+                let secure = super::secure_stream::accept_after_first(
+                    Box::new(raw_r),
+                    Box::new(raw_w),
+                    first,
+                    peer_hash,
+                    peer_sk.verifying_key().to_bytes(),
+                    peer_sk.to_bytes(),
+                )
+                .await
+                .expect("secure accept");
+                let (mut reader, mut writer) = (secure.reader, secure.writer);
+                read_packet_inner(&mut reader).await.expect("hello");
+                let answer = build_hello_answer_with_buddy_opts(
+                    &[0x22; 16],
+                    0,
+                    4662,
+                    "peer",
+                    None,
+                    &HelloOptions::default_for_udp_port(4672),
+                );
+                write_packet(&mut writer, OP_EDONKEYHEADER, OP_HELLOANSWER, &answer).await.expect("answer");
+                let mut heard = Vec::new();
+                while heard.len() < 2 {
+                    let Ok((_, opcode, payload)) = read_packet_inner(&mut reader).await else { break };
+                    if opcode == OP_EMBER_EXT {
+                        heard.push(parse_ember_ext(&payload).expect("a verdict").0);
+                    }
+                }
+                heard
+            });
+            let (raw_r, raw_w) = tokio::io::split(ours);
+            let sent = deliver_friend_request_verdict_over(
+                Box::new(EndsInReset(raw_r)),
+                Box::new(raw_w),
+                None,
+                EMBER_EXT_FRIEND_RETRACT,
+                async move { owed },
+                peer_hash,
+                [0x11; 16],
+                our_hash,
+                "tester".to_string(),
+                0,
+                4662,
+                4672,
+                false,
+                our_sk.verifying_key().to_bytes(),
+                our_sk.to_bytes(),
+            )
+            .await;
+            assert_eq!(sent.is_ok(), owed, "{sent:?}");
+            let heard = tokio::time::timeout(std::time::Duration::from_secs(5), peer).await.unwrap().unwrap();
+            let expected: &[u8] = if owed { &[EMBER_EXT_FRIEND_RETRACT, EMBER_EXT_FRIEND_REMOVED] } else { &[] };
+            assert_eq!(heard, expected);
+        }
     }
 
     /// A stale address may now answer for somebody else. Announcing a
@@ -3236,8 +3370,10 @@ mod tests {
             .await;
         });
 
-        let result = send_friend_request_retraction(
+        let result = send_friend_request_verdict(
             addr,
+            EMBER_EXT_FRIEND_RETRACT,
+            async { true },
             intended_hash,
             [0x11; 16],
             our_ember_hash,
@@ -3246,8 +3382,8 @@ mod tests {
             4662,
             4672,
             false,
-            Some(our_pk_bytes),
-            Some(our_sk_bytes),
+            our_pk_bytes,
+            our_sk_bytes,
         )
         .await;
 

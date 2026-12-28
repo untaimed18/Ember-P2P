@@ -50,6 +50,7 @@ mod sources;
 mod state;
 mod transfer_events;
 mod udp;
+pub(crate) mod unconfirmed_chat;
 pub mod upnp;
 #[cfg(test)]
 mod tests;
@@ -138,6 +139,11 @@ use self::command::handle_command;
 /// what their browse answers and offers said this run.
 pub(crate) fn friend_marked_friends_only(friend: [u8; 16], file_hash: &[u8; 16]) -> bool {
     browse::friend_marked_friends_only(friend, file_hash)
+}
+
+/// See [`browse::any_friend_marked_friends_only`].
+pub(crate) fn any_friend_marked_friends_only(file_hash: &[u8; 16]) -> bool {
+    browse::any_friend_marked_friends_only(file_hash)
 }
 use self::host_port_map::HostPortMap;
 use self::ember_buddies::{drive_buddy_lookups, unmet_buddy_of, BuddyLookups, BuddySessions};
@@ -1358,6 +1364,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         friend_search_followup_at: None,
         friend_search_followup_done: false,
         friend_reconnect_last: HashMap::new(),
+        friend_verdicts_answered: HashMap::new(),
         tracker_registry: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         nat_info: ember::nat::NatInfo::unknown(),
         nat_probe_generation: 0,

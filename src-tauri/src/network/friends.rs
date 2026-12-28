@@ -1043,7 +1043,144 @@ pub(crate) enum FriendRequestVerdict {
     Remove,
 }
 
+/// How long after someone was told we refused or removed them a request of
+/// theirs is taken for one sent before they heard.
+const VERDICT_CROSSED: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Tell `peer`, on the session they just opened, what we still owe them to
+/// hear. A courier's own dial cannot reach someone behind a firewall, while
+/// they reach us. Whether their request is thereby answered, and so not to be
+/// queued: not when all we owed was a withdrawal of our own, which leaves
+/// theirs standing.
+pub(super) async fn answer_owed_verdicts(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    peer: [u8; 16],
+    reply_tx: &mpsc::Sender<Vec<u8>>,
+) -> bool {
+    state.friend_verdicts_answered.retain(|_, (at, _)| at.elapsed() < VERDICT_CROSSED);
+    let hash_hex = hex::encode(peer);
+    let (db_read, hex_read) = (db.clone(), hash_hex.clone());
+    let owed = tokio::task::spawn_blocking(move || {
+        use FriendRequestVerdict::{Decline, Remove, Withdraw};
+        [Remove, Decline, Withdraw]
+            .into_iter()
+            .filter(|verdict| verdict.still_owed(&db_read, &hex_read))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let frame = |verdict: FriendRequestVerdict| ed2k::messages::build_ember_ext_frame(verdict.ext_type(), &[]);
+    let told = state.friend_verdicts_answered.get(&peer).map(|(_, verdict)| *verdict);
+    // One sent before they heard, or by someone who added us again at once. The
+    // answer is said again rather than nothing, or the second would wait on it.
+    if let Some(verdict) = told.filter(|_| owed.is_empty()) {
+        let _ = reply_tx.try_send(frame(verdict));
+    }
+    let mut answered = told.is_some();
+    for verdict in owed {
+        let refuses = verdict != FriendRequestVerdict::Withdraw;
+        answered |= refuses;
+        // Still owed, then: they are told the next time they come. The session
+        // was heard from a moment ago, so what its queue takes is as good as
+        // sent; at worst they ask once more, and are asked about anew.
+        if reply_tx.try_send(frame(verdict)).is_err() {
+            continue;
+        }
+        info!("Told {hash_hex} on their own session: {}", verdict.noun());
+        if refuses {
+            state.friend_verdicts_answered.insert(peer, (std::time::Instant::now(), verdict));
+            allow_introduction_again(&peer);
+        } else {
+            // They come after accepting what we have since withdrawn, which a
+            // withdrawal no longer undoes: they had us as a friend for good.
+            // Nothing happens to one who has not accepted.
+            let _ = reply_tx.try_send(frame(FriendRequestVerdict::Remove));
+        }
+        let (db_clear, hex_clear) = (db.clone(), hash_hex.clone());
+        let _ = tokio::task::spawn_blocking(move || verdict.clear(&db_clear, &hex_clear)).await;
+    }
+    answered
+}
+
+/// How many people holding only our Friend Code we take a request from over
+/// the relay in a while, and how soon the same one again: a request needs one
+/// session, and each holds a place on the server's relay.
+const INTRODUCTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const INTRODUCTIONS_PER_WINDOW: usize = 6;
+const INTRODUCTION_AGAIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How many of them at once: they share the relayed sessions friends use.
+const INTRODUCTIONS_AT_ONCE: usize = 2;
+/// How long such a session may last: to hand over a request, and hear at once
+/// if it is accepted.
+pub(super) const INTRODUCTION_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+#[derive(Default)]
+struct Introductions(HashMap<String, std::time::Instant>);
+
+impl Introductions {
+    fn admit(&mut self, initiator_id: &str, now: std::time::Instant) -> bool {
+        self.0.retain(|_, at| now.saturating_duration_since(*at) < INTRODUCTION_AGAIN);
+        let lately = self
+            .0
+            .values()
+            .filter(|at| now.saturating_duration_since(**at) < INTRODUCTION_WINDOW)
+            .count();
+        let initiator = initiator_id.to_ascii_lowercase();
+        if lately >= INTRODUCTIONS_PER_WINDOW || self.0.contains_key(&initiator) {
+            return false;
+        }
+        self.0.insert(initiator, now);
+        true
+    }
+}
+
+fn introductions() -> &'static parking_lot::Mutex<Introductions> {
+    static TAKEN: std::sync::LazyLock<parking_lot::Mutex<Introductions>> = std::sync::LazyLock::new(Default::default);
+    &TAKEN
+}
+
+/// `peer` has been told no, or that we removed them: asking anew is theirs to
+/// do, over the relay too.
+fn allow_introduction_again(peer: &[u8; 16]) {
+    introductions().lock().0.remove(&rendezvous::hashed_id(peer).to_ascii_lowercase());
+}
+
+/// A place for one relayed session with someone who holds our Friend Code,
+/// kept for as long as the session lasts.
+pub(super) struct Introduction {
+    initiator_id: String,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Introduction {
+    /// The session never came about, so it does not count against them.
+    pub(super) fn never_was(self) {
+        introductions().lock().0.remove(&self.initiator_id.to_ascii_lowercase());
+    }
+}
+
+/// Take a relayed session from `initiator_id`, who holds our Friend Code and
+/// is no friend yet, to hear their request, if there is a place for it.
+pub(super) fn admit_introduction(initiator_id: &str) -> Option<Introduction> {
+    static PLACES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(INTRODUCTIONS_AT_ONCE)));
+    let place = PLACES.clone().try_acquire_owned().ok()?;
+    introductions()
+        .lock()
+        .admit(initiator_id, std::time::Instant::now())
+        .then(|| Introduction { initiator_id: initiator_id.to_string(), _place: place })
+}
+
 impl FriendRequestVerdict {
+    fn ext_type(self) -> u8 {
+        match self {
+            Self::Withdraw => ed2k::messages::EMBER_EXT_FRIEND_RETRACT,
+            Self::Decline => ed2k::messages::EMBER_EXT_FRIEND_DECLINE,
+            Self::Remove => ed2k::messages::EMBER_EXT_FRIEND_REMOVED,
+        }
+    }
+
     pub(super) fn noun(self) -> &'static str {
         match self {
             Self::Withdraw => "withdrawal",
@@ -1165,6 +1302,12 @@ pub(crate) async fn deliver_friend_request_verdict(
     ed25519_secret_key: [u8; 32],
 ) {
     let noun = verdict.noun();
+    let still_owed = || {
+        let (db, hash_hex) = (db.clone(), hash_hex.clone());
+        async move {
+            tokio::task::spawn_blocking(move || verdict.still_owed(&db, &hash_hex)).await.unwrap_or(false)
+        }
+    };
     let mut already_tried: Option<SocketAddr> = None;
     for use_rendezvous in [false, true] {
         let addr = if use_rendezvous {
@@ -1200,77 +1343,75 @@ pub(crate) async fn deliver_friend_request_verdict(
         // that identity back clears the queue, and a dial started before the
         // re-add would otherwise land afterwards and retract the request the
         // new add had just sent.
-        let db_check = db.clone();
-        let hash_for_check = hash_hex.clone();
-        let still_owed = tokio::task::spawn_blocking(move || {
-            verdict.still_owed(&db_check, &hash_for_check)
-        })
-        .await
-        .unwrap_or(false);
-        if !still_owed {
+        if !still_owed().await {
             debug!("The {noun} to {hash_hex} was countermanded before it was sent");
             return;
         }
-        let sent = match verdict {
-            FriendRequestVerdict::Withdraw => {
-                ed2k::friend_connect::send_friend_request_retraction(
-                    addr,
-                    target,
-                    our_user_hash,
-                    our_ember_hash,
-                    our_nickname.clone(),
-                    our_client_id,
-                    tcp_port,
-                    udp_port,
-                    obfuscate,
-                    Some(ed25519_pubkey),
-                    Some(ed25519_secret_key),
-                )
-                .await
-            }
-            FriendRequestVerdict::Decline => {
-                ed2k::friend_connect::send_friend_request_decline(
-                    addr,
-                    target,
-                    our_user_hash,
-                    our_ember_hash,
-                    our_nickname.clone(),
-                    our_client_id,
-                    tcp_port,
-                    udp_port,
-                    obfuscate,
-                    Some(ed25519_pubkey),
-                    Some(ed25519_secret_key),
-                )
-                .await
-            }
-            FriendRequestVerdict::Remove => {
-                ed2k::friend_connect::send_friend_removed_notice(
-                    addr,
-                    target,
-                    our_user_hash,
-                    our_ember_hash,
-                    our_nickname.clone(),
-                    our_client_id,
-                    tcp_port,
-                    udp_port,
-                    obfuscate,
-                    Some(ed25519_pubkey),
-                    Some(ed25519_secret_key),
-                )
-                .await
-            }
-        };
+        let sent = ed2k::friend_connect::send_friend_request_verdict(
+            addr,
+            verdict.ext_type(),
+            still_owed(),
+            target,
+            our_user_hash,
+            our_ember_hash,
+            our_nickname.clone(),
+            our_client_id,
+            tcp_port,
+            udp_port,
+            obfuscate,
+            ed25519_pubkey,
+            ed25519_secret_key,
+        )
+        .await;
         match sent {
-            Ok(()) => {
-                let _ =
-                    tokio::task::spawn_blocking(move || verdict.clear(&db, &hash_hex)).await;
-                return;
-            }
+            Ok(()) => return verdict_delivered(verdict, db, hash_hex, target).await,
             Err(e) => {
                 debug!("The {noun} to {hash_hex} at {addr} did not land: {e}");
             }
         }
+    }
+
+    // Behind a firewall, they still poll for relayed sessions. One who has us
+    // as a friend, or asked us to be one, takes ours as a friend's; one we
+    // asked, by the code of theirs we still hold.
+    if !still_owed().await {
+        return;
+    }
+    let sent = ed2k::friend_connect::send_friend_verdict_over_relay(
+        &rendezvous_url,
+        verdict.ext_type(),
+        still_owed(),
+        target,
+        our_user_hash,
+        our_ember_hash,
+        our_nickname,
+        our_client_id,
+        tcp_port,
+        udp_port,
+        obfuscate,
+        ed25519_pubkey,
+        ed25519_secret_key,
+    )
+    .await;
+    match sent {
+        Ok(()) => verdict_delivered(verdict, db, hash_hex, target).await,
+        Err(e) => debug!("The {noun} to {hash_hex} did not land over the relay: {e}"),
+    }
+}
+
+/// `target` has heard `verdict`: it is owed no more, nor is what was kept for
+/// delivering it.
+async fn verdict_delivered(verdict: FriendRequestVerdict, db: Arc<Database>, hash_hex: String, target: [u8; 16]) {
+    let gone = tokio::task::spawn_blocking(move || {
+        let _ = verdict.clear(&db, &hash_hex);
+        matches!(db.friend_mutual(&hash_hex), Ok(None))
+    })
+    .await
+    .unwrap_or(false);
+    if verdict != FriendRequestVerdict::Withdraw {
+        allow_introduction_again(&target);
+    } else if gone {
+        crate::network::friend_intro::forget_friend_intro_secret(&target);
     }
 }
 
@@ -1337,6 +1478,7 @@ pub(super) fn spawn_rendezvous_friend_lookup(
     // below names that reservation so it cannot free a later one.
     let reserved_at = state.outbound_session_tasks.get(&target_hash).copied();
     let db_removed = db.clone();
+    let db_accepted = db.clone();
 
     tokio::spawn(async move {
         // A friend who removed us is not dialed: the dial would carry a
@@ -1490,9 +1632,22 @@ pub(super) fn spawn_rendezvous_friend_lookup(
                         Err(e) => {
                             info!("Persistent session to {} failed: {e}", addr);
                             let emsg = format!("{e}");
+                            // Registered a moment ago, and neither a dial, a
+                            // punch nor the relay reaches them. A friend is
+                            // just tried again; a request of ours is lost
+                            // until they can be, which the user should know.
+                            let waiting_hex = hex::encode(target_hash);
+                            let request_lost = emsg.contains("all connection methods failed")
+                                && tokio::task::spawn_blocking(move || {
+                                    db_accepted.friend_request_undelivered(&waiting_hex).unwrap_or(false)
+                                })
+                                .await
+                                .unwrap_or(false);
                             let reason =
                                 if emsg.contains(ed2k::secure_stream::UPGRADE_REQUIRED_ERROR) {
                                     "secure_v2_required"
+                                } else if request_lost {
+                                    "firewalled"
                                 } else if emsg.contains("timeout") {
                                     "timeout"
                                 } else if emsg.contains("refused") {
@@ -1736,6 +1891,20 @@ mod hash_only_backfill_tests {
 #[cfg(test)]
 mod new_friend_request_rate_tests {
     use super::*;
+
+    #[test]
+    fn only_a_few_people_with_our_code_are_let_in_at_a_time() {
+        let now = std::time::Instant::now();
+        let mut taken = Introductions::default();
+        assert!(taken.admit("AB", now));
+        assert!(!taken.admit("ab", now + INTRODUCTION_WINDOW), "the same one again so soon");
+        for n in 1..INTRODUCTIONS_PER_WINDOW {
+            assert!(taken.admit(&n.to_string(), now));
+        }
+        assert!(!taken.admit("one more", now));
+        assert!(taken.admit("one more", now + INTRODUCTION_WINDOW));
+        assert!(taken.admit("ab", now + INTRODUCTION_AGAIN));
+    }
 
     fn fresh(now: std::time::Instant) -> NewFriendRequestRate {
         NewFriendRequestRate { window_start: now, verified: 0, unverified: 0, per_ip: HashMap::new() }

@@ -3118,6 +3118,7 @@ async fn start_item_download(app: &crate::host::AppHandle, feed: &FollowedFeed, 
             folder,
             publisher: crate::network::feed_direct::Publisher { key, salt, friend_tcp },
         }),
+        false,
     )
     .await?;
     if !started.already_queued {
