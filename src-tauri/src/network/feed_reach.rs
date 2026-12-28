@@ -17,7 +17,7 @@
 //! strangers publish; they come over a direct or punched path, or from any
 //! other source for their hash.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,9 @@ pub const MAX_REGISTERED_FEEDS: usize = 16;
 /// How long a registration counts as standing: past the server's entry TTL
 /// with a missed heartbeat's slack.
 const REGISTERED_FRESH: Duration = Duration::from_secs(10 * 60);
+/// How long a feed of ours may go unregistered before it counts as refused:
+/// several heartbeats, for the first after a start or a publish to carry it.
+const REGISTRATION_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Feed punches from followers answered per minute. Each costs a reciprocal
 /// registration and a dial, and anyone with a feed's link can ask.
@@ -108,7 +111,20 @@ fn own_feed_salts() -> &'static parking_lot::RwLock<Vec<[u8; 16]>> {
 /// are not registered.
 pub fn set_own_feeds(mut salts: Vec<[u8; 16]>) {
     salts.truncate(MAX_REGISTERED_FEEDS);
+    {
+        let mut since = own_since().lock();
+        let before = since.take().unwrap_or_default();
+        let now = Instant::now();
+        *since = Some(salts.iter().map(|salt| (*salt, before.get(salt).copied().unwrap_or(now))).collect());
+    }
     *own_feed_salts().write() = salts;
+}
+
+/// Since when each of our feeds has been one to register; `None` before they
+/// have been read.
+fn own_since() -> &'static parking_lot::Mutex<Option<HashMap<[u8; 16], Instant>>> {
+    static SINCE: std::sync::OnceLock<parking_lot::Mutex<Option<HashMap<[u8; 16], Instant>>>> = std::sync::OnceLock::new();
+    SINCE.get_or_init(Default::default)
 }
 
 /// The feeds to register, newest first.
@@ -127,6 +143,8 @@ pub fn own_feed_for_capability(our_pubkey: &[u8; 32], epoch: i64, capability: &[
 
 struct Registered {
     at: Instant,
+    /// Those it tried to register.
+    asked: HashSet<[u8; 16]>,
     salts: HashSet<[u8; 16]>,
 }
 
@@ -135,9 +153,24 @@ fn registered() -> &'static parking_lot::Mutex<Option<Registered>> {
     REGISTERED.get_or_init(Default::default)
 }
 
-/// The feeds a heartbeat registered, replacing those of the last.
-pub fn note_registered(salts: Vec<[u8; 16]>) {
-    *registered().lock() = Some(Registered { at: Instant::now(), salts: salts.into_iter().collect() });
+/// The feeds a heartbeat `asked` to register and those it did, replacing those
+/// of the last.
+pub fn note_registered(asked: Vec<[u8; 16]>, salts: Vec<[u8; 16]>) {
+    *registered().lock() =
+        Some(Registered { at: Instant::now(), asked: asked.into_iter().collect(), salts: salts.into_iter().collect() });
+}
+
+/// Whether no heartbeat has had the chance to register our feed `salt` yet, so
+/// that it is not registered says nothing: Ember has just started, or the feed
+/// has just been published.
+fn awaits_registration(salt: &[u8; 16]) -> bool {
+    if registered().lock().as_ref().is_some_and(|held| held.asked.contains(salt)) {
+        return false;
+    }
+    match &*own_since().lock() {
+        None => true,
+        Some(since) => since.get(salt).is_some_and(|at| at.elapsed() < REGISTRATION_WAIT),
+    }
 }
 
 fn is_registered(salt: &[u8; 16]) -> bool {
@@ -195,6 +228,7 @@ pub fn reach(salt: &[u8; 16]) -> Reach {
         None => Reach::Unknown,
         Some(true) => Reach::Direct,
         Some(false) if is_registered(salt) => Reach::Server,
+        Some(false) if awaits_registration(salt) => Reach::Unknown,
         Some(false) => Reach::None,
     }
 }
@@ -1036,6 +1070,21 @@ mod tests {
 
         set_own_feeds(Vec::new());
         assert_eq!(own_feed_for_capability(&publisher, 100, &capability), None, "no longer ours");
+    }
+
+    /// After a start, no source record can be placed before the first heartbeat
+    /// has registered the feed, which said its files could not be had.
+    #[test]
+    fn a_feed_awaits_registration_until_a_heartbeat_has_asked_for_it() {
+        let salt = [0xA7; 16];
+        *own_since().lock() = Some(HashMap::from([(salt, Instant::now())]));
+        assert!(awaits_registration(&salt), "no heartbeat has carried it");
+        assert!(!awaits_registration(&[0xA8; 16]), "past the most that are registered");
+        note_registered(vec![salt], Vec::new());
+        assert!(!awaits_registration(&salt), "refused");
+        assert!(!is_registered(&salt));
+        note_registered(vec![salt], vec![salt]);
+        assert!(is_registered(&salt));
     }
 
     /// A feed's list was fetched from wherever the publisher was registered,

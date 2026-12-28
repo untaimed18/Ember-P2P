@@ -167,11 +167,12 @@ impl FeedWorker {
         }
     }
 
-    async fn run_inner(&self, source: &StreamSource) -> End {
+    async fn run_inner(&self, first: &StreamSource) -> End {
+        let mut source = first.clone();
         let Ok((cert, key)) = crate::network::ember::quic::generate_self_signed_cert(&self.our_secret_key) else {
             return End::Failed;
         };
-        self.report(source, "connecting", 0, 0, None).await;
+        self.report(&source, "connecting", 0, 0, None).await;
         let line = feed_direct::line_to(&source.publisher);
         // Kept between streams that follow one another, so a file under way
         // does not go to the back of the line for each.
@@ -183,21 +184,31 @@ impl FeedWorker {
             if check_control(&self.control).await.is_err() || disk_full_hit(&self.disk_full) {
                 return End::Stopped;
             }
+            // The publisher may have been found at another address meanwhile,
+            // or been reached by a hole punch: that has its own tries.
+            if self.find_again(&mut source, transferred).await {
+                failures = 0;
+            }
             if self.tracker.read().await.all_complete() {
-                self.report(source, "completed", 0, transferred, None).await;
+                self.report(&source, "completed", 0, transferred, None).await;
                 return End::Complete;
             }
             let mut held = match turn.take() {
                 Some(held) => held,
-                None => match self.wait_turn(&line, source, transferred).await {
+                None => match self.wait_turn(&line, &source, transferred).await {
                     Some(held) => held,
                     None => return End::Stopped,
                 },
             };
+            // The wait can be long, and those ahead may have found nobody at
+            // the address known before it.
+            if self.find_again(&mut source, transferred).await {
+                failures = 0;
+            }
             // Downloads ahead in the line found nobody there: the rest need
             // not each wait out as many dials.
             if line.deserted([source.quic, source.tcp], MAX_FAILURES) {
-                self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
+                self.report(&source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
                 return End::Failed;
             }
             // Looked for only now: other sources may have filled some of it
@@ -218,7 +229,7 @@ impl FeedWorker {
             let start_chunk = u32::try_from(start / ATTACH_CHUNK_SIZE as u64).unwrap_or(u32::MAX);
             let mut written = 0u64;
             let pulled = self
-                .attempt(source, (&cert, &key), &mut held, start_chunk, &mut transferred, &mut written)
+                .attempt(&source, (&cert, &key), &mut held, start_chunk, &mut transferred, &mut written)
                 .await;
             if written > 0 {
                 failures = 0;
@@ -242,18 +253,18 @@ impl FeedWorker {
                     busy += 1;
                     if busy >= MAX_BUSY {
                         debug!("Feed download {}: the publisher stayed busy; giving up on it", self.transfer_id);
-                        self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
+                        self.report(&source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
                         return End::Failed;
                     }
                     // Another download may be let in meanwhile.
                     drop(held);
-                    self.report(source, "queue_full", 0, transferred, None).await;
+                    self.report(&source, "queue_full", 0, transferred, None).await;
                     self.pause(busy_pause(busy)).await;
                     continue;
                 }
                 Err(PullError::Fetch(error @ (FetchError::Refused(_) | FetchError::Corrupt(_)))) => {
                     debug!("Feed download {}: the publisher's stream ended: {error}", self.transfer_id);
-                    self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Permanent)).await;
+                    self.report(&source, "failed", 0, transferred, Some(SourceFailureKind::Permanent)).await;
                     return End::Failed;
                 }
                 Err(PullError::Fetch(error)) => {
@@ -261,14 +272,29 @@ impl FeedWorker {
                     failures += 1;
                 }
             }
+            if failures >= MAX_FAILURES && self.find_again(&mut source, transferred).await {
+                failures = 0;
+            }
             if failures >= MAX_FAILURES {
-                self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
+                self.report(&source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
                 return End::Failed;
             }
             turn = Some(held);
-            self.report(source, "connecting", 0, transferred, None).await;
+            self.report(&source, "connecting", 0, transferred, None).await;
             self.pause(RETRY_PAUSE).await;
         }
+    }
+
+    /// Take up where the publisher is known to be now. Whether that has changed:
+    /// its old address is then shown as failed.
+    async fn find_again(&self, source: &mut StreamSource, transferred: u64) -> bool {
+        let Some(latest) = feed_direct::stream_for(&self.transfer_id) else { return false };
+        let moved = (latest.quic, latest.tcp) != (source.quic, source.tcp);
+        if moved && latest.quic.or(latest.tcp) != source.quic.or(source.tcp) {
+            self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
+        }
+        *source = latest;
+        moved
     }
 
     /// This download's turn to stream from the publisher, waited for with the

@@ -3488,9 +3488,11 @@
 
   /** This identity's feeds, for "Add to feed"; `null` while they load. */
   let myFeeds: { salt: string; title: string; item_count: number }[] | null = $state(null);
+  let myFeedsFailed = $state(false);
 
   async function loadMyFeeds() {
     myFeeds = null;
+    myFeedsFailed = false;
     try {
       const { listMyFeeds } = await import('$lib/api/feeds');
       myFeeds = (await listMyFeeds()).map((feed) => ({
@@ -3498,8 +3500,9 @@
         title: feed.title,
         item_count: feed.items.length,
       }));
-    } catch {
-      myFeeds = [];
+    } catch (e) {
+      console.warn('library: could not read your feeds', e);
+      myFeedsFailed = true;
     }
   }
 
@@ -7047,7 +7050,9 @@
           : m.library_ctx_add_to_feed()}
         {#if ctxFeedSub}
           <div class="ctx-submenu ctx-scroll" role="menu" use:ctxSubmenuPlacement>
-            {#if myFeeds === null}
+            {#if myFeedsFailed}
+              <div class="ctx-label ctx-note" role="presentation">{m.feeds_load_failed()}</div>
+            {:else if myFeeds === null}
               <div class="ctx-label ctx-note" role="presentation">{m.common_loading()}</div>
             {:else if myFeeds.length === 0}
               <div class="ctx-label ctx-note" role="presentation">{m.library_ctx_no_feeds()}</div>

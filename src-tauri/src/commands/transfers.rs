@@ -2032,10 +2032,13 @@ pub(crate) async fn start_download_to(
                     crate::network::feed_direct::forget(&failed_id);
                 }
                 if let Ok(Some(_)) = revived {
+                    // A feed's download, asked for outside the feed: said to
+                    // be there, as Transfers does not show it.
+                    let in_feed = feed_folder.is_none() && was_feed_download;
                     return Ok(StartDownloadResponse {
                         transfer_id: failed_id,
-                        already_queued: false,
-                        in_feed: false,
+                        already_queued: in_feed,
+                        in_feed,
                     });
                 }
                 // Not revived: the user's own download stays as it was.

@@ -4928,7 +4928,7 @@
   "feeds_follow_placeholder": "貼上訂閱源連結（ember-feed:… 或 emberp2p.org/feed/…）",
   "feeds_check_busy": "正在檢查…",
   "feeds_follow": "追蹤",
-  "feeds_follow_privacy": "已追蹤的訂閱源大約每 30 分鐘在 Ember 網路中查找一次。與任何下載一樣，取得其清單時，提供清單的一方會看到你的位址。除此之外，除非你分享它的檔案，否則沒有人能看到你在追蹤它。",
+  "feeds_follow_privacy": "已追蹤的訂閱源大約每 30 分鐘在 Ember 網路中查找一次。與任何下載一樣，取得其清單時，提供清單的一方會看到你的位址。無法直接連線到發布者時，Ember 伺服器會協助連線，它能看到你在找誰的訂閱源；如果該訂閱源列在「探索」中，它還可能推斷出是哪一個。除此之外，除非你分享它的檔案，否則沒有人能看到你在追蹤它。",
   "feeds_followed_toast": "已追蹤訂閱源",
   "feeds_none_followed": "你還沒有追蹤任何訂閱源。",
   "feeds_pick_one": "選擇一個訂閱源以檢視其檔案。",

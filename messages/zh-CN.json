@@ -4928,7 +4928,7 @@
   "feeds_follow_placeholder": "粘贴订阅源链接（ember-feed:… 或 emberp2p.org/feed/…）",
   "feeds_check_busy": "正在检查…",
   "feeds_follow": "关注",
-  "feeds_follow_privacy": "已关注的订阅源大约每 30 分钟在 Ember 网络中查找一次。与任何下载一样，获取其列表时，提供列表的一方会看到你的地址。除此之外，除非你共享它的文件，否则没有人能看到你在关注它。",
+  "feeds_follow_privacy": "已关注的订阅源大约每 30 分钟在 Ember 网络中查找一次。与任何下载一样，获取其列表时，提供列表的一方会看到你的地址。无法直接连接发布者时，Ember 服务器会协助连接，它能看到你在找谁的订阅源；如果该订阅源列在“发现”中，它还可能推断出是哪一个。除此之外，除非你共享它的文件，否则没有人能看到你在关注它。",
   "feeds_followed_toast": "已关注订阅源",
   "feeds_none_followed": "你还没有关注任何订阅源。",
   "feeds_pick_one": "选择一个订阅源以查看其文件。",

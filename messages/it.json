@@ -4928,7 +4928,7 @@
   "feeds_follow_placeholder": "Incolla un link di feed (ember-feed:… o emberp2p.org/feed/…)",
   "feeds_check_busy": "Controllo già in corso…",
   "feeds_follow": "Segui",
-  "feeds_follow_privacy": "Un feed seguito viene cercato sulla rete Ember circa ogni 30 minuti. Come per qualsiasi download, scaricarne l’elenco mostra il tuo indirizzo a chi lo fornisce. Nessun altro può vedere che lo segui, a meno che tu non condivida i suoi file.",
+  "feeds_follow_privacy": "Un feed seguito viene cercato sulla rete Ember circa ogni 30 minuti. Come per qualsiasi download, scaricarne l’elenco mostra il tuo indirizzo a chi lo fornisce. Se il suo autore non è raggiungibile direttamente, il server di Ember aiuta a connettervi e può vedere di chi è il feed che cerchi; se è presente in Scopri, potrebbe anche capire quale. Nessun altro può vedere che lo segui, a meno che tu non condivida i suoi file.",
   "feeds_followed_toast": "Feed seguito",
   "feeds_none_followed": "Non segui ancora nessun feed.",
   "feeds_pick_one": "Scegli un feed per vederne i file.",

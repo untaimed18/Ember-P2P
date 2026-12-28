@@ -174,6 +174,9 @@ export interface FollowedItem extends FeedItem {
   risky: boolean;
   /** The spam filter takes it for spam: never downloaded automatically. */
   spam: boolean;
+  /** Not known yet whether the Library has it: it is loading, or being
+   *  scanned. Its Download waits until it is. */
+  unsure: boolean;
   status: FeedItemStatus;
   /** 0 to 100, for one on its way. */
   progress: number;
@@ -304,8 +307,10 @@ export const refreshFeed = (publisher: string, salt: string): Promise<LookupOutc
   invoke('refresh_feed', { publisher, salt });
 export const getFeedItems = (publisher: string, salt: string): Promise<FollowedItem[]> =>
   invoke('get_feed_items', { publisher, salt });
-export const markFeedRead = (publisher: string, salt: string): Promise<void> =>
-  invoke('mark_feed_read', { publisher, salt });
+/** With `shown`, when the newest file on screen was first seen, only files
+ *  no newer are marked. */
+export const markFeedRead = (publisher: string, salt: string, shown: number | null = null): Promise<void> =>
+  invoke('mark_feed_read', { publisher, salt, shown });
 /** `types` limits it to those eD2K type terms; empty takes every type. */
 export const setFeedAutoDownload = (
   publisher: string,

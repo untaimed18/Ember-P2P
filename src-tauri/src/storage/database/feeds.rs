@@ -1007,6 +1007,19 @@ impl Database {
         Ok(conn.execute("UPDATE feeds_own SET listed = ?2 WHERE salt = ?1", params![salt, listed])? > 0)
     }
 
+    /// The stamp of a listing or withdrawal signed at `now`, past `last`: the
+    /// newest one stands. One further ahead than storers accept was signed
+    /// while the clock ran fast and none of them has it, so the count starts
+    /// again from `now` rather than being refused until time catches up.
+    fn listing_stamp_after(last: i64, now: i64) -> i64 {
+        const LEAD_ACCEPTED_SECS: i64 = 3600;
+        if last > now.saturating_add(LEAD_ACCEPTED_SECS) {
+            now
+        } else {
+            now.max(last.saturating_add(1))
+        }
+    }
+
     /// What to send of feed `salt` in the public index at `now`, stamped and
     /// recorded as sent in one step, so a listing and a withdrawal decided
     /// apart can never be stamped out of order: its listing while it is
@@ -1037,7 +1050,7 @@ impl Database {
             (false, _) if sent_at > 0 && now - sent_at <= listing_ttl => true,
             _ => return Ok(None),
         };
-        let stamp = now.max(last_stamp.saturating_add(1));
+        let stamp = Self::listing_stamp_after(last_stamp, now);
         conn.execute(
             "UPDATE feeds_own SET listing_stamp = ?2,
                     listing_sent_at = CASE WHEN ?3 THEN listing_sent_at ELSE ?2 END
@@ -1047,34 +1060,51 @@ impl Database {
         Ok(Some(DueListing { salt: salt.to_string(), withdrawn, stamp }))
     }
 
-    /// The withdrawals of deleted feeds due at `now`, stamped and recorded as
-    /// sent: each is sent at once, then every `interval` seconds, until the
-    /// listing it displaces has lapsed, `listing_ttl` after it was sent.
-    pub fn feed_withdrawals_due(&self, now: i64, interval: i64, listing_ttl: i64) -> anyhow::Result<Vec<DueListing>> {
+    /// The withdrawals of deleted feeds due at `now`, stamped, each claimed
+    /// until `retry` seconds on: sent at once, then every `interval` seconds
+    /// from when one was stored (see [`Self::feed_withdrawal_stored`]), until
+    /// the listing it displaces has lapsed, `listing_ttl` after it was sent.
+    /// One sent at a time still to come was sent before the clock went back,
+    /// and is due.
+    pub fn feed_withdrawals_due(
+        &self,
+        now: i64,
+        retry: i64,
+        interval: i64,
+        listing_ttl: i64,
+    ) -> anyhow::Result<Vec<DueListing>> {
         let conn = self.conn.lock();
         self.ensure_feeds_locked(&conn)?;
         let tx = conn.unchecked_transaction()?;
         tx.execute("DELETE FROM feeds_own_withdrawn WHERE listing_sent_at < ?1", params![now - listing_ttl])?;
         let due: Vec<(String, i64)> = {
             let mut stmt = tx.prepare(
-                "SELECT salt, listing_stamp FROM feeds_own_withdrawn WHERE sent_at = 0 OR sent_at <= ?1",
+                "SELECT salt, listing_stamp FROM feeds_own_withdrawn WHERE sent_at <= ?1 OR sent_at > ?2",
             )?;
             let rows = stmt
-                .query_map(params![now - interval], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map(params![now - interval, now], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
         let mut out = Vec::with_capacity(due.len());
         for (salt, last_stamp) in due {
-            let stamp = now.max(last_stamp.saturating_add(1));
+            let stamp = Self::listing_stamp_after(last_stamp, now);
             tx.execute(
                 "UPDATE feeds_own_withdrawn SET listing_stamp = ?2, sent_at = ?3 WHERE salt = ?1",
-                params![salt, stamp, now],
+                params![salt, stamp, now - interval + retry.min(interval)],
             )?;
             out.push(DueListing { salt, withdrawn: true, stamp });
         }
         tx.commit()?;
         Ok(out)
+    }
+
+    /// A node stored the withdrawal of the deleted feed `salt` at `now`.
+    pub fn feed_withdrawal_stored(&self, salt: &str, now: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        conn.execute("UPDATE feeds_own_withdrawn SET sent_at = ?2 WHERE salt = ?1", params![salt, now])?;
+        Ok(())
     }
 
     /// The tombstones of deleted feeds due at `now`, each claimed until
@@ -1563,16 +1593,21 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn feed_mark_read(&self, publisher: &str, salt: &str) -> anyhow::Result<()> {
+    /// Mark a followed feed's new files read: all of them, or those first seen
+    /// no later than `shown`, the newest one the user was shown.
+    pub fn feed_mark_read(&self, publisher: &str, salt: &str, shown: Option<i64>) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         self.ensure_feeds_locked(&conn)?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE feeds_followed_items SET is_new = 0 WHERE publisher = ?1 AND salt = ?2",
-            params![publisher, salt],
+            "UPDATE feeds_followed_items SET is_new = 0
+             WHERE publisher = ?1 AND salt = ?2 AND (?3 IS NULL OR first_seen <= ?3)",
+            params![publisher, salt, shown],
         )?;
         tx.execute(
-            "UPDATE feeds_followed SET unread = 0 WHERE publisher = ?1 AND salt = ?2",
+            "UPDATE feeds_followed SET unread = (SELECT COUNT(*) FROM feeds_followed_items
+                                                 WHERE publisher = ?1 AND salt = ?2 AND is_new = 1)
+             WHERE publisher = ?1 AND salt = ?2",
             params![publisher, salt],
         )?;
         tx.commit()?;
@@ -1992,7 +2027,10 @@ mod tests {
             items.iter().map(|i| (i.item.name.as_str(), i.is_new, i.removed)).collect();
         assert_eq!(names, vec![("C", true, false), ("B2", false, false), ("A", false, true)]);
 
-        db.feed_mark_read(PUB, SALT).unwrap();
+        let seen = db.feed_followed_items(PUB, SALT).unwrap().iter().map(|i| i.first_seen).max().unwrap();
+        db.feed_mark_read(PUB, SALT, Some(seen - 1)).unwrap();
+        assert_eq!(db.feed_followed(PUB, SALT).unwrap().unwrap().unread, 1, "it came after what was shown");
+        db.feed_mark_read(PUB, SALT, Some(seen)).unwrap();
         assert_eq!(db.feed_followed(PUB, SALT).unwrap().unwrap().unread, 0);
         drop_db(db, path);
     }
@@ -2227,12 +2265,31 @@ mod tests {
         assert_eq!(take(&db, true, 100), Some((false, 100)));
         db.feed_own_delete("s", 200, TTL, None).unwrap();
         db.feed_own_delete("t", 200, TTL, None).unwrap();
-        let due = db.feed_withdrawals_due(200, 50, TTL).unwrap();
+        let due = db.feed_withdrawals_due(200, 10, 50, TTL).unwrap();
         assert_eq!(due, vec![DueListing { salt: "s".into(), withdrawn: true, stamp: 200 }], "only the one listed");
-        assert!(db.feed_withdrawals_due(240, 50, TTL).unwrap().is_empty(), "not due again yet");
-        assert_eq!(db.feed_withdrawals_due(250, 50, TTL).unwrap().len(), 1);
-        assert!(db.feed_withdrawals_due(101 + TTL, 50, TTL).unwrap().is_empty(), "lapsed, and forgotten");
-        assert!(db.feed_withdrawals_due(2000 + TTL, 0, TTL).unwrap().is_empty());
+        assert!(db.feed_withdrawals_due(209, 10, 50, TTL).unwrap().is_empty(), "claimed meanwhile");
+        assert_eq!(db.feed_withdrawals_due(210, 10, 50, TTL).unwrap().len(), 1, "no node stored it: again soon");
+        db.feed_withdrawal_stored("s", 210).unwrap();
+        assert!(db.feed_withdrawals_due(259, 10, 50, TTL).unwrap().is_empty(), "stored, so not due again yet");
+        assert_eq!(db.feed_withdrawals_due(260, 10, 50, TTL).unwrap().len(), 1);
+        db.feed_withdrawal_stored("s", 260).unwrap();
+        assert_eq!(db.feed_withdrawals_due(150, 10, 50, TTL).unwrap().len(), 1, "the clock went back");
+        assert!(db.feed_withdrawals_due(101 + TTL, 10, 50, TTL).unwrap().is_empty(), "lapsed, and forgotten");
+        assert!(db.feed_withdrawals_due(2000 + TTL, 0, 0, TTL).unwrap().is_empty());
+        drop_db(db, path);
+    }
+
+    /// Storers refuse a listing dated over an hour ahead, so one stamped past
+    /// such a date would be refused until time caught up with it.
+    #[test]
+    fn a_listing_signed_by_a_fast_clock_does_not_hold_back_the_next() {
+        let (db, path) = db("fast-clock");
+        db.feed_own_create("s", "One", "", true, 1, 8).unwrap();
+        assert_eq!(take(&db, true, 900_000), Some((false, 900_000)));
+        assert_eq!(take(&db, true, 100), Some((false, 100)), "from the time it is now");
+        assert_eq!(db.feed_own("s").unwrap().unwrap().listing_sent_at, 100);
+        assert_eq!(take(&db, true, 3_000), Some((false, 3_000)));
+        assert_eq!(take(&db, true, 100), Some((false, 3_001)), "a lead storers accept: past it still");
         drop_db(db, path);
     }
 

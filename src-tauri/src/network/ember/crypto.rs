@@ -381,7 +381,10 @@ pub fn derive_sealed_intro_presence_capability(
 /// source for its list: only holders of the feed's link (its publisher key
 /// and salt) can compute it. Registered as a sealed intro, so the server
 /// checks the epoch key derives the capability under the publisher's key
-/// without learning which feed it is. Returns `(capability, epoch_key)`.
+/// without being told which feed it is. A feed listed in Discover has its
+/// salt there for anyone, the server included, to compute the capability from
+/// and compare; one shared by link alone does not. Returns
+/// `(capability, epoch_key)`.
 pub fn derive_feed_presence_capability(
     publisher_ed25519_pubkey: &[u8; 32],
     salt: &[u8; 16],

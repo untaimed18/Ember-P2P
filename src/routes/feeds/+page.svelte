@@ -104,6 +104,7 @@
   import { plural } from '$lib/plural';
   import { friendsList } from '$lib/stores/friends';
   import { confusableSkeleton, copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed, utf8ByteLength } from '$lib/utils';
+  import { describeFeedLink } from '$lib/api/feedLinks';
   import { pauseTransfer, resumeTransfer } from '$lib/api/transfers';
   import { extensionFromPath, fileTypeFilterLabel, fileTypeKey, type FileTypeKey } from '$lib/fileTypes';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -145,6 +146,16 @@
     menu = null;
     if (next === 'discover') void openDiscover();
   }
+
+  /** Where each list was scrolled, by what it shows: its tab's content is
+   *  made anew on the way back. */
+  const scrolled = new Map<string, number>();
+  const keepScroll = (key: string) => (el: HTMLElement) => {
+    el.scrollTop = scrolled.get(key) ?? 0;
+    // Where it got to: a list still loading cannot be scrolled there yet.
+    scrolled.set(key, el.scrollTop);
+    return on(el, 'scroll', () => void scrolled.set(key, el.scrollTop), { passive: true });
+  };
 
   /** Arrows, Home and End move between the tabs, as in any tab list. */
   function tabKeydown(e: KeyboardEvent) {
@@ -329,10 +340,11 @@
       i.status === 'elsewhere' ||
       i.status === 'failed');
   /** What the Download all buttons take: not a file had and deleted since,
-   *  one cancelled, or one another feed already has, which its own Download
-   *  brings here. */
+   *  one cancelled, one another feed already has, which its own Download
+   *  brings here, or one the Library may have, until it can say. */
   const bulkTakes = (i: FollowedItem) =>
-    canDownload(i) && i.status !== 'missing' && i.status !== 'cancelled' && i.status !== 'elsewhere';
+    canDownload(i) &&
+    !i.unsure && i.status !== 'missing' && i.status !== 'cancelled' && i.status !== 'elsewhere';
   // Single-pass summary over `items` instead of 8 separate `.filter`/`.reduce`
   // scans on every `transfer-progress` update.
   let itemSummary = $derived.by(() => {
@@ -343,8 +355,10 @@
     let nSize = 0;
     let lSize = 0;
     let inFlight = false;
+    let unsure = false;
     let newShown = 0;
     for (const i of items) {
+      if (i.unsure) unsure = true;
       if (i.status === 'queued' || i.status === 'downloading') inFlight = true;
       if (!i.removed) {
         listed.push(i);
@@ -368,6 +382,7 @@
       listedItems: listed,
       listedSize: lSize,
       itemsInFlight: inFlight,
+      itemsUnsure: unsure,
       newShownCount: newShown,
     };
   });
@@ -378,6 +393,7 @@
   let listedItems = $derived(itemSummary.listedItems);
   let listedSize = $derived(itemSummary.listedSize);
   let itemsInFlight = $derived(itemSummary.itemsInFlight);
+  let itemsUnsure = $derived(itemSummary.itemsUnsure);
   let shownItems = $derived.by(() => {
     const q = itemQuery.trim().toLowerCase();
     return items.filter(
@@ -524,15 +540,35 @@
     });
   });
 
-  // A link the chat window asked about: the Follow box filled, following
-  // left to a click here.
+  /** Open the feed `link` names when it is followed or the user's own; else
+   *  fill the Follow box with it, following left to a click here. */
+  async function offerFollow(link: string) {
+    let known: Awaited<ReturnType<typeof describeFeedLink>> | null = null;
+    try {
+      known = await describeFeedLink(link);
+    } catch (e) {
+      console.warn('feeds: could not look up an offered link', e);
+    }
+    if (destroyed) return;
+    if (known?.own) {
+      await openOwnFeed(link);
+    } else if (known?.following) {
+      setTab('following');
+      selectFollowed(keyOf(known));
+    } else {
+      setTab('following');
+      compose = 'follow';
+      followLink = link;
+    }
+  }
+
+  // A link the chat window asked about.
   $effect(() => {
     const offered = page.url.searchParams.get('prefill');
     if (!offered) return;
     untrack(() => {
       setTab('following');
-      compose = 'follow';
-      followLink = offered;
+      void offerFollow(offered);
       const next = new URL(page.url);
       next.searchParams.delete('prefill');
       void goto(`${next.pathname}${next.search}${next.hash}`, { replaceState: true, keepFocus: true, noScroll: true }).catch(
@@ -663,8 +699,10 @@
     ) {
       return;
     }
+    // Only what is on screen: a list taken up since has files not shown yet.
+    const shown = items.reduce((newest, i) => Math.max(newest, i.first_seen), 0);
     try {
-      await markFeedRead(feed.publisher, feed.salt);
+      await markFeedRead(feed.publisher, feed.salt, shown);
       await refreshFollowedFeeds();
     } catch (e) {
       console.warn('feeds: could not mark read', e);
@@ -1413,21 +1451,23 @@
     untrack(() => (discoverLimit = DISCOVER_PAGE));
   });
 
-  /** By the chosen order; by default running publishers first, then the
-   *  most lately published. */
+  /** By the chosen order; by default running publishers first, those whose
+   *  files can be had ahead of those whose can't, then the most lately
+   *  published: the order a search gives. */
   function sortDiscovered(feeds: DiscoveredFeed[], by: DiscoverSort = 'active'): DiscoveredFeed[] {
     const newest = (a: DiscoveredFeed, b: DiscoveredFeed) => b.sequence - a.sequence;
+    const rank = (f: DiscoveredFeed) => (f.active ? 0 : 2) + Number(f.cannot_share);
     const compare: Record<DiscoverSort, (a: DiscoveredFeed, b: DiscoveredFeed) => number> = {
-      active: (a, b) => Number(b.active) - Number(a.active) || newest(a, b),
+      active: (a, b) => rank(a) - rank(b) || newest(a, b),
       newest,
       files: (a, b) => b.item_count - a.item_count || newest(a, b),
       name: (a, b) => a.title.localeCompare(b.title) || newest(a, b),
     };
     const sorted = feeds.slice().sort(compare[by]);
     if (by !== 'active') return sorted;
-    // Each publisher once before any twice, the running ones still first. Not
-    // in an order picked by name, date or size, which would no longer be it.
-    return [...spreadPublishers(sorted.filter((f) => f.active)), ...spreadPublishers(sorted.filter((f) => !f.active))];
+    // Each publisher once before any twice, within each rank. Not in an order
+    // picked by name, date or size, which would no longer be it.
+    return [0, 1, 2, 3].flatMap((at) => spreadPublishers(sorted.filter((f) => rank(f) === at)));
   }
 
   /** Feeds, as `publisher/salt`, and publishers, as `publisher/`, hidden
@@ -2280,7 +2320,10 @@
       polls++;
       // Live `transfer-progress` events already stream byte percentages into
       // `items`, so full `loadItems` reconciliation only needs every 16 s.
-      if (itemsInFlight && itemsFor === keyOf(feed) && polls % 4 === 0) void loadItems(feed, true);
+      // Files the Library has yet to answer for are asked about sooner.
+      if (itemsFor === keyOf(feed) && ((itemsInFlight && polls % 4 === 0) || (itemsUnsure && polls % 2 === 0))) {
+        void loadItems(feed, true);
+      }
       const waiting = noList(feed) || feed.activity.fetching !== null || feed.state === 'fetching';
       if (waiting && polls % (resting(feed) ? 15 : 3) === 0) void refreshFollowedFeeds();
     }, 4_000);
@@ -2611,7 +2654,7 @@
                 {@render searchBox(listQuery, (v) => (listQuery = v), m.feeds_search_feeds())}
               {/if}
               <!-- svelte-ignore a11y_no_static_element_interactions (arrows between the feeds it holds, each a button) -->
-              <div class="list-scroll" onkeydown={listKeydown}>
+              <div class="list-scroll" onkeydown={listKeydown} {@attach keepScroll('following')}>
                 {#each followedShown as feed (keyOf(feed))}
                   {@const active = keyOf(feed) === selectedKey}
                   <button
@@ -2886,7 +2929,7 @@
                     {/if}
                   </div>
 
-                  <div class="file-list" tabindex="-1" bind:this={followList}>
+                  <div class="file-list" tabindex="-1" bind:this={followList} {@attach keepScroll(`following:${selectedKey}`)}>
                     {#if itemsLoading && items.length === 0}
                       <div role="status"><span class="sr-only">{m.common_loading()}</span>{@render skeletonFiles()}</div>
                     {:else if itemsFailed && items.length === 0}
@@ -3045,7 +3088,8 @@
                               type="button"
                               class="row-btn"
                               class:retry={item.status === 'failed'}
-                              disabled={downloading}
+                              disabled={downloading || item.unsure}
+                              title={item.unsure ? m.error_feeds_library_loading() : undefined}
                               aria-label={item.status === 'failed'
                                 ? m.feeds_item_retry_named({ name: item.name })
                                 : m.feeds_download_named({ name: item.name })}
@@ -3357,7 +3401,7 @@
               {@render searchBox(listQuery, (v) => (listQuery = v), m.feeds_search_feeds())}
             {/if}
             <!-- svelte-ignore a11y_no_static_element_interactions (arrows between the feeds it holds, each a button) -->
-            <div class="list-scroll" onkeydown={listKeydown}>
+            <div class="list-scroll" onkeydown={listKeydown} {@attach keepScroll('mine')}>
               {#each mineShown as feed (feed.salt)}
                 {@const active = feed.salt === mineSelected}
                 <button
@@ -3575,7 +3619,7 @@
                   </button>
                 </div>
 
-                <div class="file-list" tabindex="-1" bind:this={editList}>
+                <div class="file-list" tabindex="-1" bind:this={editList} {@attach keepScroll(`mine:${mineSelected}`)}>
                   {#if editItems.length === 0}
                     <div class="file-list-empty">
                       <p>{m.feeds_no_items()}</p>

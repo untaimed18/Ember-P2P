@@ -4928,7 +4928,7 @@
   "feeds_follow_placeholder": "Collez un lien de flux (ember-feed:… ou emberp2p.org/feed/…)",
   "feeds_check_busy": "Vérification déjà en cours…",
   "feeds_follow": "Suivre",
-  "feeds_follow_privacy": "Un flux suivi est recherché sur le réseau Ember environ toutes les 30 minutes. Comme pour tout téléchargement, récupérer sa liste montre votre adresse à qui la fournit. Personne d’autre ne peut voir que vous le suivez, sauf si vous partagez ses fichiers.",
+  "feeds_follow_privacy": "Un flux suivi est recherché sur le réseau Ember environ toutes les 30 minutes. Comme pour tout téléchargement, récupérer sa liste montre votre adresse à qui la fournit. Si son éditeur n’est pas joignable directement, le serveur d’Ember aide à établir la connexion et peut voir de qui vous cherchez un flux ; s’il figure dans Découvrir, il pourrait aussi déterminer lequel. Personne d’autre ne peut voir que vous le suivez, sauf si vous partagez ses fichiers.",
   "feeds_followed_toast": "Flux suivi",
   "feeds_none_followed": "Vous ne suivez encore aucun flux.",
   "feeds_pick_one": "Choisissez un flux pour voir ses fichiers.",

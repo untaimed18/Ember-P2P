@@ -220,6 +220,16 @@ pub fn needs_publisher(transfer_id: &str) -> Option<([u8; 32], [u8; 16])> {
     (!held && !reg.streams.contains_key(transfer_id) && streamable(file.size)).then_some((file.key, file.salt))
 }
 
+/// Whether a download of a feed the publisher with `key` publishes still
+/// [`needs_publisher`].
+pub fn awaits_publisher(key: &[u8; 32]) -> bool {
+    let ids: Vec<String> = {
+        let reg = registry().lock();
+        reg.feeds.iter().filter(|(_, file)| file.key == *key).map(|(id, _)| id.clone()).collect()
+    };
+    ids.iter().any(|id| needs_publisher(id).is_some())
+}
+
 /// The publisher with `key` was reached by a hole punch at `addr`, through
 /// our `endpoint`: stream every watched download of its feeds that has no
 /// stream from there.
@@ -308,7 +318,11 @@ pub fn take_lookup(
     if let Some(stream) = streams.get_mut(transfer_id) {
         if let Some(src) = reachable.map(|at| &theirs[at]).filter(|_| stream.quic.is_none()) {
             stream.quic = quic_addr(src);
-            stream.tcp = stream.tcp.or(Some(SocketAddr::from((src.ip, src.tcp_port))));
+            // A friend's last address that has not answered gives way to the
+            // one they placed on the network since.
+            let placed = SocketAddr::from((src.ip, src.tcp_port));
+            let answered = hold.dial == Dial::Connected;
+            stream.tcp = stream.tcp.filter(|_| answered).or(Some(placed));
             stream.endpoint = stream.endpoint.clone().or(endpoint);
         }
         return Vec::new();
@@ -1048,6 +1062,26 @@ mod tests {
         stream_finished(id, true);
         assert!(holds(id), "a whole file leaves the hold to end with the download");
         forget(id);
+    }
+
+    /// A friend whose address changed was found at the new one, and the file
+    /// still asked for at the old.
+    #[test]
+    fn a_friend_found_elsewhere_is_streamed_from_there_unless_the_old_address_answered() {
+        let old = SocketAddr::from(([9, 9, 9, 9], 4662));
+        let placed = || vec![source(node(), [8, 8, 4, 4], 0, Some(4673))];
+        for (id, hash, answered) in [("feed-direct-moved", [0x3B; 16], false), ("feed-direct-stayed", [0x3C; 16], true)] {
+            begin(id, hash, 1_000, publisher(Some(old)));
+            if answered {
+                stream_connected(id);
+            }
+            assert!(take_lookup(hash, placed(), None).is_empty());
+            let stream = stream_for(id).expect("a stream");
+            assert_eq!(stream.quic, Some(SocketAddr::from(([8, 8, 4, 4], 4673))));
+            let expected = if answered { old } else { SocketAddr::from(([8, 8, 4, 4], 4662)) };
+            assert_eq!(stream.tcp, Some(expected));
+            forget(id);
+        }
     }
 
     #[test]

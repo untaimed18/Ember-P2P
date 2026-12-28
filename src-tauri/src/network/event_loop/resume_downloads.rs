@@ -1106,14 +1106,15 @@ pub(in crate::network) async fn resume_incomplete_downloads(
             restore_db_writes.push(transfer.clone());
 
             // A feed's download is held for its publisher again, as when it
-            // was started, before anything asks the other networks for it.
+            // was started, before anything asks the other networks for it. One
+            // stopped for want of room on the disk too: that time does not
+            // count, and its publisher is asked first once it is resumed.
             let publisher = crate::sharing::feed_downloads::folder_of(&transfer.id)
                 .and_then(|folder| feed_publishers.get(&folder).copied());
             let mut file_hash = [0u8; 16];
-            if let Some(publisher) = publisher.filter(|_| {
-                transfer.status != TransferStatus::Insufficient
-                    && hex::decode_to_slice(&transfer.file_hash, &mut file_hash).is_ok()
-            }) {
+            if let Some(publisher) =
+                publisher.filter(|_| hex::decode_to_slice(&transfer.file_hash, &mut file_hash).is_ok())
+            {
                 crate::network::feed_direct::begin(&transfer.id, file_hash, transfer.total_size, publisher);
             }
 

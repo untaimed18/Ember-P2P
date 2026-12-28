@@ -1131,7 +1131,8 @@ pub async fn register(
         // limit refuses last. Sealed like the intro: a server that refuses
         // sealed intros gets none.
         if sealed_available {
-            let registered: Vec<Option<[u8; 16]>> = futures::stream::iter(crate::network::feed_reach::own_feeds())
+            let ours = crate::network::feed_reach::own_feeds();
+            let registered: Vec<Option<[u8; 16]>> = futures::stream::iter(ours.clone())
                 .map(|salt| async move {
                     let (capability, epoch_key) =
                         crate::network::ember::crypto::derive_feed_presence_capability(pubkey, &salt, epoch);
@@ -1159,9 +1160,9 @@ pub async fn register(
                 .buffer_unordered(PRESENCE_REGISTER_CONCURRENCY)
                 .collect()
                 .await;
-            crate::network::feed_reach::note_registered(registered.into_iter().flatten().collect());
+            crate::network::feed_reach::note_registered(ours, registered.into_iter().flatten().collect());
         } else {
-            crate::network::feed_reach::note_registered(Vec::new());
+            crate::network::feed_reach::note_registered(crate::network::feed_reach::own_feeds(), Vec::new());
         }
         if let Some(error) = last_pairwise_error {
             if pairwise_failed == pairwise_attempted {

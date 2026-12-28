@@ -264,7 +264,7 @@ fn sort_cached(
 
 /// At most [`FEEDS_PER_IDENTITY`] feeds of each publisher, those listed
 /// last: as [`Heard`] keeps them, for feeds gathered across walks.
-fn cap_per_publisher(mut feeds: Vec<DiscoveredFeed>) -> Vec<DiscoveredFeed> {
+pub(super) fn cap_per_publisher(mut feeds: Vec<DiscoveredFeed>) -> Vec<DiscoveredFeed> {
     feeds.sort_by_key(|feed| std::cmp::Reverse(feed.listed_at));
     let mut kept: HashMap<String, usize> = HashMap::new();
     feeds.retain(|feed| {

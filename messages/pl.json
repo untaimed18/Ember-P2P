@@ -4928,7 +4928,7 @@
   "feeds_follow_placeholder": "Wklej link do feedu (ember-feed:… lub emberp2p.org/feed/…)",
   "feeds_check_busy": "Sprawdzanie już trwa…",
   "feeds_follow": "Obserwuj",
-  "feeds_follow_privacy": "Obserwowany feed jest wyszukiwany w sieci Ember mniej więcej co 30 minut. Jak przy każdym pobieraniu, pobranie jego listy ujawnia twój adres temu, kto ją udostępnia. Nikt inny nie zobaczy, że go obserwujesz, chyba że udostępniasz jego pliki.",
+  "feeds_follow_privacy": "Obserwowany feed jest wyszukiwany w sieci Ember mniej więcej co 30 minut. Jak przy każdym pobieraniu, pobranie jego listy ujawnia twój adres temu, kto ją udostępnia. Gdy z wydawcą nie można połączyć się bezpośrednio, pomaga w tym serwer Ember, który widzi, czyjego feedu szukasz; jeśli feed jest w Odkrywaj, mógłby też ustalić, który to. Nikt inny nie zobaczy, że go obserwujesz, chyba że udostępniasz jego pliki.",
   "feeds_followed_toast": "Obserwujesz feed",
   "feeds_none_followed": "Nie obserwujesz jeszcze żadnych feedów.",
   "feeds_pick_one": "Wybierz feed, aby zobaczyć jego pliki.",

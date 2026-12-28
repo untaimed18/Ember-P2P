@@ -1219,10 +1219,16 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         Ok(rows) => sharing::feed_downloads::load(rows),
         Err(error) => tracing::error!("Could not read which downloads are from feeds: {error}"),
     }
-    match db.feed_sharing_folders() {
-        Ok(folders) => sharing::feed_downloads::set_sharing(folders),
-        Err(error) => tracing::error!("Could not read which feeds share their files: {error}"),
-    }
+    let sharing_feeds_known = match db.feed_sharing_folders() {
+        Ok(folders) => {
+            sharing::feed_downloads::set_sharing(folders);
+            true
+        }
+        Err(error) => {
+            tracing::error!("Could not read which feeds share their files: {error}");
+            false
+        }
+    };
     // Before the library is scanned too: no walk of a shared folder may enter
     // a folder kept for a room.
     match db.room_libraries() {
@@ -1583,9 +1589,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // is preserved). Delay the emit so the webview has registered its
     // listeners — the file is already safely backed up regardless.
     // The folders of feeds that share their files, once the startup
-    // scan has begun: one a crash left unshared, or a download folder
-    // moved since, is set right.
-    if !sharing::feed_downloads::sharing_folders().is_empty() {
+    // scan has begun: one a crash left unshared, or still shared with its
+    // feed's switch off, or a download folder moved since, is set right. Not
+    // when which feeds share could not be read: every one would be unshared.
+    let shares_feeds =
+        !sharing::feed_downloads::sharing_folders().is_empty() || !settings.feed_share_folders.is_empty();
+    if sharing_feeds_known && shares_feeds {
         let handle = app_handle.clone();
         crate::host::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;

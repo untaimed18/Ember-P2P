@@ -739,9 +739,14 @@ async fn resend_changed_listings(state: &AppState, now: i64) {
 /// Sign and queue `due`: the feed's listing naming `head`, or its
 /// withdrawal, which names nothing of the feed.
 async fn queue_listing(state: &AppState, due: &DueListing, head: &FeedHead) {
-    let Ok(salt) = hex_to16(&due.salt) else {
-        return;
-    };
+    let Some((_, record)) = sign_listing(state, due, head) else { return };
+    if let Err(error) = crate::commands::channels::queue_signed_record(state, record).await {
+        tracing::info!("feed {}: its listing was not sent: {error}", due.salt);
+    }
+}
+
+fn sign_listing(state: &AppState, due: &DueListing, head: &FeedHead) -> Option<(FeedSalt, SignedRecord)> {
+    let salt = hex_to16(&due.salt).ok()?;
     let head = if due.withdrawn { withdrawal_head() } else { head.clone() };
     let signing = crate::network::ember::crypto::signing_key_from_bytes(&state.identity.ed25519_secret_key);
     let flags = if due.withdrawn {
@@ -755,25 +760,32 @@ async fn queue_listing(state: &AppState, due: &DueListing, head: &FeedHead) {
             crate::network::ember::feed::FEED_LISTING_CANNOT_SHARE
         }
     };
-    let Some(record) = SignedRecord::feed_listing_record_flagged(&salt, &head, flags, &signing, due.stamp) else {
-        return;
-    };
-    if let Err(error) = crate::commands::channels::queue_signed_record(state, record).await {
-        tracing::info!("feed {}: its listing was not sent: {error}", due.salt);
-    }
+    Some((salt, SignedRecord::feed_listing_record_flagged(&salt, &head, flags, &signing, due.stamp)?))
 }
 
-/// Send the withdrawals of deleted feeds that are due: at once, and daily
-/// until each listing they displace has lapsed.
+/// Send the withdrawals of deleted feeds that are due, one after another: at
+/// once, every [`REPUBLISH_RETRY_SECS`] until a node has stored it, and daily
+/// from then until each listing they displace has lapsed.
 async fn send_due_withdrawals(state: &AppState, now: i64) {
     let db = state.db.clone();
-    let due = tokio::task::spawn_blocking(move || db.feed_withdrawals_due(now, WITHDRAWAL_RESEND_SECS, FEED_LISTING_TTL_SECS))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let due = tokio::task::spawn_blocking(move || {
+        db.feed_withdrawals_due(now, REPUBLISH_RETRY_SECS, WITHDRAWAL_RESEND_SECS, FEED_LISTING_TTL_SECS)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
     for withdrawal in due {
-        queue_listing(state, &withdrawal, &withdrawal_head()).await;
+        let Some((salt, record)) = sign_listing(state, &withdrawal, &withdrawal_head()) else { continue };
+        if send_head(state, &salt, record).await != Placed::Stored {
+            tracing::info!("feed {}: its withdrawal from Discover was not stored; trying again later", withdrawal.salt);
+            continue;
+        }
+        let db = state.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            db.feed_withdrawal_stored(&withdrawal.salt, chrono::Utc::now().timestamp())
+        })
+        .await;
     }
 }
 
@@ -2108,32 +2120,38 @@ pub async fn follow_feed(app: crate::host::AppHandle, state: crate::host::State<
 pub struct FriendFeeds {
     /// The friend's Ed25519 key, which Discover filters a publisher by.
     pub publisher: String,
-    /// Their feeds this device follows or Discover has found.
+    /// Their feeds Discover has found and shows.
     pub known: usize,
 }
 
-/// Each friend whose key this device holds, by friend hash, with the feeds of
-/// theirs it already knows. From the local cache alone: finding feeds no walk
-/// has seen is Discover's work, which the friend's card leads to.
+/// Each friend whose key this device holds, by friend hash, with how many
+/// feeds of theirs Discover shows, which is where the friend's card leads:
+/// not one hidden there, nor one followed by a link and never listed. From
+/// the local cache alone: finding feeds no walk has seen is Discover's work.
 #[ember_macros::command]
 pub async fn friends_feeds(state: crate::host::State<'_, AppState>) -> Result<HashMap<String, FriendFeeds>, String> {
     let db = state.db.clone();
     let now = chrono::Utc::now().timestamp();
     blocking(
         move || {
-            let mut known: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-            for feed in db.feeds_followed()? {
-                known.entry(feed.publisher).or_default().insert(feed.salt);
-            }
-            for feed in db.feeds_discovered(now, FEED_LISTING_TTL_SECS)? {
-                known.entry(feed.publisher).or_default().insert(feed.salt);
+            let hidden: std::collections::HashSet<(String, String)> = db.feeds_hidden()?.into_iter().collect();
+            let mut known: HashMap<String, usize> = HashMap::new();
+            // As many of each publisher's as Discover shows.
+            let discovered = super::feed_discover::cap_per_publisher(db.feeds_discovered(now, FEED_LISTING_TTL_SECS)?);
+            for feed in discovered {
+                // A publisher hidden whole is kept with no salt.
+                let publisher = (feed.publisher, String::new());
+                let hidden_whole = hidden.contains(&publisher);
+                if !hidden_whole && !hidden.contains(&(publisher.0.clone(), feed.salt)) {
+                    *known.entry(publisher.0).or_default() += 1;
+                }
             }
             Ok(db
                 .get_friend_public_keys()?
                 .into_iter()
                 .map(|(hash, key)| {
                     let publisher = hex::encode(key);
-                    let count = known.get(&publisher).map_or(0, |salts| salts.len());
+                    let count = known.get(&publisher).copied().unwrap_or(0);
                     (hex::encode(hash), FriendFeeds { publisher, known: count })
                 })
                 .collect())
@@ -2213,7 +2231,7 @@ pub async fn refresh_feed(
     // the fetch Retry starts.
     if unsourced().lock().contains(&key) {
         reaching().lock().1.remove(&key);
-        crate::host::async_runtime::spawn(reach_publisher(app.clone(), publisher.clone(), salt.clone()));
+        crate::host::async_runtime::spawn(reach_publisher(app.clone(), publisher.clone(), salt.clone(), true));
     }
     if outcome != LookupOutcome::Updated {
         gave_up().lock().remove(&(publisher.clone(), salt.clone()));
@@ -2290,15 +2308,30 @@ pub async fn get_feed_items(
         by_hash
     };
     mark("transfer list", &mut at);
-    // A library scan holds the index through a whole re-index: the page asks
-    // every few seconds, so a busy index counts as holding none of them.
-    let in_library: std::collections::HashSet<String> = match state.local_index.try_read() {
-        Ok(index) => items
-            .iter()
-            .map(|i| i.item.ed2k.to_ascii_lowercase())
-            .filter(|hash| index.get_by_hash(hash).is_some())
-            .collect(),
-        Err(_) => Default::default(),
+    // A library scan holds the index through a whole re-index, and the page
+    // asks every few seconds, so a busy index answers as it last did. A file
+    // it has not answered for, or does not have while it is still being
+    // filled at startup, may be in the Library all the same.
+    let library_awaited = library_awaited(LIBRARY_WAIT);
+    let library: HashMap<String, bool> = {
+        let key = (publisher.clone(), salt.clone());
+        match state.local_index.try_read() {
+            Ok(index) => {
+                let answers: HashMap<String, bool> = items
+                    .iter()
+                    .map(|i| i.item.ed2k.to_ascii_lowercase())
+                    .map(|hash| {
+                        let held = index.get_by_hash(&hash).is_some();
+                        (hash, held)
+                    })
+                    .collect();
+                if !crate::commands::sharing::startup_library_loading() {
+                    library_answers().lock().insert(key, answers.clone());
+                }
+                answers
+            }
+            Err(_) => library_answers().lock().get(&key).cloned().unwrap_or_default(),
+        }
     };
     let folders = state.config.read().await.settings.download_folders();
     let folder = feed.folder.clone();
@@ -2340,15 +2373,8 @@ pub async fn get_feed_items(
         .map(|item| {
             let hash = item.item.ed2k.to_ascii_lowercase();
             let size = u64::try_from(item.item.size).unwrap_or(u64::MAX);
-            let key = file_name_key(&crate::security::sanitize_filename(&item.item.name));
-            let file_here = item_file_names(&item.item.name, &item.saved_as)
-                .iter()
-                .any(|name| on_disk.get(&file_name_key(name)).is_some_and(|sizes| sizes.contains(&size)))
-                || (item.saved_as.is_empty()
-                    && crate::security::end_cut_form(&key, false).is_some()
-                    && on_disk
-                        .iter()
-                        .any(|(found, sizes)| sizes.contains(&size) && listed.is_old_name(&key, size, found, false)));
+            let file_here = in_feed_folder(&on_disk, &item_file_names(&item.item.name, &item.saved_as), size)
+                || (item.saved_as.is_empty() && old_name_in_folder(&on_disk, &listed, &item.item.name, size).is_some());
             // Another followed feed's finished copy, still in its folder.
             let copy_elsewhere = if file_here { None } else { held_elsewhere.get(&hash).cloned() };
             // Not here, by this feed's record of it.
@@ -2377,7 +2403,7 @@ pub async fn get_feed_items(
                 }
                 Some((status, progress, _, _)) => (*status, *progress),
                 None if file_here => (ItemStatus::Done, 100.0),
-                None if in_library.contains(&hash) => (ItemStatus::InLibrary, 100.0),
+                None if library.get(&hash) == Some(&true) => (ItemStatus::InLibrary, 100.0),
                 None => absent(),
             };
             // The controls are for a download still in the list, done or not.
@@ -2411,6 +2437,7 @@ pub async fn get_feed_items(
                 None
             };
             FollowedItemInfo {
+                unsure: status == ItemStatus::None && (library_awaited || !library.contains_key(&hash)),
                 risky: auto_download_refuses(&item.item.name),
                 spam: is_spam,
                 status,
@@ -2422,6 +2449,53 @@ pub async fn get_feed_items(
             }
         })
         .collect())
+}
+
+/// The file of `size` bytes among those of a feed's folder that was saved for
+/// `name` when a long name was cut at its end (see
+/// [`ListedNames::is_old_name`]), by [`file_name_key`].
+fn old_name_in_folder<'a>(
+    on_disk: &'a HashMap<String, Vec<u64>>,
+    listed: &ListedNames,
+    name: &str,
+    size: u64,
+) -> Option<&'a str> {
+    let key = file_name_key(&crate::security::sanitize_filename(name));
+    let _ = crate::security::end_cut_form(&key, false)?;
+    on_disk
+        .iter()
+        .find(|(found, sizes)| sizes.contains(&size) && listed.is_old_name(&key, size, found, false))
+        .map(|(found, _)| found.as_str())
+}
+
+/// How long the page may hold back a file's Download for a Library still
+/// loading. It loads until every shared folder has been walked, which one on a
+/// drive that no longer answers can hold up for good.
+const LIBRARY_WAIT: Duration = Duration::from_secs(2 * 60);
+/// How long automatic downloads may: nobody waits on those, and a file the
+/// Library turns out to have would be fetched for nothing.
+const LIBRARY_WAIT_AUTO: Duration = Duration::from_secs(30 * 60);
+
+/// Whether the Library is still loading, and has been for less than `most`:
+/// counted from the first time this is asked, at the start of [`spawn_feeds`].
+fn library_awaited(most: Duration) -> bool {
+    static SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let since = SINCE.get_or_init(Instant::now);
+    crate::commands::sharing::startup_library_loading() && since.elapsed() < most
+}
+
+/// For each feed the page has asked about, whether the Library had each of
+/// its files when it last could say, by lowercase eD2K hash.
+fn library_answers() -> &'static parking_lot::Mutex<HashMap<(String, String), HashMap<String, bool>>> {
+    type Answers = HashMap<(String, String), HashMap<String, bool>>;
+    static ANSWERS: std::sync::OnceLock<parking_lot::Mutex<Answers>> = std::sync::OnceLock::new();
+    ANSWERS.get_or_init(Default::default)
+}
+
+/// Whether one of `names`, a feed's file of `size` bytes, is among the files
+/// of its folder (see [`feed_folder_files`]).
+fn in_feed_folder(on_disk: &HashMap<String, Vec<u64>>, names: &[String], size: u64) -> bool {
+    names.iter().any(|name| on_disk.get(&file_name_key(name)).is_some_and(|sizes| sizes.contains(&size)))
 }
 
 /// Of the files other followed feeds downloaded, those still where they
@@ -2678,6 +2752,9 @@ pub struct FollowedItemInfo {
     /// The spam filter takes it for spam (see [`spam_items`]): shown as such,
     /// and never downloaded automatically.
     pub spam: bool,
+    /// Not known yet whether the Library has it: it is still loading, or is
+    /// being scanned. The page holds back its Download until it is.
+    pub unsure: bool,
     pub status: ItemStatus,
     /// Of a download on its way, 0 to 100.
     pub progress: f64,
@@ -2725,7 +2802,8 @@ impl ItemTransfer {
             sources: t.sources,
             active_sources: t.active_sources,
             done: t.completed_size,
-            from_publisher: crate::network::feed_direct::holds(&t.id),
+            // One waiting for room on the disk asks nobody.
+            from_publisher: t.status != TransferStatus::Insufficient && crate::network::feed_direct::holds(&t.id),
             in_transfers: feed_folder.is_none(),
             other_feed: feed_folder.is_some_and(|other| other != folder),
             failure_reason: t.failure_reason.clone(),
@@ -2734,17 +2812,20 @@ impl ItemTransfer {
     }
 }
 
+/// Mark a feed's new files read: with `shown`, when the newest file on the
+/// page was first seen, only those, so files that came meanwhile stay new.
 #[ember_macros::command]
 pub async fn mark_feed_read(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     publisher: String,
     salt: String,
+    shown: Option<i64>,
 ) -> Result<(), String> {
     let (publisher, salt) = (hex::encode(hex_publisher(&publisher)?), hex::encode(hex_salt(&salt)?));
     let db = state.db.clone();
     let (key_pub, key_salt) = (publisher.clone(), salt.clone());
-    blocking(move || db.feed_mark_read(&key_pub, &key_salt), "feeds_failed", "Could not update the feed").await?;
+    blocking(move || db.feed_mark_read(&key_pub, &key_salt, shown), "feeds_failed", "Could not update the feed").await?;
     let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": publisher, "salt": salt }));
     Ok(())
 }
@@ -2839,6 +2920,46 @@ pub async fn set_feed_share_files(
     crate::sharing::feed_shares::reconcile(&app, std::slice::from_ref(&feed.folder)).await;
     let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": publisher, "salt": salt }));
     Ok(followed_info(feed))
+}
+
+/// Cancel the unfinished feed downloads no followed feed has: Ember closed in
+/// the middle of an unfollow, which cancels them last. No page shows them, so
+/// they could be neither seen nor stopped.
+async fn drop_unfollowed_downloads(state: &AppState) {
+    // The transfers before the feeds: a download is only ever started into the
+    // folder a feed has already been given.
+    let downloads: Vec<(String, String)> = {
+        let manager = state.transfer_manager.read().await;
+        unfinished_downloads(&manager)
+            // One all but done can no longer be cancelled, and stays.
+            .filter(|t| t.status != TransferStatus::Completing)
+            .filter_map(|t| Some((t.id.clone(), crate::sharing::feed_downloads::folder_of(&t.id)?)))
+            .collect()
+    };
+    if downloads.is_empty() {
+        return;
+    }
+    let db = state.db.clone();
+    let Ok(Ok(feeds)) = tokio::task::spawn_blocking(move || db.feeds_followed()).await else {
+        return;
+    };
+    for (id, _) in downloads.into_iter().filter(|(_, folder)| !feeds.iter().any(|feed| feed.folder == *folder)) {
+        // Asked again for each: cancelling the one before took a while, and
+        // the feed may have been followed again, or this download taken up by
+        // another feed, meanwhile.
+        let Some(folder) = crate::sharing::feed_downloads::folder_of(&id) else { continue };
+        let db = state.db.clone();
+        let Ok(Ok(feeds)) = tokio::task::spawn_blocking(move || db.feeds_followed()).await else {
+            return;
+        };
+        if feeds.iter().any(|feed| feed.folder == folder) {
+            continue;
+        }
+        match crate::commands::transfers::discard_transfer(state, id.clone(), false).await {
+            Ok(_) => tracing::info!("Cancelled feed download {id}: its feed is no longer followed"),
+            Err(e) => tracing::warn!("Could not cancel feed download {id} of an unfollowed feed: {e}"),
+        }
+    }
 }
 
 /// Every transfer that has not finished: running, queued, or failed and
@@ -3056,22 +3177,36 @@ fn item_reaches() -> &'static parking_lot::Mutex<HashMap<[u8; 32], Instant>> {
     REACHES.get_or_init(Default::default)
 }
 
+/// Publishers waiting for their turn to be punched for their items.
+fn item_reach_waiting() -> &'static parking_lot::Mutex<std::collections::HashSet<[u8; 32]>> {
+    static WAITING: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>> =
+        std::sync::OnceLock::new();
+    WAITING.get_or_init(Default::default)
+}
+
 /// Whether the publisher with `key` may be punched for its items now, which
-/// marks it as punched.
+/// marks it as waiting for its turn.
 fn item_reach_due(key: &[u8; 32]) -> bool {
-    let mut reaches = item_reaches().lock();
-    reaches.retain(|_, at| at.elapsed() < ITEM_REACH_RETRY);
-    if reaches.contains_key(key) {
-        return false;
-    }
-    reaches.insert(*key, Instant::now());
-    true
+    let recent = {
+        let mut reaches = item_reaches().lock();
+        reaches.retain(|_, at| at.elapsed() < ITEM_REACH_RETRY);
+        reaches.contains_key(key)
+    };
+    !recent && item_reach_waiting().lock().insert(*key)
 }
 
 /// Reach the publisher with `key` by a hole punch, through the feed `salt`'s
 /// presence, and stream every download of its feeds that has no source from
 /// it (see `network::feed_direct::punched`).
 async fn reach_for_items(app: crate::host::AppHandle, key: [u8; 32], salt: [u8; 16]) {
+    let turn = reach_turn(false).acquire().await;
+    item_reach_waiting().lock().remove(&key);
+    let Ok(_turn) = turn else { return };
+    // Found meanwhile, or no download of its feeds is left.
+    if !crate::network::feed_direct::awaits_publisher(&key) {
+        return;
+    }
+    item_reaches().lock().insert(key, Instant::now());
     let Some(state) = app.try_state::<AppState>() else {
         item_reaches().lock().remove(&key);
         return;
@@ -3128,8 +3263,9 @@ async fn watch_holds(app: &crate::host::AppHandle, state: &AppState) {
             continue;
         }
         let Some((transferred, status, hash, size, active, sending)) = row else { continue };
-        // Waiting for a download slot is not the publisher's to answer for.
-        let counting = active && !matches!(status, S::Paused | S::Stopped);
+        // Waiting for a download slot, or for room on the disk, is not the
+        // publisher's to answer for.
+        let counting = active && !matches!(status, S::Paused | S::Stopped | S::Insufficient);
         // Nobody sending, and its publisher placed no record the stream
         // could reach: reach the publisher by a hole punch instead. Sources
         // known but not sending, as a firewalled record's callback that never
@@ -3618,6 +3754,7 @@ pub async fn unfollow_feed(
     needs_newer().lock().remove(&key);
     listing_fallbacks().lock().remove(&key);
     auto_retry_last().lock().remove(&key);
+    library_answers().lock().remove(&key);
     // Its last reach of the publisher, which would hold a follow again off
     // reaching it for the rest of the cooldown.
     reaching().lock().1.remove(&key);
@@ -4311,6 +4448,29 @@ async fn reach_network(state: &AppState) -> Option<crate::network::feed_reach::N
     tokio::time::timeout(crate::commands::errors::CMD_REPLY_TIMEOUT, rx).await.ok()?.ok()?
 }
 
+/// Whose turn it is to reach a publisher through the rendezvous server: one
+/// at a time for what the user waits on, and one for the rest. Each attempt
+/// asks the server every couple of seconds, out of the same allowance a
+/// minute our own presence and our friends' requests are asked from.
+fn reach_turn(asked: bool) -> &'static tokio::sync::Semaphore {
+    static ASKED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static REST: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    if asked { &ASKED } else { &REST }
+}
+
+/// Feeds waiting for their turn to be reached, and whether the user asked: one
+/// waiting among the rest can be asked for as well, and then goes first.
+fn reach_waiting() -> &'static parking_lot::Mutex<std::collections::HashSet<((String, String), bool)>> {
+    type Waiting = std::collections::HashSet<((String, String), bool)>;
+    static WAITING: std::sync::OnceLock<parking_lot::Mutex<Waiting>> = std::sync::OnceLock::new();
+    WAITING.get_or_init(Default::default)
+}
+
+/// Whether the fetch of the feed's list has a source now.
+fn fetch_sourced(publisher: &str, salt: &str) -> bool {
+    fetching().lock().values().any(|f| f.publisher == publisher && f.salt == salt && f.sources > 0)
+}
+
 /// Takes a feed off [`reaching`]'s running set when its attempt ends.
 struct ReachRunning((String, String));
 
@@ -4321,9 +4481,20 @@ impl Drop for ReachRunning {
 }
 
 /// Reach the publisher of a followed feed through the rendezvous server for
-/// the list its head names, and take it up as a fetched one would be.
-async fn reach_publisher(app: crate::host::AppHandle, publisher: String, salt: String) {
+/// the list its head names, and take it up as a fetched one would be, once
+/// it is its turn (see [`reach_turn`]). `asked`: the user is waiting on it.
+async fn reach_publisher(app: crate::host::AppHandle, publisher: String, salt: String, asked: bool) {
     let key = (publisher.clone(), salt.clone());
+    if reaching().lock().0.contains(&key) || !reach_waiting().lock().insert((key.clone(), asked)) {
+        return;
+    }
+    let turn = reach_turn(asked).acquire().await;
+    reach_waiting().lock().remove(&(key.clone(), asked));
+    let Ok(_turn) = turn else { return };
+    // Reached meanwhile by the other queue, or its list has found a source.
+    if (!asked && !reach_due(&publisher, &salt)) || fetch_sourced(&publisher, &salt) {
+        return;
+    }
     if !reaching().lock().0.insert(key.clone()) {
         return;
     }
@@ -5189,6 +5360,11 @@ fn auto_retry_last() -> &'static parking_lot::Mutex<HashMap<(String, String), i6
 }
 
 async fn retry_auto_downloads(app: &crate::host::AppHandle, state: &AppState, followed: &[FollowedFeed], now: i64) {
+    // A pass now would start nothing (see `auto_download`), and hold the next
+    // one off.
+    if library_awaited(LIBRARY_WAIT_AUTO) {
+        return;
+    }
     for feed in followed.iter().filter(|feed| feed.auto_download && !feed.deleted) {
         let key = (feed.publisher.clone(), feed.salt.clone());
         {
@@ -5220,10 +5396,55 @@ async fn retry_auto_downloads(app: &crate::host::AppHandle, state: &AppState, fo
     }
 }
 
+/// Whether the feed is still followed with auto-download on, asked before each
+/// file of a pass: one of many files takes a while, and the user may have
+/// turned it off meanwhile.
+async fn auto_download_on(state: &AppState, publisher: &str, salt: &str) -> bool {
+    let (db, publisher, salt) = (state.db.clone(), publisher.to_string(), salt.to_string());
+    let feed = tokio::task::spawn_blocking(move || db.feed_followed(&publisher, &salt)).await;
+    matches!(feed, Ok(Ok(Some(feed))) if feed.auto_download && !feed.deleted)
+}
+
+/// The name and size of each file in a feed's folder that a download of one of
+/// `rows` put there. Another of the feed's files of that name and size is a new
+/// version of it, and not the file that is there.
+fn claimed_files(rows: &[FollowedItem]) -> std::collections::HashSet<(String, u64)> {
+    rows.iter()
+        .filter(|row| row.downloaded)
+        .flat_map(|row| {
+            let size = u64::try_from(row.item.size).unwrap_or(u64::MAX);
+            item_file_names(&row.item.name, &row.saved_as).into_iter().map(move |name| (file_name_key(&name), size))
+        })
+        .collect()
+}
+
+/// Whether `item`, which this feed has no record of downloading, is in its
+/// folder all the same, as after a backup from before the download is
+/// restored: the file is there, and no other item's (`claimed`).
+fn already_in_folder(
+    on_disk: &HashMap<String, Vec<u64>>,
+    listed: &ListedNames,
+    claimed: &std::collections::HashSet<(String, u64)>,
+    item: &FeedItem,
+) -> bool {
+    let size = u64::try_from(item.size).unwrap_or(u64::MAX);
+    let names = item_file_names(&item.name, "");
+    if names.iter().any(|name| claimed.contains(&(file_name_key(name), size))) {
+        return false;
+    }
+    in_feed_folder(on_disk, &names, size)
+        || old_name_in_folder(on_disk, listed, &item.name, size)
+            .is_some_and(|found| !claimed.contains(&(found.to_string(), size)))
+}
+
 /// Start what auto-download allows of a list's new items, by the feed's
 /// settings as they are now rather than when the list was asked for.
-/// Returns how many it started.
+/// Returns how many it started: none while the Library is still loading, which
+/// may have them; a later pass takes them then.
 async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher: &str, salt: &str, added: &[FeedItem]) -> usize {
+    if library_awaited(LIBRARY_WAIT_AUTO) {
+        return 0;
+    }
     let _pass = auto_download_lock().lock().await;
     let now = chrono::Utc::now().timestamp();
     let db = state.db.clone();
@@ -5232,28 +5453,29 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
         let feed = db.feed_followed(&key_pub, &key_salt).ok().flatten()?;
         let spent = db.feed_auto_bytes(&key_pub, &key_salt, now).unwrap_or(0);
         let today = db.feed_auto_files(&key_pub, &key_salt, now).unwrap_or(0);
-        let downloaded: std::collections::HashSet<String> = db
-            .feed_followed_items(&key_pub, &key_salt)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|item| item.downloaded)
-            .map(|item| item.item.ed2k)
-            .collect();
+        let rows = db.feed_followed_items(&key_pub, &key_salt).unwrap_or_default();
+        let claimed = claimed_files(&rows);
+        let listed = ListedNames::of(rows.iter().map(|row| (row.item.name.as_str(), row.item.size)));
+        let downloaded: std::collections::HashSet<String> =
+            rows.into_iter().filter(|item| item.downloaded).map(|item| item.item.ed2k).collect();
         let copies = db.feed_downloaded_elsewhere(&key_pub, &key_salt).unwrap_or_default();
-        Some((feed, spent, today, downloaded, copies))
+        Some((feed, spent, today, downloaded, (listed, claimed), copies))
     })
     .await
     .ok()
     .flatten();
-    let Some((feed, mut spent, today, downloaded, copies)) = read.filter(|(feed, ..)| feed.auto_download && !feed.deleted) else {
+    let Some((feed, mut spent, today, downloaded, (listed, claimed), copies)) = read.filter(|(feed, ..)| feed.auto_download && !feed.deleted) else {
         return 0;
     };
     // A file another followed feed already has, in its folder: held, not
     // fetched a second time.
     let folders = state.config.read().await.settings.download_folders();
-    let elsewhere = tokio::task::spawn_blocking(move || copies_elsewhere(&folders, copies, |_| true))
-        .await
-        .unwrap_or_default();
+    let folder = feed.folder.clone();
+    let (elsewhere, on_disk) = tokio::task::spawn_blocking(move || {
+        (copies_elsewhere(&folders, copies, |_| true), feed_folder_files(&folders, &folder, &[]).0)
+    })
+    .await
+    .unwrap_or_default();
     // Measured once: what this pass starts is not on disk yet, so it is
     // counted off as it goes.
     let mut room = auto_download_room(state).await;
@@ -5277,10 +5499,14 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
         let have = auto_hold_reason(&feed, item, spent).is_none()
             && (downloaded.contains(&item.ed2k)
                 || elsewhere.contains_key(&item.ed2k.to_ascii_lowercase())
+                || already_in_folder(&on_disk, &listed, &claimed, item)
                 || state.local_index.read().await.get_by_hash(&item.ed2k).is_some()
                 || state.transfer_manager.read().await.has_pending_for_hash(&item.ed2k));
         if auto_choice(&feed, item, spent, room, have) != AutoChoice::Start {
             continue;
+        }
+        if !auto_download_on(state, &feed.publisher, &feed.salt).await {
+            break;
         }
         let size = item.size.max(0) as u64;
         if start_item_download(app, &feed, item).await.is_ok() {
@@ -5879,7 +6105,7 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
     }
     for (publisher, salt) in sourceless {
         if reach_due(&publisher, &salt) {
-            crate::host::async_runtime::spawn(reach_publisher(app.clone(), publisher, salt));
+            crate::host::async_runtime::spawn(reach_publisher(app.clone(), publisher, salt, false));
         }
     }
     for (id, fetch) in stale {
@@ -5899,20 +6125,22 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
         let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": fetch.publisher, "salt": fetch.salt }));
     }
     feed_files::forget_cancelled_fetches(CANCELLED_FETCH_GRACE);
+    drop_unfollowed_downloads(state).await;
     record_feed_downloads(app, state, now).await;
     refresh_served_files(state).await;
     // Not held back by a locked chat key: nothing of a feed is sealed with it.
     if crate::commands::channels::require_ember(state).await.is_err() {
         return;
     }
-    send_due_withdrawals(state, now).await;
     resend_changed_listings(state, now).await;
-    // Deleted feeds' tombstones, off the tick: each waits on the network.
+    // Deleted feeds' withdrawals and tombstones, off the tick: each waits on
+    // the network.
     if !sending_tombstones().swap(true, std::sync::atomic::Ordering::AcqRel) {
         let app = app.clone();
         crate::host::async_runtime::spawn(async move {
             let _done = ClearOnDrop(sending_tombstones().clone());
             if let Some(state) = app.try_state::<AppState>() {
+                send_due_withdrawals(&state, now).await;
                 send_due_tombstones(&state, now).await;
             }
         });
@@ -6023,6 +6251,7 @@ async fn handle_caught(what: &str, handler: impl std::future::Future<Output = ()
 
 /// Keep feeds current for the life of the app.
 pub fn spawn_feeds(app: crate::host::AppHandle) {
+    let _ = library_awaited(LIBRARY_WAIT);
     spawn_hold_watcher(app.clone());
     crate::host::async_runtime::spawn(async move {
         let mut reports = feed_files::listen_for_fetches();
@@ -6490,6 +6719,54 @@ mod tests {
         assert!(!all_seen);
         assert_eq!(left.iter().map(|f| f.ed2k.as_str()).collect::<Vec<_>>(), ["aa", "bb", "cc", "ee", "ff", "gg"]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// After a backup from before some downloads is restored, their files are
+    /// in the folder with no record of them; a new version of a file is not.
+    #[test]
+    fn auto_download_knows_a_file_already_in_the_folder() {
+        let talk = item("Talk.mp4", 5);
+        let size = talk.size as u64;
+        let on_disk = HashMap::from([(file_name_key("Talk.mp4"), vec![size])]);
+        let row = |downloaded: bool| FollowedItem {
+            item: item("Talk.mp4", 5),
+            first_seen: 0,
+            is_new: false,
+            removed: false,
+            downloaded,
+            cancelled: false,
+            saved_as: String::new(),
+        };
+        let here = |on_disk: &HashMap<String, Vec<u64>>, rows: &[FollowedItem], item: &FeedItem| {
+            let listed = ListedNames::of([(item.name.as_str(), item.size)]);
+            already_in_folder(on_disk, &listed, &claimed_files(rows), item)
+        };
+        assert!(here(&on_disk, &[row(false)], &talk), "no record of it");
+        assert!(!here(&on_disk, &[row(true)], &talk), "that one is another item's");
+        assert!(!here(&on_disk, &[], &item("Talk.mp4", 6)), "another size");
+        assert!(!here(&HashMap::new(), &[], &talk));
+        // Saved when a long name was cut at its end, extension and all.
+        let long = item(&format!("{}.flac", "a".repeat(300)), 3);
+        let cut = HashMap::from([("a".repeat(255), vec![long.size as u64])]);
+        assert!(here(&cut, &[], &long), "under the name it was given then");
+        let mut had = row(true);
+        had.item.size = long.size;
+        had.saved_as = "a".repeat(255);
+        assert!(!here(&cut, &[had], &long), "recorded as another item's");
+    }
+
+    /// Feeds waiting their turn are not the ones being reached, and the user
+    /// can ask for one that waits among the rest.
+    #[test]
+    fn a_publisher_waiting_to_be_punched_is_not_queued_again() {
+        let key = [0xE1; 32];
+        assert!(item_reach_due(&key));
+        assert!(!item_reach_due(&key), "waiting for its turn");
+        item_reach_waiting().lock().remove(&key);
+        assert!(item_reach_due(&key), "its turn came and nothing was tried");
+        item_reach_waiting().lock().remove(&key);
+        item_reaches().lock().insert(key, Instant::now());
+        assert!(!item_reach_due(&key), "punched just now");
     }
 
     #[test]

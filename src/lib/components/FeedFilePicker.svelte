@@ -44,7 +44,9 @@
   const RENDER_LIMIT = 500;
   const instanceId = Math.random().toString(36).slice(2, 10);
 
-  let library: FileInfo[] = $state([]);
+  // Raw: replaced whole and never changed in place, and tracking every file
+  // of a large Library makes each keystroke in the filter slow.
+  let library: FileInfo[] = $state.raw([]);
   let loading = $state(false);
   let error: string | null = $state(null);
   let filterQuery = $state('');
