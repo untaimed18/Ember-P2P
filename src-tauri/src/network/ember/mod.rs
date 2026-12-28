@@ -408,7 +408,7 @@ fn encode_relay_attestation(buf: &mut Vec<u8>, attestation: &RelayAttestation) {
     buf.extend_from_slice(&attestation.signature);
 }
 
-/// Parse a received exchange payload (v2 or v3).
+/// Parse a received exchange payload: v2 to v4, and of a newer one what v4 has.
 pub fn parse_exchange_payload(data: &[u8]) -> anyhow::Result<ExchangeResult> {
     if data.len() < 3 {
         anyhow::bail!("EPX payload too short ({} bytes)", data.len());
@@ -419,8 +419,8 @@ pub fn parse_exchange_payload(data: &[u8]) -> anyhow::Result<ExchangeResult> {
 
     let mut cursor = Cursor::new(data);
     let version = cursor.read_u8()?;
-    // L14 (extended): reject anything outside the deployed {2,3,4} range
-    // explicitly. The previous check only rejected `version == 0`; `1` fell
+    // L14 (extended): reject what was never deployed explicitly. The
+    // previous check only rejected `version == 0`; `1` fell
     // through the same "no hardcoded branch" gap into the v2 layout via
     // the `if version >= 3 { v3 } else { v2 }` split below — the exact
     // ambiguous-fallthrough pattern the v0 fix was meant to eliminate, just
@@ -430,8 +430,12 @@ pub fn parse_exchange_payload(data: &[u8]) -> anyhow::Result<ExchangeResult> {
     if version < 2 {
         anyhow::bail!("EPX version {version} is reserved and not a supported wire format");
     }
+    // A newer one is read as ours, and what it adds after that is left alone.
+    // So a later version may only add to the end: one that lays the list out
+    // differently needs an opcode of its own. Up to 1.9.2 any newer version is
+    // refused whole.
     if version > EPX_VERSION {
-        anyhow::bail!("unsupported EPX version {version} (we support up to {EPX_VERSION})");
+        tracing::debug!("EPX version {version} is newer than ours; reading it as v{EPX_VERSION}");
     }
 
     let file_count = cursor.read_u16::<LittleEndian>()? as usize;
@@ -1056,11 +1060,22 @@ mod tests {
         assert_eq!(result.files[0].sources[0].ip, Ipv4Addr::new(88, 1, 2, 3));
     }
 
+    /// A later version adds to the end, and what comes before is still read.
     #[test]
-    fn rejects_bad_version() {
-        let mut payload = build_exchange_payload(&[], &[]);
-        payload[0] = 99;
-        assert!(parse_exchange_payload(&payload).is_err());
+    fn a_newer_version_is_read_as_far_as_we_know_it() {
+        let entries = vec![EmberFileEntry {
+            file_hash: [7u8; 16],
+            file_size: 1000,
+            aich_root: None,
+            sources: vec![make_source(88, 1, 2, 3, 4662)],
+        }];
+        let mut payload = build_source_payload(&entries);
+        payload[0] = EPX_VERSION + 1;
+        payload.extend_from_slice(b"something we have never heard of");
+        let result = parse_exchange_payload(&payload).unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].sources[0].ip, Ipv4Addr::new(88, 1, 2, 3));
+        assert!(result.peers.is_empty() && result.relay_attestations.is_empty());
     }
 
     /// Versions `0` and `1` were never deployed wire formats. Both must be

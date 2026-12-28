@@ -37,6 +37,7 @@ pub(super) async fn handle_epx_sources(
     // Ember up to 1.9.2 still sends its own along.
     admit_relay_attestations(state, relay_attestations, now_unix, from_ember_hash, label).await;
 
+    let own_ports = [state.tcp_port, advertised_tcp_port(state)];
     let mut seen_files: HashSet<[u8; 16]> = HashSet::new();
     let mut looked_at = 0usize;
     for (file_hash, sources) in entries {
@@ -88,6 +89,7 @@ pub(super) async fn handle_epx_sources(
                     teller,
                     we_are_unreachable,
                     external_ip: state.external_ip,
+                    own_ports,
                     dead_sources: &mut state.dead_sources,
                     ip_filter: &mut state.ip_filter,
                     banned_ips: &state.banned_ips,

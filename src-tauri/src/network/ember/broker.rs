@@ -409,6 +409,16 @@ pub enum BrokerEvent {
     },
 }
 
+impl RelayCandidate {
+    /// Neither too old, expired, nor to be left alone for now.
+    fn is_usable(&self, now: Instant, now_unix: u64) -> bool {
+        self.last_seen.elapsed() < RELAY_CANDIDATE_PICK_MAX_AGE
+            && self.expires_at_unix > now_unix
+            && self.refused_until.is_none_or(|until| until <= now)
+            && self.busy_until.is_none_or(|until| until <= now)
+    }
+}
+
 impl ConnectionBroker {
     /// Total relay candidates retained.
     const MAX_RELAY_CANDIDATES: usize = 50;
@@ -902,10 +912,7 @@ impl ConnectionBroker {
         self.relay_candidates
             .iter()
             .filter(|c| {
-                c.last_seen.elapsed() < RELAY_CANDIDATE_PICK_MAX_AGE
-                    && c.expires_at_unix > now_unix
-                    && c.refused_until.is_none_or(|until| until <= now)
-                    && c.busy_until.is_none_or(|until| until <= now)
+                c.is_usable(now, now_unix)
                     && self
                         .attempts
                         .values()
@@ -975,8 +982,20 @@ impl ConnectionBroker {
         self.attempts.len()
     }
 
+    #[cfg(test)]
     pub fn relay_candidate_count(&self) -> usize {
         self.relay_candidates.len()
+    }
+
+    /// How many relays we could ask now, those carrying something for us
+    /// included.
+    pub fn usable_relay_count(&self) -> usize {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let now = Instant::now();
+        self.relay_candidates.iter().filter(|c| c.is_usable(now, now_unix)).count()
     }
 
     /// Age in seconds of the longest-running in-flight attempt, if any.

@@ -80,6 +80,9 @@ pub struct SourceAdmission<'a> {
     pub we_are_unreachable: bool,
     /// Our own external address, when known.
     pub external_ip: Option<Ipv4Addr>,
+    /// The TCP ports we are reached on: the one we listen on, and the one the
+    /// router maps to it.
+    pub own_ports: [u16; 2],
     pub dead_sources: &'a mut DeadSourceList,
     pub ip_filter: &'a mut IpFilter,
     pub banned_ips: &'a HashSet<Ipv4Addr>,
@@ -114,8 +117,12 @@ impl SourceAdmission<'_> {
 
         // EPX carries no provenance, so sources we advertise travel outward
         // and eventually come back pointing at us. Without this a download
-        // dials itself.
-        if Some(ip) == self.external_ip {
+        // dials itself. Others can share our address, so the port has to be
+        // ours too, except for a firewalled one: nobody dials that, and a relay
+        // must not be asked to reach us for an old record of our own.
+        if Some(ip) == self.external_ip
+            && (self.own_ports.contains(&port) || flags & SOURCE_FLAG_FIREWALLED != 0)
+        {
             return Err(SourceRejection::SelfAddress);
         }
 
@@ -153,6 +160,7 @@ mod tests {
         banned: HashSet<Ipv4Addr>,
         unreachable: bool,
         external_ip: Option<Ipv4Addr>,
+        own_ports: [u16; 2],
         teller: SourceTeller,
     }
 
@@ -164,6 +172,7 @@ mod tests {
                 banned: HashSet::new(),
                 unreachable: false,
                 external_ip: None,
+                own_ports: [4662, 4662],
                 teller: SourceTeller::OwnLookup,
             }
         }
@@ -173,6 +182,7 @@ mod tests {
                 teller: self.teller,
                 we_are_unreachable: self.unreachable,
                 external_ip: self.external_ip,
+                own_ports: self.own_ports,
                 dead_sources: &mut self.dead,
                 ip_filter: &mut self.filter,
                 banned_ips: &self.banned,
@@ -241,6 +251,19 @@ mod tests {
         f.external_ip = Some(ip(20));
         assert_eq!(f.check(ip(20), 0), Err(SourceRejection::SelfAddress));
         assert_eq!(f.check(ip(21), 0), Ok(()), "a neighbour is still fine");
+
+        f.own_ports = [5000, 4662];
+        assert_eq!(f.check(ip(20), 0), Err(SourceRejection::SelfAddress), "the port the router maps");
+    }
+
+    /// Several people can be behind one internet address.
+    #[test]
+    fn somebody_else_at_our_address_is_not_us() {
+        let mut f = Fixture::new();
+        f.external_ip = Some(ip(20));
+        f.own_ports = [5000, 5001];
+        assert_eq!(f.check(ip(20), 0), Ok(()));
+        assert_eq!(f.check(ip(20), SOURCE_FLAG_FIREWALLED), Err(SourceRejection::SelfAddress));
     }
 
     /// Not knowing our own address must not turn into refusing everything.
@@ -297,6 +320,7 @@ mod tests {
             teller: SourceTeller::Peer,
             we_are_unreachable: false,
             external_ip: None,
+            own_ports: [4662, 4662],
             dead_sources: &mut f.dead,
             ip_filter: &mut f.filter,
             banned_ips: &f.banned,

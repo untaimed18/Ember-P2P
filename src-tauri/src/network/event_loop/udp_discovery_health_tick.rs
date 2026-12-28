@@ -75,11 +75,16 @@ pub(in crate::network) async fn on_udp_discovery_health_tick(
             // read-on-read nesting deadlockable if some other task
             // takes the two the other way round. Neither critical
             // section is long enough for the split to matter.
+            //
+            // With our port closed, a friend who got to us only through a
+            // relay cannot reach us as one. One connected directly may: the
+            // port is open to those we have sent to.
+            let port_closed = relay_port_known_closed(state);
             let candidates: Vec<([u8; 16], u64, tokio::sync::mpsc::Sender<Vec<u8>>)> = {
                 let sessions = state.ember_sessions.read().await;
                 sessions
                     .iter()
-                    .filter(|(_, h)| h.is_fresh() && h.is_secure_v2())
+                    .filter(|(_, h)| h.is_fresh() && h.is_secure_v2() && !(port_closed && h.is_relayed()))
                     .map(|(eh, h)| (*eh, h.session_id(), h.tx.clone()))
                     .collect()
             };

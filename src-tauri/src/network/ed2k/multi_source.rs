@@ -2951,6 +2951,8 @@ async fn try_in_session_requeue<R>(
     timeout_secs: u64,
     control: &TransferControl,
     tracker: &Arc<RwLock<PartTracker>>,
+    // The EPX lists that came meanwhile, for the caller to take.
+    source_lists: &mut Vec<Vec<u8>>,
 ) -> InSessionRequeueResult
 where
     R: AsyncReadExt + Unpin + ?Sized,
@@ -2996,9 +2998,17 @@ where
         if proto == OP_EDONKEYHEADER && opcode == OP_FILEREQANSNOFIL && _payload.get(..16) == Some(&file_hash[..]) {
             return InSessionRequeueResult::NoFile;
         }
-        // Anything else (queue-rank updates, comment packets, EPX
-        // re-sends, etc.) is just noise during the re-queue wait —
-        // ignore and keep waiting for OP_ACCEPTUPLOADREQ.
+        if proto == OP_EMULEPROT
+            && opcode == OP_EMBER_SOURCEEXCHANGE
+            && _payload.len() <= crate::network::ember::MAX_EPX_PAYLOAD
+            && source_lists.len() < usize::from(crate::network::ember::MAX_EPX_PACKETS_PER_CONNECTION)
+        {
+            source_lists.push(_payload);
+            continue;
+        }
+        // Anything else (queue-rank updates, comment packets, etc.) is
+        // just noise during the re-queue wait — ignore and keep waiting
+        // for OP_ACCEPTUPLOADREQ.
     }
 }
 
@@ -7800,6 +7810,7 @@ async fn download_parts_from_source(
                     addr.port(),
                     hello_caps.tcp_port,
                     hello_caps.udp_port,
+                    hello_caps.kad_port,
                     peer_user_hash,
                     hello_caps.is_high_id(),
                 );
@@ -7973,6 +7984,7 @@ async fn download_parts_from_source(
                     let ours = ember_payload.read().await.clone();
                     if let Some(payload) = epx.take(&ours, generation, now) {
                         debug!("Sending EPX to source {} ({} bytes)", _src_idx, payload.len());
+                        bw.charge_upload((6 + payload.len()) as u64);
                         let write = write_packet_async_ms(
                             &mut *writer,
                             OP_EMULEPROT,
@@ -8238,6 +8250,7 @@ async fn download_parts_from_source(
                                 addr.port(),
                                 hello_caps.tcp_port,
                                 peer_udp,
+                                hello_caps.kad_port,
                                 peer_user_hash,
                                 hello_caps.is_high_id(),
                             );
@@ -8783,6 +8796,7 @@ async fn download_parts_from_source(
                             addr.port(),
                             hello_caps.tcp_port,
                             peer_udp,
+                            hello_caps.kad_port,
                             peer_user_hash,
                             hello_caps.is_high_id(),
                         );
@@ -13014,8 +13028,21 @@ async fn download_parts_from_source(
             }
         }
 
-        let requeue_outcome =
-            try_in_session_requeue(&mut *reader, file_hash, requeue_timeout_secs, &control, &tracker).await;
+        let mut source_lists = Vec::new();
+        let requeue_outcome = try_in_session_requeue(
+            &mut *reader,
+            file_hash,
+            requeue_timeout_secs,
+            &control,
+            &tracker,
+            &mut source_lists,
+        )
+        .await;
+        if hello_caps.is_ember && ember_hash_binding_verified {
+            for list in &source_lists {
+                take_epx!(list);
+            }
+        }
 
         match requeue_outcome {
             InSessionRequeueResult::Promoted => {
@@ -17110,22 +17137,30 @@ mod packet_framing_tests {
     /// timeout. A not-found naming another file is not about ours.
     #[tokio::test]
     async fn a_requeue_wait_ends_when_the_uploader_no_longer_has_the_file() {
-        use crate::network::ed2k::messages::{OP_EDONKEYHEADER, OP_FILEREQANSNOFIL};
+        use crate::network::ed2k::messages::{
+            OP_EDONKEYHEADER, OP_EMBER_SOURCEEXCHANGE, OP_EMULEPROT, OP_FILEREQANSNOFIL,
+        };
         let file = [0x42; 16];
         let path = std::env::temp_dir().join(format!("ember-ms-requeue-nofile-{}.part", std::process::id()));
         let tracker = Arc::new(RwLock::new(PartTracker::new(crate::network::ed2k::hash::PARTSIZE * 2, &path)));
         let control = TransferControl::new();
 
         let other_file = frame(OP_EDONKEYHEADER, OP_FILEREQANSNOFIL, &[0x43; 16]);
+        let mut lists = Vec::new();
         let mut reader = std::io::Cursor::new(other_file.clone());
-        let outcome = try_in_session_requeue(&mut reader, &file, 30, &control, &tracker).await;
+        let outcome = try_in_session_requeue(&mut reader, &file, 30, &control, &tracker, &mut lists).await;
         assert!(matches!(outcome, InSessionRequeueResult::Disconnected(_)), "read past it to the end");
+        assert!(lists.is_empty());
 
         let mut stream = other_file;
+        for list in 0..5u8 {
+            stream.extend(frame(OP_EMULEPROT, OP_EMBER_SOURCEEXCHANGE, &[list; 4]));
+        }
         stream.extend(frame(OP_EDONKEYHEADER, OP_FILEREQANSNOFIL, &file));
         let mut reader = std::io::Cursor::new(stream);
-        let outcome = try_in_session_requeue(&mut reader, &file, 30, &control, &tracker).await;
+        let outcome = try_in_session_requeue(&mut reader, &file, 30, &control, &tracker, &mut lists).await;
         assert!(matches!(outcome, InSessionRequeueResult::NoFile));
+        assert_eq!(lists, [[0u8; 4], [1; 4], [2; 4]], "as many as one connection may send");
         let _ = std::fs::remove_file(&path);
     }
 

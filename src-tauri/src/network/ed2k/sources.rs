@@ -3146,6 +3146,7 @@ impl SourceManager {
         connection_port: u16,
         listening_port: u16,
         udp_port: u16,
+        kad_port: u16,
         user_hash: [u8; 16],
         peer_is_highid: bool,
     ) {
@@ -3156,6 +3157,23 @@ impl SourceManager {
         }
         if peer_is_highid && listening_port > 0 && listening_port != connection_port {
             self.register_source_full(file_hash, ip, listening_port, udp_port, user_hash, None);
+        }
+        // Registering keeps a UDP port we have. This is the peer's own word for
+        // it, which replaces what others told us, as eMule takes it from every
+        // Hello: a wrong one from an EPX list left the peer never reasked.
+        //
+        // Except its KAD port. Behind a router that maps ports anew, `udp_port`
+        // is the one inside, and that is the one outside, which KAD told us of.
+        if udp_port > 0 {
+            for e in self.sources.get_mut(&file_hash).into_iter().flatten() {
+                if e.ip == ip
+                    && (e.tcp_port == connection_port || (peer_is_highid && e.tcp_port == listening_port))
+                    && (e.user_hash == user_hash || e.user_hash == [0u8; 16])
+                    && (kad_port == 0 || e.udp_port != kad_port)
+                {
+                    e.udp_port = udp_port;
+                }
+            }
         }
     }
 
@@ -7689,7 +7707,7 @@ mod tests {
         let ip = Ipv4Addr::new(5, 6, 7, 9);
         let mut sm = SourceManager::new();
         sm.register_inbound_callback_ports(hash, ip, 51000, 4662, peer, 0, false, None);
-        sm.register_observed_peer_ports(hash, ip, 51000, 4662, 4672, peer, false);
+        sm.register_observed_peer_ports(hash, ip, 51000, 4662, 4672, 4672, peer, false);
         assert!(
             sm.get_sources(&hash).is_empty(),
             "LowID EmuleInfo must not invent a HighID dialable listening port"
@@ -7703,7 +7721,7 @@ mod tests {
         let ip = Ipv4Addr::new(5, 6, 7, 10);
         let mut sm = SourceManager::new();
         sm.register_inbound_callback_ports(hash, ip, 51000, 4662, peer, 0, true, None);
-        sm.register_observed_peer_ports(hash, ip, 51000, 4662, 4672, peer, true);
+        sm.register_observed_peer_ports(hash, ip, 51000, 4662, 4672, 4672, peer, true);
         assert_eq!(sm.get_sources(&hash), vec![(ip, 4662)]);
         let listening = sm
             .sources
@@ -7714,6 +7732,37 @@ mod tests {
             .unwrap();
         assert_eq!(listening.udp_port, 4672);
         assert!(!listening.not_for_reconnect);
+    }
+
+    /// Another user's list can name a wrong UDP port, which stayed for good.
+    #[test]
+    fn a_peers_own_udp_port_replaces_one_we_were_told() {
+        let hash = [0x39; 16];
+        let peer = [0x4C; 16];
+        let ip = Ipv4Addr::new(5, 6, 7, 11);
+        let port_of = |sm: &SourceManager| sm.sources[&hash].iter().find(|e| e.tcp_port == 4662).unwrap().udp_port;
+        let mut sm = SourceManager::new();
+        sm.register_source_full(hash, ip, 4662, 9, [0u8; 16], Some(crate::types::SourceOrigin::Exchange));
+        sm.register_source_full(hash, ip, 4662, 10, [0u8; 16], None);
+        assert_eq!(port_of(&sm), 9, "what others say does not replace it");
+        sm.register_observed_peer_ports(hash, ip, 4662, 4662, 4672, 0, peer, true);
+        assert_eq!(port_of(&sm), 4672);
+        sm.register_observed_peer_ports(hash, ip, 4662, 4662, 0, 0, peer, true);
+        assert_eq!(port_of(&sm), 4672, "a Hello that names none takes nothing away");
+        sm.register_observed_peer_ports(hash, ip, 4662, 4662, 4673, 0, [0x4D; 16], true);
+        assert_eq!(port_of(&sm), 4672, "nor does somebody else at that address");
+    }
+
+    /// KAD tells of the port a router maps, and the Hello of the one inside.
+    #[test]
+    fn a_mapped_udp_port_from_kad_outlasts_the_hello() {
+        let hash = [0x39; 16];
+        let peer = [0x4C; 16];
+        let ip = Ipv4Addr::new(5, 6, 7, 12);
+        let mut sm = SourceManager::new();
+        sm.register_source_full(hash, ip, 4662, 51234, peer, Some(crate::types::SourceOrigin::Kad));
+        sm.register_observed_peer_ports(hash, ip, 4662, 4662, 4672, 51234, peer, true);
+        assert_eq!(sm.sources[&hash][0].udp_port, 51234);
     }
 
     /// eMule skips a LowID source outright when building a source-exchange

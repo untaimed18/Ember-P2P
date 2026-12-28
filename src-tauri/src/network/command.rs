@@ -3062,7 +3062,7 @@ async fn handle_command_inner(
                 diag.broker_relay_successes = bs.relay_successes;
                 diag.broker_relay_failures = bs.relay_failures;
                 diag.broker_active_attempts = broker.active_attempts() as u32;
-                diag.broker_relay_candidates = broker.relay_candidate_count() as u32;
+                diag.broker_relay_candidates = broker.usable_relay_count() as u32;
                 diag.broker_oldest_attempt_age_secs = broker.oldest_attempt_age_secs().unwrap_or(0);
             }
             {

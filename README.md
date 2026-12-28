@@ -133,10 +133,12 @@ peer_count    (u16 LE)
 ```
 
 v4 is layout-identical to v3 and adds a per-source flag bit
-(`relay-capable = 0x04`) and the ERAT trailer below. A parser rejects a
-version newer than its own, so a v3 client reads no v4 payload. v3
+(`relay-capable = 0x04`) and the ERAT trailer below. v3
 additions over v2: per-file AICH root hashes, UDP port and capability
 flags per source, and a peer section. v2 and v3 payloads are still accepted.
+Up to 1.9.2 a parser rejects any version newer than its own. After that it reads
+one as v4 and leaves what follows alone, so a new version may only add to the
+end; a different layout needs an opcode of its own.
 
 After 1.9.2 Ember sends no AICH roots, no peers and no ERAT trailer, and uses
 neither of the first two when an older version sends them. A root was only
@@ -157,7 +159,7 @@ relay serves its friends only, who get its attestation over their own session.
 | Max relay attestations (ERAT trailer) | 16 |
 | Relay attestation max TTL | 30 minutes |
 
-Private/reserved IPs and zero-port entries are silently dropped, as is our own address when a peer hands it back. These caps prevent abuse from poisoned or malicious payloads.
+Private/reserved IPs and zero-port entries are silently dropped, as is our own address and port when a peer hands it back. These caps prevent abuse from poisoned or malicious payloads.
 
 A source known only from another user's list makes way for one from a server, KAD or the Ember Network, and is passed on only once it has answered. Sources marked firewalled are not sent, and are ignored when received: the list has no room to say how to reach them.
 

@@ -812,7 +812,7 @@ pub struct EmberDiagnostics {
     pub broker_relay_failures: u32,
     /// LowID broker: connection attempts in flight right now.
     pub broker_active_attempts: u32,
-    /// LowID broker: relay-capable peers currently cached as candidates.
+    /// LowID broker: friends' relays that could be asked now.
     pub broker_relay_candidates: u32,
     /// Age in seconds of the longest-running in-flight broker attempt
     /// (0 when idle) — a stuck attempt surfaces as a growing value.

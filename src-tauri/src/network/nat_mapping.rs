@@ -175,6 +175,31 @@ pub(super) fn advertised_quic_port(state: &NetworkState) -> Option<u16> {
         .filter(|p| *p != 0)
 }
 
+/// Whether we know our UDP port to be closed to strangers. False while nobody
+/// has told us either way. The outside probe counts only until KAD has found
+/// out: it is not repeated once KAD answers, so an old one could stay wrong.
+fn udp_known_closed(state: &NetworkState) -> bool {
+    use crate::network::kad::firewall::FirewallStatus;
+    if ember_udp_reachable(state) {
+        return false;
+    }
+    match state.firewall_checker.udp_status() {
+        FirewallStatus::Firewalled => true,
+        FirewallStatus::Open => false,
+        FirewallStatus::Unknown => crate::network::reachability::outside_verdict().is_some_and(|verdict| {
+            verdict.udp_arrived == Some(false)
+                && Some(verdict.ip) == state.external_ip
+                && verdict.udp_port == advertised_udp_port(state)
+        }),
+    }
+}
+
+/// Whether we know the port we would relay on to be closed to strangers. What
+/// is known is about the KAD socket, so of a separate QUIC one it says nothing.
+pub(super) fn relay_port_known_closed(state: &NetworkState) -> bool {
+    state.quic_shares_udp && udp_known_closed(state)
+}
+
 /// Keep the DHT engine's advertised buddy identity in sync with STUN/UPnP.
 pub(super) fn refresh_ember_advertised_buddy(state: &mut NetworkState) {
     // A node whose UDP port is known closed to strangers offers no buddy
@@ -182,13 +207,7 @@ pub(super) fn refresh_ember_advertised_buddy(state: &mut NetworkState) {
     // publisher naming it would have every callback lost. Unknown still
     // offers, as before — refusing it would leave firewalled publishers with
     // nobody to ask until KAD or the outside probe had spoken for each node.
-    let udp_known_closed = !ember_udp_reachable(state)
-        && (state.firewall_checker.udp_status() == crate::network::kad::firewall::FirewallStatus::Firewalled
-            || crate::network::reachability::outside_verdict().is_some_and(|verdict| {
-                verdict.udp_arrived == Some(false)
-                    && Some(verdict.ip) == state.external_ip
-                    && verdict.udp_port == advertised_udp_port(state)
-            }));
+    let udp_known_closed = udp_known_closed(state);
     let ip = state
         .external_ip
         .filter(|_| !udp_known_closed)
