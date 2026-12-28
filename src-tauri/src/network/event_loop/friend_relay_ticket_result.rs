@@ -88,7 +88,6 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                 .verifying_key()
                 .to_bytes();
             tokio::spawn(async move {
-                let _slot = slot;
                 let token = tokio::time::timeout(
                     rendezvous::FRIEND_RELAY_TICKET_ACTION_TIMEOUT,
                     rendezvous::accept_friend_relay_ticket(&rv_url, &ember_hash, &ticket_id, &ed25519_secret_key),
@@ -104,6 +103,7 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                     Ok(ws) => {
                         crate::network::feed_reach::serve_relayed_list(
                             ws,
+                            slot,
                             ember_hash,
                             our_pubkey,
                             ed25519_secret_key,

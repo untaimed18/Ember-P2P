@@ -576,6 +576,9 @@ pub(crate) fn names_hold(names: &HashSet<String>, transfer_id: &str) -> bool {
 struct FolderListing {
     parts: Option<HashSet<String>>,
     canonical: Option<PathBuf>,
+    /// A feed still followed has files in it. For one that cannot be reached,
+    /// whether any feed followed has a folder it could be holding files in.
+    feeds: Option<bool>,
 }
 
 impl FolderListing {
@@ -583,6 +586,8 @@ impl FolderListing {
         Self {
             parts: part_names(folder),
             canonical: folder.canonicalize().ok(),
+            feeds: folder_reachable(folder)
+                .then(|| crate::sharing::feed_downloads::holds_followed_files(folder)),
         }
     }
 }
@@ -643,7 +648,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Any part file at all keeps a folder: something may still be writing it — a
 /// running download, a chat attachment, a room transfer — and each of those
 /// needs the folder approved until it finishes. Startup narrows this down to
-/// the downloads that survive a restart ([`retain_needed`]). Blocking.
+/// the downloads that survive a restart ([`retain_needed`]). So does a file of
+/// a feed still followed, which its page finds nowhere else. Blocking.
 pub fn previous_after_change(
     old_current: &str,
     old_previous: &[String],
@@ -664,6 +670,7 @@ pub fn previous_after_change_keeping(
     finished_files: &[String],
 ) -> Vec<String> {
     let mut previous: Vec<String> = Vec::new();
+    let mut feeds_only: Vec<String> = Vec::new();
     for folder in std::iter::once(old_current).chain(old_previous.iter().map(String::as_str)) {
         if folder.is_empty()
             || same_folder(folder, new_current)
@@ -676,7 +683,16 @@ pub fn previous_after_change_keeping(
             .any(|file| crate::security::path_within_dir(file, folder));
         if holds_finished || holds_parts(Path::new(folder), |_| true) {
             previous.push(folder.to_string());
+        } else if crate::sharing::feed_downloads::holds_followed_files(Path::new(folder)) {
+            previous.push(folder.to_string());
+            feeds_only.push(folder.to_string());
         }
+    }
+    // Past the most kept, those with nothing but feeds' files go first, the
+    // oldest before the rest: an unfinished download needs its folder more.
+    while previous.len() > MAX_PREVIOUS_DOWNLOAD_FOLDERS {
+        let Some(oldest) = feeds_only.pop() else { break };
+        previous.retain(|folder| *folder != oldest);
     }
     previous.truncate(MAX_PREVIOUS_DOWNLOAD_FOLDERS);
     previous
@@ -704,7 +720,8 @@ pub struct UnfinishedDownloads {
 /// would stay behind for good. One whose part files are unknown — it cannot
 /// be reached, or did not answer in time — is kept while it is the folder
 /// the `.part` of an unfinished download with progress in none of the
-/// folders that were listed was last recorded in.
+/// folders that were listed was last recorded in. Either is kept while a feed
+/// followed has files in it, or, not reached, may have.
 fn retain_needed(
     folders: &[PathBuf],
     listings: &[FolderListing],
@@ -739,6 +756,7 @@ fn retain_needed(
             awaiting_cleanup
                 .iter()
                 .any(|pending| same_folder(pending, &folder))
+                || listing.feeds.unwrap_or_else(crate::sharing::feed_downloads::any_followed)
                 || match &listing.parts {
                     Some(names) => names
                         .iter()
@@ -1388,6 +1406,20 @@ mod tests {
         );
     }
 
+    /// A folder left with nothing in it but a followed feed's files is kept:
+    /// the feed's page looks for them, and shares them, nowhere else.
+    #[test]
+    fn startup_keeps_a_folder_a_followed_feed_has_files_in() {
+        let scratch = Scratch::new();
+        let folders = folders(&scratch, &["current", "feeds", "empty"]);
+        let mut listings = list_folders_within(&folders, Duration::from_secs(5));
+        listings[1].feeds = Some(true);
+        assert_eq!(
+            retain_needed(&folders, &listings, &unfinished(&[], &[]), &[]),
+            vec![folders[1].to_string_lossy().into_owned()]
+        );
+    }
+
     #[test]
     fn startup_keeps_an_offline_folder_for_progress_that_may_be_on_it() {
         let scratch = Scratch::new();
@@ -1476,6 +1508,7 @@ mod tests {
         let listing = |canonical: Option<&str>| FolderListing {
             parts: Some(HashSet::new()),
             canonical: canonical.map(PathBuf::from),
+            feeds: Some(false),
         };
         let folders: Vec<PathBuf> = ["current", "old", "offline", "alias", "link", "drive"]
             .iter()

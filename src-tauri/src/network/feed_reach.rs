@@ -25,8 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info};
 
 use crate::network::ember::attach::{
-    feed_stream_capability, feed_stream_id, ATTACH_CHUNK_SIZE, ATTACH_CLOSE_ABANDONED, ATTACH_CLOSE_RECEIVED,
-    FEED_STREAM_MSG_TYPE,
+    feed_stream_capability, feed_stream_id, AttachStreamStatus, ATTACH_CHUNK_SIZE, ATTACH_CLOSE_ABANDONED,
+    ATTACH_CLOSE_RECEIVED, ATTACH_REQUEST_TAIL_LEN, FEED_STREAM_MSG_TYPE,
 };
 use crate::network::ember::crypto::{
     derive_feed_presence_capability, derive_pairwise_presence_capability, node_id_from_ed25519_bytes,
@@ -54,9 +54,23 @@ const MAX_FEED_RELAY_SESSIONS: usize = 2;
 /// How long a relayed list session may run in all.
 const FEED_RELAY_SESSION_MAX: Duration = Duration::from_secs(120);
 
-/// How long a follower on the relay has to join it, finish the handshake and
-/// ask. It joins after us, on its next look at the ticket.
-const FEED_RELAY_REQUEST_WAIT: Duration = Duration::from_secs(30);
+/// How long a follower on the relay may keep us waiting: to join it, finish
+/// the handshake and ask; to take any of what it is sent; or to say it has
+/// the list. It joins after us, on its next look at the ticket.
+const FEED_RELAY_STALL: Duration = Duration::from_secs(25);
+
+/// How long it may while another follower waits for its place. A slow honest
+/// one is a second from its next look at the ticket, and then some ten round
+/// trips from having asked.
+const FEED_RELAY_STALL_WANTED: Duration = Duration::from_secs(12);
+
+/// How long a follower given a place on the relay counts as served lately,
+/// and is given another only while one stays free for somebody else. The
+/// relay does not say where a follower is, so this is by identity alone.
+const FEED_RELAY_LATELY: Duration = Duration::from_secs(5 * 60);
+
+/// Followers remembered as served lately; past it the first go.
+const MAX_RELAY_LATELY: usize = 256;
 
 /// How long the publisher's answer to a request may take.
 const STATUS_WAIT: Duration = Duration::from_secs(60);
@@ -70,6 +84,18 @@ const PUNCH_POLL_EVERY: Duration = Duration::from_secs(2);
 const RELAY_ACCEPT_WAIT: Duration = rendezvous::FRIEND_RELAY_TICKET_INITIATOR_WAIT;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a list is asked for again while its publisher says it is busy,
+/// from the start of the fetch: short of the time its caller gives the whole
+/// of it, so the last answer is still read.
+const BUSY_FOR: Duration = Duration::from_secs(3 * 60);
+/// The same over the relay, where one try can take over a minute before the
+/// publisher answers.
+const BUSY_FOR_RELAY: Duration = Duration::from_secs(150);
+/// The pause after the first busy answer, doubled after each up to
+/// [`BUSY_PAUSE_MAX`], which a punched NAT mapping outlasts.
+const BUSY_PAUSE: Duration = Duration::from_secs(5);
+const BUSY_PAUSE_MAX: Duration = Duration::from_secs(20);
 
 // ── Publisher ────────────────────────────────────────────────────────────
 
@@ -199,30 +225,161 @@ fn take_punch_slot(follower: [u8; 16]) -> bool {
     true
 }
 
-/// One of the [`MAX_FEED_RELAY_SESSIONS`], while held, and the follower it
-/// serves.
-pub struct RelaySlot(String);
+/// What a relayed session waits on its follower for.
+#[derive(Debug, Clone, Copy)]
+enum Waiting {
+    /// Nothing: we are still joining the relay ourselves.
+    Nothing,
+    /// Its request, or its word that it has the list, since then, whatever
+    /// bytes come meanwhile.
+    Answer(Instant),
+    /// To take what it is sent, since then if it is taking nothing now.
+    Taking(Option<Instant>),
+}
 
-/// The followers being served over the relay now, by hashed id.
-static RELAY_SESSIONS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// One follower served over the relay.
+struct RelaySession {
+    /// By hashed id.
+    follower: String,
+    waiting: parking_lot::Mutex<Waiting>,
+    /// Its place went to another follower.
+    displaced: tokio::sync::Notify,
+}
+
+impl RelaySession {
+    fn await_answer(&self) {
+        *self.waiting.lock() = Waiting::Answer(Instant::now());
+    }
+
+    fn asked(&self) {
+        *self.waiting.lock() = Waiting::Taking(None);
+    }
+
+    /// A write to the follower was held up, or went through.
+    fn note_write(&self, held_up: bool) {
+        if let Waiting::Taking(since) = &mut *self.waiting.lock() {
+            if held_up {
+                since.get_or_insert_with(Instant::now);
+            } else {
+                *since = None;
+            }
+        }
+    }
+
+    /// How long the follower has kept us waiting.
+    fn waited(&self, now: Instant) -> Duration {
+        match *self.waiting.lock() {
+            Waiting::Answer(since) | Waiting::Taking(Some(since)) => now.saturating_duration_since(since),
+            Waiting::Nothing | Waiting::Taking(None) => Duration::ZERO,
+        }
+    }
+}
+
+/// The followers being served over the relay now, and those given a place
+/// within [`FEED_RELAY_LATELY`], by hashed id and oldest first.
+struct RelayPlaces {
+    held: Vec<std::sync::Arc<RelaySession>>,
+    lately: Vec<(String, Instant)>,
+}
+
+impl RelayPlaces {
+    const fn new() -> Self {
+        Self { held: Vec::new(), lately: Vec::new() }
+    }
+
+    fn take(&mut self, follower: &str, now: Instant) -> Option<std::sync::Arc<RelaySession>> {
+        let follower = follower.to_ascii_lowercase();
+        if self.held.iter().any(|held| held.follower == follower) {
+            return None;
+        }
+        self.lately.retain(|(_, at)| now.saturating_duration_since(*at) < FEED_RELAY_LATELY);
+        let again = self.lately.iter().any(|(served, _)| *served == follower);
+        if again && self.held.len() + 1 >= MAX_FEED_RELAY_SESSIONS {
+            return None;
+        }
+        if self.held.len() >= MAX_FEED_RELAY_SESSIONS {
+            let (idlest, _) = self
+                .held
+                .iter()
+                .enumerate()
+                .map(|(at, held)| (at, held.waited(now)))
+                .filter(|(_, waited)| *waited >= FEED_RELAY_STALL_WANTED)
+                .max_by_key(|(_, waited)| *waited)?;
+            self.held.remove(idlest).displaced.notify_one();
+        }
+        self.lately.retain(|(served, _)| *served != follower);
+        if self.lately.len() >= MAX_RELAY_LATELY {
+            self.lately.remove(0);
+        }
+        self.lately.push((follower.clone(), now));
+        let session = std::sync::Arc::new(RelaySession {
+            follower,
+            waiting: parking_lot::Mutex::new(Waiting::Nothing),
+            displaced: tokio::sync::Notify::new(),
+        });
+        self.held.push(session.clone());
+        Some(session)
+    }
+
+    fn give_back(&mut self, session: &std::sync::Arc<RelaySession>) {
+        self.held.retain(|held| !std::sync::Arc::ptr_eq(held, session));
+    }
+}
+
+static RELAY_PLACES: parking_lot::Mutex<RelayPlaces> = parking_lot::Mutex::new(RelayPlaces::new());
+
+/// One of the [`MAX_FEED_RELAY_SESSIONS`], while held, unless its follower
+/// kept us waiting and it went to another.
+pub struct RelaySlot(std::sync::Arc<RelaySession>);
 
 impl Drop for RelaySlot {
     fn drop(&mut self) {
-        RELAY_SESSIONS.lock().retain(|held| *held != self.0);
+        RELAY_PLACES.lock().give_back(&self.0);
     }
 }
 
 /// A slot to serve `follower` (the hashed id its ticket is signed under) a
-/// relayed list in, or `None` while all are taken or it has one already: one
-/// follower would otherwise hold every slot.
+/// relayed list in, or `None` when there is none for it now; its ticket is
+/// seen again a second later. One follower holds one at a time, one served
+/// lately leaves the last free one to others, and with none free, the slot of
+/// a follower that has kept us waiting for [`FEED_RELAY_STALL_WANTED`] is
+/// taken from it.
 pub fn relay_slot(follower: &str) -> Option<RelaySlot> {
-    let follower = follower.to_ascii_lowercase();
-    let mut held = RELAY_SESSIONS.lock();
-    if held.len() >= MAX_FEED_RELAY_SESSIONS || held.contains(&follower) {
-        return None;
+    RELAY_PLACES.lock().take(follower, Instant::now()).map(RelaySlot)
+}
+
+/// The publisher's writes to the relay, noting when the follower takes none.
+struct NotedWrite<W> {
+    inner: W,
+    session: std::sync::Arc<RelaySession>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for NotedWrite<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.session.note_write(polled.is_pending());
+        polled
     }
-    held.push(follower.clone());
-    Some(RelaySlot(follower))
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        self.session.note_write(polled.is_pending());
+        polled
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// What the punch responder needs to answer a follower's feed punch.
@@ -344,42 +501,44 @@ pub async fn answer_feed_punch(responder: PunchResponder, info: relay::PunchInfo
 
 /// Serve the list a follower asks for over a relayed `ws`, as the feed's
 /// publisher: the secure handshake a direct TCP stream runs, then the feed
-/// stream, for lists only.
+/// stream, for lists only. Ends once the follower keeps it waiting for
+/// [`FEED_RELAY_STALL`], or `slot` goes to another.
 pub async fn serve_relayed_list(
-    ws: relay::WsStream,
+    ws: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    slot: RelaySlot,
     our_hash: [u8; 16],
     our_pubkey: [u8; 32],
     our_secret: [u8; 32],
     limiter: std::sync::Arc<crate::bandwidth::limiter::BandwidthLimiter>,
 ) {
+    let held = &slot.0;
+    held.await_answer();
     let session = async {
         let (reader, writer) = tokio::io::split(ws);
-        // Bounded apart from the session, so one that joins and says nothing
-        // does not keep a slot for the whole of it.
-        let asked = async {
-            let mut reader = tokio::io::BufReader::new(reader);
-            let first = reader.read_u8().await?;
-            let mut parts = crate::network::ed2k::secure_stream::accept_after_first(
-                Box::new(reader),
-                Box::new(writer),
-                first,
-                our_hash,
-                our_pubkey,
-                our_secret,
-            )
-            .await?;
-            let mut header = [0u8; 7];
-            parts.reader.read_exact(&mut header).await?;
-            anyhow::Ok((parts, header))
-        };
-        let (mut parts, header) = tokio::time::timeout(FEED_RELAY_REQUEST_WAIT, asked)
-            .await
-            .map_err(|_| anyhow::anyhow!("nothing was asked for in time"))??;
+        let writer = NotedWrite { inner: writer, session: held.clone() };
+        let mut reader = tokio::io::BufReader::new(reader);
+        let first = reader.read_u8().await?;
+        let mut parts = crate::network::ed2k::secure_stream::accept_after_first(
+            Box::new(reader),
+            Box::new(writer),
+            first,
+            our_hash,
+            our_pubkey,
+            our_secret,
+        )
+        .await?;
+        let mut header = [0u8; 7];
+        parts.reader.read_exact(&mut header).await?;
         if header[0] != FEED_STREAM_MSG_TYPE {
             anyhow::bail!("a relayed feed session asked for something other than a feed stream");
         }
+        // The whole of it, so one that stops halfway is still being waited
+        // on for its request.
+        let mut rest = [0u8; ATTACH_REQUEST_TAIL_LEN];
+        parts.reader.read_exact(&mut rest).await?;
+        held.asked();
         let served = relay::serve_feed_stream(
-            &mut parts.reader,
+            &mut std::io::Cursor::new(rest),
             &mut parts.writer,
             &header,
             Some(parts.peer.ember_hash),
@@ -388,16 +547,31 @@ pub async fn serve_relayed_list(
             true,
         )
         .await?;
+        held.await_answer();
         if served.is_some() {
             attach_tcp::tcp_stream_delivered(&mut parts.reader, &mut parts.writer).await;
         }
         let _ = parts.writer.shutdown().await;
         anyhow::Ok(())
     };
-    match tokio::time::timeout(FEED_RELAY_SESSION_MAX, session).await {
-        Ok(Ok(())) => debug!("Feed relay: served a list"),
-        Ok(Err(e)) => debug!("Feed relay: session ended: {e}"),
-        Err(_) => debug!("Feed relay: session ran out of time"),
+    let dropped = async {
+        loop {
+            tokio::select! {
+                () = held.displaced.notified() => return "its place went to another follower",
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            if held.waited(Instant::now()) >= FEED_RELAY_STALL {
+                return "the follower kept it waiting";
+            }
+        }
+    };
+    tokio::select! {
+        ended = tokio::time::timeout(FEED_RELAY_SESSION_MAX, session) => match ended {
+            Ok(Ok(())) => debug!("Feed relay: served a list"),
+            Ok(Err(e)) => debug!("Feed relay: session ended: {e}"),
+            Err(_) => debug!("Feed relay: session ran out of time"),
+        },
+        why = dropped => debug!("Feed relay: session dropped: {why}"),
     }
 }
 
@@ -464,11 +638,15 @@ pub enum ReachedBy {
 
 /// Fetch `target`'s list from its publisher through the rendezvous server:
 /// at the address it registered, then by a hole punch, then over the
-/// server's relay. The bytes are checked against the head's BLAKE3 chunk by
-/// chunk; the caller checks them against the head again before taking them.
+/// server's relay. A publisher that answers that it is busy is asked again
+/// the same way, for [`BUSY_FOR`] at most, as it would be busy by the others
+/// too. The bytes are checked against the head's BLAKE3 chunk by chunk; the
+/// caller checks them against the head again before taking them.
 pub async fn fetch_list(ctx: &ReachContext, target: &ListTarget) -> Result<(Vec<u8>, ReachedBy), String> {
     let publisher_hash =
         node_id_from_ed25519_bytes(&target.publisher).ok_or_else(|| "the feed's publisher key is invalid".to_string())?;
+    let started = Instant::now();
+    let give_up = started + BUSY_FOR;
     let found = rendezvous::lookup_feed_presence(
         &ctx.rendezvous_url,
         &ctx.our_hash,
@@ -482,15 +660,71 @@ pub async fn fetch_list(ctx: &ReachContext, target: &ListTarget) -> Result<(Vec<
         return Err("the publisher is not on the rendezvous server".to_string());
     };
     let addr = SocketAddr::new(IpAddr::V4(ip), port);
-    match direct(ctx, target, publisher_hash, addr).await {
+    match while_busy(give_up, BUSY_PAUSE, || direct(ctx, target, publisher_hash, addr)).await {
         Ok(bytes) => return Ok((bytes, ReachedBy::Direct)),
+        Err(Miss::Busy) => return Err(Miss::Busy.to_string()),
         Err(e) => debug!("Feed list: direct connection failed: {e}"),
     }
-    match punch(ctx, target, publisher_hash).await {
+    match punch(ctx, target, publisher_hash, give_up).await {
         Ok(bytes) => return Ok((bytes, ReachedBy::Punch)),
+        Err(Miss::Busy) => return Err(Miss::Busy.to_string()),
         Err(e) => debug!("Feed list: hole punch failed: {e}"),
     }
-    relayed(ctx, target, publisher_hash).await.map(|bytes| (bytes, ReachedBy::Relay))
+    while_busy(started + BUSY_FOR_RELAY, BUSY_PAUSE, || relayed(ctx, target, publisher_hash))
+        .await
+        .map(|bytes| (bytes, ReachedBy::Relay))
+        .map_err(|e| e.to_string())
+}
+
+/// Why one way of fetching a list from its publisher came to nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum Miss {
+    /// The publisher answered, and has no room for us now.
+    Busy,
+    Failed(String),
+}
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Miss::Busy => f.write_str("the publisher is busy"),
+            Miss::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for Miss {
+    fn from(why: String) -> Self {
+        Miss::Failed(why)
+    }
+}
+
+impl From<attach_stream::FetchError> for Miss {
+    fn from(error: attach_stream::FetchError) -> Self {
+        match error {
+            attach_stream::FetchError::Refused(AttachStreamStatus::Busy) => Miss::Busy,
+            error => Miss::Failed(error.to_string()),
+        }
+    }
+}
+
+/// `fetch`, tried again after a pause (`pause` at first) while the publisher
+/// is busy, until the next try would start past `give_up`.
+async fn while_busy<F, Fut>(give_up: Instant, mut pause: Duration, mut fetch: F) -> Result<Vec<u8>, Miss>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, Miss>>,
+{
+    loop {
+        match fetch().await {
+            Err(Miss::Busy) if Instant::now() + pause < give_up => {
+                debug!("Feed list: the publisher is busy; asking again in {}s", pause.as_secs());
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(BUSY_PAUSE_MAX);
+            }
+            fetched => return fetched,
+        }
+    }
 }
 
 /// Refuse a publisher's address the IP filter or the ban list has, as the
@@ -502,7 +736,7 @@ fn check_publisher_dial(addr: SocketAddr) -> Result<(), String> {
     }
 }
 
-async fn direct(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16], addr: SocketAddr) -> Result<Vec<u8>, String> {
+async fn direct(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16], addr: SocketAddr) -> Result<Vec<u8>, Miss> {
     check_publisher_dial(addr)?;
     let mut parts = tokio::time::timeout(
         DIAL_TIMEOUT,
@@ -514,13 +748,59 @@ async fn direct(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16
     fetch_over(&mut parts.reader, &mut parts.writer, target, true).await
 }
 
-async fn punch(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16]) -> Result<Vec<u8>, String> {
-    let (conn, _, _) = punch_publisher(ctx, &target.publisher, &target.salt, publisher_hash).await?;
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-    let fetched = fetch_over(&mut recv, &mut send, target, false).await;
-    let _ = send.finish();
+async fn punch(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16], give_up: Instant) -> Result<Vec<u8>, Miss> {
+    let (conn, addr, endpoint) = punch_publisher(ctx, &target.publisher, &target.salt, publisher_hash).await?;
+    let mut punched = Some(conn);
+    let endpoint = &endpoint;
+    // The publisher hears one request to a connection. The way stays open
+    // for the next, with no punch of its own.
+    while_busy(give_up, BUSY_PAUSE, || {
+        let punched = punched.take();
+        async move {
+            let conn = match punched {
+                Some(conn) => conn,
+                None => dial_punched(ctx, endpoint, addr, publisher_hash).await?,
+            };
+            fetch_on(&conn, target).await
+        }
+    })
+    .await
+}
+
+/// Fetch `target`'s list over `conn`, a QUIC connection to its publisher, and
+/// close it.
+async fn fetch_on(conn: &quinn::Connection, target: &ListTarget) -> Result<Vec<u8>, Miss> {
+    let fetched = match conn.open_bi().await {
+        Ok((mut send, mut recv)) => {
+            let fetched = fetch_over(&mut recv, &mut send, target, false).await;
+            let _ = send.finish();
+            fetched
+        }
+        Err(e) => Err(Miss::Failed(e.to_string())),
+    };
+    // Closed unheard, with too many connections of ours open there already.
+    let no_room = matches!(fetched, Err(Miss::Failed(_))) && relay::closed_for_capacity(conn);
     conn.close(0u32.into(), if fetched.is_ok() { ATTACH_CLOSE_RECEIVED } else { ATTACH_CLOSE_ABANDONED });
-    fetched
+    if no_room { Err(Miss::Busy) } else { fetched }
+}
+
+/// Dial a publisher at `addr`, where a hole punch reaches it, pinned to its
+/// identity.
+async fn dial_punched(
+    ctx: &ReachContext,
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    publisher_hash: [u8; 16],
+) -> Result<quinn::Connection, Miss> {
+    check_publisher_dial(addr)?;
+    let (cert, key) = crate::network::ember::quic::generate_self_signed_cert(&ctx.our_secret).map_err(|e| e.to_string())?;
+    let dialled = tokio::time::timeout(
+        DIAL_TIMEOUT,
+        crate::network::ember::quic::connect_pinned(endpoint, addr, "ember", Some((&cert, &key, publisher_hash))),
+    )
+    .await
+    .map_err(|_| "QUIC dial timed out".to_string())?;
+    dialled.map_err(|e| if relay::handshake_refused(&e) { Miss::Busy } else { Miss::Failed(e.to_string()) })
 }
 
 /// How long a punched connection is kept open for the item downloads that
@@ -623,8 +903,13 @@ async fn punch_publisher(
             }
             Err(_) => break,
         };
+        // Only their reply is ours to take. They may be asking for a feed of
+        // ours at the same time, or be a neighbour in a room: taken here, such
+        // a request was never answered.
+        if derive_pairwise_presence_capability(&ctx.our_secret, publisher, &ctx.our_pubkey, info.epoch) != Some(info.capability) {
+            continue;
+        }
         let ack = relay::ack_punch(&ctx.rendezvous_url, &ctx.our_hash, &info.punch_id, &info.capability, info.epoch, &ctx.our_secret);
-        let expected = derive_pairwise_presence_capability(&ctx.our_secret, publisher, &ctx.our_pubkey, info.epoch);
         let addr = info
             .ip
             .parse::<IpAddr>()
@@ -633,24 +918,16 @@ async fn punch_publisher(
             .filter(|_| info.port != 0)
             .map(|ip| SocketAddr::new(ip, info.port));
         let _ = ack.await;
-        let (Some(addr), true) = (addr, expected == Some(info.capability)) else {
+        let Some(addr) = addr else {
             continue;
         };
-        check_publisher_dial(addr)?;
-        let (cert, key) = crate::network::ember::quic::generate_self_signed_cert(&ctx.our_secret).map_err(|e| e.to_string())?;
-        let conn = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            crate::network::ember::quic::connect_pinned(&endpoint, addr, "ember", Some((&cert, &key, publisher_hash))),
-        )
-        .await
-        .map_err(|_| "QUIC dial timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+        let conn = dial_punched(ctx, &endpoint, addr, publisher_hash).await.map_err(|e| e.to_string())?;
         return Ok((conn, addr, endpoint));
     }
     Err("no reciprocal punch from the publisher".to_string())
 }
 
-async fn relayed(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16]) -> Result<Vec<u8>, String> {
+async fn relayed(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 16]) -> Result<Vec<u8>, Miss> {
     let offer = tokio::time::timeout(
         Duration::from_secs(20),
         rendezvous::offer_feed_relay_ticket(
@@ -680,12 +957,12 @@ async fn relayed(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 1
             }
             Ok(Ok(false)) => {}
             Ok(Err(e)) if rendezvous::is_transient_relay_ticket_read_error(&e) => {}
-            Ok(Err(e)) => return Err(format!("relay ticket status failed: {e}")),
+            Ok(Err(e)) => return Err(Miss::Failed(format!("relay ticket status failed: {e}"))),
             Err(_) => {}
         }
     }
     if !accepted {
-        return Err("the publisher did not take the relay".to_string());
+        return Err(Miss::Failed("the publisher did not take the relay".to_string()));
     }
     let ws = tokio::time::timeout(
         DIAL_TIMEOUT,
@@ -711,29 +988,25 @@ async fn relayed(ctx: &ReachContext, target: &ListTarget, publisher_hash: [u8; 1
 
 /// Ask for `target`'s list on a connected feed stream and read it whole,
 /// each chunk checked against the list's BLAKE3 tree.
-async fn fetch_over<R, W>(recv: &mut R, send: &mut W, target: &ListTarget, tcp: bool) -> Result<Vec<u8>, String>
+async fn fetch_over<R, W>(recv: &mut R, send: &mut W, target: &ListTarget, tcp: bool) -> Result<Vec<u8>, Miss>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let xfer_id = feed_stream_id(&target.publisher, &target.salt, &target.ed2k);
     let capability = feed_stream_capability(&target.publisher, &target.salt, &target.ed2k);
-    let info = attach_stream::request_chunks(FEED_STREAM_MSG_TYPE, recv, send, &xfer_id, &capability, target.size, 0, STATUS_WAIT)
-        .await
-        .map_err(|e| e.to_string())?;
+    let info = attach_stream::request_chunks(FEED_STREAM_MSG_TYPE, recv, send, &xfer_id, &capability, target.size, 0, STATUS_WAIT).await?;
     if crate::network::ember::feed::root_of_chunk_values(&info.chunk_hashes) != Some(target.blake3) {
-        return Err("the publisher's chunk list is not the list its head names".to_string());
+        return Err(Miss::Failed("the publisher's chunk list is not the list its head names".to_string()));
     }
     let mut buf = vec![0u8; ATTACH_CHUNK_SIZE];
     let mut bytes = Vec::with_capacity(usize::try_from(target.size).unwrap_or(0));
     for index in 0..info.chunk_count() {
-        let len = attach_stream::read_verified_feed_chunk(recv, &info, index, &mut buf)
-            .await
-            .map_err(|e| e.to_string())?;
+        let len = attach_stream::read_verified_feed_chunk(recv, &info, index, &mut buf).await?;
         bytes.extend_from_slice(&buf[..len]);
     }
     if bytes.len() as u64 != target.size {
-        return Err("the list came short".to_string());
+        return Err(Miss::Failed("the list came short".to_string()));
     }
     if tcp {
         let _ = send.write_all(&[attach_tcp::TCP_STREAM_RECEIVED]).await;
@@ -783,7 +1056,7 @@ mod tests {
         };
         let target = ListTarget { publisher: [4; 32], salt: [5; 16], ed2k: [6; 16], blake3: [7; 32], size: 1 };
         let _policy = test_dial_policy::ban(&[Ipv4Addr::LOCALHOST]);
-        assert!(direct(&ctx, &target, [8; 16], addr).await.unwrap_err().contains("banned"));
+        assert!(direct(&ctx, &target, [8; 16], addr).await.unwrap_err().to_string().contains("banned"));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
             "never dialled"
@@ -811,14 +1084,116 @@ mod tests {
 
     #[test]
     fn relay_sessions_are_capped_and_given_back() {
-        let first = relay_slot("ab").expect("room");
-        assert!(relay_slot("AB").is_none(), "one follower, one slot");
-        let rest: Vec<_> = (1..MAX_FEED_RELAY_SESSIONS)
-            .map(|n| relay_slot(&n.to_string()).expect("room"))
-            .collect();
-        assert!(relay_slot("cd").is_none(), "all taken");
-        drop(first);
-        assert!(relay_slot("ab").is_some());
-        drop(rest);
+        let now = Instant::now();
+        let mut places = RelayPlaces::new();
+        let first = places.take("ab", now).expect("room");
+        assert!(places.take("AB", now).is_none(), "one follower, one place");
+        for n in 1..MAX_FEED_RELAY_SESSIONS {
+            assert!(places.take(&n.to_string(), now).is_some());
+        }
+        assert!(places.take("cd", now).is_none(), "all taken");
+        places.give_back(&first);
+        assert!(places.take("cd", now).is_some());
+    }
+
+    /// Identities are free, so a few that take a place and say nothing would
+    /// otherwise keep everybody else out.
+    #[tokio::test]
+    async fn a_silent_relay_session_gives_way_to_one_that_waits() {
+        let now = Instant::now();
+        let mut places = RelayPlaces::new();
+        let silent = places.take("silent", now).expect("room");
+        let served = places.take("served", now).expect("room");
+        assert!(places.take("new", now + FEED_RELAY_STALL).is_none(), "neither has kept us waiting: we are joining still");
+        silent.await_answer();
+        served.asked();
+        assert!(places.take("new", now).is_none(), "it is given time to ask");
+        let later = Instant::now() + FEED_RELAY_STALL_WANTED;
+        assert!(places.take("new", later).is_some());
+        tokio::time::timeout(Duration::from_secs(1), silent.displaced.notified()).await.expect("told so");
+        places.give_back(&silent);
+        assert_eq!(places.held.len(), MAX_FEED_RELAY_SESSIONS, "the place is the newcomer's now");
+
+        // One being served is let finish while it takes what it is sent.
+        served.note_write(true);
+        served.note_write(false);
+        assert_eq!(served.waited(later), Duration::ZERO);
+        served.note_write(true);
+        assert!(served.waited(Instant::now() + FEED_RELAY_STALL) >= FEED_RELAY_STALL);
+    }
+
+    #[test]
+    fn a_follower_served_lately_leaves_the_last_place_to_others() {
+        let now = Instant::now();
+        let mut places = RelayPlaces::new();
+        let first = places.take("ab", now).expect("room");
+        places.give_back(&first);
+        let again = places.take("ab", now).expect("nobody else is served");
+        places.give_back(&again);
+        for n in 1..MAX_FEED_RELAY_SESSIONS {
+            assert!(places.take(&n.to_string(), now).is_some());
+        }
+        assert!(places.take("ab", now).is_none(), "the last place is kept for somebody else");
+        assert!(places.take("ab", now + FEED_RELAY_LATELY).is_some(), "until it was a while ago");
+    }
+
+    /// A session whose place went to another ends at once, whatever its
+    /// follower does.
+    #[tokio::test]
+    async fn a_displaced_relay_session_ends() {
+        let slot = relay_slot("displaced-test").expect("room");
+        let session = slot.0.clone();
+        let (_follower, ours) = tokio::io::duplex(1024);
+        let limiter = std::sync::Arc::new(crate::bandwidth::limiter::BandwidthLimiter::new(0, 0));
+        session.displaced.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_relayed_list(ours, slot, [1; 16], [2; 32], [3; 32], limiter),
+        )
+        .await
+        .expect("ended");
+        assert!(!RELAY_PLACES.lock().held.iter().any(|held| std::sync::Arc::ptr_eq(held, &session)));
+    }
+
+    #[tokio::test]
+    async fn a_busy_publisher_is_asked_again_and_a_failure_is_not() {
+        let pause = Duration::from_millis(1);
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut asked = 0;
+        let fetched = while_busy(far, pause, || {
+            asked += 1;
+            let answer = if asked < 3 { Err(Miss::Busy) } else { Ok(vec![7]) };
+            async move { answer }
+        })
+        .await;
+        assert_eq!((fetched, asked), (Ok(vec![7]), 3));
+
+        let mut asked = 0;
+        let failed = while_busy(far, pause, || {
+            asked += 1;
+            async { Err(Miss::Failed("gone".into())) }
+        })
+        .await;
+        assert_eq!((failed, asked), (Err(Miss::Failed("gone".into())), 1));
+
+        let mut asked = 0;
+        let out_of_time = while_busy(Instant::now(), pause, || {
+            asked += 1;
+            async { Err(Miss::Busy) }
+        })
+        .await;
+        assert_eq!((out_of_time, asked), (Err(Miss::Busy), 1));
+    }
+
+    /// The busy answer is told from every other refusal.
+    #[tokio::test]
+    async fn a_list_refused_as_busy_is_a_busy_miss() {
+        let target = ListTarget { publisher: [4; 32], salt: [5; 16], ed2k: [6; 16], blake3: [7; 32], size: 100 };
+        for (status, busy) in [(AttachStreamStatus::Busy, true), (AttachStreamStatus::Unknown, false)] {
+            let (mut asked, _publisher_reads) = tokio::io::duplex(1024);
+            let answer = [status.to_byte()];
+            let missed = fetch_over(&mut answer.as_slice(), &mut asked, &target, true).await.expect_err("refused");
+            assert_eq!(missed == Miss::Busy, busy, "{missed}");
+        }
     }
 }

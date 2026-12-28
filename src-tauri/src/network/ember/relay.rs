@@ -1471,18 +1471,13 @@ pub async fn connect_to_peer_relay(
         // A relay refuses a handshake when it is full, but the refusal comes
         // before any certificate, so anyone at the address can send it: the
         // relay is passed over for a while and still charged.
-        let refused = matches!(
-            e.downcast_ref::<quinn::ConnectionError>(),
-            Some(quinn::ConnectionError::ConnectionClosed(close))
-                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
-        );
         RelayDialError {
-            relay_busy: refused,
+            relay_busy: handshake_refused(&e),
             ..RelayDialError::unreachable(format!("relay QUIC handshake failed: {e}"))
         }
     })?;
     let lost = |reason: String| {
-        if relay_closed_for_capacity(&conn) {
+        if closed_for_capacity(&conn) {
             RelayDialError::busy(format!("relay at capacity: {reason}"))
         } else {
             RelayDialError::unreachable(reason)
@@ -2050,8 +2045,18 @@ const CLOSE_FRIEND_RESERVE: &[u8] = b"friend reserve requires pinned identity";
 const CLOSE_NO_SESSION_CAPACITY: &[u8] = b"no session capacity";
 const CLOSE_PRINCIPAL_CAP: &[u8] = b"active principal session cap reached";
 
-/// Whether the relay closed `conn` for want of room.
-fn relay_closed_for_capacity(conn: &quinn::Connection) -> bool {
+/// Whether a dial failed because the far end turned the handshake away, as
+/// one with no room for it does before it proves who it is.
+pub(in crate::network) fn handshake_refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<quinn::ConnectionError>(),
+        Some(quinn::ConnectionError::ConnectionClosed(close))
+            if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+    )
+}
+
+/// Whether the far end closed `conn` for want of room.
+pub(in crate::network) fn closed_for_capacity(conn: &quinn::Connection) -> bool {
     matches!(
         conn.close_reason(),
         Some(quinn::ConnectionError::ApplicationClosed(close))
@@ -2454,8 +2459,9 @@ where
 /// Serve a follower's request for a file of a feed we publish (see
 /// `network::feed_direct`). Anyone may ask, friend or not: a feed is public to
 /// whoever has its link, and the request names the file by an id only the
-/// link and the list let one compute. A few at a time, and at most
-/// two to one `follower` (its proven node id); past that the request is
+/// link and the list let one compute. A few at a time, lists apart from
+/// files, and a share of them to one `follower` (its proven node id, with the
+/// address it asks from where the carrier knows it); past that the request is
 /// refused as busy, and the follower asks again later. Returns the stream's
 /// id once this follower has been sent the whole file, over this stream and
 /// those before it, for the caller to count the download once the follower
@@ -2465,7 +2471,7 @@ pub async fn serve_feed_stream<R, W>(
     recv: &mut R,
     send: &mut W,
     header: &[u8; 7],
-    follower: Option<[u8; 16]>,
+    follower: impl Into<crate::network::feed_direct::Caller>,
     limiter: &crate::bandwidth::limiter::BandwidthLimiter,
     credits: Option<&SharedCredits>,
     lists_only: bool,
@@ -2474,6 +2480,8 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let caller: crate::network::feed_direct::Caller = follower.into();
+    let follower = caller.node;
     let busy = std::sync::atomic::AtomicBool::new(false);
     let mut streamed: Option<([u8; 16], u64)> = None;
     let mut sent = 0u64;
@@ -2488,8 +2496,9 @@ where
         },
         // Taken once the file's chunk list is ready, so a dialer that sends
         // nothing, asks for nothing we serve, or waits on a hash, holds none.
-        |_| {
-            let slot = crate::network::feed_direct::serve_slot(follower);
+        |xfer_id| {
+            let list = crate::network::feed_direct::is_list(xfer_id);
+            let slot = crate::network::feed_direct::serve_slot(caller, list);
             busy.store(slot.is_none(), std::sync::atomic::Ordering::Relaxed);
             slot.ok_or(super::attach::AttachStreamStatus::Busy)
         },
@@ -2875,7 +2884,7 @@ pub async fn run_quic_accept_loop(
                     &mut init_recv,
                     &mut init_send,
                     &header,
-                    peer_node_id,
+                    crate::network::feed_direct::Caller { node: peer_node_id, address: Some(remote_ip) },
                     limiter.as_ref(),
                     credits.as_ref(),
                     false,

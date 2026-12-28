@@ -42,10 +42,10 @@ fn hidden() -> &'static parking_lot::RwLock<Shares> {
     SHARES.get_or_init(Default::default)
 }
 
-/// What the owner of a followed feed's list starts with. Such a list is served
-/// to whoever asks for it, but a source record naming this side for it says
-/// that this identity, at this address, follows the feed, so it is announced
-/// only while the feed's "Share files from this feed" is on.
+/// What the owner of a followed feed's list starts with. Having such a list says
+/// that whoever answers at this address follows the feed, so it is announced
+/// with a source record, and served to anyone, only while the feed's "Share
+/// files from this feed" is on.
 const FOLLOWED_OWNER: &str = "follow:";
 
 /// The holder of the list of the followed feed `salt` of `publisher`.
@@ -120,7 +120,17 @@ fn served(holders: &[(String, HiddenShare)]) -> Option<&HiddenShare> {
         .map(|(_, share)| share)
 }
 
-/// The hidden share for `ed2k_hash`, if one is kept.
+/// The hidden share for `ed2k_hash` a peer asking for it is served: our own
+/// feeds', and those of followed feeds that share their files. Any other is
+/// answered as a file this side does not have.
+pub fn served_share(ed2k_hash: &[u8; 16]) -> Option<HiddenShare> {
+    let shares = hidden().read();
+    let announced: Vec<(String, HiddenShare)> =
+        shares.get(ed2k_hash)?.iter().filter(|(owner, _)| announces(owner)).cloned().collect();
+    served(&announced).cloned()
+}
+
+/// The hidden share for `ed2k_hash`, if one is kept, for this side's own use.
 pub fn hidden_share(ed2k_hash: &[u8; 16]) -> Option<HiddenShare> {
     hidden().read().get(ed2k_hash).and_then(|holders| served(holders)).cloned()
 }
@@ -328,10 +338,11 @@ mod tests {
         let offered = || hidden_shares().iter().any(|(listed, _)| *listed == hash);
 
         share_hidden(hash, &owner, share.clone());
-        assert!(hidden_share(&hash).is_some(), "served to whoever asks");
+        assert!(hidden_share(&hash).is_some(), "kept");
         assert!(!is_announced(&hash) && !offered());
+        assert!(served_share(&hash).is_none(), "and served to nobody");
         set_followed_announced(&owner, true);
-        assert!(is_announced(&hash) && offered());
+        assert!(is_announced(&hash) && offered() && served_share(&hash).is_some());
         set_followed_announced(&owner, false);
         assert!(!is_announced(&hash) && !offered());
 

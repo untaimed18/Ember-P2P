@@ -579,6 +579,15 @@ pub(in crate::network) async fn on_download_event(
                 .map(|name| name.to_string_lossy().into_owned())
                 .filter(|name| !name.is_empty())
                 .unwrap_or(sanitized_name);
+            // The feed it is from finds it by this name after a restart, which
+            // is not the item's when another file had that one.
+            if let Some(folder) = crate::sharing::feed_downloads::folder_of(transfer_id) {
+                let (db, hash, name) = (db.clone(), file_hash.clone(), completed_name.clone());
+                let saved = tokio::task::spawn_blocking(move || db.feed_note_saved(&folder, &hash, &name)).await;
+                if !matches!(saved, Ok(Ok(()))) {
+                    warn!("Could not record where feed download {transfer_id} was saved");
+                }
+            }
             let now = chrono::Utc::now().timestamp();
             // The file's own modification time, read as discovery reads it.
             // `Completed` arrives after a full-file verification and the move,

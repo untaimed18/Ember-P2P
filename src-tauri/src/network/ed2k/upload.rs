@@ -6865,6 +6865,7 @@ impl UploadHandler {
         mut reader: Box<dyn AsyncRead + Unpin + Send>,
         mut writer: Box<dyn AsyncWrite + Unpin + Send>,
         peer: super::secure_stream::SecurePeerIdentity,
+        peer_ip: std::net::IpAddr,
         relayed: bool,
         deadline: tokio::time::Instant,
     ) -> bool {
@@ -6887,7 +6888,7 @@ impl UploadHandler {
                 &mut reader,
                 &mut writer,
                 &header,
-                Some(peer.ember_hash),
+                crate::network::feed_direct::Caller { node: Some(peer.ember_hash), address: Some(peer_ip) },
                 &self.bandwidth_limiter,
                 Some(&self.credit_manager),
                 false,
@@ -7405,9 +7406,10 @@ impl UploadHandler {
             }
         }
 
-        // A feed's list: served to anyone, from the feeds folder alone, and
-        // never in the index (see `sharing::feed_files`).
-        if let Some(share) = crate::sharing::feed_files::hidden_share(file_hash) {
+        // A feed's list: one of ours, or of a followed feed that shares its
+        // files, served to anyone, from the feeds folder alone, and never in the
+        // index (see `sharing::feed_files`).
+        if let Some(share) = crate::sharing::feed_files::served_share(file_hash) {
             let root = share.path.parent().map(|dir| dir.to_string_lossy().into_owned())?;
             let allowed = vec![root];
             let path = share.path.clone();
@@ -7455,11 +7457,13 @@ impl UploadHandler {
         }
 
         // A feed's download is private, its partial served to nobody (see
-        // `sharing::feed_downloads`).
+        // `sharing::feed_downloads`), and so is a feed's list on its way: having
+        // some of it says this side follows the feed.
         let servable = |t: &&crate::types::Transfer| {
             t.direction == TransferDirection::Download
                 && t.file_hash == hash_hex
                 && !crate::sharing::feed_downloads::is_private(&t.id)
+                && !crate::sharing::feed_files::is_internal_fetch(&t.id)
         };
         let transfer = {
             let mgr = self.transfer_manager.read().await;
@@ -7593,6 +7597,7 @@ impl UploadHandler {
                     t.direction == TransferDirection::Download
                         && t.file_hash == hash_hex
                         && !crate::sharing::feed_downloads::is_private(&t.id)
+                        && !crate::sharing::feed_files::is_internal_fetch(&t.id)
                         && !matches!(
                             t.status,
                             TransferStatus::Completed | TransferStatus::Failed
@@ -7833,7 +7838,7 @@ impl UploadHandler {
             hashes
                 .iter()
                 .copied()
-                .filter(|h| index_offers_hash(&index, h) || crate::sharing::feed_files::hidden_share(h).is_some())
+                .filter(|h| index_offers_hash(&index, h) || crate::sharing::feed_files::served_share(h).is_some())
                 .collect()
         };
         // Short-circuit: if every queued file is still shared there is nothing
@@ -8994,6 +8999,7 @@ impl UploadHandler {
                                 boxed_reader,
                                 boxed_writer,
                                 peer,
+                                peer_addr.ip(),
                                 relayed,
                                 deadline,
                             )

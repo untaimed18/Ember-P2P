@@ -3,6 +3,8 @@
  * and the calls that sign it in and out.
  */
 
+import { markReloading } from '../reloading';
+
 /** The header `emberd` requires on every request that changes something, so
  *  a form on another site cannot make one. */
 export const REQUEST_HEADER = 'x-ember-request';
@@ -93,5 +95,6 @@ export function onSignedIn(run: () => void): void {
 export function loggedOut(): void {
   if (!signedIn || reloading) return;
   reloading = true;
+  markReloading();
   location.reload();
 }

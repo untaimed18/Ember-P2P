@@ -299,7 +299,7 @@ A feed is a list of files someone keeps up to date under their Ember identity. F
 ### How a feed works
 
 - **Head** — a DHT record (type `0x04`) the publisher signs with its identity key, naming the current list by size, eD2K hash and BLAKE3. Storers keep it 30 days; the publisher republishes hourly while it runs, and pushes each publish to friends with a session. Older builds keep a head for 24 hours without passing it on, so feeds are found more reliably as more of the network updates.
-- **List** — an ordinary format-v2 `.emulecollection` of up to 2,000 files (2 MiB at most), each with an optional note. It is fetched like any download and used only if it matches the head, so nobody but the publisher can change what a feed holds. The publisher and every follower serve it as a hidden share: answered by hash, never in the Library, a browse, KAD or a server. Only the publisher, and followers who share the feed's files, announce it with an Ember source record.
+- **List** — an ordinary format-v2 `.emulecollection` of up to 2,000 files (2 MiB at most), each with an optional note. It is fetched like any download and used only if it matches the head, so nobody but the publisher can change what a feed holds. The publisher, and followers who share the feed's files, serve it as a hidden share: answered by hash, never in the Library, a browse, KAD or a server, and announced with an Ember source record. Any other follower answers for it as for a file it does not have.
 - **Links** — `ember-feed:` plus the publisher key and the feed's salt in base32, or the same after `https://www.emberp2p.org/feed/`. One identity can publish up to 8 feeds.
 - **Discover** — a publisher may also list a feed (record type `0x05`) under one of sixteen index shard keys, which the Discover tab walks. Anyone can list a feed and nothing vets it; hiding a feed or a publisher is local.
 
@@ -315,12 +315,12 @@ A firewalled publisher with no buddy is still reachable: a follower that finds n
 
 **Followers and downloads.** My feeds shows how many followers a published feed has and, on each file, how many followers downloaded it. Followers are counted every 30 minutes as the distinct identities other than yours with a signed source record standing for the feed's current list or one of the two before it, one DHT lookup per list, so the count is followers online in the last few hours who share the feed's files (or run a build that announced every list followed), those who never downloaded anything included. The others are not seen, so the count is a least number and always shown with a "+". A download counts once a follower's feed stream has run to the end of the file and the follower has acknowledged it, once per follower per file; a follower who got the whole file from other sources is not seen. Counts are kept per feed and deleted with it.
 
-**Automatic downloads** are per feed and off until turned on, and take only files added from then. Each feed caps the largest file and the total per rolling 24 hours (1 GiB and 4 GiB by default, 0 for no limit), never takes programs, scripts or other risky types, and starts nothing that would leave under 64 MiB free on the drive.
+**Automatic downloads** are per feed and off until turned on, and take only files added from then. Each feed caps the largest file and the total per rolling 24 hours (1 GiB and 4 GiB by default, 0 for no limit), starts at most 1,000 files in that time and has at most 100 unfinished (500 across all feeds), never takes programs, scripts or other risky types, and starts nothing that would leave under 64 MiB free on the drive.
 
 ### What to expect
 
 - **Feeds are public.** Anyone with a feed's link can see its files and who publishes it, and a listed feed is visible to everyone in Discover.
-- **Following is quiet, not secret.** Nodes answering a lookup and whoever serves the list see your address. Nothing announces that you follow a feed unless you share its files; then anyone who can name its list, which for a listed feed is anyone, can look up your Ember identity and address as one of its sources.
+- **Following is quiet, not secret.** Nodes answering a lookup and whoever serves the list see your address. Nothing announces that you follow a feed, or answers someone checking, unless you share its files; then anyone who can name its list, which for a listed feed is anyone, can look up your Ember identity and address as one of its sources.
 - **A list needs someone to serve it.** While the publisher is offline, a new follower or a new version waits for them, for a follower who shares the feed's files, or for a friend who publishes it.
 - **A feed belongs to an identity.** Keep a backup (Settings > Backup & import): an identity lost is its feeds lost.
 

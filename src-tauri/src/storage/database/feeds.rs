@@ -251,6 +251,12 @@ pub struct FollowedItem {
     /// Its download was cancelled from the feed since. Still `downloaded`, so
     /// auto-download does not start it again.
     pub cancelled: bool,
+    /// The name its finished file was saved under in the feed's folder, which
+    /// is not the item's where another file had that one, or once the publisher
+    /// renames it. Empty before it finished, and for one finished by a build
+    /// that did not keep it.
+    #[serde(skip)]
+    pub saved_as: String,
 }
 
 /// A file another followed feed downloaded, as
@@ -261,6 +267,17 @@ pub struct ElsewhereCopy {
     pub folder: String,
     pub title: String,
     pub name: String,
+    pub size: i64,
+    /// As [`FollowedItem::saved_as`].
+    pub saved_as: String,
+}
+
+/// A file kept in a feed's folder when the feed was unfollowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftFile {
+    pub ed2k: String,
+    /// The name it has there; empty when that could not be looked up.
+    pub saved_as: String,
     pub size: i64,
 }
 
@@ -440,6 +457,30 @@ impl Database {
                 salt TEXT NOT NULL,
                 PRIMARY KEY (publisher, salt)
             );
+            -- The lists our feeds' heads name, published and pending, as sent:
+            -- the files they are served from are not in a backup.
+            CREATE TABLE IF NOT EXISTS feeds_own_lists (
+                salt TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY (salt, sequence)
+            );
+            -- Feeds unfollowed with their files kept: the folder those are in,
+            -- given back if the feed is followed again, and the files.
+            CREATE TABLE IF NOT EXISTS feeds_left (
+                publisher TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                PRIMARY KEY (publisher, salt)
+            );
+            CREATE TABLE IF NOT EXISTS feeds_left_items (
+                publisher TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                ed2k TEXT NOT NULL,
+                saved_as TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                PRIMARY KEY (publisher, salt, ed2k)
+            );
             -- Per-day counts a development build kept before the rolling window.
             DROP TABLE IF EXISTS feeds_auto_bytes;",
         )?;
@@ -479,6 +520,8 @@ impl Database {
             ("feeds_followed", "deleted", "INTEGER NOT NULL DEFAULT 0"),
             // The follower shares the feed's files; off for every feed before.
             ("feeds_followed", "share_files", "INTEGER NOT NULL DEFAULT 0"),
+            // See `FollowedItem::saved_as`.
+            ("feeds_followed_items", "saved_as", "TEXT NOT NULL DEFAULT ''"),
             ("feeds_discovered", "total_size", "INTEGER NOT NULL DEFAULT 0"),
             // The listing said its files cannot be fetched now; 0 before this
             // column, until a walk hears the feed again.
@@ -723,6 +766,9 @@ impl Database {
                 published.total_size,
             ],
         )? > 0;
+        if recorded {
+            Self::prune_own_lists(&tx, salt)?;
+        }
         // Who downloaded a file the feed no longer lists is no longer shown.
         if let Some(items) = items.filter(|_| recorded) {
             let listed: std::collections::HashSet<&str> = items.iter().map(|item| item.ed2k.as_str()).collect();
@@ -788,8 +834,44 @@ impl Database {
             let kept = lists[lists.len().saturating_sub(REPLACED_LISTS_KEPT)..].join(",");
             conn.execute("UPDATE feeds_own SET replaced_lists = ?2 WHERE salt = ?1", params![salt, kept])?;
         }
+        Self::prune_own_lists(&conn, salt)?;
         conn.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Forget the lists kept for `salt` that neither of its heads names.
+    fn prune_own_lists(conn: &Connection, salt: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            "DELETE FROM feeds_own_lists WHERE salt = ?1 AND NOT EXISTS (
+                SELECT 1 FROM feeds_own o WHERE o.salt = ?1
+                    AND feeds_own_lists.sequence IN (o.sequence, o.pending_sequence))",
+            params![salt],
+        )
+    }
+
+    /// Keep `bytes`, the list head `sequence` of `salt` names, that head being
+    /// its published or pending one.
+    pub fn feed_own_keep_list(&self, salt: &str, sequence: i64, bytes: &[u8]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO feeds_own_lists (salt, sequence, bytes) VALUES (?1, ?2, ?3)",
+            params![salt, sequence, bytes],
+        )?;
+        Ok(())
+    }
+
+    /// The list kept for head `sequence` of `salt`.
+    pub fn feed_own_kept_list(&self, salt: &str, sequence: i64) -> anyhow::Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        Ok(conn
+            .query_row(
+                "SELECT bytes FROM feeds_own_lists WHERE salt = ?1 AND sequence = ?2",
+                params![salt, sequence],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Record that head `sequence` of `salt` was signed and sent again. When
@@ -872,6 +954,7 @@ impl Database {
         }
         tx.execute("DELETE FROM feeds_own_items WHERE salt = ?1", params![salt])?;
         tx.execute("DELETE FROM feeds_own_downloads WHERE salt = ?1", params![salt])?;
+        tx.execute("DELETE FROM feeds_own_lists WHERE salt = ?1", params![salt])?;
         tx.execute("DELETE FROM feeds_own WHERE salt = ?1", params![salt])?;
         tx.commit()?;
         Ok(())
@@ -1039,14 +1122,112 @@ impl Database {
     /// Follow a feed, with auto-download off and its default caps. `false`
     /// when it is followed already. The caps are written out because a
     /// table made by a development build has column defaults of 0.
+    ///
+    /// One followed before, whose files were kept, has its folder back, unless
+    /// another feed has been given that name since.
     pub fn feed_follow(&self, publisher: &str, salt: &str, now: i64) -> anyhow::Result<bool> {
         let conn = self.conn.lock();
         self.ensure_feeds_locked(&conn)?;
-        Ok(conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let added = tx.execute(
             "INSERT OR IGNORE INTO feeds_followed (publisher, salt, followed_at, auto_max_item_mib, auto_max_day_mib)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![publisher, salt, now, FEED_AUTO_DEFAULT_ITEM_MIB, FEED_AUTO_DEFAULT_DAY_MIB],
-        )? > 0)
+        )? > 0;
+        let left: Option<String> = tx
+            .query_row("SELECT folder FROM feeds_left WHERE publisher = ?1 AND salt = ?2", params![publisher, salt], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(folder) = left.filter(|_| added) {
+            // Compared here: SQLite ignores the case of ASCII letters alone.
+            let taken = {
+                let mut stmt = tx.prepare("SELECT folder FROM feeds_followed WHERE folder != ''")?;
+                let others = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                others.iter().any(|other| other.to_lowercase() == folder.to_lowercase())
+            };
+            if !taken {
+                tx.execute(
+                    "UPDATE feeds_followed SET folder = ?3 WHERE publisher = ?1 AND salt = ?2",
+                    params![publisher, salt, folder],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Remember, as a feed is unfollowed, the files kept in its folder, in
+    /// place of any remembered before. With `reserve` the folder is kept for it
+    /// even with none: files may be in it that could not be looked for.
+    pub fn feed_remember_left(&self, publisher: &str, salt: &str, files: &[LeftFile], reserve: bool) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        for table in ["feeds_left_items", "feeds_left"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE publisher = ?1 AND salt = ?2"), params![publisher, salt])?;
+        }
+        let kept = (reserve || !files.is_empty())
+            && tx.execute(
+                "INSERT INTO feeds_left (publisher, salt, folder)
+                 SELECT publisher, salt, folder FROM feeds_followed WHERE publisher = ?1 AND salt = ?2 AND folder != ''",
+                params![publisher, salt],
+            )? > 0;
+        if kept {
+            for file in files {
+                tx.execute(
+                    "INSERT OR REPLACE INTO feeds_left_items (publisher, salt, ed2k, saved_as, size)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![publisher, salt, file.ed2k, file.saved_as, file.size],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The files remembered of a followed feed from when it was followed before,
+    /// while it has that folder back.
+    pub fn feed_left_files(&self, publisher: &str, salt: &str) -> anyhow::Result<Vec<LeftFile>> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT i.ed2k, i.saved_as, i.size FROM feeds_left_items i
+             JOIN feeds_left l ON l.publisher = i.publisher AND l.salt = i.salt
+             JOIN feeds_followed f ON f.publisher = i.publisher AND f.salt = i.salt AND f.folder = l.folder
+             WHERE i.publisher = ?1 AND i.salt = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![publisher, salt], |row| {
+                Ok(LeftFile { ed2k: row.get(0)?, saved_as: row.get(1)?, size: row.get(2)? })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The folders in `Feeds` of the feeds followed, for those given one, and
+    /// of those unfollowed with files kept: followed again, they look for them.
+    pub fn feed_folders(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        let mut stmt = conn.prepare("SELECT folder FROM feeds_followed WHERE folder != '' UNION SELECT folder FROM feeds_left")?;
+        let rows = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The feed downloading into `folder` has its file `ed2k`, saved there as
+    /// `saved_as`.
+    pub fn feed_note_saved(&self, folder: &str, ed2k: &str, saved_as: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        conn.execute(
+            "UPDATE feeds_followed_items SET saved_as = ?3
+             WHERE LOWER(ed2k) = LOWER(?2) AND EXISTS (
+                SELECT 1 FROM feeds_followed f WHERE f.publisher = feeds_followed_items.publisher
+                    AND f.salt = feeds_followed_items.salt AND f.folder = ?1)",
+            params![folder, ed2k, saved_as],
+        )?;
+        Ok(())
     }
 
     pub fn feeds_followed(&self) -> anyhow::Result<Vec<FollowedFeed>> {
@@ -1306,6 +1487,18 @@ impl Database {
                 }
             }
         }
+        // Files kept from when the feed was followed before are its again.
+        tx.execute(
+            "UPDATE feeds_followed_items SET downloaded = 1, saved_as = (
+                SELECT l.saved_as FROM feeds_left_items l
+                WHERE l.publisher = ?1 AND l.salt = ?2 AND l.ed2k = feeds_followed_items.ed2k)
+             WHERE publisher = ?1 AND salt = ?2 AND downloaded = 0 AND ed2k IN (
+                SELECT ed2k FROM feeds_left_items WHERE publisher = ?1 AND salt = ?2)
+                AND EXISTS (
+                    SELECT 1 FROM feeds_followed f JOIN feeds_left l ON l.publisher = f.publisher AND l.salt = f.salt
+                    WHERE f.publisher = ?1 AND f.salt = ?2 AND f.folder = l.folder)",
+            params![publisher, salt],
+        )?;
         for gone in held.keys().filter(|ed2k| !listed.contains(ed2k.as_str())) {
             update.removed += tx.execute(
                 "UPDATE feeds_followed_items SET removed = 1, is_new = 0
@@ -1343,7 +1536,7 @@ impl Database {
         let mut stmt = conn.prepare(
             // Newest first, and each list's new files in the order the
             // publisher put them.
-            "SELECT ed2k, name, size, aich, blake3, note, first_seen, is_new, removed, downloaded
+            "SELECT ed2k, name, size, aich, blake3, note, first_seen, is_new, removed, downloaded, saved_as
              FROM feeds_followed_items WHERE publisher = ?1 AND salt = ?2
              ORDER BY removed, first_seen DESC, rowid ASC",
         )?;
@@ -1363,6 +1556,7 @@ impl Database {
                     removed: row.get::<_, i64>(8)? != 0,
                     downloaded: row.get::<_, i64>(9)? != 0,
                     cancelled: row.get::<_, i64>(9)? == DOWNLOAD_CANCELLED,
+                    saved_as: row.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1403,7 +1597,7 @@ impl Database {
         let conn = self.conn.lock();
         self.ensure_feeds_locked(&conn)?;
         let mut stmt = conn.prepare(
-            "SELECT i.ed2k, f.folder, f.title, i.name, i.size
+            "SELECT i.ed2k, f.folder, f.title, i.name, i.size, i.saved_as
              FROM feeds_followed_items i
              JOIN feeds_followed f ON f.publisher = i.publisher AND f.salt = i.salt
              WHERE i.downloaded = 1 AND f.folder != '' AND NOT (i.publisher = ?1 AND i.salt = ?2)",
@@ -1416,6 +1610,7 @@ impl Database {
                     title: row.get(2)?,
                     name: row.get(3)?,
                     size: row.get(4)?,
+                    saved_as: row.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1477,9 +1672,22 @@ impl Database {
         let conn = self.conn.lock();
         self.ensure_feeds_locked(&conn)?;
         Ok(conn.query_row(
+            // None a day ahead, counted while the clock ran fast.
             "SELECT COALESCE(SUM(bytes), 0) FROM feeds_auto_started
-             WHERE publisher = ?1 AND salt = ?2 AND at > ?3",
-            params![publisher, salt, now - FEED_AUTO_WINDOW_SECS],
+             WHERE publisher = ?1 AND salt = ?2 AND at > ?3 AND at <= ?4",
+            params![publisher, salt, now - FEED_AUTO_WINDOW_SECS, now + FEED_AUTO_WINDOW_SECS],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Files auto-download has started for a feed in the
+    /// [`FEED_AUTO_WINDOW_SECS`] up to `now`.
+    pub fn feed_auto_files(&self, publisher: &str, salt: &str, now: i64) -> anyhow::Result<i64> {
+        let conn = self.conn.lock();
+        self.ensure_feeds_locked(&conn)?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM feeds_auto_started WHERE publisher = ?1 AND salt = ?2 AND at > ?3 AND at <= ?4",
+            params![publisher, salt, now - FEED_AUTO_WINDOW_SECS, now + FEED_AUTO_WINDOW_SECS],
             |row| row.get(0),
         )?)
     }
@@ -1568,7 +1776,8 @@ impl Database {
             return Ok(Some(held));
         }
         let taken: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT folder FROM feeds_followed WHERE folder != ''")?;
+            // One another feed left its files in is that feed's still.
+            let mut stmt = tx.prepare("SELECT folder FROM feeds_followed WHERE folder != '' UNION SELECT folder FROM feeds_left")?;
             let rows = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
             rows.into_iter().chain(on_disk.iter().cloned()).collect()
         };
@@ -2206,6 +2415,81 @@ mod tests {
         assert_eq!((feed.published_at, feed.refreshed_at), (5, 9), "a republish is not the user's publish");
         assert!(db.feed_own_published("s", &publish(30, "Two"), Some(&[]), 10).unwrap());
         assert!(!db.feed_own("s").unwrap().unwrap().changed);
+        drop_db(db, path);
+    }
+
+    /// Our lists are kept while a head of ours names them, and no longer.
+    #[test]
+    fn a_list_is_kept_while_a_head_names_it() {
+        let (db, path) = db("lists");
+        db.feed_own_create("s", "One", "", false, 1, 8).unwrap();
+        assert!(db.feed_own_set_pending("s", Some(&publish(20, "One"))).unwrap());
+        db.feed_own_keep_list("s", 20, b"twenty").unwrap();
+        assert!(db.feed_own_published("s", &publish(20, "One"), Some(&[]), 5).unwrap());
+        assert_eq!(db.feed_own_kept_list("s", 20).unwrap().as_deref(), Some(&b"twenty"[..]));
+        db.feed_own_set_pending("s", Some(&publish(30, "One"))).unwrap();
+        db.feed_own_keep_list("s", 30, b"thirty").unwrap();
+        assert!(db.feed_own_kept_list("s", 20).unwrap().is_some(), "the published one still");
+        db.feed_own_set_pending("s", None).unwrap();
+        assert!(db.feed_own_kept_list("s", 30).unwrap().is_none(), "never sent");
+        db.feed_own_set_pending("s", Some(&publish(40, "One"))).unwrap();
+        db.feed_own_keep_list("s", 40, b"forty").unwrap();
+        assert!(db.feed_own_published("s", &publish(40, "One"), Some(&[]), 6).unwrap());
+        assert!(db.feed_own_kept_list("s", 20).unwrap().is_none() && db.feed_own_kept_list("s", 40).unwrap().is_some());
+        db.feed_own_delete("s", 7, TTL, None).unwrap();
+        assert!(db.feed_own_kept_list("s", 40).unwrap().is_none());
+        drop_db(db, path);
+    }
+
+    /// A feed followed again has its folder and the files kept in it back, and
+    /// only it: another feed of its title is given another folder.
+    #[test]
+    fn a_feed_followed_again_has_its_files_back() {
+        let (db, path) = db("again");
+        let take = |salt: &str, sequence: i64, items: &[FeedItem]| {
+            db.feed_take_head(PUB, salt, &head(sequence), 100).unwrap();
+            db.feed_take_list(PUB, salt, sequence, items, 100).unwrap().unwrap();
+        };
+        db.feed_follow(PUB, SALT, 1).unwrap();
+        take(SALT, 10, &[item("a", "A"), item("b", "B")]);
+        db.feed_followed_folder(PUB, SALT, "Mixes", &[]).unwrap();
+        db.feed_mark_downloaded(PUB, SALT, "a").unwrap();
+        db.feed_note_saved("Mixes", "A", "A (1)").unwrap();
+        db.feed_note_saved("Other", "b", "no").unwrap();
+        let saved = |salt: &str| -> Vec<(String, bool, String)> {
+            let items = db.feed_followed_items(PUB, salt).unwrap();
+            items.into_iter().map(|i| (i.item.ed2k, i.downloaded, i.saved_as)).collect()
+        };
+        assert_eq!(saved(SALT), [("a".into(), true, "A (1)".into()), ("b".into(), false, String::new())]);
+
+        let kept = LeftFile { ed2k: "a".into(), saved_as: "A (1)".into(), size: 10 };
+        db.feed_remember_left(PUB, SALT, std::slice::from_ref(&kept), false).unwrap();
+        db.feed_unfollow(PUB, SALT).unwrap();
+        assert_eq!(db.feed_folders().unwrap(), ["Mixes"], "still looked for");
+        db.feed_follow(PUB, "other", 2).unwrap();
+        let other = db.feed_followed_folder(PUB, "other", "Mixes", &[]).unwrap().unwrap();
+        assert_ne!(other, "Mixes", "another feed's files are in that one");
+        take("other", 10, &[item("a", "A")]);
+        assert_eq!(saved("other"), [("a".into(), false, String::new())]);
+
+        db.feed_follow(PUB, SALT, 3).unwrap();
+        assert_eq!(db.feed_followed(PUB, SALT).unwrap().unwrap().folder, "Mixes");
+        assert_eq!(db.feed_left_files(PUB, SALT).unwrap(), [kept], "known before its list comes");
+        assert!(db.feed_left_files(PUB, "other").unwrap().is_empty());
+        take(SALT, 20, &[item("a", "Renamed"), item("b", "B")]);
+        assert_eq!(saved(SALT), [("a".into(), true, "A (1)".into()), ("b".into(), false, String::new())]);
+        assert_eq!(db.feed_folders().unwrap().len(), 2);
+
+        db.feed_remember_left(PUB, SALT, &[], true).unwrap();
+        db.feed_unfollow(PUB, SALT).unwrap();
+        db.feed_follow(PUB, "third", 4).unwrap();
+        assert_ne!(db.feed_followed_folder(PUB, "third", "MIXES", &[]).unwrap().unwrap(), "MIXES", "kept for it");
+        db.feed_follow(PUB, SALT, 4).unwrap();
+        assert_eq!(db.feed_followed(PUB, SALT).unwrap().unwrap().folder, "Mixes");
+        db.feed_remember_left(PUB, SALT, &[], false).unwrap();
+        db.feed_unfollow(PUB, SALT).unwrap();
+        db.feed_follow(PUB, SALT, 5).unwrap();
+        assert_eq!(db.feed_followed(PUB, SALT).unwrap().unwrap().folder, "", "its files were deleted with it");
         drop_db(db, path);
     }
 

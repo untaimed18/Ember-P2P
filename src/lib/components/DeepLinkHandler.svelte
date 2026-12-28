@@ -23,6 +23,7 @@
   import { prefersReducedMotion } from 'svelte/motion';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { deepLinkGoto } from '$lib/deepLinkNavigation';
+  import { chooseFollow } from '$lib/chosenFollow';
   import { page } from '$app/stores';
   import { get } from 'svelte/store';
   import { parseEd2kLink } from '$lib/api/search';
@@ -377,6 +378,7 @@
         }
       } else if (preview.kind === 'feed') {
         passNavigated = true;
+        chooseFollow(preview.hash ?? payload);
         await deepLinkGoto(`/feeds?follow=${encodeURIComponent(preview.hash ?? payload)}`);
         if (get(page).url.pathname !== '/feeds') {
           return 'defer';

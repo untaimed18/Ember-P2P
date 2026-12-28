@@ -1832,14 +1832,14 @@ newest head naming a larger one says so and fetches neither it nor an older
 head's list. A list an earlier build wrote in the clear is no longer served
 and is deleted at startup; a feed of ours published with one is published
 again, sealed.
-The list is shared hidden by its publisher and by every follower holding it,
-under the name `ember-feed-list`:
+The list is shared hidden by its publisher, under the name `ember-feed-list`:
 served to whoever asks for its hash, and never in the Library, a browse
 answer, a keyword record, KAD or a server. Its publisher announces it with an
-Ember source record. A follower does so only while "Share files from this
-feed" is on for the feed, since the record shows that its identity, at its
-address, follows it; builds before this announced the list of every feed
-followed. Turned off, no more records go out, and those other nodes hold lapse
+Ember source record. A follower holding it does both only while "Share files
+from this feed" is on for the feed, since either shows that its identity, at
+its address, follows it, and otherwise answers as for a file it does not have.
+Builds before 1.9.3 served the list of every feed followed to whoever asked,
+and those before 1.8.0 announced it too. Turned off, no more records go out, and those other nodes hold lapse
 within six hours. The publisher counts its followers by these records, so the
 count is a minimum: followers that do not share the feed's files are not seen.
 These source records go out ahead of the library's, so a publisher with a large library

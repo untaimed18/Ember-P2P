@@ -47,6 +47,11 @@ export interface OwnFeed {
    *  after a restored backup. Ember sends nothing of this one until it is
    *  published over that. */
   newer: NewerVersion | null;
+  /** Published, but its list is gone from this computer: nobody can fetch it
+   *  from here until it is published again. */
+  offline: boolean;
+  /** It has been listed in Discover, so others have its link for good. */
+  was_listed: boolean;
 }
 
 export interface NewerVersion {
@@ -173,7 +178,7 @@ export interface FollowedItem extends FeedItem {
   /** 0 to 100, for one on its way. */
   progress: number;
   /** Why auto-download has not started it. */
-  held: 'risky' | 'type' | 'too_large' | 'day_limit' | 'disk' | 'spam' | null;
+  held: 'risky' | 'type' | 'too_large' | 'day_limit' | 'queue' | 'disk' | 'spam' | null;
   /** Its download, while it is in the transfer list. */
   transfer: FeedItemTransfer | null;
   /** For one held in another followed feed's folder: that feed's title. */
@@ -248,6 +253,9 @@ export interface FeedsFoundEvent {
 export const listMyFeeds = (): Promise<OwnFeed[]> => invoke('list_my_feeds');
 export const createFeed = (title: string, description: string, listed: boolean): Promise<OwnFeed> =>
   invoke('create_feed', { title, description, listed });
+/** Make one of the user's feeds again under a new link, as a draft that is not
+ *  listed: one ever listed can't be made private. */
+export const copyFeed = (salt: string): Promise<OwnFeed> => invoke('copy_feed', { salt });
 /** The title and description as saved: cleaned and cut to length. */
 export const setFeedDetails = (
   salt: string,
@@ -312,7 +320,13 @@ export const setFeedAutoDownload = (
  *  keep them private again. */
 export const setFeedShareFiles = (publisher: string, salt: string, share: boolean): Promise<FollowedFeed> =>
   invoke('set_feed_share_files', { publisher, salt, share });
-export const downloadFeedItems = (publisher: string, salt: string, ed2ks: string[]): Promise<number> =>
+/** Start downloads of a feed's files. Rejects only when none could start;
+ *  `error` is why the first of `failed` could not. */
+export const downloadFeedItems = (
+  publisher: string,
+  salt: string,
+  ed2ks: string[],
+): Promise<{ started: number; failed: number; error: string | null }> =>
   invoke('download_feed_items', { publisher, salt, ed2ks });
 /** Cancel the feed's download of a file: what has arrived is deleted. */
 export const cancelFeedDownload = (publisher: string, salt: string, ed2k: string): Promise<void> =>

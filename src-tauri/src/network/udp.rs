@@ -455,9 +455,9 @@ pub(super) async fn answer_reask_file_ping(
                     file.is_public_listable() && !known_files.is_denied(&file_hash)
                 })
                 .map(|file| (file.size, Vec::new()))
-                // A feed's list is served to anyone, unlisted.
+                // A feed's list served to anyone, unlisted.
                 .or_else(|| {
-                    crate::sharing::feed_files::hidden_share(&file_hash)
+                    crate::sharing::feed_files::served_share(&file_hash)
                         .map(|share| (share.size, Vec::new()))
                 })
         }
@@ -472,6 +472,7 @@ pub(super) async fn answer_reask_file_ping(
                 || t.file_hash != hash_hex
                 || t.friends_only
                 || crate::sharing::feed_downloads::is_private(&t.id)
+                || crate::sharing::feed_files::is_internal_fetch(&t.id)
                 || matches!(
                     t.status,
                     TransferStatus::Completed | TransferStatus::Failed

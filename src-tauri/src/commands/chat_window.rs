@@ -220,6 +220,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "check_feed_publish",
     "clear_download_history",
     "confirm_dropped_folders",
+    "copy_feed",
     "create_feed",
     "delete_feed",
     "delete_shared_file",

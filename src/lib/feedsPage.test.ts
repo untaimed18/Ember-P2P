@@ -12,6 +12,8 @@ import {
   withLiveProgress,
   type FeedDraft,
 } from './feedsPage';
+import { chooseFollow, takeChosenFollow } from './chosenFollow';
+import { draftOnto, keepDraft, keptDraft, repeatedTitles, spreadPublishers } from './feedsPage';
 
 describe('withLiveProgress', () => {
   const row = (id: string | null, done = 0, speed = 0) => ({
@@ -231,5 +233,84 @@ describe('runEach', () => {
 
   it('runs nothing for nothing', async () => {
     expect(await runEach([], 4, async () => {})).toEqual([]);
+  });
+});
+
+describe('unsaved edits kept across a reload', () => {
+  const memory = () => {
+    const held = new Map<string, string>();
+    return {
+      getItem: (k: string) => held.get(k) ?? null,
+      setItem: (k: string, v: string) => void held.set(k, v),
+      removeItem: (k: string) => void held.delete(k),
+    } as unknown as Storage;
+  };
+
+  it('reads back what was kept, and nothing once forgotten', () => {
+    const storage = memory();
+    const base = { title: 'T', description: '', items: [] };
+    const draft = { salt: 's', title: 'T', description: '', items: [{ ed2k: 'a', note: 'n' }], base };
+    keepDraft(storage, draft);
+    expect(keptDraft(storage)).toEqual(draft);
+    keepDraft(storage, null);
+    expect(keptDraft(storage)).toBeNull();
+  });
+
+  it('takes nothing that is not a whole draft, and does without storage', () => {
+    const noBase = '{"salt":"s","title":"T","description":"","items":[]}';
+    for (const raw of ['{', 'null', '{"salt":"s"}', noBase, noBase.replace('[]', '[{"ed2k":1}]')]) {
+      const storage = memory();
+      storage.setItem('ember.feeds.draft', raw);
+      expect(keptDraft(storage)).toBeNull();
+    }
+    keepDraft(null, null);
+    expect(keptDraft(null)).toBeNull();
+  });
+});
+
+describe('unsaved edits put back over a feed saved since', () => {
+  const file = (ed2k: string, note = '') => ({ ed2k, note });
+  const base = { title: 'T', description: 'D', items: [file('a'), file('b')] };
+
+  it('keeps what was added and leaves out what was taken out meanwhile', () => {
+    const kept = { salt: 's', title: 'Mine', description: 'D', items: [file('c'), file('b', 'mine'), file('a')], base };
+    const feed = { title: 'Theirs', description: 'New', items: [file('B'), file('d'), file('c', 'theirs')] };
+    expect(draftOnto(kept, feed)).toEqual({
+      title: 'Mine',
+      description: 'New',
+      items: [file('c'), file('b', 'mine'), file('d')],
+    });
+  });
+
+  it('is the edits themselves over a feed not saved since', () => {
+    const kept = { salt: 's', title: 'T', description: 'E', items: [file('b')], base };
+    expect(draftOnto(kept, base)).toEqual({ title: 'T', description: 'E', items: [file('b')] });
+  });
+});
+
+describe('a feed link in the page address', () => {
+  it('is followed only once for each time the user chose it', () => {
+    expect(takeChosenFollow('ember-feed:x')).toBe(false);
+    chooseFollow(' ember-feed:x ');
+    expect(takeChosenFollow('ember-feed:y')).toBe(false);
+    expect(takeChosenFollow('ember-feed:x')).toBe(true);
+    expect(takeChosenFollow('ember-feed:x')).toBe(false);
+  });
+});
+
+describe('Discover with many feeds of one publisher', () => {
+  const feed = (publisher: string, title: string) => ({ publisher, title });
+
+  it('puts each publisher once before any twice, the order otherwise kept', () => {
+    const feeds = [feed('a', '1'), feed('a', '2'), feed('a', '3'), feed('b', '4'), feed('c', '5'), feed('b', '6')];
+    expect(spreadPublishers(feeds).map((f) => f.title).join('')).toBe('145263');
+    expect(spreadPublishers(feeds, 2).map((f) => f.title).join('')).toBe('124563');
+    expect(spreadPublishers([])).toEqual([]);
+  });
+
+  it('finds the titles more than one publisher uses', () => {
+    const fold = (title: string) => title.trim().toLowerCase();
+    const feeds = [feed('a', 'Mixes'), feed('b', ' mixes'), feed('a', 'Live'), feed('a', 'live'), feed('c', ''), feed('d', '')];
+    expect([...repeatedTitles(feeds, fold)]).toEqual(['mixes']);
   });
 });

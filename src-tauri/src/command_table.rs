@@ -230,6 +230,7 @@ ember_macros::command_table! {
     commands::room_dm::set_ignored_members,
     commands::feeds::list_my_feeds,
     commands::feeds::create_feed,
+    commands::feeds::copy_feed,
     commands::feeds::set_feed_details,
     commands::feeds::set_feed_listed,
     commands::feeds::set_feed_items,

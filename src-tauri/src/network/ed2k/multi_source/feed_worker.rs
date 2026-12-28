@@ -4,6 +4,8 @@
 //! The stream runs from the first chunk the download lacks to the end, each
 //! 256 KiB chunk checked against the publisher's chunk list as it lands, over
 //! QUIC pinned to the publisher's identity or a secure stream on its TCP port.
+//! Downloads from one publisher take turns, a few at a time, each over a
+//! connection of its own: a publisher hears one request to a connection.
 //! Like a web source it writes through the reserve, write and commit path a
 //! peer does, so bytes peers or mirrors filled meanwhile are not written
 //! twice, and the download's own checks judge the file: part hashes when a
@@ -19,7 +21,12 @@ use crate::network::ember::attach::{
 };
 use crate::network::ember::attach_stream::{self, FetchError};
 use crate::network::ember::attach_tcp::{self, Dialled};
-use crate::network::feed_direct::{self, StreamSource};
+use crate::network::feed_direct::{self, PublisherLine, StreamSource, Turn};
+
+/// How long the publisher may take to answer a request while another download
+/// waits for the turn it holds. It answers late when it has to read a large file
+/// through first, which it goes on doing without us: asked again, it is ready.
+const SHARED_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// How often the dispatcher looks for a stream registered since it started.
 const DISPATCH_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -130,6 +137,13 @@ enum End {
     Stopped,
 }
 
+/// Why a dial of the publisher connected nothing.
+enum Missed {
+    Unreachable,
+    /// It turned the dial away, as one with no room for it does.
+    NoRoom,
+}
+
 /// Why one stream ended short of the file's end.
 enum PullError {
     Stopped,
@@ -158,6 +172,10 @@ impl FeedWorker {
             return End::Failed;
         };
         self.report(source, "connecting", 0, 0, None).await;
+        let line = feed_direct::line_to(&source.publisher);
+        // Kept between streams that follow one another, so a file under way
+        // does not go to the back of the line for each.
+        let mut turn: Option<Turn> = None;
         let mut failures = 0u32;
         let mut busy = 0u32;
         let mut transferred = 0u64;
@@ -165,49 +183,43 @@ impl FeedWorker {
             if check_control(&self.control).await.is_err() || disk_full_hit(&self.disk_full) {
                 return End::Stopped;
             }
-            let start = {
-                let t = self.tracker.read().await;
-                if t.all_complete() {
-                    self.report(source, "completed", 0, transferred, None).await;
-                    return End::Complete;
-                }
-                t.fillable_subranges(0, self.file_size).first().map(|&(start, _)| start)
+            if self.tracker.read().await.all_complete() {
+                self.report(source, "completed", 0, transferred, None).await;
+                return End::Complete;
+            }
+            let mut held = match turn.take() {
+                Some(held) => held,
+                None => match self.wait_turn(&line, source, transferred).await {
+                    Some(held) => held,
+                    None => return End::Stopped,
+                },
             };
+            // Downloads ahead in the line found nobody there: the rest need
+            // not each wait out as many dials.
+            if line.deserted([source.quic, source.tcp], MAX_FAILURES) {
+                self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
+                return End::Failed;
+            }
+            // Looked for only now: other sources may have filled some of it
+            // during the wait.
+            let start = self
+                .tracker
+                .read()
+                .await
+                .fillable_subranges(0, self.file_size)
+                .first()
+                .map(|&(start, _)| start);
             // What is missing is mid-write by another source.
             let Some(start) = start else {
+                drop(held);
                 self.pause(std::time::Duration::from_secs(1)).await;
                 continue;
             };
             let start_chunk = u32::try_from(start / ATTACH_CHUNK_SIZE as u64).unwrap_or(u32::MAX);
             let mut written = 0u64;
-            let pulled = match self.dial(source, &cert, &key).await {
-                Dialled::Quic(conn) => match conn.open_bi().await {
-                    Ok((mut send, mut recv)) => {
-                        let pulled = self
-                            .pull(source, &mut recv, &mut send, start_chunk, &mut transferred, &mut written)
-                            .await;
-                        let _ = send.finish();
-                        let reason = if matches!(pulled, Ok(true)) { ATTACH_CLOSE_RECEIVED } else { ATTACH_CLOSE_ABANDONED };
-                        conn.close(0u32.into(), reason);
-                        pulled
-                    }
-                    Err(e) => Err(PullError::Fetch(FetchError::Transient(e.into()))),
-                },
-                Dialled::Tcp(mut parts) => {
-                    let pulled = self
-                        .pull(source, &mut parts.reader, &mut parts.writer, start_chunk, &mut transferred, &mut written)
-                        .await;
-                    if matches!(pulled, Ok(true)) {
-                        // Best effort: the publisher only uses it to know its side is done.
-                        let _ = parts.writer.write_all(&[attach_tcp::TCP_STREAM_RECEIVED]).await;
-                        let _ = parts.writer.flush().await;
-                    }
-                    pulled
-                }
-                Dialled::Neither(()) => {
-                    Err(PullError::Fetch(FetchError::Transient(anyhow::anyhow!("the publisher could not be reached"))))
-                }
-            };
+            let pulled = self
+                .attempt(source, (&cert, &key), &mut held, start_chunk, &mut transferred, &mut written)
+                .await;
             if written > 0 {
                 failures = 0;
                 busy = 0;
@@ -220,7 +232,10 @@ impl FeedWorker {
             match pulled {
                 // To the end, or stopped to skip what is held: the top of the
                 // loop says whether anything is left.
-                Ok(_) if written > 0 => continue,
+                Ok(_) if written > 0 => {
+                    turn = Some(held);
+                    continue;
+                }
                 Ok(_) => failures += 1,
                 Err(PullError::Stopped) => return End::Stopped,
                 Err(PullError::Fetch(FetchError::Refused(AttachStreamStatus::Busy))) => {
@@ -230,6 +245,8 @@ impl FeedWorker {
                         self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
                         return End::Failed;
                     }
+                    // Another download may be let in meanwhile.
+                    drop(held);
                     self.report(source, "queue_full", 0, transferred, None).await;
                     self.pause(busy_pause(busy)).await;
                     continue;
@@ -248,14 +265,81 @@ impl FeedWorker {
                 self.report(source, "failed", 0, transferred, Some(SourceFailureKind::Transient)).await;
                 return End::Failed;
             }
+            turn = Some(held);
             self.report(source, "connecting", 0, transferred, None).await;
             self.pause(RETRY_PAUSE).await;
         }
     }
 
+    /// This download's turn to stream from the publisher, waited for with the
+    /// others from it. `None` once the download stops.
+    async fn wait_turn(&self, line: &Arc<PublisherLine>, source: &StreamSource, transferred: u64) -> Option<Turn> {
+        if let Some(turn) = line.try_turn() {
+            return Some(turn);
+        }
+        self.report(source, "queue_full", 0, transferred, None).await;
+        let turn = tokio::select! {
+            turn = line.turn() => turn?,
+            _ = self.control.wait_cancel_or_pause() => return None,
+        };
+        self.report(source, "connecting", 0, transferred, None).await;
+        Some(turn)
+    }
+
+    /// Dial the publisher and [`Self::pull`] over what connects. One with no
+    /// room for another connection of ours, which it says by turning the
+    /// dial away or closing it unheard, is as busy as one that answers so.
+    async fn attempt(
+        &self,
+        source: &StreamSource,
+        (cert, key): (&[u8], &[u8]),
+        turn: &mut Turn,
+        start_chunk: u32,
+        transferred: &mut u64,
+        written: &mut u64,
+    ) -> Result<bool, PullError> {
+        let busy = || PullError::Fetch(FetchError::Refused(AttachStreamStatus::Busy));
+        match self.dial(source, cert, key).await {
+            Dialled::Quic(conn) => {
+                turn.reached();
+                let pulled = match conn.open_bi().await {
+                    Ok((mut send, mut recv)) => {
+                        let pulled = self.pull(source, turn, &mut recv, &mut send, start_chunk, transferred, written).await;
+                        let _ = send.finish();
+                        pulled
+                    }
+                    Err(e) => Err(PullError::Fetch(FetchError::Transient(e.into()))),
+                };
+                // Asked before we close it ourselves.
+                let no_room = matches!(pulled, Err(PullError::Fetch(FetchError::Transient(_))))
+                    && crate::network::ember::relay::closed_for_capacity(&conn);
+                let reason = if matches!(pulled, Ok(true)) { ATTACH_CLOSE_RECEIVED } else { ATTACH_CLOSE_ABANDONED };
+                conn.close(0u32.into(), reason);
+                if no_room { Err(busy()) } else { pulled }
+            }
+            Dialled::Tcp(mut parts) => {
+                turn.reached();
+                let pulled = self
+                    .pull(source, turn, &mut parts.reader, &mut parts.writer, start_chunk, transferred, written)
+                    .await;
+                if matches!(pulled, Ok(true)) {
+                    // Best effort: the publisher only uses it to know its side is done.
+                    let _ = parts.writer.write_all(&[attach_tcp::TCP_STREAM_RECEIVED]).await;
+                    let _ = parts.writer.flush().await;
+                }
+                pulled
+            }
+            Dialled::Neither(Missed::NoRoom) => Err(busy()),
+            Dialled::Neither(Missed::Unreachable) => {
+                turn.missed([source.quic, source.tcp]);
+                Err(PullError::Fetch(FetchError::Transient(anyhow::anyhow!("the publisher could not be reached"))))
+            }
+        }
+    }
+
     /// QUIC with the publisher's identity pinned, and once it has had a head
     /// start, its TCP port beside it; the first to connect is used.
-    async fn dial(&self, source: &StreamSource, cert: &[u8], key: &[u8]) -> Dialled<quinn::Connection, SecureStreamParts, ()> {
+    async fn dial(&self, source: &StreamSource, cert: &[u8], key: &[u8]) -> Dialled<quinn::Connection, SecureStreamParts, Missed> {
         let tcp = source.tcp.filter(|addr| !self.address_refused(addr.ip()));
         let quic = source
             .quic
@@ -263,23 +347,27 @@ impl FeedWorker {
             .filter(|(addr, _)| !self.address_refused(addr.ip()));
         let Some((addr, endpoint)) = quic else {
             return match tcp {
-                Some(tcp) => self.dial_tcp(tcp, source.publisher).await.map_or(Dialled::Neither(()), Dialled::Tcp),
-                None => Dialled::Neither(()),
+                Some(tcp) => {
+                    self.dial_tcp(tcp, source.publisher).await.map_or(Dialled::Neither(Missed::Unreachable), Dialled::Tcp)
+                }
+                None => Dialled::Neither(Missed::Unreachable),
             };
         };
         let quic = async move {
-            tokio::time::timeout(
+            let dialled = tokio::time::timeout(
                 DIAL_TIMEOUT,
                 crate::network::ember::quic::connect_pinned(&endpoint, addr, "ember", Some((cert, key, source.publisher))),
             )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(())
+            .await;
+            match dialled {
+                Ok(Ok(conn)) => Ok(conn),
+                Ok(Err(e)) if crate::network::ember::relay::handshake_refused(&e) => Err(Missed::NoRoom),
+                _ => Err(Missed::Unreachable),
+            }
         };
         match tcp {
             Some(tcp) => attach_tcp::dial_quic_or_tcp(quic, || self.dial_tcp(tcp, source.publisher)).await,
-            None => quic.await.map_or(Dialled::Neither(()), Dialled::Quic),
+            None => quic.await.map_or_else(Dialled::Neither, Dialled::Quic),
         }
     }
 
@@ -297,6 +385,7 @@ impl FeedWorker {
     async fn pull<R, W>(
         &self,
         source: &StreamSource,
+        turn: &Turn,
         recv: &mut R,
         send: &mut W,
         start_chunk: u32,
@@ -307,6 +396,14 @@ impl FeedWorker {
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
+        let unanswered = async {
+            loop {
+                tokio::time::sleep(SHARED_STATUS_WAIT).await;
+                if turn.wanted() {
+                    return;
+                }
+            }
+        };
         let info = tokio::select! {
             info = attach_stream::request_chunks(
                 FEED_STREAM_MSG_TYPE,
@@ -319,6 +416,7 @@ impl FeedWorker {
                 attach_stream::ATTACH_STATUS_TIMEOUT,
             ) => info.map_err(PullError::Fetch)?,
             _ = self.control.wait_cancel_or_pause() => return Err(PullError::Stopped),
+            () = unanswered => return Err(PullError::Fetch(FetchError::Refused(AttachStreamStatus::Busy))),
         };
         // The list must name the file the feed's signed list does, by its
         // BLAKE3, so every chunk checked against it is that file's before it
@@ -541,9 +639,10 @@ mod tests {
             .await
         });
         let (mut transferred, mut written) = (0, 0);
+        let turn = feed_direct::line_to(&rand::random()).try_turn().expect("a turn");
         let pulled = rig
             .worker
-            .pull(&rig.source, &mut client_r, &mut client_w, start_chunk, &mut transferred, &mut written)
+            .pull(&rig.source, &turn, &mut client_r, &mut client_w, start_chunk, &mut transferred, &mut written)
             .await;
         drop((client_r, client_w));
         let _ = server.await;
@@ -640,6 +739,90 @@ mod tests {
         assert!(!feed_direct::holds(&id) && !feed_direct::stream_ready(&id));
         assert_eq!(counted.load(Ordering::Relaxed), 0, "not counted as a source");
         feed_direct::forget(&id);
+    }
+
+    /// A publisher with no room for another connection refuses the handshake,
+    /// or closes the connection before the request is read. Either is busy,
+    /// asked again after the busy pauses, not a failed dial.
+    #[tokio::test]
+    async fn a_publisher_with_no_room_for_a_connection_is_busy() {
+        use crate::network::ember::{crypto::node_id_from_public_key, quic};
+        let _registry = crate::security::filesystem::test_registry_lock();
+        let mut rig = rig("no-room", &data(1)).await;
+        let secret = [0x5A; 32];
+        let (cert, key) = quic::generate_self_signed_cert(&secret).unwrap();
+        let (publisher, _) = quic::build_server_client_endpoint(&cert, &key, 0, false).await.unwrap();
+        let (our_cert, our_key) = quic::generate_self_signed_cert(&rig.worker.our_secret_key).unwrap();
+        let (ours, _) = quic::build_server_client_endpoint(&our_cert, &our_key, 0, false).await.unwrap();
+        let port = publisher.local_addr().unwrap().port();
+        rig.source.publisher = node_id_from_public_key(&ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key());
+        rig.source.quic = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        rig.source.endpoint = Some(Arc::new(ours));
+        let full = tokio::spawn(async move {
+            publisher.accept().await.unwrap().refuse();
+            let conn = publisher.accept().await.unwrap().await.unwrap();
+            conn.close(0u32.into(), b"active principal session cap reached");
+            publisher.wait_idle().await;
+        });
+
+        let mut turn = feed_direct::line_to(&rig.source.publisher).try_turn().expect("a turn");
+        for refused in ["the handshake", "the connection"] {
+            let (mut transferred, mut written) = (0, 0);
+            let pulled = rig
+                .worker
+                .attempt(&rig.source, (&our_cert, &our_key), &mut turn, 0, &mut transferred, &mut written)
+                .await;
+            assert!(
+                matches!(pulled, Err(PullError::Fetch(FetchError::Refused(AttachStreamStatus::Busy)))),
+                "{refused} was refused"
+            );
+        }
+        let _ = full.await;
+    }
+
+    /// A publisher still reading a large file through before it answers holds
+    /// up no other download: the turn goes to one that waits.
+    #[tokio::test]
+    async fn a_late_answer_gives_up_a_turn_another_waits_for() {
+        let _registry = crate::security::filesystem::test_registry_lock();
+        let rig = rig("late", &data(1)).await;
+        let line = feed_direct::line_to(&rand::random());
+        let mut held: Vec<_> = std::iter::from_fn(|| line.try_turn()).collect();
+        let turn = held.pop().expect("a turn");
+        let (mut send, _publisher_reads) = tokio::io::duplex(1024);
+        let (_publisher_writes, mut recv) = tokio::io::duplex(1024);
+        let waiting = tokio::spawn({
+            let line = line.clone();
+            async move { line.turn().await.is_some() }
+        });
+        tokio::task::yield_now().await;
+        let asked = std::time::Instant::now();
+        let (mut transferred, mut written) = (0, 0);
+        let pulled = rig.worker.pull(&rig.source, &turn, &mut recv, &mut send, 0, &mut transferred, &mut written).await;
+        assert!(matches!(pulled, Err(PullError::Fetch(FetchError::Refused(AttachStreamStatus::Busy)))));
+        assert!(asked.elapsed() < attach_stream::ATTACH_STATUS_TIMEOUT);
+        drop(turn);
+        assert!(waiting.await.unwrap(), "the one waiting has it");
+    }
+
+    /// Downloads past the publisher's few places wait for one, and count
+    /// nothing against it meanwhile.
+    #[tokio::test]
+    async fn a_download_waits_its_turn_until_it_stops() {
+        let _registry = crate::security::filesystem::test_registry_lock();
+        let mut rig = rig("turns", &data(1)).await;
+        rig.source.publisher = [0xC7; 16];
+        let line = feed_direct::line_to(&rig.source.publisher);
+        let held: Vec<_> = std::iter::from_fn(|| line.try_turn()).collect();
+        let wait = rig.worker.wait_turn(&line, &rig.source, 0);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), wait).await.is_err(), "no place is free");
+        drop(held);
+        assert!(rig.worker.wait_turn(&line, &rig.source, 0).await.is_some());
+
+        let _held: Vec<_> = std::iter::from_fn(|| line.try_turn()).collect();
+        rig.worker.control.pause();
+        assert!(matches!(rig.worker.run_inner(&rig.source).await, End::Stopped));
+        assert!(rig.worker.wait_turn(&line, &rig.source, 0).await.is_none(), "a paused download leaves the line");
     }
 
     #[tokio::test]

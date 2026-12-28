@@ -27,7 +27,7 @@
 //! and how many are served at once.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -716,52 +716,248 @@ fn served_file(xfer_id: &[u8; 16]) -> Option<Served> {
     served_files().read().get(xfer_id).filter(|file| streamable(file.size)).cloned()
 }
 
+/// Whether `xfer_id` is the list of a feed of ours, which is served from
+/// slots of its own.
+pub fn is_list(xfer_id: &[u8; 16]) -> bool {
+    served_files().read().get(xfer_id).is_some_and(|file| file.list_folder.is_some())
+}
+
 /// Of the [`MAX_SERVES`], how many one follower may hold: one fetching every
 /// file of a feed at once would otherwise take them all.
 const MAX_SERVES_PER_FOLLOWER: usize = 2;
 
-/// The feed streams being served, in all and to each follower by node id
-/// (`None` for one whose identity was not proven).
+/// Of the [`MAX_SERVES`], how many may go to one address: node ids are free,
+/// so a few made up at one address would otherwise take them all.
+const MAX_SERVES_PER_ADDRESS: usize = 4;
+
+/// How many streams of one kind may be served at once.
+struct ServeLimits {
+    total: usize,
+    per_follower: usize,
+    per_address: usize,
+}
+
+const FILE_SERVES: ServeLimits =
+    ServeLimits { total: MAX_SERVES, per_follower: MAX_SERVES_PER_FOLLOWER, per_address: MAX_SERVES_PER_ADDRESS };
+
+/// Lists have slots of their own: a follower with two files on the way was
+/// told we were busy when it asked for the feed's new list, and asked again
+/// only some 20 minutes later. A list is 2 MiB at most.
+const LIST_SERVES: ServeLimits = ServeLimits { total: 6, per_follower: 2, per_address: 3 };
+
+/// Who asks for a feed stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller {
+    /// Their proven node id, `None` for one whose identity was not proven.
+    pub node: Option<[u8; 16]>,
+    /// Where they ask from, `None` when it is not known, as over the server
+    /// relay.
+    pub address: Option<IpAddr>,
+}
+
+impl From<Option<[u8; 16]>> for Caller {
+    fn from(node: Option<[u8; 16]>) -> Self {
+        Self { node, address: None }
+    }
+}
+
+/// The feed streams of one kind being served, in all, to each follower and to
+/// each address.
 #[derive(Default)]
 struct Serving {
     total: usize,
     by_follower: HashMap<Option<[u8; 16]>, usize>,
+    by_address: HashMap<IpAddr, usize>,
 }
 
-fn serving() -> &'static parking_lot::Mutex<Serving> {
-    static SERVING: std::sync::OnceLock<parking_lot::Mutex<Serving>> = std::sync::OnceLock::new();
-    SERVING.get_or_init(Default::default)
-}
+impl Serving {
+    fn take(&mut self, caller: Caller, limits: &ServeLimits) -> bool {
+        let theirs = self.by_follower.get(&caller.node).copied().unwrap_or(0);
+        let there = caller.address.and_then(|address| self.by_address.get(&address)).copied().unwrap_or(0);
+        if self.total >= limits.total || theirs >= limits.per_follower || there >= limits.per_address {
+            return false;
+        }
+        self.total += 1;
+        *self.by_follower.entry(caller.node).or_default() += 1;
+        if let Some(address) = caller.address {
+            *self.by_address.entry(address).or_default() += 1;
+        }
+        true
+    }
 
-/// One of the [`MAX_SERVES`] feed streams served at once, while held.
-pub struct ServeSlot {
-    follower: Option<[u8; 16]>,
-}
-
-impl Drop for ServeSlot {
-    fn drop(&mut self) {
-        let mut serving = serving().lock();
-        serving.total = serving.total.saturating_sub(1);
-        if let Some(held) = serving.by_follower.get_mut(&self.follower) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                serving.by_follower.remove(&self.follower);
-            }
+    fn give_back(&mut self, caller: Caller) {
+        self.total = self.total.saturating_sub(1);
+        release_one(&mut self.by_follower, &caller.node);
+        if let Some(address) = caller.address {
+            release_one(&mut self.by_address, &address);
         }
     }
 }
 
-/// A slot to serve `follower` a feed stream in, or `None` while
-/// [`MAX_SERVES`] run, or [`MAX_SERVES_PER_FOLLOWER`] for them.
-pub fn serve_slot(follower: Option<[u8; 16]>) -> Option<ServeSlot> {
-    let mut serving = serving().lock();
-    let theirs = serving.by_follower.get(&follower).copied().unwrap_or(0);
-    if serving.total >= MAX_SERVES || theirs >= MAX_SERVES_PER_FOLLOWER {
-        return None;
+/// Take one off `key`'s count, and the key once none is left.
+fn release_one<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: &K) {
+    if let Some(held) = counts.get_mut(key) {
+        *held = held.saturating_sub(1);
+        if *held == 0 {
+            counts.remove(key);
+        }
     }
-    serving.total += 1;
-    *serving.by_follower.entry(follower).or_default() += 1;
-    Some(ServeSlot { follower })
+}
+
+/// The streams being served: of lists, or of files.
+fn serving(list: bool) -> &'static parking_lot::Mutex<Serving> {
+    static FILES: std::sync::OnceLock<parking_lot::Mutex<Serving>> = std::sync::OnceLock::new();
+    static LISTS: std::sync::OnceLock<parking_lot::Mutex<Serving>> = std::sync::OnceLock::new();
+    let kind = if list { &LISTS } else { &FILES };
+    kind.get_or_init(Default::default)
+}
+
+/// One of the feed streams served at once, while held.
+pub struct ServeSlot {
+    caller: Caller,
+    list: bool,
+}
+
+impl Drop for ServeSlot {
+    fn drop(&mut self) {
+        serving(self.list).lock().give_back(self.caller);
+    }
+}
+
+/// A slot to serve `caller` a feed's list or one of its files in, or `None`
+/// while as many of that kind run as may, in all, for them, or for their
+/// address.
+pub fn serve_slot(caller: Caller, list: bool) -> Option<ServeSlot> {
+    let caller = Caller { address: caller.address.map(|address| address.to_canonical()), ..caller };
+    let limits = if list { &LIST_SERVES } else { &FILE_SERVES };
+    // Made only once taken: one dropped gives back what it never held.
+    let taken = serving(list).lock().take(caller, limits);
+    taken.then(|| ServeSlot { caller, list })
+}
+
+/// Streams a follower opens to one publisher at once: as many as one serves
+/// a follower. More would only be told it is busy, and past four connections
+/// from an address the publisher closes them unheard.
+const STREAMS_PER_PUBLISHER: usize = MAX_SERVES_PER_FOLLOWER;
+
+/// Where a publisher is dialled: its QUIC and its TCP address.
+pub type DialledAt = [Option<SocketAddr>; 2];
+
+/// What our downloads from one publisher share: whose turn it is to stream
+/// from it, and whether anyone is there.
+pub struct PublisherLine {
+    places: Arc<tokio::sync::Semaphore>,
+    /// Downloads waiting for a turn.
+    waiting: std::sync::atomic::AtomicUsize,
+    found: parking_lot::Mutex<Found>,
+}
+
+#[derive(Default)]
+struct Found {
+    /// Turns whose dial connected and has not failed since.
+    connected: usize,
+    /// Dials in a row that reached nobody at `at`.
+    missed: usize,
+    at: DialledAt,
+}
+
+/// The line for `publisher`, shared by every download holding it now.
+pub fn line_to(publisher: &[u8; 16]) -> Arc<PublisherLine> {
+    type Lines = HashMap<[u8; 16], Arc<PublisherLine>>;
+    static LINES: std::sync::OnceLock<parking_lot::Mutex<Lines>> = std::sync::OnceLock::new();
+    let mut lines = LINES.get_or_init(Default::default).lock();
+    lines.retain(|_, line| Arc::strong_count(line) > 1);
+    lines.entry(*publisher).or_insert_with(|| Arc::new(PublisherLine::new())).clone()
+}
+
+impl PublisherLine {
+    fn new() -> Self {
+        Self {
+            places: Arc::new(tokio::sync::Semaphore::new(STREAMS_PER_PUBLISHER)),
+            waiting: Default::default(),
+            found: Default::default(),
+        }
+    }
+
+    fn turn_in(self: &Arc<Self>, place: tokio::sync::OwnedSemaphorePermit) -> Turn {
+        Turn { line: self.clone(), connected: false, _place: place }
+    }
+
+    /// A turn to stream from the publisher, if one is free now.
+    pub fn try_turn(self: &Arc<Self>) -> Option<Turn> {
+        let place = self.places.clone().try_acquire_owned().ok()?;
+        Some(self.turn_in(place))
+    }
+
+    /// A turn to stream from the publisher, first come first served. Always
+    /// one in the end, as the line is never closed.
+    pub async fn turn(self: &Arc<Self>) -> Option<Turn> {
+        // Counted down however the wait ends, as when the download stops.
+        struct InLine<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for InLine<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.waiting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _in_line = InLine(&self.waiting);
+        let place = self.places.clone().acquire_owned().await.ok()?;
+        Some(self.turn_in(place))
+    }
+
+    /// Whether every turn has found nobody at `at`, `dials` times each, with
+    /// no stream connected: those still waiting need not each dial to learn
+    /// it.
+    pub fn deserted(&self, at: DialledAt, dials: u32) -> bool {
+        let found = self.found.lock();
+        found.connected == 0 && found.at == at && found.missed >= dials as usize * STREAMS_PER_PUBLISHER
+    }
+}
+
+/// One of the [`STREAMS_PER_PUBLISHER`] places in a publisher's line, while
+/// held.
+pub struct Turn {
+    line: Arc<PublisherLine>,
+    connected: bool,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Turn {
+    /// Whether another download waits for a turn.
+    pub fn wanted(&self) -> bool {
+        self.line.waiting.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// The publisher answered.
+    pub fn reached(&mut self) {
+        let mut found = self.line.found.lock();
+        found.missed = 0;
+        if !self.connected {
+            self.connected = true;
+            found.connected += 1;
+        }
+    }
+
+    /// A dial reached nobody at `at`.
+    pub fn missed(&mut self, at: DialledAt) {
+        let mut found = self.line.found.lock();
+        if self.connected {
+            self.connected = false;
+            found.connected -= 1;
+        }
+        if found.at != at {
+            (found.at, found.missed) = (at, 0);
+        }
+        found.missed += 1;
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.connected {
+            self.line.found.lock().connected -= 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1018,16 +1214,84 @@ mod tests {
 
     #[test]
     fn serve_slots_run_out_and_come_back() {
-        let followers: Vec<Option<[u8; 16]>> = (0..MAX_SERVES as u8).map(|n| Some([n; 16])).collect();
-        let held: Vec<_> = followers.iter().filter_map(|follower| serve_slot(*follower)).collect();
+        let slot = |follower: u8| serve_slot(Some([follower; 16]).into(), false);
+        let held: Vec<_> = (0..MAX_SERVES as u8).filter_map(slot).collect();
         assert_eq!(held.len(), MAX_SERVES);
-        assert!(serve_slot(Some([0xEE; 16])).is_none(), "every slot is taken");
+        assert!(slot(0xEE).is_none(), "every slot is taken");
         drop(held);
-        assert!(serve_slot(Some([0xEE; 16])).is_some());
+        assert!(slot(0xEE).is_some());
 
-        let theirs: Vec<_> = (0..MAX_SERVES).filter_map(|_| serve_slot(Some([0xAA; 16]))).collect();
+        let theirs: Vec<_> = (0..MAX_SERVES).filter_map(|_| slot(0xAA)).collect();
         assert_eq!(theirs.len(), MAX_SERVES_PER_FOLLOWER, "one follower holds only their share");
-        assert!(serve_slot(Some([0xBB; 16])).is_some(), "another is still served");
+        assert!(slot(0xBB).is_some(), "another is still served");
+
+        // Lists have slots of their own, bounded for one follower too.
+        let list = || serve_slot(Some([0xAA; 16]).into(), true);
+        let lists: Vec<_> = (0..MAX_SERVES).filter_map(|_| list()).collect();
+        assert_eq!(lists.len(), LIST_SERVES.per_follower, "a list is served beside their files");
+        drop(lists);
+        assert!(list().is_some());
+    }
+
+    #[test]
+    fn one_address_holds_only_its_share_whatever_ids_it_makes_up() {
+        let from = |node: u8, address: u8| Caller {
+            node: Some([node; 16]),
+            address: Some(IpAddr::from([203, 0, 113, address])),
+        };
+        for limits in [&FILE_SERVES, &LIST_SERVES] {
+            let mut serving = Serving::default();
+            let taken = (0..20).filter(|node| serving.take(from(*node, 1), limits)).count();
+            assert_eq!(taken, limits.per_address);
+            assert!(serving.take(from(30, 2), limits), "another address is still served");
+            assert!(serving.take(Some([31; 16]).into(), limits), "and one whose address is not known");
+            serving.give_back(from(0, 1));
+            assert!(serving.take(from(32, 1), limits), "given back");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_publisher_is_streamed_from_a_few_at_a_time() {
+        let line = line_to(&[0xD1; 16]);
+        let mut held: Vec<_> = (0..10).filter_map(|_| line_to(&[0xD1; 16]).try_turn()).collect();
+        assert_eq!(held.len(), STREAMS_PER_PUBLISHER);
+        assert!(line_to(&[0xD2; 16]).try_turn().is_some(), "another publisher has its own line");
+        assert!(!held[0].wanted());
+        {
+            let waiting = line.turn();
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert!(held[0].wanted());
+        }
+        assert!(!held[0].wanted(), "it stopped waiting");
+        let waiting = line.turn();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        held.pop();
+        assert!(waiting.await.is_some(), "the next in line has its turn");
+        assert!(!held[0].wanted());
+    }
+
+    #[test]
+    fn a_line_is_deserted_only_once_every_turn_found_nobody() {
+        let line = Arc::new(PublisherLine::new());
+        let at = [None, Some(SocketAddr::from(([203, 0, 113, 7], 4662)))];
+        let (mut a, mut b) = (line.try_turn().expect("a turn"), line.try_turn().expect("a turn"));
+        for _ in 0..3 {
+            assert!(!line.deserted(at, 3));
+            a.missed(at);
+            b.missed(at);
+        }
+        assert!(line.deserted(at, 3));
+        assert!(!line.deserted([at[1], None], 3), "nothing is known of another address");
+        a.reached();
+        assert!(!line.deserted(at, 3));
+        for _ in 0..6 {
+            b.missed(at);
+        }
+        assert!(!line.deserted(at, 3), "a stream is connected");
+        drop(a);
+        assert!(line.deserted(at, 3));
     }
 
     #[test]

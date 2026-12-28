@@ -29,7 +29,7 @@ use crate::network::{EmberPublishResult, NetworkCommand};
 use crate::sharing::feed_files::{self, FetchOutcome, HiddenShare};
 use crate::sharing::manager::TransferControl;
 use crate::storage::database::{
-    DeletedFeed, DueListing, FeedItem, FollowedFeed, FollowedItem, NewerHead, OwnFeed, OwnPublish, TakenHead,
+    DeletedFeed, DueListing, FeedItem, FollowedFeed, FollowedItem, LeftFile, NewerHead, OwnFeed, OwnPublish, TakenHead,
 };
 use crate::storage::part_folders::DownloadFolders;
 use crate::types::{Transfer, TransferDirection, TransferStatus};
@@ -293,14 +293,34 @@ pub struct OwnFeedInfo {
     pub reach: crate::network::feed_reach::Reach,
     /// A newer version on the network the user has yet to answer.
     pub newer: Option<NewerHead>,
+    /// Published, but its list is gone from this computer, so nobody can fetch
+    /// it from here until it is published again.
+    pub offline: bool,
+    /// It has been listed in Discover, so its link is known to others for good.
+    pub was_listed: bool,
+}
+
+/// Whether the lists served before a restart are being served again (see
+/// [`reshare_held`]). Before that none is, and it says nothing.
+static LISTS_RESHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `feed` is published with neither its list nor a pending one there to
+/// serve. Blocking: looks for the file.
+fn is_offline(feed: &OwnFeed) -> bool {
+    let lists = std::iter::once(&feed.list_ed2k).chain(feed.pending.as_ref().map(|pending| &pending.list_ed2k));
+    feed.sequence > 0
+        && LISTS_RESHARED.load(std::sync::atomic::Ordering::Acquire)
+        && !lists
+            .filter_map(|hash| hex_to16(hash).ok())
+            .any(|hash| feed_files::hidden_share(&hash).is_some_and(|share| share.path.is_file()))
 }
 
 async fn own_feed_info(state: &AppState, feed: OwnFeed) -> Result<OwnFeedInfo, String> {
     let salt = hex_salt(&feed.salt)?;
     let db = state.db.clone();
-    let key = feed.salt.clone();
-    let (items, downloads) = blocking(
-        move || Ok((db.feed_own_items(&key)?, db.feed_own_download_counts(&key)?)),
+    let own = feed.clone();
+    let (items, downloads, offline) = blocking(
+        move || Ok((db.feed_own_items(&own.salt)?, db.feed_own_download_counts(&own.salt)?, is_offline(&own))),
         "feeds_failed",
         "Could not read feeds",
     )
@@ -311,6 +331,8 @@ async fn own_feed_info(state: &AppState, feed: OwnFeed) -> Result<OwnFeedInfo, S
         link: link_for(&state.identity.ed25519_public_key, &salt),
         reach: crate::network::feed_reach::reach(&salt),
         newer: feed.newer_waiting(),
+        offline,
+        was_listed: feed.listing_sent_at > 0,
         feed,
         items,
         followers,
@@ -554,6 +576,36 @@ pub async fn create_feed(
     let feed = blocking(move || db.feed_own(&salt), "feeds_failed", "Could not read feeds")
         .await?
         .ok_or_else(|| coded("feeds_not_found", "That feed could not be found"))?;
+    own_feed_info(&state, feed).await
+}
+
+/// Make a feed of ours again under a new link, as a draft not listed: one ever
+/// listed in Discover can't be made private, as others have its link.
+#[ember_macros::command]
+pub async fn copy_feed(state: crate::host::State<'_, AppState>, salt: String) -> Result<OwnFeedInfo, String> {
+    let salt = hex::encode(hex_salt(&salt)?);
+    let copy = hex::encode(generate_feed_salt());
+    let _editing = edit_lock().lock().await;
+    let (db, key, now) = (state.db.clone(), copy.clone(), chrono::Utc::now().timestamp());
+    let made = blocking(
+        move || {
+            let Some(feed) = db.feed_own(&salt)? else {
+                return Ok(None);
+            };
+            let items = db.feed_own_items(&salt)?;
+            if !db.feed_own_create(&key, &feed.title, &feed.description, false, now, FEEDS_PER_IDENTITY)? {
+                return Ok(Some(None));
+            }
+            db.feed_own_set_items(&key, &items)?;
+            Ok(Some(db.feed_own(&key)?))
+        },
+        "feeds_failed",
+        "Could not create the feed",
+    )
+    .await?
+    .ok_or_else(|| coded("feeds_not_found", "That feed could not be found"))?;
+    let feed = made.ok_or_else(|| coded("feeds_too_many", "You already have as many feeds as one identity may"))?;
+    note_head_checked(&copy);
     own_feed_info(&state, feed).await
 }
 
@@ -1428,13 +1480,13 @@ pub async fn publish_feed(
                     ember_file_hash: hex::encode(head.list_blake3),
                 },
             );
-            Ok(Some((head, path)))
+            Ok(Some((head, path, bytes)))
         },
         "feeds_publish_failed",
         "Could not publish the feed",
     )
     .await?;
-    let Some((head, path)) = built else {
+    let Some((head, path, bytes)) = built else {
         return Err(coded(
             "feeds_list_too_large",
             "This feed's list is too large to publish. Remove some files, or shorten their notes.",
@@ -1471,6 +1523,12 @@ pub async fn publish_feed(
     // Pending before it is sent: closed or crashed in between, this device
     // would otherwise take its own head for another's when it next found it.
     set_pending(&state, &salt, Some(published.clone())).await;
+    // Kept for a backup, or a file lost: without its list a head sends
+    // followers after nothing.
+    let (db, key, sequence) = (state.db.clone(), salt.clone(), published.sequence);
+    if !matches!(tokio::task::spawn_blocking(move || db.feed_own_keep_list(&key, sequence, &bytes)).await, Ok(Ok(()))) {
+        tracing::warn!("feed {salt}: could not keep a copy of its list");
+    }
     match send_head(&state, &salt_bytes, record).await {
         Placed::Stored => {
             let _ = state.network_tx.try_send(NetworkCommand::PushFeedHead { blob });
@@ -1478,6 +1536,12 @@ pub async fn publish_feed(
         }
         Placed::Nowhere => {
             set_pending(&state, &salt, feed.pending.clone()).await;
+            // The one before is pending again, its copy gone with its turn.
+            if let Some(head) = feed.pending.as_ref().and_then(head_of) {
+                let (db, key) = (state.db.clone(), salt.clone());
+                let path = own_list_path(&dir, &salt, i64::try_from(head.sequence).unwrap_or(i64::MAX));
+                let _ = tokio::task::spawn_blocking(move || keep_list_copy(&db, &path, &key, &head)).await;
+            }
             withdraw_lists(&state, withdraw_new()).await;
             return Err(publish_unreachable());
         }
@@ -2019,6 +2083,7 @@ pub async fn follow_feed(app: crate::host::AppHandle, state: crate::host::State<
     let (added, feed) = blocking(
         move || {
             let added = db.feed_follow(&key_pub, &key_salt, now)?;
+            crate::sharing::feed_downloads::set_followed(db.feed_folders()?);
             Ok((added, db.feed_followed(&key_pub, &key_salt)?))
         },
         "feeds_failed",
@@ -2186,12 +2251,13 @@ pub async fn get_feed_items(
     let db = state.db.clone();
     let now = chrono::Utc::now().timestamp();
     let (key_pub, key_salt) = (publisher.clone(), salt.clone());
-    let (feed, items, spent, copies) = blocking(
+    let (feed, items, spent, today, copies) = blocking(
         move || {
             Ok((
                 db.feed_followed(&key_pub, &key_salt)?,
                 db.feed_followed_items(&key_pub, &key_salt)?,
                 db.feed_auto_bytes(&key_pub, &key_salt, now)?,
+                db.feed_auto_files(&key_pub, &key_salt, now)?,
                 db.feed_downloaded_elsewhere(&key_pub, &key_salt)?,
             ))
         },
@@ -2249,6 +2315,8 @@ pub async fn get_feed_items(
     .unwrap_or_default();
     mark("files on disk", &mut at);
     let mut spent = spent;
+    let (waiting, waiting_all) = feed_downloads_waiting(&state, &feed.folder).await;
+    let mut counts = AutoCounts { today, waiting, waiting_all };
     // As the auto-download pass measures it, so a file it leaves for want of
     // space says so rather than nothing.
     let mut room = if feed.auto_download { auto_download_room(&state).await } else { u64::MAX };
@@ -2271,14 +2339,13 @@ pub async fn get_feed_items(
         .into_iter()
         .map(|item| {
             let hash = item.item.ed2k.to_ascii_lowercase();
-            let name = crate::security::sanitize_filename(&item.item.name);
-            let tagged = crate::sharing::name_tag::completed_download_name(&name);
             let size = u64::try_from(item.item.size).unwrap_or(u64::MAX);
-            let key = file_name_key(&name);
-            let file_here = [&name, &tagged]
-                .into_iter()
+            let key = file_name_key(&crate::security::sanitize_filename(&item.item.name));
+            let file_here = item_file_names(&item.item.name, &item.saved_as)
+                .iter()
                 .any(|name| on_disk.get(&file_name_key(name)).is_some_and(|sizes| sizes.contains(&size)))
-                || (crate::security::end_cut_form(&key, false).is_some()
+                || (item.saved_as.is_empty()
+                    && crate::security::end_cut_form(&key, false).is_some()
                     && on_disk
                         .iter()
                         .any(|(found, sizes)| sizes.contains(&size) && listed.is_old_name(&key, size, found, false)));
@@ -2330,7 +2397,9 @@ pub async fn get_feed_items(
             let held = if status == ItemStatus::None && auto_takes(&feed, &item) {
                 match auto_choice(&feed, &item.item, spent, room, false) {
                     AutoChoice::Start if is_spam => Some("spam"),
+                    AutoChoice::Start if counts.full().is_some() => counts.full(),
                     AutoChoice::Start => {
+                        counts.add();
                         spent = spent.saturating_add(item.item.size);
                         room = room.saturating_sub(size);
                         None
@@ -2380,13 +2449,14 @@ fn copies_elsewhere(
             continue;
         }
         let name = crate::security::sanitize_filename(&copy.name);
-        let tagged = crate::sharing::name_tag::completed_download_name(&name);
+        let names = item_file_names(&copy.name, &copy.saved_as);
         let held = std::iter::once(&folders.current).chain(&folders.previous).any(|root| {
             let dir = crate::sharing::feed_downloads::folder_dir(root, &copy.folder);
-            [&name, &tagged]
-                .into_iter()
+            names
+                .iter()
                 .any(|name| std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() == size))
-                || listed
+                || copy.saved_as.is_empty()
+                    && listed
                     .get(&copy.folder)
                     .is_some_and(|listed| end_cut_file(&dir, &name, size, listed, false).is_some())
         });
@@ -2395,6 +2465,19 @@ fn copies_elsewhere(
         }
     }
     found
+}
+
+/// The names an item's finished file may have in its feed's folder: the one it
+/// was saved under, where that was kept, and otherwise its own, plain and
+/// tagged. Never both: with the saved one known, a file of the item's own name
+/// is some other file, the user's perhaps, and an unfollow may delete these.
+fn item_file_names(name: &str, saved_as: &str) -> Vec<String> {
+    if !saved_as.is_empty() {
+        return vec![crate::security::sanitize_filename(saved_as)];
+    }
+    let name = crate::security::sanitize_filename(name);
+    let tagged = crate::sharing::name_tag::completed_download_name(&name);
+    vec![name, tagged]
 }
 
 /// A file name as the download folder's file system compares it: Windows'
@@ -2599,8 +2682,9 @@ pub struct FollowedItemInfo {
     /// Of a download on its way, 0 to 100.
     pub progress: f64,
     /// Why auto-download has not started it: `risky`, `type` (not one of the
-    /// types it takes), `too_large`, `day_limit`, `disk` (too little free
-    /// space, or none could be read) or `spam`.
+    /// types it takes), `too_large`, `day_limit`, `queue` (as many unfinished
+    /// as it may have), `disk` (too little free space, or none could be read) or
+    /// `spam`.
     pub held: Option<&'static str>,
     /// Its download, while it is in the transfer list.
     pub transfer: Option<ItemTransfer>,
@@ -2816,7 +2900,17 @@ pub async fn cancel_feed_download(
     Ok(())
 }
 
-/// Start downloads of some of a feed's items, by hand.
+/// What starting some of a feed's downloads came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DownloadsStarted {
+    pub started: usize,
+    pub failed: usize,
+    /// Why the first that failed did, as a command's error.
+    pub error: Option<String>,
+}
+
+/// Start downloads of some of a feed's items, by hand. An error only when none
+/// could be.
 #[ember_macros::command]
 pub async fn download_feed_items(
     app: crate::host::AppHandle,
@@ -2824,7 +2918,7 @@ pub async fn download_feed_items(
     publisher: String,
     salt: String,
     ed2ks: Vec<String>,
-) -> Result<usize, String> {
+) -> Result<DownloadsStarted, String> {
     let (publisher, salt) = (hex::encode(hex_publisher(&publisher)?), hex::encode(hex_salt(&salt)?));
     let db = state.db.clone();
     let (key_pub, key_salt) = (publisher.clone(), salt.clone());
@@ -2836,21 +2930,21 @@ pub async fn download_feed_items(
     .await?;
     let feed = feed.ok_or_else(|| coded("feeds_not_found", "That feed could not be found"))?;
     let wanted: std::collections::HashSet<String> = ed2ks.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
-    let mut started = 0;
-    let mut first_error = None;
+    let mut result = DownloadsStarted::default();
     for item in items.into_iter().filter(|i| wanted.contains(&i.item.ed2k)) {
         match start_item_download(&app, &feed, &item.item).await {
-            Ok(()) => started += 1,
+            Ok(()) => result.started += 1,
             Err(error) => {
-                first_error.get_or_insert(error);
+                result.failed += 1;
+                result.error.get_or_insert(error);
             }
         }
     }
     let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": publisher, "salt": salt }));
     // Nothing started: say why, rather than "0 started".
-    match first_error {
-        Some(error) if started == 0 => Err(error),
-        _ => Ok(started),
+    match result {
+        DownloadsStarted { started: 0, error: Some(error), .. } => Err(error),
+        result => Ok(result),
     }
 }
 
@@ -2866,7 +2960,9 @@ async fn start_item_download(app: &crate::host::AppHandle, feed: &FollowedFeed, 
     let folder = blocking(
         move || {
             let on_disk = crate::sharing::feed_downloads::folders_on_disk();
-            db.feed_followed_folder(&publisher, &salt, &title, &on_disk)
+            let folder = db.feed_followed_folder(&publisher, &salt, &title, &on_disk)?;
+            crate::sharing::feed_downloads::set_followed(db.feed_folders()?);
+            Ok(folder)
         },
         "feeds_failed",
         "Could not read feeds",
@@ -3200,7 +3296,8 @@ async fn feed_item_file(state: &AppState, publisher: &str, salt: &str, ed2k: &st
     let not_found = || coded("feeds_not_found", "That feed could not be found");
     let feed = feed.ok_or_else(not_found)?;
     let listed = ListedNames::of(items.iter().map(|i| (i.item.name.as_str(), i.item.size)));
-    let item = items.into_iter().find(|i| i.item.ed2k.eq_ignore_ascii_case(&ed2k)).ok_or_else(not_found)?.item;
+    let FollowedItem { item, saved_as, .. } =
+        items.into_iter().find(|i| i.item.ed2k.eq_ignore_ascii_case(&ed2k)).ok_or_else(not_found)?;
     let finished: Vec<Transfer> = {
         let manager = state.transfer_manager.read().await;
         manager
@@ -3245,12 +3342,12 @@ async fn feed_item_file(state: &AppState, publisher: &str, salt: &str, ed2k: &st
         }
         if !feed.folder.is_empty() {
             let name = crate::security::sanitize_filename(&item.name);
-            let tagged = crate::sharing::name_tag::completed_download_name(&name);
+            let names = item_file_names(&item.name, &saved_as);
             let size = u64::try_from(item.size).unwrap_or(u64::MAX);
             for root in std::iter::once(&folders.current).chain(&folders.previous) {
                 let dir = crate::sharing::feed_downloads::folder_dir(root, &feed.folder);
-                let old = end_cut_file(&dir, &name, size, &listed, false);
-                for path in [dir.join(&name), dir.join(&tagged)].into_iter().chain(old) {
+                let old = saved_as.is_empty().then(|| end_cut_file(&dir, &name, size, &listed, false)).flatten();
+                for path in names.iter().map(|name| dir.join(name)).chain(old) {
                     if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size) {
                         continue;
                     }
@@ -3346,13 +3443,15 @@ fn feed_files_to_delete(
 /// Bin unless the user chose to delete for good, and out of the Library when
 /// it is there. Each feed folder left empty goes too. How many were deleted
 /// and how many were kept, as when the user declined deleting one for good,
-/// which stops the rest.
+/// which stops the rest. `saved` are the files known by the name each was saved
+/// under, with its size; `items`, those that are not.
 async fn delete_feed_folder_files(
     app: &crate::host::AppHandle,
     state: &AppState,
     folder: String,
     items: Vec<FeedItem>,
     listed: ListedNames,
+    saved: Vec<(String, i64)>,
 ) -> (usize, usize) {
     let (folders, permanently) = {
         let config = state.config.read().await;
@@ -3371,6 +3470,15 @@ async fn delete_feed_folder_files(
     };
     let (scan_folders, scan_folder) = (folders.clone(), folder.clone());
     let files = match tokio::task::spawn_blocking(move || {
+        let mut recorded = recorded;
+        for root in std::iter::once(&scan_folders.current).chain(&scan_folders.previous) {
+            let dir = crate::sharing::feed_downloads::folder_dir(root, &scan_folder);
+            recorded.extend(saved.iter().filter(|_| !scan_folder.is_empty()).filter_map(|(name, size)| {
+                let path = dir.join(crate::security::sanitize_filename(name));
+                let there = std::fs::symlink_metadata(&path).is_ok_and(|meta| i64::try_from(meta.len()) == Ok(*size));
+                (!name.is_empty() && there).then_some(path)
+            }));
+        }
         feed_files_to_delete(&scan_folders, &scan_folder, &items, &listed, &recorded)
     })
     .await
@@ -3431,6 +3539,60 @@ pub struct UnfollowResult {
     pub kept: usize,
 }
 
+/// The files Ember downloaded for the feed that are in its folder, for it to
+/// know them again if it is followed again: those of `rows`, and of `earlier`,
+/// remembered from when it was followed before and not listed since. And whether
+/// every download folder could be looked in: with one on a drive unplugged, a
+/// file not found is taken to be there. Blocking.
+fn files_left(folders: &DownloadFolders, folder: &str, rows: &[FollowedItem], earlier: &[LeftFile]) -> (Vec<LeftFile>, bool) {
+    if folder.is_empty() {
+        return (Vec::new(), true);
+    }
+    let roots = || std::iter::once(&folders.current).chain(&folders.previous);
+    let all_seen = roots().all(|root| crate::storage::part_folders::folder_reachable(root));
+    // By the names on disk, which another file system may tell apart by case.
+    let mut there: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for root in roots() {
+        let entries = std::fs::read_dir(crate::sharing::feed_downloads::folder_dir(root, folder));
+        for entry in entries.into_iter().flatten().flatten() {
+            let (Ok(meta), Ok(name)) = (entry.metadata(), entry.file_name().into_string()) else { continue };
+            if meta.is_file() {
+                let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+                there.entry(file_name_key(&name)).or_default().push((name, size));
+            }
+        }
+    }
+    let find = |name: &str, size: i64| {
+        let found = there.get(&file_name_key(name))?.iter().find(|(_, len)| *len == size);
+        found.map(|(name, _)| name.clone())
+    };
+    let listed = ListedNames::of(rows.iter().map(|row| (row.item.name.as_str(), row.item.size)));
+    // Saved when long names were cut at their end.
+    let find_cut = |row: &FollowedItem| {
+        let size = u64::try_from(row.item.size).ok().filter(|_| row.saved_as.is_empty())?;
+        let key = file_name_key(&crate::security::sanitize_filename(&row.item.name));
+        there
+            .iter()
+            .filter(|(found, _)| listed.is_old_name(&key, size, found, true))
+            .find_map(|(found, _)| find(found, row.item.size))
+    };
+    let of_rows = rows.iter().filter(|row| row.downloaded && !row.cancelled).filter_map(|row| {
+        let size = row.item.size;
+        let found = item_file_names(&row.item.name, &row.saved_as)
+            .iter()
+            .find_map(|name| find(name, size))
+            .or_else(|| find_cut(row));
+        let saved_as = found.or_else(|| (!all_seen).then(|| row.saved_as.clone()))?;
+        Some(LeftFile { ed2k: row.item.ed2k.clone(), saved_as, size })
+    });
+    let unlisted = earlier.iter().filter(|file| !rows.iter().any(|row| row.item.ed2k == file.ed2k));
+    let of_earlier = unlisted.filter_map(|file| {
+        let saved_as = find(&file.saved_as, file.size).or_else(|| (!all_seen).then(|| file.saved_as.clone()))?;
+        Some(LeftFile { saved_as, ..file.clone() })
+    });
+    (of_rows.chain(of_earlier).collect(), all_seen)
+}
+
 /// Stop following a feed: its list stops being served and is deleted, and
 /// its items are forgotten. Downloaded files stay unless `delete_files`,
 /// when those in the feed's own folder go too.
@@ -3463,7 +3625,8 @@ pub async fn unfollow_feed(
     let db = state.db.clone();
     let (key_pub, key_salt) = (publisher.clone(), salt.clone());
     let delete_files = delete_files.unwrap_or(false);
-    let (released, folder, shared, sharing, items, listed) = blocking(
+    let folders = state.config.read().await.settings.download_folders();
+    let (released, folder, shared, sharing, items, listed, saved, all_seen) = blocking(
         move || {
             let mut released = None;
             let mut folder = String::new();
@@ -3478,17 +3641,33 @@ pub async fn unfollow_feed(
             // Read before they are forgotten: what the files Ember downloaded
             // for the feed are named. One never started here is left alone,
             // whatever file of its name and size is in the folder.
-            let (items, listed): (Vec<FeedItem>, ListedNames) = if delete_files {
-                let rows = db.feed_followed_items(&key_pub, &key_salt)?;
-                let listed = ListedNames::of(rows.iter().map(|row| (row.item.name.as_str(), row.item.size)));
-                (rows.into_iter().filter(|row| row.downloaded).map(|row| row.item).collect(), listed)
-            } else {
-                Default::default()
-            };
+            let rows = db.feed_followed_items(&key_pub, &key_salt)?;
+            let earlier = db.feed_left_files(&key_pub, &key_salt)?;
+            let (left, all_seen) = files_left(&folders, &folder, &rows, &earlier);
+            // With the files to go too, until they have.
+            db.feed_remember_left(&key_pub, &key_salt, &left, !all_seen)?;
+            let (mut items, mut listed, mut saved) = (Vec::new(), ListedNames::default(), Vec::new());
+            if delete_files {
+                listed = ListedNames::of(rows.iter().map(|row| (row.item.name.as_str(), row.item.size)));
+                saved.extend(
+                    earlier
+                        .into_iter()
+                        .filter(|file| !rows.iter().any(|row| row.item.ed2k == file.ed2k))
+                        .map(|file| (file.saved_as, file.size)),
+                );
+                for row in rows.into_iter().filter(|row| row.downloaded) {
+                    if row.saved_as.is_empty() {
+                        items.push(row.item);
+                    } else {
+                        saved.push((row.saved_as, row.item.size));
+                    }
+                }
+            }
             remove_followed_files(&dir, &key_pub, &key_salt, None);
             db.feed_unfollow(&key_pub, &key_salt)?;
             feed_files::set_followed_announced(&followed_owner(&key_pub, &key_salt), false);
-            Ok((released, folder, shared, db.feed_sharing_folders()?, items, listed))
+            crate::sharing::feed_downloads::set_followed(db.feed_folders()?);
+            Ok((released, folder, shared, db.feed_sharing_folders()?, items, listed, saved, all_seen))
         },
         "feeds_failed",
         "Could not unfollow the feed",
@@ -3520,8 +3699,21 @@ pub async fn unfollow_feed(
     }
     let mut result = UnfollowResult::default();
     if delete_files && !folder.is_empty() {
-        let (deleted, kept) = delete_feed_folder_files(&app, &state, folder, items, listed).await;
+        let (deleted, kept) = delete_feed_folder_files(&app, &state, folder, items, listed, saved).await;
         tracing::info!("Unfollow: deleted {deleted} of the feed's files, kept {kept}");
+        // Nothing of it is left to remember, unless a drive not there has some.
+        if kept == 0 && all_seen {
+            let (db, key_pub, key_salt) = (state.db.clone(), publisher.clone(), salt.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                // Followed again already: what it was given back stands.
+                if db.feed_followed(&key_pub, &key_salt)?.is_none() {
+                    db.feed_remember_left(&key_pub, &key_salt, &[], false)?;
+                    crate::sharing::feed_downloads::set_followed(db.feed_folders()?);
+                }
+                anyhow::Ok(())
+            })
+            .await;
+        }
         result = UnfollowResult { deleted, kept };
     }
     let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": publisher, "salt": salt }));
@@ -4921,6 +5113,60 @@ fn auto_choice(feed: &FollowedFeed, item: &FeedItem, spent: i64, room: u64, have
     }
 }
 
+/// Files auto-download may have unfinished for one feed, and for all of them;
+/// and the most it starts for one in 24 hours. The size caps alone let a feed of
+/// tiny files queue as many as Ember takes, and the user's own were refused.
+const AUTO_WAITING_PER_FEED: usize = 100;
+const AUTO_WAITING_ALL: usize = 500;
+/// Those a feed may have whatever the others do: files nobody serves stay
+/// unfinished, and a few feeds of them would stop every other for good.
+const AUTO_WAITING_SURE: usize = 10;
+const AUTO_FILES_PER_DAY: i64 = 1_000;
+
+/// What auto-download has under way, against those limits.
+#[derive(Debug, Clone, Copy, Default)]
+struct AutoCounts {
+    today: i64,
+    waiting: usize,
+    waiting_all: usize,
+}
+
+impl AutoCounts {
+    /// Why a file more is not started now, if one of the limits is reached.
+    fn full(&self) -> Option<&'static str> {
+        if self.today >= AUTO_FILES_PER_DAY {
+            Some("day_limit")
+        } else if self.waiting >= AUTO_WAITING_PER_FEED
+            || (self.waiting_all >= AUTO_WAITING_ALL && self.waiting >= AUTO_WAITING_SURE)
+        {
+            Some("queue")
+        } else {
+            None
+        }
+    }
+
+    fn add(&mut self) {
+        self.today += 1;
+        self.waiting += 1;
+        self.waiting_all += 1;
+    }
+}
+
+/// The feed downloads not finished, failed or paused: those finishing in
+/// `folder`, and all of them.
+async fn feed_downloads_waiting(state: &AppState, folder: &str) -> (usize, usize) {
+    let manager = state.transfer_manager.read().await;
+    let mut counts = (0, 0);
+    let running = |t: &&Transfer| !matches!(t.status, TransferStatus::Paused | TransferStatus::Stopped);
+    for transfer in manager.active.values().chain(manager.queue.iter()).filter(running) {
+        if let Some(other) = crate::sharing::feed_downloads::folder_of(&transfer.id) {
+            counts.1 += 1;
+            counts.0 += usize::from(!folder.is_empty() && other == folder);
+        }
+    }
+    counts
+}
+
 /// Held for a whole auto-download pass, so two lists arriving together do
 /// not both count the same free space and the same cap.
 fn auto_download_lock() -> &'static tokio::sync::Mutex<()> {
@@ -4985,6 +5231,7 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
     let read = tokio::task::spawn_blocking(move || {
         let feed = db.feed_followed(&key_pub, &key_salt).ok().flatten()?;
         let spent = db.feed_auto_bytes(&key_pub, &key_salt, now).unwrap_or(0);
+        let today = db.feed_auto_files(&key_pub, &key_salt, now).unwrap_or(0);
         let downloaded: std::collections::HashSet<String> = db
             .feed_followed_items(&key_pub, &key_salt)
             .unwrap_or_default()
@@ -4993,12 +5240,12 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
             .map(|item| item.item.ed2k)
             .collect();
         let copies = db.feed_downloaded_elsewhere(&key_pub, &key_salt).unwrap_or_default();
-        Some((feed, spent, downloaded, copies))
+        Some((feed, spent, today, downloaded, copies))
     })
     .await
     .ok()
     .flatten();
-    let Some((feed, mut spent, downloaded, copies)) = read.filter(|(feed, ..)| feed.auto_download && !feed.deleted) else {
+    let Some((feed, mut spent, today, downloaded, copies)) = read.filter(|(feed, ..)| feed.auto_download && !feed.deleted) else {
         return 0;
     };
     // A file another followed feed already has, in its folder: held, not
@@ -5010,9 +5257,15 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
     // Measured once: what this pass starts is not on disk yet, so it is
     // counted off as it goes.
     let mut room = auto_download_room(state).await;
+    let (waiting, waiting_all) = feed_downloads_waiting(state, &feed.folder).await;
+    let mut counts = AutoCounts { today, waiting, waiting_all };
     let spam = spam_items(state, added).await;
     let mut started = 0;
     for item in added {
+        // The rest wait for a later pass.
+        if counts.full().is_some() {
+            break;
+        }
         // Shown on the page as held for it, and started only by hand.
         if spam.contains(&item.ed2k.to_ascii_lowercase()) {
             continue;
@@ -5032,6 +5285,7 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
         let size = item.size.max(0) as u64;
         if start_item_download(app, &feed, item).await.is_ok() {
             started += 1;
+            counts.add();
             room -= size;
             spent = spent.saturating_add(item.size);
             let db = state.db.clone();
@@ -5150,10 +5404,30 @@ fn list_is_sealed(path: &Path) -> bool {
         && magic == *crate::network::ember::feed::SEALED_LIST_MAGIC
 }
 
+/// Write the list `head` names, gone from `path`, from the copy the database
+/// keeps. A backup has that copy and not the file.
+fn restore_kept_list(db: &crate::storage::database::Database, path: &Path, salt: &str, head: &FeedHead) -> bool {
+    let kept = db.feed_own_kept_list(salt, i64::try_from(head.sequence).unwrap_or(i64::MAX)).ok().flatten();
+    kept.is_some_and(|bytes| list_matches(&bytes, head) && write_list(path, &bytes).is_ok())
+}
+
+/// Keep a copy of a list published before copies were kept.
+fn keep_list_copy(db: &crate::storage::database::Database, path: &Path, salt: &str, head: &FeedHead) {
+    let sequence = i64::try_from(head.sequence).unwrap_or(i64::MAX);
+    if !matches!(db.feed_own_kept_list(salt, sequence), Ok(None)) {
+        return;
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        if list_matches(&bytes, head) {
+            let _ = db.feed_own_keep_list(salt, sequence, &bytes);
+        }
+    }
+}
+
 /// Serve again what was served before a restart: each published feed's
-/// list and pending one, and each followed feed's held one. A published
-/// list gone from disk is written again from its items when they still
-/// make it; otherwise the feed is marked changed, to be published again,
+/// list and pending one, and each followed feed's held one. A list of ours
+/// gone from disk is written again from the copy the database keeps, or a
+/// published one from its items when they still make it; otherwise the feed is marked changed, to be published again,
 /// and its head is not republished meanwhile (see [`republish`]). A pending
 /// list gone from disk is forgotten.
 ///
@@ -5170,6 +5444,8 @@ async fn reshare_held(app: &crate::host::AppHandle, state: &AppState) {
         let _followed = followed_lock().lock().await;
         tokio::task::spawn_blocking(move || reshare_lists(&db, &dir, &publisher, &author)).await.unwrap_or_default()
     };
+    LISTS_RESHARED.store(true, std::sync::atomic::Ordering::Release);
+    let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({}));
     for salt in resealed {
         tracing::info!("feed {salt}: publishing it again with its list sealed");
         // Nobody is there to ask, so it takes nothing out and replaces nothing.
@@ -5193,7 +5469,9 @@ fn reshare_lists(db: &crate::storage::database::Database, dir: &Path, publisher:
             Some(head) if !list_file_whole(&path, head.list_size as i64) => {
                 let _ = std::fs::remove_file(&path);
                 let items = db.feed_own_items(&feed.salt).unwrap_or_default();
-                if rebuild_own_list(&path, publisher, &salt, &head, author, &items) {
+                if restore_kept_list(db, &path, &feed.salt, &head) {
+                    tracing::info!("feed {}: wrote its missing list again from the copy kept", feed.salt);
+                } else if rebuild_own_list(&path, publisher, &salt, &head, author, &items) {
                     tracing::info!("feed {}: wrote its missing list again", feed.salt);
                 } else {
                     tracing::warn!("feed {}: its list is missing and its items no longer make it", feed.salt);
@@ -5207,12 +5485,20 @@ fn reshare_lists(db: &crate::storage::database::Database, dir: &Path, publisher:
                 lists.retain(|list| list.sequence != feed.sequence);
                 resealed.push(feed.salt.clone());
             }
-            Some(_) => {}
+            Some(head) => keep_list_copy(db, &path, &feed.salt, &head),
             None => lists.retain(|list| list.sequence != feed.sequence),
         }
         if let Some(pending) = &feed.pending {
             let path = own_list_path(dir, &feed.salt, pending.sequence);
+            if !list_file_whole(&path, pending.list_size) {
+                if let Some(head) = head_of(pending) {
+                    restore_kept_list(db, &path, &feed.salt, &head);
+                }
+            }
             if list_file_whole(&path, pending.list_size) && list_is_sealed(&path) {
+                if let Some(head) = head_of(pending) {
+                    keep_list_copy(db, &path, &feed.salt, &head);
+                }
                 kept.insert(path);
             } else {
                 let _ = db.feed_own_set_pending(&feed.salt, None);
@@ -6144,6 +6430,68 @@ mod tests {
         );
     }
 
+    /// Auto-download stops at so many files under way, or a day, however
+    /// small they are.
+    #[test]
+    fn auto_download_starts_only_so_many_files() {
+        assert_eq!(AutoCounts::default().full(), None);
+        let mut counts = AutoCounts { waiting: AUTO_WAITING_PER_FEED - 1, ..Default::default() };
+        assert_eq!(counts.full(), None);
+        counts.add();
+        assert_eq!(counts.full(), Some("queue"));
+        let others = AutoCounts { waiting_all: AUTO_WAITING_ALL, ..Default::default() };
+        assert_eq!(others.full(), None, "a feed has a few whatever the others do");
+        assert_eq!(AutoCounts { waiting: AUTO_WAITING_SURE, ..others }.full(), Some("queue"));
+        assert_eq!(AutoCounts { today: AUTO_FILES_PER_DAY, ..counts }.full(), Some("day_limit"));
+    }
+
+    /// Files kept when a feed is unfollowed are those there, by the name each
+    /// was saved under: the second of two of one name, or one renamed since.
+    #[test]
+    fn files_left_by_an_unfollow_are_known_by_the_name_they_have() {
+        let base = std::env::temp_dir().join(format!("ember-feed-left-{}-{}", std::process::id(), rand::random::<u64>()));
+        let dir = crate::sharing::feed_downloads::folder_dir(&base, "Mixes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["song.flac", "song (1).flac"] {
+            std::fs::write(dir.join(name), b"abc").unwrap();
+        }
+        let row = |ed2k: &str, name: &str, saved_as: &str, downloaded: bool| FollowedItem {
+            item: FeedItem { ed2k: ed2k.into(), size: 3, ..item(name, 0) },
+            first_seen: 0,
+            is_new: false,
+            removed: false,
+            downloaded,
+            cancelled: false,
+            saved_as: saved_as.into(),
+        };
+        let rows = [
+            row("aa", "song.flac", "", true),
+            row("bb", "renamed.flac", "song (1).flac", true),
+            row("cc", "gone.flac", "gone.flac", true),
+            row("dd", "song.flac", "", false),
+            // Saved under another name, since deleted: the file of its own name is not its.
+            row("ee", "song.flac", "song (2).flac", true),
+        ];
+        let file = |ed2k: &str, saved_as: &str, size: i64| LeftFile { ed2k: ed2k.into(), saved_as: saved_as.into(), size };
+        let earlier = [file("bb", "no longer", 3), file("ff", "Song (1).flac", 3), file("gg", "song.flac", 4)];
+        let folders = DownloadFolders { current: base.clone(), previous: Vec::new() };
+        let mut expected = vec![file("aa", "song.flac", 3), file("bb", "song (1).flac", 3)];
+        if cfg!(any(windows, target_os = "macos")) {
+            expected.push(file("ff", "song (1).flac", 3));
+        }
+        assert_eq!(files_left(&folders, "Mixes", &rows, &earlier), (expected, true));
+        assert_eq!(files_left(&folders, "", &rows, &earlier), (Vec::new(), true), "no folder yet");
+
+        // With a download folder not there, what is not found may be on it.
+        let away = DownloadFolders { current: base.clone(), previous: vec![base.join("unplugged").join("downloads")] };
+        crate::storage::part_folders::simulate_unplugged(&base.join("unplugged"), true);
+        let (left, all_seen) = files_left(&away, "Mixes", &rows, &earlier);
+        crate::storage::part_folders::simulate_unplugged(&base.join("unplugged"), false);
+        assert!(!all_seen);
+        assert_eq!(left.iter().map(|f| f.ed2k.as_str()).collect::<Vec<_>>(), ["aa", "bb", "cc", "ee", "ff", "gg"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_deleted_feed_auto_downloads_nothing() {
         let mut feed = followed(0, 0);
@@ -6155,6 +6503,7 @@ mod tests {
             removed: false,
             downloaded: false,
             cancelled: false,
+            saved_as: String::new(),
         };
         assert!(auto_takes(&feed, &listed));
         feed.deleted = true;
@@ -6477,6 +6826,7 @@ mod tests {
             removed: false,
             downloaded: false,
             cancelled: false,
+            saved_as: String::new(),
         };
         assert!(auto_takes(&feed, &listed(100)));
         assert!(!auto_takes(&feed, &listed(99)), "there before");
@@ -6664,6 +7014,7 @@ mod tests {
             title: "Mixes".into(),
             name: name.clone(),
             size,
+            saved_as: String::new(),
         };
         let held = copies_elsewhere(&folders, vec![copy("aa", 3), copy("bb", 4)], |_| true);
         assert!(held.contains_key("aa") && !held.contains_key("bb"));
@@ -6698,6 +7049,7 @@ mod tests {
                 title: "Mixes".into(),
                 name: name.into(),
                 size: 3,
+                saved_as: String::new(),
             };
             let held = copies_elsewhere(&folders, vec![copy("aa", &one), copy("bb", &two)], |ed2k| ed2k == "aa");
             assert!(held.is_empty());
@@ -6732,6 +7084,7 @@ mod tests {
             title: "Other feed".into(),
             name: name.into(),
             size,
+            saved_as: String::new(),
         };
         let found = copies_elsewhere(
             &folders,

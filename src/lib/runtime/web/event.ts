@@ -6,6 +6,7 @@
  */
 
 import { writable } from 'svelte/store';
+import { markReloading } from '../reloading';
 import { loggedOut, onSignedIn, readSession } from './session';
 
 export interface Event<T> {
@@ -78,6 +79,7 @@ function connect() {
     if (lost && (opened || mayReloadFirst())) {
       // Events sent while the stream was down are gone; the page reads its
       // state afresh rather than show what it missed.
+      markReloading();
       location.reload();
       return;
     }

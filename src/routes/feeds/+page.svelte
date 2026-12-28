@@ -18,9 +18,11 @@
     cachedDiscoveredFeeds,
     cancelFeedDownload,
     clearHiddenDiscoveredFeeds,
+    copyFeed,
     createFeed,
     deleteFeed,
     downloadFeedItems,
+    friendsFeeds,
     FEEDS_CHANGED_EVENT,
     FEEDS_FOUND_EVENT,
     followFeed,
@@ -54,20 +56,27 @@
     type PublishCheck,
   } from '$lib/api/feeds';
   import { isServer } from '$lib/runtime';
+  import { isReloading } from '$lib/runtime/reloading';
   import {
     AUTO_MIB_MAX,
     capMib,
     concernsFollowed,
     draftOf,
+    draftOnto,
+    keepDraft,
     keepUnchanged,
+    keptDraft,
     onDisk,
     pickFollowed,
+    repeatedTitles,
     runEach,
     sameDraft,
+    spreadPublishers,
     withLiveProgress,
     type FeedDraft,
     type LiveProgress,
   } from '$lib/feedsPage';
+  import { takeChosenFollow } from '$lib/chosenFollow';
   import type { FileInfo } from '$lib/types';
   import FeedFilePicker from '$lib/components/FeedFilePicker.svelte';
   import ToggleSwitch from '$lib/components/ToggleSwitch.svelte';
@@ -93,7 +102,8 @@
   import { menuKeydown } from '$lib/a11y';
   import { codedErrorOf, getLocale, transferFailureReasonText, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
-  import { copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed, utf8ByteLength } from '$lib/utils';
+  import { friendsList } from '$lib/stores/friends';
+  import { confusableSkeleton, copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed, utf8ByteLength } from '$lib/utils';
   import { pauseTransfer, resumeTransfer } from '$lib/api/transfers';
   import { extensionFromPath, fileTypeFilterLabel, fileTypeKey, type FileTypeKey } from '$lib/fileTypes';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -491,14 +501,20 @@
     }
   }
 
-  // A link opened from outside, already confirmed: followed once, then
-  // dropped from the address so Back does not follow it again.
+  // A link opened from outside and confirmed, or clicked in a message:
+  // followed once, then dropped from the address so Back does not follow it
+  // again.
   $effect(() => {
     const linked = page.url.searchParams.get('follow');
     if (!linked) return;
     untrack(() => {
       setTab('following');
-      if (!following) void follow(linked);
+      if (!takeChosenFollow(linked)) {
+        // Not chosen in Ember: in the browser build any website can link here.
+        // Following shows this address to whoever serves the feed.
+        compose = 'follow';
+        followLink = linked;
+      } else if (!following) void follow(linked);
       else if (linked.trim() !== followingLink && !queuedLinks.includes(linked)) queuedLinks.push(linked);
       const next = new URL(page.url);
       next.searchParams.delete('follow');
@@ -852,6 +868,7 @@
     if (held === 'type') return m.feeds_held_type();
     if (held === 'too_large') return m.feeds_held_too_large();
     if (held === 'disk') return m.feeds_held_disk();
+    if (held === 'queue') return m.feeds_held_queue();
     if (held === 'spam') return m.feeds_held_spam();
     return m.feeds_held_day_limit();
   }
@@ -933,7 +950,19 @@
     if (downloadingFor.has(key) || !stillFollowed(feed)) return;
     downloadingFor = new Set([...downloadingFor, key]);
     try {
-      const started = await downloadFeedItems(feed.publisher, feed.salt, ed2ks);
+      const { started, failed, error } = await downloadFeedItems(feed.publisher, feed.salt, ed2ks);
+      if (failed > 0) {
+        const reason = translateError(error, m.error_operation_failed());
+        toastWarning(
+          aboutFeed(
+            feed,
+            plural(failed, {
+              one: () => m.feeds_download_failed_one({ reason }),
+              other: () => m.feeds_download_failed_other({ count: formatNumber(failed), reason }),
+            }),
+          ),
+        );
+      }
       toastDownloadStarted(
         aboutFeed(
           feed,
@@ -1355,6 +1384,26 @@
   let discoverShown = $derived(discoverMatches.slice(0, discoverLimit));
   let activeDiscovered = $derived(discovered.filter((f) => f.active).length);
   let followedKeys = $derived(new Set($followedFeeds.map(keyOf)));
+  /** Titles more than one publisher uses, among everything Discover has. */
+  let sharedTitles = $derived(repeatedTitles(discovered, confusableSkeleton));
+  /** Friends' hashes, by the key their feeds are published under. */
+  let friendByPublisher = $state.raw<ReadonlyMap<string, string>>(new Map());
+
+  async function loadFriendPublishers() {
+    try {
+      const friends = await friendsFeeds();
+      friendByPublisher = new Map(Object.entries(friends).map(([hash, { publisher }]) => [publisher, hash]));
+    } catch (e) {
+      console.warn('feeds: could not read which publishers are friends', e);
+    }
+  }
+
+  /** The friend who publishes a feed, by the name they go by here. */
+  function friendName(feed: DiscoveredFeed): string | null {
+    const hash = friendByPublisher.get(feed.publisher);
+    if (!hash) return null;
+    return $friendsList.find((f) => f.user_hash.toLowerCase() === hash)?.nickname.trim() || shortKey(hash);
+  }
 
   // A new search or filter starts from the first page again.
   $effect(() => {
@@ -1374,7 +1423,11 @@
       files: (a, b) => b.item_count - a.item_count || newest(a, b),
       name: (a, b) => a.title.localeCompare(b.title) || newest(a, b),
     };
-    return feeds.slice().sort(compare[by]);
+    const sorted = feeds.slice().sort(compare[by]);
+    if (by !== 'active') return sorted;
+    // Each publisher once before any twice, the running ones still first. Not
+    // in an order picked by name, date or size, which would no longer be it.
+    return [...spreadPublishers(sorted.filter((f) => f.active)), ...spreadPublishers(sorted.filter((f) => !f.active))];
   }
 
   /** Feeds, as `publisher/salt`, and publishers, as `publisher/`, hidden
@@ -1418,6 +1471,7 @@
       discoverLoaded = true;
       void refreshHiddenCount();
     }
+    void loadFriendPublishers();
     if (discoverWalkRunning() || Date.now() - lastDiscoverWalkAt() >= DISCOVER_STALE_MS) void walkDiscover();
   }
 
@@ -1428,6 +1482,8 @@
     // A new walk starts the count afresh; one joined keeps what it heard.
     discoverLater = discoverWalkLater();
     discoverWalk = walk;
+    // Cards stay put while a walk runs: in the order they are in now.
+    discovered = sortDiscovered(discovered, discoverSort);
     discovering = true;
     try {
       const feeds = await result;
@@ -1615,7 +1671,7 @@
   let titleMissing = $derived(!editTitle.trim());
   /** Published, and nothing saved or typed since: nothing to publish. Unless
    *  the network has a newer version, which this one can be published over. */
-  let upToDate = $derived(!!mineFeed && mineFeed.published_at > 0 && !mineFeed.changed && !mineFeed.newer && !dirty);
+  let upToDate = $derived(!!mineFeed && mineFeed.published_at > 0 && !mineFeed.changed && !mineFeed.newer && !mineFeed.offline && !dirty);
   let mineShown = $derived.by(() => {
     const q = listQuery.trim().toLowerCase();
     return q ? mine.filter((f) => f.title.toLowerCase().includes(q)) : mine;
@@ -1668,12 +1724,68 @@
     }
   }
 
+  const draftStorage = (): Storage | null => {
+    try {
+      return sessionStorage;
+    } catch {
+      return null;
+    }
+  };
+
+  /** Edits left by a reload are put back once the feeds are read. */
+  let draftRead = false;
+  function restoreDraft(feeds: OwnFeed[]): boolean {
+    if (draftRead) return false;
+    draftRead = true;
+    const kept = keptDraft<FeedItem>(draftStorage());
+    const feed = kept && feeds.find((f) => f.salt === kept.salt);
+    if (!kept || !feed) return false;
+    const edited = draftOnto(kept, feed);
+    if (sameDraft(edited, draftOf(feed))) return false;
+    // Not away from what the address asked for: its Follow box, or a friend's
+    // feeds.
+    const asked = compose !== null || discoverPublisher !== null;
+    selectMine(feed);
+    editTitle = edited.title;
+    editDescription = edited.description;
+    editItems = edited.items.map((i) => ({ ...i }));
+    if (!asked) setTab('mine');
+    toastSuccess(m.feeds_draft_restored());
+    return true;
+  }
+
+  /** The editor's unsaved edits, for a reload to find; none once saved. */
+  function storeDraft() {
+    if (!draftRead) return;
+    keepDraft(
+      draftStorage(),
+      dirty && mineFeed
+        ? {
+            salt: mineFeed.salt,
+            title: editTitle,
+            description: editDescription,
+            items: $state.snapshot(editItems),
+            base: savedDraft,
+          }
+        : null,
+    );
+  }
+
+  let storeTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    // Every edit: `dirty` alone would not change with the second.
+    void [dirty, editTitle, editDescription, editItems.map((i) => i.note)];
+    if (storeTimer) clearTimeout(storeTimer);
+    storeTimer = setTimeout(storeDraft, 400);
+  });
+
   // As on Following: the feed open on the last visit opens again, else the
   // first, when none is.
   $effect(() => {
     const feeds = mine;
     if (feeds.length === 0) return;
     untrack(() => {
+      if (restoreDraft(feeds)) return;
       if (feeds.some((f) => f.salt === mineSelected) || dirty) return;
       selectMine(feeds.find((f) => f.salt === feedsPageMemory.own) ?? feeds[0]);
     });
@@ -1705,12 +1817,34 @@
       compose = null;
       await loadMine();
       selectMine(feed);
-      await focusActiveRow();
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
+      return;
     } finally {
       creating = false;
     }
+    // Once the row is not disabled.
+    await focusActiveRow();
+  }
+
+  /** Make the open feed again with a new link, unlisted: once others have a
+   *  link there is no taking it back. */
+  async function makePrivateCopy(feed: OwnFeed) {
+    if (busy) return;
+    creating = true;
+    try {
+      const copy = await copyFeed(feed.salt);
+      await loadMine();
+      selectMine(copy);
+      toastSuccess(m.feeds_copy_private_toast());
+    } catch (e) {
+      toastError(translateError(e, m.error_operation_failed()));
+      return;
+    } finally {
+      creating = false;
+    }
+    // Once the row is not disabled.
+    await focusActiveRow();
   }
 
   function addFiles(files: FileInfo[]) {
@@ -2113,6 +2247,12 @@
     const onFocus = () => void markShownRead();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
+    // A reload finds the edits again; a closed tab does not, so it asks first.
+    const onUnload = (e: BeforeUnloadEvent) => {
+      storeDraft();
+      if (isServer && dirty && !isReloading()) e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onUnload);
     // A card's menu closes on a click anywhere else, Escape, or the window
     // changing size, which would leave it beside a card that moved.
     const closeMenu = (e: Event) => {
@@ -2157,6 +2297,10 @@
       clearInterval(poll);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
+      window.removeEventListener('beforeunload', onUnload);
+      // Left within Ember, which asked about unsaved edits already.
+      if (storeTimer) clearTimeout(storeTimer);
+      keepDraft(draftStorage(), null);
       window.removeEventListener('pointerdown', closeMenu);
       window.removeEventListener('keydown', closeMenu);
       window.removeEventListener('resize', closeMenu);
@@ -3051,6 +3195,7 @@
                 {#each discoverShown as feed (keyOf(feed))}
                   {@const key = keyOf(feed)}
                   {@const isFollowed = followedKeys.has(key)}
+                  {@const friend = friendName(feed)}
                   <!-- Cards a walk finds while the tab is open fade in, rather than appear. -->
                   <article class="discover-card" class:menu-open={menuFor === key} data-card={key} in:fade={detailIn()}>
                     <header class="discover-card-head">
@@ -3079,7 +3224,11 @@
                             aria-label={`${m.feeds_discover_publisher({ id: shortKey(feed.publisher) })}: ${m.feeds_discover_by_publisher()}`}
                             onclick={() => (discoverPublisher = feed.publisher)}
                           >{shortKey(feed.publisher)}</button>
+                          {#if friend}<span class="badge sm tone-success"><bdi dir="auto">{m.feeds_discover_friend({ name: friend })}</bdi></span>{/if}
                         </p>
+                        {#if !friend && !feed.own && !isFollowed && sharedTitles.has(confusableSkeleton(feed.title))}
+                          <p class="same-title">{m.feeds_discover_same_title()}</p>
+                        {/if}
                       </div>
                       <button
                         type="button"
@@ -3238,7 +3387,7 @@
                     <span class="badge sm tone-warning">{m.feeds_badge_unsaved()}</span>
                   {:else if feed.published_at === 0}
                     <span class="badge sm tone-muted">{m.feeds_badge_draft()}</span>
-                  {:else if feed.changed || feed.newer}
+                  {:else if feed.changed || feed.newer || feed.offline}
                     <span class="badge sm tone-warning">{m.feeds_badge_unpublished()}</span>
                   {/if}
                 </button>
@@ -3350,7 +3499,12 @@
                   <span class="listed-text">
                     <span class="auto-name">{m.feeds_listed_toggle()}</span>
                     <span class="hint">
-                      {#if !mineFeed.listed}
+                      {#if !mineFeed.listed && mineFeed.was_listed}
+                        {m.feeds_visibility_was_listed_hint()}
+                        <button type="button" class="link-btn" disabled={busy} onclick={() => unlessDirty(() => void makePrivateCopy(mineFeed!))}>
+                          {m.feeds_copy_private()}
+                        </button>
+                      {:else if !mineFeed.listed}
                         {m.feeds_visibility_link_hint()}
                       {:else if mineFeed.published_at === 0}
                         {m.feeds_listed_hint_unpublished()}
@@ -3376,7 +3530,17 @@
                   </div>
                 {/if}
 
-                {#if mineFeed.published_at === 0 || mineFeed.changed || dirty}
+                {#if mineFeed.offline}
+                  <div class="state-strip tone-warning" role="status">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                      <circle cx="8" cy="8" r="6"/><line x1="8" y1="7" x2="8" y2="11"/><line x1="8" y1="5" x2="8" y2="5.1"/>
+                    </svg>
+                    <span>{m.feeds_offline_strip()}</span>
+                  </div>
+                {/if}
+
+                <!-- A feed whose list is missing counts as changed, though nobody changed it. -->
+                {#if mineFeed.published_at === 0 || (mineFeed.changed && !mineFeed.offline) || dirty}
                   <div class="state-strip" class:tone-warning={mineFeed.published_at > 0} role="status">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
                       <circle cx="8" cy="8" r="6"/><line x1="8" y1="7" x2="8" y2="11"/><line x1="8" y1="5" x2="8" y2="5.1"/>
@@ -3518,9 +3682,11 @@
                         ? m.feeds_publish_up_to_date()
                         : mineFeed.newer
                           ? m.feeds_publish_this_version()
-                          : mineFeed.published_at > 0
-                            ? m.feeds_publish_changes()
-                            : m.feeds_publish()}
+                          : mineFeed.offline && !dirty
+                            ? m.feeds_publish_again()
+                            : mineFeed.published_at > 0
+                              ? m.feeds_publish_changes()
+                              : m.feeds_publish()}
                     </button>
                   </div>
                 </footer>
@@ -5303,6 +5469,12 @@
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.02em;
     cursor: pointer;
+  }
+
+  .same-title {
+    margin: 2px 0 0;
+    font-size: var(--font-size-xs);
+    color: var(--warning);
   }
 
   .publisher-key:hover {

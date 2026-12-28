@@ -63,6 +63,64 @@ fn sharing() -> &'static parking_lot::RwLock<HashMap<String, String>> {
     SHARING.get_or_init(Default::default)
 }
 
+/// The folders of every feed followed.
+fn followed() -> &'static parking_lot::RwLock<Vec<String>> {
+    static FOLLOWED: std::sync::OnceLock<parking_lot::RwLock<Vec<String>>> = std::sync::OnceLock::new();
+    FOLLOWED.get_or_init(Default::default)
+}
+
+/// The folders of the feeds followed could not be read, so any may be one.
+static FOLLOWED_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Take the folders of the feeds followed, and of those unfollowed with files
+/// kept, replacing any.
+pub fn set_followed(folders: Vec<String>) {
+    *followed().write() = folders;
+    FOLLOWED_UNKNOWN.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Until [`set_followed`] says, take every folder in a `Feeds` for a followed
+/// feed's: an earlier download folder forgotten for want of an answer is
+/// forgotten for good.
+pub fn set_followed_unknown() {
+    FOLLOWED_UNKNOWN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether any followed feed has a folder.
+pub fn any_followed() -> bool {
+    FOLLOWED_UNKNOWN.load(std::sync::atomic::Ordering::Acquire) || !followed().read().is_empty()
+}
+
+/// Whether the `Feeds` of the download folder `root` holds a file of a feed
+/// still followed, so the folder is still needed after the download folder has
+/// changed: the feed's page finds, opens and shares its files there. Blocking.
+pub fn holds_followed_files(root: &Path) -> bool {
+    if FOLLOWED_UNKNOWN.load(std::sync::atomic::Ordering::Acquire) {
+        let dirs = std::fs::read_dir(feeds_dir(root)).into_iter().flatten().flatten();
+        let names: Vec<String> = dirs.filter_map(|entry| entry.file_name().into_string().ok()).collect();
+        return holds_files_of(root, &names);
+    }
+    let folders = followed().read().clone();
+    holds_files_of(root, &folders)
+}
+
+/// A file the system leaves in a folder it has shown.
+fn is_system_file(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+fn holds_files_of(root: &Path, folders: &[String]) -> bool {
+    folders.iter().any(|folder| {
+        std::fs::read_dir(folder_dir(root, folder))
+            .is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()) && !is_system_file(&entry.file_name()))
+            })
+    })
+}
+
 /// Take the feed folders of the downloads the database holds, replacing any.
 pub fn load(rows: impl IntoIterator<Item = (String, String)>) {
     *folders().write() = rows.into_iter().collect();
@@ -240,7 +298,11 @@ pub fn folder_name(title: &str) -> String {
 /// file of that name, so no folder of it can be made there.
 pub fn unique_folder_name(title: &str, salt: &str, taken: &[String]) -> String {
     let base = folder_name(title);
-    let free = |name: &str| !name.eq_ignore_ascii_case(MARKER) && !taken.iter().any(|other| other.eq_ignore_ascii_case(name));
+    // Of every letter, as Windows does: `Été` and `été` are one folder there.
+    let free = |name: &str| {
+        let key = name.to_lowercase();
+        key != MARKER && !taken.iter().any(|other| other.to_lowercase() == key)
+    };
     if free(&base) {
         return base;
     }
@@ -273,6 +335,20 @@ mod tests {
         assert_eq!(folder_name("  ...  "), "Feed");
         assert_eq!(folder_name(""), "Feed");
         assert!(folder_name(&"x".repeat(200)).chars().count() <= crate::storage::category_folders::MAX_SEGMENT_CHARS);
+    }
+
+    #[test]
+    fn a_download_folder_is_needed_while_a_followed_feed_has_files_in_it() {
+        let root = std::env::temp_dir().join(format!("ember-feed-held-{}-{}", std::process::id(), rand::random::<u64>()));
+        let dir = folder_dir(&root, "Mixes");
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let of = |names: &[&str]| holds_files_of(&root, &names.iter().map(|name| name.to_string()).collect::<Vec<_>>());
+        std::fs::write(dir.join("Thumbs.db"), b"x").unwrap();
+        assert!(!of(&["Mixes"]), "no file of the feed's in it");
+        std::fs::write(dir.join("song.flac"), b"abc").unwrap();
+        assert!(of(&["Other", "Mixes"]));
+        assert!(!of(&["Other"]) && !of(&[]), "a feed no longer followed");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

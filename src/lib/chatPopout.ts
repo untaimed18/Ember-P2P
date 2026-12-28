@@ -26,6 +26,7 @@ import { syncThemeFromStorage } from '$lib/stores/theme';
 import { toastError } from '$lib/stores/toast';
 import { chatWindowPresence, isChatWindow, type ChatWindowPresence } from '$lib/windowRole';
 import { feedLinksIn } from '$lib/feedLinks';
+import { chooseFollow } from '$lib/chosenFollow';
 import {
   closeChatWindow,
   focusMainWindow,
@@ -368,6 +369,7 @@ export function openFeedLink(link: string) {
     void emit(NAVIGATE_EVENT, { path: '/feeds', follow: link }).catch(() => {});
     void focusMainWindow().catch(() => {});
   } else {
+    chooseFollow(link);
     void goto(feedsFollowPath(link)).catch((err) => console.warn('feed link: navigation failed', err));
   }
 }

@@ -41,6 +41,100 @@ export function sameDraft(a: FeedDraft, b: FeedDraft): boolean {
   );
 }
 
+/** An editor's unsaved edits, kept so a reload of the page does not lose them:
+ *  the browser build reloads itself whenever its connection comes back. */
+export interface KeptDraft<T extends { ed2k: string; note: string }> {
+  salt: string;
+  title: string;
+  description: string;
+  items: T[];
+  /** The feed as saved when the edits were made. */
+  base: FeedDraft;
+}
+
+const DRAFT_KEY = 'ember.feeds.draft';
+
+/** Keep `draft` for this tab, or with `null` forget the one kept. */
+export function keepDraft(storage: Storage | null, draft: KeptDraft<{ ed2k: string; note: string }> | null): void {
+  try {
+    if (draft) storage?.setItem(DRAFT_KEY, JSON.stringify(draft));
+    else storage?.removeItem(DRAFT_KEY);
+  } catch {
+    // Full or blocked: the edits are only in the page, as before.
+  }
+}
+
+/** The edits kept, if they read back whole. */
+export function keptDraft<T extends { ed2k: string; note: string }>(storage: Storage | null): KeptDraft<T> | null {
+  try {
+    const raw = JSON.parse(storage?.getItem(DRAFT_KEY) ?? 'null') as Partial<KeptDraft<T>> | null;
+    const isDraft = (d: Partial<FeedDraft> | null | undefined) =>
+      !!d &&
+      typeof d.title === 'string' &&
+      typeof d.description === 'string' &&
+      Array.isArray(d.items) &&
+      d.items.every((i) => !!i && typeof i.ed2k === 'string' && typeof i.note === 'string');
+    const whole = !!raw && typeof raw.salt === 'string' && isDraft(raw) && isDraft(raw.base);
+    return whole ? (raw as KeptDraft<T>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The edits `kept`, made to `feed` as it is saved now: files added to it
+ *  since are in, those taken out of it are out, and its title and description
+ *  stand where the edits left them alone. Put back as they were, saving them
+ *  would undo what was saved meanwhile. */
+export function draftOnto<T extends { ed2k: string; note: string }>(
+  kept: KeptDraft<T>,
+  feed: { title: string; description: string; items: readonly T[] },
+): { title: string; description: string; items: T[] } {
+  const key = (i: { ed2k: string }) => i.ed2k.toLowerCase();
+  const before = new Set(kept.base.items.map(key));
+  const now = new Set(feed.items.map(key));
+  const edited = new Set(kept.items.map(key));
+  return {
+    title: kept.title === kept.base.title ? feed.title : kept.title,
+    description: kept.description === kept.base.description ? feed.description : kept.description,
+    items: [
+      ...kept.items.filter((i) => now.has(key(i)) || !before.has(key(i))),
+      ...feed.items.filter((i) => !before.has(key(i)) && !edited.has(key(i))),
+    ],
+  };
+}
+
+/** `feeds` with at most `each` of a publisher's ahead of everyone else's first
+ *  ones, their order otherwise kept: identities cost nothing, and one with
+ *  eight feeds would take eight places on the first page. */
+export function spreadPublishers<T extends { publisher: string }>(feeds: readonly T[], each = 1): T[] {
+  const seen = new Map<string, number>();
+  const rounds: T[][] = [];
+  for (const feed of feeds) {
+    const at = seen.get(feed.publisher) ?? 0;
+    seen.set(feed.publisher, at + 1);
+    (rounds[Math.floor(at / each)] ??= []).push(feed);
+  }
+  return rounds.flat();
+}
+
+/** The titles more than one publisher's feed has, as `fold` compares them: a
+ *  copy of a feed looks like the real one but for its publisher. */
+export function repeatedTitles<T extends { publisher: string; title: string }>(
+  feeds: readonly T[],
+  fold: (title: string) => string,
+): Set<string> {
+  const first = new Map<string, string>();
+  const repeated = new Set<string>();
+  for (const feed of feeds) {
+    const title = fold(feed.title);
+    if (!title) continue;
+    const publisher = first.get(title);
+    if (publisher === undefined) first.set(title, feed.publisher);
+    else if (publisher !== feed.publisher) repeated.add(title);
+  }
+  return repeated;
+}
+
 /** Whether an `ember:feeds-changed` event may concern the followed feed
  *  `feed`: one that names it, or one that names no feed at all. An event
  *  naming only a salt is about one of the user's own feeds. */

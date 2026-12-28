@@ -21,7 +21,7 @@ mod room_dm;
 mod room_library;
 pub use feeds::{
     DeletedFeed, DiscoveredFeed, DueListing, ElsewhereCopy, FeedItem, FollowedFeed, FollowedItem, OwnFeed,
-    NewerHead, OwnPublish, TakenHead,
+    LeftFile, NewerHead, OwnPublish, TakenHead,
 };
 pub use room_dm::{DmIncoming, DmMessage, DmThread, DM_STATE_REQUEST};
 

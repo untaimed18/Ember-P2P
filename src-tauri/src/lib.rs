@@ -1175,6 +1175,14 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     let resume_window = auto_update::resume::begin_launch(&app_handle, &data_dir);
     #[cfg(feature = "desktop")]
     auto_update::silent::note_launch_outcome(&app_handle);
+    // Before anything decides which earlier download folders are still needed.
+    match db.feed_folders() {
+        Ok(folders) => sharing::feed_downloads::set_followed(folders),
+        Err(error) => {
+            tracing::error!("Could not read the followed feeds' folders: {error}");
+            sharing::feed_downloads::set_followed_unknown();
+        }
+    }
     // An eMule import staged last session. Here because it rewrites
     // what the identity, the approved roots, the credit store and the
     // network all read below, and none of them can take a change once

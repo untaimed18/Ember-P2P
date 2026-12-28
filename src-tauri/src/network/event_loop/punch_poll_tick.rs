@@ -12,6 +12,24 @@ use super::*;
 /// is still a small share of the 60-a-minute general budget it is charged to.
 const PUNCH_POLL_IDLE_SECS: u64 = 20;
 
+/// Polls one idle tick makes while each returns a request: the most the
+/// server holds for one identity. One a tick left all but the first of
+/// several waiting requests to expire. Each costs a poll and an
+/// acknowledgement of the general budget, so only a tick that finds requests
+/// spends it.
+const PUNCH_DRAIN_POLLS: usize = 8;
+
+/// Requests from strangers, for a feed of ours, after which a tick stops
+/// polling. The server queues two of those at once and serves the oldest
+/// first, so past them any friend who was waiting has been served, and
+/// strangers who ask again and again cannot keep us polling. A room
+/// neighbour's, which the server does not count so, is not one of these.
+const PUNCH_DRAIN_STRANGERS: usize = 3;
+
+/// No further poll starts this long into a tick's, so requests kept back
+/// until they end are not held up by a slow server.
+const PUNCH_DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Budget for the responder's own dial toward the initiator.
 ///
 /// Without one the only bound was quinn's 120 s idle timeout, while the poll
@@ -129,6 +147,73 @@ fn punch_responder_gate() -> &'static PunchResponderGate {
     GATE.get_or_init(PunchResponderGate::default)
 }
 
+/// Who a punch request is from, for the order they are answered in.
+enum PunchFrom {
+    /// Someone another task of ours waits on, or soon will, which answers it.
+    Awaited,
+    Friend([u8; 16]),
+    Stranger,
+}
+
+/// Who a request is from: `for_feed` when it names a feed of ours, `awaited`
+/// when another task waits on its sender, `room` when they are a neighbour in a
+/// room, `friend` when they are one.
+///
+/// A neighbour's is left where it is: they may ask before our own room punch
+/// starts waiting on them, and taken off the server here as a stranger's, it was
+/// gone when that did.
+///
+/// A feed request is nobody's reply, so no other task answers it: a friend who
+/// follows a feed of ours and asked for it was taken for one, or checked as a
+/// friend's own request, which it does not match, and dropped.
+fn punch_from(for_feed: bool, awaited: bool, room: bool, friend: Option<[u8; 16]>) -> PunchFrom {
+    if !for_feed && (awaited || (room && friend.is_none())) {
+        return PunchFrom::Awaited;
+    }
+    friend.map_or(PunchFrom::Stranger, PunchFrom::Friend)
+}
+
+/// Poll until no new request comes, `most` times at most. Each friend's is
+/// handed to `on_friend` as it comes; strangers' are returned, to be answered
+/// once the friends' are all under way.
+async fn drain_punches<P, F>(
+    most: usize,
+    mut poll: P,
+    from: impl Fn(&ember::relay::PunchInfo) -> PunchFrom,
+    mut on_friend: impl FnMut(ember::relay::PunchInfo, [u8; 16]),
+) -> Vec<ember::relay::PunchInfo>
+where
+    P: FnMut() -> F,
+    F: std::future::Future<Output = Result<Option<ember::relay::PunchInfo>, String>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut seen = HashSet::new();
+    let mut strangers = Vec::new();
+    for _ in 0..most {
+        let info = match poll().await {
+            Ok(Some(info)) => info,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::trace!("Punch responder poll: {e}");
+                break;
+            }
+        };
+        // The server serves one again only when it has none it has not.
+        if !seen.insert(info.punch_id.to_ascii_lowercase()) {
+            break;
+        }
+        match from(&info) {
+            PunchFrom::Awaited => {}
+            PunchFrom::Friend(hash) => on_friend(info, hash),
+            PunchFrom::Stranger => strangers.push(info),
+        }
+        if strangers.len() >= PUNCH_DRAIN_STRANGERS || started.elapsed() >= PUNCH_DRAIN_TIME {
+            break;
+        }
+    }
+    strangers
+}
+
 /// Tell the server this request is taken so it stops re-serving it.
 async fn ack_taken(
     rv_url: &str,
@@ -239,73 +324,161 @@ pub(in crate::network) async fn on_punch_poll_tick(
     // reflects. Behind a re-mapping NAT the bound port
     // isn't reachable either, hence the public one.
     let advertised_quic_port = advertised_quic_port(state).unwrap_or(state.tcp_port);
-    let rv_url = settings.rendezvous_url.clone();
-    let our_nat_type = state.nat_info.nat_type;
-    let our_ext_addr = state.nat_info.external_addr;
-    let filter_incoming = settings.filter_incoming_connections;
-    let punch_cb_tx = inbound_stream_tx.clone();
+    let answering = Arc::new(PunchAnswering {
+        rv_url: settings.rendezvous_url.clone(),
+        endpoint,
+        our_punch_hash,
+        punch_secret,
+        advertised_quic_port,
+        our_nat_type: state.nat_info.nat_type,
+        our_ext_addr: state.nat_info.external_addr,
+        filter_incoming: settings.filter_incoming_connections,
+        punch_serve_friends,
+        room_neighbors: state
+            .channel_neighbor_lookup_at
+            .keys()
+            .map(|pubkey| rendezvous::hashed_id(&ember::channel::channel_id_from_pubkey(pubkey)))
+            .collect(),
+        punch_cb_tx: inbound_stream_tx.clone(),
+    });
+    // The fast cadence polls again in three seconds as it is, and has a third
+    // of the server's budget spent on it already.
+    let polls = if owe_serve_punch || awaiting_punch { 1 } else { PUNCH_DRAIN_POLLS };
     tokio::spawn(async move {
-        let polled = ember::relay::poll_punch(&rv_url, &our_punch_hash, &punch_secret).await;
-        // Released as soon as the poll answers, so handling one request
-        // (verify, reciprocal register, dial) does not hold off the next poll.
+        let strangers = drain_punches(
+            polls,
+            || ember::relay::poll_punch(&answering.rv_url, &our_punch_hash, &punch_secret),
+            // A friend connect waiting on this friend's reply, or a room punch
+            // on this neighbour, owns the entry: taking it here as a fresh
+            // request answered a reply with another punch and left the waiting
+            // side on its relay, and acknowledging a room entry deleted it
+            // unseen.
+            |info| {
+                punch_from(
+                    answering.is_for_feed(info),
+                    ember::relay::punch_sender_awaited(&info.from_id),
+                    answering.room_neighbors.contains(&info.from_id),
+                    known_punch_friends.get(&info.from_id).copied(),
+                )
+            },
+            // Each in a task of its own, so handling one (verify, reciprocal
+            // register, dial) does not hold off the next poll.
+            |info, friend_hash| {
+                let Some(claim) = claim_punch(gate, &info) else { return };
+                if answering.is_for_feed(&info) {
+                    tokio::spawn(answering.clone().answer_follower(info, claim));
+                } else {
+                    tokio::spawn(answering.clone().answer_friend(info, friend_hash, claim));
+                }
+            },
+        )
+        .await;
         drop(poll_guard);
-        let info = match polled {
-            Ok(Some(info)) => info,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::trace!("Punch responder poll: {e}");
-                return;
+        for info in strangers {
+            if let Some(claim) = claim_punch(gate, &info) {
+                tokio::spawn(answering.clone().answer_follower(info, claim));
             }
-        };
-        // A friend connect waiting on this friend's reply, or a room punch on
-        // this neighbour, owns the entry: taking it here as a fresh request
-        // answered a reply with another punch and left the waiting side on its
-        // relay, and acknowledging a room entry deleted it unseen.
-        if ember::relay::punch_sender_awaited(&info.from_id) {
+        }
+    });
+}
+
+/// `info` for handling, unless it is being handled or was just now.
+fn claim_punch(
+    gate: &'static PunchResponderGate,
+    info: &ember::relay::PunchInfo,
+) -> Option<PunchClaim<'static>> {
+    let claim = gate.claim(&info.punch_id);
+    if claim.is_none() {
+        tracing::trace!("Punch responder: {} already being handled", info.punch_id);
+    }
+    claim
+}
+
+/// What answering the punch requests of one tick takes.
+struct PunchAnswering {
+    rv_url: String,
+    endpoint: Arc<quinn::Endpoint>,
+    our_punch_hash: [u8; 16],
+    punch_secret: [u8; 32],
+    advertised_quic_port: u16,
+    our_nat_type: ember::nat::NatType,
+    our_ext_addr: Option<SocketAddr>,
+    filter_incoming: bool,
+    /// Friends we owe an uploader-role punch, by the hashed id the mailbox
+    /// reports.
+    punch_serve_friends: HashMap<String, [u8; 16]>,
+    /// Members we dial in the rooms we are in, by hashed id.
+    room_neighbors: HashSet<String>,
+    punch_cb_tx: mpsc::Sender<upload_server::InboundStreamRequest>,
+}
+
+/// The key of the friend `friend_hash`, from their request itself, whose
+/// signature by it was checked as it was read. Looking it up as well cost a
+/// call of the server's budget for each, and a request was dropped when that
+/// was spent. `None` for an older server's, which carries none.
+fn proven_key(info: &ember::relay::PunchInfo, friend_hash: &[u8; 16]) -> Option<[u8; 32]> {
+    (info.proof_version == 4)
+        .then_some(info.from_pubkey)
+        .filter(|key| ember::crypto::node_id_from_ed25519_bytes(key) == Some(*friend_hash))
+}
+
+impl PunchAnswering {
+    /// Whether `info` asks for a feed of ours.
+    fn is_for_feed(&self, info: &ember::relay::PunchInfo) -> bool {
+        let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&self.punch_secret)
+            .verifying_key()
+            .to_bytes();
+        crate::network::feed_reach::own_feed_for_capability(&our_pubkey, info.epoch, &info.capability).is_some()
+    }
+
+    /// A follower of a feed of ours who found no source for its list, a friend
+    /// or not; or nobody we know, whose request is only taken off the server.
+    async fn answer_follower(self: Arc<Self>, info: ember::relay::PunchInfo, claim: PunchClaim<'static>) {
+        if !self.is_for_feed(&info) {
+            ack_taken(&self.rv_url, &self.our_punch_hash, &info, &self.punch_secret).await;
             return;
         }
-        let Some(claim) = gate.claim(&info.punch_id) else {
-            tracing::trace!("Punch responder: {} already being handled", info.punch_id);
-            return;
+        let responder = crate::network::feed_reach::PunchResponder {
+            rendezvous_url: self.rv_url.clone(),
+            endpoint: self.endpoint.clone(),
+            our_hash: self.our_punch_hash,
+            our_secret: self.punch_secret,
+            quic_port: self.advertised_quic_port,
+            nat_type: self.our_nat_type.as_u8(),
+            external_ip: self.our_ext_addr.map(|addr| addr.ip()),
+            filter_incoming: self.filter_incoming,
         };
-        let Some(friend_hash) = known_punch_friends.get(&info.from_id).copied() else {
-            // A follower of a feed of ours who found no source for its list.
-            let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&punch_secret)
-                .verifying_key()
-                .to_bytes();
-            if crate::network::feed_reach::own_feed_for_capability(&our_pubkey, info.epoch, &info.capability)
-                .is_some()
-            {
-                let responder = crate::network::feed_reach::PunchResponder {
-                    rendezvous_url: rv_url.clone(),
-                    endpoint: endpoint.clone(),
-                    our_hash: our_punch_hash,
-                    our_secret: punch_secret,
-                    quic_port: advertised_quic_port,
-                    nat_type: our_nat_type.as_u8(),
-                    external_ip: our_ext_addr.map(|addr| addr.ip()),
-                    filter_incoming,
-                };
-                if !crate::network::feed_reach::answer_feed_punch(responder, info).await {
-                    claim.leave_for_next_poll();
-                }
-            } else {
-                ack_taken(&rv_url, &our_punch_hash, &info, &punch_secret).await;
-            }
-            return;
+        if !crate::network::feed_reach::answer_feed_punch(responder, info).await {
+            claim.leave_for_next_poll();
+        }
+    }
+
+    /// A friend's chat, browse or transfer punch.
+    async fn answer_friend(
+        self: Arc<Self>,
+        info: ember::relay::PunchInfo,
+        friend_hash: [u8; 16],
+        claim: PunchClaim<'static>,
+    ) {
+        let rv_url = self.rv_url.clone();
+        let Self { our_punch_hash, punch_secret, advertised_quic_port, our_nat_type, our_ext_addr, .. } = *self;
+        let pubkey = match proven_key(&info, &friend_hash) {
+            Some(key) => Some(key),
+            None => rendezvous::fetch_identity_pubkey_authenticated(
+                &rv_url,
+                &friend_hash,
+                &our_punch_hash,
+                &ed25519_dalek::SigningKey::from_bytes(&punch_secret)
+                    .verifying_key()
+                    .to_bytes(),
+                &punch_secret,
+            )
+            .await
+            .ok()
+            .flatten(),
         };
-        let expected_capability = match rendezvous::fetch_identity_pubkey_authenticated(
-            &rv_url,
-            &friend_hash,
-            &our_punch_hash,
-            &ed25519_dalek::SigningKey::from_bytes(&punch_secret)
-                .verifying_key()
-                .to_bytes(),
-            &punch_secret,
-        )
-        .await
-        {
-            Ok(Some(pubkey)) => {
+        let expected_capability = match pubkey {
+            Some(pubkey) => {
                 let owner_pubkey = ed25519_dalek::SigningKey::from_bytes(&punch_secret)
                     .verifying_key()
                     .to_bytes();
@@ -319,6 +492,11 @@ pub(in crate::network) async fn on_punch_poll_tick(
             _ => None,
         };
         if expected_capability != Some(info.capability) {
+            // For a room we are both in: that punch's to take, as a neighbour's is.
+            if self.room_neighbors.contains(&info.from_id) {
+                claim.leave_for_next_poll();
+                return;
+            }
             ack_taken(&rv_url, &our_punch_hash, &info, &punch_secret).await;
             return;
         }
@@ -343,7 +521,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
         // connect into our accept loop is judged by it: a ban always holds,
         // the filter when it applies to incoming connections. The strict rule
         // for dials we start refused here what we had agreed to serve.
-        match crate::network::ed2k::friend_connect::serve_punch_refusal(initiator_addr, filter_incoming) {
+        match crate::network::ed2k::friend_connect::serve_punch_refusal(initiator_addr, self.filter_incoming) {
             None => {}
             Some(upload_server::ServeDialRefusal::Address(reason)) => {
                 tracing::debug!("Punch responder: not dialling {initiator_addr}: {reason}");
@@ -429,7 +607,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
         // so this decision has to be made here rather
         // than by a second poller competing for the
         // same entries.
-        let serve_friend = punch_serve_friends.get(&info.from_id).copied();
+        let serve_friend = self.punch_serve_friends.get(&info.from_id).copied();
         // Pin to the initiator's node id: `friend_hash`
         // came from `known_punch_friends` keyed on
         // `info.from_id`, and the pairwise presence
@@ -438,7 +616,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
         // before we dial back.
         let dialed = tokio::time::timeout(
             PUNCH_RESPOND_DIAL_TIMEOUT,
-            ember::broker::punch_quic_pinned(&endpoint, initiator_addr, &punch_secret, friend_hash),
+            ember::broker::punch_quic_pinned(&self.endpoint, initiator_addr, &punch_secret, friend_hash),
         )
         .await
         .unwrap_or_else(|_| {
@@ -463,7 +641,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
                     relayed: false,
                     friend_relay: false,
                 };
-                if let Err(e) = punch_cb_tx.try_send(req) {
+                if let Err(e) = self.punch_cb_tx.try_send(req) {
                     tracing::debug!("Punch responder: dropping punched stream: {e}");
                 }
             }
@@ -473,12 +651,125 @@ pub(in crate::network) async fn on_punch_poll_tick(
                 );
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(id: &str, from: &str) -> ember::relay::PunchInfo {
+        ember::relay::PunchInfo {
+            punch_id: id.to_string(),
+            from_id: from.to_string(),
+            ip: "203.0.113.7".to_string(),
+            port: 4672,
+            nat_type: 0,
+            capability: [0; 32],
+            epoch: 0,
+            proof_version: 4,
+            register_ts: 0,
+            register_nonce: [0; 16],
+            register_sig: [0; 64],
+            from_pubkey: [0; 32],
+            target_id_raw_hex: String::new(),
+        }
+    }
+
+    /// Drain a server that answers with `queue` in turn and then with
+    /// nothing: the friends answered, the strangers kept, and the polls made.
+    async fn drain(most: usize, queue: &[(&str, &str)]) -> (Vec<String>, Vec<String>, usize) {
+        let (mut polls, mut friends) = (0usize, Vec::new());
+        let strangers = drain_punches(
+            most,
+            || {
+                let next = queue.get(polls).map(|(id, from)| request(id, from));
+                polls += 1;
+                async move { Ok(next) }
+            },
+            |info| match info.from_id.as_str() {
+                "friend" => PunchFrom::Friend([1; 16]),
+                "awaited" => PunchFrom::Awaited,
+                _ => PunchFrom::Stranger,
+            },
+            |info, _| friends.push(info.punch_id),
+        )
+        .await;
+        (friends, strangers.into_iter().map(|info| info.punch_id).collect(), polls)
+    }
+
+    #[tokio::test]
+    async fn a_tick_polls_until_no_request_is_left() {
+        let queue = [("a", "stranger"), ("b", "awaited"), ("c", "friend"), ("d", "friend")];
+        let (friends, strangers, polls) = drain(PUNCH_DRAIN_POLLS, &queue).await;
+        assert_eq!(friends, ["c", "d"], "answered as they come");
+        assert_eq!(strangers, ["a"], "kept until the friends' are under way");
+        assert_eq!(polls, 5, "until the server has none");
+
+        assert_eq!(drain(PUNCH_DRAIN_POLLS, &[]).await.2, 1, "an idle tick polls once");
+        assert_eq!(drain(1, &queue).await.2, 1, "and one on the fast cadence");
+    }
+
+    /// A friend who follows a feed of ours and asks for it is answered, ahead
+    /// of strangers, even while something else waits on a reply of theirs.
+    #[test]
+    fn a_friends_feed_request_is_neither_a_reply_nor_a_strangers() {
+        let friend = Some([1; 16]);
+        for room in [false, true] {
+            assert!(matches!(punch_from(true, false, room, friend), PunchFrom::Friend(_)));
+            assert!(matches!(punch_from(true, true, room, friend), PunchFrom::Friend(_)));
+            assert!(matches!(punch_from(false, true, room, friend), PunchFrom::Awaited), "the reply itself");
+            assert!(matches!(punch_from(false, false, room, friend), PunchFrom::Friend(_)));
+            assert!(matches!(punch_from(true, true, room, None), PunchFrom::Stranger), "for a feed of ours");
+        }
+        assert!(matches!(punch_from(false, false, false, None), PunchFrom::Stranger));
+    }
+
+    /// Neighbours who ask before our room punch waits on them are left for it,
+    /// and do not use up the strangers' share before a friend is reached.
+    #[tokio::test]
+    async fn room_neighbours_are_left_and_do_not_end_the_polling() {
+        let queue = ["r1", "r2", "r3", "r4", "friend"];
+        let (mut polls, mut friends) = (0usize, 0);
+        let strangers = drain_punches(
+            PUNCH_DRAIN_POLLS,
+            || {
+                let next = queue.get(polls).map(|from| request(from, from));
+                polls += 1;
+                async move { Ok(next) }
+            },
+            |info| punch_from(false, false, info.from_id.starts_with('r'), (info.from_id == "friend").then_some([1; 16])),
+            |_, _| friends += 1,
+        )
+        .await;
+        assert_eq!((strangers.len(), friends, polls), (0, 1, 6));
+    }
+
+    #[test]
+    fn a_friends_key_is_taken_from_their_request_only_when_it_is_theirs() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let friend = ember::crypto::node_id_from_ed25519_bytes(&key).unwrap();
+        let info = ember::relay::PunchInfo { from_pubkey: key, ..request("a", "friend") };
+        assert_eq!(proven_key(&info, &friend), Some(key));
+        assert_eq!(proven_key(&info, &[9; 16]), None, "someone else's");
+        assert_eq!(proven_key(&ember::relay::PunchInfo { proof_version: 3, ..info }, &friend), None, "none was proven");
+    }
+
+    #[tokio::test]
+    async fn a_tick_stops_at_a_request_served_again() {
+        let (_, strangers, polls) = drain(PUNCH_DRAIN_POLLS, &[("a", "stranger"), ("A", "stranger"), ("b", "friend")]).await;
+        assert_eq!((strangers.len(), polls), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn strangers_and_a_full_queue_do_not_keep_a_tick_polling() {
+        let ids: Vec<String> = (0..20).map(|n| n.to_string()).collect();
+        let from = |who| ids.iter().map(|id| (id.as_str(), who)).collect::<Vec<_>>();
+        let (_, strangers, polls) = drain(PUNCH_DRAIN_POLLS, &from("stranger")).await;
+        assert_eq!((strangers.len(), polls), (PUNCH_DRAIN_STRANGERS, PUNCH_DRAIN_STRANGERS));
+        let (friends, _, polls) = drain(PUNCH_DRAIN_POLLS, &from("friend")).await;
+        assert_eq!((friends.len(), polls), (PUNCH_DRAIN_POLLS, PUNCH_DRAIN_POLLS));
+    }
 
     #[test]
     fn only_one_poll_runs_at_a_time() {
