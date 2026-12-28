@@ -280,6 +280,11 @@ pub(super) async fn apply_settings_update(
         .lock()
         .await
         .set_policy(settings.relay_for_peers, settings.max_relay_sessions);
+    if !settings.relay_for_peers {
+        // That forgot what we had offered. Turned on again, friends have to be
+        // offered anew, or they would go on presenting what we now refuse.
+        state.friend_relay_offer_sent.clear();
+    }
     {
         // The eD2K transfer tasks' copy, so the eMule-facing form.
         let mut nick = shared_nickname.write().await;

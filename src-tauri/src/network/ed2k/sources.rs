@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -281,6 +281,9 @@ pub struct DownloadSourceEntry {
     /// us. Anyone can send such a list, so these take only a share of ours, make
     /// way for any other source, and are not passed on.
     hearsay: bool,
+    /// Another Ember user's list or the Ember Network is where we first had it
+    /// from. Unlike `hearsay` it stays, for the "via Ember" figure.
+    via_ember: bool,
     /// `endorsed_until` from the trailer whose endorsement admitted this row.
     ///
     /// Carried so a reask enforces the same expiry the initial dial did. The
@@ -387,6 +390,7 @@ impl DownloadSourceEntry {
             callback_ember_token: None,
             callback_addr_unverified_claim: false,
             hearsay: false,
+            via_ember: false,
             callback_ember_endorsed_until: None,
             source_user_hash: None,
             callback_reasks_sent: 0,
@@ -1295,8 +1299,23 @@ impl PerFileSourceList {
         }
         if let Some(s) = self.find_mut(ip, tcp_port, None) {
             s.hearsay = true;
+            s.via_ember = true;
         }
         true
+    }
+
+    /// Note that the source at `(ip, port)`, just added, came through Ember. For
+    /// firewalled ones, which the registry has no record of.
+    pub fn mark_via_ember(&mut self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) {
+        if let Some(s) = self.find_mut(ip, port, user_hash) {
+            s.via_ember = true;
+        }
+    }
+
+    /// How many of the sources came to us through Ember: from another user's
+    /// list, or `found` by our own lookups.
+    pub fn count_via_ember(&self, found: impl Fn(Ipv4Addr, u16) -> bool) -> u32 {
+        self.sources.iter().filter(|s| s.via_ember || found(s.ip, s.tcp_port)).count() as u32
     }
 
     /// Where the source at `(ip, port)` comes among those we tell others of, if
@@ -3575,6 +3594,17 @@ impl SourceManager {
                 count
             })
             .unwrap_or(0)
+    }
+
+    /// The sources of a file that the Ember Network was first to name.
+    pub fn found_by_ember(&self, file_hash: &[u8; 16]) -> HashSet<(Ipv4Addr, u16)> {
+        self.sources.get(file_hash).map_or_else(HashSet::new, |entries| {
+            entries
+                .iter()
+                .filter(|e| e.origin == Some(crate::types::SourceOrigin::Ember))
+                .map(|e| (e.ip, e.tcp_port))
+                .collect()
+        })
     }
 
     /// Return non-expired sources that have UDP ports (without reask gating).
@@ -6210,6 +6240,37 @@ mod tests {
         assert!(pfs.sources.iter().all(|s| !s.hearsay), "they went first");
         assert!(!pfs.add_source_full(ip(2000), 4662, 0), "the rest are as good as any");
         assert!(!pfs.add_hearsay_source(ip(2001), 4662, 0));
+    }
+
+    /// The figure only ever grew, and was left at 0 for a download whose sources
+    /// all came from Ember before it had a worker.
+    #[test]
+    fn the_sources_via_ember_are_those_on_the_list_now() {
+        use crate::types::SourceOrigin::{Ember, Kad};
+        let hash = [0xB3; 16];
+        let ip = |i: u8| Ipv4Addr::new(80, 9, 3, i);
+        let mut pfs = PerFileSourceList::new(hash, 12);
+        let mut sm = SourceManager::new();
+        assert!(pfs.add_hearsay_source(ip(1), 4662, 0));
+        for (i, origin) in [(2, Ember), (3, Ember), (4, Kad)] {
+            assert!(pfs.add_source_full(ip(i), 4662, 0));
+            sm.register_source(hash, ip(i), 4662, Some(origin));
+        }
+        let count = |pfs: &PerFileSourceList, sm: &SourceManager| {
+            let found = sm.found_by_ember(&hash);
+            pfs.count_via_ember(|ip, port| found.contains(&(ip, port)))
+        };
+        assert_eq!(count(&pfs, &sm), 3);
+        pfs.set_on_queue(ip(1), 4662, None, None);
+        assert_eq!(count(&pfs, &sm), 3, "still where it came from once it answers");
+        for _ in 0..RETIRE_FAIL_COUNT {
+            pfs.set_failed_with_penalty(ip(2), 4662, 1, None);
+        }
+        pfs.retire_failing_sources();
+        assert_eq!(count(&pfs, &sm), 2);
+        assert!(pfs.add_source_full(ip(5), 4662, 0));
+        pfs.mark_via_ember(ip(5), 4662, None);
+        assert_eq!(count(&pfs, &sm), 3, "a firewalled one, known to the list alone");
     }
 
     /// Dead ones held their places for the hour it takes to give up on them, and

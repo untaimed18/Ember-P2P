@@ -69,6 +69,12 @@ pub const RELAY_ATTESTATION_CAP_PINNED_TARGET: u32 = 0x02;
 /// relay-candidate prune window (`broker.rs` tick) so a cryptographically
 /// valid ERAT cannot outlive the broker's retained candidates.
 pub const RELAY_ATTESTATION_MAX_TTL_SECS: u64 = 30 * 60;
+/// What we sign ours for. Up to 1.9.2 a verifier allowed for no difference
+/// between the clocks, so one signed for the full lifetime was refused by
+/// everybody whose clock was behind by more than its age.
+pub const RELAY_ATTESTATION_SIGNED_SECS: u64 = 25 * 60;
+/// How far the signer's clock may be ahead of ours.
+const RELAY_ATTESTATION_CLOCK_SKEW_SECS: u64 = 5 * 60;
 pub const MAX_RELAY_ATTESTATIONS: usize = 16;
 const RELAY_ATTESTATION_MAGIC: &[u8; 4] = b"ERAT";
 const RELAY_ATTESTATION_TRAILER_VERSION: u8 = 1;
@@ -124,8 +130,9 @@ pub struct ExchangeResult {
 }
 
 impl ExchangeResult {
+    /// Whether there is nothing in it for us: its peers are of no use.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.peers.is_empty() && self.relay_attestations.is_empty()
+        self.files.is_empty() && self.relay_attestations.is_empty()
     }
 }
 
@@ -153,11 +160,21 @@ pub type EmberPayloadGeneration = Arc<AtomicU64>;
 ///       for each source: ipv4(4) + tcp_port(u16 LE) + udp_port(u16 LE) + flags(u8)
 ///   + ember_peer_count(u16 LE) +
 ///     for each peer: ipv4(4) + tcp_port(u16 LE)
+///
+/// We send no peers and no relay attestations any more. Nothing ever dialled a
+/// peer named here, and naming them told one user of others; a relay serves its
+/// friends only, who get its attestation over their own session. Both are still
+/// read past, from Ember up to 1.9.2.
+pub fn build_source_payload(entries: &[EmberFileEntry]) -> Vec<u8> {
+    build_exchange_payload_within(entries, &[], &[], MAX_EPX_PAYLOAD)
+}
+
 #[cfg(test)]
 pub fn build_exchange_payload(entries: &[EmberFileEntry], peers: &[EmberPeer]) -> Vec<u8> {
     build_exchange_payload_with_relay_attestations(entries, peers, &[])
 }
 
+#[cfg(test)]
 pub fn build_exchange_payload_with_relay_attestations(
     entries: &[EmberFileEntry],
     peers: &[EmberPeer],
@@ -320,7 +337,9 @@ pub fn verify_relay_attestation(attestation: &RelayAttestation, now_unix: u64) -
     if attestation.expires_at_unix <= now_unix {
         return false;
     }
-    if attestation.expires_at_unix.saturating_sub(now_unix) > RELAY_ATTESTATION_MAX_TTL_SECS {
+    if attestation.expires_at_unix.saturating_sub(now_unix)
+        > RELAY_ATTESTATION_MAX_TTL_SECS + RELAY_ATTESTATION_CLOCK_SKEW_SECS
+    {
         return false;
     }
     let Some(vk) = crypto::verifying_key_from_bytes(&attestation.ed25519_pubkey) else {
@@ -831,9 +850,16 @@ mod tests {
             now
         ));
         assert!(!verify_relay_attestation(
-            &make_attestation(now + RELAY_ATTESTATION_MAX_TTL_SECS + 1),
+            &make_attestation(
+                now + RELAY_ATTESTATION_MAX_TTL_SECS + RELAY_ATTESTATION_CLOCK_SKEW_SECS + 1
+            ),
             now
         ));
+        // A clock behind the relay's must not turn a fresh one away.
+        for behind in [1, 60, RELAY_ATTESTATION_CLOCK_SKEW_SECS] {
+            let fresh = make_attestation(now + behind + RELAY_ATTESTATION_MAX_TTL_SECS);
+            assert!(verify_relay_attestation(&fresh, now), "{behind}s");
+        }
     }
 
     #[test]

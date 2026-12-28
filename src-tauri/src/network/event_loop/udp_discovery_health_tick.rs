@@ -1,4 +1,4 @@
-//! The 30 s heartbeat: offers our relay attestations to live friend sessions,
+//! The 30 s heartbeat: offers our relay attestation to live friend sessions,
 //! and logs UDP source-discovery counters when they change.
 
 use super::*;
@@ -11,32 +11,21 @@ pub(in crate::network) async fn on_udp_discovery_health_tick(
     ed25519_secret_key: [u8; 32],
     last_udp_discovery_health: &mut UdpDiscoveryHealthSnapshot,
 ) {
-    // Forward what we know about relays to every live friend
-    // session. This is the only channel that does not depend on
-    // sharing a swarm with the peer, which is exactly the case the
-    // relay broker starves in: attestations otherwise arrive only
-    // on EPX exchanges for files already being traded, so two
-    // friends alone together never accumulate any.
+    // Offer ourselves as a relay to every live friend session, the one
+    // channel that reaches them without a file in common.
     //
-    // Re-sent only when the set actually changes. A digest of the
-    // offered attestation hashes is cheaper to compare than the
-    // block and is stable across reorderings that carry no new
-    // information, so a steady-state pair exchanges nothing.
+    // Ourselves only. The relays we know are our friends', and naming one tells
+    // whoever hears of it that we are friends, and that friend's address. They
+    // are of use to its own friends alone, whom it tells itself.
+    //
+    // Re-sent only when our address does, or a refresh is due, so a
+    // steady-state pair exchanges next to nothing.
     {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut offer = state
-            .connection_broker
-            .as_ref()
-            .map(|b| b.gossipable_attestations(now_unix))
-            .unwrap_or_default();
-        // Lead with ourselves when we are usable as a relay. We
-        // are never in our own candidate list — that only holds
-        // relays learned from others — yet for a friend who has no
-        // peers at all we may be the only relay they can reach,
-        // and they cannot discover us any other way.
+        let mut offer = Vec::new();
         if let Some(mine) = sign_local_relay_attestation(
             state,
             settings,
@@ -47,19 +36,14 @@ pub(in crate::network) async fn on_udp_discovery_health_tick(
             // acts on this attestation presents its hash when dialling
             // us as a relay, and `accepts_attestation_hash` refuses
             // anything it was never told to expect. Signing mints a
-            // fresh expiry each tick, so the hash differs every time
-            // and the EPX path cannot cover it: without this the offer
-            // advertised a relay that answers every taker with
-            // REJECT_AUTH, and a node with no swarm traffic — the one
-            // this feature is for — never registered a hash at all.
+            // fresh expiry each tick, so the hash differs every time.
             let hash = ember::relay_attestation_hash(&mine);
             state
                 .relay_manager
                 .lock()
                 .await
                 .set_current_attestation_hash(hash, mine.expires_at_unix);
-            offer.truncate(ember::MAX_RELAY_ATTESTATIONS.saturating_sub(1));
-            offer.insert(0, mine);
+            offer.push(mine);
         }
         if !offer.is_empty() {
             let digest = relay_offer_digest(&offer, now_unix);
@@ -120,8 +104,8 @@ pub(in crate::network) async fn on_udp_discovery_health_tick(
             }
         }
         // Prune outside the "we have something to offer" branch:
-        // when every candidate expires at once the offer goes
-        // empty, and skipping the sweep then would let entries for
+        // with relaying off or no public address there is none,
+        // and skipping the sweep then would let entries for
         // departed friends accumulate for the life of the process
         // — the exact leak this guards against. Also ensures a
         // reconnecting friend is offered the set again.

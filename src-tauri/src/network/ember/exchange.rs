@@ -13,8 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    build_exchange_payload_with_relay_attestations, EmberFileEntry, EmberPeer, ExchangeResult,
-    RelayAttestation, MAX_EPX_FILES, MAX_EPX_PACKETS_PER_CONNECTION,
+    build_source_payload, EmberFileEntry, ExchangeResult, MAX_EPX_FILES,
+    MAX_EPX_PACKETS_PER_CONNECTION,
 };
 
 /// How long after one exchange a changed one is sent on the same connection.
@@ -58,21 +58,11 @@ fn listed_allowance(listed: &mut Listed, from: IpAddr, count: usize, now: Instan
 #[derive(Debug, Default)]
 pub struct EmberShare {
     files: HashMap<[u8; 16], EmberFileEntry>,
-    peers: Vec<EmberPeer>,
-    relay_attestations: Vec<RelayAttestation>,
 }
 
 impl EmberShare {
-    pub fn new(
-        files: Vec<EmberFileEntry>,
-        peers: Vec<EmberPeer>,
-        relay_attestations: Vec<RelayAttestation>,
-    ) -> Self {
-        Self {
-            files: files.into_iter().map(|file| (file.file_hash, file)).collect(),
-            peers,
-            relay_attestations,
-        }
+    pub fn new(files: Vec<EmberFileEntry>) -> Self {
+        Self { files: files.into_iter().map(|file| (file.file_hash, file)).collect() }
     }
 
     /// The file, if we have sources of it to tell.
@@ -85,14 +75,7 @@ impl EmberShare {
     fn payload_for<'a>(&self, files: impl Iterator<Item = &'a [u8; 16]>) -> Option<Vec<u8>> {
         let entries: Vec<EmberFileEntry> =
             files.filter_map(|hash| self.with_sources(hash)).cloned().collect();
-        if entries.is_empty() && self.peers.is_empty() && self.relay_attestations.is_empty() {
-            return None;
-        }
-        Some(build_exchange_payload_with_relay_attestations(
-            &entries,
-            &self.peers,
-            &self.relay_attestations,
-        ))
+        (!entries.is_empty()).then(|| build_source_payload(&entries))
     }
 }
 
@@ -234,7 +217,7 @@ mod tests {
     }
 
     fn share() -> EmberShare {
-        EmberShare::new(vec![file(A, 2), file(B, 1), file(C, 0)], Vec::new(), Vec::new())
+        EmberShare::new(vec![file(A, 2), file(B, 1), file(C, 0)])
     }
 
     fn files_in(payload: &[u8]) -> HashSet<[u8; 16]> {
@@ -267,14 +250,6 @@ mod tests {
             assert!(!session.due(1, now), "not looked up again for every packet");
             assert!(session.due(2, now + EPX_RESEND_INTERVAL), "but once sources may have turned up");
         }
-        // Known Ember peers still go to one that asked for a file we share.
-        let peer = EmberPeer { ip: Ipv4Addr::new(80, 9, 9, 9), tcp_port: 4662 };
-        let ours = EmberShare::new(vec![file(A, 1)], vec![peer], Vec::new());
-        let mut session = EpxSession::default();
-        session.name_file([0xD4; 16]);
-        let sent = parse_exchange_payload(&session.take(&ours, 1, now).unwrap()).unwrap();
-        assert!(sent.files.is_empty());
-        assert_eq!(sent.peers.len(), 1);
     }
 
     /// The versions in use list everything they download, so what we share with
@@ -282,7 +257,7 @@ mod tests {
     #[test]
     fn a_peers_own_list_names_the_files_we_have_in_common() {
         let (ours, now) = (share(), Instant::now());
-        let theirs = EmberShare::new(vec![file(B, 1), file([0xE5; 16], 1)], Vec::new(), Vec::new());
+        let theirs = EmberShare::new(vec![file(B, 1), file([0xE5; 16], 1)]);
         let list = theirs.payload_for([B, [0xE5; 16]].iter()).unwrap();
         let from = IpAddr::V4(Ipv4Addr::new(80, 7, 7, 1));
         let mut session = EpxSession::default();
@@ -346,7 +321,7 @@ mod tests {
     #[test]
     fn what_was_asked_for_goes_before_what_was_listed() {
         let hash = |i: u8| { let mut h = [i; 16]; h[0] = 1; h };
-        let ours = EmberShare::new((0..200).map(|i| file(hash(i), 100)).collect(), Vec::new(), Vec::new());
+        let ours = EmberShare::new((0..200).map(|i| file(hash(i), 100)).collect());
         let mut session = EpxSession::default();
         // Ember up to 1.9.2 sends its list before it asks for the file.
         let list = ExchangeResult {

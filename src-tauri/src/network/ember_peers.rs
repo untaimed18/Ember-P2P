@@ -9,13 +9,11 @@ use super::*;
 /// How long an Ember peer entry is considered fresh in `known_ember_peers`
 /// before `prune_stale_ember_peers` evicts it. 24h gives enough headroom
 /// that a peer who briefly went offline (NAT renewal, brief uptime gap)
-/// is still in the mesh on their next visit, while keeping advertisements
-/// from being polluted with weeks-old dead addresses.
+/// is still known on their next visit.
 pub(super) const KNOWN_EMBER_PEER_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-/// Hard cap on `known_ember_peers` size. Set to 10x `MAX_EPX_PEERS` so
-/// rebuilds have a diverse pool to rotate from while still keeping
-/// per-session memory bounded (≈12 KB worst case).
+/// Hard cap on `known_ember_peers` size, to keep per-session memory bounded
+/// (≈12 KB worst case).
 pub(super) const MAX_KNOWN_EMBER_PEERS: usize = 500;
 
 /// Hard cap on `ember_noise_keys` size. Each entry is roughly 50 bytes
@@ -32,8 +30,7 @@ pub(super) const MAX_KNOWN_EMBER_NOISE_KEYS: usize = 500;
 const MAX_EMBER_NOISE_KEYS_PER_IP: usize = 3;
 
 /// Insert or refresh an Ember peer in `known_ember_peers`. Returns true
-/// when this is the first time we've seen the address (caller uses that
-/// signal to mark `ember_payload_dirty`). When the map is at capacity
+/// when this is the first time we've seen the address. When the map is at capacity
 /// and we're inserting a brand-new entry, the oldest existing entry is
 /// evicted to make room — matches the LRU-by-timestamp policy that the
 /// pruner enforces against TTL.
@@ -57,9 +54,7 @@ pub(super) fn record_known_ember_peer(
     true
 }
 
-/// Drop entries older than `KNOWN_EMBER_PEER_TTL`. Called lazily before
-/// the EPX rebuild iterates the map so we never advertise a peer we
-/// haven't heard about in a day.
+/// Drop entries older than `KNOWN_EMBER_PEER_TTL`.
 pub(super) fn prune_stale_ember_peers(map: &mut HostPortMap<std::time::Instant>) {
     prune_stale_ember_peers_at(map, std::time::Instant::now());
 }
@@ -1855,9 +1850,7 @@ pub(super) const MAX_FRIEND_RELAY_OFFER_TRACKED: usize = 512;
 /// than refusing requests later: an unadvertised node is never asked, so peers
 /// spend their attempts on someone who will actually carry the traffic.
 ///
-/// Shared by the EPX payload builder and the friend-session relay offer so the
-/// two cannot advertise different things — in particular so that turning the
-/// setting off silences both.
+/// Only ever sent to friends, over their session.
 pub(super) fn sign_local_relay_attestation(
     state: &NetworkState,
     settings: &AppSettings,
@@ -1888,7 +1881,7 @@ pub(super) fn sign_local_relay_attestation(
         ed25519_pubkey,
         relay_ip,
         relay_port,
-        now_unix + ember::RELAY_ATTESTATION_MAX_TTL_SECS,
+        now_unix + ember::RELAY_ATTESTATION_SIGNED_SECS,
         ember::RELAY_ATTESTATION_CAP_RELAY_V1 | ember::RELAY_ATTESTATION_CAP_PINNED_TARGET,
     ))
 }
@@ -1924,49 +1917,23 @@ pub(super) fn relay_offer_digest(attestations: &[ember::RelayAttestation], now_u
     acc
 }
 
-/// Verify relay attestations and admit the survivors as broker candidates.
-///
-/// Shared by the EPX trailer and the friend-session relay offer, because the
-/// trust model is identical and must stay that way: every attestation is
-/// self-signed by the relay it names and checked here against its signature,
-/// expiry, TTL bound, capability bit and address class. Nothing about *who
-/// handed it over* is consulted, which is exactly what makes it safe for a
-/// friend to forward attestations it did not sign — a courier cannot forge one
-/// and cannot silently alter one.
-/// `introduced_by` identifies the peer that handed us this set, so the broker
-/// can bound any one of them. It plays no part in whether an attestation is
-/// accepted — that is decided by its own signature alone.
-pub(super) fn admit_relay_attestations(
+/// Admit the relays among `relay_attestations` that can serve us as broker
+/// candidates; see [`ember::broker::ConnectionBroker::add_friend_relays`].
+/// `introduced_by` is the peer that handed us the set, which is not the relays
+/// it names.
+pub(super) async fn admit_relay_attestations(
     state: &mut NetworkState,
     relay_attestations: &[ember::RelayAttestation],
     now_unix: u64,
     introduced_by: Option<[u8; 16]>,
     label: &str,
 ) -> usize {
-    let mut admitted = 0usize;
-    for attestation in relay_attestations {
-        // Our own attestation, handed back to us. It is perfectly valid — we
-        // signed it — so verification would pass and the broker would happily
-        // list us as our own relay, then try to bridge a transfer through
-        // ourselves. Routine now that friends forward the sets they receive.
-        if attestation.ed25519_pubkey == state.local_ed25519_pubkey {
-            continue;
-        }
-        if !ember::verify_relay_attestation(attestation, now_unix) {
-            debug!(
-                "{label}: rejected invalid relay attestation for {}:{}",
-                attestation.relay_ip, attestation.relay_port
-            );
-            continue;
-        }
-        if let Some(ref mut broker) = state.connection_broker {
-            let relay_ember_hash =
-                ember::crypto::verifying_key_from_bytes(&attestation.ed25519_pubkey)
-                    .map(|vk| ember::crypto::node_id_from_public_key(&vk));
-            broker.add_relay_candidate(attestation.clone(), relay_ember_hash, introduced_by);
-            admitted += 1;
-        }
-    }
+    let ours = state.local_ed25519_pubkey;
+    let Some(broker) = state.connection_broker.as_mut().filter(|_| !relay_attestations.is_empty()) else {
+        return 0;
+    };
+    let admitted = broker.add_friend_relays(relay_attestations, &ours, now_unix, introduced_by).await;
+    debug!("{label}: {admitted} of {} relay attestation(s) can serve us", relay_attestations.len());
     admitted
 }
 
@@ -2032,7 +1999,6 @@ pub(super) async fn note_connected_ember_peer(
     }
     if tcp_port > 0 && record_known_ember_peer(&mut state.known_ember_peers, ip, tcp_port) {
         state.stats.ember_peers = state.known_ember_peers.len() as u32;
-        state.ember_payload_dirty = true;
     }
     if udp_port == 0 {
         // The peer is now a known Ember host and will never be a DHT contact:

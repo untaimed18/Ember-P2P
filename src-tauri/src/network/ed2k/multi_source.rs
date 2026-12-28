@@ -8008,18 +8008,11 @@ async fn download_parts_from_source(
                         );
                         epx.name_listed(&result, &ember_payload.read().await.clone(), addr.ip());
                         if let (Some(etx), false) = (&event_tx, result.is_empty()) {
-                            let (entries, aich_roots) =
-                                super::transfer::epx_result_to_entries(&result);
+                            let entries = super::transfer::epx_result_to_entries(&result);
                             let _ = etx
                                 .send(DownloadEvent::EmberSources {
                                     transfer_id: transfer_id.clone(),
                                     entries,
-                                    aich_roots,
-                                    ember_peers: result
-                                        .peers
-                                        .iter()
-                                        .map(|p| (p.ip, p.tcp_port))
-                                        .collect(),
                                     relay_attestations: result.relay_attestations,
                                     from_ember_hash: peer_ember_hash,
                                     from_ip: addr.ip(),

@@ -712,10 +712,10 @@ pub struct NetworkStats {
     /// other at all.
     #[serde(default)]
     pub nat_type: String,
-    /// Ember Peer Exchange: total unique Ember peers encountered this session
+    /// Ember users connected to in the last 24 hours, or since the start
     #[serde(default)]
     pub ember_peers: u32,
-    /// Ember Peer Exchange: total sources received via EPX this session
+    /// Sources new to us that other Ember users named (EPX), this session
     #[serde(default)]
     pub epx_sources_received: u32,
     /// Current eD2K server connection status: "connected", "connecting", or "disconnected"
@@ -1357,8 +1357,8 @@ pub struct EmberDiagnostics {
     pub ember_dht_publishable_files: u32,
     /// Every source listed in an EPX payload we accepted, before any
     /// filtering. The denominator for EPX yield: compare against
-    /// `NetworkStats::epx_sources_received`, which counts only the sources
-    /// that reached a live download. A large gap means we are spending
+    /// `NetworkStats::epx_sources_received`, which counts only the ones that
+    /// were new to a download of ours. A large gap means we are spending
     /// bandwidth on exchanges that tell us nothing.
     #[serde(default)]
     pub epx_sources_offered: u32,

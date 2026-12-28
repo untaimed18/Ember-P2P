@@ -12,10 +12,7 @@ pub(super) async fn handle_epx_sources(
     state: &mut NetworkState,
     transfer_manager: &Arc<RwLock<TransferManager>>,
     source_manager: &Arc<RwLock<SourceManager>>,
-    local_index: &Arc<RwLock<LocalIndex>>,
     entries: &[([u8; 16], Vec<(Ipv4Addr, u16, u16, u8)>)],
-    aich_roots: &[([u8; 16], [u8; 20])],
-    ember_peers: &[(Ipv4Addr, u16)],
     relay_attestations: &[ember::RelayAttestation],
     // Ember identity of the peer this exchange came from, when one is bound.
     // Only used to charge relay attestations to an introducer.
@@ -27,30 +24,18 @@ pub(super) async fn handle_epx_sources(
     // Only our own DHT lookups know it; a peer's exchange carries neither.
     relay_targets: &HashMap<(Ipv4Addr, u16), ember::broker::RelayTarget>,
 ) -> usize {
-    state.ember_diagnostics.epx_events_received = state
-        .ember_diagnostics
-        .epx_events_received
-        .saturating_add(1);
-
     let mut total_injected = 0usize;
+    let mut total_new = 0usize;
     let mut total_sources_this_event = 0usize;
     let mut total_sources_offered = 0usize;
     let mut total_sources_filtered = 0usize;
-    let mut per_hash_persisted: HashMap<String, u32> = HashMap::new();
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Charged to the peer that sent them, exactly as a friend's forwarded
-    // offer is. Passing `None` here left EPX outside the per-introducer cap on
-    // the grounds that reaching this path requires sharing a swarm with us —
-    // but the global pool is small and evicts oldest-first, so one bound peer
-    // could fill it with self-signed attestations and displace every relay
-    // learned elsewhere. Sharing a swarm bounds who can try, not how much one
-    // of them gets. A peer whose HELLO bound no identity stays uncharged and
-    // is still held by the global cap alone.
-    admit_relay_attestations(state, relay_attestations, now_unix, from_ember_hash, label);
+    // Ember up to 1.9.2 still sends its own along.
+    admit_relay_attestations(state, relay_attestations, now_unix, from_ember_hash, label).await;
 
     let mut seen_files: HashSet<[u8; 16]> = HashSet::new();
     let mut looked_at = 0usize;
@@ -152,6 +137,7 @@ pub(super) async fn handle_epx_sources(
                     if stored_here {
                         stored_new = true;
                         pfs.mark_unverified_claim(ip, port);
+                        pfs.mark_via_ember(ip, port, None);
                     } else if !pfs.relay_may_help(ip, port) {
                         // Known, and in use some other way: the record says
                         // nothing we should break that off for.
@@ -183,9 +169,7 @@ pub(super) async fn handle_epx_sources(
                     state.ember_payload_dirty = true;
                     // Counted against the per-event ceiling like an injection.
                     total_sources_this_event += 1;
-                    *per_hash_persisted
-                        .entry(hex::encode(file_hash))
-                        .or_default() += 1;
+                    total_new += 1;
                 }
                 debug!(
                     "EPX source {ip}:{port} is firewalled; parked out of TCP dial ({label})"
@@ -243,13 +227,15 @@ pub(super) async fn handle_epx_sources(
                     port,
                     udp_port,
                     [0u8; 16],
-                    // Ember Peer Exchange: another peer passed it on.
-                    Some(crate::types::SourceOrigin::Exchange),
+                    Some(match teller {
+                        // Ember Peer Exchange: another peer passed it on.
+                        ember::ingest::SourceTeller::Peer => crate::types::SourceOrigin::Exchange,
+                        ember::ingest::SourceTeller::OwnLookup => crate::types::SourceOrigin::Ember,
+                    }),
                 );
             }
             if stats.persisted > 0 {
-                let hex = hex::encode(file_hash);
-                *per_hash_persisted.entry(hex).or_default() += 1;
+                total_new += 1;
             }
         }
         if total_sources_this_event >= ember::MAX_EPX_TOTAL_SOURCES {
@@ -257,135 +243,63 @@ pub(super) async fn handle_epx_sources(
         }
     }
 
-    // Pre-populate AICH root hashes received via EPX.
-    //
-    // EPX advertisements are unauthenticated, so a malicious peer could try
-    // to poison the map by being the first to announce a wrong root for a
-    // hash we haven't seen yet. To reduce the impact:
-    //   1. Only accept the EPX-supplied root when we have *no* local master
-    //      already (`aich_root_map` empty for this file).
-    //   2. Only trust the root if it matches an existing authoritative
-    //      source we already know (from a HashSet2 we retrieved ourselves
-    //      or from an in-progress transfer) — otherwise treat it as a
-    //      candidate and defer verification until recovery time
-    //      (`corrupt_blocks_from_aich_recovery` already rejects blocks that
-    //      don't reproduce the trusted master).
-    //
-    // The worst case is still that we try recovery against a bogus root and
-    // reject the recovery — no blocks are written to disk without matching
-    // the authoritative master.
-    for (file_hash, aich_root) in aich_roots {
-        if state.aich_root_map.contains_key(file_hash) {
-            continue;
-        }
-        // Honour the same soft cap the periodic save timer warns
-        // against. Refusing the insert (rather than evicting an
-        // entry) keeps the security invariant — every retained root
-        // came from a trusted hashset match — while bounding RAM
-        // growth from a flood of EPX-advertised roots.
-        if state.aich_root_map.len() >= MAX_AICH_ROOT_MAP_SOFT_CAP {
-            tracing::warn!(
-                "EPX: aich_root_map at soft cap ({}); skipping AICH pin for file {}",
-                MAX_AICH_ROOT_MAP_SOFT_CAP,
-                hex::encode(file_hash),
-            );
-            continue;
-        }
-        // L-EPX-AICH: `known2_64.met` is a flat list of recovery trees for
-        // *all* of our own locally-known files with no ed2k-hash binding —
-        // checking only `root_hash` membership let a peer pair a real root
-        // belonging to an unrelated file we happen to have locally with an
-        // arbitrary `file_hash`, poisoning that download's trusted AICH
-        // master (recovery-DoS: every genuine block then fails to verify
-        // against the wrong tree). Require the match to be specific to
-        // *this* ed2k hash: only trust the EPX root when our own local
-        // index's record for this exact file already carries the same
-        // AICH root (populated once we've hashed/verified the file
-        // ourselves — see the `aich_root_map` seeding in the EPX-rebuild
-        // timer). Anything else is deferred, never pinned.
-        let hash_hex = hex::encode(file_hash);
-        let matches_trusted = {
-            let index = local_index.read().await;
-            index.get_by_hash(&hash_hex).is_some_and(|fi| {
-                hex::decode(&fi.aich_hash)
-                    .ok()
-                    .is_some_and(|b| b.len() == 20 && b == aich_root)
-            })
-        };
-        if matches_trusted {
-            state.aich_root_map.insert(*file_hash, *aich_root);
-            tracing::debug!(
-                "EPX: pinned AICH root {} for file {} (matches our own local index record for this hash)",
-                hex::encode(aich_root),
-                hex::encode(file_hash)
-            );
-        } else {
-            tracing::debug!(
-                "EPX: deferring unverified AICH root {} for file {}",
-                hex::encode(aich_root),
-                hex::encode(file_hash)
-            );
-        }
+    if total_injected > 0 || total_new > 0 {
+        info!("Ember sources ({label}): {total_new} new, {total_injected} handed to downloads");
     }
-
-    // Track discovered Ember peers for mesh building. `record_known_ember_peer`
-    // refreshes the timestamp on existing entries so peers we still hear
-    // about don't get pruned by the TTL cycle.
-    let mut new_peers = false;
-    for &(ip, port) in ember_peers {
-        if state.ip_filter.is_blocked(ip) {
-            continue;
-        }
-        if state.banned_ips.contains(&ip) {
-            continue;
-        }
-        if record_known_ember_peer(&mut state.known_ember_peers, ip, port) {
-            new_peers = true;
-        }
-    }
-    if new_peers {
-        state.stats.ember_peers = state.known_ember_peers.len() as u32;
-        state.ember_payload_dirty = true;
-    }
-
-    // Recorded whether or not anything was injected: an exchange that offered
-    // hundreds of sources and yielded none is the case worth seeing, and it is
-    // indistinguishable from a quiet network without these.
-    state.ember_diagnostics.epx_sources_offered = state
-        .ember_diagnostics
-        .epx_sources_offered
-        .saturating_add(total_sources_offered as u32);
-    state.ember_diagnostics.epx_sources_filtered = state
-        .ember_diagnostics
-        .epx_sources_filtered
-        .saturating_add(total_sources_filtered as u32);
-
-    if total_injected > 0 {
-        state.stats.epx_sources_received = state
-            .stats
-            .epx_sources_received
-            .saturating_add(total_injected as u32);
-        state.ember_payload_dirty = true;
-
-        let mut mgr = transfer_manager.write().await;
-        for t in mgr.active.values_mut() {
-            if t.direction == TransferDirection::Download {
-                if let Some(&count) = per_hash_persisted.get(&t.file_hash) {
-                    t.ember_sources = t.ember_sources.saturating_add(count);
-                }
-            }
-        }
-        for t in mgr.queue.iter_mut() {
-            if t.direction == TransferDirection::Download {
-                if let Some(&count) = per_hash_persisted.get(&t.file_hash) {
-                    t.ember_sources = t.ember_sources.saturating_add(count);
-                }
-            }
-        }
-        info!("Ember Peer Exchange ({label}): injected {total_injected} sources");
+    // Our own lookups are no exchange with anybody.
+    if teller == ember::ingest::SourceTeller::Peer {
+        // Recorded whether or not anything was new: an exchange that offered
+        // hundreds of sources and yielded none is the case worth seeing, and it
+        // is indistinguishable from a quiet network without these.
+        let diag = &mut state.ember_diagnostics;
+        diag.epx_events_received = diag.epx_events_received.saturating_add(1);
+        diag.epx_sources_offered = diag.epx_sources_offered.saturating_add(total_sources_offered as u32);
+        diag.epx_sources_filtered = diag.epx_sources_filtered.saturating_add(total_sources_filtered as u32);
+        state.stats.epx_sources_received =
+            state.stats.epx_sources_received.saturating_add(total_new as u32);
     }
 
     total_injected
+}
+
+/// Bring the "via Ember" figure of each download up to date with its list:
+/// those of its sources that the Ember Network or another Ember user named.
+///
+/// Counted afresh rather than added to as they come in, which missed the ones
+/// for a download that had no worker yet, and never took off any that left.
+pub(super) async fn refresh_ember_source_counts(
+    state: &NetworkState,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    source_manager: &Arc<RwLock<SourceManager>>,
+) {
+    let counts: HashMap<&String, u32> = {
+        let sm = source_manager.read().await;
+        state
+            .per_file_sources
+            .iter()
+            .map(|(tid, pfs)| {
+                let found = sm.found_by_ember(&pfs.file_hash);
+                (tid, pfs.count_via_ember(|ip, port| found.contains(&(ip, port))))
+            })
+            .collect()
+    };
+    let count_of = |t: &Transfer| {
+        let count = counts.get(&t.id).copied().unwrap_or(0);
+        // The total beside it can lag behind the list.
+        if t.sources > 0 { count.min(t.sources) } else { count }
+    };
+    let stale = |t: &Transfer| t.direction == TransferDirection::Download && t.ember_sources != count_of(t);
+    {
+        let mgr = transfer_manager.read().await;
+        if !mgr.active.values().chain(mgr.queue.iter()).any(stale) {
+            return;
+        }
+    }
+    let mut mgr = transfer_manager.write().await;
+    let mgr = &mut *mgr;
+    for t in mgr.active.values_mut().chain(mgr.queue.iter_mut()).filter(|t| stale(t)) {
+        t.ember_sources = count_of(t);
+    }
 }
 
 pub(super) fn try_inject_source(

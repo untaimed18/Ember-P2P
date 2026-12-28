@@ -21,31 +21,20 @@ pub(super) fn is_filtered_source_ip(ip: &std::net::Ipv4Addr) -> bool {
     crate::security::is_special_use_v4(*ip)
 }
 
-/// Convert parsed EPX result into the flattened vectors used by DownloadEvent.
+/// The files of a parsed EPX list with their sources, flat, as DownloadEvent
+/// carries them.
+#[allow(clippy::type_complexity)]
 pub(crate) fn epx_result_to_entries(
     result: &crate::network::ember::ExchangeResult,
-) -> (
-    Vec<([u8; 16], Vec<(std::net::Ipv4Addr, u16, u16, u8)>)>,
-    Vec<([u8; 16], [u8; 20])>,
-) {
-    let entries = result
+) -> Vec<([u8; 16], Vec<(std::net::Ipv4Addr, u16, u16, u8)>)> {
+    result
         .files
         .iter()
         .map(|e| {
-            let srcs = e
-                .sources
-                .iter()
-                .map(|s| (s.ip, s.tcp_port, s.udp_port, s.flags))
-                .collect();
-            (e.file_hash, srcs)
+            let sources = e.sources.iter().map(|s| (s.ip, s.tcp_port, s.udp_port, s.flags)).collect();
+            (e.file_hash, sources)
         })
-        .collect();
-    let aich_roots = result
-        .files
-        .iter()
-        .filter_map(|e| e.aich_root.map(|r| (e.file_hash, r)))
-        .collect();
-    (entries, aich_roots)
+        .collect()
 }
 
 const MAX_DECOMPRESSED_COMPRESSED_PART: usize = 10 * 1024 * 1024;
@@ -940,8 +929,6 @@ pub enum DownloadEvent {
     EmberSources {
         transfer_id: String,
         entries: Vec<([u8; 16], Vec<(std::net::Ipv4Addr, u16, u16, u8)>)>,
-        aich_roots: Vec<([u8; 16], [u8; 20])>,
-        ember_peers: Vec<(std::net::Ipv4Addr, u16)>,
         relay_attestations: Vec<crate::network::ember::RelayAttestation>,
         /// Ember identity of the peer that sent this exchange, when its HELLO
         /// bound one. Carried so the connection broker can charge any relay

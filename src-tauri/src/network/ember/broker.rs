@@ -48,10 +48,12 @@ const RELAY_BUSY_BACKOFF: Duration = Duration::from_secs(60);
 /// attempt and could evict the relay as unreachable.
 const MAX_ATTEMPTS_PER_RELAY: usize = super::relay::MAX_RELAY_SESSIONS_PER_REQUESTER;
 /// Prefer fresh candidates when picking a relay; older-but-still-retained
-/// entries remain until `RELAY_CANDIDATE_PRUNE_MAX_AGE`.
-const RELAY_CANDIDATE_PICK_MAX_AGE: Duration = Duration::from_secs(600);
-/// Must match `super::RELAY_ATTESTATION_MAX_TTL_SECS` so broker retention
-/// cannot outlive (or trail) cryptographically accepted ERAT lifetimes.
+/// entries remain until `RELAY_CANDIDATE_PRUNE_MAX_AGE`. A friend's relay offers
+/// itself anew every `RELAY_OFFER_REFRESH_SECS` (10 minutes); at just that, it
+/// was skipped each time the next offer was a moment late.
+const RELAY_CANDIDATE_PICK_MAX_AGE: Duration = Duration::from_secs(900);
+/// Counted from when a relay was last offered. Its own signed expiry is checked
+/// as well, and may end it sooner.
 const RELAY_CANDIDATE_PRUNE_MAX_AGE: Duration =
     Duration::from_secs(super::RELAY_ATTESTATION_MAX_TTL_SECS);
 
@@ -146,11 +148,7 @@ pub struct RelayCandidate {
     pub ip: Ipv4Addr,
     pub port: u16,
     pub attestation_hash: [u8; 32],
-    /// The attestation this candidate was admitted with, kept whole rather
-    /// than reduced to its hash so it can be forwarded to a friend whose own
-    /// swarm never produced one (see `gossipable_attestations`). The hash
-    /// alone is useless to a third party: they cannot verify a signature they
-    /// do not have.
+    /// The attestation this candidate was admitted with.
     pub attestation: super::RelayAttestation,
     pub ember_hash: Option<[u8; 16]>,
     /// Consecutive failed relay attempts against this candidate, reset by any
@@ -164,8 +162,8 @@ pub struct RelayCandidate {
     pub failures: u32,
     /// Until when this relay is skipped because it declined to serve us.
     ///
-    /// A relay carries only its friends' traffic, and attestations reach us
-    /// through public EPX, so most candidates will always say no. That is a
+    /// A relay carries only its friends' traffic, and we may have been taken off
+    /// its list since. That is a
     /// working relay answering correctly, so it is not a failure to evict it
     /// for, but picking it again straight away only spent the source's
     /// attempts on a relay that cannot help. Set when the relay answers
@@ -713,7 +711,50 @@ impl ConnectionBroker {
         }
     }
 
-    /// Add a relay-capable peer discovered via EPX. `expires_at_unix` must
+    /// Add the relays among `attestations` that could carry our traffic, and
+    /// return how many.
+    ///
+    /// A relay serves its own friends and nobody else, so one that is no friend
+    /// of ours nearly always refuses; the exception is somebody who has added us
+    /// and waits for our answer. Kept anyway, such entries were what most of
+    /// this small list consisted of, and as anybody can sign one, a single peer
+    /// could push out the relays that work.
+    ///
+    /// Each is self-signed by the relay it names and checked against that. Who
+    /// handed it over plays no part: Ember up to 1.9.2 passes on others' too, and
+    /// a courier can neither forge nor alter one. `ours` is our own key: our
+    /// attestation comes back to us as valid as any.
+    pub async fn add_friend_relays(
+        &mut self,
+        attestations: &[super::RelayAttestation],
+        ours: &[u8; 32],
+        now_unix: u64,
+        introduced_by: Option<[u8; 16]>,
+    ) -> usize {
+        if let Some(friend_hashes) = &self.friend_hashes {
+            self.friends = friend_hashes.read().await.clone();
+        }
+        let mut added = 0;
+        for attestation in attestations.iter().filter(|a| a.ed25519_pubkey != *ours) {
+            let relay = super::crypto::verifying_key_from_bytes(&attestation.ed25519_pubkey)
+                .map(|key| super::crypto::node_id_from_public_key(&key));
+            if !relay.is_some_and(|relay| self.friends.contains(&relay)) {
+                continue;
+            }
+            if !super::verify_relay_attestation(attestation, now_unix) {
+                debug!(
+                    "Broker: invalid relay attestation for {}:{}",
+                    attestation.relay_ip, attestation.relay_port
+                );
+                continue;
+            }
+            self.add_relay_candidate(attestation.clone(), relay, introduced_by);
+            added += 1;
+        }
+        added
+    }
+
+    /// Add a relay. `expires_at_unix` must
     /// come from the verified `RelayAttestation` this candidate was
     /// admitted with (see `verify_relay_attestation` at the call site) —
     /// it is the caller's job to have already checked the signature.
@@ -834,28 +875,6 @@ impl ConnectionBroker {
             relay_sessions: 0,
             expires_at_unix,
         });
-    }
-
-    /// Attestations worth forwarding to a friend, newest first and capped at
-    /// the wire limit.
-    ///
-    /// Only unexpired ones are offered: a friend cannot use an attestation
-    /// that its own `verify_relay_attestation` will reject, and sending it
-    /// would just be noise. This is deliberately *all* we know rather than
-    /// only what we signed ourselves — the point is that a pair with no swarm
-    /// in common can still learn relays through whichever of them has peers.
-    pub fn gossipable_attestations(&self, now_unix: u64) -> Vec<super::RelayAttestation> {
-        let mut fresh: Vec<&RelayCandidate> = self
-            .relay_candidates
-            .iter()
-            .filter(|c| c.expires_at_unix > now_unix)
-            .collect();
-        fresh.sort_by_key(|c| c.last_seen.elapsed());
-        fresh
-            .into_iter()
-            .take(super::MAX_RELAY_ATTESTATIONS)
-            .map(|c| c.attestation.clone())
-            .collect()
     }
 
     /// Pick the best available relay candidate that is not already carrying
@@ -1209,55 +1228,40 @@ mod tests {
         assert_eq!(picked.map(|c| c.ip), Some(Ipv4Addr::new(8, 8, 8, 8)));
     }
 
-    /// What we forward to a friend is everything still valid, not only what we
-    /// signed — a friend with no swarm of its own is exactly who benefits from
-    /// relays we learned elsewhere. Expired entries are withheld because the
-    /// recipient's own verification would reject them anyway.
-    #[test]
-    fn gossipable_attestations_offers_fresh_candidates_only() {
+    /// Nobody but a friend's relay will carry anything for us, and anyone can
+    /// sign for a relay of their own, so no other gets a place in the list.
+    #[tokio::test]
+    async fn only_a_friends_own_attestation_makes_a_relay_candidate() {
+        use crate::network::ember::{crypto, sign_relay_attestation, RELAY_ATTESTATION_CAP_RELAY_V1};
+        let now = unix_now();
+        let relay = |seed: u8, last: u8, expires| {
+            let key = crypto::signing_key_from_bytes(&[seed; 32]);
+            let public = key.verifying_key().to_bytes();
+            let ip = Ipv4Addr::new(8, 8, 4, last);
+            let signed =
+                sign_relay_attestation(&key, public, ip, 4662, expires, RELAY_ATTESTATION_CAP_RELAY_V1);
+            (crypto::node_id_from_public_key(&key.verifying_key()), signed)
+        };
         let (tx, _rx) = mpsc::channel(16);
         let mut broker = ConnectionBroker::new("http://localhost".into(), tx);
-        let now = unix_now();
-        let fresh = now + 600;
-        let stale = now.saturating_sub(1);
+        let (friend, good) = relay(1, 1, now + 600);
+        let (late_friend, theirs) = relay(2, 2, now + 600);
+        let (us, ours) = relay(3, 3, now + 600);
+        let shared = friends(&[friend, us]);
+        broker.set_friend_hashes(shared.clone());
 
-        broker.add_relay_candidate(
-            attestation(Ipv4Addr::new(1, 1, 1, 1), 4662, fresh),
-            None,
-            None,
-        );
-        broker.add_relay_candidate(
-            attestation(Ipv4Addr::new(2, 2, 2, 2), 4663, stale),
-            None,
-            None,
-        );
+        let mut altered = good.clone();
+        altered.relay_ip = Ipv4Addr::new(8, 8, 4, 99);
+        let (_, expired) = relay(1, 5, now - 1);
+        let offered = [altered, expired, theirs.clone(), ours.clone(), good];
+        let our_key = ours.ed25519_pubkey;
+        assert_eq!(broker.add_friend_relays(&offered, &our_key, now, None).await, 1);
+        let held: Vec<_> = broker.relay_candidates.iter().map(|c| (c.ip, c.ember_hash)).collect();
+        assert_eq!(held, [(Ipv4Addr::new(8, 8, 4, 1), Some(friend))]);
 
-        let offer = broker.gossipable_attestations(now);
-        assert_eq!(offer.len(), 1);
-        assert_eq!(offer[0].relay_ip, Ipv4Addr::new(1, 1, 1, 1));
-    }
-
-    /// The offer is capped at the wire limit so a well-connected node cannot
-    /// build a block the receiver will refuse to parse.
-    #[test]
-    fn gossipable_attestations_respects_the_wire_cap() {
-        let (tx, _rx) = mpsc::channel(16);
-        let mut broker = ConnectionBroker::new("http://localhost".into(), tx);
-        let now = unix_now();
-        let fresh = now + 600;
-
-        for i in 0..(crate::network::ember::MAX_RELAY_ATTESTATIONS as u8 + 5) {
-            broker.add_relay_candidate(
-                attestation(Ipv4Addr::new(10, 0, 0, i), 4662, fresh),
-                None,
-                None,
-            );
-        }
-
-        assert_eq!(
-            broker.gossipable_attestations(now).len(),
-            crate::network::ember::MAX_RELAY_ATTESTATIONS
-        );
+        // The friend list is read each time, not as it was at the start.
+        shared.write().await.insert(late_friend);
+        assert_eq!(broker.add_friend_relays(&[theirs], &our_key, now, None).await, 1);
     }
 
     /// A relay serves only its friends, so a friend's relay wins over a

@@ -1,25 +1,34 @@
 //! The Ember refresh tick: prunes stale peers and Noise keys every tick, and
-//! when the advertised Ember payload is dirty rebuilds the exchange payload
-//! (AICH roots, relay attestation, known peers).
+//! rebuilds what we could share over EPX when that has changed.
 
 use super::*;
+use std::collections::BTreeSet;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn on_ember_refresh_tick(
     state: &mut NetworkState,
     local_index: &Arc<RwLock<LocalIndex>>,
-    settings: &AppSettings,
     transfer_manager: &Arc<RwLock<TransferManager>>,
     source_manager: &Arc<RwLock<SourceManager>>,
     known_files: &KnownFileList,
     shared_ember_payload: &ember::SharedEmberPayload,
     ember_payload_generation: &ember::EmberPayloadGeneration,
-    ed25519_pubkey: [u8; 32],
-    ed25519_secret_key: [u8; 32],
 ) {
     // Ahead of the dirty check: these caches age on the clock, and a node that
     // only seeds or only searches never dirties the payload.
     prune_ember_peer_caches(state, transfer_manager, local_index);
+    // Whatever ends a download or makes it private, its sources go no further.
+    // Asked here rather than of each place that can do either.
+    // Nothing is shared until known.met is read, which says what is private.
+    let downloads = if known_files.is_authoritative() {
+        shareable_downloads(&*transfer_manager.read().await)
+    } else {
+        BTreeSet::new()
+    };
+    if downloads != state.ember_share_downloads {
+        state.ember_share_downloads = downloads;
+        state.ember_payload_dirty = true;
+    }
     if !state.ember_payload_dirty {
         return;
     }
@@ -52,13 +61,6 @@ pub(in crate::network) async fn on_ember_refresh_tick(
         }
     }
 
-    let local_relay_attestation = sign_local_relay_attestation(
-        state,
-        settings,
-        &ed25519_secret_key,
-        ed25519_pubkey,
-    );
-
     let entries = {
         let restricted = {
             let idx = local_index.read().await;
@@ -71,7 +73,7 @@ pub(in crate::network) async fn on_ember_refresh_tick(
         // Finished downloads have left both lists, and their sources with them.
         for transfer in mgr.active.values().chain(mgr.queue.iter()) {
             if transfer.direction != TransferDirection::Download
-                || matches!(transfer.status, TransferStatus::Completed | TransferStatus::Failed)
+                || !download_is_unfinished(transfer)
                 || !transfer_may_advertise_partial(known_files, &restricted, transfer)
             {
                 continue;
@@ -109,7 +111,8 @@ pub(in crate::network) async fn on_ember_refresh_tick(
             file_entries.push(ember::EmberFileEntry {
                 file_hash,
                 file_size: transfer.total_size,
-                aich_root: state.aich_root_map.get(&file_hash).copied(),
+                // Kept by nobody: a root was only believed by those who had it.
+                aich_root: None,
                 sources,
             });
         }
@@ -117,45 +120,33 @@ pub(in crate::network) async fn on_ember_refresh_tick(
         file_entries
     };
 
-    // Build peer discovery list from previously-discovered peers
-    // (we don't have IP:port for session keys — they're ember
-    // hashes — so the EPX peer section is sourced entirely from
-    // the timestamped `known_ember_peers` map). Prefer most
-    // recently-seen peers so the wire payload reflects current
-    // mesh activity rather than whatever the HashMap iteration
-    // order happens to surface.
-    let ember_peers: Vec<ember::EmberPeer> = {
-        let mut candidates: Vec<((Ipv4Addr, u16), std::time::Instant)> = state
-            .known_ember_peers
-            .iter()
-            .filter(|((ip, _), _)| !state.ip_filter.is_blocked_readonly(*ip))
-            .map(|((ip, port), ts)| ((*ip, *port), *ts))
-            .collect();
-        candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
-        candidates
-            .into_iter()
-            .take(ember::MAX_EPX_PEERS)
-            .map(|((ip, port), _)| ember::EmberPeer { ip, tcp_port: port })
-            .collect()
-    };
-
-    let relay_attestations = local_relay_attestation
-        .as_ref()
-        .map(|a| vec![a.clone()])
-        .unwrap_or_default();
-    if let Some(attestation) = local_relay_attestation.as_ref() {
-        let hash = ember::relay_attestation_hash(attestation);
-        state
-            .relay_manager
-            .lock()
-            .await
-            .set_current_attestation_hash(hash, attestation.expires_at_unix);
-    }
-
-    *shared_ember_payload.write().await =
-        Arc::new(ember::exchange::EmberShare::new(entries, ember_peers, relay_attestations));
+    *shared_ember_payload.write().await = Arc::new(ember::exchange::EmberShare::new(entries));
     ember_payload_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     state.ember_payload_dirty = false;
+}
+
+/// A stopped download is not: its sources were let go.
+fn download_is_unfinished(transfer: &Transfer) -> bool {
+    transfer.direction == TransferDirection::Download
+        && !matches!(
+            transfer.status,
+            TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Stopped
+        )
+}
+
+/// The downloads whose sources others may be told of, as far as the row itself
+/// says; files restricted since are withdrawn as that happens.
+fn shareable_downloads(mgr: &TransferManager) -> BTreeSet<String> {
+    mgr.active
+        .values()
+        .chain(mgr.queue.iter())
+        .filter(|transfer| {
+            download_is_unfinished(transfer)
+                && !transfer.friends_only
+                && !crate::sharing::feed_downloads::is_private(&transfer.id)
+        })
+        .map(|transfer| transfer.id.clone())
+        .collect()
 }
 
 fn prune_ember_peer_caches(
@@ -163,8 +154,7 @@ fn prune_ember_peer_caches(
     transfer_manager: &Arc<RwLock<TransferManager>>,
     local_index: &Arc<RwLock<LocalIndex>>,
 ) {
-    // Drop entries older than `KNOWN_EMBER_PEER_TTL` so we never
-    // advertise a peer we haven't heard from in a day. Cheap O(N)
+    // Drop entries older than `KNOWN_EMBER_PEER_TTL`. Cheap O(N)
     // sweep — N is hard-capped at MAX_KNOWN_EMBER_PEERS = 500. The
     // sibling Noise-key cache uses the same TTL so prune it on the
     // same cadence.
@@ -212,12 +202,63 @@ fn prune_ember_peer_caches(
     let pruned_after = state.known_ember_peers.len();
     if pruned_after != pruned_before {
         state.stats.ember_peers = pruned_after as u32;
-        // The advertised peer list is built from this map.
-        state.ember_payload_dirty = true;
         tracing::debug!(
             "Pruned {} stale Ember peer(s) (now {})",
             pruned_before - pruned_after,
             pruned_after
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn download(id: &str) -> Transfer {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "file_name": "movie.bin",
+            "file_hash": "00".repeat(16),
+            "peer_id": "",
+            "peer_name": "",
+            "direction": "download",
+            "status": "active",
+            "progress": 10.0,
+            "speed": 0,
+            "total_size": 100,
+            "transferred": 10,
+            "started_at": 0,
+        }))
+        .unwrap()
+    }
+
+    /// A cancelled download stayed on what others were told until some other
+    /// download changed.
+    #[test]
+    fn what_we_could_share_changes_with_any_way_a_download_ends() {
+        let mut mgr = TransferManager::new(4);
+        for id in ["a", "b"] {
+            mgr.active.insert(id.into(), download(id));
+        }
+        mgr.queue.push_back(download("waiting"));
+        let mut upload = download("up");
+        upload.direction = TransferDirection::Upload;
+        mgr.active.insert("up".into(), upload);
+        let ids = |mgr: &TransferManager| shareable_downloads(mgr).into_iter().collect::<Vec<_>>();
+        assert_eq!(ids(&mgr), ["a", "b", "waiting"]);
+
+        let mut set = |id: &str, change: &dyn Fn(&mut Transfer)| {
+            change(mgr.active.get_mut(id).unwrap());
+            let now = ids(&mgr);
+            mgr.active.insert(id.into(), download(id));
+            now
+        };
+        for status in [TransferStatus::Failed, TransferStatus::Completed, TransferStatus::Stopped] {
+            assert_eq!(set("a", &|t| t.status = status.clone()), ["b", "waiting"], "{status:?}");
+        }
+        assert_eq!(set("a", &|t| t.friends_only = true), ["b", "waiting"]);
+        assert_eq!(set("a", &|t| t.status = TransferStatus::Paused), ["a", "b", "waiting"]);
+        mgr.active.remove("a");
+        assert_eq!(ids(&mgr), ["b", "waiting"], "cancelled");
     }
 }

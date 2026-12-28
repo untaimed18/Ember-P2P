@@ -4171,8 +4171,6 @@ pub enum UploadEventKind {
     /// Sources discovered via Ember Peer Exchange from an incoming Ember peer.
     EmberSources {
         entries: Vec<([u8; 16], Vec<(std::net::Ipv4Addr, u16, u16, u8)>)>,
-        aich_roots: Vec<([u8; 16], [u8; 20])>,
-        ember_peers: Vec<(std::net::Ipv4Addr, u16)>,
         relay_attestations: Vec<crate::network::ember::RelayAttestation>,
         /// Ember identity of the peer that sent this exchange, when its HELLO
         /// bound one. See the matching field on `DownloadEvent::EmberSources`.
@@ -4360,10 +4358,8 @@ pub enum UploadEventKind {
         status: u8,
         nonce: [u8; 16],
     },
-    /// A friend forwarded the relay attestations it knows about. Lets a pair
-    /// with no swarm in common populate their brokers, which is otherwise
-    /// impossible: attestations only ever arrive on EPX exchanges for files
-    /// you are already trading, so an isolated pair starves.
+    /// A friend offered to relay for us. Up to 1.9.2 it also forwards the relays
+    /// it knows.
     EmberRelayOffer {
         ember_hash: [u8; 16],
         attestations: Vec<crate::network::ember::RelayAttestation>,
@@ -16127,14 +16123,11 @@ impl UploadHandler {
                                 debug!("Received EPX from uploading peer {peer_addr} ({} files, {} peers, {} relay attestations)", result.files.len(), result.peers.len(), result.relay_attestations.len());
                                 epx.name_listed(&result, &self.ember_payload.read().await.clone(), budget_ip(peer_addr.ip()));
                                 if !result.is_empty() {
-                                    let (entries, aich_roots) = super::transfer::epx_result_to_entries(&result);
-                                    let ember_peers = result.peers.iter().map(|p| (p.ip, p.tcp_port)).collect();
+                                    let entries = super::transfer::epx_result_to_entries(&result);
                                     let _ = self.upload_event_tx.send(UploadEvent {
                                         transfer_id: transfer_id.clone().unwrap_or_default(),
                                         kind: UploadEventKind::EmberSources {
                                             entries,
-                                            aich_roots,
-                                            ember_peers,
                                             relay_attestations: result.relay_attestations,
                                             from_ember_hash: peer_ember_hash,
                                             from_ip: budget_ip(peer_addr.ip()),

@@ -1545,8 +1545,8 @@ pub async fn connect_to_peer_relay(
         // against it. Capacity in particular is what the most-used relays say,
         // and a bad target is a statement about the source we named.
         let reason = payload.first().copied();
-        // `REJECT_AUTH` is also the answer to a non-friend requester, which is
-        // most of the relays public EPX tells us about.
+        // `REJECT_AUTH` is also the answer to a requester that is no friend of
+        // the relay's, or no longer one.
         if reason == Some(REJECT_AUTH) {
             return Err(RelayDialError::refused_requester(
                 "relay peer rejected request: not a friend, or unknown attestation",
@@ -1860,9 +1860,9 @@ fn is_public_relay_target(ip: Ipv4Addr) -> bool {
 /// Second, the requester must be a friend. Carrying someone else's transfer
 /// spends this node's uplink, a session slot and a QUIC connection to a
 /// caller-chosen address; possession of the relay attestation hash is not a
-/// relationship that justifies that, because attestations are gossiped onward
-/// in EPX relay-offer blocks and so reach every peer that has seen one of ours
-/// and every peer *they* passed it to. Server-side relay is already
+/// relationship that justifies that, because Ember up to 1.9.2 passes
+/// attestations on, and one of ours reaches every peer that has been handed it.
+/// Server-side relay is already
 /// friends-only, so this keeps the two transports on one policy. Strangers
 /// still use this endpoint for the relay-target handoff and hole-punched
 /// direct connections; neither goes through this gate.

@@ -884,14 +884,13 @@ pub(super) struct NetworkState {
     pub(super) share_browsing_shared: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the EPX payload needs rebuilding (set on source changes, cleared after rebuild)
     pub(super) ember_payload_dirty: bool,
-    /// Known Ember peer addresses for peer discovery mesh building.
-    /// Value is the last time we saw this peer (either by direct connect or
-    /// via EPX from another peer). Stale entries are pruned by
-    /// `prune_stale_ember_peers` against `KNOWN_EMBER_PEER_TTL` and the
-    /// total set is capped at `MAX_KNOWN_EMBER_PEERS` to prevent unbounded
-    /// growth on long-running sessions. The wire cap is much smaller
-    /// (`ember::MAX_EPX_PEERS = 50`); the in-memory headroom exists so we
-    /// can rotate which subset gets advertised across rebuilds.
+    /// The downloads it was last built from; see `shareable_downloads`.
+    pub(super) ember_share_downloads: std::collections::BTreeSet<String>,
+    /// Ember users we have been connected to, and when last. Counted for the
+    /// user, and vouches for their hosts (see `ember_session_introduced_among`),
+    /// so never filled from what others say. Pruned by
+    /// `prune_stale_ember_peers` against `KNOWN_EMBER_PEER_TTL`, and capped at
+    /// `MAX_KNOWN_EMBER_PEERS`.
     pub(super) known_ember_peers: HostPortMap<std::time::Instant>,
     /// `(ip, port) -> (noise_pub, last_seen)` cache populated from KAD
     /// source publishes that carry `kad::publish::EMBER_NOISE_PUB_TAG`.
@@ -1241,7 +1240,7 @@ pub(super) struct NetworkState {
     /// upload listener needing to re-subscribe; the upload server
     /// already holds an `Arc` clone of this same handle.
     pub(super) antileech: crate::security::antileech::SharedAntiLeechFilter,
-    /// Mapping of ed2k file hash → AICH root hash for EPX payload
+    /// Mapping of ed2k file hash → AICH root hash we trust for it
     pub(super) aich_root_map: HashMap<[u8; 16], [u8; 20]>,
     /// When each callback placeholder row was inserted. Monotonic: on the wall
     /// clock a step back kept a placeholder that would never resolve on screen
@@ -1434,9 +1433,8 @@ pub(super) struct NetworkState {
     /// the event that should invalidate this.
     pub(super) friend_relay_offer_sent: HashMap<[u8; 16], (u64, u64)>,
     /// Our own Ed25519 public key, so relay admission can recognise our own
-    /// attestation coming back to us. Gossip makes that routine: we hand a
-    /// friend our attestation, the friend folds it into the set it forwards,
-    /// and it returns on the next exchange. Admitting it would let the broker
+    /// attestation coming back to us: a friend on 1.9.2 or older folds it into
+    /// the set it forwards, and it returns on the next exchange. Admitting it would let the broker
     /// pick us as our own relay.
     pub(super) local_ed25519_pubkey: [u8; 32],
     /// When each friend's last accepted relay offer was processed.

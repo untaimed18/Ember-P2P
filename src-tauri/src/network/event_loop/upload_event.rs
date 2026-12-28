@@ -395,10 +395,10 @@ pub(in crate::network) async fn on_upload_event(
         }
     }
 
-    // A friend forwarded the relay attestations it knows. Each is
-    // verified against its own signature before admission, so the
-    // friend is trusted only to deliver bytes, not to vouch for
-    // them — the same standard the EPX trailer is held to.
+    // A friend offered to relay for us; up to 1.9.2 it also forwards
+    // the relays it knows. Each is verified against its own signature
+    // before admission, so the friend is trusted only to deliver
+    // bytes, not to vouch for them.
     if let UploadEventKind::EmberRelayOffer {
         ember_hash: relay_eh,
         ref attestations,
@@ -443,7 +443,8 @@ pub(in crate::network) async fn on_upload_event(
                 now_unix,
                 Some(relay_eh),
                 &format!("friend relay offer from {}", hex::encode(relay_eh)),
-            );
+            )
+            .await;
             debug!(
                 "Friend {} offered {} relay attestation(s), admitted {admitted}",
                 hex::encode(relay_eh),
@@ -634,10 +635,10 @@ pub(in crate::network) async fn on_upload_event(
     }
 
     // Inject Ember Peer Exchange sources from upload-side peers
-    if let UploadEventKind::EmberSources { ref entries, ref aich_roots, ref ember_peers, ref relay_attestations, from_ember_hash, from_ip } = event.kind {
+    if let UploadEventKind::EmberSources { ref entries, ref relay_attestations, from_ember_hash, from_ip } = event.kind {
         let we_are_unreachable = ember_tcp_firewalled(state);
         if check_and_record_epx_rate(&mut state.ember_epx_rate, from_ip) {
-            handle_epx_sources(state, transfer_manager, source_manager, local_index, entries, aich_roots, ember_peers, relay_attestations, from_ember_hash, "upload", ember::ingest::SourceTeller::Peer, we_are_unreachable, &HashMap::new()).await;
+            handle_epx_sources(state, transfer_manager, source_manager, entries, relay_attestations, from_ember_hash, "upload", ember::ingest::SourceTeller::Peer, we_are_unreachable, &HashMap::new()).await;
         } else {
             debug!("Ignoring EPX from {from_ip}: too many lists lately");
         }

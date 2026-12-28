@@ -135,9 +135,13 @@ peer_count    (u16 LE)
 v4 is layout-identical to v3 and adds a per-source flag bit
 (`relay-capable = 0x04`) and the ERAT trailer below. A parser rejects a
 version newer than its own, so a v3 client reads no v4 payload. v3
-additions over v2: per-file AICH root hashes for corruption recovery,
-UDP port and capability flags per source, and a peer discovery section
-for Ember mesh building. v2 and v3 payloads are still accepted.
+additions over v2: per-file AICH root hashes, UDP port and capability
+flags per source, and a peer section. v2 and v3 payloads are still accepted.
+
+After 1.9.2 Ember sends no AICH roots, no peers and no ERAT trailer, and uses
+neither of the first two when an older version sends them. A root was only
+believed by those who had it already, nothing ever dialled a listed peer, and a
+relay serves its friends only, who get its attestation over their own session.
 
 ### Safety limits
 
@@ -157,11 +161,11 @@ Private/reserved IPs and zero-port entries are silently dropped, as is our own a
 
 A source known only from another user's list makes way for one from a server, KAD or the Ember Network, and is passed on only once it has answered. Sources marked firewalled are not sent, and are ignored when received: the list has no room to say how to reach them.
 
-EPX ingest and send require the Ember HELLO handshake plus a verified BLAKE3 binding between the peer's advertised Ed25519 public key and its Ember hash. That binding is an offline consistency check rather than proof the peer holds the matching private key — an attacker who observed the pair on the wire can replay it — so it is deliberately a lower bar than the proof-of-possession required for chat, browse and other friend privileges. EPX carries source data only, bounded by the caps above, and never grants those privileges. The per-source `relay-capable` flag is advisory only — relay candidates are admitted solely from verified ERAT trailers.
+EPX ingest and send require the Ember HELLO handshake plus a verified BLAKE3 binding between the peer's advertised Ed25519 public key and its Ember hash. That binding is an offline consistency check rather than proof the peer holds the matching private key — an attacker who observed the pair on the wire can replay it — so it is deliberately a lower bar than the proof-of-possession required for chat, browse and other friend privileges. EPX carries source data only, bounded by the caps above, and never grants those privileges. The per-source `relay-capable` flag is advisory only: a relay is recorded only from a friend's own verified attestation.
 
 ### ERAT — relay attestation trailer (v4)
 
-After the peer list, a v4 payload may append an optional trailer:
+After the peer list, a v4 payload from 1.9.2 or older may append an optional trailer. A friend who can relay sends you the same block, holding its own attestation, over your session (`EMBER_EXT_RELAY_OFFER`):
 
 ```
 "ERAT"            (4 bytes magic)
@@ -177,7 +181,7 @@ count             (u16 LE, max 16)
     signature       (64 bytes Ed25519 over a domain-separated payload)
 ```
 
-Attestations are verified before the connection broker records a relay candidate. Invalid, expired, over-TTL, or special-use-IP attestations are dropped.
+Attestations are verified before the connection broker records a relay candidate. Only a friend's relay is recorded, as a relay refuses anyone who is not its friend. Invalid, expired, over-TTL, or special-use-IP attestations are dropped; the two clocks may differ by 5 minutes.
 
 ### Backward compatibility
 
@@ -234,7 +238,7 @@ This is a **static** DH, not a ratchet. It gives confidentiality and integrity a
 - **Friend Transfers Without HighID** — When you cannot connect to a mutual friend for a download, Ember asks them over the secure friend session to connect to you, or coordinates a hole punch. A file asked for this way goes directly, never through a relay.
 - **Priority Upload Slots** — Friends you have listed get queue priority on authenticated sessions (one-sided). Private friends-only content still requires mutual friendship. Ordinary eMule file connections do not.
 - **Friend Block List** — Block a Friend ID to reject future requests, chat, browse and offers from that identity. Blocking removes any existing mutual friendship, and unblocking does not restore it.
-- **Optional Peer Relaying** — **Relay for other peers** (Settings) lets your client carry traffic for peers that cannot reach each other directly. It is what makes transfers work behind strict NATs, and it spends your upload bandwidth on people you are not trading with, so it can be turned off.
+- **Optional Peer Relaying** — **Relay for friends** (Settings) lets your friends pass a download through you when they and the other person cannot reach each other directly. It is what makes transfers work behind strict NATs. It spends your upload bandwidth, and only people on your friends list can use it, so it can be turned off.
 
 ## Channels — group rooms
 
@@ -351,7 +355,7 @@ eMule users and eD2K servers see your nickname followed by `[https://emberp2p.or
 - **Auto-Connect Server** — Optionally reconnect your last eD2K server on launch; with no server history, it falls back to eMule Sunrise.
 - **EPX Source Exchange** — two Ember users who want the same file pass each other its sources, for faster downloads (see above).
 - **Connection Doctor** — Settings > Network checks the local ports, Windows Firewall, UPnP, the router's address (to spot carrier-grade NAT), Kad, the eD2K server ID, NAT type, the Ember Network and the clock, has the rendezvous server test your ports from outside, and gives one plain verdict with at most three fixes. It can retry UPnP or add the firewall rules itself, and the status bar links to it while you have a Low ID or are firewalled on Kad. When traffic leaves through a VPN it points to the VPN's own port forwarding instead of the router's UPnP, and the firewall rules it adds open every port for Ember's own executable, so a port change needs no new rules.
-- **NAT Traversal** — UPnP automatic port mapping, firewall detection, KAD buddy relay for LowID peers, and EPX peer-relay (ERAT) for LowID↔LowID paths when attestations allow.
+- **NAT Traversal** — UPnP automatic port mapping, firewall detection, KAD buddy relay for LowID peers, and relaying through a friend for LowID↔LowID paths.
 - **STUN Port Keep-Alive** — Periodic STUN plus a TCP hold from the listen port keeps NAT mappings alive and advertises the discovered public ports for HighID. Aimed at CGNAT and full-cone NAT without UPnP; auto-suspends on symmetric or unstable remapping.
 - **Protocol Obfuscation** — RC4-based TCP and UDP header encryption to help with ISP throttling.
 - **Deep Links** — Opens `ed2k://` URIs and `.emulecollection` files from the OS, including while Ember is already running. Incoming links require confirm/review before opening, and pending links can be reviewed later.

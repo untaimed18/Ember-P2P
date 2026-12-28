@@ -1338,6 +1338,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             ember_publish_beat_failed: 0,
             ember_store_beat: EmberStoreBeat::default(),
         ember_epx_rate: HashMap::new(),
+        ember_share_downloads: std::collections::BTreeSet::new(),
         ember_diagnostics: EmberDiagnostics::default(),
         ember_verified_highwater: EmberVerifiedHighwater::default(),
         ember_verified_highwater_dirty: false,
@@ -5008,14 +5009,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let __panic_result = std::panic::AssertUnwindSafe(on_ember_refresh_tick(
                     &mut state,
                     &local_index,
-                    &settings,
                     &transfer_manager,
                     &source_manager,
                     &known_files,
                     &shared_ember_payload,
                     &ember_payload_generation,
-                    ed25519_pubkey,
-                    ed25519_secret_key,
                 ))
                 .catch_unwind()
                 .await;
@@ -5052,7 +5050,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let __panic_result = std::panic::AssertUnwindSafe(on_ember_search_tick(
                     &udp_socket,
                     &mut state,
-                    &local_index,
                     &settings,
                     &dl_event_tx,
                     &bandwidth_limiter,

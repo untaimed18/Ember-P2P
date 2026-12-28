@@ -117,6 +117,8 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
+    refresh_ember_source_counts(state, transfer_manager, source_manager).await;
+
     for (transfer_id, released, still_held) in release_held_sources(state, source_manager).await {
         debug!(
             "Released {released} held source(s) to {transfer_id} now they are due a reask, {still_held} still held"

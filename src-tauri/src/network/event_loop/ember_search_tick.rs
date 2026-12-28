@@ -28,7 +28,6 @@ fn lookup_query_due_to_stall(request: &EmberSearchRequest, now: std::time::Insta
 pub(in crate::network) async fn on_ember_search_tick(
     udp_socket: &Arc<UdpSocket>,
     state: &mut NetworkState,
-    local_index: &Arc<RwLock<LocalIndex>>,
     settings: &AppSettings,
     dl_event_tx: &mpsc::Sender<DownloadEvent>,
     bandwidth_limiter: &Arc<BandwidthLimiter>,
@@ -649,10 +648,7 @@ pub(in crate::network) async fn on_ember_search_tick(
                 state,
                 transfer_manager,
                 source_manager,
-                local_index,
                 &epx_entries,
-                &[],
-                &[],
                 &[],
                 // Our own DHT lookup results, not a peer's forward.
                 None,
@@ -734,6 +730,9 @@ pub(in crate::network) async fn on_ember_search_tick(
                         src.udp_port,
                         src.user_hash,
                     );
+                    if added {
+                        pfs.mark_via_ember(src.ip, src.tcp_port, src.user_hash);
+                    }
                     let relaying = pfs.sources.iter().any(|s| {
                         s.ip == src.ip
                             && s.tcp_port == src.tcp_port

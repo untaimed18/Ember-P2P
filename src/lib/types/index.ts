@@ -651,7 +651,7 @@ export interface EmberDiagnostics {
   /**
    * Every source listed in an EPX payload we accepted, before filtering. The
    * denominator for EPX yield — compare against `epx_sources_received` on
-   * `NetworkStats`, which counts only those that reached a live download.
+   * `NetworkStats`, which counts only those new to a download of ours.
    */
   epx_sources_offered?: number;
   /**
