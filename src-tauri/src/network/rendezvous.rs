@@ -105,6 +105,9 @@ pub(crate) struct ServerFeatures {
     /// 429 from `/v4/reachability` is the general limit. Without this, every
     /// 429 from it is the hourly budget.
     pub reachability_hourly_reason: bool,
+    /// Takes several registrations, or lookups, in one request
+    /// (`/v4/presence/register-batch`, `/v4/presence/lookup-batch`).
+    pub presence_batch: bool,
 }
 
 type ProtocolCache =
@@ -135,6 +138,19 @@ async fn mark_sealed_intro_unsupported(base_url: &str) {
     if let Some((features, _)) = protocol_cache().write().await.get_mut(base_url) {
         features.sealed_intro = false;
     }
+}
+
+/// The server advertised batched presence and no longer knows it, as after it was
+/// put back to an earlier version: asked one at a time from here on. Left to the
+/// cached answer, nobody could find us or be found for up to an hour.
+async fn mark_presence_batch_unsupported(base_url: &str) {
+    if let Some((features, _)) = protocol_cache().write().await.get_mut(base_url) {
+        features.presence_batch = false;
+    }
+}
+
+fn is_unknown_route(status: reqwest::StatusCode) -> bool {
+    matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED)
 }
 
 /// Rendezvous servers that have answered `/v4/protocol` with version 4, kept
@@ -252,6 +268,7 @@ pub(crate) async fn negotiate_server_features(base_url: &str) -> Result<ServerFe
                 chat_mailbox: body["chat_mailbox"].as_bool() == Some(true),
                 reachability: body["reachability"].as_bool() == Some(true),
                 reachability_hourly_reason: body["reachability_hourly_reason"].as_bool() == Some(true),
+                presence_batch: body["presence_batch"].as_bool() == Some(true),
             };
             remember_v4_server(base_url).await;
             remember_protocol(base_url, features).await;
@@ -279,6 +296,7 @@ pub(crate) async fn negotiate_server_features(base_url: &str) -> Result<ServerFe
             chat_mailbox: false,
             reachability: false,
             reachability_hourly_reason: false,
+            presence_batch: false,
         };
         remember_protocol(base_url, features).await;
         Ok(features)
@@ -294,8 +312,25 @@ pub(crate) async fn negotiate_server_features(base_url: &str) -> Result<ServerFe
 /// attempts inside this period, even when one request reaches its timeout.
 pub(crate) const FRIEND_RELAY_TICKET_INITIATOR_WAIT: std::time::Duration =
     std::time::Duration::from_secs(45);
+/// How often we ask whether anyone offers us a relay. Everyone running Ember
+/// asks, so it is most of what the server does: once a second only while
+/// offers are coming, since each poll brings a page of them and the rest wait
+/// (see [`relay_poll_interval`]).
 pub(crate) const FRIEND_RELAY_TICKET_RESPONDER_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(4);
+pub(crate) const FRIEND_RELAY_TICKET_BUSY_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(1);
+/// How long after an offer the next ones are asked for at the busy pace.
+pub(crate) const FRIEND_RELAY_TICKET_BUSY_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The pace of relay offer polls when the last offer came `since` ago.
+pub(crate) fn relay_poll_interval(since: Option<std::time::Duration>) -> std::time::Duration {
+    if since.is_some_and(|since| since < FRIEND_RELAY_TICKET_BUSY_FOR) {
+        FRIEND_RELAY_TICKET_BUSY_POLL_INTERVAL
+    } else {
+        FRIEND_RELAY_TICKET_RESPONDER_POLL_INTERVAL
+    }
+}
 /// Outer bound on one whole mailbox poll. Must cover both of
 /// `poll_friend_relay_tickets`' attempts at [`FRIEND_RELAY_MAILBOX_POLL_TIMEOUT`]
 /// each: a shorter one cancelled a cold poll before the client was cached, so
@@ -783,6 +818,8 @@ pub(crate) struct RegistrationOutcome {
     /// this one last did: the same identity is online on another device.
     /// Always false against a server that predates the check.
     pub elsewhere: bool,
+    /// The server refused some of it for being over our requests a minute.
+    pub rate_limited: bool,
 }
 
 /// A random id for this run of Ember, sent with each registration so the
@@ -1034,8 +1071,6 @@ pub async fn register(
         };
         let intro_ok = sealed_intro_ok || legacy_intro_ok;
 
-        use futures::StreamExt;
-
         // Public presence is never indexed by the stable Friend ID. Register
         // one opaque rotating capability for each friend whose public key is
         // available; hash-only relationships are covered by the legacy intro
@@ -1054,27 +1089,23 @@ pub async fn register(
             })
             .collect();
         order_pairwise_targets(&mut pairwise_targets, &pairwise_missed_last_beat());
+        let items: Vec<PresenceItem> = pairwise_targets
+            .iter()
+            .map(|(_, capability, friend_pubkey)| PresenceItem {
+                capability: *capability,
+                port,
+                peer_pubkey: *friend_pubkey,
+                intro: IntroProof::None,
+            })
+            .collect();
+        let who = PresenceOwner { base_url, epoch, external_ip, pubkey, secret_key, features };
+        let results = who.register_all(&items).await;
+        // Only of friends' entries, and only where the next heartbeat costs a few
+        // requests: one at a time it would be over the limit again, and take
+        // from the lookups of friends each time. Those left out go first then.
+        let rate_limited = features.presence_batch && results.iter().any(PresenceRegisterError::is_rate_limit);
         let pairwise: Vec<([u8; 16], Result<(), PresenceRegisterError>)> =
-            futures::stream::iter(pairwise_targets)
-                .map(|(friend_hash, capability, friend_pubkey)| async move {
-                    let result = register_capability_presence(
-                        base_url,
-                        &capability,
-                        epoch,
-                        port,
-                        external_ip,
-                        pubkey,
-                        &friend_pubkey,
-                        secret_key,
-                        protocol,
-                        IntroProof::None,
-                    )
-                    .await;
-                    (friend_hash, result)
-                })
-                .buffer_unordered(PRESENCE_REGISTER_CONCURRENCY)
-                .collect()
-                .await;
+            pairwise_targets.iter().map(|(friend_hash, _, _)| *friend_hash).zip(results).collect();
         let pairwise_attempted = pairwise.len();
         let mut pairwise_failed = 0usize;
         let mut last_pairwise_error: Option<String> = None;
@@ -1092,39 +1123,27 @@ pub async fn register(
         // TCP listener. Capability `port` is per-entry, so these sit
         // alongside friend slots without changing `/register`.
         if udp_port > 0 {
-            let neighbor_targets: Vec<_> = channel_neighbors
+            let neighbors: Vec<PresenceItem> = channel_neighbors
                 .iter()
                 .filter_map(|(channel_id, neighbor_pubkey)| {
-                    crate::network::ember::channel::derive_channel_presence_capability(
+                    let capability = crate::network::ember::channel::derive_channel_presence_capability(
                         secret_key,
                         neighbor_pubkey,
                         pubkey,
                         channel_id,
                         epoch,
-                    )
-                    .map(|capability| (capability, *neighbor_pubkey))
+                    )?;
+                    Some(PresenceItem {
+                        capability,
+                        port: udp_port,
+                        peer_pubkey: *neighbor_pubkey,
+                        intro: IntroProof::None,
+                    })
                 })
                 .collect();
-            futures::stream::iter(neighbor_targets)
-                .for_each_concurrent(PRESENCE_REGISTER_CONCURRENCY, |(capability, neighbor_pubkey)| async move {
-                    if let Err(error) = register_capability_presence(
-                        base_url,
-                        &capability,
-                        epoch,
-                        udp_port,
-                        external_ip,
-                        pubkey,
-                        &neighbor_pubkey,
-                        secret_key,
-                        protocol,
-                        IntroProof::None,
-                    )
-                    .await
-                    {
-                        debug!("Channel presence registration failed: {error}");
-                    }
-                })
-                .await;
+            for error in who.register_all(&neighbors).await.into_iter().filter_map(Result::err) {
+                debug!("Channel presence registration failed: {error}");
+            }
         }
         // Each feed we publish, for followers who find no source for its
         // list. After the friends' entries, so they are what a busy rate
@@ -1132,34 +1151,30 @@ pub async fn register(
         // sealed intros gets none.
         if sealed_available {
             let ours = crate::network::feed_reach::own_feeds();
-            let registered: Vec<Option<[u8; 16]>> = futures::stream::iter(ours.clone())
-                .map(|salt| async move {
-                    let (capability, epoch_key) =
-                        crate::network::ember::crypto::derive_feed_presence_capability(pubkey, &salt, epoch);
-                    match register_capability_presence(
-                        base_url,
-                        &capability,
-                        epoch,
-                        port,
-                        external_ip,
-                        pubkey,
-                        pubkey,
-                        secret_key,
-                        protocol,
-                        IntroProof::Sealed(&epoch_key),
-                    )
-                    .await
-                    {
-                        Ok(()) => Some(salt),
-                        Err(error) => {
-                            debug!("Feed presence registration failed: {error}");
-                            None
-                        }
+            let keys: Vec<([u8; 32], [u8; 32])> = ours
+                .iter()
+                .map(|salt| crate::network::ember::crypto::derive_feed_presence_capability(pubkey, salt, epoch))
+                .collect();
+            let feeds: Vec<PresenceItem> = keys
+                .iter()
+                .map(|(capability, epoch_key)| PresenceItem {
+                    capability: *capability,
+                    port,
+                    peer_pubkey: *pubkey,
+                    intro: IntroProof::Sealed(epoch_key),
+                })
+                .collect();
+            let registered: Vec<Option<[u8; 16]>> = ours
+                .iter()
+                .zip(who.register_all(&feeds).await)
+                .map(|(salt, result)| match result {
+                    Ok(()) => Some(*salt),
+                    Err(error) => {
+                        debug!("Feed presence registration failed: {error}");
+                        None
                     }
                 })
-                .buffer_unordered(PRESENCE_REGISTER_CONCURRENCY)
-                .collect()
-                .await;
+                .collect();
             crate::network::feed_reach::note_registered(ours, registered.into_iter().flatten().collect());
         } else {
             crate::network::feed_reach::note_registered(crate::network::feed_reach::own_feeds(), Vec::new());
@@ -1185,6 +1200,7 @@ pub async fn register(
             backfill_missed,
             legacy_stranded_friends: Vec::new(),
             elsewhere,
+            rate_limited,
         };
         if outcome.existing_friends_blocked() {
             debug!(
@@ -1377,6 +1393,14 @@ impl PresenceRegisterError {
     fn sealed_intro_rejected(&self) -> bool {
         self.status == Some(reqwest::StatusCode::UNPROCESSABLE_ENTITY)
     }
+
+    fn of_status(status: reqwest::StatusCode) -> Self {
+        Self { status: Some(status), message: format!("pairwise presence register returned {status}") }
+    }
+
+    fn is_rate_limit(result: &Result<(), Self>) -> bool {
+        matches!(result, Err(error) if error.status == Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
+    }
 }
 
 impl From<String> for PresenceRegisterError {
@@ -1469,6 +1493,154 @@ fn next_capability_ts(
     ts
 }
 
+/// One capability to register: who may look it up, and the port it gives.
+struct PresenceItem<'a> {
+    capability: [u8; 32],
+    port: u16,
+    peer_pubkey: [u8; 32],
+    intro: IntroProof<'a>,
+}
+
+/// Registrations the server takes in one request.
+const PRESENCE_REGISTER_BATCH: usize = 32;
+
+/// Whose presence a heartbeat registers, and where.
+struct PresenceOwner<'a> {
+    base_url: &'a str,
+    epoch: i64,
+    external_ip: Ipv4Addr,
+    pubkey: &'a [u8; 32],
+    secret_key: &'a [u8; 32],
+    features: ServerFeatures,
+}
+
+impl PresenceOwner<'_> {
+    /// Register each of `items`, several to a request where the server takes
+    /// that. The results are in the order of the items. Once the server says we
+    /// are over our requests a minute the rest are not sent: they would be
+    /// refused too, and count against the next ones.
+    async fn register_all(&self, items: &[PresenceItem<'_>]) -> Vec<Result<(), PresenceRegisterError>> {
+        let limited = std::sync::atomic::AtomicBool::new(false);
+        let refused = || Err(PresenceRegisterError::of_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        let mut batched = self.features.presence_batch;
+        if batched {
+            let mut results = Vec::with_capacity(items.len());
+            for chunk in items.chunks(PRESENCE_REGISTER_BATCH) {
+                if limited.load(std::sync::atomic::Ordering::Relaxed) {
+                    results.extend(chunk.iter().map(|_| refused()));
+                    continue;
+                }
+                let answers = self.register_batch(chunk).await;
+                if answers.iter().any(|answer| {
+                    answer.as_ref().is_err_and(|error| error.status.is_some_and(is_unknown_route))
+                }) {
+                    mark_presence_batch_unsupported(self.base_url).await;
+                    batched = false;
+                    break;
+                }
+                if answers.iter().any(PresenceRegisterError::is_rate_limit) {
+                    limited.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                results.extend(answers);
+            }
+            if batched {
+                return results;
+            }
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for chunk in items.chunks(PRESENCE_REGISTER_CONCURRENCY) {
+            let sent: Vec<_> = chunk.iter().map(|item| self.register_one(item, &limited)).collect();
+            results.extend(futures::future::join_all(sent).await);
+        }
+        results
+    }
+
+    async fn register_one(
+        &self,
+        item: &PresenceItem<'_>,
+        limited: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), PresenceRegisterError> {
+        if limited.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PresenceRegisterError::of_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        }
+        let result = register_capability_presence(
+            self.base_url,
+            &item.capability,
+            self.epoch,
+            item.port,
+            self.external_ip,
+            self.pubkey,
+            &item.peer_pubkey,
+            self.secret_key,
+            self.features.protocol,
+            item.intro,
+        )
+        .await;
+        if PresenceRegisterError::is_rate_limit(&result) {
+            limited.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn register_batch(&self, items: &[PresenceItem<'_>]) -> Vec<Result<(), PresenceRegisterError>> {
+        let bodies: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| {
+                let ts = next_capability_ts(
+                    &mut CAPABILITY_LAST_SIGNED_TS.lock().unwrap_or_else(|p| p.into_inner()),
+                    &item.capability,
+                    current_timestamp(),
+                );
+                build_capability_presence_request(
+                    &item.capability,
+                    self.epoch,
+                    item.port,
+                    self.external_ip,
+                    self.pubkey,
+                    &item.peer_pubkey,
+                    self.secret_key,
+                    self.features.protocol,
+                    item.intro,
+                    ts,
+                )
+                .1
+            })
+            .collect();
+        let sent = async {
+            let resp = client(self.base_url)
+                .await?
+                .post(format!("{}/v4/presence/register-batch", self.base_url.trim_end_matches('/')))
+                .json(&bodies)
+                .send()
+                .await
+                .map_err(|e| format!("presence batch register failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(PresenceRegisterError::of_status(resp.status()));
+            }
+            let answer = read_bounded_bytes(resp, MAX_RESPONSE_BYTES).await?;
+            serde_json::from_slice::<Vec<u16>>(&answer)
+                .ok()
+                .filter(|statuses| statuses.len() == items.len())
+                .ok_or_else(|| PresenceRegisterError::from("presence batch register: bad answer".to_string()))
+        }
+        .await;
+        match sent {
+            Ok(statuses) => statuses
+                .into_iter()
+                .map(|status| match reqwest::StatusCode::from_u16(status) {
+                    Ok(status) if status.is_success() => Ok(()),
+                    Ok(status) => Err(PresenceRegisterError::of_status(status)),
+                    Err(_) => Err(PresenceRegisterError::from("presence batch register: bad status".to_string())),
+                })
+                .collect(),
+            Err(error) => items
+                .iter()
+                .map(|_| Err(PresenceRegisterError { status: error.status, message: error.message.clone() }))
+                .collect(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn register_capability_presence(
     base_url: &str,
@@ -1509,10 +1681,7 @@ async fn register_capability_presence(
         .await
         .map_err(|e| format!("pairwise presence register failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(PresenceRegisterError {
-            status: Some(resp.status()),
-            message: format!("pairwise presence register returned {}", resp.status()),
-        });
+        return Err(PresenceRegisterError::of_status(resp.status()));
     }
     Ok(())
 }
@@ -1660,16 +1829,34 @@ pub async fn lookup(
     friend_hash: &[u8; 16],
 ) -> Result<Option<(Ipv4Addr, u16)>, String> {
     require_https(base_url)?;
-    let Some(friend_pubkey) = fetch_identity_pubkey_authenticated(
-        base_url,
-        friend_hash,
-        our_ember_hash,
-        our_pubkey,
-        our_secret_key,
-    )
-    .await?
-    else {
-        return Ok(None);
+    // A key is the friend's for good, and proves itself against their ID, so
+    // it is asked for once. Not where each capability is a request of its own:
+    // there, no key says in one that they are offline.
+    static KNOWN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<[u8; 16], [u8; 32]>>> =
+        std::sync::LazyLock::new(Default::default);
+    const KNOWN_MAX: usize = 2_000;
+    let batched = negotiate_server_features(base_url).await?.presence_batch;
+    let known = KNOWN.lock().get(friend_hash).copied().filter(|_| batched);
+    let friend_pubkey = match known {
+        Some(key) => key,
+        None => {
+            let Some(key) = fetch_identity_pubkey_authenticated(
+                base_url,
+                friend_hash,
+                our_ember_hash,
+                our_pubkey,
+                our_secret_key,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let mut known = KNOWN.lock();
+            if known.len() < KNOWN_MAX {
+                known.insert(*friend_hash, key);
+            }
+            key
+        }
     };
     let friend_id = hashed_id(friend_hash);
     let now = current_timestamp();
@@ -1858,15 +2045,17 @@ async fn lookup_capability_entries(
 ) -> Result<Option<(Ipv4Addr, u16)>, String> {
     let requester_id = hashed_id(our_ember_hash);
     let requester_raw = sha256_id_raw(our_ember_hash);
-    let protocol = negotiate_protocol(base_url).await?;
+    let features = negotiate_server_features(base_url).await?;
+    let protocol = features.protocol;
     let log_id = if expected_id.len() >= 8 {
         &expected_id[..8]
     } else {
         expected_id
     };
 
-    let mut successful: Option<(reqwest::Response, [u8; 32], i64, [u8; 32])> = None;
-    for (capability, epoch, proof_peer_pubkey) in candidates {
+    let mut successful: Option<(serde_json::Value, [u8; 32], i64, [u8; 32])> = None;
+    let mut batch: Vec<serde_json::Value> = Vec::with_capacity(candidates.len());
+    for &(capability, epoch, proof_peer_pubkey) in &candidates {
         let nonce = random_nonce();
         let ts = current_timestamp();
         let (route, signed) = match protocol {
@@ -1895,18 +2084,23 @@ async fn lookup_capability_entries(
         };
         use ed25519_dalek::Signer;
         let sig = signing_key_from_secret(our_secret_key).sign(&signed);
+        let request = serde_json::json!({
+            "capability": hex::encode(capability),
+            "epoch": epoch,
+            "requester_id": requester_id,
+            "requester_pubkey": hex::encode(our_pubkey),
+            "nonce": hex::encode(nonce),
+            "ts": ts,
+            "sig": hex::encode(sig.to_bytes()),
+        });
+        if features.presence_batch {
+            batch.push(request);
+            continue;
+        }
         let resp = client(base_url)
             .await?
             .post(format!("{}{}", base_url.trim_end_matches('/'), route,))
-            .json(&serde_json::json!({
-                "capability": hex::encode(capability),
-                "epoch": epoch,
-                "requester_id": requester_id,
-                "requester_pubkey": hex::encode(our_pubkey),
-                "nonce": hex::encode(nonce),
-                "ts": ts,
-                "sig": hex::encode(sig.to_bytes()),
-            }))
+            .json(&request)
             .send()
             .await
             .map_err(|e| format!("pairwise presence lookup failed: {e}"))?;
@@ -1919,15 +2113,48 @@ async fn lookup_capability_entries(
                 resp.status()
             ));
         }
-        successful = Some((resp, capability, epoch, proof_peer_pubkey));
+        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES).await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("rendezvous lookup bad body: {e}"))?;
+        successful = Some((body, capability, epoch, proof_peer_pubkey));
         break;
     }
-    let Some((resp, capability, epoch, proof_peer_pubkey)) = successful else {
+    if !batch.is_empty() {
+        let resp = client(base_url)
+            .await?
+            .post(format!("{}/v4/presence/lookup-batch", base_url.trim_end_matches('/')))
+            .json(&batch)
+            .send()
+            .await
+            .map_err(|e| format!("pairwise presence lookup failed: {e}"))?;
+        if is_unknown_route(resp.status()) {
+            mark_presence_batch_unsupported(base_url).await;
+            return Box::pin(lookup_capability_entries(
+                base_url,
+                our_ember_hash,
+                our_pubkey,
+                our_secret_key,
+                expected_pubkey,
+                expected_id,
+                candidates,
+            ))
+            .await;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("pairwise presence lookup returned {}", resp.status()));
+        }
+        let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES).await?;
+        let answers: Vec<serde_json::Value> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("rendezvous lookup bad body: {e}"))?;
+        successful = answers
+            .into_iter()
+            .zip(candidates)
+            .find(|(body, _)| !body.is_null())
+            .map(|(body, (capability, epoch, proof_peer))| (body, capability, epoch, proof_peer));
+    }
+    let Some((body, capability, epoch, proof_peer_pubkey)) = successful else {
         return Ok(None);
     };
-    let bytes = read_bounded_bytes(resp, MAX_RESPONSE_BYTES).await?;
-    let body: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("rendezvous lookup bad body: {e}"))?;
     if body["acknowledged"].as_bool() != Some(true)
         || body["capability"].as_str() != Some(hex::encode(capability).as_str())
         || body["epoch"].as_i64() != Some(epoch)
@@ -2283,6 +2510,7 @@ mod intro_presence_tests {
                 chat_mailbox: false,
                 reachability: false,
                 reachability_hourly_reason: false,
+            presence_batch: false,
             },
         )
         .await;

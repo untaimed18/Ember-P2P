@@ -473,7 +473,18 @@ pub enum NetworkCommand {
         message: String,
         /// The message this one answers, by its message id.
         reply_to: Option<[u8; 16]>,
+        /// The id it goes under, when it may have been tried before.
+        msg_id: Option<[u8; 16]>,
         tx: oneshot::Sender<Result<(), String>>,
+    },
+    /// A friend offers, or lists, a file already being downloaded: they are a
+    /// source for it too.
+    FriendHasDownload {
+        transfer_id: String,
+        file_hash: String,
+        friend: [u8; 16],
+        /// Where they were last reached, when that is known.
+        addr: Option<(std::net::Ipv4Addr, u16)>,
     },
     /// Live composing signal. Never queued: if the friend is not on a fresh
     /// session the packet is dropped and the next keystroke retries.

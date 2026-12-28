@@ -17,7 +17,7 @@
   } from '$lib/api/settings';
   import { listNetworkInterfaces, type NetworkInterface } from '$lib/api/networkInterface';
   import type { WebService } from '$lib/types';
-  import { openChatFilesFolder } from '$lib/api/friends';
+  import { isChatLocked, openChatFilesFolder } from '$lib/api/friends';
   import {
     CHANNEL_USERNAME_MAX,
     isValidChannelUsername,
@@ -84,6 +84,7 @@
     clearPickedBackup,
     pendingRestoreStatus,
     previewBackup,
+    restoreChatKeyFromBackup,
     type BackupPreview,
     type PendingRestoreStatus,
     type RestoreSummary,
@@ -761,6 +762,31 @@
       }
     } catch (e) {
       restorePreview = null;
+      showBackupMsg(translateError(e, m.settings_backup_restore_failed()), 'error');
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  /** Whether chat is locked for want of its key, which one from a backup can
+   *  open without restoring the rest of it. */
+  let chatLocked = $state(false);
+  onMount(() => {
+    void isChatLocked()
+      .then((locked) => (chatLocked = locked))
+      .catch((e) => console.warn('settings: failed to read chat lock state:', e));
+  });
+
+  async function handleRestoreChatKey() {
+    if (backupBusy || !restoreSource) return;
+    backupBusy = true;
+    showBackupMsg(m.settings_backup_reading(), 'progress');
+    try {
+      await restoreChatKeyFromBackup(restorePassphrase);
+      resetLocalRestoreFields();
+      chatLocked = false;
+      showBackupMsg(m.settings_backup_chat_key_done(), 'success');
+    } catch (e) {
       showBackupMsg(translateError(e, m.settings_backup_restore_failed()), 'error');
     } finally {
       backupBusy = false;
@@ -2889,6 +2915,12 @@
           key: 'notify_friend_message',
           label: m.settings_notify_friend_message,
           hint: m.settings_notify_friend_message_hint,
+        },
+        {
+          id: 'message-text',
+          key: 'notify_message_text',
+          label: m.settings_notify_message_text,
+          hint: m.settings_notify_message_text_hint,
         },
         { id: 'friend-request', key: 'notify_friend_request', label: m.settings_notify_friend_request },
       ],
@@ -6093,6 +6125,11 @@
                       {m.settings_backup_restore_now()}
                     </button>
                   {/if}
+                  {#if chatLocked && restorePreview?.files.includes('chat-history.key')}
+                    <button class="action-btn" onclick={handleRestoreChatKey} disabled={backupBusy}>
+                      {m.settings_backup_chat_key_only()}
+                    </button>
+                  {/if}
                   <button class="action-btn ghost" onclick={clearRestoreState} disabled={backupBusy}>
                     {m.common_cancel()}
                   </button>
@@ -6130,6 +6167,9 @@
                 {/if}
                 {#if restorePreview.chat_key_set_aside}
                   <span class="hint">{m.settings_backup_preview_chat_key_set_aside()}</span>
+                {/if}
+                {#if chatLocked && restorePreview.files.includes('chat-history.key')}
+                  <span class="hint">{m.settings_backup_chat_key_only_hint()}</span>
                 {/if}
                 <span class="hint">{m.settings_backup_restore_warning()}</span>
               </div>

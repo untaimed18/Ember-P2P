@@ -65,6 +65,7 @@ pub struct EmberSessionHandle {
     /// friend behind it. Chat attachments need one: their bytes go over a
     /// direct QUIC connection, never through the session.
     relayed: bool,
+    opened_at: std::time::Instant,
     /// Where the friend is connected from, when directly. Tells a chat
     /// attachment which of our QUIC ports to name: a friend on our own network
     /// cannot reach the public one the NAT maps.
@@ -120,6 +121,7 @@ struct SessionRoute {
     /// Weak: held here, a session's registration would keep its own entry.
     registration: std::sync::Weak<SecureSessionRegistration>,
     relayed: bool,
+    opened_at: std::time::Instant,
     peer_addr: Option<std::net::SocketAddr>,
     /// When another session took over from this one.
     taken_over_at: Option<i64>,
@@ -185,6 +187,20 @@ pub fn revoke_all_secure_sessions(ember_hash: [u8; 16]) -> usize {
 /// (2x `KEEPALIVE_INTERVAL` = 180s) without being trigger-happy.
 const EMBER_SESSION_FRESH_SECS: i64 = 180;
 
+/// Age at which a relayed session is followed by another. The server ends every
+/// relay at 30 minutes (`RELAY_SESSION_TIMEOUT`), and reaching a friend anew
+/// can take one. No sooner: an Ember of before 1.9.3 says nothing on the new
+/// session while the old one lives, and after three minutes of that ours ends.
+const RELAY_RENEWED_AFTER: std::time::Duration = std::time::Duration::from_secs(27 * 60 + 30);
+const RELAY_RENEWAL_HEAD_START: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a relayed session of this `age` is ours to follow with another. Both
+/// ends keep count, and the one that goes `first` is given the time to, so that
+/// two new relays do not cross; the other steps in for an Ember too old to.
+fn relay_renewal_due(age: std::time::Duration, first: bool) -> bool {
+    age >= RELAY_RENEWED_AFTER + if first { std::time::Duration::ZERO } else { RELAY_RENEWAL_HEAD_START }
+}
+
 /// How long after a session was taken over from it may be gone back to without
 /// the friend having been heard from on it since: one keepalive, and some room.
 /// Longer, and its silence says it died, as when their computer slept.
@@ -204,6 +220,7 @@ impl EmberSessionHandle {
             peer_ember_pubkey,
             secure_registration: None,
             relayed: false,
+            opened_at: std::time::Instant::now(),
             peer_addr: None,
             honours_friends_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             holds_offers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -288,6 +305,17 @@ impl EmberSessionHandle {
 
     pub fn is_relayed(&self) -> bool {
         self.relayed
+    }
+
+    /// Whether the server is soon to end this session, so that a new one is to
+    /// take over from it rather than be turned away for it.
+    pub fn nears_relay_end(&self) -> bool {
+        self.relayed && self.opened_at.elapsed() >= RELAY_RENEWED_AFTER
+    }
+
+    /// Whether we are to open the one to follow it.
+    pub fn due_for_renewal(&self, first: bool) -> bool {
+        self.relayed && relay_renewal_due(self.opened_at.elapsed(), first)
     }
 
     /// `None` for a relayed session, which has no direct address.
@@ -377,6 +405,7 @@ impl EmberSessionHandle {
                 peer_ember_pubkey: self.peer_ember_pubkey,
                 registration: Arc::downgrade(registration),
                 relayed: self.relayed,
+                opened_at: self.opened_at,
                 peer_addr: self.peer_addr,
                 taken_over_at: None,
             });
@@ -544,6 +573,7 @@ fn other_live_session(friend: [u8; 16], ended: u64) -> Option<EmberSessionHandle
                     peer_ember_pubkey: route.peer_ember_pubkey,
                     secure_registration: Some(route.registration.upgrade()?),
                     relayed: route.relayed,
+                    opened_at: route.opened_at,
                     peer_addr: route.peer_addr,
                     honours_friends_only: entry.honours_friends_only.clone(),
                     holds_offers: entry.holds_offers.clone(),
@@ -9904,7 +9934,9 @@ impl UploadHandler {
         // *proved* the peer owns, which no other peer can claim. It also only
         // ever fires when we asked this specific friend for this specific
         // file, so there is no window for an unsolicited adoption.
-        if !outbound {
+        // Nor over a relay, which no transfer uses: that is their session, being
+        // replaced by the next, and what they write on it is for the chat.
+        if !outbound && !relayed {
             if let Some(peer) = secure_v2_peer {
                 let key = PendingKadCallbackKey::FriendEmber(peer.ember_hash);
                 // Membership is checked *before* consuming the expectation: a
@@ -11116,6 +11148,8 @@ impl UploadHandler {
         let mut last_inbound: std::time::Instant = std::time::Instant::now();
         // Separate from `last_inbound`, which stays purely a receive clock.
         let mut last_friend_keepalive: std::time::Instant = std::time::Instant::now();
+        // See `chat::pace_inbound_chat`.
+        let mut read_again_at = tokio::time::Instant::now();
 
         // Session-local caches populated lazily on OP_REQUESTPARTS and reused
         // across batches / blocks so we don't re-open the serve file, re-read
@@ -11519,7 +11553,10 @@ impl UploadHandler {
                         info!("Closing retired Ember friend session from {peer_addr}");
                         break;
                     }
-                    r = tokio::time::timeout(timeout_dur, pkt_rx.recv()) => {
+                    r = tokio::time::timeout(timeout_dur, async {
+                        tokio::time::sleep_until(read_again_at).await;
+                        pkt_rx.recv().await
+                    }) => {
                         r.map(|opt| opt.map(|(res, _permit)| res))
                     }
                     Some(outbound_data) = outbound_rx.recv() => {
@@ -16172,6 +16209,7 @@ impl UploadHandler {
                     // cannot attach to the next.
                     let meta = pending_chat_meta.take();
                     if let Some(eh) = peer_ember_hash {
+                        read_again_at = crate::network::chat::pace_inbound_chat(eh);
                         if !self.friend_hashes.read().await.contains(&eh) {
                             debug!("Ignoring chat from removed friend {}", hex::encode(eh));
                         } else if payload.len() > crate::network::ember::crypto::MAX_CHAT_WIRE_LEN {
@@ -16626,6 +16664,9 @@ impl UploadHandler {
                                 | super::messages::EMBER_EXT_CHAT_REACT),
                                 body,
                             )) => {
+                                            if let Some(eh) = peer_ember_hash {
+                                                read_again_at = crate::network::chat::pace_inbound_chat(eh);
+                                            }
                                 if let Some(kind) = hello_caps.ember_pubkey.and_then(|pk| {
                                     chat_signal_event_from_ext(eh, sub_type, body, &self.ed25519_secret_key, &pk)
                                 }) {
@@ -18881,6 +18922,17 @@ mod ember_session_handle_tests {
         assert_eq!(routed(&sessions), None);
     }
 
+    /// A relay is followed before the server ends it at 30 minutes, by one end.
+    #[test]
+    fn a_relayed_session_is_followed_before_the_server_ends_it() {
+        let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+        assert!(!relay_renewal_due(minutes(27), true));
+        assert!(relay_renewal_due(minutes(28), true) && !relay_renewal_due(minutes(28), false));
+        assert!(relay_renewal_due(minutes(29), false));
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let session = EmberSessionHandle::new_secure(tx, [2; 32], [0xEE; 16]).via_relay(true);
+        assert!(!session.nears_relay_end() && !session.due_for_renewal(true));
+    }
     /// Two sessions that end together, the one not in use first, and one that
     /// has been silent since it was taken over from: neither is gone back to.
     #[test]

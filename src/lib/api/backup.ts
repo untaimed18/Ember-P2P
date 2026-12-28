@@ -100,6 +100,18 @@ export async function previewBackup(passphrase: string): Promise<BackupPreview> 
 }
 
 /** Stage the picked backup; contents are swapped in during the next launch. */
+/** Take only the chat key from the picked backup, for a locked history. Used
+ *  from the next start. */
+export async function restoreChatKeyFromBackup(passphrase: string): Promise<void> {
+  return invoke('restore_chat_key_from_backup', { passphrase });
+}
+
+/** Give up on a locked chat history and start with a new key, from the next
+ *  start. */
+export async function startChatOver(): Promise<void> {
+  return invoke('start_chat_over');
+}
+
 export async function importBackup(passphrase: string): Promise<RestoreSummary> {
   return invoke('import_backup', { passphrase });
 }

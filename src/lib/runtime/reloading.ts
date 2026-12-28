@@ -11,3 +11,24 @@ export function markReloading(): void {
 }
 
 export const isReloading = (): boolean => reloading;
+
+const beforeReload = new Set<() => void>();
+
+/** Run `keep` before the page reloads itself with the same person signed in,
+ *  to keep what a reload would lose. Not run when the session has ended. */
+export function onReloading(keep: () => void): () => void {
+  beforeReload.add(keep);
+  return () => {
+    beforeReload.delete(keep);
+  };
+}
+
+export function keepForReload(): void {
+  for (const keep of beforeReload) {
+    try {
+      keep();
+    } catch (error) {
+      console.warn('Could not keep something across the reload:', error);
+    }
+  }
+}

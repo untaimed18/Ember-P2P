@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { getFriends, addFriend, removeFriend, blockFriend, unblockFriend, getBlockedFriends, isChatLocked, updateFriendNickname, getMyEmberHash, resetFriendCode, acceptFriendRequest, rejectFriendRequest, retryFriendSearch, type FriendInfo, type FriendRequestInfo, type BlockedInfo } from '$lib/api/friends';
+  import { getFriends, addFriend, removeFriend, blockFriend, unblockFriend, getBlockedFriends, isChatLocked, updateFriendNickname, getMyEmberHash, resetFriendCode, acceptFriendRequest, rejectFriendRequest, rejectAllFriendRequests, retryFriendSearch, type FriendInfo, type FriendRequestInfo, type BlockedInfo } from '$lib/api/friends';
   import { friendsFeeds } from '$lib/api/feeds';
   import { carriesIntroSecret, friendHashFromCode, isAcceptedFriendInput } from '$lib/friendCode';
   import { kadRecheckFirewall } from '$lib/api/kad';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+  import { startChatOver } from '$lib/api/backup';
   import BrowseFriendDialog from '$lib/components/BrowseFriendDialog.svelte';
   import { openChat as openChatTab, removeChatForFriend, renameTab as renameChatTab, retainChatTabs } from '$lib/stores/chatTabs';
   import { onMount, untrack } from 'svelte';
@@ -379,6 +380,46 @@
     }
   }
 
+  /** The most requests the backend keeps waiting; past it new ones are refused. */
+  const MAX_FRIEND_REQUESTS = 100;
+  /** What resetting the code along with a removal or a block does, and does not. */
+  const codeNote = `${m.friends_confirm_code_note()} ${m.friends_reset_code_ip_note()}`;
+  let confirmRejectAllOpen = $state(false);
+  let rejectingAll = $state(false);
+
+  async function handleRejectAll() {
+    confirmRejectAllOpen = false;
+    if (rejectingAll) return;
+    rejectingAll = true;
+    beginFriendRequestMutation();
+    let failure: string | null = null;
+    try {
+      await rejectAllFriendRequests();
+      flash(m.friends_rejected_all());
+    } catch (e: unknown) {
+      failure = toErr(e);
+    } finally {
+      await reloadFriendRequests();
+      endFriendRequestMutation();
+      rejectingAll = false;
+      if (failure) error = failure;
+    }
+  }
+
+  let confirmStartChatOverOpen = $state(false);
+  /** A new chat key is in place, and used from the next start. */
+  let chatStartsOver = $state(false);
+
+  async function handleStartChatOver() {
+    confirmStartChatOverOpen = false;
+    try {
+      await startChatOver();
+      chatStartsOver = true;
+    } catch (e: unknown) {
+      error = toErr(e);
+    }
+  }
+
   async function handleRejectRequest(req: FriendRequestInfo) {
     if (processingRequests.has(req.sender_hash)) return;
     processingRequests.add(req.sender_hash);
@@ -682,7 +723,7 @@
     confirmBlockOpen = true;
   }
 
-  async function handleBlock() {
+  async function handleBlock(alsoResetCode = false) {
     if (!pendingBlock) return;
     const target = pendingBlock;
     confirmBlockOpen = false;
@@ -728,6 +769,7 @@
       endFriendRequestMutation();
       processingRequests.delete(target.user_hash);
       processingRequests = new Set(processingRequests);
+      if (alsoResetCode && !failure) await handleResetCode();
     }
   }
 
@@ -826,7 +868,7 @@
     confirmRemoveOpen = true;
   }
 
-  async function handleRemove() {
+  async function handleRemove(alsoResetCode = false) {
     if (!pendingRemove) return;
     const f = pendingRemove;
     confirmRemoveOpen = false;
@@ -851,6 +893,7 @@
           : m.friends_request_withdrawn({ name: shown }),
       );
       await loadFriends();
+      if (alsoResetCode) await handleResetCode();
     } catch (e: unknown) {
       error = toErr(e);
     }
@@ -1053,11 +1096,33 @@
   bind:open={confirmRemoveOpen}
   title={removeDialog.mutual ? m.friends_confirm_remove_title() : m.friends_confirm_withdraw_title()}
   message={removeDialog.mutual
-    ? m.friends_confirm_remove_message({ name: removeDialog.name })
+    ? `${m.friends_confirm_remove_message({ name: removeDialog.name })} ${codeNote}`
     : m.friends_confirm_withdraw_message({ name: removeDialog.name })}
   confirmLabel={removeDialog.mutual ? m.common_remove() : m.friends_withdraw_title()}
   danger={true}
-  onconfirm={handleRemove}
+  onconfirm={() => void handleRemove()}
+  altLabel={removeDialog.mutual ? m.friends_remove_and_reset() : undefined}
+  onalt={removeDialog.mutual ? () => void handleRemove(true) : undefined}
+  altDanger={true}
+/>
+
+<ConfirmDialog
+  bind:open={confirmRejectAllOpen}
+  title={m.friends_reject_all_title()}
+  message={m.friends_reject_all_message({ count: friendRequests.length })}
+  confirmLabel={m.friends_reject_all()}
+  danger={true}
+  onconfirm={handleRejectAll}
+/>
+
+<ConfirmDialog
+  bind:open={confirmStartChatOverOpen}
+  title={m.friends_chat_start_over_title()}
+  message={m.friends_chat_start_over_message()}
+  confirmLabel={m.friends_chat_start_over()}
+  danger={true}
+  focusCancel={true}
+  onconfirm={handleStartChatOver}
 />
 
 <ConfirmDialog
@@ -1073,11 +1138,14 @@
   bind:open={confirmBlockOpen}
   title={m.friends_confirm_block_title()}
   message={blockDialogRequest
-    ? m.friends_confirm_block_request_message({ name: blockDialogName })
-    : m.friends_confirm_block_message({ name: blockDialogName })}
+    ? `${m.friends_confirm_block_request_message({ name: blockDialogName })} ${codeNote}`
+    : `${m.friends_confirm_block_message({ name: blockDialogName })} ${codeNote}`}
   confirmLabel={m.friends_block()}
   danger={true}
-  onconfirm={handleBlock}
+  onconfirm={() => void handleBlock()}
+  altLabel={m.friends_block_and_reset()}
+  onalt={() => void handleBlock(true)}
+  altDanger={true}
 />
 
 <BrowseFriendDialog
@@ -1162,9 +1230,17 @@
           </svg>
           <div class="firewall-text">
             <strong>{m.friends_chat_locked_title()}</strong>
-            {m.friends_chat_locked_body()}
+            {chatStartsOver ? m.friends_chat_start_over_done() : m.friends_chat_locked_body()}
           </div>
         </div>
+        {#if !chatStartsOver}
+          <button class="firewall-recheck" onclick={() => void goto('/settings?section=backup')}>
+            {m.friends_chat_locked_restore()}
+          </button>
+          <button class="firewall-recheck" onclick={() => (confirmStartChatOverOpen = true)}>
+            {m.friends_chat_start_over()}
+          </button>
+        {/if}
       </div>
     {/if}
 
@@ -1352,7 +1428,15 @@
       <div class="requests-header">
         <span class="requests-title">{m.friends_requests_title()}</span>
         <span class="requests-badge">{friendRequests.length}</span>
+        {#if friendRequests.length > 1}
+          <button class="firewall-recheck" onclick={() => (confirmRejectAllOpen = true)} disabled={rejectingAll}>
+            {m.friends_reject_all()}
+          </button>
+        {/if}
       </div>
+      {#if friendRequests.length >= MAX_FRIEND_REQUESTS || friendRequests.some((req) => req.list_full)}
+        <p class="requests-explainer" role="status">{m.friends_requests_full()}</p>
+      {/if}
       <!-- The badges below are the most prominent thing on each card and read
            as a verdict on the person. Say once, in the open, that they are a
            statement about a signature — the distinction was only ever in a

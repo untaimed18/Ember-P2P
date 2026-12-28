@@ -51,15 +51,28 @@ pub(crate) fn note(friend: [u8; 16], session_id: u64, sent: Sent) {
         .push((Instant::now(), sent));
 }
 
+/// Past any real session's id, so nothing heard on one confirms what is held under it.
+const HELD_OVER: std::ops::Range<u64> = 1 << 63..(1 << 63) + (1 << 62);
+
 /// `sent`, taken from a session of `friend`, could not be queued again: held for
-/// [`take_from_others`] to hand back as their next session starts.
+/// [`take_held_over`] to hand back before long, or [`take_from_others`] as their
+/// next session starts.
 pub(crate) fn hold_over(friend: [u8; 16], sent: Vec<Sent>) {
-    // Past any real session's id, so nothing heard on one confirms it.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(HELD_OVER.start);
     let held = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for sent in sent {
         note(friend, held, sent);
     }
+}
+
+/// All that [`hold_over`] was given, to be tried again.
+pub(crate) fn take_held_over() -> Vec<([u8; 16], Vec<Sent>)> {
+    let mut unconfirmed = unconfirmed().lock();
+    let held: Vec<u64> = unconfirmed.keys().copied().filter(|id| HELD_OVER.contains(id)).collect();
+    held.into_iter()
+        .filter_map(|id| unconfirmed.remove(&id))
+        .map(|held| (held.friend, held.sent.into_iter().map(|(_, sent)| sent).collect()))
+        .collect()
 }
 
 /// The friend was heard from on session `session_id`.
@@ -134,6 +147,8 @@ mod tests {
         assert!(take_from_others(friend, new).is_empty() && take(old).is_empty());
         hold_over(friend, vec![Sent::Message(1)]);
         assert_eq!(take_from_others(friend, new), vec![Sent::Message(1)], "tried again the next time");
+        hold_over(friend, vec![Sent::Message(4)]);
+        assert_eq!(take_held_over(), vec![(friend, vec![Sent::Message(4)])], "or before it");
         assert_eq!((take(new), take(theirs)), (vec![Sent::Message(2)], vec![Sent::Message(3)]));
     }
 }

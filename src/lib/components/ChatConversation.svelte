@@ -59,7 +59,8 @@
     type PendingReply,
     type ReplyQuote,
   } from '$lib/channelReply';
-  import { activeChatHash, friendsList, onlineFriends } from '$lib/stores/friends';
+  import { activeChatHash, chatScrolledUp, friendsList, onlineFriends } from '$lib/stores/friends';
+  import { sendIdFor, settleSend, wentAfterAll } from '$lib/chatSendIds';
   import { noteChannelOnScreen } from '$lib/stores/channels';
   import {
     editChannelMessage,
@@ -146,7 +147,10 @@
   // Upper bound on messages held in memory at once. "Load older" stops past
   // this so a very long history can't grow the array (and the rendered DOM)
   // without bound; the rest stays in the DB and on disk.
-  const MAX_LOADED_MESSAGES = 2000;
+  const MAX_LOADED_ROOM_LINES = 2000;
+  /** As many as are kept of one friend's conversation, so that scrolling back
+   *  ends where the history does and not before. */
+  const MAX_LOADED_MESSAGES = 5000;
 
   interface Props {
     friendHash: string;
@@ -332,14 +336,16 @@
    * and can be re-fetched with "Load older". Without the cap a long-running
    * session (or a friend spamming the channel) causes unbounded memory growth.
    *
-   * Tied to `MAX_LOADED_MESSAGES` on purpose. When this was smaller (500) than
-   * the "Load older" bound (2000), the first live message that arrived after
+   * Tied to the "Load older" bound on purpose. When this was smaller (500) than
+   * the "Load older" bound, the first live message that arrived after
    * the user paged in older history sliced the array back down to the live cap
    * and silently discarded the 1000+ messages they had just loaded and
    * scrolled to. Keeping the two caps equal means a live message only trims
    * once the array actually exceeds the same bound "Load older" enforces.
    */
-  const MAX_LIVE_MESSAGES = MAX_LOADED_MESSAGES;
+  function maxLoaded(): number {
+    return isChannel ? MAX_LOADED_ROOM_LINES : MAX_LOADED_MESSAGES;
+  }
 
   let messages: ConvMessage[] = $state([]);
   // One read-receipt eye on the newest opened outbound line, not a mark on
@@ -1518,6 +1524,7 @@
       unreadDividerSeen = false;
       unreadDividerAbove = false;
       readHeldForFocus = false;
+      readHeldForScroll = false;
       awayDividerPlaced = false;
       // Scroll position belongs to the conversation being left, not the one
       // being opened: `loadMessages` lands a room at the bottom, and a friend's
@@ -1861,6 +1868,7 @@
               ? 'received'
               : null;
         if (direction === null) return;
+          if (direction === 'sent') clearIfWent(event.payload.msg_id);
           // Dedup duplicate backend emits: inbound chat can be delivered on
           // both the download and upload event loops for the same logical
           // message.
@@ -1922,7 +1930,9 @@
           commitLiveMessages(next, direction === 'sent' || wasPinned);
           noteMissedMessage(wasPinned, direction);
           // Held until the unread divider is placed, as in the room listener.
-          if (direction === 'received' && markerResolved) noteReceivedLive(next[next.length - 1].id);
+          if (direction === 'received' && markerResolved) {
+            noteReceivedLive(next[next.length - 1].id, undefined, wasPinned);
+          }
       });
     } catch (e) {
       console.warn('ChatConversation: failed to register chat listener', e);
@@ -1934,7 +1944,7 @@
     // Delivery notices carry the durable outbox row ID. Buffer an early notice
     // until its optimistic queued bubble has been appended.
     try {
-      const deliveryFn = await listen<{ user_hash: string; id: number; delivery: string; expires_at?: number | null }>(
+      const deliveryFn = await listen<{ user_hash: string; id: number; delivery: string; expires_at?: number | null; on_server?: boolean; msg_id?: string | null }>(
         'ember:chat-delivery',
         (event) => {
           if (gen !== loadGen) return;
@@ -1947,6 +1957,28 @@
           if (delivery !== 'delivered' && delivery !== 'failed' && delivery !== 'queued') return;
           const at = messages.findIndex((mm) => mm.id === event.payload.id);
           if (at === -1) {
+            // Queued by a send that was reported as failed, so nothing showed it.
+            const text = delivery === 'delivered' ? clearIfWent(event.payload.msg_id) : null;
+            if (text !== null) {
+              commitLiveMessages(
+                [
+                  ...messages,
+                  {
+                    id: event.payload.id,
+                    direction: 'sent',
+                    message: text,
+                    timestamp: Math.floor(Date.now() / 1000),
+                    read: true,
+                    delivery: 'delivered',
+                    seen: false,
+                    expires_at: event.payload.expires_at ?? null,
+                    msg_id: event.payload.msg_id ?? null,
+                  },
+                ],
+                isPinnedToBottom(),
+              );
+              return;
+            }
             if (delivery === 'queued') earlyDeliveredIds.delete(event.payload.id);
             // The early-arrival buffer is a delivered-only reconciliation; an
             // abandoned row is already `failed` in the DB, so a later load
@@ -1960,6 +1992,7 @@
           next[at] = {
             ...next[at],
             delivery,
+            on_server: delivery === 'queued' && event.payload.on_server === true,
             // Its timer starts again when it is delivered.
             expires_at: delivery === 'queued' ? null : (event.payload.expires_at ?? next[at].expires_at ?? null),
           };
@@ -2059,6 +2092,9 @@
       if (gen !== loadGen) return;
       hasMoreHistory = rows.length >= PAGE_SIZE;
       const snapshot = rows.reverse();
+      if (!channel) {
+        for (const row of snapshot) if (row.direction === 'sent') clearIfWent(row.msg_id);
+      }
       // snapshot is ascending (oldest first); record the oldest loaded id.
       if (snapshot.length > 0) oldestDbId = snapshot[0].id;
       if (messages.length === 0) {
@@ -2175,7 +2211,7 @@
     // Bound in-memory history. The rest stays in the DB; stopping here keeps
     // both the array and the rendered DOM from growing without limit on a very
     // long conversation.
-    if (messages.length >= MAX_LOADED_MESSAGES) {
+    if (messages.length >= maxLoaded()) {
       hasMoreHistory = false;
       return;
     }
@@ -2208,7 +2244,7 @@
       messages = [...olderPage, ...messages];
       // More history exists only if this page was full AND we're still under
       // the in-memory cap; otherwise hide the button.
-      hasMoreHistory = rows.length >= PAGE_SIZE && messages.length < MAX_LOADED_MESSAGES;
+      hasMoreHistory = rows.length >= PAGE_SIZE && messages.length < maxLoaded();
       requestAnimationFrame(() => {
         if (!messagesContainerEl) return;
         const delta = messagesContainerEl.scrollHeight - prevScrollHeight;
@@ -2257,6 +2293,10 @@
   /** Received lines left unread because the window did not have focus, to be
    *  marked once it does. */
   let readHeldForFocus = false;
+  /** Lines from a friend that arrived below where the reader was scrolled up to,
+   *  to be marked once they have come down to them: marked at once, the friend
+   *  was told "Seen", and their timers ran, before anyone had. */
+  let readHeldForScroll = false;
   /** The divider was moved to a line that arrived while the window was in the
    *  background; later ones in the same absence leave it there. */
   let awayDividerPlaced = false;
@@ -2270,15 +2310,32 @@
     else readHeldForFocus = true;
   }
 
+  /** Where to note a line nobody has seen yet, or `false` when they have. */
+  function holdUnseen(atBottom: boolean): boolean {
+    if (!isAppFocused()) readHeldForFocus = true;
+    else if (!isChannel && !atBottom) readHeldForScroll = true;
+    else return false;
+    return true;
+  }
+
+  $effect(() => {
+    // A room beside a docked chat has nothing to say of that chat.
+    if (isChannel || !friendHash) return;
+    const mine = friendHash.toLowerCase();
+    const clear = () => chatScrolledUp.update((hash) => (hash === mine ? null : hash));
+    if (scrolledAway) chatScrolledUp.set(mine);
+    else clear();
+    return clear;
+  });
+
   /** A live line from somebody else, once the divider is placed: read at once
    *  when the user is looking, else left unread, with the divider above it
    *  unless an earlier one is still to be seen. */
-  function noteReceivedLive(id: number, sender?: string) {
-    if (isAppFocused()) {
+  function noteReceivedLive(id: number, sender?: string, atBottom = true) {
+    if (!holdUnseen(atBottom)) {
       scheduleMarkAsRead();
       return;
     }
-    readHeldForFocus = true;
     if (awayDividerPlaced || (sender && ignoredSenders.includes(sender.toLowerCase()))) return;
     if (unreadMarkerId !== null && !unreadDividerSeen) return;
     awayDividerPlaced = true;
@@ -2535,6 +2592,11 @@
       // live listeners give.
       if (markerResolved && readHeldForFocus) {
         readHeldForFocus = false;
+        if (!isChannel && scrolledAway) readHeldForScroll = true;
+        else void markAsRead();
+      } else if (markerResolved && readHeldForScroll && !scrolledAway) {
+        // Scrolled down to while another window had the focus.
+        readHeldForScroll = false;
         void markAsRead();
       }
     };
@@ -2838,11 +2900,12 @@
 
   function commitLiveMessages(next: ConvMessage[], pinToBottom: boolean): void {
     markFresh(next);
-    const trimmed = next.length > MAX_LIVE_MESSAGES;
+    const most = maxLoaded();
+    const trimmed = next.length > most;
     const el = messagesContainerEl;
     const prevScrollHeight = trimmed && !pinToBottom ? (el?.scrollHeight ?? 0) : 0;
     const prevScrollTop = trimmed && !pinToBottom ? (el?.scrollTop ?? 0) : 0;
-    messages = trimmed ? next.slice(next.length - MAX_LIVE_MESSAGES) : next;
+    messages = trimmed ? next.slice(next.length - most) : next;
     if (trimmed) {
       // The cursor named a row that has just been dropped; paging on from it
       // would leave a gap between it and what is still loaded. Kept as it was
@@ -2917,6 +2980,11 @@
   function onMessagesScroll() {
     const pinned = isPinnedToBottom();
     scrolledAway = !pinned;
+    if (pinned && readHeldForScroll && isAppFocused()) {
+      readHeldForScroll = false;
+      awayDividerPlaced = false;
+      scheduleMarkAsRead();
+    }
     if (pinned) {
       missedWhileAway = false;
       // Not with a jump under way: still at the bottom, it would drop the very
@@ -3073,6 +3141,9 @@
         if (isNew) {
           if (wasPinned || next.direction === 'sent') scrollToBottom();
           else noteMissedMessage(false, next.direction);
+          // Counted in the badge while nobody is looking, which the read that
+          // follows takes down.
+          if (next.direction === 'received' && markerResolved) holdUnseen(wasPinned);
         }
       });
       if (gen !== loadGen) {
@@ -3162,7 +3233,7 @@
         // Already paged past it: the row is not in this conversation's stored
         // history any more (removed locally, or trimmed by the live cap).
         if (before === null || before <= id) break;
-        if (!hasMoreHistory || messages.length >= MAX_LOADED_MESSAGES) break;
+        if (!hasMoreHistory || messages.length >= maxLoaded()) break;
         // A page already in flight makes `loadOlderMessages` a no-op, so calling
         // it would leave `oldestDbId` unmoved and the check below would read that
         // as "no more history" — reporting the message missing when it was about
@@ -3243,8 +3314,13 @@
    * attempt does. Throws on transport failure; the caller owns the error copy,
    * because the composer and a failed bubble report it in different places.
    */
-  async function deliverToFriend(h: string, text: string, replyTo: string | null = null) {
-    const result = await sendChatMessage(h, text, replyTo);
+  async function deliverToFriend(
+    h: string,
+    text: string,
+    replyTo: string | null = null,
+    msgId: string | null = null,
+  ) {
+    const result = await sendChatMessage(h, text, replyTo, msgId);
     // A queued send is not echoed back as an `ember:chat-message`, since
     // nothing reached the peer. Append it here so the user sees what they
     // typed, marked as waiting, instead of an apparently-vanished message.
@@ -3338,6 +3414,24 @@
     }
   }
 
+  /** Message `id` of ours went out, or is waiting to. If its send was reported as
+   *  failed, its text comes out of the composer, where it would be sent twice,
+   *  or its id be taken for the same words said again later. Returns the text. */
+  function clearIfWent(id: string | null | undefined): string | null {
+    if (sending) return null;
+    const went = wentAfterAll(conversationKey, id);
+    if (!went) return null;
+    if (inputText.trim() === went.text) {
+      inputText = '';
+      sendError = null;
+      if (went.replyTo && replyTarget?.msgId === went.replyTo) {
+        replyTarget = null;
+        setPendingReply(pendingReplyKey(channelId, friendHash), null);
+      }
+    }
+    return went.text;
+  }
+
   /**
    * Send a message the delivery queue gave up on again.
    *
@@ -3349,7 +3443,7 @@
   async function resendMessage(msg: ConvMessage) {
     const h = friendHash;
     if (!h || sending || resendingId !== null) return;
-    if (chatDisabled || chatLocked) return;
+    if (chatDisabled || chatLocked || msg.unavailable) return;
     const at = messages.findIndex((message) => message.id === msg.id);
     if (at === -1) return;
     const restore = messages[at];
@@ -3357,7 +3451,9 @@
     sendError = null;
     messages = messages.filter((message) => message.id !== msg.id);
     try {
-      await resendReply(restore.reply_to, (replyTo) => deliverToFriend(h, restore.message, replyTo));
+      // Under its own id, so a friend who got it after all shows it once.
+      const msgId = restore.msg_id?.length === 32 ? restore.msg_id : null;
+      await resendReply(restore.reply_to, (replyTo) => deliverToFriend(h, restore.message, replyTo, msgId));
       // After the send, as on the room path: a delete that failed first
       // would lose the text outright if the resend failed too.
       if (msg.id > 0) {
@@ -3499,7 +3595,8 @@
         discardRoomDraft(channel);
         return;
       }
-      await deliverToFriend(h, text, reply?.msgId ?? null);
+      await deliverToFriend(h, text, reply?.msgId ?? null, sendIdFor(key, text, reply?.msgId ?? null));
+      settleSend(key);
       // As for a room: only the reply this send carried.
       const replyKey = pendingReplyKey('', h);
       if (reply && getPendingReply(replyKey)?.msgId === reply.msgId) setPendingReply(replyKey, null);
@@ -4653,7 +4750,7 @@
             <span class="conv-load-older-error" role="alert">{m.chat_load_older_failed()}</span>
           {/if}
         </div>
-      {:else if historyStartNote && messages.length < MAX_LOADED_MESSAGES}
+      {:else if historyStartNote && messages.length < maxLoaded()}
         <!-- Not at the in-memory cap: there the start of what is loaded is
              not the start of what this device has. -->
         <p class="conv-history-start">{historyStartNote}</p>
@@ -5060,9 +5157,17 @@
         {:else if !isChannel && (pending || failed || showSeen || showSent)}
           <div class="bubble-status">
             {#if pending}
-              <span title={m.chat_delivery_queued_title()}>{m.chat_delivery_queued()}</span>
+              {#if row.msg.on_server}
+                <span title={m.chat_delivery_on_server_title()}>{m.chat_delivery_on_server()}</span>
+              {:else}
+                <span title={m.chat_delivery_queued_title()}>{m.chat_delivery_queued()}</span>
+              {/if}
               {#if row.msg.id === lastQueuedId}
-                <span class="bubble-status-reason">{m.chat_delivery_queued_reason({ name: shownFriendName })}</span>
+                <span class="bubble-status-reason">
+                  {row.msg.on_server
+                    ? m.chat_delivery_on_server_reason({ name: shownFriendName })
+                    : m.chat_delivery_queued_reason({ name: shownFriendName })}
+                </span>
               {/if}
             {:else if failed}
               <span class="failed" title={m.chat_delivery_failed_title()}>{m.chat_delivery_failed()}</span>
@@ -5071,16 +5176,18 @@
                   ? m.chat_delivery_failed_reason_stale({ name: shownFriendName })
                   : m.chat_delivery_failed_reason()}
               </span>
-              <button
-                class="bubble-resend"
-                type="button"
-                disabled={resendingId !== null || sending || chatDisabled || chatLocked}
-                onclick={() => resendMessage(row.msg)}
-                title={m.chat_resend()}
-                aria-label={m.chat_resend()}
-              >
-                {resendingId === row.msg.id ? m.chat_loading_short() : m.chat_resend()}
-              </button>
+              {#if !row.msg.unavailable}
+                <button
+                  class="bubble-resend"
+                  type="button"
+                  disabled={resendingId !== null || sending || chatDisabled || chatLocked}
+                  onclick={() => resendMessage(row.msg)}
+                  title={m.chat_resend()}
+                  aria-label={m.chat_resend()}
+                >
+                  {resendingId === row.msg.id ? m.chat_loading_short() : m.chat_resend()}
+                </button>
+              {/if}
             {:else if showSeen}
               <span class="bubble-seen" title={m.chat_seen_title()} aria-label={m.chat_seen()} role="img">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" width="12" height="12" aria-hidden="true">
@@ -5309,6 +5416,7 @@
           oninput={(e) => {
             // About the text as it was, which has just changed.
             sendError = null;
+            if (!e.currentTarget.value.trim()) settleSend(conversationKey);
             refreshMentionToken();
             notifyOutgoingTyping(e.currentTarget.value);
           }}
@@ -5464,7 +5572,9 @@
   message={isChannel
     ? m.channels_remove_local_body()
     : removeAsk?.queued
-      ? m.chat_delete_message_body_queued({ name: shownFriendName })
+      ? messages.find((message) => message.id === removeAsk?.id)?.on_server
+        ? m.chat_delete_message_body_on_server({ name: shownFriendName })
+        : m.chat_delete_message_body_queued({ name: shownFriendName })
       : m.chat_delete_message_body({ name: shownFriendName })}
   confirmLabel={isChannel ? m.common_remove() : m.common_delete()}
   danger={true}

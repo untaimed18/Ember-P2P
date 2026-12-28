@@ -1755,6 +1755,9 @@ pub(in crate::network) async fn on_download_event(
         if let Some((transfer_id, v4, port, friend)) = source {
             route_friend_transfer_only_source(
                 state,
+                db,
+                local_index,
+                known_files,
                 transfer_manager,
                 friend_hashes,
                 pending_kad_callbacks,
@@ -1855,6 +1858,9 @@ pub(in crate::network) async fn on_download_event(
             let friend_escalated = if let Ok(v4) = ip.parse::<Ipv4Addr>() {
                 maybe_escalate_to_friend_transfer(
                     state,
+                    db,
+                    local_index,
+                    known_files,
                     transfer_manager,
                     credit_manager,
                     friend_hashes,

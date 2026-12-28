@@ -2128,6 +2128,17 @@ pub(crate) async fn start_download_to(
     let (active_now, existing_id) = queued?;
     if let Some(existing_id) = existing_id {
         attach_link_web_sources(&state, &file_hash, web_sources).await;
+        // Accepting a friend's offer of it, or picking it in their files, makes
+        // them a source of the one there is.
+        if let Some(friend) = friend_ember_hash.filter(|_| feed.is_none()) {
+            let addr = peer_ip.parse().ok().filter(|_| has_source).map(|ip| (ip, peer_port));
+            let _ = state.network_tx.try_send(NetworkCommand::FriendHasDownload {
+                transfer_id: existing_id.clone(),
+                file_hash: file_hash.clone(),
+                friend,
+                addr,
+            });
+        }
         let in_feed = crate::sharing::feed_downloads::is_feed_download(&existing_id);
         return Ok(StartDownloadResponse {
             transfer_id: existing_id,

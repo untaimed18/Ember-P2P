@@ -1,5 +1,6 @@
 import { writable, derived, get } from 'svelte/store';
 import { unreadCounts } from '$lib/stores/friends';
+import { onReloading } from '$lib/runtime/reloading';
 
 /**
  * Multi-conversation chat dock state.
@@ -175,7 +176,8 @@ export const totalUnread = derived(unreadCounts, (counts) => {
  * changed" — only the active `ChatConversation` reads/writes its
  * own slot, on mount/unmount.
  *
- * Drafts live for the lifetime of the page session only. They are
+ * Drafts live for the lifetime of the page session only, across a reload
+ * the browser build does by itself (see `keepDraftsForReload`). They are
  * deliberately NOT persisted to localStorage — half-typed messages
  * shouldn't survive an app restart, and persisting message content
  * on disk has obvious privacy implications on shared devices.
@@ -259,6 +261,32 @@ export function restoreFriendDrafts(drafts: Record<string, string>) {
     if (typeof text === 'string' && text && open.has(key)) chatDrafts.set(key, text);
   }
 }
+
+/** Where drafts wait while the page reloads itself, as it does in the browser
+ *  build once a dropped connection is back. In `sessionStorage`, which is this
+ *  tab's alone, and taken out again as the page comes back. */
+const RELOAD_DRAFTS_KEY = 'ember.chatDrafts.reload.v1';
+
+export function keepDraftsForReload() {
+  const drafts = takeFriendDrafts();
+  if (Object.keys(drafts).length > 0) sessionStorage.setItem(RELOAD_DRAFTS_KEY, JSON.stringify(drafts));
+}
+
+export function restoreDraftsAfterReload() {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const raw = sessionStorage.getItem(RELOAD_DRAFTS_KEY);
+    if (!raw) return;
+    sessionStorage.removeItem(RELOAD_DRAFTS_KEY);
+    const drafts: unknown = JSON.parse(raw);
+    if (drafts && typeof drafts === 'object') restoreFriendDrafts(drafts as Record<string, string>);
+  } catch (e) {
+    console.warn('chatTabs: could not bring back drafts after a reload', e);
+  }
+}
+
+onReloading(keepDraftsForReload);
+restoreDraftsAfterReload();
 
 /**
  * Open (or focus) a conversation tab and ensure the dock is visible.

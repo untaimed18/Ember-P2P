@@ -157,6 +157,27 @@ pub struct ChatRowMeta {
     pub reply_to: Option<[u8; 16]>,
 }
 
+/// A file a friend offered, waiting for the user's answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StoredFileOffer {
+    pub file_hash: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub ember_file_hash: Option<String>,
+    pub friends_only: bool,
+    pub offered_at: i64,
+}
+
+/// What [`Database::queue_outbound_chat_once`] made of a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboundChatRow {
+    pub id: i64,
+    /// It went out before, under the same id.
+    pub delivered: bool,
+    /// It was not there yet, or had been given up on.
+    pub fresh: bool,
+}
+
 /// One friend-chat row as the UI needs it.
 #[derive(Debug, Clone)]
 pub struct FriendChatRow {
@@ -183,6 +204,10 @@ pub struct FriendChatRow {
     /// [`crate::network::ember::channel::REACTION_CURATED_MAX`].
     pub my_reaction: Option<u8>,
     pub their_reaction: Option<u8>,
+    /// Queued, with a copy waiting on the server for the friend to collect.
+    pub on_server: bool,
+    /// The text could not be opened: `message` is [`CHAT_UNAVAILABLE_TEXT`].
+    pub unavailable: bool,
 }
 
 /// What a friend's note that they are keeping an offer of ours did to it; see
@@ -975,9 +1000,62 @@ fn claimable_owner_silence(
 
 pub(crate) const CHAT_KEY_FILE: &str = "chat-history.key";
 
+/// Left while a chat key was started anew and the database has yet to let go of
+/// the rooms only the old one opened.
+const CHAT_START_OVER_OWED: &str = "chat-start-over.pending";
+
+/// Start chat anew under a key that opens, at the user's word, keeping the one
+/// that does not in a folder of its own. Takes effect as the database is next
+/// opened. Returns that folder.
+pub(crate) fn start_chat_key_over(data_dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    let path = data_dir.join(CHAT_KEY_FILE);
+    crate::security::recover_interrupted_replace(&path);
+    if crate::security::interrupted_replace_backup_exists(&path) {
+        anyhow::bail!("{} is in use by another program", path.display());
+    }
+    let kept = data_dir.join(format!("chat-key-set-aside-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::create_dir_all(&kept)?;
+    crate::security::atomic_write(&data_dir.join(CHAT_START_OVER_OWED), b"", false)?;
+    replace_unopenable_chat_key(data_dir, &kept)?;
+    Ok(kept)
+}
+
+/// Put `key` in place of a chat key that does not open, which is kept beside it.
+pub(crate) fn put_back_chat_key(data_dir: &std::path::Path, key: &[u8; 32]) -> anyhow::Result<()> {
+    let path = data_dir.join(CHAT_KEY_FILE);
+    crate::security::recover_interrupted_replace(&path);
+    if crate::security::interrupted_replace_backup_exists(&path) {
+        anyhow::bail!("{} is in use by another program", path.display());
+    }
+    let protected = crate::storage::secret_store::protect(key)?;
+    let aside = data_dir.join(format!("{CHAT_KEY_FILE}.locked-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    match std::fs::copy(&path, &aside) {
+        Ok(_) => crate::security::restrict_file_permissions(&aside),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => anyhow::bail!("could not keep a copy of {}: {e}", path.display()),
+    }
+    crate::security::atomic_write(&path, &protected, true)?;
+    let _ = std::fs::remove_file(data_dir.join(CHAT_START_OVER_OWED));
+    Ok(())
+}
+
+/// What a chat key started anew still owes the database, once it is open.
+pub(crate) fn finish_chat_start_over(data_dir: &std::path::Path, db: &Database) {
+    let owed = data_dir.join(CHAT_START_OVER_OWED);
+    if !owed.exists() || db.chat_locked() {
+        return;
+    }
+    match db.let_go_of_unreadable_rooms() {
+        Ok(()) => {
+            let _ = std::fs::remove_file(owed);
+        }
+        Err(e) => warn!("Could not let go of rooms the old chat key opened: {e}"),
+    }
+}
+
 /// Move a chat key that is lost or cannot be opened into `kept`, and put a new
-/// one in its place. For the start of a new identity only, before the database
-/// is opened, and only once no parked copy of it is left: what the old key
+/// one in its place. For the start of a new identity, before the database is
+/// opened, or of chat alone, both at the user's word; and only once no parked copy of it is left: what the old key
 /// sealed then reads as unavailable, and chat and channels work again. Opening the database never does this by itself (see
 /// [`Database::load_or_create_chat_key`]).
 pub(crate) fn replace_unopenable_chat_key(
@@ -1023,6 +1101,11 @@ pub const CHAT_FAILED: i64 = 2;
 /// to someone who never returns is retried on every reconnect forever and
 /// counted as unsent for the life of the database.
 const CHAT_QUEUE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+/// How many offered files wait for an answer, and for how long.
+const MAX_WAITING_FILE_OFFERS: i64 = 20;
+const FILE_OFFER_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
+/// How long an unanswered friend request waits.
+const FRIEND_REQUEST_MAX_AGE_SECS: i64 = 60 * 24 * 60 * 60;
 /// Longest chat text stored, in bytes. 4 KiB matches the comment-length
 /// ceiling used elsewhere, and the cap a live or mailbox message has.
 const MAX_CHAT_MESSAGE_LEN: usize = 4096;
@@ -5856,6 +5939,128 @@ impl Database {
         Ok(())
     }
 
+    /// Which friend each download was started from, and the files friends have
+    /// offered that wait for an answer. Tables of their own for the reason
+    /// [`Self::ensure_chat_timers_locked`] gives.
+    fn ensure_friend_files_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS transfer_friends (
+                transfer_id TEXT PRIMARY KEY,
+                friend_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS friend_file_offers (
+                friend_hash TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                ember_file_hash TEXT NOT NULL DEFAULT '',
+                friends_only INTEGER NOT NULL DEFAULT 0,
+                offered_at INTEGER NOT NULL,
+                PRIMARY KEY (friend_hash, file_hash)
+            );",
+        )?;
+        Ok(())
+    }
+
+    /// The download `transfer_id` was started from `friend_hash`'s files.
+    pub fn set_transfer_friend(&self, transfer_id: &str, friend_hash: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_files_locked(&conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO transfer_friends (transfer_id, friend_hash) VALUES (?1, ?2)",
+            params![transfer_id, friend_hash],
+        )?;
+        Ok(())
+    }
+
+    /// The downloads started from a friend's files, each with the friend. Rows
+    /// no download has, or whose friend is one no more, are dropped.
+    pub fn transfer_friends(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_files_locked(&conn)?;
+        conn.execute(
+            "DELETE FROM transfer_friends WHERE transfer_id NOT IN (SELECT id FROM transfers)
+                OR friend_hash NOT IN (SELECT user_hash FROM friends)",
+            [],
+        )?;
+        let mut stmt = conn.prepare("SELECT transfer_id, friend_hash FROM transfer_friends")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Keep a file `friend_hash` offers until it is answered, in place of an
+    /// earlier offer of it.
+    pub fn keep_file_offer(&self, friend_hash: &str, offer: &StoredFileOffer) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_files_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO friend_file_offers
+                 (friend_hash, file_hash, file_name, file_size, ember_file_hash, friends_only, offered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                friend_hash,
+                offer.file_hash,
+                offer.file_name,
+                i64::try_from(offer.file_size).unwrap_or(i64::MAX),
+                offer.ember_file_hash.as_deref().unwrap_or(""),
+                i64::from(offer.friends_only),
+                offer.offered_at,
+            ],
+        )?;
+        // As many as the page shows, over all friends.
+        tx.execute(
+            "DELETE FROM friend_file_offers WHERE rowid NOT IN
+                 (SELECT rowid FROM friend_file_offers ORDER BY offered_at DESC, rowid DESC LIMIT ?1)",
+            params![MAX_WAITING_FILE_OFFERS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The offers waiting for an answer, oldest first, with who made each.
+    /// Those of people no longer friends, or a month old, are dropped.
+    pub fn waiting_file_offers(&self, now: i64) -> anyhow::Result<Vec<(String, StoredFileOffer)>> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_files_locked(&conn)?;
+        conn.execute(
+            "DELETE FROM friend_file_offers WHERE offered_at < ?1
+                OR friend_hash NOT IN (SELECT user_hash FROM friends)",
+            params![now - FILE_OFFER_MAX_AGE_SECS],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT friend_hash, file_hash, file_name, file_size, ember_file_hash, friends_only, offered_at
+             FROM friend_file_offers ORDER BY offered_at, rowid",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    StoredFileOffer {
+                        file_hash: row.get(1)?,
+                        file_name: row.get(2)?,
+                        file_size: row.get::<_, i64>(3)?.max(0) as u64,
+                        ember_file_hash: Some(row.get::<_, String>(4)?).filter(|hash| !hash.is_empty()),
+                        friends_only: row.get::<_, i64>(5)? != 0,
+                        offered_at: row.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// An offer was answered, or with no `file_hash` all of a friend's were.
+    pub fn forget_file_offers(&self, friend_hash: &str, file_hash: Option<&str>) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_friend_files_locked(&conn)?;
+        conn.execute(
+            "DELETE FROM friend_file_offers WHERE friend_hash = ?1 AND (?2 IS NULL OR file_hash = ?2)",
+            params![friend_hash, file_hash],
+        )?;
+        Ok(())
+    }
+
     /// Record that the download `transfer_id` came from a collection and
     /// finishes in `folder` below its category's folder: the collection's name
     /// and the entry's own folders, `/`-separated (see
@@ -7348,8 +7553,12 @@ impl Database {
     ) -> anyhow::Result<Vec<([u8; 16], [u8; crate::network::ember::crypto::INTRO_SECRET_LEN])>>
     {
         let conn = self.conn.lock();
+        Self::ensure_friend_removal_locked(&conn)?;
         let mut stmt = conn.prepare(
-            "SELECT user_hash, intro_secret FROM friends WHERE intro_secret IS NOT NULL",
+            "SELECT s.user_hash, s.intro_secret FROM friend_retraction_secrets s
+                 JOIN friend_request_retractions r ON r.user_hash = s.user_hash
+             UNION ALL
+             SELECT user_hash, intro_secret FROM friends WHERE intro_secret IS NOT NULL",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -7477,6 +7686,13 @@ impl Database {
                     last_port,
                     chrono::Utc::now().timestamp()
                 ],
+            )?;
+            // What their code gave us goes with their row, and it is how they
+            // are found once their address has changed, or behind a firewall.
+            tx.execute(
+                "INSERT OR REPLACE INTO friend_retraction_secrets (user_hash, intro_secret)
+                 SELECT user_hash, intro_secret FROM friends WHERE user_hash = ?1 AND intro_secret IS NOT NULL",
+                params![user_hash],
             )?;
         }
         // A mutual friend is told instead, so their side stops sending to
@@ -7748,6 +7964,28 @@ impl Database {
         Ok(owed)
     }
 
+    /// [`Self::reject_and_queue_friend_decline`] for every request waiting.
+    pub fn reject_all_friend_requests(&self) -> anyhow::Result<usize> {
+        let waiting: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT sender_hash FROM friend_requests")?;
+            let rows = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for hash in &waiting {
+            self.reject_and_queue_friend_decline(hash)?;
+        }
+        Ok(waiting.len())
+    }
+
+    /// Drop requests nobody has answered for [`FRIEND_REQUEST_MAX_AGE_SECS`].
+    /// Whoever sent one and still wants to asks again as they next connect.
+    pub fn expire_stale_friend_requests(&self) -> anyhow::Result<usize> {
+        let conn = self.conn.lock();
+        let cutoff = chrono::Utc::now().timestamp() - FRIEND_REQUEST_MAX_AGE_SECS;
+        Ok(conn.execute("DELETE FROM friend_requests WHERE received_at < ?1", params![cutoff])?)
+    }
+
     /// Refusals not yet delivered, as `(user_hash, last_ip, last_port)`.
     pub fn pending_friend_request_declines(&self) -> anyhow::Result<Vec<(String, String, u16)>> {
         let conn = self.conn.lock();
@@ -7822,7 +8060,7 @@ impl Database {
             "DELETE FROM friend_request_retractions WHERE user_hash = ?1",
             params![user_hash],
         )?;
-        Ok(())
+        Self::prune_retraction_secrets(&conn)
     }
 
     /// Drop retractions we have failed to deliver for
@@ -7836,6 +8074,7 @@ impl Database {
             "DELETE FROM friend_request_retractions WHERE queued_at < ?1",
             params![cutoff],
         )?;
+        Self::prune_retraction_secrets(&conn)?;
         Ok(removed)
     }
 
@@ -7863,7 +8102,22 @@ impl Database {
             );
             CREATE TABLE IF NOT EXISTS friend_requests_delivered (
                 user_hash TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS friend_retraction_secrets (
+                user_hash TEXT PRIMARY KEY,
+                intro_secret BLOB NOT NULL
             );",
+        )?;
+        Ok(())
+    }
+
+    /// Drop the code secrets kept for withdrawals that are no longer queued.
+    fn prune_retraction_secrets(conn: &Connection) -> anyhow::Result<()> {
+        Self::ensure_friend_removal_locked(conn)?;
+        conn.execute(
+            "DELETE FROM friend_retraction_secrets
+             WHERE user_hash NOT IN (SELECT user_hash FROM friend_request_retractions)",
+            [],
         )?;
         Ok(())
     }
@@ -7919,6 +8173,26 @@ impl Database {
              DELETE FROM friend_request_declines;
              DELETE FROM friend_requests;",
         )?;
+        self.let_go_of_unreadable_rooms_in(&tx)?;
+        tx.commit()?;
+        drop(conn);
+        bump_channels_list_generation();
+        Ok(())
+    }
+
+    /// The part of [`Self::start_over_as_someone_new`] about rooms, for a chat
+    /// key started anew under the same identity.
+    pub fn let_go_of_unreadable_rooms(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        self.let_go_of_unreadable_rooms_in(&tx)?;
+        tx.commit()?;
+        drop(conn);
+        bump_channels_list_generation();
+        Ok(())
+    }
+
+    fn let_go_of_unreadable_rooms_in(&self, tx: &Connection) -> anyhow::Result<()> {
         if self.chat_key.is_some() {
             let rooms: Vec<(String, bool)> = tx
                 .prepare("SELECT channel_id, visibility = ?1 FROM channels WHERE deleted = 0")?
@@ -7927,10 +8201,10 @@ impl Database {
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             for (room, private) in rooms {
-                if self.load_channel_secret_locked(&tx, &room, "owner_seed", "owner").is_err() {
+                if self.load_channel_secret_locked(tx, &room, "owner_seed", "owner").is_err() {
                     tx.execute("UPDATE channels SET is_owner = 0 WHERE channel_id = ?1", params![room])?;
                 }
-                if private && self.load_current_channel_secret_locked(&tx, &room).is_err() {
+                if private && self.load_current_channel_secret_locked(tx, &room).is_err() {
                     tx.execute(
                         "UPDATE channels SET in_room = 0, departure_due_at = 0 WHERE channel_id = ?1",
                         params![room],
@@ -7938,10 +8212,54 @@ impl Database {
                 }
             }
         }
-        tx.commit()?;
-        drop(conn);
-        bump_channels_list_generation();
         Ok(())
+    }
+
+    /// Whether `key` is the one the chat history is sealed under: `None` when
+    /// nothing is sealed at all. One thing that opens is enough: a room's own
+    /// key, or one of the newest messages, friends' and rooms'. The newest may be
+    /// under the key before, after chat was started over.
+    pub fn chat_key_opens_history(&self, key: &[u8; 32]) -> anyhow::Result<Option<bool>> {
+        let conn = self.conn.lock();
+        let secrets: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT channel_id, 'join', join_secret FROM channels WHERE join_secret GLOB 'EMBRCSEC1:*'
+                 UNION ALL
+                 SELECT channel_id, 'owner', owner_seed FROM channels WHERE owner_seed GLOB 'EMBRCSEC1:*'
+                 UNION ALL
+                 SELECT channel_id, 'epoch' || epoch, secret_enc FROM channel_key_epochs
+                 WHERE secret_enc GLOB 'EMBRCSEC1:*'",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if secrets.iter().any(|(room, label, sealed)| Self::decrypt_channel_secret(key, room, label, sealed).is_ok()) {
+            return Ok(Some(true));
+        }
+        let friends: Vec<(i64, String, String, i64, String)> = conn
+            .prepare(
+                "SELECT id, friend_hash, direction, timestamp, message FROM chat_messages
+                 WHERE message GLOB 'EMBRCHAT1:*' ORDER BY id DESC LIMIT 20",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, friend, direction, at, sealed) in friends {
+            if Self::decrypt_chat_body(key, id, &friend, &direction, at, &sealed).is_ok() {
+                return Ok(Some(true));
+            }
+        }
+        let rooms: Vec<(i64, String, String, i64, String)> = conn
+            .prepare(
+                "SELECT id, channel_id, direction, timestamp, message FROM channel_messages
+                 WHERE message GLOB 'EMBRCHAT1:*' ORDER BY id DESC LIMIT 20",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, room, direction, at, sealed) in rooms {
+            if Self::decrypt_channel_message_body(key, id, &room, &direction, at, &sealed).is_ok() {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Self::database_holds_chat_ciphertext(&conn)?.then_some(false))
     }
 
     /// Take the key an invite carries for a private room none of whose keys
@@ -8570,6 +8888,12 @@ impl Database {
         // is exempt from the cap — it just refreshes the existing
         // row via the UPSERT.
         const MAX_FRIEND_REQUESTS: i64 = 100;
+        // Of those, how many may wait from one address, and from people who
+        // reached us over the relay and so have none: one person making up
+        // identities filled the whole list in some hours, and every genuine
+        // request after that was turned away.
+        const MAX_PER_ADDRESS: i64 = 5;
+        const MAX_WITHOUT_ADDRESS: i64 = Database::MAX_RELAYED_FRIEND_REQUESTS;
         let already_present: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM friend_requests WHERE sender_hash = ?1",
@@ -8578,6 +8902,16 @@ impl Database {
             )
             .unwrap_or(0);
         if already_present == 0 {
+            if via_room.is_empty() {
+                let from_there: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM friend_requests WHERE COALESCE(sender_ip, '') = ?1 AND via_room = ''",
+                    params![sender_ip],
+                    |row| row.get(0),
+                )?;
+                if from_there >= if sender_ip.is_empty() { MAX_WITHOUT_ADDRESS } else { MAX_PER_ADDRESS } {
+                    return Ok(false);
+                }
+            }
             let total: i64 = tx
                 .query_row("SELECT COUNT(*) FROM friend_requests", [], |row| row.get(0))
                 .unwrap_or(0);
@@ -8672,6 +9006,20 @@ impl Database {
             ],
         )?;
         Ok(true)
+    }
+
+    /// Requests that may wait from people who reached us over the relay.
+    const MAX_RELAYED_FRIEND_REQUESTS: i64 = 40;
+
+    /// Whether as many wait as may, so that anyone else who can only reach us
+    /// that way is turned away.
+    pub fn relayed_friend_requests_full(&self) -> anyhow::Result<bool> {
+        let waiting: i64 = self.conn.lock().query_row(
+            "SELECT COUNT(*) FROM friend_requests WHERE COALESCE(sender_ip, '') = '' AND via_room = ''",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(waiting >= Self::MAX_RELAYED_FRIEND_REQUESTS)
     }
 
     pub fn get_friend_requests(
@@ -9090,6 +9438,60 @@ impl Database {
         Ok(new_id)
     }
 
+    /// Put a message to `friend_hash` in the outbox under the id `meta` gives it,
+    /// once: a send repeated under its id, because the first try seemed to fail
+    /// or its message was given up on, never makes a second message of it. A
+    /// row given up on is replaced by the new one, at the end of the
+    /// conversation; any other is left as it is.
+    pub fn queue_outbound_chat_once(
+        &self,
+        friend_hash: &str,
+        message: &str,
+        ttl_secs: u32,
+        meta: ChatRowMeta,
+    ) -> anyhow::Result<OutboundChatRow> {
+        let conn = self.conn.lock();
+        self.ensure_chat_meta(&conn)?;
+        self.ensure_chat_timers(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        let held: Option<(i64, i64, i64, String)> = match meta.msg_id {
+            None => None,
+            Some(msg_id) => tx
+                .query_row(
+                    "SELECT m.id, m.delivery, m.timestamp, m.message \
+                     FROM chat_message_meta x JOIN chat_messages m ON m.id = x.message_id \
+                     WHERE x.friend_hash = ?1 AND x.msg_id = ?2 AND m.direction = 'sent' ORDER BY m.id DESC LIMIT 1",
+                    params![friend_hash, hex::encode(msg_id)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?,
+        };
+        if let Some((id, delivery, at, sealed)) = &held {
+            if *delivery != CHAT_FAILED {
+                return Ok(OutboundChatRow { id: *id, delivered: *delivery == CHAT_DELIVERED, fresh: false });
+            }
+            // Sealed under a key we no longer have, and kept for it to be put
+            // back: what is being sent in its name can only be the placeholder.
+            Self::decrypt_chat_body(self.require_chat_key()?, *id, friend_hash, "sent", *at, sealed)?;
+        }
+        let id = self.insert_chat_row(&tx, friend_hash, "sent", message, CHAT_QUEUED, ttl_secs, meta)?;
+        if let Some((old, ..)) = held {
+            // An edit they have not heard of, if they did get the first copy.
+            tx.execute(
+                "UPDATE chat_message_meta SET edited_at = (SELECT edited_at FROM chat_message_meta WHERE message_id = ?2) \
+                 WHERE message_id = ?1",
+                params![id, old],
+            )?;
+            tx.execute("UPDATE chat_signal_outbox SET message_id = ?1 WHERE message_id = ?2", params![id, old])?;
+            tx.execute("UPDATE chat_message_reactions SET message_id = ?1 WHERE message_id = ?2", params![id, old])?;
+            tx.execute("DELETE FROM chat_message_meta WHERE message_id = ?1", params![old])?;
+            tx.execute("DELETE FROM chat_message_timers WHERE message_id = ?1", params![old])?;
+            tx.execute("DELETE FROM chat_messages WHERE id = ?1", params![old])?;
+        }
+        tx.commit()?;
+        Ok(OutboundChatRow { id, delivered: false, fresh: true })
+    }
+
     /// Store a message `friend_hash` sent under mailbox id `msg_id`, unless a
     /// copy of it already was. The id is noted as shown, the row stored, and
     /// the sender's timer applied together, so a crash between them cannot
@@ -9117,6 +9519,21 @@ impl Database {
             "INSERT OR IGNORE INTO chat_mailbox_seen (friend_hash, msg_id, seen_at) VALUES (?1, ?2, ?3)",
             params![friend_hash, hex::encode(msg_id), now],
         )? > 0;
+        // The note of ids shown is kept for ten days; a message sent again after
+        // longer is told by the line it left.
+        let held: bool = fresh && {
+            self.ensure_chat_meta(&tx)?;
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_message_meta x JOIN chat_messages m ON m.id = x.message_id \
+                               WHERE x.friend_hash = ?1 AND x.msg_id = ?2 AND m.direction = 'received')",
+                params![friend_hash, hex::encode(msg_id)],
+                |row| row.get(0),
+            )?
+        };
+        if held {
+            tx.commit()?;
+            return Ok(None);
+        }
         if !fresh {
             return Ok(None);
         }
@@ -9175,6 +9592,11 @@ impl Database {
                 msg_id TEXT NOT NULL,
                 seen_at INTEGER NOT NULL,
                 PRIMARY KEY (friend_hash, msg_id)
+            );
+            CREATE TABLE IF NOT EXISTS chat_mailbox_superseded (
+                item_id TEXT PRIMARY KEY,
+                box_id TEXT NOT NULL,
+                superseded_at INTEGER NOT NULL
             );",
         )?;
         Self::add_column_if_missing(conn, "chat_mailbox_sent", "box_id", "TEXT NOT NULL DEFAULT ''")?;
@@ -9432,6 +9854,7 @@ impl Database {
         let text = Self::capped_chat_text(text);
         let conn = self.conn.lock();
         self.ensure_chat_meta(&conn)?;
+        self.ensure_chat_mailbox(&conn)?;
         let Some((direction, timestamp)) = conn
             .query_row(
                 "SELECT direction, timestamp FROM chat_messages WHERE id = ?1 AND friend_hash = ?2",
@@ -9454,6 +9877,15 @@ impl Database {
             "UPDATE chat_message_meta SET edited_at = ?1 WHERE message_id = ?2",
             params![edited_at, id],
         )?;
+        // A copy on the server says what it said before: it is taken back, and
+        // one with the new text is left.
+        tx.execute(
+            "INSERT OR IGNORE INTO chat_mailbox_superseded (item_id, box_id, superseded_at)
+             SELECT s.item_id, s.box_id, ?2 FROM chat_mailbox_sent s JOIN chat_messages m ON m.id = s.message_id
+             WHERE s.message_id = ?1 AND s.deposited_at > 0 AND m.delivery = ?3",
+            params![id, edited_at, CHAT_QUEUED],
+        )?;
+        Self::note_mailbox_copy_gone(&tx, id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -9600,32 +10032,47 @@ impl Database {
     }
 
     /// [`Self::mark_sent_seen_by_hash`] for a receipt that names the message
-    /// by its id, which no other message shares.
-    pub fn mark_sent_seen_by_msg_id(&self, friend_hash: &str, msg_id: &[u8; 16]) -> anyhow::Result<Option<i64>> {
+    /// by its id, which no other message shares. One given up on, or still
+    /// queued, was delivered after all: they have read it. Returns its row, and
+    /// whether that made it delivered.
+    pub fn mark_sent_seen_by_msg_id(
+        &self,
+        friend_hash: &str,
+        msg_id: &[u8; 16],
+    ) -> anyhow::Result<Option<(i64, bool)>> {
         let conn = self.conn.lock();
         self.ensure_chat_meta(&conn)?;
-        let Some(id) = conn
+        self.ensure_chat_timers(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        let Some((id, delivery)) = tx
             .query_row(
-                "SELECT m.id FROM chat_message_meta x JOIN chat_messages m ON m.id = x.message_id \
-                 WHERE x.friend_hash = ?1 AND x.msg_id = ?2 AND m.direction = 'sent' AND m.delivery = ?3",
-                params![friend_hash, hex::encode(msg_id), CHAT_DELIVERED],
-                |row| row.get::<_, i64>(0),
+                "SELECT m.id, m.delivery FROM chat_message_meta x JOIN chat_messages m ON m.id = x.message_id \
+                 WHERE x.friend_hash = ?1 AND x.msg_id = ?2 AND m.direction = 'sent'",
+                params![friend_hash, hex::encode(msg_id)],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?
         else {
             return Ok(None);
         };
-        conn.execute(
+        let proven = delivery != CHAT_DELIVERED;
+        if proven {
+            tx.execute("UPDATE chat_messages SET delivery = ?1 WHERE id = ?2", params![CHAT_DELIVERED, id])?;
+            Self::start_sent_timer_locked(&tx, id, chrono::Utc::now().timestamp())?;
+        }
+        tx.execute(
             "UPDATE chat_messages SET seen = 1 \
              WHERE friend_hash = ?1 AND direction = 'sent' AND id <= ?2 AND seen = 0 \
                AND delivery = ?3",
             params![friend_hash, id, CHAT_DELIVERED],
         )?;
-        Ok(Some(id))
+        tx.commit()?;
+        Ok(Some((id, proven)))
     }
 
     /// The server took the message's mailbox copy as `item_id` in `box_id`,
     /// which is what withdrawing it again takes.
+    #[cfg(test)]
     pub fn mark_chat_mailbox_deposited(
         &self,
         message_id: i64,
@@ -9635,6 +10082,51 @@ impl Database {
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         self.ensure_chat_mailbox(&conn)?;
+        Self::mark_chat_mailbox_deposited_locked(&conn, message_id, now, box_id, item_id)
+    }
+
+    /// The server took a mailbox copy saying `text` of row `message_id`, as
+    /// `item_id` in `box_id`: whether that is still what the row says. A copy
+    /// of a row edited meanwhile is noted to be taken back, and the next round
+    /// leaves one with the new text.
+    pub fn note_chat_mailbox_deposit(
+        &self,
+        message_id: i64,
+        now: i64,
+        box_id: &[u8; 32],
+        item_id: &[u8; 16],
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        self.ensure_chat_mailbox(&conn)?;
+        let row: Option<(String, i64, String)> = conn
+            .query_row(
+                "SELECT friend_hash, timestamp, message FROM chat_messages WHERE id = ?1 AND direction = 'sent'",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((friend, at, sealed)) = row {
+            let says = Self::decrypt_chat_body(self.require_chat_key()?, message_id, &friend, "sent", at, &sealed)?;
+            if says != text {
+                conn.execute(
+                    "INSERT OR IGNORE INTO chat_mailbox_superseded (item_id, box_id, superseded_at) VALUES (?1, ?2, ?3)",
+                    params![hex::encode(item_id), hex::encode(box_id), now],
+                )?;
+                return Ok(false);
+            }
+        }
+        Self::mark_chat_mailbox_deposited_locked(&conn, message_id, now, box_id, item_id)?;
+        Ok(true)
+    }
+
+    fn mark_chat_mailbox_deposited_locked(
+        conn: &Connection,
+        message_id: i64,
+        now: i64,
+        box_id: &[u8; 32],
+        item_id: &[u8; 16],
+    ) -> anyhow::Result<()> {
         conn.execute(
             "UPDATE chat_mailbox_sent SET deposited_at = ?2, box_id = ?3, item_id = ?4 \
              WHERE message_id = ?1",
@@ -9673,6 +10165,77 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// The server has no copy of queued message `id` any more: the next round
+    /// leaves one, under the same id.
+    fn note_mailbox_copy_gone(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE chat_mailbox_sent SET deposited_at = 0, box_id = '', item_id = '' \
+             WHERE message_id = ?1 AND message_id IN \
+                 (SELECT id FROM chat_messages WHERE delivery = ?2 AND direction = 'sent')",
+            params![id, CHAT_QUEUED],
+        )?;
+        Ok(())
+    }
+
+    /// Queued messages to `friend_hash` with a copy on the server, as
+    /// `(message_id, box_id, item_id)`.
+    pub fn chat_mailbox_waiting(&self, friend_hash: &str) -> anyhow::Result<Vec<(i64, [u8; 32], [u8; 16])>> {
+        let conn = self.conn.lock();
+        self.ensure_chat_mailbox(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT s.message_id, s.box_id, s.item_id FROM chat_mailbox_sent s \
+             JOIN chat_messages m ON m.id = s.message_id \
+             WHERE s.friend_hash = ?1 AND s.deposited_at > 0 AND m.delivery = ?2 AND m.direction = 'sent'",
+        )?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(params![friend_hash, CHAT_QUEUED], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, box_hex, item_hex)| {
+                let (mut box_id, mut item_id) = ([0u8; 32], [0u8; 16]);
+                hex::decode_to_slice(&box_hex, &mut box_id).ok()?;
+                hex::decode_to_slice(&item_hex, &mut item_id).ok()?;
+                Some((id, box_id, item_id))
+            })
+            .collect())
+    }
+
+    /// The server lost these copies, as it does when it restarts.
+    pub fn chat_mailbox_copies_lost(&self, message_ids: &[i64]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        self.ensure_chat_mailbox(&conn)?;
+        for id in message_ids {
+            Self::note_mailbox_copy_gone(&conn, *id)?;
+        }
+        Ok(())
+    }
+
+    /// Copies left before their message was edited, as `(box_id, item_id)`.
+    pub fn chat_mailbox_superseded(&self) -> anyhow::Result<Vec<([u8; 32], [u8; 16])>> {
+        let conn = self.conn.lock();
+        self.ensure_chat_mailbox(&conn)?;
+        let mut stmt = conn.prepare("SELECT box_id, item_id FROM chat_mailbox_superseded")?;
+        let rows: Vec<(String, String)> =
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(box_hex, item_hex)| {
+                let (mut box_id, mut item_id) = ([0u8; 32], [0u8; 16]);
+                hex::decode_to_slice(&box_hex, &mut box_id).ok()?;
+                hex::decode_to_slice(&item_hex, &mut item_id).ok()?;
+                Some((box_id, item_id))
+            })
+            .collect())
+    }
+
+    pub fn forget_chat_mailbox_superseded(&self, item_id: &[u8; 16]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        self.ensure_chat_mailbox(&conn)?;
+        conn.execute("DELETE FROM chat_mailbox_superseded WHERE item_id = ?1", params![hex::encode(item_id)])?;
+        Ok(())
     }
 
     /// The server no longer holds these messages' mailbox copies.
@@ -9735,6 +10298,10 @@ impl Database {
         self.ensure_chat_mailbox(&conn)?;
         conn.execute(
             "DELETE FROM chat_mailbox_seen WHERE seen_at < ?1",
+            params![now - CHAT_MAILBOX_SEEN_RETAIN_SECS],
+        )?;
+        conn.execute(
+            "DELETE FROM chat_mailbox_superseded WHERE superseded_at < ?1",
             params![now - CHAT_MAILBOX_SEEN_RETAIN_SECS],
         )?;
         // Never deposited, or deposited longer ago than the server keeps
@@ -10042,7 +10609,9 @@ impl Database {
         let conn = self.conn.lock();
         self.ensure_chat_timers(&conn)?;
         self.ensure_chat_meta(&conn)?;
-        type Raw = (i64, String, String, i64, bool, i64, bool, Option<i64>, Option<String>, Option<String>, Option<i64>);
+        self.ensure_chat_mailbox(&conn)?;
+        type Raw =
+            (i64, String, String, i64, bool, i64, bool, Option<i64>, Option<String>, Option<String>, Option<i64>, bool);
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Raw> {
             Ok((
                 row.get(0)?,
@@ -10056,12 +10625,14 @@ impl Database {
                 row.get(8)?,
                 row.get(9)?,
                 row.get(10)?,
+                row.get(11)?,
             ))
         };
         const COLUMNS: &str = "SELECT m.id, m.direction, m.message, m.timestamp, m.read, m.delivery, m.seen, \
-                 t.expires_at, x.msg_id, x.reply_to, x.edited_at \
+                 t.expires_at, x.msg_id, x.reply_to, x.edited_at, COALESCE(s.deposited_at, 0) > 0 \
                  FROM chat_messages m LEFT JOIN chat_message_timers t ON t.message_id = m.id \
-                 LEFT JOIN chat_message_meta x ON x.message_id = m.id";
+                 LEFT JOIN chat_message_meta x ON x.message_id = m.id \
+                 LEFT JOIN chat_mailbox_sent s ON s.message_id = m.id";
         let rows: Vec<Raw> = if let Some(bid) = before_id {
             let mut stmt = conn.prepare(&format!(
                 "{COLUMNS} WHERE m.friend_hash = ?1 AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3"
@@ -10083,22 +10654,19 @@ impl Database {
         // of the database, not of any individual message.
         let chat_key = self.chat_key.as_deref();
         let mut messages = Vec::with_capacity(rows.len());
-        for (id, direction, stored, timestamp, read, delivery, seen, expires_at, msg_id, reply_to, edited_at) in rows {
+        for (id, direction, stored, timestamp, read, delivery, seen, expires_at, msg_id, reply_to, edited_at, left) in rows {
             let (my_reaction, their_reaction) = reactions.get(&id).copied().unwrap_or_default();
-            let message = match chat_key {
-                None => CHAT_UNAVAILABLE_TEXT.to_string(),
-                Some(key) => {
-                    match Self::decrypt_chat_body(key, id, friend_hash, &direction, timestamp, &stored) {
-                        Ok(message) => message,
-                        Err(error) => {
-                            tracing::warn!(
-                                "Chat row {id} for friend {friend_hash} is unavailable; preserving its ciphertext for later recovery: {error}"
-                            );
-                            CHAT_UNAVAILABLE_TEXT.to_string()
-                        }
-                    }
-                }
-            };
+            let opened = chat_key.and_then(|key| {
+                Self::decrypt_chat_body(key, id, friend_hash, &direction, timestamp, &stored)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            "Chat row {id} for friend {friend_hash} is unavailable; preserving its ciphertext for later recovery: {error}"
+                        );
+                    })
+                    .ok()
+            });
+            let unavailable = opened.is_none();
+            let message = opened.unwrap_or_else(|| CHAT_UNAVAILABLE_TEXT.to_string());
             messages.push(FriendChatRow {
                 id,
                 direction,
@@ -10113,6 +10681,8 @@ impl Database {
                 edited_at,
                 my_reaction,
                 their_reaction,
+                on_server: left && delivery == CHAT_QUEUED,
+                unavailable,
             });
         }
         Ok(messages)
@@ -19647,7 +20217,8 @@ mod tests {
                 room_asked_at INTEGER NOT NULL DEFAULT 0,
                 alias TEXT NOT NULL DEFAULT '',
                 self_name TEXT NOT NULL DEFAULT '',
-                label_set INTEGER NOT NULL DEFAULT 0
+                label_set INTEGER NOT NULL DEFAULT 0,
+                intro_secret BLOB
             );
             CREATE TABLE friend_requests (
                 sender_hash TEXT PRIMARY KEY,
@@ -20991,7 +21562,7 @@ mod tests {
         let db = friends_only_db();
         let now = 1_700_000_000;
         for i in 0..100 {
-            db.add_friend_request(&format!("s{i:02}"), None, "Real", "1.2.3.4", 4662, true)
+            db.add_friend_request(&format!("s{i:02}"), None, "Real", &format!("1.2.{i}.4"), 4662, true)
                 .expect("session request");
         }
         let held = |hash: &str| {
@@ -21027,7 +21598,7 @@ mod tests {
     fn a_full_table_of_proven_requests_is_never_displaced() {
         let db = friends_only_db();
         for i in 0..100 {
-            db.add_friend_request(&format!("s{i:02}"), None, "Real", "1.2.3.4", 4662, true)
+            db.add_friend_request(&format!("s{i:02}"), None, "Real", &format!("1.2.{i}.4"), 4662, true)
                 .expect("session request");
         }
         assert!(!db
@@ -22513,6 +23084,8 @@ mod tests {
         assert_eq!(listed, vec![(expected_hash, secret)]);
 
         db.remove_friend(hash).expect("remove");
+        assert_eq!(db.get_friend_intro_secrets().expect("list").len(), 1, "until they have heard");
+        db.clear_friend_request_retraction(hash).expect("heard");
         assert!(db.get_friend_intro_secrets().expect("list").is_empty());
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -31903,6 +32476,55 @@ mod tests {
         }
     }
 
+    /// A key from a backup is told from another by whether it opens the history,
+    /// and put in place of one that does not open; or chat is started anew.
+    #[test]
+    fn a_lost_chat_key_is_put_back_or_started_over() {
+        let dir = std::env::temp_dir().join(format!("ember-chat-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Database::open_at(&dir.join("ember.db")).expect("open db");
+        assert_eq!(db.chat_key_opens_history(&[1; 32]).unwrap(), None, "nothing to tell by");
+        let key: [u8; 32] = **db.chat_key.as_ref().unwrap();
+        // With no messages, a room's own key tells.
+        let secret = Database::encrypt_channel_secret(&key, "room", "epoch3", &[9; 32]).unwrap();
+        db.conn
+            .lock()
+            .execute(
+                "INSERT INTO channel_key_epochs (channel_id, epoch, secret_enc, created_at) VALUES ('room', 3, ?1, 0)",
+                params![secret],
+            )
+            .unwrap();
+        assert_eq!(db.chat_key_opens_history(&key).unwrap(), Some(true));
+        assert_eq!(db.chat_key_opens_history(&[1; 32]).unwrap(), Some(false));
+        db.conn.lock().execute("DELETE FROM channel_key_epochs", []).unwrap();
+        db.insert_chat_message(&"ab".repeat(16), "sent", "hi").unwrap();
+        assert_eq!(db.chat_key_opens_history(&key).unwrap(), Some(true));
+        assert_eq!(db.chat_key_opens_history(&[1; 32]).unwrap(), Some(false));
+
+        let stored = |dir: &std::path::Path| {
+            let sealed = std::fs::read(dir.join(CHAT_KEY_FILE)).unwrap();
+            crate::storage::secret_store::unprotect(&sealed).map(|key| key.to_vec())
+        };
+        let mut lost = crate::storage::secret_store::protect(&key).unwrap();
+        *lost.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(CHAT_KEY_FILE), &lost).unwrap();
+        let kept = start_chat_key_over(&dir).unwrap();
+        assert_eq!(std::fs::read(kept.join(CHAT_KEY_FILE)).unwrap(), lost);
+        assert!(stored(&dir).unwrap() != key.to_vec() && dir.join(CHAT_START_OVER_OWED).exists());
+        db.chat_key = None;
+        finish_chat_start_over(&dir, &db);
+        assert!(dir.join(CHAT_START_OVER_OWED).exists(), "not while chat is locked");
+        db.chat_key = Some(Zeroizing::new([2; 32]));
+        finish_chat_start_over(&dir, &db);
+        assert!(!dir.join(CHAT_START_OVER_OWED).exists());
+
+        std::fs::write(dir.join(CHAT_KEY_FILE), &lost).unwrap();
+        put_back_chat_key(&dir, &key).unwrap();
+        assert_eq!(stored(&dir).unwrap(), key.to_vec());
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// With the chat key lost, rooms nobody here can run or read any more can be
     /// removed, and a private one joined again by an invite. Rooms whose keys
     /// still open are left alone.
@@ -31932,6 +32554,196 @@ mod tests {
         assert_eq!(room(&db, &private).key_epoch, 2);
         assert!(!db.replace_unreadable_channel_keys(&private, &[8; 32], 9).unwrap(), "once");
         assert!(db.delete_channel(&owned, None).unwrap());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Which friend a download is from, and what friends offer, outlive a
+    /// restart, and go with the download, the answer or the friend.
+    #[test]
+    fn friends_downloads_and_offers_survive_a_restart() {
+        let path = std::env::temp_dir().join(format!("ember-friend-files-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let (friend, gone) = ("d1".repeat(16), "d2".repeat(16));
+        db.conn
+            .lock()
+            .execute_batch(&format!(
+                "INSERT INTO friends (user_hash, nickname, added_at, mutual) VALUES ('{friend}', 'n', 0, 1);
+                 INSERT INTO transfers (id, file_name, file_hash, peer_id, peer_name, direction, status, started_at)
+                 VALUES ('t1', 'f', 'aa', '', '', 'download', 'queued', 0), ('t2', 'f', 'bb', '', '', 'download', 'queued', 0);"
+            ))
+            .unwrap();
+        for (transfer, who) in [("t1", &friend), ("t2", &gone), ("t3", &friend)] {
+            db.set_transfer_friend(transfer, who).unwrap();
+        }
+        assert_eq!(db.transfer_friends().unwrap(), vec![("t1".to_string(), friend.clone())]);
+
+        let offer = |n: i64| StoredFileOffer {
+            file_hash: format!("{n:032x}"),
+            file_name: "f.bin".into(),
+            file_size: 7,
+            ember_file_hash: (n % 2 == 0).then(|| "ab".repeat(32)),
+            friends_only: n % 2 == 0,
+            offered_at: 1_000 + n,
+        };
+        for n in 0..25 {
+            db.keep_file_offer(&friend, &offer(n)).unwrap();
+        }
+        db.keep_file_offer(&gone, &offer(30)).unwrap();
+        let waiting = db.waiting_file_offers(2_000).unwrap();
+        assert_eq!(waiting.len(), 19, "twenty in all, one of them from someone who is no friend");
+        assert_eq!(waiting.last().unwrap(), &(friend.clone(), offer(24)));
+        db.forget_file_offers(&friend, Some(&offer(24).file_hash)).unwrap();
+        assert_eq!(db.waiting_file_offers(2_000).unwrap().len(), 18);
+        assert!(db.waiting_file_offers(2_000 + FILE_OFFER_MAX_AGE_SECS).unwrap().is_empty());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// One address, or the people without one, cannot fill the request list, and
+    /// unanswered requests do not stay for good.
+    #[test]
+    fn no_one_source_fills_the_request_list() {
+        let path = std::env::temp_dir().join(format!("ember-request-share-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let ask = |n: u32, ip: &str| db.add_friend_request(&format!("{n:032x}"), None, "n", ip, 1, true).unwrap();
+        let taken = |from: u32, ip: &str| (from..from + 60).filter(|n| ask(*n, ip)).count();
+        assert_eq!(taken(0, "8.8.8.8"), 5);
+        assert!(ask(0, "8.8.8.8"), "one already waiting is only refreshed");
+        assert_eq!(taken(100, ""), 40);
+        assert!(ask(200, "9.9.9.9"));
+
+        db.conn.lock().execute("UPDATE friend_requests SET received_at = 1 WHERE sender_ip = ''", []).unwrap();
+        assert_eq!(db.expire_stale_friend_requests().unwrap(), 40);
+        assert_eq!(db.reject_all_friend_requests().unwrap(), 6);
+        assert!(db.get_friend_requests().unwrap().is_empty());
+        assert_eq!(db.pending_friend_request_declines().unwrap().len(), 6);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A message is sent under one id however often it is tried, and one given
+    /// up on that the friend turns out to have read was delivered.
+    #[test]
+    fn a_send_repeated_under_its_id_is_one_message() {
+        let path = std::env::temp_dir().join(format!("ember-send-once-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let friend = "c1".repeat(16);
+        let meta = ChatRowMeta { msg_id: Some([3; 16]), reply_to: None };
+        let first = db.queue_outbound_chat_once(&friend, "hi", 0, meta).unwrap();
+        assert!(first.fresh && !first.delivered);
+        let again = db.queue_outbound_chat_once(&friend, "hi", 0, meta).unwrap();
+        assert_eq!(again, OutboundChatRow { id: first.id, delivered: false, fresh: false });
+        db.set_chat_delivery(first.id, CHAT_DELIVERED).unwrap();
+        assert!(db.queue_outbound_chat_once(&friend, "hi", 0, meta).unwrap().delivered);
+
+        db.set_chat_delivery(first.id, CHAT_FAILED).unwrap();
+        let resent = db.queue_outbound_chat_once(&friend, "hi", 0, meta).unwrap();
+        assert!(resent.fresh && resent.id > first.id);
+        let rows = db.get_chat_messages(&friend, 9, None).unwrap();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![resent.id], "in place of the old one");
+        assert_eq!(rows[0].msg_id.as_deref(), Some(hex::encode([3; 16]).as_str()));
+
+        // One whose text no longer opens is kept, not replaced by its placeholder.
+        let sealed: String = db
+            .conn
+            .lock()
+            .query_row("SELECT message FROM chat_messages WHERE id = ?1", params![resent.id], |row| row.get(0))
+            .unwrap();
+        let put = |text: &str| {
+            db.conn
+                .lock()
+                .execute("UPDATE chat_messages SET message = ?1 WHERE id = ?2", params![text, resent.id])
+                .unwrap()
+        };
+        db.set_chat_delivery(resent.id, CHAT_FAILED).unwrap();
+        put("EMBRCHAT1:AAAA");
+        assert!(db.get_chat_messages(&friend, 9, None).unwrap()[0].unavailable);
+        assert!(db.queue_outbound_chat_once(&friend, CHAT_UNAVAILABLE_TEXT, 0, meta).is_err());
+        put(&sealed);
+        assert!(!db.get_chat_messages(&friend, 9, None).unwrap()[0].unavailable);
+
+        db.set_chat_delivery(resent.id, CHAT_FAILED).unwrap();
+        assert_eq!(db.mark_sent_seen_by_msg_id(&friend, &[3; 16]).unwrap(), Some((resent.id, true)));
+        let row = &db.get_chat_messages(&friend, 9, None).unwrap()[0];
+        assert!(row.seen && row.delivery == CHAT_DELIVERED);
+
+        // On the other side, one that comes again long after its id was noted.
+        assert!(db.insert_received_chat_once(&friend, "yo", 0, &[4; 16], 1, None, None).unwrap().is_some());
+        db.prune_chat_mailbox(1 + CHAT_MAILBOX_SEEN_RETAIN_SECS + 1).unwrap();
+        assert!(db.insert_received_chat_once(&friend, "yo", 0, &[4; 16], 2, None, None).unwrap().is_none());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Withdrawing a request deletes the friend, but not what their code gave
+    /// us until they have heard: a restart in between used to lose it.
+    #[test]
+    fn a_withdrawal_keeps_the_codes_secret_until_it_is_delivered() {
+        let path = std::env::temp_dir().join(format!("ember-withdraw-secret-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let hash = "e7".repeat(16);
+        db.conn
+            .lock()
+            .execute("INSERT INTO friends (user_hash, nickname, added_at, mutual) VALUES (?1, 'n', 0, 0)", params![hash])
+            .unwrap();
+        db.set_friend_intro_secret(&hash, &[5; 16]).unwrap();
+        assert!(db.remove_friend(&hash).unwrap());
+        assert_eq!(db.get_friend_intro_secrets().unwrap(), vec![([0xE7; 16], [5; 16])]);
+        db.clear_friend_request_retraction(&hash).unwrap();
+        assert!(db.get_friend_intro_secrets().unwrap().is_empty());
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A copy waiting on the server is left again when the server lost it, and
+    /// replaced when its message is edited.
+    #[test]
+    fn a_mailbox_copy_lost_or_outdated_is_left_again_under_its_id() {
+        let path = std::env::temp_dir().join(format!("ember-copy-again-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_at(&path).expect("open db");
+        let friend = "c2".repeat(16);
+        let id = db.queue_outbound_chat_once(&friend, "hi", 0, ChatRowMeta::default()).unwrap().id;
+        let msg_id = db.record_chat_mailbox_sent(id, &friend, &[1; 16]).unwrap();
+        db.mark_chat_mailbox_deposited(id, 10, &[7; 32], &[8; 16]).unwrap();
+        assert!(db.get_chat_messages(&friend, 1, None).unwrap()[0].on_server);
+        assert_eq!(db.chat_mailbox_waiting(&friend).unwrap(), vec![(id, [7; 32], [8; 16])]);
+
+        db.chat_mailbox_copies_lost(&[id]).unwrap();
+        assert!(db.chat_mailbox_waiting(&friend).unwrap().is_empty());
+        assert_eq!(db.chat_mailbox_ids(&friend, &[id]).unwrap()[&id], (msg_id, false));
+        assert!(db.chat_mailbox_superseded().unwrap().is_empty());
+
+        db.mark_chat_mailbox_deposited(id, 20, &[7; 32], &[9; 16]).unwrap();
+        db.edit_chat_message(&friend, id, "hello", 30).unwrap();
+        assert_eq!(db.chat_mailbox_superseded().unwrap(), vec![([7; 32], [9; 16])]);
+        assert_eq!(db.chat_mailbox_ids(&friend, &[id]).unwrap()[&id], (msg_id, false));
+        assert!(!db.get_chat_messages(&friend, 1, None).unwrap()[0].on_server);
+        db.forget_chat_mailbox_superseded(&[9; 16]).unwrap();
+        assert!(db.chat_mailbox_superseded().unwrap().is_empty());
+
+        // Edited while the copy was on its way.
+        assert!(!db.note_chat_mailbox_deposit(id, 35, &[7; 32], &[11; 16], "hi").unwrap());
+        assert_eq!(db.chat_mailbox_superseded().unwrap(), vec![([7; 32], [11; 16])]);
+        assert_eq!(db.chat_mailbox_ids(&friend, &[id]).unwrap()[&id], (msg_id, false));
+        db.forget_chat_mailbox_superseded(&[11; 16]).unwrap();
+
+        // Delivered, there is nothing to replace: the edit goes by itself.
+        assert!(db.note_chat_mailbox_deposit(id, 40, &[7; 32], &[10; 16], "hello").unwrap());
+        db.set_chat_delivery(id, CHAT_DELIVERED).unwrap();
+        db.edit_chat_message(&friend, id, "hello there", 50).unwrap();
+        assert!(db.chat_mailbox_superseded().unwrap().is_empty());
+        assert_eq!(db.chat_mailbox_stale_deposits().unwrap().len(), 1);
         drop(db);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -32414,8 +33226,8 @@ mod tests {
         db.delete_chat_message(&friend, theirs).unwrap();
         assert!(db.owed_chat_signals(&friend).unwrap().is_empty(), "nothing is owed about a message that is gone");
 
-        assert_eq!(db.mark_sent_seen_by_msg_id(&friend, &second_id).unwrap(), None, "a queued message is not read");
-        assert_eq!(db.mark_sent_seen_by_msg_id(&friend, &first_id).unwrap(), Some(first));
+        assert_eq!(db.mark_sent_seen_by_msg_id(&friend, &[0xEF; 16]).unwrap(), None, "no message of ours");
+        assert_eq!(db.mark_sent_seen_by_msg_id(&friend, &first_id).unwrap(), Some((first, false)));
 
         db.set_friend_chat_v2(&friend, true).unwrap();
         assert_eq!(db.chat_v2_friends().unwrap(), std::collections::HashSet::from([friend.clone()]));
@@ -32624,8 +33436,8 @@ mod tests {
         assert_eq!(expiry, None, "the sender's timer waits for it to be read");
         db.prune_chat_mailbox(now + CHAT_MAILBOX_SEEN_RETAIN_SECS + 1).unwrap();
         assert!(
-            db.insert_received_chat_once(&friend, "hi", 0, &[5; 16], now, None, None).unwrap().is_some(),
-            "forgotten after the retention"
+            db.insert_received_chat_once(&friend, "hi", 0, &[5; 16], now, None, None).unwrap().is_none(),
+            "told by the line it left, once the id is forgotten"
         );
 
         drop(db);

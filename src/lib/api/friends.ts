@@ -34,6 +34,8 @@ export interface BlockedInfo {
 }
 
 export interface FriendRequestInfo {
+  /** So many wait that some new ones are turned away. The same on each. */
+  list_full?: boolean;
   sender_hash: string;
   sender_nickname: string;
   received_at: number;
@@ -80,6 +82,10 @@ export interface ChatMessage {
   /** Our reaction to it, and the friend's: codes from 1 to 20. */
   my_reaction?: number | null;
   their_reaction?: number | null;
+  /** Queued, with a copy waiting on the server for the friend to collect. */
+  on_server?: boolean;
+  /** Its text could not be opened: `message` is only a placeholder. */
+  unavailable?: boolean;
 }
 
 /** A disappearing message whose timer just started. */
@@ -163,8 +169,11 @@ export async function sendChatMessage(
   userHashHex: string,
   message: string,
   replyTo?: string | null,
+  /** The message id (hex) to send it under: the same for every try at one
+   *  message, so that one which seemed to fail is not sent twice. */
+  msgId?: string | null,
 ): Promise<ChatSendResult> {
-  return invoke('send_chat_message', { userHashHex, message, replyTo: replyTo ?? null });
+  return invoke('send_chat_message', { userHashHex, message, replyTo: replyTo ?? null, msgId: msgId ?? null });
 }
 
 /** The message of a conversation with this message id, for the quote above a
@@ -479,6 +488,26 @@ export async function acceptFriendRequest(senderHash: string): Promise<void> {
 
 export async function rejectFriendRequest(senderHash: string): Promise<void> {
   return invoke('reject_friend_request', { senderHash });
+}
+
+/** Decline every friend request waiting. */
+export async function rejectAllFriendRequests(): Promise<void> {
+  return invoke('reject_all_friend_requests');
+}
+
+/** A file a friend offered that waits for an answer. */
+export interface WaitingFileOffer {
+  user_hash: string;
+  file_hash: string;
+  file_name: string;
+  file_size: number;
+  ember_file_hash: string | null;
+  friends_only: boolean;
+}
+
+/** The files friends have offered that wait for an answer, oldest first. */
+export async function getFileOffers(): Promise<WaitingFileOffer[]> {
+  return invoke('get_file_offers');
 }
 
 export interface BrowseFileEntry {

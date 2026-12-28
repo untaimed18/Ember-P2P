@@ -350,6 +350,7 @@ pub(super) async fn flush_pending_chat(
                 "id": id,
                 "delivery": "delivered",
                 "expires_at": expiries.get(&id),
+                "msg_id": metas.get(&id).map(|(msg_id, _)| hex::encode(msg_id)),
             }),
         );
     }
@@ -593,6 +594,31 @@ pub(super) async fn apply_peer_chat_expire(
     }
 }
 
+/// Put the timer `friend` named to a message of theirs still waiting for the
+/// disk, which is stored with it: whether there is one. The newest that says
+/// that, as the timer follows its message.
+pub(super) fn time_unsaved_chat(
+    state: &mut NetworkState,
+    friend: [u8; 16],
+    target: &crate::network::ember::crypto::ChatExpireTarget,
+    ttl_secs: u32,
+) -> bool {
+    let crate::network::ember::crypto::ChatExpireTarget::Message(body_hash) = target else {
+        return false;
+    };
+    let waiting = state.unsaved_chat.iter_mut().rev().find(|held| {
+        held.friend == friend && crate::network::ember::crypto::chat_body_hash(&held.text) == *body_hash
+    });
+    let Some(held) = waiting.filter(|_| ttl_secs > 0) else {
+        return false;
+    };
+    held.peer_ttl = Some(ttl_secs.clamp(
+        crate::types::CHAT_DISAPPEAR_PEER_MIN_SECS,
+        crate::types::CHAT_DISAPPEAR_PEER_MAX_SECS,
+    ));
+    true
+}
+
 /// The timer held for `target` from `friend`, if one arrived ahead of it.
 pub(super) fn take_held_chat_expire(
     state: &mut NetworkState,
@@ -680,6 +706,237 @@ pub(super) async fn flush_pending_read_receipt(
     .await;
 }
 
+/// Messages, edits and reactions one friend may send at once, and how many a
+/// second after that. A queue of a week goes out at up to 200 a session, and
+/// nobody types faster than the second; a hostile friend's Ember could write
+/// thousands, slowing ours down and pushing the conversation out of the history.
+const INBOUND_CHAT_BURST: f64 = 300.0;
+const INBOUND_CHAT_PER_SEC: f64 = 1.0;
+/// And how many in a day, before one every half minute: at one a second, the
+/// 5,000 kept of a conversation were replaced in some eighty minutes. No slower,
+/// as a session that is not the one in use ends after forty seconds of silence.
+const INBOUND_CHAT_PER_DAY: f64 = 2_000.0;
+const INBOUND_CHAT_PAST_DAY_PER_SEC: f64 = 1.0 / 30.0;
+
+/// What a friend may still send, at once and today.
+struct FriendChatPace {
+    burst: ChatAllowance,
+    day: ChatAllowance,
+}
+
+impl FriendChatPace {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            burst: ChatAllowance { left: INBOUND_CHAT_BURST, at: now, most: INBOUND_CHAT_BURST, per_sec: INBOUND_CHAT_PER_SEC },
+            day: ChatAllowance {
+                left: INBOUND_CHAT_PER_DAY,
+                at: now,
+                most: INBOUND_CHAT_PER_DAY,
+                per_sec: INBOUND_CHAT_PAST_DAY_PER_SEC,
+            },
+        }
+    }
+
+    fn spend(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.burst.spend(now).max(self.day.spend(now))
+    }
+}
+
+/// What is left of an allowance of `most` that fills by `per_sec`, and when that
+/// was so.
+#[derive(Clone, Copy)]
+struct ChatAllowance {
+    left: f64,
+    at: std::time::Instant,
+    most: f64,
+    per_sec: f64,
+}
+
+impl ChatAllowance {
+    /// Spend one; how long the connection it came on is to wait before the next
+    /// is read.
+    fn spend(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let gained = now.saturating_duration_since(self.at).as_secs_f64() * self.per_sec;
+        self.left = (self.left + gained).min(self.most) - 1.0;
+        self.at = now;
+        if self.left >= 0.0 {
+            return std::time::Duration::ZERO;
+        }
+        // Spent by waiting for it, so the debt does not pile up.
+        let wait = std::time::Duration::from_secs_f64(1.0 / self.per_sec);
+        self.left = 0.0;
+        self.at = now + wait;
+        wait
+    }
+}
+
+/// Read chat from `friend` no faster than they may send it: when the next may be
+/// read off the connection this came over. Nothing is dropped, and what goes to
+/// them over it does not wait.
+pub(crate) fn pace_inbound_chat(friend: [u8; 16]) -> tokio::time::Instant {
+    static ALLOWANCES: std::sync::LazyLock<parking_lot::Mutex<HashMap<[u8; 16], FriendChatPace>>> =
+        std::sync::LazyLock::new(Default::default);
+    let now = std::time::Instant::now();
+    let wait = ALLOWANCES
+        .lock()
+        .entry(friend)
+        .or_insert_with(|| FriendChatPace::new(now))
+        .spend(now);
+    tokio::time::Instant::now() + wait
+}
+
+#[cfg(test)]
+mod inbound_chat_tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_passes_and_a_flood_is_read_slowly() {
+        let start = std::time::Instant::now();
+        let mut allowance = FriendChatPace::new(start);
+        assert!((0..300).all(|_| allowance.spend(start).is_zero()));
+        // Each wait is waited out before the next is read.
+        let mut now = start;
+        for _ in 0..50 {
+            let wait = allowance.spend(now);
+            assert_eq!(wait, std::time::Duration::from_secs(1));
+            now += wait;
+        }
+        now += std::time::Duration::from_secs(600);
+        assert!((0..300).all(|_| allowance.spend(now).is_zero()), "quiet for a while, all of it is back");
+
+        // Kept up all day, it slows to what a day allows.
+        let mut read = 0;
+        while now < start + std::time::Duration::from_secs(86_400) {
+            now += allowance.spend(now);
+            read += 1;
+        }
+        assert!((4_000..5_000).contains(&read), "{read}");
+    }
+}
+
+/// A friend's message on its way into the history.
+#[derive(Clone, Debug)]
+pub(super) struct InboundChat {
+    pub friend: [u8; 16],
+    pub text: String,
+    pub msg_id: Option<[u8; 16]>,
+    pub reply_to: Option<[u8; 16]>,
+    /// Our own disappearing timer for this chat, and the sender's.
+    pub own_ttl: u32,
+    pub peer_ttl: Option<u32>,
+}
+
+/// Messages held for a disk that will not take them. Past it the oldest go.
+const MAX_UNSAVED_CHAT: usize = 1_000;
+
+/// Store a friend's message and show it, or do nothing when it was before.
+async fn keep_inbound_chat(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    chat: &InboundChat,
+) -> Result<(), String> {
+    let hash_hex = hex::encode(chat.friend);
+    let now = chrono::Utc::now().timestamp();
+    let id = match chat.msg_id {
+        // The direct copy of a message the friend may also have left in the
+        // chat mailbox: shown once, whichever copy arrives first, with the id
+        // noted in the same transaction as the row.
+        Some(msg_id) => {
+            let (db, hex, chat) = (db.clone(), hash_hex.clone(), chat.clone());
+            let stored = tokio::task::spawn_blocking(move || {
+                db.insert_received_chat_once(
+                    &hex, &chat.text, chat.own_ttl, &msg_id, now, chat.peer_ttl, chat.reply_to,
+                )
+            })
+            .await
+            .map_err(|e| format!("Chat history persistence task failed: {e}"))?
+            .map_err(|e| format!("Failed to persist chat history: {e}"))?;
+            let Some((row, expiry)) = stored else {
+                return Ok(());
+            };
+            if let Some(item) = expiry {
+                emit_chat_expiry(app_handle, &hash_hex, &[item]);
+            }
+            row
+        }
+        None => {
+            persist_chat_history_message(db.clone(), hash_hex.clone(), "received", chat.text.clone(), chat.own_ttl)
+                .await?
+        }
+    };
+    state.recent_ember_chat.insert(chat.friend, (chat.text.clone(), now));
+    let target =
+        crate::network::ember::crypto::ChatExpireTarget::Message(crate::network::ember::crypto::chat_body_hash(&chat.text));
+    // Stored without the sender's timer when it came without an id.
+    let held_ttl = take_held_chat_expire(state, chat.friend, target)
+        .or(chat.peer_ttl.filter(|_| chat.msg_id.is_none()));
+    let _ = app_handle.emit(
+        "ember:chat-message",
+        serde_json::json!({
+            "user_hash": hash_hex,
+            "id": id,
+            "message": chat.text,
+            "direction": "received",
+            "timestamp": now,
+            "msg_id": chat.msg_id.map(hex::encode),
+            "reply_to": chat.reply_to.map(hex::encode),
+            "disappearing": chat.own_ttl > 0 || chat.peer_ttl.is_some() || held_ttl.is_some(),
+        }),
+    );
+    if let Some(ttl) = held_ttl {
+        apply_peer_chat_expire(state, db, app_handle, chat.friend, target, ttl).await;
+    }
+    Ok(())
+}
+
+/// [`keep_inbound_chat`], holding a message the disk will not take until it
+/// does. The friend's Ember has it as delivered, so dropped here it was lost to
+/// both of them without a word.
+pub(super) async fn take_inbound_chat(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    chat: InboundChat,
+) {
+    // Behind one of theirs already waiting, or it would be shown before it.
+    if !state.unsaved_chat.iter().any(|held| held.friend == chat.friend) {
+        match keep_inbound_chat(state, db, app_handle, &chat).await {
+            Ok(()) => return,
+            Err(error) => warn!("Holding a chat message that could not be stored: {error}"),
+        }
+    }
+    if state.unsaved_chat.is_empty() {
+        let _ = app_handle.emit(
+            "ember:chat-unsaved",
+            serde_json::json!({ "user_hash": hex::encode(chat.friend), "reason": "storage" }),
+        );
+    }
+    if state.unsaved_chat.len() >= MAX_UNSAVED_CHAT {
+        state.unsaved_chat.pop_front();
+    }
+    state.unsaved_chat.push_back(chat);
+}
+
+/// Try again to store the messages held by [`take_inbound_chat`], in the order
+/// they came. Those of someone no longer a friend go.
+pub(super) async fn retry_unsaved_chat(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    friend_hashes: &crate::app_state::SharedFriendHashes,
+) {
+    while let Some(chat) = state.unsaved_chat.pop_front() {
+        if !friend_hashes.read().await.contains(&chat.friend) {
+            continue;
+        }
+        if keep_inbound_chat(state, db, app_handle, &chat).await.is_err() {
+            state.unsaved_chat.push_front(chat);
+            return;
+        }
+    }
+}
+
 /// Persist a chat-history row before it is exposed as delivered to the UI.
 ///
 /// Wire delivery and SQLite durability are distinct operations, but claiming
@@ -737,18 +994,9 @@ pub(super) async fn queue_outbound_chat_message(
     user_hash: String,
     message: String,
     ttl_secs: u32,
-    reply_to: Option<[u8; 16]>,
-) -> Result<i64, String> {
-    tokio::task::spawn_blocking(move || {
-        db.insert_chat_message_meta(
-            &user_hash,
-            "sent",
-            &message,
-            crate::storage::database::CHAT_QUEUED,
-            ttl_secs,
-            crate::storage::database::ChatRowMeta { msg_id: None, reply_to },
-        )
-    })
+    meta: crate::storage::database::ChatRowMeta,
+) -> Result<crate::storage::database::OutboundChatRow, String> {
+    tokio::task::spawn_blocking(move || db.queue_outbound_chat_once(&user_hash, &message, ttl_secs, meta))
         .await
         .map_err(|error| format!("Chat outbox persistence task failed: {error}"))?
         .map_err(|error| format!("Failed to persist chat outbox row: {error}"))
@@ -854,6 +1102,15 @@ pub(super) async fn requeue_unconfirmed(
     signals || !messages.is_empty()
 }
 
+/// Queue again what [`requeue_unconfirmed`] could not, once the disk takes it.
+pub(super) async fn retry_held_over(state: &mut NetworkState, db: &Arc<Database>, app_handle: &crate::host::AppHandle) {
+    for (friend, sent) in super::unconfirmed_chat::take_held_over() {
+        if requeue_unconfirmed(db, app_handle, friend, sent).await {
+            schedule_chat_flush(state, friend, std::time::Duration::ZERO);
+        }
+    }
+}
+
 /// Send `friend` the edits and reactions they are owed, oldest first, once
 /// their session is up and reads them. Each says what the row says now: the
 /// text as last edited, our reaction as it stands (0 when withdrawn). What
@@ -947,6 +1204,7 @@ pub(super) async fn flush_chat_signals(
 
 /// Take `friend`'s edit of a message they sent us, named by its id.
 pub(super) async fn apply_friend_chat_edit(
+    state: &mut NetworkState,
     db: &Arc<Database>,
     app_handle: &crate::host::AppHandle,
     friend: [u8; 16],
@@ -955,6 +1213,13 @@ pub(super) async fn apply_friend_chat_edit(
 ) {
     let cleaned = crate::security::sanitize_chat_text(text);
     if cleaned.trim().is_empty() {
+        return;
+    }
+    // Still waiting for the disk: it is stored as it now reads.
+    if let Some(held) =
+        state.unsaved_chat.iter_mut().find(|held| held.friend == friend && held.msg_id == Some(target))
+    {
+        held.text = cleaned;
         return;
     }
     let hash_hex = hex::encode(friend);

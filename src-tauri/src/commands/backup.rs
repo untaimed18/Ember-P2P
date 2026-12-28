@@ -2004,6 +2004,85 @@ pub async fn preview_backup(
     .map_err(|e| coded_ctx("backup_task_failed", "Restore task failed", e))?
 }
 
+/// Take only the chat key from the picked backup, for a history that is locked:
+/// a full restore would set every newer friend and message aside to get it.
+/// Checked against the history first, and used from the next start.
+#[ember_macros::command]
+pub async fn restore_chat_key_from_backup(
+    app: crate::host::AppHandle,
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+    passphrase: String,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let _restore_import_guard = state.restore_import_lock.lock().await;
+    if !state.db.chat_locked() {
+        return Err(coded("backup_chat_not_locked", "Chat history is not locked"));
+    }
+    let source = require_picked_backup(&state).await?;
+    let data_dir = paths::resolve_data_dir_with_app(&app);
+    let passphrase = Zeroizing::new(passphrase);
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let scratch = temp_dir_in(&data_dir, "restore-tmp")?;
+        let result = (|| {
+            let zip_path = scratch.join("payload.zip");
+            decrypt_stream(&source, &zip_path, &passphrase)?;
+            let (_, entries) = read_archive(&zip_path, &scratch.join("entries"))?;
+            let missing = || coded("backup_no_chat_key", "This backup has no chat key");
+            let entry = entries.iter().find(|entry| entry.spec.name == CHAT_KEY_FILE).ok_or_else(missing)?;
+            let raw = Zeroizing::new(
+                std::fs::read(&entry.path)
+                    .map_err(|e| coded_ctx("backup_restore_failed", "Failed to unpack the backup", e))?,
+            );
+            let mut key = Zeroizing::new([0u8; 32]);
+            if raw.len() != key.len() {
+                return Err(missing());
+            }
+            key.copy_from_slice(&raw);
+            let opens = db
+                .chat_key_opens_history(&key)
+                .map_err(|e| coded_ctx("backup_restore_failed", "Failed to check the chat key", e))?;
+            if opens == Some(false) {
+                return Err(coded(
+                    "backup_chat_key_mismatch",
+                    "The chat key in this backup does not open this history",
+                ));
+            }
+            crate::storage::database::put_back_chat_key(&data_dir, &key)
+                .map_err(|e| coded_ctx("backup_restore_failed", "Failed to put the chat key back", e))
+        })();
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    })
+    .await
+    .map_err(|e| coded_ctx("backup_task_failed", "Restore task failed", e))??;
+    *state.picked_backup.lock().await = None;
+    Ok(())
+}
+
+/// Give up on a chat history that is locked and start with a new key, from the
+/// next start. The old key is kept, and what it sealed stays where it is.
+#[ember_macros::command]
+pub async fn start_chat_over(
+    app: crate::host::AppHandle,
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let _restore_import_guard = state.restore_import_lock.lock().await;
+    if !state.db.chat_locked() {
+        return Err(coded("backup_chat_not_locked", "Chat history is not locked"));
+    }
+    let data_dir = paths::resolve_data_dir_with_app(&app);
+    let kept = tokio::task::spawn_blocking(move || crate::storage::database::start_chat_key_over(&data_dir))
+        .await
+        .map_err(|e| coded_ctx("backup_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("backup_restore_failed", "Failed to start chat over", e))?;
+    tracing::warn!("Starting chat over with a new key; the old one is kept in {}", kept.display());
+    Ok(())
+}
+
 #[ember_macros::command]
 pub async fn import_backup(
     app: crate::host::AppHandle,

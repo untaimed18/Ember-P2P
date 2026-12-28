@@ -87,6 +87,8 @@ pub(in crate::network) async fn on_source_retry_tick(
     pending_kad_callbacks: &upload_server::PendingKadCallbacks,
     pending_lowid_callback_queue: &mut VecDeque<([u8; 16], u32)>,
     transfer_status_writes: &Arc<TransferStatusWriteClock>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &mut KnownFileList,
 ) {
     // One reading for every check and stamp in this tick, so the next tick
     // measures from the same point in the period.
@@ -2338,6 +2340,20 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
+    if state.friends_asked_at.is_none_or(|at| at.elapsed() >= crate::network::friend_transfer::FRIENDS_ASKED_EVERY) {
+        state.friends_asked_at = Some(std::time::Instant::now());
+        crate::network::friend_transfer::ask_friends_for_downloads(
+            state,
+            db,
+            transfer_manager,
+            credit_manager,
+            local_index,
+            known_files,
+            pending_kad_callbacks,
+        )
+        .await;
+    }
+
     // The 60s friend-xfer gate is only useful if expiry runs at or
     // below 60s; evaluating it only on cleanup_timer's 300s tick
     // left a second file free to arm another FriendEmber callback.
@@ -2353,7 +2369,21 @@ pub(in crate::network) async fn on_source_retry_tick(
             .map(|(key, attempt)| (*key, attempt.transfer_id.clone()))
             .collect();
         for (key, transfer_id) in timed_out {
-            if state
+            // Whether or not a source waits on it: left in place, it took the
+            // friend's next connection, whatever that was for, and with it what
+            // they wrote to us on it.
+            let ends_now = match state.friend_xfer_attempts.get_mut(&key).filter(|attempt| attempt.ended.is_none()) {
+                Some(attempt) => {
+                    attempt.ended = Some(crate::network::friend_transfer::FriendXferEnd::TimedOut);
+                    true
+                }
+                None => false,
+            };
+            if ends_now {
+                drop_pending_friend_callback(pending_kad_callbacks, key.0, key.1).await;
+            }
+            // Once: later on, what the download has parked waits on another.
+            if ends_now && state
                 .per_file_sources
                 .get(&transfer_id)
                 .is_some_and(|pfs| !pfs.friend_connect_sources(now).is_empty())
@@ -2365,7 +2395,6 @@ pub(in crate::network) async fn on_source_retry_tick(
                     hex::encode(key.0),
                     hex::encode(key.1)
                 );
-                drop_pending_friend_callback(pending_kad_callbacks, key.0, key.1).await;
                 release_friend_connect_sources(
                     state,
                     transfer_manager,
@@ -2394,7 +2423,7 @@ pub(in crate::network) async fn on_source_retry_tick(
                         state.friend_xfer_attempts[&key].sent_at,
                     )
                     .as_secs()
-                    >= FRIEND_XFER_COOLDOWN_SECS * 4
+                    >= (FRIEND_XFER_COOLDOWN_SECS * 4).max(state.friend_xfer_attempts[&key].wait_secs())
             {
                 state.friend_xfer_attempts.remove(&key);
             }

@@ -3,6 +3,7 @@ import { emit, listen } from '@tauri-apps/api/event';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { confusableSkeleton, isAppFocused, mixesLookalikeScripts } from '$lib/utils';
 import {
+  getFileOffers,
   getFriendRequests,
   getFriends,
   getFriendStatuses,
@@ -19,6 +20,7 @@ import {
   type IncomingFileOffer,
 } from '$lib/api/friends';
 import type { FriendStatus, StartDownloadResponse } from '$lib/types';
+import { appSettings } from '$lib/stores/settings';
 import { toastsFor } from '$lib/stores/toast';
 import { notify, shouldNotify } from '$lib/notifications';
 import { chatWindowShows, isChatWindow } from '$lib/windowRole';
@@ -159,6 +161,10 @@ export const discoverabilityFailed = writable(false);
  * that is not a choice to lose to a dismissed notification.
  */
 export const fileOffers = writable<IncomingFileOffer[]>([]);
+
+/** The friend whose open chat is scrolled up from its newest message: what
+ *  arrives there has not been seen. */
+export const chatScrolledUp = writable<string | null>(null);
 /** {@link offerKey} of the offer being accepted, or null. Shared because the
  *  Friends page and the chat dock list the same offers. */
 export const acceptingOffer = writable<string | null>(null);
@@ -641,7 +647,7 @@ export async function initFriendsStore() {
       }),
     );
     registered.push(
-      await listen<{ user_hash: string; id?: number; direction: string; message?: string; timestamp?: number }>('ember:chat-message', (event) => {
+      await listen<{ user_hash: string; id?: number; direction: string; message?: string; timestamp?: number; disappearing?: boolean }>('ember:chat-message', (event) => {
         const p = event.payload;
         const hash = validFriendHash(p?.user_hash);
         if (!hash) return;
@@ -666,7 +672,8 @@ export async function initFriendsStore() {
         // A mounted conversation in a hidden, minimized or unfocused window
         // is NOT being read, so it must still raise a badge.
         const beingRead =
-          (isAppFocused() && get(activeChatHash) === hash) || chatWindowShows(hash);
+          (isAppFocused() && get(activeChatHash) === hash && get(chatScrolledUp) !== hash) ||
+          chatWindowShows(hash);
         if (!beingRead) {
           if (seedLive) {
             if (!seedLive.unread.has(hash)) seedLive.unread.set(hash, false);
@@ -684,11 +691,7 @@ export async function initFriendsStore() {
             if (ids) ids.push(p.id);
             else bumpedIds.set(hash, [p.id]);
           }
-          unreadCounts.update((m) => {
-            const next = new Map(m);
-            next.set(hash, (next.get(hash) || 0) + 1);
-            return next;
-          });
+          bumpUnread(hash);
         }
         // Deliberately *not* gated on `beingRead`, which is what returning
         // early here used to do. That test reads "visible" as "watched", so a
@@ -702,14 +705,31 @@ export async function initFriendsStore() {
         // webview controls, and the backend strips direction overrides from
         // whatever gets there and escapes markup on the shells that parse it.
         if (shouldNotify('friend_message', hash)) {
+          // The system keeps notifications in a history of its own, where the
+          // text of a disappearing message would outlast it.
+          const shown = p.disappearing !== true && get(appSettings)?.notify_message_text !== false;
           void notify(
             'friend_message',
             friendDisplayName(hash),
-            safeEventText(p.message, 200),
+            shown ? safeEventText(p.message, 200) : m.notify_new_message(),
             hash,
           );
         }
       }),
+    );
+    // A message Ember could not keep. The friend's Ember has it as delivered.
+    registered.push(
+      await listen<{ user_hash: string; reason: string }>('ember:chat-unsaved', (event) => {
+        const hash = validFriendHash(event.payload?.user_hash);
+        if (!hash || isChatWindow()) return;
+        const name = friendDisplayName(hash);
+        toastError(
+          event.payload.reason === 'locked' ? m.chat_unsaved_locked({ name }) : m.chat_unsaved_storage({ name }),
+        );
+      }),
+    );
+    registered.push(
+      await listen('ember:friend-requests-changed', () => scheduleFriendRequestRefetch()),
     );
     // A deleted conversation takes its unread messages with it.
     registered.push(
@@ -769,23 +789,12 @@ export async function initFriendsStore() {
         const ember_file_hash =
           emberRaw.length === 64 && /^[0-9a-f]+$/.test(emberRaw) ? emberRaw : undefined;
         const friends_only = event.payload?.friends_only === true;
-        fileOffers.update((offers) => {
-          // A friend re-offering the same file replaces the earlier prompt
-          // instead of stacking duplicates.
-          const rest = offers.filter(
-            (o) => !(o.user_hash === user_hash && o.file_hash === file_hash),
-          );
-          // Bound the list so a misbehaving friend cannot grow it without end.
-          return [
-            ...rest,
-            { user_hash, file_hash, file_name, file_size, ember_file_hash, friends_only },
-          ].slice(-20);
-        });
+        addFileOffer({ user_hash, file_hash, file_name, file_size, ember_file_hash, friends_only });
         if (shouldNotify('friend_message', user_hash)) {
           void notify(
             'friend_message',
             m.notify_file_offer_title({ name: friendDisplayName(user_hash) }),
-            file_name,
+            get(appSettings)?.notify_message_text !== false ? file_name : '',
             user_hash,
           );
         }
@@ -812,6 +821,9 @@ export async function initFriendsStore() {
         }
         if (get(activeChatHash) === a.user_hash && isAppFocused()) return;
         if (chatWindowShows(a.user_hash)) return;
+        // Counted with the unread messages, or nothing inside Ember says a file
+        // is there. Opening the chat marks it read, which takes both down.
+        bumpUnread(a.user_hash);
         if (!shouldNotify('friend_message', a.user_hash)) return;
         const name = friendDisplayName(a.user_hash);
         void notify(
@@ -819,7 +831,7 @@ export async function initFriendsStore() {
           moment === 'offer'
             ? m.chat_attach_notify_offer({ name })
             : m.chat_attach_notify_received({ name }),
-          safeEventText(a.name, 256),
+          get(appSettings)?.notify_message_text !== false ? safeEventText(a.name, 256) : '',
           a.user_hash,
         );
       }),
@@ -1247,7 +1259,33 @@ export async function initFriendsStore() {
     }
   };
 
+  // Offers made before this page was opened, or before a restart.
+  const seedFileOffers = async () => {
+    try {
+      const waiting = await getFileOffers();
+      if (myEpoch !== storeEpoch) return;
+      const held = get(fileOffers);
+      for (const offer of waiting) {
+        const user_hash = validFriendHash(offer.user_hash);
+        const file_hash = validFriendHash(offer.file_hash);
+        if (!user_hash || !file_hash) continue;
+        if (held.some((o) => o.user_hash === user_hash && o.file_hash === file_hash)) continue;
+        addFileOffer({
+          user_hash,
+          file_hash,
+          file_name: safeEventText(offer.file_name, 256),
+          file_size: Number(offer.file_size) || 0,
+          ember_file_hash: offer.ember_file_hash ?? undefined,
+          friends_only: offer.friends_only === true,
+        });
+      }
+    } catch (e) {
+      console.warn('friends: seed getFileOffers failed', e);
+    }
+  };
+
   await Promise.all([
+    seedFileOffers(),
     seedRequests(),
     seedUnread(),
     seedDiscoverable(),
@@ -1303,6 +1341,22 @@ export function clearUnread(friendHash: string) {
 /** Frontend-only: a window set a friend's unread count to what the backend
  *  left unread, as `markAllFriendChatsRead` does. */
 const UNREAD_SET_EVENT = 'ember-ui:unread-set';
+
+/** One more thing in `hash`'s conversation nobody has looked at. */
+function bumpUnread(hash: string) {
+  unreadCounts.update((m) => new Map(m).set(hash, (m.get(hash) || 0) + 1));
+}
+
+/** Show an offer, in place of an earlier one of the same file. Bounded, so a
+ *  misbehaving friend cannot grow the list without end. */
+function addFileOffer(offer: IncomingFileOffer) {
+  fileOffers.update((offers) =>
+    [
+      ...offers.filter((o) => !(o.user_hash === offer.user_hash && o.file_hash === offer.file_hash)),
+      offer,
+    ].slice(-20),
+  );
+}
 
 function setUnread(hash: string, count: number) {
   unreadCounts.update((current) => {
@@ -1437,6 +1491,7 @@ export function cleanupFriendsStore() {
   legacyStrandedFriends.set(new Set());
   identityOnlineElsewhere.set(false);
   activeChatHash.set(null);
+  chatScrolledUp.set(null);
 }
 
 /** Accept an unsolicited friend file offer through the normal download path.

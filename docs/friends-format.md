@@ -83,8 +83,9 @@ under the same key.
 friendship. Each is sent over a dial of its own (`friend_connect.rs`,
 `send_friend_request_verdict`), over the server relay when no dial reaches
 them (`send_friend_verdict_over_relay`), or on a session the other side opens
-to us while it is owed (`friends.rs`, `answer_owed_verdicts`). A withdrawal is
-followed by a removal, for one who has accepted meanwhile. Each is retried
+to us while it is owed (`friends.rs`, `answer_owed_verdicts`). A withdrawal
+and a decline are each followed by a removal, for a side that already holds
+the friendship as mutual. Each is retried
 from a queue for up to a week, and taken on the proof of possession alone,
 because the receiver may no longer count the sender as a friend. None of them can ever remove a friendship on
 the receiving side: a retraction clears a pending request, a decline a
@@ -227,6 +228,11 @@ Friends find each other through the Rendezvous server (`rendezvous.rs`,
   taken at a time, for three minutes each, to hear the request or its
   withdrawal. A build that
   does not know the purpose ignores the offer.
+- A server whose `/v4/protocol` answer has `"presence_batch": true` also takes
+  several capabilities in one request: `/v4/presence/register-batch` (up to
+  32) and `/v4/presence/lookup-batch` (up to 8). Each item is what the single
+  request would carry and is answered on its own. Without the flag Ember
+  sends them one at a time, as every released build does.
 
 ## What is frozen
 

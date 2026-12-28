@@ -304,6 +304,21 @@ const MAIN_WINDOW_ONLY = [
     callers: [["rejectFriendRequest", ["src/lib/api/friends.ts"]]],
   },
   {
+    command: "reject_all_friend_requests",
+    rust: "commands/peers.rs",
+    callers: [["rejectAllFriendRequests", ["src/lib/api/friends.ts"]]],
+  },
+  {
+    command: "restore_chat_key_from_backup",
+    rust: "commands/backup.rs",
+    callers: [["restoreChatKeyFromBackup", ["src/lib/api/backup.ts"]]],
+  },
+  {
+    command: "start_chat_over",
+    rust: "commands/backup.rs",
+    callers: [["startChatOver", ["src/lib/api/backup.ts"]]],
+  },
+  {
     command: "get_my_ember_hash",
     rust: "commands/peers.rs",
     callers: [["getMyEmberHash", ["src/lib/api/friends.ts"]]],

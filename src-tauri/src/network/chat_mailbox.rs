@@ -25,6 +25,14 @@ pub(super) const CHAT_MAILBOX_INTERVAL: std::time::Duration = std::time::Duratio
 const CHAT_MAILBOX_KICK_GAP: std::time::Duration = std::time::Duration::from_secs(15);
 /// Messages left for one friend per round. The server holds 64 per box a day.
 const DEPOSITS_PER_FRIEND_PER_ROUND: usize = 32;
+/// Entries taken from one friend per round. Past it the rest of the round is
+/// the other friends', so that one who left hundreds does not hold up theirs.
+const COLLECTED_PER_FRIEND_PER_ROUND: usize = 64;
+/// How often to look whether the server still has what was left for a friend.
+/// It keeps it in memory, and a restart loses it all.
+const LEFT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Boxes looked at for one friend at a time: a week of them, and a day over.
+const LEFT_CHECK_BOXES: usize = 8;
 /// Pages of collected entries per round; the rest wait for the next.
 const FETCH_PAGES_PER_ROUND: usize = 8;
 /// Days of boxes collected from: as long as the server keeps an entry.
@@ -214,8 +222,45 @@ impl MailboxRound {
         self.collect(&friends, day, now).await;
         for friend in &friends {
             if collectors.contains(&friend.hex) && !self.online.contains(&friend.hash) {
+                self.check_left(friend).await;
                 self.deposit(friend, day, now).await;
             }
+        }
+    }
+
+    /// Have what the server no longer holds of the messages left for `friend`
+    /// left again. One the friend has just collected may be too, before their
+    /// receipt is read: it is shown once all the same.
+    async fn check_left(&self, friend: &MailboxFriend) {
+        static CHECKED: std::sync::LazyLock<parking_lot::Mutex<HashMap<[u8; 16], std::time::Instant>>> =
+            std::sync::LazyLock::new(Default::default);
+        if CHECKED.lock().get(&friend.hash).is_some_and(|at| at.elapsed() < LEFT_CHECK_INTERVAL) {
+            return;
+        }
+        let (db, hex) = (self.db.clone(), friend.hex.clone());
+        let Ok(Ok(left)) = tokio::task::spawn_blocking(move || db.chat_mailbox_waiting(&hex)).await else {
+            return;
+        };
+        let mut by_box: HashMap<[u8; 32], Vec<(i64, [u8; 16])>> = HashMap::new();
+        for (id, mailbox, item) in left {
+            by_box.entry(mailbox).or_default().push((id, item));
+        }
+        let mut lost = Vec::new();
+        for (mailbox, entries) in by_box.into_iter().take(LEFT_CHECK_BOXES) {
+            let page = match rendezvous::chat_mailbox_fetch(&self.base_url, &[mailbox]).await {
+                Ok(page) => page,
+                Err(e) => {
+                    debug!("Chat mailbox: could not look for what was left: {e}");
+                    return;
+                }
+            };
+            lost.extend(lost_entries(&entries, &page));
+        }
+        CHECKED.lock().insert(friend.hash, std::time::Instant::now());
+        if !lost.is_empty() {
+            debug!("Chat mailbox: the server lost {} message(s); leaving them again", lost.len());
+            let db = self.db.clone();
+            let _ = tokio::task::spawn_blocking(move || db.chat_mailbox_copies_lost(&lost)).await;
         }
     }
 
@@ -223,6 +268,18 @@ impl MailboxRound {
     /// forgotten only once the server confirms; otherwise the next round tries
     /// again, until the server would have dropped it anyway.
     async fn withdraw_stale(&self) {
+        // Those edited since first: the deposit to come leaves the new text.
+        let db = self.db.clone();
+        let superseded = tokio::task::spawn_blocking(move || db.chat_mailbox_superseded()).await;
+        for (mailbox, item) in superseded.ok().and_then(Result::ok).unwrap_or_default() {
+            match rendezvous::chat_mailbox_delete(&self.base_url, &mailbox, &[item]).await {
+                Ok(()) => {
+                    let db = self.db.clone();
+                    let _ = tokio::task::spawn_blocking(move || db.forget_chat_mailbox_superseded(&item)).await;
+                }
+                Err(e) => debug!("Chat mailbox: could not take back an edited message: {e}"),
+            }
+        }
         let db = self.db.clone();
         let Ok(Ok(stale)) = tokio::task::spawn_blocking(move || db.chat_mailbox_stale_deposits()).await
         else {
@@ -318,7 +375,7 @@ impl MailboxRound {
                     msg_id,
                     ttl_secs: ttls.get(&id).copied().unwrap_or(0),
                     reply_to: replies.get(&id).copied(),
-                    text,
+                    text: text.clone(),
                 },
             ) else {
                 continue;
@@ -337,20 +394,31 @@ impl MailboxRound {
             };
             let db = self.db.clone();
             let still_queued = tokio::task::spawn_blocking(move || {
-                db.mark_chat_mailbox_deposited(id, now, &mailbox, &item_id)?;
-                db.chat_message_still_queued(id)
+                if !db.note_chat_mailbox_deposit(id, now, &mailbox, &item_id, &text)? {
+                    return Ok(None);
+                }
+                db.chat_message_still_queued(id).map(Some)
             })
             .await;
+            // Edited while it was on its way: the round that edit asked for
+            // takes this copy back and leaves the new text.
+            if matches!(still_queued, Ok(Ok(None))) {
+                continue;
+            }
             // Sent directly, or deleted, while the copy was on its way: take it
             // back now, or the friend shows it twice or gets what the user
             // withdrew. What fails here the next round's `withdraw_stale` gets.
-            if !matches!(still_queued, Ok(Ok(true))) {
+            if !matches!(still_queued, Ok(Ok(Some(true)))) {
                 if rendezvous::chat_mailbox_delete(&self.base_url, &mailbox, &[item_id]).await.is_ok() {
                     let db = self.db.clone();
                     let _ = tokio::task::spawn_blocking(move || db.forget_chat_mailbox_sent(&[id])).await;
                 }
                 continue;
             }
+            let _ = self.app_handle.emit(
+                "ember:chat-delivery",
+                serde_json::json!({ "user_hash": friend.hex, "id": id, "delivery": "queued", "on_server": true }),
+            );
             left += 1;
         }
         if left > 0 {
@@ -382,8 +450,22 @@ impl MailboxRound {
             }
         }
         'chunks: for chunk in all.chunks(BOXES_PER_FETCH) {
+            // Friends done with for this round: something of theirs stays on the
+            // server that the next page would serve again, as when their own box
+            // is too full for our receipt, or they have had their share. The
+            // others' boxes are gone on with.
+            let mut done: HashSet<usize> = HashSet::new();
+            let mut served: HashMap<usize, usize> = HashMap::new();
             for _ in 0..FETCH_PAGES_PER_ROUND {
-                let page = match rendezvous::chat_mailbox_fetch(&self.base_url, chunk).await {
+                let asked: Vec<[u8; 32]> = chunk
+                    .iter()
+                    .copied()
+                    .filter(|mailbox| boxes.get(mailbox).is_some_and(|index| !done.contains(index)))
+                    .collect();
+                if asked.is_empty() {
+                    break;
+                }
+                let page = match rendezvous::chat_mailbox_fetch(&self.base_url, &asked).await {
                     Ok(page) => page,
                     Err(e) => {
                         debug!("Chat mailbox: collect failed: {e}");
@@ -394,14 +476,17 @@ impl MailboxRound {
                 // Messages stored, per friend, with the entries they came in.
                 let mut taken: HashMap<usize, Vec<([u8; 16], [u8; 32], [u8; 16])>> = HashMap::new();
                 let mut confirmed: HashMap<usize, Vec<[u8; 16]>> = HashMap::new();
-                // Something stays on the server that the next page would
-                // serve again, so this chunk waits for the next round.
-                let mut left_behind = false;
+                let mut busy = false;
                 for item in &page.items {
                     let Some(&index) = boxes.get(&item.mailbox) else {
                         continue;
                     };
                     let friend = &friends[index];
+                    let taken_so_far = served.entry(index).or_default();
+                    *taken_so_far += 1;
+                    if *taken_so_far >= COLLECTED_PER_FRIEND_PER_ROUND {
+                        done.insert(index);
+                    }
                     match open_mailbox_payload(&self.seed, &friend.pubkey, &item.mailbox, &item.blob) {
                         Some(MailboxPayload::Message {
                             msg_id,
@@ -414,7 +499,7 @@ impl MailboxRound {
                             if self.receive(friend, msg_id, ttl_secs, reply_to, &text, now).await {
                                 taken.entry(index).or_default().push((msg_id, item.mailbox, item.id));
                             } else {
-                                left_behind = true;
+                                done.insert(index);
                             }
                             continue;
                         }
@@ -437,21 +522,30 @@ impl MailboxRound {
                 // it failed after a week though the friend has it.
                 for (index, entries) in taken {
                     let msg_ids: Vec<[u8; 16]> = entries.iter().map(|(msg_id, _, _)| *msg_id).collect();
-                    if self.leave_receipt(&friends[index], day, &msg_ids).await {
-                        for (_, mailbox, item_id) in entries {
-                            clear.entry(mailbox).or_default().push(item_id);
+                    match self.leave_receipt(&friends[index], day, &msg_ids).await {
+                        Ok(()) => {
+                            for (_, mailbox, item_id) in entries {
+                                clear.entry(mailbox).or_default().push(item_id);
+                            }
                         }
-                    } else {
-                        left_behind = true;
+                        Err(e) => {
+                            debug!("Chat mailbox: receipt failed: {e}");
+                            done.insert(index);
+                            // Not this friend's box, then, but the server.
+                            busy |= !rendezvous::chat_mailbox_full(&e);
+                        }
                     }
                 }
                 for (mailbox, ids) in clear {
                     if let Err(e) = rendezvous::chat_mailbox_delete(&self.base_url, &mailbox, &ids).await {
                         debug!("Chat mailbox: clearing collected entries failed: {e}");
-                        left_behind = true;
+                        busy = true;
                     }
                 }
-                if !page.more || left_behind {
+                if busy {
+                    break 'chunks;
+                }
+                if !page.more {
                     break;
                 }
             }
@@ -459,29 +553,25 @@ impl MailboxRound {
     }
 
     /// Tell `friend` these messages were collected, in today's box to them.
-    /// `true` once every receipt is on the server.
-    async fn leave_receipt(&self, friend: &MailboxFriend, day: i64, msg_ids: &[[u8; 16]]) -> bool {
-        let Some(mailbox) = derive_chat_mailbox_box(&self.seed, &friend.pubkey, &friend.pubkey, day)
-        else {
-            return false;
-        };
+    /// `Ok` once every receipt is on the server.
+    async fn leave_receipt(&self, friend: &MailboxFriend, day: i64, msg_ids: &[[u8; 16]]) -> Result<(), String> {
+        // Neither can be helped by waiting: this friend is passed over, as one
+        // whose box is full.
+        let unsealed = || "status 507".to_string();
+        let mailbox = derive_chat_mailbox_box(&self.seed, &friend.pubkey, &friend.pubkey, day).ok_or_else(unsealed)?;
         for ids in msg_ids.chunks(MAX_MAILBOX_RECEIPT_IDS) {
-            let Some(blob) = seal_mailbox_payload(
+            let blob = seal_mailbox_payload(
                 &self.seed,
                 &friend.pubkey,
                 &mailbox,
                 &MailboxPayload::Receipt {
                     msg_ids: ids.to_vec(),
                 },
-            ) else {
-                return false;
-            };
-            if let Err(e) = rendezvous::chat_mailbox_put(&self.base_url, &mailbox, &blob).await {
-                debug!("Chat mailbox: receipt failed: {e}");
-                return false;
-            }
+            )
+            .ok_or_else(unsealed)?;
+            rendezvous::chat_mailbox_put(&self.base_url, &mailbox, &blob).await?;
         }
-        true
+        Ok(())
     }
 
     /// Store a message a friend left for us, unless its direct copy (or an
@@ -522,6 +612,7 @@ impl MailboxRound {
                         "timestamp": now,
                         "msg_id": hex::encode(msg_id),
                         "reply_to": reply_to.map(hex::encode),
+                        "disappearing": own_ttl > 0 || peer_ttl.is_some(),
                     }),
                 );
                 if let Some(item) = expiry {
@@ -565,5 +656,33 @@ impl MailboxRound {
                 }),
             );
         }
+    }
+}
+
+/// Of the `entries` left in one box, those a page fetched from it shows gone.
+/// None of them while the server has more than the page: it may be among those.
+fn lost_entries(entries: &[(i64, [u8; 16])], page: &rendezvous::ChatMailboxPage) -> Vec<i64> {
+    if page.more {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|(_, item)| !page.items.iter().any(|held| held.id == *item))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_server_surely_lacks_counts_as_lost() {
+        let held = |id| rendezvous::ChatMailboxItem { mailbox: [7; 32], id: [id; 16], blob: Vec::new() };
+        let entries = [(1, [1; 16]), (2, [2; 16])];
+        let page = |items, more| rendezvous::ChatMailboxPage { items, more };
+        assert_eq!(lost_entries(&entries, &page(vec![held(2)], false)), vec![1]);
+        assert_eq!(lost_entries(&entries, &page(vec![], false)), vec![1, 2], "restarted");
+        assert!(lost_entries(&entries, &page(vec![held(9)], true)).is_empty(), "there may be more");
     }
 }

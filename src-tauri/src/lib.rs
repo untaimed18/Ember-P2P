@@ -1278,6 +1278,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         }
     }
 
+    storage::database::finish_chat_start_over(&identity_dir, &db);
+
     // A database that came back from a backup, or was rebuilt, counts
     // only the rooms made before it: the rooms this identity owns are
     // looked for again before a number is handed out.

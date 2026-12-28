@@ -2189,6 +2189,10 @@ pub struct AppSettings {
     /// A friend sent a chat message, or offered a file.
     #[serde(default = "default_true")]
     pub notify_friend_message: bool,
+    /// Show what a friend wrote in the notification. The system keeps those in
+    /// a history of its own, which outlives a deleted message.
+    #[serde(default = "default_true")]
+    pub notify_message_text: bool,
     /// Somebody asked to be friends.
     #[serde(default = "default_true")]
     pub notify_friend_request: bool,
@@ -3410,6 +3414,7 @@ impl Default for AppSettings {
             notify_download_failed: true,
             notify_friend_online: true,
             notify_friend_message: true,
+            notify_message_text: true,
             notify_friend_request: true,
             notify_shares_browsed: true,
             // See the field docs: a room is chatty enough that this is the one

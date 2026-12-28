@@ -29,6 +29,7 @@ function settingsWith(
     chat_attachment_auto_accept_mb: 25,
     notify_friend_online: false,
     notify_friend_message: true,
+    notify_message_text: true,
     friend_overrides: overrides,
     ...patch,
   } as AppSettings;

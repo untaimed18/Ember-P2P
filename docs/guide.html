@@ -526,7 +526,7 @@ peer_count    (u16 LE)
     </div>
 
     <h3 id="friends-privacy">Privacy</h3>
-    <p>The rendezvous server stores presence as hashed capabilities derived from your Friend identity (never the raw Friend ID in the clear), paired with IP and port. Registration is pubkey-bound and signature-checked so entries cannot be spoofed with a stolen hash alone. Entries expire automatically after 5 minutes without a heartbeat. Between Ember peers, the Ember Hash is exchanged via the private <code>OP_EMBER_HELLO</code> / <code>OP_EMBER_HELLOANSWER</code> handshake (with an Ed25519 public key that must bind to the hash; proof of possession comes from the Noise IK friend session, or for credit from the key-link proof) &mdash; not via the legacy EmuleInfo path used for ordinary eMule metadata.</p>
+    <p>The rendezvous server stores presence as hashed capabilities derived from your Friend identity (never the raw Friend ID in the clear), paired with IP and port. Registration is pubkey-bound and signature-checked so entries cannot be spoofed with a stolen hash alone. Entries expire automatically after 5 minutes without a heartbeat. This keeps strangers from looking you up; it does not hide your friendships from the server. Each entry names the one friend who may read it, so whoever runs the server can tell which Ember identities are friends, and at which addresses. Someone watching your connection can see the two identities as a friend session opens. Neither can read your messages. Between Ember peers, the Ember Hash is exchanged via the private <code>OP_EMBER_HELLO</code> / <code>OP_EMBER_HELLOANSWER</code> handshake (with an Ed25519 public key that must bind to the hash; proof of possession comes from the Noise IK friend session, or for credit from the key-link proof) &mdash; not via the legacy EmuleInfo path used for ordinary eMule metadata.</p>
   </section>
 
   <hr>
@@ -933,7 +933,7 @@ npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'</c
         Is friend chat end-to-end encrypted?
         <svg class="faq-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
-      <div class="faq-a">Yes. Mutual-friend sessions use Noise IK secure streams with Ed25519 proof-of-possession. Chat messages then use static X25519 ECDH + AEAD end-to-end encryption; plaintext chat fallbacks are rejected after session setup. A lock icon in the chat window and on online mutual friends&rsquo; cards marks encrypted chat. Outbound messages queue until the friend is reachable again, and conversation history is encrypted in the local database. The rendezvous server only helps with discovery &mdash; it never sees message plaintext.</div>
+      <div class="faq-a">Yes. Mutual-friend sessions use Noise IK secure streams with Ed25519 proof-of-possession. Chat messages then use static X25519 ECDH + AEAD end-to-end encryption; plaintext chat fallbacks are rejected after session setup. A lock icon in the chat window and on online mutual friends&rsquo; cards marks encrypted chat. Outbound messages queue until the friend is reachable again, and conversation history is encrypted in the local database. The rendezvous server helps friends find each other, relays connections and keeps messages for friends who are offline. It can tell who is friends with whom, but never sees message plaintext.</div>
     </div>
 
     <div class="faq-item">

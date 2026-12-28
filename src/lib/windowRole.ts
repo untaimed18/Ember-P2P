@@ -42,6 +42,8 @@ export interface ChatWindowPresence {
   visible: boolean;
   /** Has keyboard focus. */
   focused: boolean;
+  /** That conversation is scrolled up, so what arrives is not seen. */
+  scrolledUp?: boolean;
 }
 
 /** Main window only. Null while the chat window is closed. */
@@ -52,7 +54,11 @@ export const chatWindowPresence = writable<ChatWindowPresence | null>(null);
 export function chatWindowShows(hash: string): boolean {
   const presence = get(chatWindowPresence);
   return (
-    !!presence && presence.visible && presence.focused && presence.activeHash === hash.toLowerCase()
+    !!presence &&
+    presence.visible &&
+    presence.focused &&
+    !presence.scrolledUp &&
+    presence.activeHash === hash.toLowerCase()
   );
 }
 

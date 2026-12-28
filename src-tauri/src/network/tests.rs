@@ -897,16 +897,17 @@ async fn shutdown_fault_wait_never_exceeds_outer_deadline() {
 }
 
 #[test]
-fn relay_poll_success_preserves_one_second_minimum_cadence() {
+fn relay_polls_keep_their_pace_and_quicken_while_offers_come() {
     let started = tokio::time::Instant::now();
-    assert_eq!(
-        relay_ticket_next_round_delay(started, started + std::time::Duration::from_millis(200)),
-        std::time::Duration::from_millis(800)
-    );
-    assert_eq!(
-        relay_ticket_next_round_delay(started, started + std::time::Duration::from_secs(2)),
-        std::time::Duration::ZERO
-    );
+    let after = |millis| started + std::time::Duration::from_millis(millis);
+    let (idle, busy) = (std::time::Duration::from_secs(4), std::time::Duration::from_secs(1));
+    assert_eq!(relay_ticket_next_round_delay(started, after(200), busy), std::time::Duration::from_millis(800));
+    assert_eq!(relay_ticket_next_round_delay(started, after(200), idle), std::time::Duration::from_millis(3800));
+    assert_eq!(relay_ticket_next_round_delay(started, after(5000), idle), std::time::Duration::ZERO);
+
+    assert_eq!(rendezvous::relay_poll_interval(None), idle);
+    assert_eq!(rendezvous::relay_poll_interval(Some(std::time::Duration::from_secs(3))), busy);
+    assert_eq!(rendezvous::relay_poll_interval(Some(rendezvous::FRIEND_RELAY_TICKET_BUSY_FOR)), idle);
 }
 
 #[test]

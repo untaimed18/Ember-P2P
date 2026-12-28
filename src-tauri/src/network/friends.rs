@@ -30,7 +30,9 @@ pub(super) async fn forget_friend_network_state(
     // A remove followed by a re-add must not wait out a stale search slot.
     state.outbound_session_tasks.remove(&friend);
     state.friend_reconnect_last.remove(&friend);
+    state.friend_reconnects.remove(&friend);
     state.recent_ember_chat.remove(&friend);
+    state.transfer_friend_hint.retain(|_, from| *from != friend);
     super::browse::forget_friend_scope(friend);
     super::chat_attach::forget_friend(state, settings, &friend);
 
@@ -277,6 +279,74 @@ pub(super) fn drain_initial_friend_search(
     }
     *queue = deferred;
     targets
+}
+
+/// How long after a friend's connection ended, or the last try, each next try to
+/// reach them again comes. One quick try used to be all until the five-minute
+/// sweep, which takes ten friends at a time: after a computer woke or the
+/// internet dropped for a moment, friends who were there showed offline for
+/// many minutes.
+const FRIEND_RECONNECT_AFTER_SECS: [u64; 5] = [20, 40, 80, 160, 300];
+
+/// When a friend we lost is next looked for, and how many times they were.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FriendReconnect {
+    due: std::time::Instant,
+    tries: usize,
+}
+
+impl FriendReconnect {
+    pub(super) fn lost(now: std::time::Instant) -> Self {
+        Self { due: now + std::time::Duration::from_secs(FRIEND_RECONNECT_AFTER_SECS[0]), tries: 0 }
+    }
+}
+
+/// The friends due another try by `now`, each set for the one after it, or let
+/// go after the last. One we are `trying` already waits for how that ends.
+pub(super) fn take_due_friend_reconnects(
+    lost: &mut HashMap<[u8; 16], FriendReconnect>,
+    now: std::time::Instant,
+    trying: impl Fn(&[u8; 16]) -> bool,
+) -> Vec<[u8; 16]> {
+    let mut due = Vec::new();
+    lost.retain(|friend, next| {
+        if next.due > now || trying(friend) {
+            return true;
+        }
+        due.push(*friend);
+        next.tries += 1;
+        match FRIEND_RECONNECT_AFTER_SECS.get(next.tries) {
+            Some(secs) => {
+                next.due = now + std::time::Duration::from_secs(*secs);
+                true
+            }
+            None => false,
+        }
+    });
+    due
+}
+
+/// Friends whose lookup the server refused for being over our requests a
+/// minute, and when it did, to be looked up once that has passed.
+static REFUSED_LOOKUPS: std::sync::LazyLock<parking_lot::Mutex<Option<(std::time::Instant, HashSet<[u8; 16]>)>>> =
+    std::sync::LazyLock::new(Default::default);
+const REFUSED_LOOKUPS_AFTER: std::time::Duration = std::time::Duration::from_secs(45);
+
+fn note_refused_lookup(friend: [u8; 16]) {
+    REFUSED_LOOKUPS.lock().get_or_insert_with(|| (std::time::Instant::now(), HashSet::new())).1.insert(friend);
+}
+
+/// Whether the server is refusing our requests just now, so that no more are
+/// spent on sweeps.
+pub(super) fn lookups_paused() -> bool {
+    REFUSED_LOOKUPS.lock().as_ref().is_some_and(|(at, _)| at.elapsed() < REFUSED_LOOKUPS_AFTER)
+}
+
+pub(super) fn take_refused_lookups() -> HashSet<[u8; 16]> {
+    if lookups_paused() {
+        return HashSet::new();
+    }
+    REFUSED_LOOKUPS.lock().take().map(|(_, friends)| friends).unwrap_or_default()
 }
 
 /// Longest the startup sweep waits, once our external IP is known, for the
@@ -678,6 +748,28 @@ static NEW_FRIEND_REQUEST_RATE: std::sync::LazyLock<parking_lot::Mutex<NewFriend
             per_ip: HashMap::new(),
         })
     });
+
+/// Friend requests read from one identity in a minute; past it they are ignored.
+const FRIEND_REQUESTS_PER_MINUTE: u32 = 10;
+
+/// Whether to read another friend request from `sender`. Those that did not prove
+/// they are are counted apart: anyone could use up a real person's.
+pub(super) fn friend_request_paced(sender: [u8; 16], verified: bool) -> bool {
+    type Seen = HashMap<([u8; 16], bool), (std::time::Instant, u32)>;
+    static SEEN: std::sync::LazyLock<parking_lot::Mutex<Seen>> = std::sync::LazyLock::new(Default::default);
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut seen = SEEN.lock();
+    let now = std::time::Instant::now();
+    if seen.len() > 1_000 {
+        seen.retain(|_, (since, _)| now.saturating_duration_since(*since) < MINUTE);
+    }
+    let (since, count) = seen.entry((sender, verified)).or_insert((now, 0));
+    if now.saturating_duration_since(*since) >= MINUTE {
+        (*since, *count) = (now, 0);
+    }
+    *count += 1;
+    *count <= FRIEND_REQUESTS_PER_MINUTE
+}
 
 /// Handle an inbound Ember friend request, shared by the download-side and
 /// upload-side session event loops so the approval / auto-confirm / queue
@@ -1091,10 +1183,11 @@ pub(super) async fn answer_owed_verdicts(
         if refuses {
             state.friend_verdicts_answered.insert(peer, (std::time::Instant::now(), verdict));
             allow_introduction_again(&peer);
-        } else {
-            // They come after accepting what we have since withdrawn, which a
-            // withdrawal no longer undoes: they had us as a friend for good.
-            // Nothing happens to one who has not accepted.
+        }
+        // One who has us as a friend is told that has ended: neither a decline
+        // nor a withdrawal undoes it, and they had us for good. To anyone else
+        // it says nothing.
+        if verdict != FriendRequestVerdict::Remove {
             let _ = reply_tx.try_send(frame(FriendRequestVerdict::Remove));
         }
         let (db_clear, hex_clear) = (db.clone(), hash_hex.clone());
@@ -1410,7 +1503,8 @@ async fn verdict_delivered(verdict: FriendRequestVerdict, db: Arc<Database>, has
     .unwrap_or(false);
     if verdict != FriendRequestVerdict::Withdraw {
         allow_introduction_again(&target);
-    } else if gone {
+    }
+    if gone {
         crate::network::friend_intro::forget_friend_intro_secret(&target);
     }
 }
@@ -1536,7 +1630,7 @@ pub(super) fn spawn_rendezvous_friend_lookup(
                     .read()
                     .await
                     .get(&target_hash)
-                    .is_some_and(|h| h.is_fresh())
+                    .is_some_and(|h| h.is_fresh() && !h.nears_relay_end())
                 {
                     let _ = app_fc.emit(
                         "ember:friend-confirmed",
@@ -1702,6 +1796,9 @@ pub(super) fn spawn_rendezvous_friend_lookup(
                     "Rendezvous lookup failed for {}: {e}",
                     hex::encode(target_hash)
                 );
+                if e.contains("returned 429") {
+                    note_refused_lookup(target_hash);
+                }
                 if crate::network::friend_intro::friend_intro_secret(&target_hash).is_none() {
                     ask_unmatched_friend_through_rooms(&app_fc, target_hash).await;
                 }
@@ -1891,6 +1988,29 @@ mod hash_only_backfill_tests {
 #[cfg(test)]
 mod new_friend_request_rate_tests {
     use super::*;
+
+    #[test]
+    fn one_identity_is_read_only_so_often() {
+        let sender = [0xFA; 16];
+        assert_eq!((0..50).filter(|_| friend_request_paced(sender, false)).count(), FRIEND_REQUESTS_PER_MINUTE as usize);
+        assert!(friend_request_paced([0xFB; 16], false) && friend_request_paced(sender, true));
+    }
+
+    #[test]
+    fn a_lost_friend_is_tried_again_several_times_and_then_left_to_the_sweep() {
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        let friend = [7; 16];
+        let mut lost = HashMap::from([(friend, FriendReconnect::lost(start))]);
+        let mut tried = Vec::new();
+        for secs in 0..2_000 {
+            if !take_due_friend_reconnects(&mut lost, at(secs), |_| false).is_empty() {
+                tried.push(secs);
+            }
+        }
+        assert_eq!(tried, vec![20, 60, 140, 300, 600]);
+        assert!(lost.is_empty());
+    }
 
     #[test]
     fn only_a_few_people_with_our_code_are_let_in_at_a_time() {

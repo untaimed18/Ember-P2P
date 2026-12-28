@@ -260,6 +260,17 @@ pub(in crate::network) async fn on_cleanup_tick(
             }
         }
 
+        let db_requests = db.clone();
+        match tokio::task::spawn_blocking(move || db_requests.expire_stale_friend_requests()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(dropped)) => {
+                debug!("Dropped {dropped} friend request(s) nobody answered");
+                let _ = app_handle.emit("ember:friend-requests-changed", serde_json::json!({}));
+            }
+            Ok(Err(e)) => debug!("Friend-request expiry sweep failed: {e}"),
+            Err(e) => debug!("Friend-request expiry sweep panicked: {e}"),
+        }
+
         let db_retract = db.clone();
         match tokio::task::spawn_blocking(move || {
             db_retract.expire_stale_friend_request_retractions()
@@ -459,8 +470,13 @@ pub(in crate::network) async fn on_cleanup_tick(
     // late connect-back into a download that no longer exists until
     // its own TTL lapsed.
     {
-        let live: HashSet<([u8; 16], [u8; 16])> =
-            state.friend_xfer_attempts.keys().copied().collect();
+        let now = std::time::Instant::now();
+        let live: HashSet<([u8; 16], [u8; 16])> = state
+            .friend_xfer_attempts
+            .iter()
+            .filter(|(_, attempt)| attempt.in_flight(now))
+            .map(|(key, _)| *key)
+            .collect();
         let mut cbs = pending_kad_callbacks.lock().await;
         reconcile_friend_pending_callbacks(&mut cbs, &live);
     }
@@ -580,7 +596,7 @@ pub(in crate::network) async fn on_cleanup_tick(
         } else {
             (elapsed / 300).is_multiple_of(2)
         };
-        if should_retry {
+        if should_retry && !crate::network::friends::lookups_paused() {
             let all_friends: Vec<[u8; 16]> = friend_hashes.read().await.iter().copied().collect();
             let sessions = state.ember_sessions.read().await;
 

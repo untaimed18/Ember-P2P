@@ -16,6 +16,10 @@ use crate::network::ember::crypto::{
 /// True when `existing` is safe to reuse as the canonical outbound router for
 /// a newly authenticated dial to the same friend identity.
 fn reusable_secure_friend_session(existing: &EmberSessionHandle, peer_pk: &[u8; 32]) -> bool {
+    live_secure_friend_session(existing, peer_pk) && !existing.nears_relay_end()
+}
+
+fn live_secure_friend_session(existing: &EmberSessionHandle, peer_pk: &[u8; 32]) -> bool {
     existing.is_fresh() && existing.is_secure_v2() && existing.peer_ember_pubkey() == *peer_pk
 }
 
@@ -566,10 +570,10 @@ async fn deliver_friend_request_verdict_over(
     if !still_owed.await {
         anyhow::bail!("it was taken back before it was sent");
     }
-    // One who has accepted meanwhile has no request of ours left to take back,
-    // and would keep us as a friend for good; one who has not has no friend to
-    // remove. So a withdrawal says both.
-    let also = (ext_type == EMBER_EXT_FRIEND_RETRACT).then_some(EMBER_EXT_FRIEND_REMOVED);
+    // One who has us as a friend has no request pending, ours or theirs: neither
+    // a withdrawal nor a decline changes anything there, and they would keep us
+    // for good. One who does not has nobody to remove. So both are said.
+    let also = (ext_type != EMBER_EXT_FRIEND_REMOVED).then_some(EMBER_EXT_FRIEND_REMOVED);
     for said in std::iter::once(ext_type).chain(also) {
         write_packet(&mut writer, OP_EMULEPROT, OP_EMBER_EXT, &build_ember_ext(said, &[]))
             .await
@@ -827,6 +831,9 @@ pub async fn run_friend_session_over_transport(
                 drop(writer);
                 return Ok(reused);
             }
+            // A relay about to end, which this one takes over from. The friend
+            // may be sending on it yet, so it is left to end by itself.
+            Some(ending) if live_secure_friend_session(ending, &peer_pk) => {}
             Some(stale_or_mismatched) => {
                 debug!(
                     "Friend session slot for {} held by a stale or key-mismatched entry; closing and claiming it",
@@ -952,6 +959,8 @@ pub async fn run_friend_session_over_transport(
         // From an `EMBER_EXT_CHAT_META` or `EMBER_EXT_CHAT_ID`, for the chat
         // message that follows it.
         let mut pending_chat_meta: Option<crate::network::ember::crypto::ChatMeta> = None;
+        // See `chat::pace_inbound_chat`.
+        let mut read_again_at = tokio::time::Instant::now();
 
         // Dedicated reader task: reading an ed2k packet requires multiple
         // sequential awaits (protocol byte, length, opcode, payload). If the
@@ -989,7 +998,10 @@ pub async fn run_friend_session_over_transport(
                         break;
                     }
                 }
-                result = pkt_rx.recv() => {
+                result = async {
+                    tokio::time::sleep_until(read_again_at).await;
+                    pkt_rx.recv().await
+                } => {
                     let result = match result {
                         Some(r) => r,
                         None => {
@@ -1021,6 +1033,7 @@ pub async fn run_friend_session_over_transport(
                             }
                             match (proto, opcode) {
                                 (OP_EMULEPROT, OP_EMBER_CHAT_MSG) => {
+                                    read_again_at = crate::network::chat::pace_inbound_chat(peer_ember_hash);
                                     // Spent on this message even if it is
                                     // dropped, so it cannot attach to the next.
                                     let meta = pending_chat_meta.take();
@@ -1483,6 +1496,7 @@ pub async fn run_friend_session_over_transport(
                                             | super::messages::EMBER_EXT_CHAT_REACT),
                                             body,
                                         )) => {
+                                            read_again_at = crate::network::chat::pace_inbound_chat(peer_ember_hash);
                                             if let Some(kind) = super::upload::chat_signal_event_from_ext(
                                                 peer_ember_hash,
                                                 sub_type,

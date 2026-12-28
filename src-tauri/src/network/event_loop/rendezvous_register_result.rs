@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// How much sooner than usual the heartbeat after one the server cut short
+/// comes: just past the minute its requests are counted over.
+const RATE_LIMITED_HEARTBEAT_SOONER: std::time::Duration =
+    std::time::Duration::from_secs(crate::network::friends::PRESENCE_HEARTBEAT_SECS - 65);
+
 pub(in crate::network) async fn on_rendezvous_register_result(
     result: RendezvousRegisterResult,
     state: &mut NetworkState,
@@ -37,7 +42,22 @@ pub(in crate::network) async fn on_rendezvous_register_result(
                 state.rendezvous_last_register = None;
             } else {
                 state.rendezvous_force_register_at = None;
-                state.rendezvous_last_register = Some(std::time::Instant::now());
+                // Over our requests a minute, those left out are due as soon as
+                // the minute is over, not at the next heartbeat.
+                let now = std::time::Instant::now();
+                state.rendezvous_last_register = Some(
+                    outcome
+                        .rate_limited
+                        .then_some(now)
+                        .and_then(|now| now.checked_sub(RATE_LIMITED_HEARTBEAT_SOONER))
+                        .unwrap_or(now),
+                );
+            }
+            // Back after an outage: friends lost with it, and those whose
+            // retries ran out meanwhile, are looked up now.
+            if std::mem::take(&mut state.rendezvous_was_down) && state.friend_search_initial_done {
+                state.friend_search_followup_done = false;
+                state.friend_search_followup_at = Some(std::time::Instant::now());
             }
             state.rendezvous_register_fail_streak = 0;
             // Nothing else moves the room beat, so the one this
@@ -74,6 +94,7 @@ pub(in crate::network) async fn on_rendezvous_register_result(
                 debug!("Rendezvous heartbeat failed: {e}");
             }
             state.rendezvous_registered = false;
+            state.rendezvous_was_down = true;
             state.last_presence_blocked = false;
             state.rendezvous_last_register = None;
             // Initial failures count too: the first-registration path backs

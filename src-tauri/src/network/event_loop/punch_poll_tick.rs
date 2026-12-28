@@ -266,11 +266,7 @@ pub(in crate::network) async fn on_punch_poll_tick(
     };
     let owe_serve_punch = live_punch_serve().next().is_some();
     let awaiting_punch = state.friend_xfer_attempts.values().any(|attempt| {
-        matches!(attempt.transport, FriendXferTransport::Punch { .. })
-            && now
-                .duration_since(tokio::time::Instant::from_std(attempt.sent_at))
-                .as_secs()
-                < FRIEND_XFER_ATTEMPT_TIMEOUT_SECS
+        matches!(attempt.transport, FriendXferTransport::Punch { .. }) && attempt.in_flight(now.into_std())
     });
     let idle_due = last_punch_poll.is_none_or(|last| {
         now.duration_since(last) >= std::time::Duration::from_secs(PUNCH_POLL_IDLE_SECS)

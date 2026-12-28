@@ -55,7 +55,7 @@ impl std::error::Error for UnopenableIdentity {}
 
 /// Left beside a new identity made in place of one that could not be opened,
 /// until the database has been told (`Database::start_over_as_someone_new`).
-/// It names the folder the old one is kept in.
+/// It names the folder the old one is kept in, and then who the new one is.
 const START_OVER_OWED: &str = "identity-start-over.pending";
 
 /// Persistent node identity, equivalent to eMule's preferencesKad.dat + preferences.dat.
@@ -240,6 +240,15 @@ impl NodeIdentity {
         std::fs::create_dir_all(&kept)?;
         // Before anything is moved, so a crash from here on does not lose it.
         crate::security::atomic_write(&data_dir.join(START_OVER_OWED), name.as_bytes(), false)?;
+        let move_out = |name: &str| match std::fs::rename(data_dir.join(name), kept.join(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("could not move {name} to {}: {e}", kept.display())),
+        };
+        // The identity first: if it cannot be moved it may open yet, and the
+        // keys that go with it must still be there.
+        move_out("identity.json")?;
+        move_out("identity.json.ember-replace-bak")?;
         let opens = |stored: &[u8]| crate::storage::secret_store::unprotect(stored).is_ok();
         // Only what is there and cannot be opened: a file that could not be
         // read just now is left alone.
@@ -250,24 +259,22 @@ impl NodeIdentity {
         crate::storage::database::replace_unopenable_chat_key(data_dir, &kept)?;
         // The marker last: with the identity gone and it still there, the next
         // start refuses to make a new one, as it should while this is half done.
-        for name in ["identity.json", "identity.json.ember-replace-bak", "identity.protected"] {
-            match std::fs::rename(data_dir.join(name), kept.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow::anyhow!("could not move {name} to {}: {e}", kept.display())),
-            }
-        }
+        move_out("identity.protected")?;
         Ok(kept)
     }
 
     /// Whether the database has yet to be told of a new identity made by
-    /// [`Self::set_aside`]. Not when that stopped before the old one was moved:
-    /// it may open after all by now, and then nobody is new.
+    /// [`Self::set_aside`]: whether the identity here is that one. Not when that
+    /// stopped half way, or the old one was put back since: then nobody is new.
     pub fn start_over_owed(data_dir: &Path) -> bool {
-        std::fs::read_to_string(data_dir.join(START_OVER_OWED)).is_ok_and(|name| {
-            let kept = data_dir.join(name.trim());
-            ["identity.json", "identity.protected"].iter().any(|moved| kept.join(moved).exists())
-        })
+        let Ok(owed) = std::fs::read_to_string(data_dir.join(START_OVER_OWED)) else {
+            return false;
+        };
+        let here = std::fs::read(data_dir.join("identity.json"))
+            .ok()
+            .and_then(|stored| crate::storage::secret_store::unprotect(&stored).ok())
+            .and_then(|plain| serde_json::from_slice::<Self>(&plain).ok());
+        here.is_some_and(|id| owed.lines().nth(1) == Some(hex::encode(id.ember_hash).as_str()))
     }
 
     /// It has, or a backup brought back an identity and a database together.
@@ -539,6 +546,13 @@ impl NodeIdentity {
                 let data = Zeroizing::new(serde_json::to_vec_pretty(&id)?);
                 let protected = Zeroizing::new(crate::storage::secret_store::protect(&data)?);
                 std::fs::create_dir_all(data_dir)?;
+                // In place of one set aside. Said before it is saved, so that no
+                // crash leaves a new identity the database never hears of.
+                let owed = data_dir.join(START_OVER_OWED);
+                if let Ok(kept) = std::fs::read_to_string(&owed) {
+                    let says = format!("{}\n{}", kept.lines().next().unwrap_or_default(), hex::encode(id.ember_hash));
+                    crate::security::atomic_write(&owed, says.as_bytes(), false)?;
+                }
                 crate::security::atomic_write(&path, &protected, true)?;
                 crate::security::atomic_write(&protected_marker, PROTECTION_MARKER, true)?;
                 info!(
@@ -691,12 +705,14 @@ mod tests {
         }
         assert!(NodeIdentity::exists(&dir) && !NodeIdentity::start_over_owed(&dir));
         let first = NodeIdentity::set_aside(&dir).unwrap();
-        assert!(NodeIdentity::start_over_owed(&dir));
-        std::fs::rename(first.join("identity.json"), dir.join("identity.json")).unwrap();
-        std::fs::rename(first.join("identity.protected"), dir.join("identity.protected")).unwrap();
-        assert!(!NodeIdentity::start_over_owed(&dir), "the old one never moved");
-        std::fs::rename(dir.join("identity.json"), first.join("identity.json")).unwrap();
-        std::fs::remove_file(dir.join("identity.protected")).unwrap();
+        assert!(!NodeIdentity::start_over_owed(&dir), "nobody is new yet");
+        std::fs::copy(first.join("identity.json"), dir.join("identity.json")).unwrap();
+        NodeIdentity::load_or_create(&dir).unwrap();
+        assert!(!NodeIdentity::start_over_owed(&dir), "the old one was put back");
+        for name in ["identity.json", "identity.protected"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        NodeIdentity::load_or_create(&dir).unwrap();
         assert!(NodeIdentity::start_over_owed(&dir));
         NodeIdentity::start_over_done(&dir);
         assert!(!NodeIdentity::start_over_owed(&dir));

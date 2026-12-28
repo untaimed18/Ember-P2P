@@ -44,6 +44,8 @@ pub(in crate::network) async fn on_bootstrap_tick(
     upnp_maintain_started_at: &mut Option<tokio::time::Instant>,
     upnp_mappings: &mut upnp::UpnpMappings,
 ) {
+    crate::network::chat::retry_unsaved_chat(state, db, app_handle, friend_hashes).await;
+    crate::network::chat::retry_held_over(state, db, app_handle).await;
     maybe_probe_from_outside(state, settings);
     keep_named_buddy_reachable(udp_socket, state).await;
 
@@ -1035,7 +1037,28 @@ pub(in crate::network) async fn on_bootstrap_tick(
         }
     }
 
-    if !state.friend_search_initial_queue.is_empty() {
+    // Friends lost a moment ago, and those a busy minute left out, join the
+    // queue. While we are not on the server they wait: nobody could answer.
+    if state.friend_search_initial_done && state.rendezvous_registered {
+        let mut again = crate::network::friends::take_due_friend_reconnects(
+            &mut state.friend_reconnects,
+            std::time::Instant::now(),
+            |friend| state.outbound_session_tasks.contains_key(friend),
+        );
+        again.extend(crate::network::friends::take_refused_lookups());
+        for friend in again {
+            if !state.friend_search_initial_queue.contains(&friend) {
+                state.friend_search_initial_queue.push(friend);
+            }
+        }
+        renew_relayed_sessions(
+            settings, state, db, app_handle, friend_hashes, ember_hash, ul_event_tx, ed25519_pubkey,
+            ed25519_secret_key,
+        )
+        .await;
+    }
+
+    if !state.friend_search_initial_queue.is_empty() && !crate::network::friends::lookups_paused() {
         let friends_now = friend_hashes.read().await.clone();
         let sessions = state.ember_sessions.read().await;
         // Drained into a local list first, because
@@ -1066,6 +1089,49 @@ pub(in crate::network) async fn on_bootstrap_tick(
         }
     }
 
+}
+
+/// Open the next connection to each friend whose relayed one the server is about
+/// to end, which it does at half an hour whatever is on it. Left to end, the
+/// friend dropped offline for some twenty seconds every half hour and came
+/// back with a notification. The new one takes over, and may be direct.
+#[allow(clippy::too_many_arguments)]
+async fn renew_relayed_sessions(
+    settings: &AppSettings,
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    friend_hashes: &crate::app_state::SharedFriendHashes,
+    ember_hash: [u8; 16],
+    ul_event_tx: &mpsc::Sender<UploadEvent>,
+    ed25519_pubkey: [u8; 32],
+    ed25519_secret_key: [u8; 32],
+) {
+    /// Between two tries at the same friend.
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+    let ending: Vec<[u8; 16]> = state
+        .ember_sessions
+        .read()
+        .await
+        .iter()
+        .filter(|(friend, session)| session.is_fresh() && session.due_for_renewal(ember_hash < **friend))
+        .map(|(friend, _)| *friend)
+        .collect();
+    for friend in ending {
+        let tried = state.friend_reconnect_last.get(&friend).is_some_and(|at| at.elapsed() < AGAIN);
+        if tried || state.outbound_session_tasks.contains_key(&friend) {
+            continue;
+        }
+        let now = std::time::Instant::now();
+        state.friend_reconnect_last.insert(friend, now);
+        state.outbound_session_tasks.insert(friend, now);
+        debug!("The relay to {} ends soon; opening the next connection", hex::encode(friend));
+        spawn_rendezvous_friend_lookup(
+            settings, state, db, ember_hash, friend,
+            app_handle, friend_hashes, ul_event_tx,
+            ed25519_pubkey, ed25519_secret_key,
+        );
+    }
 }
 
 /// Most the failure backoff is stretched, in thousandths: up to half again.

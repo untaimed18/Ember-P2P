@@ -1110,7 +1110,20 @@ const MAX_REQUESTS_PER_MINUTE: u64 = 60;
 /// signaling consume mutation capacity.
 const MAX_TICKET_READS_PER_MINUTE: u64 = 600;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-const MAX_STORE_ENTRIES: usize = 100_000;
+/// Presence ids, and separately the capabilities registered for the people who
+/// may look each one up: one per friend and room neighbour, so some thirty a
+/// person. At about 500 bytes each the latter take some 100 MB when full, of
+/// the machine's 512 (see [`MAX_GLOBAL_RELAY_SOCKETS`] for the other large
+/// share).
+const MAX_STORE_ENTRIES: usize = 200_000;
+/// Registrations, and lookups, one batched request may carry. A lookup batch is
+/// the few capabilities one friend may be found under.
+const MAX_PRESENCE_REGISTER_BATCH: usize = 32;
+const MAX_PRESENCE_LOOKUP_BATCH: usize = 8;
+/// Items of a batch that count as one request against
+/// [`MAX_REQUESTS_PER_MINUTE`]: each still costs its signature checks, and
+/// what a batch saves is the round trips.
+const PRESENCE_BATCH_ITEMS_PER_REQUEST: usize = 8;
 const MAX_RATE_ENTRIES: usize = 200_000;
 
 const PUNCH_TTL: Duration = Duration::from_secs(30);
@@ -4421,6 +4434,9 @@ async fn protocol_v4() -> Json<serde_json::Value> {
         // `/v4/channels/handover` checks `new_sig`, the successor room's own
         // signature, when it is sent. See `REQUIRE_HANDOVER_CONSENT`.
         "handover_consent": true,
+        // `/v4/presence/register-batch` and `/v4/presence/lookup-batch`: the
+        // same signed bodies, several to a request.
+        "presence_batch": true,
     }))
 }
 
@@ -5283,7 +5299,7 @@ async fn capability_register_v3(
     headers: HeaderMap,
     Json(body): Json<CapabilityRegisterRequest>,
 ) -> StatusCode {
-    capability_register_impl(state, addr, headers, body, RendezvousVersion::LegacyV3).await
+    capability_register_impl(state, addr, headers, body, RendezvousVersion::LegacyV3, false).await
 }
 
 async fn capability_register_v4(
@@ -5292,7 +5308,48 @@ async fn capability_register_v4(
     headers: HeaderMap,
     Json(body): Json<CapabilityRegisterRequest>,
 ) -> StatusCode {
-    capability_register_impl(state, addr, headers, body, RendezvousVersion::IpBoundV4).await
+    capability_register_impl(state, addr, headers, body, RendezvousVersion::IpBoundV4, false).await
+}
+
+/// Charge a batch of `items` to its sender. `false` when it is over budget, or
+/// the batch itself is not one we take.
+async fn admit_presence_batch(
+    state: &AppState,
+    client_ip: IpAddr,
+    items: usize,
+    most: usize,
+) -> Result<(), StatusCode> {
+    if items == 0 || items > most {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    for _ in 0..items.div_ceil(PRESENCE_BATCH_ITEMS_PER_REQUEST) {
+        if !check_rate_limit(state, client_ip).await {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+    Ok(())
+}
+
+/// Several [`capability_register_v4`] bodies in one request, answered with the
+/// status each would have got, in order. Someone with fifty friends used up a
+/// minute's requests on one heartbeat, and the friends refused could not find
+/// them.
+async fn capability_register_batch_v4(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Vec<CapabilityRegisterRequest>>,
+) -> Result<Json<Vec<u16>>, StatusCode> {
+    let client_ip = extract_client_ip(&headers, addr);
+    admit_presence_batch(&state, client_ip, body.len(), MAX_PRESENCE_REGISTER_BATCH).await?;
+    let mut statuses = Vec::with_capacity(body.len());
+    for item in body {
+        let status =
+            capability_register_impl(state.clone(), addr, headers.clone(), item, RendezvousVersion::IpBoundV4, true)
+                .await;
+        statuses.push(status.as_u16());
+    }
+    Ok(Json(statuses))
 }
 
 async fn capability_register_impl(
@@ -5301,6 +5358,7 @@ async fn capability_register_impl(
     headers: HeaderMap,
     body: CapabilityRegisterRequest,
     version: RendezvousVersion,
+    charged: bool,
 ) -> StatusCode {
     if !validate_hex_id(&body.capability)
         || body.port == 0
@@ -5370,7 +5428,7 @@ async fn capability_register_impl(
         }
     };
     let client_ip = extract_client_ip(&headers, addr);
-    if !check_rate_limit(&state, client_ip).await {
+    if !charged && !check_rate_limit(&state, client_ip).await {
         return StatusCode::TOO_MANY_REQUESTS;
     }
     let owner_id = id_from_pubkey(&pubkey);
@@ -5557,7 +5615,7 @@ async fn capability_lookup_v3(
     headers: HeaderMap,
     Json(body): Json<CapabilityLookupRequest>,
 ) -> Result<Json<CapabilityLookupResponse>, StatusCode> {
-    capability_lookup_impl(state, addr, headers, body, RendezvousVersion::LegacyV3).await
+    capability_lookup_impl(state, addr, headers, body, RendezvousVersion::LegacyV3, false).await
 }
 
 async fn capability_lookup_v4(
@@ -5566,7 +5624,32 @@ async fn capability_lookup_v4(
     headers: HeaderMap,
     Json(body): Json<CapabilityLookupRequest>,
 ) -> Result<Json<CapabilityLookupResponse>, StatusCode> {
-    capability_lookup_impl(state, addr, headers, body, RendezvousVersion::IpBoundV4).await
+    capability_lookup_impl(state, addr, headers, body, RendezvousVersion::IpBoundV4, false).await
+}
+
+/// Several [`capability_lookup_v4`] bodies in one request, answered in order
+/// with what each would have got, or `null` where nobody is registered.
+/// Anything else refuses the batch as the single lookup would be refused.
+async fn capability_lookup_batch_v4(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Vec<CapabilityLookupRequest>>,
+) -> Result<Json<Vec<Option<CapabilityLookupResponse>>>, StatusCode> {
+    let client_ip = extract_client_ip(&headers, addr);
+    admit_presence_batch(&state, client_ip, body.len(), MAX_PRESENCE_LOOKUP_BATCH).await?;
+    let mut found = Vec::with_capacity(body.len());
+    for item in body {
+        let answer =
+            capability_lookup_impl(state.clone(), addr, headers.clone(), item, RendezvousVersion::IpBoundV4, true)
+                .await;
+        found.push(match answer {
+            Ok(Json(entry)) => Some(entry),
+            Err(StatusCode::NOT_FOUND) => None,
+            Err(status) => return Err(status),
+        });
+    }
+    Ok(Json(found))
 }
 
 async fn capability_lookup_impl(
@@ -5575,6 +5658,7 @@ async fn capability_lookup_impl(
     headers: HeaderMap,
     body: CapabilityLookupRequest,
     version: RendezvousVersion,
+    charged: bool,
 ) -> Result<Json<CapabilityLookupResponse>, StatusCode> {
     if !validate_hex_id(&body.capability)
         || !validate_hex_id(&body.requester_id)
@@ -5595,7 +5679,7 @@ async fn capability_lookup_impl(
         return Err(StatusCode::FORBIDDEN);
     }
     let client_ip = extract_client_ip(&headers, addr);
-    if !check_rate_limit(&state, client_ip).await {
+    if !charged && !check_rate_limit(&state, client_ip).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let requester_registered = state
@@ -6031,7 +6115,7 @@ async fn punch_poll_impl(
         return Err(StatusCode::BAD_REQUEST);
     };
     let client_ip = extract_client_ip(&headers, addr);
-    if !check_rate_limit(&state, client_ip).await {
+    if !check_ticket_read_rate_limit(&state, client_ip).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let signed = match version {
@@ -7511,9 +7595,9 @@ fn build_router(state: AppState) -> Router {
         .route("/v4/identity/lookup", post(identity_lookup_v4))
         .route("/v4/presence/register", post(capability_register_v4))
         .route("/v4/presence/lookup", post(capability_lookup_v4))
-        .route("/v3/punch/poll", post(punch_poll_v3))
+        .route("/v4/presence/register-batch", post(capability_register_batch_v4))
+        .route("/v4/presence/lookup-batch", post(capability_lookup_batch_v4))
         .route("/v3/punch/ack", post(punch_ack_v3))
-        .route("/v4/punch/poll", post(punch_poll_v4))
         .route("/v4/punch/ack", post(punch_ack_v4))
         .route("/v4/channels/username", post(claim_channel_username_v4))
         .route("/v4/channels/name", post(claim_channel_name_v4))
@@ -7528,7 +7612,12 @@ fn build_router(state: AppState) -> Router {
             post(relay_ticket_accept),
         )
         .route_layer(rate_gate(BodyRateGate::General));
+    // Punch polls are reads of one's own queue as mailbox polls are, and go out
+    // every two seconds for each friend being reached: on the general budget,
+    // reaching five friends at once left nothing to look the next one up with.
     let ticket_read_body_routes = Router::new()
+        .route("/v3/punch/poll", post(punch_poll_v3))
+        .route("/v4/punch/poll", post(punch_poll_v4))
         .route("/v4/relay-mailbox/poll", post(relay_mailbox_poll))
         .route(
             "/v2/relay-tickets/{ticket_id}/status",
@@ -8411,6 +8500,65 @@ mod relay_ticket_tests {
         .expect("a code holder can resolve the sealed intro");
         assert_eq!(response.0.pubkey, hex::encode(bob_pubkey));
         assert_eq!(response.0.port, 4662);
+    }
+
+    /// A batch is each registration or lookup on its own, charged one request
+    /// for every eight, and refused whole when it is too long.
+    #[tokio::test]
+    async fn batched_presence_answers_each_item_and_costs_a_request_for_eight() {
+        let state = test_state();
+        let (bob, _, bob_pubkey) = insert_test_identity(&state, 5).await;
+        let (alice, alice_id, alice_pubkey) = insert_test_identity(&state, 3).await;
+        let epoch = now_unix_secs().div_euclid(15 * 60);
+        let epoch_key = client_intro_epoch_key(&bob_pubkey, &[0x5A; 16], epoch);
+        let capability = derive_sealed_intro_presence_capability(&bob_pubkey, &epoch_key, epoch);
+        let addr: SocketAddr = "8.8.8.8:4000".parse().unwrap();
+        let register = |port| {
+            intro_register_request(&bob, &capability, epoch, port, 8, true, Some(hex::encode(epoch_key)))
+        };
+        let send = |batch| capability_register_batch_v4(State(state.clone()), ConnectInfo(addr), HeaderMap::new(), Json(batch));
+
+        let statuses = send(vec![register(4662), register(0)]).await.unwrap().0;
+        assert_eq!(statuses, vec![200, 400]);
+        let spent = || async { state.rate_limits.read().await.entries[&addr.ip()].count };
+        assert_eq!(spent().await, 1);
+        let _ = send((0..9).map(|_| register(4662)).collect()).await.unwrap();
+        assert_eq!(spent().await, 3);
+        for wrong in [0, MAX_PRESENCE_REGISTER_BATCH + 1] {
+            let refused = send((0..wrong).map(|_| register(4662)).collect()).await;
+            assert!(matches!(refused, Err(StatusCode::BAD_REQUEST)));
+        }
+
+        let lookup = |capability: [u8; 32]| {
+            let (nonce, ts) = ([capability[0]; 16], now_unix_secs());
+            let signed = build_capability_lookup_v4_msg(
+                &capability,
+                epoch,
+                &decode_hex_id(&alice_id).unwrap(),
+                &alice_pubkey,
+                &nonce,
+                ts,
+            );
+            CapabilityLookupRequest {
+                capability: hex::encode(capability),
+                epoch,
+                requester_id: alice_id.clone(),
+                requester_pubkey: hex::encode(alice_pubkey),
+                nonce: hex::encode(nonce),
+                ts,
+                sig: hex::encode(alice.sign(&signed).to_bytes()),
+            }
+        };
+        let find = |batch| capability_lookup_batch_v4(State(state.clone()), ConnectInfo(addr), HeaderMap::new(), Json(batch));
+        let found = find(vec![lookup([0x11; 32]), lookup(capability)]).await.unwrap().0;
+        assert!(found[0].is_none());
+        assert_eq!(found[1].as_ref().unwrap().port, 4662);
+        let mut forged = lookup(capability);
+        forged.epoch += 1;
+        assert!(matches!(find(vec![forged]).await, Err(StatusCode::FORBIDDEN)));
+
+        while check_rate_limit(&state, addr.ip()).await {}
+        assert!(matches!(send(vec![register(4662)]).await, Err(StatusCode::TOO_MANY_REQUESTS)));
     }
 
     /// Holding someone's `ember3:` code yields their secret and so their
@@ -11224,6 +11372,7 @@ mod relay_ticket_tests {
         let fresh: SocketAddr = "1.1.1.1:4000".parse().unwrap();
         assert_ne!(send("/register", fresh).await, limited);
         assert_ne!(send("/v4/relay-mailbox/poll", exhausted).await, limited);
+        assert_ne!(send("/v4/punch/poll", exhausted).await, limited);
         assert_ne!(send("/v4/punch/register", exhausted).await, limited);
         // Peeking never charges the bucket.
         assert_eq!(

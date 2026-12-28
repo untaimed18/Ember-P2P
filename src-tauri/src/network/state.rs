@@ -1370,6 +1370,9 @@ pub(super) struct NetworkState {
     /// Consecutive failed presence heartbeats. Drives
     /// [`presence_failure_retry_secs`]; reset on success.
     pub(super) rendezvous_register_fail_streak: u32,
+    /// A registration failed since the last that did not. Unlike the streak, a
+    /// new address does not reset it.
+    pub(super) rendezvous_was_down: bool,
     /// When the last forced refresh was requested. A registration started
     /// before it may predate what the refresh is for (a reset intro secret, a
     /// new friend), so that attempt's success must not restart the heartbeat
@@ -1398,6 +1401,17 @@ pub(super) struct NetworkState {
     /// Backoff tracker for friend reconnection: ember_hash -> last attempt time.
     /// Prevents tight reconnect loops when sessions fail immediately.
     pub(super) friend_reconnect_last: HashMap<[u8; 16], std::time::Instant>,
+    /// Friends whose connection ended and who have not been back, for a few
+    /// more tries to reach them.
+    pub(super) friend_reconnects: HashMap<[u8; 16], super::friends::FriendReconnect>,
+    /// When friends were last asked for the downloads that are from them.
+    pub(super) friends_asked_at: Option<std::time::Instant>,
+    /// Friends' messages the disk would not take, to be stored once it does.
+    pub(super) unsaved_chat: VecDeque<super::chat::InboundChat>,
+    /// Friends whose messages were lost to a locked history, and the user told.
+    pub(super) locked_chat_told: HashSet<[u8; 16]>,
+    /// When the last relay offer to us came, for how often to ask for more.
+    pub(super) relay_offer_last: Option<std::time::Instant>,
     /// People told on a session of theirs that we refused or removed them,
     /// when and which: a request that crossed the answer is not a new one.
     pub(super) friend_verdicts_answered:

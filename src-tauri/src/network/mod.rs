@@ -230,9 +230,34 @@ pub(crate) fn monotonic_secs() -> i64 {
 fn relay_ticket_next_round_delay(
     round_started_at: tokio::time::Instant,
     completed_at: tokio::time::Instant,
+    interval: std::time::Duration,
 ) -> std::time::Duration {
-    (round_started_at + rendezvous::FRIEND_RELAY_TICKET_RESPONDER_POLL_INTERVAL)
+    (round_started_at + interval)
         .saturating_duration_since(completed_at)
+}
+
+/// Which friend each unfinished download is from, as saved. The files friends
+/// have offered are read with it: which of them are friends-only is known only
+/// from the offer, and a download of one must be too.
+fn saved_download_friends(db: &Database) -> HashMap<String, [u8; 16]> {
+    let hash16 = |hex: &str| <[u8; 16]>::try_from(hex::decode(hex).ok()?).ok();
+    match db.waiting_file_offers(chrono::Utc::now().timestamp()) {
+        Ok(offers) => {
+            for (friend, offer) in &offers {
+                if let (Some(friend), Some(file)) = (hash16(friend), hash16(&offer.file_hash)) {
+                    browse::record_friend_offer(friend, file, offer.friends_only);
+                }
+            }
+        }
+        Err(e) => warn!("Could not read the files friends have offered: {e}"),
+    }
+    match db.transfer_friends() {
+        Ok(rows) => rows.into_iter().filter_map(|(id, friend)| Some((id, hash16(&friend)?))).collect(),
+        Err(e) => {
+            warn!("Could not read which friends downloads are from: {e}");
+            HashMap::new()
+        }
+    }
 }
 
 /// Whose the completion copy carrying `.part` stem `stem` is, given the
@@ -1173,7 +1198,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         active_established_senders: HashMap::new(),
         active_source_overflow: HashMap::new(),
         held_sources: HashMap::new(),
-        transfer_friend_hint: HashMap::new(),
+        transfer_friend_hint: saved_download_friends(&db),
         chat_flush_due: HashMap::new(),
         chat_session_flushed: HashMap::new(),
         friend_xfer_attempts: HashMap::new(),
@@ -1355,6 +1380,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         rendezvous_last_register: None,
         rendezvous_last_attempt: None,
         rendezvous_register_fail_streak: 0,
+        rendezvous_was_down: false,
         rendezvous_force_register_at: None,
         outbound_session_tasks: HashMap::new(),
         friend_search_initial_done: false,
@@ -1364,6 +1390,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         friend_search_followup_at: None,
         friend_search_followup_done: false,
         friend_reconnect_last: HashMap::new(),
+        friend_reconnects: HashMap::new(),
+        relay_offer_last: None,
+        friends_asked_at: None,
+        unsaved_chat: VecDeque::new(),
+        locked_chat_told: HashSet::new(),
         friend_verdicts_answered: HashMap::new(),
         tracker_registry: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         nat_info: ember::nat::NatInfo::unknown(),
@@ -2519,7 +2550,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     let mut ember_maintenance_timer = tokio::time::interval(EMBER_MAINT_INTERVAL);
     ember_maintenance_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut friend_relay_ticket_poll_timer =
-        tokio::time::interval(rendezvous::FRIEND_RELAY_TICKET_RESPONDER_POLL_INTERVAL);
+        tokio::time::interval(rendezvous::FRIEND_RELAY_TICKET_BUSY_POLL_INTERVAL);
     friend_relay_ticket_poll_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut source_count_sync_timer = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -4195,6 +4226,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     &pending_kad_callbacks,
                     &mut pending_lowid_callback_queue,
                     &transfer_status_writes,
+                    &local_index,
+                    &mut known_files,
                 ))
                 .catch_unwind()
                 .await;

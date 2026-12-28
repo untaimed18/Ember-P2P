@@ -19,7 +19,7 @@ import {
   type ChatPopoutHook,
   type ChatTabOp,
 } from '$lib/stores/chatTabs';
-import { activeChatHash } from '$lib/stores/friends';
+import { activeChatHash, chatScrolledUp } from '$lib/stores/friends';
 import { isAcceptedFriendInput } from '$lib/friendCode';
 import { loadAppSettings } from '$lib/stores/settings';
 import { syncThemeFromStorage } from '$lib/stores/theme';
@@ -230,6 +230,7 @@ function parsePresence(raw: unknown): ChatWindowPresence | null {
     activeHash: validHash(p.activeHash),
     visible: p.visible === true,
     focused: p.focused === true,
+    scrolledUp: p.scrolledUp === true,
   };
 }
 
@@ -402,6 +403,7 @@ export async function initChatWindowSide(): Promise<() => void> {
       activeHash: get(activeChatHash),
       visible: document.visibilityState === 'visible' && !minimized,
       focused: document.hasFocus(),
+      scrolledUp: get(chatScrolledUp) !== null && get(chatScrolledUp) === get(activeChatHash),
     };
     void emit(PRESENCE_EVENT, presence).catch(() => {});
   };
@@ -472,6 +474,7 @@ export async function initChatWindowSide(): Promise<() => void> {
     clearTimeout(boundsTimer);
   });
   cleanups.push(activeChatHash.subscribe(() => report()));
+  cleanups.push(chatScrolledUp.subscribe(() => report()));
 
   // One `push` each, as in `initChatPopoutMain`.
   try {

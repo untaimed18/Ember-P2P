@@ -50,17 +50,26 @@ pub(in crate::network) async fn on_friend_relay_ticket_poll_result(
                 *friend_relay_ticket_poll_retry_delay =
                     (*friend_relay_ticket_poll_retry_delay * 2)
                         .min(std::time::Duration::from_secs(5));
+            } else {
+                // Refused, as by a server that restarted and has yet to hear from
+                // us: asking every second would not change that.
+                *friend_relay_ticket_poll_not_before =
+                    tokio::time::Instant::now() + rendezvous::relay_poll_interval(None);
             }
             return;
         }
     };
     *friend_relay_ticket_poll_retry_delay = std::time::Duration::from_secs(1);
+    if !page.tickets.is_empty() {
+        state.relay_offer_last = Some(std::time::Instant::now());
+    }
     if *friend_relay_ticket_polls_in_flight == 0 {
         let now = tokio::time::Instant::now();
+        let interval = rendezvous::relay_poll_interval(state.relay_offer_last.map(|at| at.elapsed()));
         let delay = friend_relay_ticket_poll_round_started_at
             .take()
-            .map(|started_at| relay_ticket_next_round_delay(started_at, now))
-            .unwrap_or(rendezvous::FRIEND_RELAY_TICKET_RESPONDER_POLL_INTERVAL);
+            .map(|started_at| relay_ticket_next_round_delay(started_at, now, interval))
+            .unwrap_or(interval);
         // Reset to the scheduled cadence boundary, not
         // immediately: fast responses must never create a
         // tight poll loop, while a completion just after a

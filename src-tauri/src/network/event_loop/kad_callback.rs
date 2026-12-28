@@ -372,9 +372,12 @@ pub(in crate::network) async fn on_kad_callback_conn(
         // until the attempt-timeout sweep. Releasing it to
         // `Failed` also restores it as a re-dialable (and
         // re-escalatable) source should this stream die.
-        state
-            .friend_xfer_attempts
-            .remove(&(friend_eh, cb_file_hash));
+        // Kept, as having worked: the next is not asked for at once.
+        if let Some(attempt) = state.friend_xfer_attempts.get_mut(&(friend_eh, cb_file_hash)) {
+            attempt.ended = Some(crate::network::friend_transfer::FriendXferEnd::Connected);
+            attempt.sent_at = std::time::Instant::now();
+            attempt.attempts = 0;
+        }
         for tid in matching_tids.clone() {
             release_friend_connect_sources(
                 state,

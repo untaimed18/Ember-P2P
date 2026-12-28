@@ -334,6 +334,8 @@ pub struct FriendRequestInfo {
     /// distinguish requests backed by cryptographic identity from
     /// older unverified paths.
     pub verified: bool,
+    /// So many wait that some new ones are turned away. The same on each.
+    pub list_full: bool,
 }
 
 /// The name [`add_friend`] stores, empty for none. Bidi, zero-width and
@@ -892,6 +894,10 @@ pub struct ChatMessageInfo {
     /// Our reaction and the friend's, as codes from 1 to 20.
     pub my_reaction: Option<u8>,
     pub their_reaction: Option<u8>,
+    /// Queued, with a copy waiting on the server for the friend to collect.
+    pub on_server: bool,
+    /// Its text could not be opened: `message` is only a placeholder.
+    pub unavailable: bool,
 }
 
 impl From<crate::storage::database::FriendChatRow> for ChatMessageInfo {
@@ -910,6 +916,8 @@ impl From<crate::storage::database::FriendChatRow> for ChatMessageInfo {
             edited_at: row.edited_at,
             my_reaction: row.my_reaction,
             their_reaction: row.their_reaction,
+            on_server: row.on_server,
+            unavailable: row.unavailable,
         }
     }
 }
@@ -1017,7 +1025,11 @@ pub async fn send_chat_message(
     message: String,
     // The message this one answers, by its message id (hex).
     reply_to: Option<String>,
+    // The id (hex) to send it under. The same for every try at one message, so
+    // that one which seemed to fail and had not is not sent twice.
+    msg_id: Option<String>,
 ) -> Result<ChatSendResult, String> {
+    let msg_id = msg_id.filter(|id| !id.trim().is_empty()).map(|id| parse_chat_msg_id(&id)).transpose()?;
     if message.is_empty() || message.len() > 4096 {
         return Err(coded(
             "peers_message_size_invalid",
@@ -1092,6 +1104,7 @@ pub async fn send_chat_message(
             ember_hash: hash,
             message: cleaned.clone(),
             reply_to,
+            msg_id,
             tx,
         },
     )
@@ -1132,18 +1145,17 @@ pub async fn send_chat_message(
             let friend_hex = canonical.clone();
             let ttl_secs = state.config.read().await.settings.chat_disappear_secs_for(&hash);
             let queued_id = tokio::task::spawn_blocking(move || {
-                db.insert_chat_message_meta(
+                db.queue_outbound_chat_once(
                     &friend_hex,
-                    "sent",
                     &cleaned,
-                    crate::storage::database::CHAT_QUEUED,
                     ttl_secs,
-                    crate::storage::database::ChatRowMeta { msg_id: None, reply_to },
+                    crate::storage::database::ChatRowMeta { msg_id, reply_to },
                 )
             })
             .await
             .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
-            .map_err(|e| coded_ctx("peers_failed_queue_message", "Failed to queue message", e))?;
+            .map_err(|e| coded_ctx("peers_failed_queue_message", "Failed to queue message", e))?
+            .id;
             tracing::info!("Queued chat message for offline friend {canonical}: {reason}");
             Ok(ChatSendResult {
                 delivery: "queued".to_string(),
@@ -1369,6 +1381,9 @@ pub async fn edit_chat_message(
     .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
     .map_err(|e| coded_ctx("peers_failed_edit_message", "Failed to edit the message", e))??;
     let _ = state.network_tx.try_send(NetworkCommand::FlushChatSignals { ember_hash: hash });
+    // A copy waiting on the server is replaced now rather than at the next
+    // round, before the friend collects what it said.
+    let _ = state.network_tx.try_send(NetworkCommand::ChatMailboxRound);
     let _ = app.emit(
         "ember:chat-edited",
         serde_json::json!({ "user_hash": canonical, "id": id, "message": cleaned, "edited_at": now }),
@@ -1512,11 +1527,11 @@ pub async fn mark_messages_read(
 
 /// Tell every window and browser tab that a friend's file offer was accepted
 /// or dismissed in one of them, or, with no `file_hash`, that all of that
-/// friend's offers went. Offers live only in the pages, each of which collects
-/// them from the same event, so there is nothing to change here.
+/// friend's offers went, and keep it no longer.
 #[ember_macros::command]
 pub async fn dismiss_file_offer(
     app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
     user_hash: String,
     file_hash: Option<String>,
 ) -> Result<(), String> {
@@ -1526,11 +1541,37 @@ pub async fn dismiss_file_offer(
     if let Some(hash) = &file_hash {
         parse_file_hash(hash)?;
     }
+    let (db, friend, file) = (state.db.clone(), user_hash.clone(), file_hash.clone());
+    if let Ok(Err(e)) =
+        tokio::task::spawn_blocking(move || db.forget_file_offers(&friend, file.as_deref())).await
+    {
+        tracing::warn!("Could not forget an answered file offer: {e}");
+    }
     let _ = app.emit(
         "ember:file-offer-dismissed",
         serde_json::json!({ "user_hash": user_hash, "file_hash": file_hash }),
     );
     Ok(())
+}
+
+/// A file a friend offered, waiting for an answer.
+#[derive(serde::Serialize)]
+pub struct WaitingFileOffer {
+    pub user_hash: String,
+    #[serde(flatten)]
+    pub offer: crate::storage::database::StoredFileOffer,
+}
+
+/// The files friends have offered that wait for an answer, oldest first.
+#[ember_macros::command]
+pub async fn get_file_offers(state: crate::host::State<'_, AppState>) -> Result<Vec<WaitingFileOffer>, String> {
+    let db = state.db.clone();
+    let now = chrono::Utc::now().timestamp();
+    let rows = tokio::task::spawn_blocking(move || db.waiting_file_offers(now))
+        .await
+        .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+        .map_err(|e| coded_ctx("peers_failed_load_messages", "Failed to load file offers", e))?;
+    Ok(rows.into_iter().map(|(user_hash, offer)| WaitingFileOffer { user_hash, offer }).collect())
 }
 
 /// Tell a friend we are (or have stopped) composing. Live only; ignored if
@@ -1619,7 +1660,9 @@ pub async fn get_friend_requests(
     state: crate::host::State<'_, AppState>,
 ) -> Result<Vec<FriendRequestInfo>, String> {
     let db = state.db.clone();
-    let rows = tokio::task::spawn_blocking(move || db.get_friend_requests())
+    let (rows, list_full) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((db.get_friend_requests()?, db.relayed_friend_requests_full()?))
+    })
         .await
         .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
         .map_err(|e| {
@@ -1638,6 +1681,7 @@ pub async fn get_friend_requests(
                 sender_nickname,
                 received_at,
                 verified,
+                list_full,
             },
         )
         .collect())
@@ -1826,6 +1870,23 @@ pub async fn reject_friend_request(
             tracing::debug!("Friend-request decline deferred to the retry sweep (channel full): {e}");
         }
     }
+    Ok(())
+}
+
+/// Reject every request waiting. Each sender is told when they next connect, or
+/// as the retry sweep gets to them, a few at a time: dialled all at once, a
+/// list filled by one person would have us calling a hundred addresses.
+#[ember_macros::command]
+pub async fn reject_all_friend_requests(
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.reject_all_friend_requests())
+        .await
+        .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+        .map_err(|e| coded_ctx("peers_failed_reject_friend_request", "Failed to reject friend request", e))?;
     Ok(())
 }
 

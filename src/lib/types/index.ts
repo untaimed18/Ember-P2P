@@ -1220,6 +1220,7 @@ export interface AppSettings {
   notify_friend_online: boolean;
   /** Friend chat messages and incoming file offers. */
   notify_friend_message: boolean;
+  notify_message_text: boolean;
   notify_friend_request: boolean;
   /** Someone viewed our shared files (an ed2k client's "View Files", or a
    *  friend over Ember). Only answered browses notify; refusals go to the

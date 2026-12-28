@@ -522,6 +522,22 @@ pub(in crate::network) async fn on_upload_event(
                 // bidi/control primitives chat text goes through
                 // before it reaches the UI.
                 let safe_name = crate::security::sanitize_chat_text(&offer.file_name);
+                // Kept until it is answered: only the open pages had it, and a
+                // restart lost it for all of them.
+                let kept = crate::storage::database::StoredFileOffer {
+                    file_hash: hex::encode(offer.file_hash),
+                    file_name: safe_name.clone(),
+                    file_size: offer.file_size,
+                    ember_file_hash: offer.ember_file_hash.map(hex::encode),
+                    friends_only: offer.friends_only,
+                    offered_at: chrono::Utc::now().timestamp(),
+                };
+                let (db_offer, hex_offer) = (db.clone(), hex::encode(offer_eh));
+                if let Ok(Err(e)) =
+                    tokio::task::spawn_blocking(move || db_offer.keep_file_offer(&hex_offer, &kept)).await
+                {
+                    warn!("Could not keep a friend's file offer: {e}");
+                }
                 crate::network::browse::record_friend_offer(
                     offer_eh,
                     offer.file_hash,
@@ -717,6 +733,7 @@ pub(in crate::network) async fn on_upload_event(
             let still_friend = friend_hashes.read().await.contains(ember_hash);
             if still_friend {
                 let was_new = !state.online_friends.contains_key(ember_hash);
+                state.friend_reconnects.remove(ember_hash);
                 state
                     .online_friends
                     .insert(*ember_hash, chrono::Utc::now().timestamp());
@@ -777,6 +794,7 @@ pub(in crate::network) async fn on_upload_event(
                 start_chat_mailbox_round(
                     state, db, app_handle, settings, ed25519_secret_key, ed25519_pubkey, true,
                 );
+                crate::network::friend_transfer::ask_friends_soon(state);
             }
             if still_friend && !ip.is_unspecified() && *port > 0 {
                 let hash_hex = hex::encode(ember_hash);
@@ -860,6 +878,7 @@ pub(in crate::network) async fn on_upload_event(
                 // Clear any reconnect backoff so a later disconnect can
                 // re-dial promptly instead of waiting out the cooldown.
                 state.friend_reconnect_last.remove(ember_hash);
+                state.friend_reconnects.remove(ember_hash);
                 // A relayed session reports no address: it is online, but
                 // nothing about where to reach it is known.
                 if let Some(ip) = ip {
@@ -939,6 +958,7 @@ pub(in crate::network) async fn on_upload_event(
                 start_chat_mailbox_round(
                     state, db, app_handle, settings, ed25519_secret_key, ed25519_pubkey, true,
                 );
+                crate::network::friend_transfer::ask_friends_soon(state);
             }
         UploadEventKind::EmberChatMailboxAware { ember_hash, collects }
             if friend_hashes.read().await.contains(ember_hash) =>
@@ -949,6 +969,12 @@ pub(in crate::network) async fn on_upload_event(
     }
 
     if let UploadEventKind::EmberFriendRequest { ember_hash: req_hash, pubkey, ref nickname, ref peer_ip, peer_port, verified, ref reply_tx } = event.kind {
+        // Each costs several reads of the database here. One comes with every
+        // session, so nobody has reason to send many.
+        if !crate::network::friends::friend_request_paced(req_hash, verified) {
+            debug!("Ignoring repeated friend requests from {}", hex::encode(req_hash));
+            return;
+        }
         // Someone we refused or removed, who has not heard: told now, on the
         // connection they made, which is the only way to reach one we cannot
         // dial. What they sent is what we already answered.
@@ -1122,10 +1148,16 @@ pub(in crate::network) async fn on_upload_event(
                 "Dropping inbound chat from {} — history is locked",
                 hex::encode(chat_eh)
             );
+            // Their Ember has it as delivered, so ours says it was not kept.
+            if state.locked_chat_told.insert(chat_eh) {
+                let _ = app_handle.emit(
+                    "ember:chat-unsaved",
+                    serde_json::json!({ "user_hash": hex::encode(chat_eh), "reason": "locked" }),
+                );
+            }
             return;
         }
         if settings.chat_allowed_with(&chat_eh) {
-            let hash_hex = hex::encode(chat_eh);
             // L20: ingress sanitisation. Inbound chat
             // arrives via two upload-listener routes
             // (`upload.rs` direct, plus the
@@ -1155,70 +1187,16 @@ pub(in crate::network) async fn on_upload_event(
             // Our own timer for this chat, which the sender's — when it
             // follows — can only shorten.
             let own_ttl = settings.chat_disappear_secs_for(&chat_eh);
-            let stored = match msg_id {
-                _ if is_dup => None,
-                // The direct copy of a message the friend may also have left
-                // in the chat mailbox: shown once, whichever copy arrives
-                // first, with the id noted in the same transaction as the row.
-                Some(id) => {
-                    let db_once = db.clone();
-                    let hex_once = hash_hex.clone();
-                    let message = cleaned.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        db_once.insert_received_chat_once(&hex_once, &message, own_ttl, &id, now, peer_ttl, reply_to)
-                    })
-                    .await
-                    {
-                        Ok(Ok(Some((row, expiry)))) => {
-                            if let Some(item) = expiry {
-                                emit_chat_expiry(app_handle, &hash_hex, &[item]);
-                            }
-                            Some(Ok(row))
-                        }
-                        Ok(Ok(None)) => None,
-                        Ok(Err(e)) => Some(Err(format!("Failed to persist chat history: {e}"))),
-                        Err(e) => Some(Err(format!("Chat history persistence task failed: {e}"))),
-                    }
-                }
-                None => Some(
-                    persist_chat_history_message(
-                        db.clone(),
-                        hash_hex.clone(),
-                        "received",
-                        cleaned.clone(),
-                        own_ttl,
-                    )
-                    .await,
-                ),
-            };
-            if let Some(stored) = stored {
-                match stored {
-                    Ok(id) => {
-                        state
-                            .recent_ember_chat
-                            .insert(chat_eh, (cleaned.clone(), now));
-                        let target = crate::network::ember::crypto::ChatExpireTarget::Message(
-                            crate::network::ember::crypto::chat_body_hash(&cleaned),
-                        );
-                        if let Some(ttl) = take_held_chat_expire(state, chat_eh, target) {
-                            apply_peer_chat_expire(state, db, app_handle, chat_eh, target, ttl).await;
-                        }
-                        let _ = app_handle.emit("ember:chat-message", serde_json::json!({
-                            "user_hash": hash_hex,
-                            "id": id,
-                            "message": cleaned,
-                            "direction": "received",
-                            "timestamp": now,
-                            "msg_id": msg_id.map(hex::encode),
-                            "reply_to": reply_to.map(hex::encode),
-                        }));
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Received chat message was not emitted because history persistence failed: {error}"
-                        );
-                    }
-                }
+            if !is_dup {
+                let chat = crate::network::chat::InboundChat {
+                    friend: chat_eh,
+                    text: cleaned,
+                    msg_id,
+                    reply_to,
+                    own_ttl,
+                    peer_ttl,
+                };
+                crate::network::chat::take_inbound_chat(state, db, app_handle, chat).await;
             }
         }
     }
@@ -1271,13 +1249,32 @@ pub(in crate::network) async fn on_upload_event(
         let exclude = receipt_excludes(state, &read_eh);
         // A receipt that names the line by id cannot mean another line with
         // the same text; one by text alone resolves as it always has.
-        match tokio::task::spawn_blocking(move || match read_msg_id {
-            Some(msg_id) => db_seen.mark_sent_seen_by_msg_id(&hash_for_db, &msg_id),
-            None => db_seen.mark_sent_seen_by_hash(&hash_for_db, &body_hex, &exclude),
+        match tokio::task::spawn_blocking(move || {
+            let read = match read_msg_id {
+                Some(msg_id) => db_seen.mark_sent_seen_by_msg_id(&hash_for_db, &msg_id)?,
+                None => db_seen.mark_sent_seen_by_hash(&hash_for_db, &body_hex, &exclude)?.map(|id| (id, false)),
+            };
+            let expires_at = match read {
+                Some((id, true)) => db_seen.chat_expiries(&hash_for_db, &[id])?.first().map(|(_, at)| *at),
+                _ => None,
+            };
+            Ok::<_, anyhow::Error>(read.map(|(id, proven)| (id, proven, expires_at)))
         })
         .await
         {
-            Ok(Ok(Some(until_id))) => {
+            Ok(Ok(Some((until_id, proven, expires_at)))) => {
+                // Given up on, or thought to be waiting, and read all the same.
+                if proven {
+                    let _ = app_handle.emit(
+                        "ember:chat-delivery",
+                        serde_json::json!({
+                            "user_hash": hash_hex,
+                            "id": until_id,
+                            "delivery": "delivered",
+                            "expires_at": expires_at,
+                        }),
+                    );
+                }
                 let _ = app_handle.emit(
                     "ember:chat-read",
                     serde_json::json!({
@@ -1299,7 +1296,9 @@ pub(in crate::network) async fn on_upload_event(
             && friend_hashes.read().await.contains(&expire_eh)
             && !db.chat_locked()
         {
-            apply_peer_chat_expire(state, db, app_handle, expire_eh, target, ttl_secs).await;
+            if !crate::network::chat::time_unsaved_chat(state, expire_eh, &target, ttl_secs) {
+                apply_peer_chat_expire(state, db, app_handle, expire_eh, target, ttl_secs).await;
+            }
         }
     }
 
@@ -1308,7 +1307,7 @@ pub(in crate::network) async fn on_upload_event(
             && friend_hashes.read().await.contains(&edit_eh)
             && !db.chat_locked()
         {
-            apply_friend_chat_edit(db, app_handle, edit_eh, target, text).await;
+            apply_friend_chat_edit(state, db, app_handle, edit_eh, target, text).await;
         }
     }
 
@@ -1910,6 +1909,7 @@ pub(in crate::network) async fn on_upload_event(
             state.online_friends.remove(&dc_eh);
             state.friend_statuses.remove(&dc_eh);
             state.outbound_session_tasks.remove(&dc_eh);
+            crate::network::friend_transfer::drop_pending_friend_callbacks(pending_kad_callbacks, dc_eh).await;
             let _ = app_handle.emit("ember:friend-offline", serde_json::json!({
                 "user_hash": hash_hex,
             }));
@@ -1924,6 +1924,9 @@ pub(in crate::network) async fn on_upload_event(
             && !state.ember_sessions.read().await.get(&dc_eh).is_some_and(|h| h.is_fresh())
         {
             let now_inst = std::time::Instant::now();
+            state
+                .friend_reconnects
+                .insert(dc_eh, crate::network::friends::FriendReconnect::lost(now_inst));
             let can_reconnect = match state.friend_reconnect_last.get(&dc_eh) {
                 Some(last) => now_inst.saturating_duration_since(*last).as_secs() >= 60,
                 None => true,

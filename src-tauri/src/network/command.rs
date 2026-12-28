@@ -1473,10 +1473,9 @@ async fn handle_command_inner(
             state
                 .callback_row_pending_since
                 .retain(|(tid, _, _), _| tid != &transfer_id);
-            // Pause keeps the row, so the status clock entry stays live; only
-            // the friend hint is dropped, because a paused transfer's next
-            // resume re-derives it from the browse binding if it still applies.
-            state.transfer_friend_hint.remove(&transfer_id);
+            // Pause keeps the row, so the status clock entry stays live, and so
+            // does which friend it is from: nothing else says so as it resumes,
+            // and a friend who can only connect to us is found by it alone.
             state.active_source_senders.remove(&transfer_id);
             // Pause = worker is gone; keep both sender maps in lockstep
             // so a callback that arrives mid-pause doesn't try to
@@ -1548,43 +1547,10 @@ async fn handle_command_inner(
             // Restricting needs no membership check — it only narrows what
             // we ourselves publish. A copy we already share publicly keeps
             // the user's own scope.
-            let from_restricting_friend = match parse_ed2k_hash16(file_hash.trim()) {
-                Some(hash)
-                    if friend_ember_hash.is_some_and(|eh| {
-                        super::browse::friend_marked_friends_only(eh, &hash)
-                    }) =>
-                {
-                    let idx = local_index.read().await;
-                    !hash16_has_public_copy(&hash, &idx, known_files)
-                }
-                _ => false,
-            };
-            if from_restricting_friend {
-                let newly_marked = {
-                    let mut guard = transfer_manager.write().await;
-                    let mgr = &mut *guard;
-                    mgr.active
-                        .get_mut(&transfer_id)
-                        .or_else(|| mgr.queue.iter_mut().find(|t| t.id == transfer_id))
-                        .map(|t| !std::mem::replace(&mut t.friends_only, true))
-                };
-                if newly_marked == Some(true) {
-                    info!("Download {transfer_id} comes from a friend who restricts it; keeping it friends-only");
-                    let db_ref = db.clone();
-                    let tid = transfer_id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = db_ref.mark_transfer_friends_only(&tid) {
-                            warn!("Failed to persist friends-only flag for {tid}: {e}");
-                        }
-                    });
-                    // Drop anything a tick queued in the gap between the
-                    // row being enqueued and this command arriving.
-                    if let Some(hash) = parse_ed2k_hash16(file_hash.trim()) {
-                        state.publish_manager.remove_file(&md4_bytes_to_kad_id(&hash));
-                    }
-                    state.ember_payload_dirty = true;
-                }
-            }
+            let from_restricting_friend = super::friend_transfer::keep_as_restricted_as_friend(
+                state, db, transfer_manager, local_index, known_files, &transfer_id, &file_hash, friend_ember_hash,
+            )
+            .await;
             let transfer_friends_only = from_restricting_friend
                 || transfer_manager
                     .read()
@@ -1665,7 +1631,7 @@ async fn handle_command_inner(
                     // Same membership-checked hash also drives the
                     // `OP_EMBER_XFER_REQ` fallback when dialing this friend
                     // fails, so record it against the transfer.
-                    state.transfer_friend_hint.insert(transfer_id.clone(), eh);
+                    super::friend_transfer::note_download_friend(state, db, &transfer_id, eh);
                     credit_manager.read().await.find_user_hash_by_ember(&eh)
                 }
                 _ => None,
@@ -6210,13 +6176,51 @@ async fn handle_command_inner(
             });
         }
 
+        NetworkCommand::FriendHasDownload { transfer_id, file_hash, friend, addr } => {
+            if !friend_hashes.read().await.contains(&friend) {
+                return;
+            }
+            let Some(hash) = parse_ed2k_hash16(&file_hash) else {
+                return;
+            };
+            // Before any of it can come from them. One started from a link, before
+            // they offered it, was public, and went on being offered to everyone.
+            super::friend_transfer::keep_as_restricted_as_friend(
+                state, db, transfer_manager, local_index, known_files, &transfer_id, &file_hash, Some(friend),
+            )
+            .await;
+            super::friend_transfer::note_download_friend(state, db, &transfer_id, friend);
+            if let Some((ip, port)) = addr.filter(|(ip, port)| is_source_admissible(state, *ip, *port, None)) {
+                // For a worker that has yet to start, which reads them there.
+                if let Some(user_hash) = credit_manager.read().await.find_user_hash_by_ember(&friend) {
+                    source_manager.write().await.register_source_full_opts(
+                        hash, ip, port, 0, user_hash, 0, Some(crate::types::SourceOrigin::Ember),
+                    );
+                } else {
+                    source_manager.write().await.register_source(
+                        hash, ip, port, Some(crate::types::SourceOrigin::Ember),
+                    );
+                }
+                let source = ed2k::multi_source::DownloadSource {
+                    peer_ip: ip.to_string(),
+                    peer_port: port,
+                    available_parts: Vec::new(),
+                    peer_user_hash: credit_manager.read().await.find_user_hash_by_ember(&friend),
+                    peer_connect_options: None,
+                };
+                inject_source_into_active_transfers(state, hash, std::slice::from_ref(&transfer_id), &source, 0);
+            }
+        }
+
         // UpdateIpFilterFromUrl removed — download now happens directly in the command handler with DNS-pinned client
         NetworkCommand::SendChatMessage {
             ember_hash: friend_eh,
             message,
             reply_to,
+            msg_id,
             tx,
         } => {
+            let meta = crate::storage::database::ChatRowMeta { msg_id, reply_to };
             if !settings.chat_allowed_with(&friend_eh) {
                 let _ = tx.send(Err(if settings.friend_chat_disabled {
                     "Chat is disabled in Friends settings".into()
@@ -6278,11 +6282,21 @@ async fn handle_command_inner(
                                 hash_hex.clone(),
                                 message.clone(),
                                 ttl_secs,
-                                reply_to,
+                                meta,
                             )
                             .await
                             {
-                                Ok(id) => id,
+                                // Tried before, and it had worked.
+                                Ok(row) if row.delivered => {
+                                    let _ = tx.send(Ok(()));
+                                    return;
+                                }
+                                Ok(row) if !row.fresh => {
+                                    schedule_chat_flush(state, friend_eh, std::time::Duration::ZERO);
+                                    let _ = tx.send(Err(format!("ChatAlreadyQueued:{}", row.id)));
+                                    return;
+                                }
+                                Ok(row) => row.id,
                                 Err(error) => {
                                     warn!(
                                         "Refusing to hand off chat without a durable outbox row: {error}"
@@ -6408,11 +6422,15 @@ async fn handle_command_inner(
                         queued_hash,
                         message.clone(),
                         settings.chat_disappear_secs_for(&friend_eh),
-                        reply_to,
+                        meta,
                     )
                     .await
                     {
-                        Ok(id) => id,
+                        Ok(row) if row.delivered => {
+                            let _ = tx.send(Ok(()));
+                            return;
+                        }
+                        Ok(row) => row.id,
                         Err(error) => {
                             warn!(
                                     "Refusing to auto-connect chat without a durable outbox row: {error}"

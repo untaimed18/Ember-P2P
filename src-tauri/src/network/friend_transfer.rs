@@ -15,6 +15,11 @@ pub(super) const FRIEND_XFER_ATTEMPT_TIMEOUT_SECS: u64 = 60;
 /// Mirrors the broker's `ATTEMPT_COOLDOWN` so a friend who is offline or
 /// declining doesn't get hammered once per source-retry round.
 pub(super) const FRIEND_XFER_COOLDOWN_SECS: u64 = 120;
+/// The same after the friend said more than once that they do not share it. Not
+/// after the first time: an Ember just started says so of all it has yet to read.
+const FRIEND_XFER_NOT_SHARED_WAIT_SECS: u64 = 30 * 60;
+/// And after they could not reach us the way we asked: another way is tried.
+const FRIEND_XFER_OTHER_METHOD_WAIT_SECS: u64 = 15;
 /// Requests for one `(friend, file)` before we stop asking and let the source
 /// fall back to the ordinary dead-source path.
 pub(super) const FRIEND_XFER_MAX_ATTEMPTS: u32 = 3;
@@ -75,6 +80,39 @@ pub(super) struct FriendXferAttempt {
     /// Set by the first accept for this nonce. A friend may repeat its ack,
     /// and each repeat must not publish another punch registration.
     pub(super) accepted: bool,
+    /// How it ended, once it has. Kept after that for the wait before the next:
+    /// forgotten, a friend was asked for the same file every half minute.
+    pub(super) ended: Option<FriendXferEnd>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FriendXferEnd {
+    /// Their connection arrived.
+    Connected,
+    /// They answered with this `XFER_STATUS_*`.
+    Declined(u8),
+    TimedOut,
+}
+
+impl FriendXferAttempt {
+    /// Whether the friend may still answer it, or be on their way.
+    pub(super) fn in_flight(&self, now: std::time::Instant) -> bool {
+        self.ended.is_none()
+            && now.saturating_duration_since(self.sent_at).as_secs() < FRIEND_XFER_ATTEMPT_TIMEOUT_SECS
+    }
+
+    /// How long after it the same is not asked again.
+    pub(super) fn wait_secs(&self) -> u64 {
+        match self.ended {
+            Some(FriendXferEnd::Declined(ed2k::messages::XFER_STATUS_DECLINED_NOT_SHARED)) if self.attempts > 1 => {
+                FRIEND_XFER_NOT_SHARED_WAIT_SECS
+            }
+            Some(FriendXferEnd::Declined(ed2k::messages::XFER_STATUS_DECLINED_METHOD)) => {
+                FRIEND_XFER_OTHER_METHOD_WAIT_SECS
+            }
+            _ => FRIEND_XFER_COOLDOWN_SECS,
+        }
+    }
 }
 
 /// Why [`friend_xfer_send_decision`] allowed or refused an
@@ -214,8 +252,7 @@ pub(super) fn friend_xfer_send_decision(
 
     let previous_attempts = match attempts.get(&(friend, file_hash)) {
         Some(existing) => {
-            if now.saturating_duration_since(existing.sent_at).as_secs() < FRIEND_XFER_COOLDOWN_SECS
-            {
+            if now.saturating_duration_since(existing.sent_at).as_secs() < existing.wait_secs() {
                 return FriendXferSendDecision::Cooldown;
             }
             if existing.attempts >= FRIEND_XFER_MAX_ATTEMPTS {
@@ -234,8 +271,7 @@ pub(super) fn friend_xfer_send_decision(
     let another_outstanding = attempts.iter().any(|(k, attempt)| {
         k.0 == friend
             && k.1 != file_hash
-            && now.saturating_duration_since(attempt.sent_at).as_secs()
-                < FRIEND_XFER_ATTEMPT_TIMEOUT_SECS
+            && attempt.in_flight(now)
     });
     if another_outstanding {
         return FriendXferSendDecision::AnotherOutstanding;
@@ -253,7 +289,11 @@ pub(super) fn find_friend_xfer_attempt(
 ) -> Option<([u8; 16], [u8; 16])> {
     attempts
         .iter()
-        .find(|((eh, _), attempt)| *eh == friend && attempt.nonce == nonce)
+        .find(|((eh, _), attempt)| {
+            *eh == friend
+                && attempt.nonce == nonce
+                && attempt.ended.is_none()
+        })
         .map(|(key, _)| *key)
 }
 
@@ -308,7 +348,10 @@ pub(super) async fn request_friend_transfer(
     let connect_back_failed = state
         .friend_xfer_attempts
         .get(&key)
-        .is_some_and(|attempt| matches!(attempt.transport, FriendXferTransport::ConnectBack { .. }));
+        .is_some_and(|attempt| {
+            matches!(attempt.transport, FriendXferTransport::ConnectBack { .. })
+                && attempt.ended != Some(FriendXferEnd::Connected)
+        });
     if !firewalled && connect_back_failed {
         if let Ok(punch) = choose(true) {
             transport = Ok(punch);
@@ -369,6 +412,7 @@ pub(super) async fn request_friend_transfer(
             attempts: previous_attempts + 1,
             transport,
             accepted: false,
+            ended: None,
         },
     );
     info!(
@@ -407,10 +451,9 @@ fn friend_xfer_request_in_flight(
 ) -> bool {
     match refused {
         FriendXferSendDecision::AnotherOutstanding => true,
-        FriendXferSendDecision::Cooldown => attempts.get(&key).is_some_and(|attempt| {
-            now.saturating_duration_since(attempt.sent_at).as_secs()
-                < FRIEND_XFER_ATTEMPT_TIMEOUT_SECS
-        }),
+        FriendXferSendDecision::Cooldown => {
+            attempts.get(&key).is_some_and(|attempt| attempt.in_flight(now))
+        }
         _ => false,
     }
 }
@@ -629,6 +672,15 @@ pub(super) async fn friend_transfer_request_status(
         is_shared,
         can_punch,
     );
+    // Not known yet, rather than not shared: they are to ask again.
+    let status = if is_friend
+        && status == ed2k::messages::XFER_STATUS_DECLINED_NOT_SHARED
+        && crate::commands::sharing::startup_library_loading()
+    {
+        ed2k::messages::XFER_STATUS_DECLINED_RATE_LIMITED
+    } else {
+        status
+    };
     if status == ed2k::messages::XFER_STATUS_ACCEPTED {
         state.friend_xfer_inbound_last.insert(friend, now);
         state.friend_xfer_stats.inbound_accepted =
@@ -673,9 +725,9 @@ pub(super) async fn abandon_friend_transfer_attempt(
     release_sources_waiting_on_friend(state, transfer_manager, app_handle, friend).await;
 }
 
-/// Pure half of [`abandon_friend_transfer_attempt`]: remove the attempt
-/// `nonce` answers and return it with its transfer, or `None` to leave things
-/// as they are.
+/// Pure half of [`abandon_friend_transfer_attempt`]: end the attempt `nonce`
+/// answers and return it with its transfer, or `None` to leave things as they
+/// are. Its record stays, for the wait before the next and the count of them.
 fn take_abandoned_friend_xfer_attempt(
     attempts: &mut HashMap<([u8; 16], [u8; 16]), FriendXferAttempt>,
     friend: [u8; 16],
@@ -684,16 +736,11 @@ fn take_abandoned_friend_xfer_attempt(
 ) -> Option<(([u8; 16], [u8; 16]), String)> {
     let key = find_friend_xfer_attempt(attempts, friend, nonce)?;
     // A registration that failed only after the attempt timed out finds the
-    // record the timeout sweep deliberately kept: it carries the retry count
-    // and cooldown, and the sweep has already released the sources. Removing
-    // it would reset both, and a second release could free a source parked
-    // since for another friend.
-    if now.saturating_duration_since(attempts[&key].sent_at).as_secs()
-        >= FRIEND_XFER_ATTEMPT_TIMEOUT_SECS
-    {
-        return None;
-    }
-    attempts.remove(&key).map(|attempt| (key, attempt.transfer_id))
+    // record as the sweep leaves or is about to: its sources are released there,
+    // and a second release could free one parked since for another friend.
+    let attempt = attempts.get_mut(&key).filter(|attempt| attempt.in_flight(now))?;
+    attempt.ended = Some(FriendXferEnd::TimedOut);
+    Some((key, attempt.transfer_id.clone()))
 }
 
 /// Mark the attempt under `key` accepted. `true` only for the first accept,
@@ -834,7 +881,9 @@ pub(super) async fn handle_friend_transfer_ack(
         hex::encode(key.1)
     );
 
-    state.friend_xfer_attempts.remove(&key);
+    if let Some(attempt) = state.friend_xfer_attempts.get_mut(&key) {
+        attempt.ended = Some(FriendXferEnd::Declined(status));
+    }
     drop_pending_friend_callback(pending, friend, key.1).await;
     release_friend_connect_sources(state, transfer_manager, app_handle, &transfer_id).await;
     release_sources_waiting_on_friend(state, transfer_manager, app_handle, friend).await;
@@ -894,6 +943,9 @@ pub(crate) fn friend_transfer_only_possible(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn maybe_escalate_to_friend_transfer(
     state: &mut NetworkState,
+    db: &Arc<Database>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &mut KnownFileList,
     transfer_manager: &Arc<RwLock<TransferManager>>,
     credit_manager: &Arc<RwLock<CreditManager>>,
     friend_hashes: &Arc<RwLock<HashSet<[u8; 16]>>>,
@@ -959,6 +1011,11 @@ pub(super) async fn maybe_escalate_to_friend_transfer(
         return false;
     };
 
+    keep_as_restricted_as_friend(
+        state, db, transfer_manager, local_index, known_files, transfer_id, &hex::encode(file_hash), Some(friend),
+    )
+    .await;
+
     // A dead end is parked too, not just a live request. Both cases keep the
     // row visible and both stop the caller's dead-source bookkeeping; they
     // differ only in what the row says and whether anything is outstanding.
@@ -996,6 +1053,9 @@ pub(super) async fn maybe_escalate_to_friend_transfer(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn route_friend_transfer_only_source(
     state: &mut NetworkState,
+    db: &Arc<Database>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &mut KnownFileList,
     transfer_manager: &Arc<RwLock<TransferManager>>,
     friend_hashes: &Arc<RwLock<HashSet<[u8; 16]>>>,
     pending: &upload_server::PendingKadCallbacks,
@@ -1011,6 +1071,11 @@ pub(super) async fn route_friend_transfer_only_source(
     let Some(file_hash) = transfer_file_hash(transfer_manager, transfer_id).await else {
         return;
     };
+    // Started before they were known to keep it to friends, it is public still.
+    keep_as_restricted_as_friend(
+        state, db, transfer_manager, local_index, known_files, transfer_id, &hex::encode(file_hash), Some(friend),
+    )
+    .await;
     let outcome = request_friend_transfer(state, pending, transfer_id, friend, file_hash).await;
     let unreachable = friend_transfer_only_parking(
         &mut state.friend_xfer_waiting,
@@ -1065,10 +1130,159 @@ pub(super) fn friend_has_live_request(
     friend: [u8; 16],
     now: std::time::Instant,
 ) -> bool {
-    attempts.iter().any(|((f, _), attempt)| {
-        *f == friend
-            && now.saturating_duration_since(attempt.sent_at).as_secs()
-                < FRIEND_XFER_ATTEMPT_TIMEOUT_SECS
+    attempts.iter().any(|((f, _), attempt)| *f == friend && attempt.in_flight(now))
+}
+
+/// The download `transfer_id` is from `friend`'s files, kept across restarts.
+pub(super) fn note_download_friend(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    transfer_id: &str,
+    friend: [u8; 16],
+) {
+    // Asked at the next tick, once the download is set up.
+    state.friends_asked_at = None;
+    if state.transfer_friend_hint.insert(transfer_id.to_string(), friend) == Some(friend) {
+        return;
+    }
+    let (db, id, hex) = (db.clone(), transfer_id.to_string(), hex::encode(friend));
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = db.set_transfer_friend(&id, &hex) {
+            warn!("Could not save which friend download {id} is from: {e}");
+        }
+    });
+}
+
+/// Keep download `transfer_id` to friends when `friend`, whom it comes from,
+/// keeps the file to theirs: whether it is. Not one we share with everyone
+/// already. Restricting only narrows what we publish, so whether they are a
+/// friend is not asked.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn keep_as_restricted_as_friend(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &mut KnownFileList,
+    transfer_id: &str,
+    file_hash: &str,
+    friend: Option<[u8; 16]>,
+) -> bool {
+    let Some(hash) = parse_ed2k_hash16(file_hash.trim()) else {
+        return false;
+    };
+    if !friend.is_some_and(|friend| super::browse::friend_marked_friends_only(friend, &hash))
+        || hash16_has_public_copy(&hash, &*local_index.read().await, known_files)
+    {
+        return false;
+    }
+    let newly_marked = {
+        let mut guard = transfer_manager.write().await;
+        let mgr = &mut *guard;
+        mgr.active
+            .get_mut(transfer_id)
+            .or_else(|| mgr.queue.iter_mut().find(|t| t.id == transfer_id))
+            .map(|t| !std::mem::replace(&mut t.friends_only, true))
+    };
+    if newly_marked == Some(true) {
+        info!("Download {transfer_id} comes from a friend who restricts it; keeping it friends-only");
+        let db_ref = db.clone();
+        let tid = transfer_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = db_ref.mark_transfer_friends_only(&tid) {
+                warn!("Failed to persist friends-only flag for {tid}: {e}");
+            }
+        });
+        // With what is being published of it now.
+        withdraw_from_open_network(state, known_files, &HashSet::from([hash]));
+    }
+    if let Some(control) = transfer_manager.read().await.get_control(transfer_id) {
+        control.mark_friends_only();
+    }
+    true
+}
+
+/// How often friends connected now are asked for the downloads that are from
+/// them.
+pub(super) const FRIENDS_ASKED_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A friend has just connected: ask at once, but for a moment in which a dial of
+/// theirs that crossed ours may still arrive, and be taken for their answer.
+pub(super) fn ask_friends_soon(state: &mut NetworkState) {
+    const MOMENT: std::time::Duration = std::time::Duration::from_secs(5);
+    state.friends_asked_at = std::time::Instant::now().checked_sub(FRIENDS_ASKED_EVERY - MOMENT);
+}
+
+/// Ask the friends downloads are from to reach us, of those connected now and
+/// not at work on them. A friend's download was
+/// asked for only once a dial to them had failed, so one with no address for
+/// them, as when only a relay reaches them, waited on them for ever. One
+/// request to a friend is out at a time, and none more often than
+/// [`FRIEND_XFER_COOLDOWN_SECS`] for the same file, so this may run often.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ask_friends_for_downloads(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    credit_manager: &Arc<RwLock<CreditManager>>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &mut KnownFileList,
+    pending: &upload_server::PendingKadCallbacks,
+) {
+    let connected: HashSet<[u8; 16]> = state
+        .ember_sessions
+        .read()
+        .await
+        .iter()
+        .filter(|(_, session)| session.is_fresh() && session.is_secure_v2())
+        .map(|(friend, _)| *friend)
+        .collect();
+    if connected.is_empty() {
+        return;
+    }
+    let mut wanted: Vec<(String, [u8; 16], [u8; 16])> = {
+        let mgr = transfer_manager.read().await;
+        let credits = credit_manager.read().await;
+        state
+            .transfer_friend_hint
+            .iter()
+            .filter(|(_, friend)| connected.contains(*friend))
+            .filter(|(id, friend)| {
+                let known_as = credits.find_user_hash_by_ember(friend);
+                !known_as.is_some_and(|user_hash| {
+                    state.per_file_sources.get(*id).is_some_and(|pfs| source_at_work(pfs, user_hash))
+                })
+            })
+            .filter_map(|(id, friend)| {
+                let transfer = mgr.get_transfer(id).filter(|transfer| {
+                    transfer.direction == TransferDirection::Download
+                        && matches!(transfer.status, TransferStatus::Active | TransferStatus::Searching)
+                })?;
+                Some((id.clone(), *friend, parse_ed2k_hash16(&transfer.file_hash)?))
+            })
+            .collect()
+    };
+    // Those never asked for first, so that one file does not keep the rest of a
+    // friend's waiting behind it.
+    wanted.sort_by_key(|(id, friend, hash)| {
+        (state.friend_xfer_attempts.get(&(*friend, *hash)).map(|attempt| attempt.sent_at), id.clone())
+    });
+    for (id, friend, hash) in wanted {
+        keep_as_restricted_as_friend(
+            state, db, transfer_manager, local_index, known_files, &id, &hex::encode(hash), Some(friend),
+        )
+        .await;
+        let _ = request_friend_transfer(state, pending, &id, friend, hash).await;
+    }
+}
+
+/// Whether the peer known by `user_hash` sends us this download, or has us in
+/// their queue for it.
+fn source_at_work(pfs: &ed2k::sources::PerFileSourceList, user_hash: [u8; 16]) -> bool {
+    pfs.sources.iter().any(|source| {
+        source.source_user_hash == Some(user_hash)
+            && (source.holds_queue_place()
+                || matches!(source.state, ed2k::sources::DownloadSourceState::Downloading))
     })
 }
 
@@ -1211,6 +1425,13 @@ pub(super) fn reconcile_friend_pending_callbacks(
     });
 }
 
+/// Forget that `friend` was to dial us, their session having ended: the next
+/// connection from them is most likely for a new one. Taken for the download's
+/// instead, what they wrote to us on it was lost.
+pub(super) async fn drop_pending_friend_callbacks(pending: &upload_server::PendingKadCallbacks, friend: [u8; 16]) {
+    pending.lock().await.remove(&upload_server::PendingKadCallbackKey::FriendEmber(friend));
+}
+
 /// Forget the expectation that `friend` will dial us for `file_hash`.
 pub(super) async fn drop_pending_friend_callback(
     pending: &upload_server::PendingKadCallbacks,
@@ -1351,7 +1572,31 @@ mod friend_transfer_tests {
             attempts,
             transport: FriendXferTransport::ConnectBack { tcp_port: 4662 },
             accepted: false,
+            ended: None,
         }
+    }
+
+    /// A decline holds back the same file, for as long as its reason lasts, and
+    /// not the friend's others.
+    #[test]
+    fn a_declined_request_waits_and_lets_the_friends_other_files_be_asked_for() {
+        use ed2k::messages::{XFER_STATUS_DECLINED_METHOD, XFER_STATUS_DECLINED_NOT_SHARED};
+        let now = Instant::now();
+        let mut attempts = HashMap::new();
+        let mut ended = |status, times, ago| {
+            let mut asked = attempt("t1", [1; 16], now - secs(ago), times);
+            asked.ended = Some(FriendXferEnd::Declined(status));
+            attempts.insert((FRIEND_A, FILE_1), asked);
+            [FILE_1, FILE_2].map(|file| friend_xfer_send_decision(true, &attempts, FRIEND_A, file, now))
+        };
+        let again = |previous_attempts| FriendXferSendDecision::Send { previous_attempts };
+        let first = again(0);
+        assert_eq!(ended(XFER_STATUS_DECLINED_NOT_SHARED, 1, 5), [FriendXferSendDecision::Cooldown, first]);
+        assert_eq!(ended(XFER_STATUS_DECLINED_NOT_SHARED, 1, 120), [again(1), first], "still starting, it may be");
+        assert_eq!(ended(XFER_STATUS_DECLINED_NOT_SHARED, 2, 600), [FriendXferSendDecision::Cooldown, first]);
+        assert_eq!(ended(XFER_STATUS_DECLINED_NOT_SHARED, 2, 1800), [again(2), first]);
+        assert_eq!(ended(XFER_STATUS_DECLINED_METHOD, 1, 15), [again(1), first]);
+        assert!(find_friend_xfer_attempt(&attempts, FRIEND_A, [1; 16]).is_none(), "answered once");
     }
 
     fn secs(n: u64) -> Duration {
@@ -2997,7 +3242,8 @@ mod friend_transfer_tests {
             take_abandoned_friend_xfer_attempt(&mut p.attempts, FRIEND_A, NONCE, Instant::now())
                 .expect("an attempt inside its timeout is abandoned");
         assert_eq!((key, tid.as_str()), ((FRIEND_A, FILE_1), "t1"));
-        assert!(p.attempts.is_empty());
+        let kept = &p.attempts[&(FRIEND_A, FILE_1)];
+        assert!(!kept.in_flight(Instant::now()) && kept.wait_secs() == FRIEND_XFER_COOLDOWN_SECS);
         p.end(Some(&tid), FRIEND_A);
 
         assert!(is_failed(&p.sources["t1"], S1));
