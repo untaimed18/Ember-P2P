@@ -85,6 +85,9 @@
     pendingRestoreStatus,
     previewBackup,
     restoreChatKeyFromBackup,
+    listOldDataCopies,
+    deleteOldDataCopy,
+    type OldDataCopy,
     type BackupPreview,
     type PendingRestoreStatus,
     type RestoreSummary,
@@ -178,7 +181,7 @@
     systemTooOldMessage,
   } from '$lib/stores/updater';
   import { silentUpdate, silentUpdateResume } from '$lib/stores/silentUpdate';
-  import { toastError } from '$lib/stores/toast';
+  import { toastError, toastSuccess } from '$lib/stores/toast';
   import { mutedNotices, noticeLabel } from '$lib/mutedNotices';
   import { getEmberDiagnostics } from '$lib/api/ember';
   import { networkStats } from '$lib/stores/network';
@@ -632,7 +635,43 @@
     if (!sectionOnScreen('backup') || pendingRestoreChecked) return;
     pendingRestoreChecked = true;
     void refreshPendingRestore();
+    void refreshOldCopies();
   });
+
+  /** What Ember kept from before a restore, or of a damaged database. */
+  let oldCopies: OldDataCopy[] = $state([]);
+  let oldCopyToDelete: OldDataCopy | null = $state(null);
+  let confirmDeleteOldCopy = $state(false);
+  let deletingOldCopy = $state(false);
+
+  async function refreshOldCopies() {
+    try {
+      oldCopies = await listOldDataCopies();
+    } catch (e) {
+      console.error('Could not list old copies of the data:', e);
+    }
+  }
+
+  function oldCopyLabel(copy: OldDataCopy): string {
+    const when = copy.created_at > 0 ? formatDateTime(copy.created_at) : copy.name;
+    if (copy.kind === 'leftover') return m.settings_old_copies_leftover({ when });
+    return copy.kind === 'restore' ? m.settings_old_copies_restore({ when }) : m.settings_old_copies_damaged({ when });
+  }
+
+  async function handleDeleteOldCopy() {
+    const copy = oldCopyToDelete;
+    if (!copy || deletingOldCopy) return;
+    deletingOldCopy = true;
+    try {
+      await deleteOldDataCopy(copy.name);
+      toastSuccess(m.settings_old_copies_deleted());
+    } catch (e) {
+      toastError(translateError(e, m.settings_old_copies_failed()));
+    } finally {
+      deletingOldCopy = false;
+      await refreshOldCopies();
+    }
+  }
 
   async function handleDiscardPendingRestore() {
     if (backupBusy) return;
@@ -6185,6 +6224,26 @@
             </span>
           {/if}
 
+          {#if oldCopies.length > 0}
+            <div class="settings-group">
+              <h4 class="subsection-title">{m.settings_old_copies_title()}</h4>
+              <div class="field">
+                <span class="hint">{m.settings_old_copies_hint()}</span>
+                {#each oldCopies as copy (copy.name)}
+                  <div class="action-row">
+                    <span title={copy.name}>{oldCopyLabel(copy)} ({formatSize(copy.size)})</span>
+                    <button
+                      class="action-btn danger"
+                      onclick={() => { oldCopyToDelete = copy; confirmDeleteOldCopy = true; }}
+                      disabled={deletingOldCopy}
+                      aria-label={m.settings_old_copies_delete_aria({ copy: oldCopyLabel(copy) })}
+                    >{m.common_delete()}</button>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
           <!-- Joined Backup because both move a whole profile in. The scan of
                eMule's folder waits for the section to open (`importOpened`). -->
           <!-- Across both columns: the import lays its own sections out in two
@@ -6523,6 +6582,15 @@
   confirmLabel={m.settings_restart_now()}
   cancelLabel={m.settings_restart_later()}
   onconfirm={performRestart}
+/>
+
+<ConfirmDialog
+  bind:open={confirmDeleteOldCopy}
+  title={m.settings_old_copies_delete_title()}
+  message={`${oldCopyToDelete ? oldCopyLabel(oldCopyToDelete) : ''}. ${m.settings_old_copies_delete_message()}`}
+  confirmLabel={m.common_delete()}
+  danger={true}
+  onconfirm={() => void handleDeleteOldCopy()}
 />
 
 <ConfirmDialog

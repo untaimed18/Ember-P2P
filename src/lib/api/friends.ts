@@ -96,7 +96,8 @@ export interface ChatExpiry {
 
 export interface ChatSendResult {
   delivery: ChatDelivery;
-  /** Durable row id for queued sends; null when the message was delivered live. */
+  /** Durable row id for queued sends, and for one an earlier try had delivered;
+   *  null when the message was delivered live, which an event tells of. */
   id: number | null;
   /** The queued message's id, which a reply, an edit or a reaction names. */
   msg_id?: string | null;

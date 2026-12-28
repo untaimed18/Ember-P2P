@@ -314,6 +314,11 @@ const MAIN_WINDOW_ONLY = [
     callers: [["restoreChatKeyFromBackup", ["src/lib/api/backup.ts"]]],
   },
   {
+    command: "delete_old_data_copy",
+    rust: "commands/backup.rs",
+    callers: [["deleteOldDataCopy", ["src/lib/api/backup.ts"]]],
+  },
+  {
     command: "start_chat_over",
     rust: "commands/backup.rs",
     callers: [["startChatOver", ["src/lib/api/backup.ts"]]],

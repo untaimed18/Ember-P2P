@@ -1153,6 +1153,13 @@ pub(super) async fn retry(
     if !retryable(&row.direction, &row.status) {
         return Err(not_found());
     }
+    // It would wait for someone who takes nothing from us any more.
+    if db.friends_removed_us().is_ok_and(|removed| removed.contains(&row.friend_hash)) {
+        return Err(coded(
+            "peers_friend_removed_you",
+            "They removed you as a friend, so nothing more can be sent to them",
+        ));
+    }
     let now = chrono::Utc::now().timestamp();
     if row.direction == "sent" {
         if let OfferPath::Later(why) = offer_path(state, settings, &friend).await? {

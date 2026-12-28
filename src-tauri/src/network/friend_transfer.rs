@@ -1251,6 +1251,9 @@ pub(super) async fn ask_friends_for_downloads(
                 let known_as = credits.find_user_hash_by_ember(friend);
                 !known_as.is_some_and(|user_hash| {
                     state.per_file_sources.get(*id).is_some_and(|pfs| source_at_work(pfs, user_hash))
+                        // Over a connection they opened, whose port is on no row
+                        // of the list: asked again, they would open another.
+                        || ed2k::multi_source::has_live_session(id, Some(user_hash), Ipv4Addr::UNSPECIFIED)
                 })
             })
             .filter_map(|(id, friend)| {

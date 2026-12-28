@@ -26,9 +26,11 @@
     friendName: string;
     /** Already formatted, so the transcript's clock and this one agree. */
     time: string;
+    /** They removed us, so nothing can be sent or asked for again. */
+    removedYou?: boolean;
   }
 
-  let { attachment, friendName, time }: Props = $props();
+  let { attachment, friendName, time, removedYou = false }: Props = $props();
 
   /** One action at a time. Every button here is a round trip that changes the
    *  row, and the next event redraws it — two clicks in flight would race. */
@@ -287,7 +289,7 @@
         onclick={cancel}
       >{m.chat_attach_cancel()}</button>
     </div>
-  {:else if attachment.retryable}
+  {:else if attachment.retryable && !removedYou}
     <div class="attach-actions">
       <button
         type="button"

@@ -703,6 +703,11 @@ pub(super) fn set_external_ip(state: &mut NetworkState, ip: Option<Ipv4Addr>) {
         if ip.is_some() {
             state.rendezvous_register_fail_streak = 0;
             state.rendezvous_last_attempt = None;
+            // Registered under the old address, or about to be by a request on its
+            // way: friends would go on looking there for up to two minutes. As if
+            // asked to do it again.
+            state.rendezvous_last_register = None;
+            state.rendezvous_force_register_at = Some(tokio::time::Instant::now());
         }
     }
     state.external_ip = ip;

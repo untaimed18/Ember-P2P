@@ -12,6 +12,8 @@ ember_macros::command_table! {
     commands::backup::import_backup,
     commands::backup::restore_chat_key_from_backup,
     commands::backup::start_chat_over,
+    commands::backup::list_old_data_copies,
+    commands::backup::delete_old_data_copy,
     commands::backup::pending_restore_status,
     commands::backup::discard_pending_restore,
     commands::backup::take_pending_restored_prefs,

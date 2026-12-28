@@ -6288,7 +6288,7 @@ async fn handle_command_inner(
                             {
                                 // Tried before, and it had worked.
                                 Ok(row) if row.delivered => {
-                                    let _ = tx.send(Ok(()));
+                                    let _ = tx.send(Err(format!("ChatAlreadyDelivered:{}", row.id)));
                                     return;
                                 }
                                 Ok(row) if !row.fresh => {

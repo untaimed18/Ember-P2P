@@ -1115,6 +1115,18 @@ pub async fn send_chat_message(
             id: None,
             msg_id: None,
         }),
+        // An earlier try of it went out after all, maybe with nothing on screen to
+        // show for it: named, so that there is.
+        Err(reason) if reason.starts_with("ChatAlreadyDelivered:") => {
+            let id = reason
+                .strip_prefix("ChatAlreadyDelivered:")
+                .and_then(|raw| raw.parse::<i64>().ok());
+            Ok(ChatSendResult {
+                delivery: "delivered".to_string(),
+                id,
+                msg_id: queued_msg_id(&state, &canonical, id).await,
+            })
+        }
         // The network task persisted the message before attempting its live
         // writer handoff. Avoid inserting a second identical outbox row.
         Err(reason) if reason.starts_with("ChatAlreadyQueued:") => {
@@ -1373,8 +1385,8 @@ pub async fn edit_chat_message(
                 "A message can be edited only for 15 minutes after it is sent",
             )));
         }
-        db.edit_chat_message(&friend, id, &text, now)?;
-        db.owe_chat_signal(&friend, crate::network::ed2k::messages::EMBER_EXT_CHAT_EDIT, id)?;
+        let owed = Some(crate::network::ed2k::messages::EMBER_EXT_CHAT_EDIT);
+        db.edit_chat_message_owing(&friend, id, &text, now, owed)?;
         Ok::<_, anyhow::Error>(Ok(()))
     })
     .await
@@ -1424,8 +1436,8 @@ pub async fn set_chat_reaction(
         if row.direction != "received" || row.msg_id.is_none() {
             return Ok(Err(coded("peers_chat_reaction_own", "You can react only to their messages")));
         }
-        db.set_chat_reaction(id, true, reaction, now)?;
-        db.owe_chat_signal(&friend, crate::network::ed2k::messages::EMBER_EXT_CHAT_REACT, id)?;
+        let owed = crate::network::ed2k::messages::EMBER_EXT_CHAT_REACT;
+        db.set_our_chat_reaction(&friend, id, reaction, now, owed)?;
         Ok::<_, anyhow::Error>(Ok(db.chat_reactions(&[id])?.get(&id).copied().unwrap_or_default()))
     })
     .await

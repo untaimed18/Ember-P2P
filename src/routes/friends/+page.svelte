@@ -244,29 +244,39 @@
 
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /** Whose name is being edited stays where it was: moved to the other list as
+   *  they came or went, the field lost the focus, which saves what it holds. */
+  let editingListedOnline = $state(false);
+  let editedFrom = $state('');
+  function listedOnline(hash: string): boolean {
+    return hash === editingHash ? editingListedOnline : isFriendOnline(hash);
+  }
+  function listedName(f: FriendInfo): string {
+    return ((f.user_hash === editingHash ? editedFrom : f.nickname) || f.user_hash).toLowerCase();
+  }
+
   let filtered = $derived.by(() => {
     let list = friends;
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       list = list.filter(
         (f) =>
+          f.user_hash === editingHash ||
           f.user_hash.toLowerCase().includes(q) ||
           f.nickname.toLowerCase().includes(q) ||
           (f.self_name ?? '').toLowerCase().includes(q),
       );
     }
     return list.slice().sort((a, b) => {
-      const aOn = isFriendOnline(a.user_hash) ? 0 : 1;
-      const bOn = isFriendOnline(b.user_hash) ? 0 : 1;
+      const aOn = listedOnline(a.user_hash) ? 0 : 1;
+      const bOn = listedOnline(b.user_hash) ? 0 : 1;
       if (aOn !== bOn) return aOn - bOn;
-      const aName = (a.nickname || a.user_hash).toLowerCase();
-      const bName = (b.nickname || b.user_hash).toLowerCase();
-      return aName.localeCompare(bName);
+      return listedName(a).localeCompare(listedName(b));
     });
   });
 
-  let onlineFiltered = $derived(filtered.filter(f => isFriendOnline(f.user_hash)));
-  let offlineFiltered = $derived(filtered.filter(f => !isFriendOnline(f.user_hash)));
+  let onlineFiltered = $derived(filtered.filter(f => listedOnline(f.user_hash)));
+  let offlineFiltered = $derived(filtered.filter(f => !listedOnline(f.user_hash)));
   // Count only friends that are online — `onlineFriends` (the raw store set)
   // can momentarily hold a hash that isn't in the current friend list, which
   // would inflate the header count.
@@ -899,9 +909,8 @@
     }
   }
 
-  /** The name the open editor started from. */
-  let editedFrom = '';
   function startEdit(f: FriendInfo) {
+    editingListedOnline = isFriendOnline(f.user_hash);
     editingHash = f.user_hash;
     editNickname = f.nickname;
     editedFrom = f.nickname;
@@ -1840,7 +1849,7 @@
                 onclick={(e) => { closeCardMenu(e.currentTarget); openBrowse(f); }}
                 disabled={!f.mutual || !isOnline}
                 title={!f.mutual
-                  ? m.friends_action_waiting_accept()
+                  ? f.removed_you ? m.friends_status_removed_you() : m.friends_action_waiting_accept()
                   : isOnline
                     ? m.friends_action_browse_files()
                     : m.friends_action_browse_offline()}

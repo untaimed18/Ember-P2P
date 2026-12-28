@@ -233,6 +233,9 @@ pub(super) async fn apply_settings_update(
         .iter()
         .map(|friend| collects_chat_mail_from(settings, friend))
         .collect();
+    let chat_was_off: Vec<[u8; 16]> =
+        session_friends.iter().copied().filter(|friend| !settings.chat_allowed_with(friend)).collect();
+    let old_chat_choices = (settings.friend_chat_disabled, settings.friend_overrides.clone());
     if apply_network_settings(state, settings, new_settings, app_handle) {
         load_ipfilter_on_enable(state).await;
     }
@@ -242,6 +245,24 @@ pub(super) async fn apply_settings_update(
         if collects_chat_mail_from(settings, &friend) != before {
             on_friend_session_for_mailbox(state, settings, friend).await;
         }
+    }
+    // What was queued while chat was off goes now, not with the next message or
+    // session: over the session, or to the mailbox of those who are away.
+    for friend in chat_was_off.into_iter().filter(|friend| settings.chat_allowed_with(friend)) {
+        schedule_chat_flush(state, friend, std::time::Duration::ZERO);
+        flush_chat_signals(db, &state.ember_sessions, &identity.ed25519_secret_key, friend).await;
+        chat_attach::send_queued(state, db, app_handle, settings, friend).await;
+    }
+    if (settings.friend_chat_disabled, &settings.friend_overrides) != (old_chat_choices.0, &old_chat_choices.1) {
+        start_chat_mailbox_round(
+            state,
+            db,
+            app_handle,
+            settings,
+            identity.ed25519_secret_key,
+            identity.ed25519_public_key,
+            true,
+        );
     }
     publish_presence_under_new_username(
         udp_socket,

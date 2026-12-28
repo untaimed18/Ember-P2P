@@ -122,6 +122,7 @@
     formatCalendarDate,
     formatClockTime,
     formatDateTime,
+    formatNumber,
     insertMention,
     isAppFocused,
     isAppVisible,
@@ -3324,10 +3325,12 @@
     // A queued send is not echoed back as an `ember:chat-message`, since
     // nothing reached the peer. Append it here so the user sees what they
     // typed, marked as waiting, instead of an apparently-vanished message.
-    if (result.delivery === 'queued' && h === friendHash) {
+    // So with one an earlier try, reported as failed, had delivered.
+    if ((result.delivery === 'queued' || result.id !== null) && h === friendHash) {
       const durableId = result.id ?? --msgIdCounter;
       const earlyExpiresAt = result.id !== null ? earlyDeliveredIds.get(result.id) ?? null : null;
-      const alreadyDelivered = result.id !== null && earlyDeliveredIds.delete(result.id);
+      const alreadyDelivered =
+        (result.id !== null && earlyDeliveredIds.delete(result.id)) || result.delivery === 'delivered';
       const existing = messages.findIndex((message) => message.id === durableId);
       if (existing === -1) {
         addFresh(durableId);
@@ -4435,6 +4438,7 @@
       attachment={a}
       friendName={friendName || friendHash.slice(0, 8)}
       time={formatTime(a.created_at)}
+      removedYou={friendRemovedYou}
     />
   </div>
 {/snippet}
@@ -4754,6 +4758,9 @@
         <!-- Not at the in-memory cap: there the start of what is loaded is
              not the start of what this device has. -->
         <p class="conv-history-start">{historyStartNote}</p>
+      {:else if !isChannel && messages.length >= MAX_LOADED_MESSAGES}
+        <!-- As many as are kept, too: the oldest goes as a new one comes. -->
+        <p class="conv-history-start">{m.chat_history_kept_note({ count: formatNumber(MAX_LOADED_MESSAGES) })}</p>
       {/if}
       {#each visibleRows as row, i (row.msg.id)}
         <!-- A file card between two lines breaks their run, whoever sent them. -->
@@ -5176,7 +5183,7 @@
                   ? m.chat_delivery_failed_reason_stale({ name: shownFriendName })
                   : m.chat_delivery_failed_reason()}
               </span>
-              {#if !row.msg.unavailable}
+              {#if !row.msg.unavailable && !friendRemovedYou}
                 <button
                   class="bubble-resend"
                   type="button"

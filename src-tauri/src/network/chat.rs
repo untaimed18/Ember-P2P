@@ -717,6 +717,8 @@ const INBOUND_CHAT_PER_SEC: f64 = 1.0;
 /// as a session that is not the one in use ends after forty seconds of silence.
 const INBOUND_CHAT_PER_DAY: f64 = 2_000.0;
 const INBOUND_CHAT_PAST_DAY_PER_SEC: f64 = 1.0 / 30.0;
+/// The longest one connection waits, for the same reason.
+const INBOUND_CHAT_MAX_WAIT_SECS: f64 = 35.0;
 
 /// What a friend may still send, at once and today.
 struct FriendChatPace {
@@ -762,11 +764,10 @@ impl ChatAllowance {
         if self.left >= 0.0 {
             return std::time::Duration::ZERO;
         }
-        // Spent by waiting for it, so the debt does not pile up.
-        let wait = std::time::Duration::from_secs_f64(1.0 / self.per_sec);
-        self.left = 0.0;
-        self.at = now + wait;
-        wait
+        // Owed by the friend and not the connection, so that several do not each
+        // get the whole of it; and no more than can be waited for.
+        self.left = self.left.max(-(INBOUND_CHAT_MAX_WAIT_SECS * self.per_sec).max(1.0));
+        std::time::Duration::from_secs_f64((-self.left / self.per_sec).min(INBOUND_CHAT_MAX_WAIT_SECS))
     }
 }
 
@@ -803,6 +804,12 @@ mod inbound_chat_tests {
         }
         now += std::time::Duration::from_secs(600);
         assert!((0..300).all(|_| allowance.spend(now).is_zero()), "quiet for a while, all of it is back");
+
+        // Two connections share it: what each reads next waits for both.
+        let mut shared = FriendChatPace::new(start);
+        assert!((0..300).all(|_| shared.spend(start).is_zero()));
+        assert_eq!([shared.spend(start), shared.spend(start)].map(|wait| wait.as_secs()), [1, 2]);
+        assert!((0..100).map(|_| shared.spend(start)).all(|wait| wait.as_secs() <= 35));
 
         // Kept up all day, it slows to what a day allows.
         let mut read = 0;

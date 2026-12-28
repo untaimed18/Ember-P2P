@@ -272,7 +272,9 @@
             class:danger={presence === 'busy'}
             class:muted={presence !== 'online' && presence !== 'away' && presence !== 'busy'}
           >{friendPresenceLabel(presence)}</span>
-          {#if !friend.mutual}
+          {#if friend.removed_you}
+            <span class="dlg-chip warning">{m.friends_status_removed_you()}</span>
+          {:else if !friend.mutual}
             <span class="dlg-chip warning">{m.friends_status_waiting_accept()}</span>
           {/if}
           <code class="fs-id" title={friend.user_hash}>{shortId}</code>

@@ -99,7 +99,6 @@ export async function previewBackup(passphrase: string): Promise<BackupPreview> 
   return invoke('preview_backup', { passphrase });
 }
 
-/** Stage the picked backup; contents are swapped in during the next launch. */
 /** Take only the chat key from the picked backup, for a locked history. Used
  *  from the next start. */
 export async function restoreChatKeyFromBackup(passphrase: string): Promise<void> {
@@ -112,6 +111,26 @@ export async function startChatOver(): Promise<void> {
   return invoke('start_chat_over');
 }
 
+/** Something Ember kept of the data it replaced. */
+export interface OldDataCopy {
+  name: string;
+  /** What a restore took the place of, a database that was damaged, or files of
+   *  a finished restore that could not be removed then. */
+  kind: 'restore' | 'damaged' | 'leftover';
+  /** In Unix seconds, 0 when its name does not tell. */
+  created_at: number;
+  size: number;
+}
+
+export async function listOldDataCopies(): Promise<OldDataCopy[]> {
+  return invoke('list_old_data_copies');
+}
+
+export async function deleteOldDataCopy(name: string): Promise<void> {
+  return invoke('delete_old_data_copy', { name });
+}
+
+/** Stage the picked backup; contents are swapped in during the next launch. */
 export async function importBackup(passphrase: string): Promise<RestoreSummary> {
   return invoke('import_backup', { passphrase });
 }

@@ -154,6 +154,9 @@ const APPLIED_SENTINEL: &str = "APPLIED";
 /// the interrupted apply back and drops the restore instead of retrying it.
 const DISCARD_REQUESTED: &str = "DISCARD";
 const BACKUP_DIR_PREFIX: &str = "pre-restore-";
+/// What [`STAGING_DIR`] is renamed to, with the time after it, when a restore is
+/// in place and its staging cannot be retired as usual.
+const APPLIED_STAGING_PREFIX: &str = "restore-pending-applied-";
 const BACKUP_EXTENSION: &str = "emberbackup";
 
 /// Per-entry and whole-archive ceilings on what a restore will unpack. The
@@ -2004,6 +2007,117 @@ pub async fn preview_backup(
     .map_err(|e| coded_ctx("backup_task_failed", "Restore task failed", e))?
 }
 
+/// Something Ember kept of the data it replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OldDataCopy {
+    /// Its name in the data folder, and what [`delete_old_data_copy`] takes.
+    pub name: String,
+    /// `"restore"`: what a restore took the place of. `"damaged"`: a database
+    /// that could not be opened any more. `"leftover"`: the files of a restore
+    /// already in place, which could not be removed then.
+    pub kind: String,
+    /// In Unix seconds.
+    pub created_at: i64,
+    pub size: u64,
+}
+
+/// The old copies in `data_dir`, newest first. Chats deleted since are still in
+/// them, and nothing ever took them away. Not the one a restore that has yet to
+/// finish would roll back from.
+fn old_data_copies(data_dir: &Path) -> std::io::Result<Vec<OldDataCopy>> {
+    fn size_of(path: &Path) -> u64 {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
+                .map(|entries| entries.flatten().map(|entry| size_of(&entry.path())).sum())
+                .unwrap_or(0),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        }
+    }
+    let staging = staging_dir(data_dir);
+    let unfinished = path_exists(&staging.join(APPLY_JOURNAL))?;
+    let in_use = read_apply_journal(&staging).map(|journal| journal.backup_dir);
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir(data_dir)? {
+        let entry = entry?;
+        let (Ok(name), Ok(file_type)) = (entry.file_name().into_string(), entry.file_type()) else {
+            continue;
+        };
+        let restore = name.strip_prefix(BACKUP_DIR_PREFIX).filter(|_| file_type.is_dir());
+        let leftover = name.strip_prefix(APPLIED_STAGING_PREFIX).filter(|_| file_type.is_dir());
+        let damaged = name
+            .strip_prefix("ember.db.")
+            .and_then(|rest| rest.strip_suffix(".corrupt"))
+            .filter(|_| file_type.is_file());
+        let (kind, made, size) = if let Some(rest) = restore {
+            // Unless it is known which one an unfinished restore needs, none.
+            if unfinished && in_use.as_ref().is_none_or(|held| *held == name) {
+                continue;
+            }
+            ("restore", rest.split('-').next().and_then(|at| at.parse().ok()), size_of(&entry.path()))
+        } else if let Some(rest) = leftover {
+            ("leftover", rest.parse().ok(), size_of(&entry.path()))
+        } else if let Some(rest) = damaged {
+            let made = rest
+                .split('.')
+                .next()
+                .and_then(|at| chrono::NaiveDateTime::parse_from_str(at, "%Y%m%d%H%M%S").ok())
+                .map(|at| at.and_utc().timestamp());
+            let sidecars = ["-wal", "-shm"].map(|sidecar| size_of(&data_dir.join(format!("{name}{sidecar}"))));
+            ("damaged", made, size_of(&entry.path()) + sidecars.iter().sum::<u64>())
+        } else {
+            continue;
+        };
+        copies.push(OldDataCopy { created_at: made.unwrap_or(0), kind: kind.to_string(), name, size });
+    }
+    copies.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.name.cmp(&b.name)));
+    Ok(copies)
+}
+
+/// Delete one of [`old_data_copies`]; no other name is taken.
+fn delete_old_copy(data_dir: &Path, name: &str) -> std::io::Result<()> {
+    let Some(copy) = old_data_copies(data_dir)?.into_iter().find(|copy| copy.name == name) else {
+        return Ok(());
+    };
+    let path = data_dir.join(&copy.name);
+    if copy.kind != "damaged" {
+        return std::fs::remove_dir_all(path);
+    }
+    // The database last: while it is there it is listed, to be tried again.
+    for sidecar in ["-wal", "-shm"] {
+        match std::fs::remove_file(data_dir.join(format!("{name}{sidecar}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+#[ember_macros::command]
+pub async fn list_old_data_copies(app: crate::host::AppHandle) -> Result<Vec<OldDataCopy>, String> {
+    let data_dir = paths::resolve_data_dir_with_app(&app);
+    tokio::task::spawn_blocking(move || old_data_copies(&data_dir))
+        .await
+        .map_err(|e| coded_ctx("backup_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("backup_old_copies_failed", "Failed to list old copies of the data", e))
+}
+
+#[ember_macros::command]
+pub async fn delete_old_data_copy(
+    app: crate::host::AppHandle,
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let _restore_import_guard = state.restore_import_lock.lock().await;
+    let data_dir = paths::resolve_data_dir_with_app(&app);
+    tokio::task::spawn_blocking(move || delete_old_copy(&data_dir, &name))
+        .await
+        .map_err(|e| coded_ctx("backup_task_failed", "Task failed", e))?
+        .map_err(|e| coded_ctx("backup_old_copies_failed", "Failed to delete an old copy of the data", e))
+}
+
 /// Take only the chat key from the picked backup, for a history that is locked:
 /// a full restore would set every newer friend and message aside to get it.
 /// Checked against the history first, and used from the next start.
@@ -3201,10 +3315,8 @@ fn roll_back_swap(data_dir: &Path, backup_dir: &Path, entry: &mut Swapped) -> bo
 /// checked; only then is the rest of the folder cleaned up.
 fn retire_applied_staging(staging: &Path) {
     if !mark_restore_applied(staging) {
-        let aside = staging.with_file_name(format!(
-            "{STAGING_DIR}-applied-{}",
-            chrono::Utc::now().timestamp()
-        ));
+        let aside =
+            staging.with_file_name(format!("{APPLIED_STAGING_PREFIX}{}", chrono::Utc::now().timestamp()));
         match std::fs::rename(staging, &aside) {
             Ok(()) => {
                 if let Err(e) = std::fs::remove_dir_all(&aside) {
@@ -5716,6 +5828,52 @@ mod tests {
         );
         assert!(journal.entries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only what Ember kept of replaced data is listed or deleted, and not what
+    /// a restore that has yet to finish would go back to.
+    #[test]
+    fn old_copies_are_listed_and_deleted_by_name() {
+        let dir = std::env::temp_dir().join(format!("ember-old-copies-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("pre-restore-1700000000")).unwrap();
+        std::fs::create_dir_all(dir.join("pre-restore-1800000000")).unwrap();
+        std::fs::write(dir.join("pre-restore-1700000000/ember.db"), b"12345").unwrap();
+        for name in ["ember.db", "ember.db-wal", "ember.db.20250102030405.corrupt", "ember.db.20250102030405.corrupt-wal"] {
+            std::fs::write(dir.join(name), b"123").unwrap();
+        }
+        let staging = staging_dir(&dir);
+        std::fs::create_dir_all(&staging).unwrap();
+        let journal = ApplyJournal {
+            backup_dir: "pre-restore-1800000000".into(),
+            attempt: 1,
+            in_progress: false,
+            applied: false,
+            entries: Vec::new(),
+        };
+        write_apply_journal(&staging, &journal).unwrap();
+        let names = || old_data_copies(&dir).unwrap().into_iter().map(|copy| copy.name).collect::<Vec<_>>();
+
+        let copies = old_data_copies(&dir).unwrap();
+        assert_eq!(names(), ["ember.db.20250102030405.corrupt", "pre-restore-1700000000"]);
+        assert_eq!(copies.iter().map(|copy| copy.size).collect::<Vec<_>>(), [6, 5]);
+        assert_eq!((copies[0].created_at, copies[1].created_at), (1_735_787_045, 1_700_000_000));
+
+        for name in ["ember.db", "pre-restore-1800000000", "../x", ""] {
+            delete_old_copy(&dir, name).unwrap();
+        }
+        assert!(dir.join("ember.db").exists() && dir.join("pre-restore-1800000000").exists());
+        for copy in copies {
+            delete_old_copy(&dir, &copy.name).unwrap();
+        }
+        assert!(names().is_empty() && !dir.join("ember.db.20250102030405.corrupt-wal").exists());
+        std::fs::write(staging.join(APPLY_JOURNAL), b"?").unwrap();
+        assert!(names().is_empty(), "nor any while it is not known which");
+        let leftover = "restore-pending-applied-1700000001";
+        std::fs::create_dir_all(dir.join(leftover)).unwrap();
+        assert_eq!(names(), [leftover]);
+        delete_old_copy(&dir, leftover).unwrap();
+        assert!(names().is_empty() && staging.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

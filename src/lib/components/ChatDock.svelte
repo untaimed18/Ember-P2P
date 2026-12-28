@@ -241,7 +241,13 @@
     if (dmMemberOf(tab.hash) !== null) {
       return m.channels_dm_tab_label({ name: tab.name.trim() || `${tab.hash.slice(3, 11)}\u2026` });
     }
-    return friendLabel(tab.hash, tab.name, $friendNames);
+    return friendLabel(tab.hash, currentName(tab), $friendNames);
+  }
+
+  /** A tab keeps the name it was opened with, across restarts too; the friend
+   *  may have renamed themselves since. */
+  function currentName(tab: { hash: string; name: string }): string {
+    return $friendNames.get(tab.hash.toLowerCase()) ?? tab.name;
   }
 
   let openRows = $derived<SwitcherRow[]>(
@@ -1077,7 +1083,7 @@
         {/key}
       {:else if activeTab}
         <!-- Still read by a send in flight once the last tab has closed. -->
-        <ChatConversation friendHash={activeTab?.hash ?? ''} friendName={activeTab?.name ?? ''} />
+        <ChatConversation friendHash={activeTab?.hash ?? ''} friendName={activeTab ? currentName(activeTab) : ''} />
       {:else}
         <div class="empty-state dock-empty-state">
           <div class="icon" aria-hidden="true">

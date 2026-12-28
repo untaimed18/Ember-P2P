@@ -597,11 +597,11 @@ impl MailboxRound {
         let hex = friend.hex.clone();
         let message = cleaned.clone();
         let stored = tokio::task::spawn_blocking(move || {
-            db.insert_received_chat_once(&hex, &message, own_ttl, &msg_id, now, peer_ttl, reply_to)
+            db.insert_collected_chat(&hex, &message, own_ttl, &msg_id, now, peer_ttl, reply_to)
         })
         .await;
         match stored {
-            Ok(Ok(Some((id, expiry)))) => {
+            Ok(Ok(Ok(Some((id, expiry))))) => {
                 let _ = self.app_handle.emit(
                     "ember:chat-message",
                     serde_json::json!({
@@ -621,7 +621,10 @@ impl MailboxRound {
                 true
             }
             // Already shown: still cleared and receipted.
-            Ok(Ok(None)) => true,
+            Ok(Ok(Ok(None))) => true,
+            // Removed or blocked while this was on its way: neither kept nor
+            // receipted. It lapses on the server with the rest of theirs.
+            Ok(Ok(Err(crate::storage::database::NotAFriend))) => false,
             Ok(Err(e)) => {
                 warn!("Chat mailbox: could not store a collected message: {e}");
                 false
