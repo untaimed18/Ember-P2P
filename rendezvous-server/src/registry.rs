@@ -82,7 +82,7 @@ pub const CLAIM_AFTER_DAYS_MAX: u32 = 365;
 /// They bound new entries only: a file already holding more loads whole, and
 /// refreshing, renaming to a retired name and deleting a named room never ask.
 /// Halved from 100,000 because every table full at once, plus the serialised
-/// copy each write makes, did not fit the machine's 256 MB.
+/// copy each write makes, did not fit a 256 MB machine.
 pub const MAX_USERNAMES: usize = 50_000;
 pub const MAX_CHANNEL_NAMES: usize = 50_000;
 pub const MAX_DELETED: usize = 50_000;

@@ -1214,7 +1214,7 @@ const MAX_PUNCH_REQUESTS_TOTAL: usize = 100_000;
 /// realistic working set is 16–32 simultaneous sessions per client
 /// IP. `32` covers that with a small buffer; the global cap
 /// ([`MAX_GLOBAL_RELAY_SOCKETS`]) still bounds total resource
-/// consumption to ~3 maxed-out clients before backpressure kicks in,
+/// consumption to ~9 maxed-out clients before backpressure kicks in,
 /// since each of their sessions also holds a socket on the far peer's
 /// network.
 ///
@@ -1227,16 +1227,30 @@ const MAX_PUNCH_REQUESTS_TOTAL: usize = 100_000;
 /// network, so a session with both ends in one network takes two.
 const MAX_RELAY_SESSIONS_PER_NETWORK: usize = 32;
 /// Joined relay sockets server-wide — the sum of `relay_network_counts` —
-/// not sessions: a bridged session holds two, so this admits at most 100
-/// bridged sessions (or 200 still waiting for their second peer).
+/// not sessions: a bridged session holds two, so this admits at most 300
+/// bridged sessions (or 600 still waiting for their second peer).
 ///
-/// This was named `MAX_GLOBAL_RELAY_SESSIONS`, and fly.toml's
-/// `[http_service.concurrency]` comment still calls it that: the proxy's
-/// `hard_limit` is the 240 ordinary connections plus one per relay join, and
-/// every join is a socket here. Counting sessions instead (400 sockets) would
-/// let relays pin the machine at the proxy, so raise this only together with
-/// that `hard_limit`.
-const MAX_GLOBAL_RELAY_SOCKETS: usize = 200;
+/// The `hard_limit` in fly.toml's `[http_service.concurrency]` is the 240
+/// ordinary connections plus one per relay join, and every join is a socket
+/// here, so raise this only together with it, or relays could pin the machine
+/// at the proxy. Memory bounds it too: a socket whose peer reads slowly holds
+/// up to [`MAX_RELAY_QUEUE_BYTES`] and twice [`RELAY_WS_BUFFER_BYTES`], some
+/// 170 MB for them all of the machine's 512 MB. At 200, with 137 people
+/// online, room relays held 70.
+const MAX_GLOBAL_RELAY_SOCKETS: usize = 600;
+/// Joined sockets from which the rest are shared out by person: past it, a
+/// session is refused when either party already holds
+/// [`RELAY_SHARE_WHEN_BUSY`] sockets. Members of busy rooms hold up to eight
+/// for hours, and first come, first served, they would leave none for a friend
+/// or a feed. What a session between two people is for is not told apart: a
+/// room's and a friend's tickets look the same here, so that the server does
+/// not learn who shares a room. One opened with a feed link or a friend code
+/// can be told, and is not held to this.
+const RELAY_SHARED_FROM_SOCKETS: usize = MAX_GLOBAL_RELAY_SOCKETS * 4 / 5;
+const RELAY_SHARE_WHEN_BUSY: usize = 3;
+/// How old a bridged session is before `/stats` counts it as a long one: a
+/// room's, or a friend's kept open, rather than a list or a message fetched.
+const RELAY_LONG_SESSION: Duration = Duration::from_secs(5 * 60);
 /// Combined (both directions summed) byte ceiling for a single relay
 /// session — see `RelaySessionEntry` for why both directions share one
 /// counter. This is the server-relay counterpart to
@@ -1252,13 +1266,10 @@ const MAX_GLOBAL_RELAY_SOCKETS: usize = 200;
 ///
 /// `256 MiB` covers dozens of parts per session while still bounding
 /// worst-case server egress: with [`MAX_GLOBAL_RELAY_SOCKETS`] admitting
-/// 100 bridged sessions and `RELAY_SESSION_TIMEOUT` below, the absolute
-/// worst case is `100 * 256 MiB = 25 GiB` of relay traffic per timeout
-/// window (less once [`RELAY_NETWORK_BYTES_PER_SEC`] binds), which
-/// is a deliberately smaller blast radius than the client's own
-/// volunteer-relay ceiling (`4 sessions * 2 dirs * 8 GiB = 64 GiB` per
-/// `RELAY_MAX_DURATION`) since this server is shared infrastructure
-/// rather than a single peer's own uplink.
+/// 300 bridged sessions and `RELAY_SESSION_TIMEOUT` below, the absolute
+/// worst case is `300 * 256 MiB = 75 GiB` of relay traffic per timeout
+/// window, less once [`RELAY_NETWORK_BYTES_PER_SEC`] binds: `/stats` says
+/// what has really been relayed.
 const RELAY_BANDWIDTH_CAP_BYTES: usize = 256 * 1024 * 1024;
 /// Sustained rate at which one client network (the [`client_network`] /24 or
 /// /64 that keys [`MAX_RELAY_SESSIONS_PER_NETWORK`]) may send bytes into the
@@ -1316,6 +1327,10 @@ const RELAY_UPGRADE_RESERVATION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PREBRIDGE_RELAY_FRAMES: usize = 32;
 const MAX_PREBRIDGE_RELAY_BYTES: usize = 256 * 1024;
 const MAX_RELAY_FRAME_BYTES: usize = 16 * 1024;
+/// Each relay WebSocket's read buffer, and what it may hold back from writing.
+/// A frame is no larger than this, and the default of 128 KiB each, set aside
+/// for every socket, would be 150 MB for them all.
+const RELAY_WS_BUFFER_BYTES: usize = MAX_RELAY_FRAME_BYTES;
 const MAX_RELAY_QUEUE_BYTES: usize = 256 * 1024;
 /// A ticket outlives the client's 45-second initiator wait and repeated
 /// one-second self-mailbox polls, while remaining brief enough that an
@@ -1323,8 +1338,8 @@ const MAX_RELAY_QUEUE_BYTES: usize = 256 * 1024;
 const RELAY_TICKET_TTL: Duration = Duration::from_secs(90);
 /// Pending and accepted tickets held at once. A ticket costs about a kilobyte
 /// in its record and indexes before its envelope, so this and
-/// [`MAX_RELAY_TICKET_ENVELOPE_BYTES`] keep the store within the machine's
-/// 256 MB; at 100,000 tickets of 2 KiB envelopes it was larger than that, and
+/// [`MAX_RELAY_TICKET_ENVELOPE_BYTES`] keep the store within a 256 MB
+/// machine; at 100,000 tickets of 2 KiB envelopes it was larger than that, and
 /// running out takes every table in memory down with it. Honest offers live
 /// 90 seconds, so this is over 500 a second.
 const MAX_RELAY_TICKETS: usize = 50_000;
@@ -1794,9 +1809,25 @@ impl RelayBandwidth {
     }
 }
 
+/// What the relay has done since the server started, for `/stats`: nothing
+/// here names a person, a network or a session.
+#[derive(Default)]
+struct RelayTotals {
+    /// Bytes of the frames received to relay.
+    bytes: AtomicU64,
+    /// The most sockets joined at once.
+    peak_sockets: AtomicUsize,
+    /// Joins refused: with [`MAX_GLOBAL_RELAY_SOCKETS`] reached, to someone
+    /// past [`RELAY_SHARE_WHEN_BUSY`], and to a network at its own cap.
+    refused_full: AtomicU64,
+    refused_share: AtomicU64,
+    refused_network: AtomicU64,
+}
+
 /// One relay socket's handle on its network's bucket.
 struct RelayPacer {
     bandwidth: Arc<std::sync::Mutex<RelayBandwidth>>,
+    totals: Arc<RelayTotals>,
     network: IpAddr,
 }
 
@@ -1804,6 +1835,7 @@ impl RelayPacer {
     fn new(state: &AppState, client_ip: IpAddr) -> Self {
         Self {
             bandwidth: state.relay_bandwidth.clone(),
+            totals: state.relay_totals.clone(),
             network: client_network(client_ip),
         }
     }
@@ -1811,6 +1843,7 @@ impl RelayPacer {
     /// Charge a frame this socket sent, never less than
     /// [`RELAY_MIN_FRAME_CHARGE`]; until when its reads must pause.
     fn charge(&self, bytes: usize) -> Option<tokio::time::Instant> {
+        self.totals.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         let wait = self
             .bandwidth
             .lock()
@@ -1842,6 +1875,15 @@ struct RelaySessionEntry {
 
 struct BridgedRelayEntry {
     deadline: Instant,
+}
+
+/// A joined relay socket.
+struct RelayAdmission {
+    client_ip: IpAddr,
+    /// Whose it is, by hashed id, as its ticket names them.
+    identity: String,
+    /// See [`RelayTicket::via_open_intro`].
+    via_open_intro: bool,
 }
 
 /// A server-relay ticket never retains either raw bearer token. The matching
@@ -3029,12 +3071,13 @@ struct AppState {
     punch_requests: Arc<RwLock<PunchStore>>,
     relay_sessions: Arc<RwLock<HashMap<String, RelaySessionEntry>>>,
     bridged_relays: Arc<RwLock<HashMap<String, BridgedRelayEntry>>>,
-    relay_admissions: Arc<RwLock<HashMap<(String, RelayRole), IpAddr>>>,
+    relay_admissions: Arc<RwLock<HashMap<(String, RelayRole), RelayAdmission>>>,
     /// Joined or reserved relay sockets, keyed by [`client_network`].
     relay_network_counts: Arc<RwLock<HashMap<IpAddr, usize>>>,
     /// Relayed-byte pacing, keyed by [`client_network`]. A blocking mutex:
     /// it is held only for arithmetic, never across an await.
     relay_bandwidth: Arc<std::sync::Mutex<RelayBandwidth>>,
+    relay_totals: Arc<RelayTotals>,
     next_relay_reservation_id: Arc<AtomicU64>,
     relay_tickets: Arc<RwLock<RelayTicketStore>>,
     /// Process-lifetime secret used to issue role tokens on demand. Ticket
@@ -4010,6 +4053,12 @@ async fn reserve_relay_ticket_join(
         return Err(StatusCode::UNAUTHORIZED);
     };
 
+    let via_open_intro = ticket.via_open_intro;
+    let parties = [ticket.initiator_id.clone(), ticket.responder_id.clone()];
+    let other_is_in = match role {
+        RelayRole::Initiator => ticket.responder_joined || ticket.responder_reservation.is_some(),
+        RelayRole::Responder => ticket.initiator_joined || ticket.initiator_reservation.is_some(),
+    };
     let (already_joined, reservation) = match role {
         RelayRole::Initiator => (
             &mut ticket.initiator_joined,
@@ -4030,7 +4079,20 @@ async fn reserve_relay_ticket_join(
     let mut counts = state.relay_network_counts.write().await;
     let joined_sockets: usize = counts.values().sum();
     if joined_sockets >= MAX_GLOBAL_RELAY_SOCKETS {
+        state.relay_totals.refused_full.fetch_add(1, Ordering::Relaxed);
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Both parties, whichever joins first: one let in while the other will not
+    // be only waits out its idle timeout. The second of a pair is let in.
+    if joined_sockets >= RELAY_SHARED_FROM_SOCKETS && !via_open_intro && !other_is_in {
+        let admissions = state.relay_admissions.read().await;
+        let over_share = |party: &String| {
+            admissions.values().filter(|held| held.identity == *party).count() >= RELAY_SHARE_WHEN_BUSY
+        };
+        if parties.iter().any(over_share) {
+            state.relay_totals.refused_share.fetch_add(1, Ordering::Relaxed);
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
     let block_full = network_usage(&counts, client_ip).over(
         v6_blocks(client_ip),
@@ -4043,9 +4105,11 @@ async fn reserve_relay_ticket_join(
         if *count == 0 {
             counts.remove(&network);
         }
+        state.relay_totals.refused_network.fetch_add(1, Ordering::Relaxed);
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     *count += 1;
+    state.relay_totals.peak_sockets.fetch_max(joined_sockets + 1, Ordering::Relaxed);
     *reservation = Some(reservation_id);
     Ok(RelayReservation {
         ticket_id,
@@ -4080,12 +4144,21 @@ async fn commit_relay_ticket_reservation(
     *pending = None;
     *joined = true;
     let both_joined = ticket.initiator_joined && ticket.responder_joined;
+    let admission = RelayAdmission {
+        client_ip: reservation.client_ip,
+        identity: match reservation.role {
+            RelayRole::Initiator => ticket.initiator_id.clone(),
+            RelayRole::Responder => ticket.responder_id.clone(),
+        },
+        via_open_intro: ticket.via_open_intro,
+    };
     // Recorded before the ticket lock is released: `relay_mailbox_offer`
     // checks admissions under that lock before letting an id be offered again.
-    state.relay_admissions.write().await.insert(
-        (reservation.ticket_id.clone(), reservation.role),
-        reservation.client_ip,
-    );
+    state
+        .relay_admissions
+        .write()
+        .await
+        .insert((reservation.ticket_id.clone(), reservation.role), admission);
     if both_joined {
         // Both role tokens are spent, so the ticket admits nothing more. Held
         // to its TTL it kept the pair's slot and both parties' ticket counts,
@@ -6522,6 +6595,8 @@ async fn relay_ws(
     });
     ws.max_frame_size(MAX_RELAY_FRAME_BYTES)
         .max_message_size(MAX_RELAY_FRAME_BYTES)
+        .read_buffer_size(RELAY_WS_BUFFER_BYTES)
+        .write_buffer_size(RELAY_WS_BUFFER_BYTES)
         .on_upgrade(move |socket| handle_relay_ws_guarded(socket, state, reservation))
         .into_response()
 }
@@ -7005,13 +7080,13 @@ async fn bridge_relay(
 async fn cleanup_relay(state: &AppState, session_id: &str, role: RelayRole) {
     state.relay_sessions.write().await.remove(session_id);
     state.bridged_relays.write().await.remove(session_id);
-    let client_ip = state
+    let admission = state
         .relay_admissions
         .write()
         .await
         .remove(&(session_id.to_owned(), role));
-    if let Some(client_ip) = client_ip {
-        release_relay_network_slots(state, [client_ip]).await;
+    if let Some(admission) = admission {
+        release_relay_network_slots(state, [admission.client_ip]).await;
     }
 }
 
@@ -7042,7 +7117,7 @@ async fn cleanup_relay_session_all(state: &AppState, session_id: &str) {
             .cloned()
             .collect();
         keys.into_iter()
-            .filter_map(|key| admissions.remove(&key))
+            .filter_map(|key| admissions.remove(&key).map(|admission| admission.client_ip))
             .collect::<Vec<_>>()
     };
     if removed_ips.is_empty() {
@@ -7067,6 +7142,16 @@ async fn stats_handler(
         let counts = state.relay_network_counts.read().await;
         (counts.len(), counts.values().sum::<usize>())
     };
+    let relay_link_sockets = {
+        let admissions = state.relay_admissions.read().await;
+        admissions.values().filter(|admission| admission.via_open_intro).count()
+    };
+    let relay_long_sessions = {
+        let long_before = Instant::now() + (RELAY_SESSION_TIMEOUT - RELAY_LONG_SESSION);
+        let bridged = state.bridged_relays.read().await;
+        bridged.values().filter(|entry| entry.deadline <= long_before).count()
+    };
+    let relayed = &state.relay_totals;
     let presence_count = state.store.read().await.len();
     let uptime_secs = state.started_at.elapsed().as_secs();
     let channels_registry_read_only = state.channels_registry.read().await.is_read_only();
@@ -7082,6 +7167,17 @@ async fn stats_handler(
         // The global relay cap bounds sockets, two per bridged session, so it
         // is reported beside the socket count rather than the session count.
         "active_relay_sockets": relay_socket_count,
+        // Of those, the ones opened with a feed link or a friend code. The rest
+        // are between friends or room members, which are not told apart.
+        "active_relay_link_sockets": relay_link_sockets,
+        // Of the sessions, those open over five minutes.
+        "active_relay_long_sessions": relay_long_sessions,
+        // Since the server started.
+        "relay_peak_sockets": relayed.peak_sockets.load(Ordering::Relaxed),
+        "relay_bytes_total": relayed.bytes.load(Ordering::Relaxed),
+        "relay_refused_full": relayed.refused_full.load(Ordering::Relaxed),
+        "relay_refused_share": relayed.refused_share.load(Ordering::Relaxed),
+        "relay_refused_network": relayed.refused_network.load(Ordering::Relaxed),
         "active_punch_requests": punch_count,
         "relay_ip_count": relay_ip_count,
         "registered_peers": presence_count,
@@ -7513,6 +7609,7 @@ async fn main() {
         relay_admissions: Arc::new(RwLock::new(HashMap::new())),
         relay_network_counts: Arc::new(RwLock::new(HashMap::new())),
         relay_bandwidth: Arc::new(std::sync::Mutex::new(RelayBandwidth::default())),
+        relay_totals: Arc::new(RelayTotals::default()),
         next_relay_reservation_id: Arc::new(AtomicU64::new(1)),
         relay_tickets: Arc::new(RwLock::new(RelayTicketStore::default())),
         relay_token_key: {
@@ -7754,6 +7851,7 @@ mod relay_ticket_tests {
             relay_admissions: Arc::new(RwLock::new(HashMap::new())),
             relay_network_counts: Arc::new(RwLock::new(HashMap::new())),
             relay_bandwidth: Arc::new(std::sync::Mutex::new(RelayBandwidth::default())),
+            relay_totals: Arc::new(RelayTotals::default()),
             next_relay_reservation_id: Arc::new(AtomicU64::new(1)),
             relay_tickets: Arc::new(RwLock::new(RelayTicketStore::default())),
             relay_token_key: [0x5a; 32],
@@ -8748,6 +8846,11 @@ mod relay_ticket_tests {
         ] {
             assert!(!object.contains_key(field));
         }
+    }
+
+    /// A joined socket at `ip` of the identity whose id is `byte` repeated.
+    fn admission(ip: &str, byte: &str) -> RelayAdmission {
+        RelayAdmission { client_ip: ip.parse().unwrap(), identity: byte.repeat(32), via_open_intro: false }
     }
 
     async fn insert_ticket(
@@ -10491,7 +10594,7 @@ mod relay_ticket_tests {
             .relay_admissions
             .write()
             .await
-            .insert((first.clone(), RelayRole::Responder), "9.9.9.9".parse().unwrap());
+            .insert((first.clone(), RelayRole::Responder), admission("9.9.9.9", "22"));
         assert_eq!(offer(first.clone(), 5).await, StatusCode::CONFLICT);
         assert!(
             state.relay_tickets.read().await.tickets.contains_key(&second),
@@ -10508,7 +10611,7 @@ mod relay_ticket_tests {
         {
             let mut counts = state.relay_network_counts.write().await;
             for index in 0..MAX_GLOBAL_RELAY_SOCKETS - 1 {
-                counts.insert(IpAddr::V4(Ipv4Addr::new(198, 18, index as u8, 0)), 1);
+                counts.insert(IpAddr::V4(Ipv4Addr::new(198, (index / 256) as u8, index as u8, 0)), 1);
             }
         }
         let ticket_id = "a5".repeat(32);
@@ -10532,6 +10635,66 @@ mod relay_ticket_tests {
         .unwrap();
         assert_eq!(stats["active_relay_sockets"], MAX_GLOBAL_RELAY_SOCKETS);
         assert_eq!(stats["max_global_relays"], MAX_GLOBAL_RELAY_SOCKETS);
+        assert_eq!(stats["relay_peak_sockets"], MAX_GLOBAL_RELAY_SOCKETS);
+        assert_eq!(stats["relay_refused_full"], 1);
+    }
+
+    /// Room members who hold several relays for hours leave the last of them to
+    /// people with few, whichever side of a session they are on.
+    #[tokio::test]
+    async fn the_last_relay_sockets_go_to_those_who_hold_few() {
+        let state = test_state();
+        let busy = |sockets: usize| {
+            (0..sockets).map(|index| (IpAddr::V4(Ipv4Addr::new(198, (index / 256) as u8, index as u8, 0)), 1))
+        };
+        let hold = |identity: &'static str, sockets: usize| {
+            let state = state.clone();
+            async move {
+                let mut admissions = state.relay_admissions.write().await;
+                admissions.clear();
+                for index in 0..sockets {
+                    admissions.insert((format!("{index:064x}"), RelayRole::Responder), admission("9.9.9.9", identity));
+                }
+            }
+        };
+        let expires = Instant::now() + Duration::from_secs(30);
+
+        // Not busy: whoever holds many is let in.
+        *state.relay_network_counts.write().await = busy(RELAY_SHARED_FROM_SOCKETS - 1).collect();
+        hold("11", RELAY_SHARE_WHEN_BUSY).await;
+        let (token, _) = insert_ticket(&state, &"b1".repeat(32), expires).await;
+        assert_eq!(join_from(&state, &"b1".repeat(32), &token, "8.8.8.8").await, Ok(RelayRole::Initiator));
+
+        *state.relay_network_counts.write().await = busy(RELAY_SHARED_FROM_SOCKETS).collect();
+        let refused = Err(StatusCode::SERVICE_UNAVAILABLE);
+        for (ticket_id, holder) in [("b2".repeat(32), "11"), ("b3".repeat(32), "22")] {
+            hold(holder, RELAY_SHARE_WHEN_BUSY).await;
+            let (token, _) = insert_ticket(&state, &ticket_id, expires).await;
+            assert_eq!(join_from(&state, &ticket_id, &token, "8.8.8.8").await, refused, "{holder} holds enough");
+        }
+
+        // One fewer is let in, and the second of the pair after it, though the
+        // first is now at its share.
+        let ticket_id = "b4".repeat(32);
+        hold("11", RELAY_SHARE_WHEN_BUSY - 1).await;
+        let (initiator, responder) = insert_ticket(&state, &ticket_id, expires).await;
+        assert_eq!(join_from(&state, &ticket_id, &initiator, "8.8.8.8").await, Ok(RelayRole::Initiator));
+        assert_eq!(join_from(&state, &ticket_id, &responder, "9.9.9.9").await, Ok(RelayRole::Responder));
+
+        // A feed's follower is let in however many the publisher holds.
+        let ticket_id = "b5".repeat(32);
+        hold("22", RELAY_SHARE_WHEN_BUSY + 1).await;
+        let (token, _) = insert_ticket(&state, &ticket_id, expires).await;
+        state.relay_tickets.write().await.tickets.get_mut(&ticket_id).unwrap().via_open_intro = true;
+        assert_eq!(join_from(&state, &ticket_id, &token, "8.8.8.8").await, Ok(RelayRole::Initiator));
+
+        let stats =
+            stats_handler(State(state.clone()), ConnectInfo("8.8.8.8:1000".parse().unwrap()), HeaderMap::new())
+                .await
+                .unwrap();
+        assert_eq!(stats["relay_refused_share"], 2);
+        assert_eq!(stats["relay_refused_full"], 0);
+        assert_eq!(stats["active_relay_link_sockets"], 1);
     }
 
     #[test]
@@ -10699,12 +10862,12 @@ mod relay_ticket_tests {
             .relay_admissions
             .write()
             .await
-            .insert((session.clone(), RelayRole::Initiator), first);
+            .insert((session.clone(), RelayRole::Initiator), admission("1.1.1.1", "11"));
         state
             .relay_admissions
             .write()
             .await
-            .insert((session.clone(), RelayRole::Responder), second);
+            .insert((session.clone(), RelayRole::Responder), admission("8.8.8.8", "22"));
         state
             .relay_network_counts
             .write()

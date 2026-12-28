@@ -34,12 +34,12 @@ primary_region = 'iad'
   # (MAX_HTTP_CONNECTIONS - RESERVED_HEALTH_CONNECTIONS). A relay WebSocket
   # gives its permit back once it upgrades but still counts here for its whole
   # life, so the proxy must also leave room for every relay join
-  # (MAX_GLOBAL_RELAY_SESSIONS = 200). With Fly's much smaller defaults, a few
+  # (MAX_GLOBAL_RELAY_SOCKETS = 600). With Fly's much smaller defaults, a few
   # relays could pin the machine at this layer. Keep in sync with main.rs.
   [http_service.concurrency]
     type = 'connections'
-    hard_limit = 440
-    soft_limit = 400
+    hard_limit = 840
+    soft_limit = 800
 
   # The server keeps connections aside for /health. A failing check takes the
   # machine out of routing and shows in `fly status` and `fly checks list`, so a

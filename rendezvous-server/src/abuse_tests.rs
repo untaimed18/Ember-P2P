@@ -531,7 +531,7 @@ async fn a_handover_may_carry_the_successors_consent() {
 
 #[test]
 fn a_frame_that_carries_nothing_is_still_charged() {
-    let pacer = RelayPacer { bandwidth: Default::default(), network: client_network("8.8.8.8".parse().unwrap()) };
+    let pacer = RelayPacer { bandwidth: Default::default(), totals: Default::default(), network: client_network("8.8.8.8".parse().unwrap()) };
     let free = RELAY_NETWORK_BURST_BYTES as usize / RELAY_MIN_FRAME_CHARGE;
     for frame in 0..free {
         assert!(pacer.charge(0).is_none(), "{frame}");
