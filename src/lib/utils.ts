@@ -365,6 +365,18 @@ export function formatDurationSecs(secs: number): string {
   return compactDuration(secs);
 }
 
+/** Days of time left past which an estimate says nothing more. */
+const TIME_LEFT_MAX_DAYS = 999;
+
+/** {@link formatDurationSecs} for an estimate of time left: one of 1,000 days
+ *  or more, as a download that barely moves gives, is "+999d". */
+export function formatTimeLeft(secs: number): string {
+  if (secs >= (TIME_LEFT_MAX_DAYS + 1) * 86400) {
+    return `+${formatDurationParts([[TIME_LEFT_MAX_DAYS, 'day']])}`;
+  }
+  return formatDurationSecs(secs);
+}
+
 /**
  * Format elapsed seconds down to the second, zero-padding minutes and seconds
  * so a live counter keeps its width (e.g. "1h 05m 09s").
@@ -387,7 +399,7 @@ export function formatRemaining(totalSize: number, transferred: number, speed: n
   // Guard against a non-finite speed (NaN/Infinity) — `NaN <= 0` is false, so
   // without `Number.isFinite` the ETA math below would render "NaNd NaNh".
   if (!Number.isFinite(speed) || speed <= 0) return remainStr;
-  return `${compactDuration(Math.round(remaining / speed))} (${remainStr})`;
+  return `${formatTimeLeft(Math.round(remaining / speed))} (${remainStr})`;
 }
 
 const utf8 = new TextEncoder();

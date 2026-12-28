@@ -30,6 +30,22 @@ describe('durations in the app language', () => {
     expect(formatRemaining(2048, 1024, 1024)).toBe('1s (1 KB)');
   });
 
+  it('stops counting at 999 days left', async () => {
+    const { formatDurationSecs, formatRemaining, formatTimeLeft } = await utilsIn('en');
+    const day = 86400;
+    expect(formatTimeLeft(3 * day + 4 * 3600)).toBe('3d 4h');
+    expect(formatTimeLeft(1000 * day - 1)).toBe('999d 23h');
+    expect(formatTimeLeft(1000 * day)).toBe('+999d');
+    expect(formatTimeLeft(Number.POSITIVE_INFINITY)).toBe('+999d');
+    expect(formatTimeLeft(Number.NaN)).toBe('\u2014');
+    // The 3,738,708 days a user was shown.
+    expect(formatRemaining(1.3 * 1024 ** 3, 848.2 * 1024 ** 2, 0.0016)).toMatch(/^\+999d \(/);
+    // Time that has passed is not an estimate, and is shown whole.
+    expect(formatDurationSecs(1200 * day)).toMatch(/^1,?200d 0h$/);
+    const fr = await utilsIn('fr');
+    expect(fr.formatTimeLeft(5000 * day)).toBe('+999j');
+  });
+
   it('uses the locale’s own unit abbreviations', async () => {
     const fr = await utilsIn('fr');
     expect(fr.formatDurationSecs(3 * 86400 + 4 * 3600)).toBe('3j 4h');

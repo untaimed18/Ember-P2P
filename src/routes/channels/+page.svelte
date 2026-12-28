@@ -68,7 +68,7 @@
     copyToClipboard,
     disambiguatedMemberName,
     formatBytes,
-    formatDurationSecs,
+    formatTimeLeft,
     formatDateTime,
     formatRelativeTime,
     formatLiveSpeed,
@@ -5230,7 +5230,7 @@
                             {/if}
                             {#if left !== null}
                               <span class="xfer-left">
-                                {m.channels_xfer_time_left({ time: formatDurationSecs(left) })}
+                                {m.channels_xfer_time_left({ time: formatTimeLeft(left) })}
                               </span>
                             {/if}
                           {/if}

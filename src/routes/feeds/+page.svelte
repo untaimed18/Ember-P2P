@@ -103,7 +103,7 @@
   import { codedErrorOf, getLocale, transferFailureReasonText, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
   import { friendsList } from '$lib/stores/friends';
-  import { confusableSkeleton, copyToClipboard, formatBytes, formatDurationSecs, formatNumber, formatRelativeTime, formatSpeed, utf8ByteLength } from '$lib/utils';
+  import { confusableSkeleton, copyToClipboard, formatBytes, formatNumber, formatRelativeTime, formatSpeed, formatTimeLeft, utf8ByteLength } from '$lib/utils';
   import { describeFeedLink } from '$lib/api/feedLinks';
   import { pauseTransfer, resumeTransfer } from '$lib/api/transfers';
   import { extensionFromPath, fileTypeFilterLabel, fileTypeKey, type FileTypeKey } from '$lib/fileTypes';
@@ -1059,7 +1059,7 @@
     if (item.status === 'downloading' && t.speed > 0) {
       parts.push(formatSpeed(t.speed));
       const left = Math.max(0, item.size - t.done);
-      if (left > 0) parts.push(m.feeds_item_time_left({ time: formatDurationSecs(Math.ceil(left / t.speed)) }));
+      if (left > 0) parts.push(m.feeds_item_time_left({ time: formatTimeLeft(Math.ceil(left / t.speed)) }));
     }
     if (item.status !== 'paused') {
       if (t.from_publisher) {

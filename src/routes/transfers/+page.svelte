@@ -2214,8 +2214,11 @@
       return uploadCap > 0 ? Math.min(scaled, uploadCap) : scaled;
     }
     if (t.speed > 0) return t.speed;
+    // Under a byte a second is no rate: a stalled download that got a few
+    // bytes after hours of none averages out to that, which gave it millions
+    // of days left.
     const entry = speedHistory.get(t.id);
-    if (entry && entry.ewma > 0) return entry.ewma;
+    if (entry && entry.ewma >= 1) return entry.ewma;
     return 0;
   }
 
@@ -2223,22 +2226,23 @@
   // event, several times a second, and a block leaving the backend's window
   // moves it in a visible step, so printing it directly flickered too fast to
   // read. The text instead follows it once a second, easing towards it the way
-  // eMule's list refreshes. Sorting and time left keep reading `liveSpeed`.
+  // eMule's list refreshes, and so does the time left, which would otherwise
+  // stay as it was once a row with no more events stops. Sorting keeps reading
+  // `liveSpeed`.
   const SHOWN_SPEED_REFRESH_MS = 1000;
   const SHOWN_SPEED_EASING = 0.5;
   let shownSpeeds = $state<Record<string, number>>({});
   function refreshShownSpeeds() {
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     const next: Record<string, number> = {};
-    let count = 0;
     for (const t of $transfers) {
       const live = liveSpeed(t);
       if (live <= 0) continue;
       const prev = shownSpeeds[t.id];
       next[t.id] = prev && prev > 0 ? prev + SHOWN_SPEED_EASING * (live - prev) : live;
-      count++;
     }
-    if (count === 0 && Object.keys(shownSpeeds).length === 0) return;
+    // Even when empty: only cells still showing a rate read it, and one whose
+    // rate came and went while Ember was hidden is cleared by nothing else.
     shownSpeeds = next;
   }
   $effect(() => {
@@ -6838,7 +6842,7 @@
                     <span class="status-label st-{t.status}" title={dlStatusTooltip(t)} aria-label={m.transfers_status_label_aria({ label: dlStatusLabel(t), tooltip: dlStatusTooltip(t) })}>{dlStatusLabel(t)}</span>
                   </td>
                 {:else if column.key === 'remaining'}
-                  {@const spd = liveSpeed(t)}
+                  {@const spd = shownSpeed(t)}
                   <!--
                     D22: `completed_size` is the only correct field here, and the
                     one etaSeconds() sorts on. It is the gap-derived bytes on

@@ -9,7 +9,7 @@
     retryChatAttachment,
     type ChatAttachment,
   } from '$lib/api/friends';
-  import { formatBytes, formatDurationSecs, formatLiveSpeed } from '$lib/utils';
+  import { formatBytes, formatLiveSpeed, formatTimeLeft } from '$lib/utils';
   import { extensionFromPath, fileTypeKey } from '$lib/fileTypes';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -255,7 +255,7 @@
       <span class="attach-speed">{formatLiveSpeed(rate)}</span>
     {/if}
     {#if secondsLeft !== null}
-      <span class="attach-left">{m.chat_attach_time_left({ time: formatDurationSecs(secondsLeft) })}</span>
+      <span class="attach-left">{m.chat_attach_time_left({ time: formatTimeLeft(secondsLeft) })}</span>
     {/if}
   </div>
 
