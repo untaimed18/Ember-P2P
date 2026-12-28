@@ -8562,7 +8562,12 @@ async fn download_parts_from_source(
         true
     };
 
-    if peer_supports_file_ident || peer_supports_ext_multipacket || peer_supports_multipacket {
+    let by_multipacket =
+        peer_supports_file_ident || peer_supports_ext_multipacket || peer_supports_multipacket;
+    // Whether the request moves our place in the peer's queue to this file, as
+    // Ember has it: any multipacket does, and `OP_SETREQFILEID`.
+    let request_moves_place = by_multipacket || !single_part;
+    if by_multipacket {
         // eMule-style multipacket file request.
         let mut mp = Vec::with_capacity(64 + req_file_name_payload.len());
         if peer_supports_file_ident {
@@ -9874,6 +9879,11 @@ async fn download_parts_from_source(
             claim.set_queued(queued);
         }
     };
+    let note_file_asked = || {
+        if let std::net::IpAddr::V4(v4) = addr.ip() {
+            peer_sessions::note_file_asked(Some(peer_user_hash), v4, &ask_ports, *file_hash);
+        }
+    };
 
     struct CountGuard {
         counter: Arc<AtomicU32>,
@@ -9897,6 +9907,7 @@ async fn download_parts_from_source(
     };
 
     if early_upload_accept {
+        note_file_asked();
         set_queued_at_peer(false);
         active_count.fetch_add(1, Ordering::Relaxed);
         _active_guard.armed = true;
@@ -9927,6 +9938,9 @@ async fn download_parts_from_source(
                 addr,
                 wait.as_secs(),
             );
+            if request_moves_place {
+                note_file_asked();
+            }
         } else {
             let upload_req = build_file_request(file_hash);
             write_packet_async_ms(

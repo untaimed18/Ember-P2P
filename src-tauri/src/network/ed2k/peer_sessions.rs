@@ -232,9 +232,54 @@ pub fn note_upload_request(
     let now = Instant::now();
     let mut asked = upload_requests();
     asked.retain(|_, at| now.duration_since(*at) < UPLOAD_REQUEST_INTERVAL);
-    for key in peer_keys(user_hash, ip, ports) {
-        asked.insert((key, file_hash), now);
+    let keys = peer_keys(user_hash, ip, ports);
+    for key in &keys {
+        asked.insert((*key, file_hash), now);
     }
+    drop(asked);
+    note_file_asked(user_hash, ip, ports, file_hash);
+}
+
+/// Records that the place we have in this peer's queue is now for `file_hash`.
+/// Part of [`note_upload_request`]; on its own where the peer was asked for the
+/// file but no `OP_STARTUPLOADREQ` was due.
+pub fn note_file_asked(
+    user_hash: Option<[u8; 16]>,
+    ip: Ipv4Addr,
+    ports: &[u16],
+    file_hash: [u8; 16],
+) {
+    let now = Instant::now();
+    let mut last = last_asked();
+    last.retain(|_, (_, at)| now.duration_since(*at) < LAST_ASKED_KEPT);
+    for key in peer_keys(user_hash, ip, ports) {
+        last.insert(key, (file_hash, now));
+    }
+}
+
+/// How long the file last asked of a peer is remembered: as long as eMule and
+/// Ember keep someone in the queue who does not ask again
+/// (`MAX_PURGEQUEUETIME`).
+const LAST_ASKED_KEPT: Duration = Duration::from_secs(60 * 60);
+
+type LastAsked = HashMap<PeerKey, ([u8; 16], Instant)>;
+
+fn last_asked() -> MutexGuard<'static, LastAsked> {
+    static LAST: OnceLock<Mutex<LastAsked>> = OnceLock::new();
+    lock(LAST.get_or_init(Mutex::default))
+}
+
+/// The file we last asked this peer for ([`note_file_asked`]). An uploader has
+/// one entry for us in its queue, and it is for that file. By the user hash if
+/// that is on record, since several people can share an address and a port.
+pub fn last_file_asked_of(user_hash: Option<[u8; 16]>, ip: Ipv4Addr, listen_port: u16) -> Option<[u8; 16]> {
+    let last = last_asked();
+    let by = |key: PeerKey| {
+        last.get(&key).filter(|(_, at)| at.elapsed() < LAST_ASKED_KEPT).map(|(file, _)| *file)
+    };
+    known_hash(user_hash)
+        .and_then(|hash| by(PeerKey::User(hash)))
+        .or_else(|| (listen_port != 0).then(|| by(PeerKey::Endpoint(ip, listen_port))).flatten())
 }
 
 /// How long until we may send this peer another `OP_STARTUPLOADREQ` for
@@ -363,6 +408,31 @@ pub fn queued_for_other_file(
     other_file_at(&file_claims(), Instant::now(), user_hash, ip, ports, file_hash)
 }
 
+/// The file whose place we hold at the peer that has just connected to us from
+/// `ip`. A connection of its own says nothing of what it is for, and a download
+/// of any other file turns it away (see [`queued_for_other_file`]).
+///
+/// Someone else at the same address and port is told apart by user hash where
+/// both are known. The newest place, should there be two: it is what the peer
+/// was asked for last.
+pub fn file_held_at(user_hash: Option<[u8; 16]>, ip: Ipv4Addr, listen_port: u16) -> Option<[u8; 16]> {
+    let user_hash = known_hash(user_hash);
+    let now = Instant::now();
+    file_claims()
+        .entries
+        .iter()
+        .filter(|(_, e)| {
+            e.live(now)
+                && e.ip == ip
+                && match (e.user_hash, user_hash) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => listen_port != 0 && e.ports.contains(&listen_port),
+                }
+        })
+        .max_by_key(|(id, _)| **id)
+        .map(|(_, e)| e.file)
+}
+
 /// Records that we are asking this peer for `file_hash`, queued until
 /// [`PeerFileClaim::set_queued`] says otherwise. Replaces a place an earlier
 /// connection left for the same file. Not for Ember peers, which keep
@@ -445,6 +515,7 @@ pub fn release_queued_file(user_hash: Option<[u8; 16]>, ip: Ipv4Addr, ports: &[u
 /// nothing to leave lingering.
 pub fn release_file_claims(file_hash: &[u8; 16]) {
     file_claims().entries.retain(|_, e| e.file != *file_hash);
+    last_asked().retain(|_, (file, _)| file != file_hash);
 }
 
 const UPLOAD_REQUESTS_FILE: &str = "recent_upload_requests.json";
@@ -554,7 +625,7 @@ const MAX_HELD_BYTES: usize = 256 * 1024;
 
 /// Whether a frame from the peer is it asking *us* for something: the upload
 /// half of the conversation, which the download side has no answer for.
-fn is_request_to_us(proto: u8, opcode: u8) -> bool {
+pub(super) fn is_request_to_us(proto: u8, opcode: u8) -> bool {
     match proto {
         OP_EDONKEYHEADER => matches!(
             opcode,
@@ -1053,6 +1124,50 @@ mod tests {
         release_file_claims(&a);
         drop(closing);
         assert_eq!(queued_for_other_file(None, peer(54), &[4662], &b), None);
+    }
+
+    /// An uploader's own connection is for the file it has us queued for, and is
+    /// told from someone else's behind the same address.
+    #[test]
+    fn a_peer_that_connects_to_us_is_known_by_the_place_we_hold() {
+        let (a, b) = ([0xA7u8; 16], [0xB8u8; 16]);
+        let (user, neighbour) = ([0x71u8; 16], [0x72u8; 16]);
+        assert_eq!(file_held_at(Some(user), peer(60), 4662), None);
+        let claim = claim_file(Some(user), peer(60), &[4662, 51000], a);
+        assert_eq!(file_held_at(Some(user), peer(60), 0), Some(a), "by hash");
+        assert_eq!(file_held_at(None, peer(60), 4662), Some(a), "by port, its hash unknown");
+        assert_eq!(file_held_at(None, peer(60), 0), None);
+        assert_eq!(file_held_at(Some(neighbour), peer(60), 4662), None, "someone else there");
+        assert_eq!(file_held_at(Some(user), peer(61), 4662), None, "or a hash from elsewhere");
+
+        drop(claim);
+        assert_eq!(file_held_at(Some(user), peer(60), 4662), Some(a), "the place outlives the connection");
+        let newer = claim_file(Some(user), peer(60), &[4662], b);
+        assert_eq!(file_held_at(Some(user), peer(60), 4662), Some(b), "asked for last");
+        release_file_claims(&b);
+        drop(newer);
+        assert_eq!(file_held_at(Some(user), peer(60), 4662), Some(a));
+        release_file_claims(&a);
+        assert_eq!(file_held_at(Some(user), peer(60), 4662), None);
+    }
+
+    #[test]
+    fn the_file_last_asked_of_a_peer_is_remembered_until_its_download_ends() {
+        let (a, b) = ([0xA9u8; 16], [0xBAu8; 16]);
+        let (user, neighbour) = ([0x73u8; 16], [0x74u8; 16]);
+        assert_eq!(last_file_asked_of(Some(user), peer(62), 4662), None);
+        note_upload_request(Some(user), peer(62), &[4662], a);
+        note_upload_request(Some(user), peer(62), &[4662], b);
+        assert_eq!(last_file_asked_of(Some(user), peer(62), 0), Some(b));
+        assert_eq!(last_file_asked_of(None, peer(62), 4662), Some(b));
+        note_upload_request(Some(neighbour), peer(62), &[4662], a);
+        assert_eq!(last_file_asked_of(Some(user), peer(62), 4662), Some(b), "by hash first");
+        note_file_asked(Some(user), peer(62), &[4662], a);
+        assert_eq!(last_file_asked_of(Some(user), peer(62), 0), Some(a), "no upload request was due");
+        note_file_asked(Some(user), peer(62), &[4662], b);
+        release_file_claims(&b);
+        assert_eq!(last_file_asked_of(Some(user), peer(62), 0), None);
+        release_file_claims(&a);
     }
 
     /// The place ran out 29 minutes after the connection, reasked over UDP

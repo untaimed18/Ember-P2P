@@ -2,6 +2,64 @@
 //! request, and running the download over it.
 
 use super::*;
+use upload_server::SlotGrant;
+
+/// The download that takes a connection which could be for `first` or, failing
+/// that, any of `others`: the first that `can_take` it. It stays with `first`
+/// when none can.
+///
+/// Another file asked for over it takes over our place in the peer's queue. So
+/// it goes to no other when the peer was not seen to grant the slot, nor when
+/// one of them is being `received` from the peer. Where a grant was not looked
+/// for, nor when one is `connected` to it and so may still be in line: a granter
+/// dials only where it has no connection left, noticed by us or not.
+fn adopting_file(
+    first: [u8; 16],
+    others: &[[u8; 16]],
+    slot_grant: SlotGrant,
+    received: impl Fn(&[u8; 16]) -> bool,
+    connected: impl Fn(&[u8; 16]) -> bool,
+    can_take: impl Fn(&[u8; 16]) -> bool,
+) -> [u8; 16] {
+    let mut files = std::iter::once(&first).chain(others);
+    let served = |file| received(file) || (slot_grant != SlotGrant::Seen && connected(file));
+    if others.is_empty() || slot_grant == SlotGrant::NotSeen || files.clone().any(served) {
+        return first;
+    }
+    files.find(|file| can_take(file)).copied().unwrap_or(first)
+}
+
+/// Whether the download of `file` could use a connection from this peer now: it
+/// runs or may start, is not finishing, and has no connection to the peer yet,
+/// next to which this one would be dropped.
+fn download_can_take(
+    state: &NetworkState,
+    mgr: &TransferManager,
+    file: &[u8; 16],
+    user_hash: Option<[u8; 16]>,
+    ip: Ipv4Addr,
+) -> bool {
+    let hash_hex = hex::encode(file);
+    if let Some((tid, pending)) = state.pending_downloads.iter().find(|(_, pd)| pd.file_hash == hash_hex) {
+        return !state.waits_for_disk_room.contains(tid) && pending_download_may_run(mgr, pending);
+    }
+    matching_active_transfer_ids_for_hash(state, mgr, &hash_hex).iter().any(|tid| {
+        state.active_established_senders.get(tid).is_some_and(|tx| !tx.is_closed())
+            && mgr.get_transfer(tid).is_some_and(|t| {
+                !matches!(
+                    t.status,
+                    TransferStatus::Paused
+                        | TransferStatus::Stopped
+                        | TransferStatus::Verifying
+                        | TransferStatus::Completing
+                        | TransferStatus::Completed
+                        | TransferStatus::Failed
+                        | TransferStatus::Insufficient
+                )
+            })
+            && !ed2k::multi_source::has_live_session(tid, user_hash, ip)
+    })
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::network) async fn on_kad_callback_conn(
@@ -24,9 +82,40 @@ pub(in crate::network) async fn on_kad_callback_conn(
     ed25519_pubkey: [u8; 32],
     ed25519_secret_key: [u8; 32],
 ) {
-    let Some(parts) = cb_conn else {
+    let Some(mut parts) = cb_conn else {
         return;
     };
+    if !parts.other_files.is_empty() {
+        let user_hash = Some(parts.peer_user_hash).filter(|h| *h != [0u8; 16]);
+        let ip = parts.peer_ip;
+        let mgr = transfer_manager.read().await;
+        let taker = adopting_file(
+            parts.file_hash,
+            &parts.other_files,
+            parts.slot_grant,
+            |file| {
+                state
+                    .per_file_sources
+                    .values()
+                    .any(|pfs| pfs.file_hash == *file && pfs.is_downloading_from(user_hash, ip))
+            },
+            |file| {
+                matching_active_transfer_ids_for_hash(state, &mgr, &hex::encode(file))
+                    .iter()
+                    .any(|tid| ed2k::multi_source::has_live_session(tid, user_hash, ip))
+            },
+            |file| download_can_take(state, &mgr, file, user_hash, ip),
+        );
+        if taker != parts.file_hash {
+            debug!(
+                "Connection from {ip}:{} goes to {}: the download of {} cannot take it",
+                parts.peer_port,
+                hex::encode(taker),
+                hex::encode(parts.file_hash),
+            );
+            parts.file_hash = taker;
+        }
+    }
     let hash_hex = hex::encode(parts.file_hash);
 
     // Extract Copy / clonable fields up front so we can keep them after the
@@ -53,6 +142,20 @@ pub(in crate::network) async fn on_kad_callback_conn(
             "Dropping LowID callback from {cb_peer_ip}:{cb_peer_port} for {hash_hex}: peer is reputation-banned",
         );
         return;
+    }
+
+    // The download we asked the callback for has its answer, whatever becomes of
+    // the connection in the one it is for.
+    if let Some(asked) = parts.called_back_for {
+        for pfs in state.per_file_sources.values_mut().filter(|pfs| pfs.file_hash == asked) {
+            pfs.note_called_back_for_another(
+                cb_peer_user_hash,
+                cb_peer_ip,
+                cb_peer_port,
+                cb_peer_caps.udp_port,
+                !cb_peer_caps.is_high_id(),
+            );
+        }
     }
 
     // A download with no worker yet gets one the way any other source starts
@@ -413,6 +516,57 @@ pub(in crate::network) async fn on_kad_callback_conn(
             debug!(
                 "Callback stream from LowID peer {cb_peer_ip}:{cb_peer_port} for {hash_hex} was not adopted; not listing its ephemeral port as a source",
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: [u8; 16] = [1; 16];
+    const B: [u8; 16] = [2; 16];
+    const C: [u8; 16] = [3; 16];
+    fn no(_: &[u8; 16]) -> bool {
+        false
+    }
+
+    /// Our old connection to an uploader may be gone without our noticing. The
+    /// turn it then connects to grant was dropped beside it.
+    #[test]
+    fn a_granted_turn_is_not_lost_to_a_connection_that_is_gone() {
+        for (gone, other) in [(A, B), (B, A)] {
+            let choose = |slot_grant| {
+                adopting_file(A, &[B], slot_grant, no, |f| *f == gone, |f| *f != gone)
+            };
+            assert_eq!(choose(SlotGrant::Seen), other);
+            assert_eq!(choose(SlotGrant::NotSeen), A);
+            assert_eq!(choose(SlotGrant::Unknown), A, "it may be alive, and in line");
+        }
+    }
+
+    /// A peer that connects for something else, to download from us say, leaves
+    /// the download in line there its place, able to run just now or not.
+    #[test]
+    fn a_place_moves_only_for_a_turn_that_would_be_lost() {
+        let choose = |slot_grant, can_take: fn(&[u8; 16]) -> bool| {
+            adopting_file(A, &[B, C], slot_grant, no, no, can_take)
+        };
+        assert_eq!(choose(SlotGrant::NotSeen, |f| *f != A), A);
+        for slot_grant in [SlotGrant::Seen, SlotGrant::Unknown] {
+            assert_eq!(choose(slot_grant, |_| true), A, "the one chosen, if it can");
+            assert_eq!(choose(slot_grant, |f| *f != A), B);
+            assert_eq!(choose(slot_grant, |f| *f == C), C);
+            assert_eq!(choose(slot_grant, no), A, "none can: as before");
+            assert_eq!(adopting_file(A, &[], slot_grant, no, no, |f| *f != A), A, "only this one will do");
+            for busy in [A, B, C] {
+                let got = adopting_file(A, &[B, C], slot_grant, |f| *f == busy, no, |f| *f != A);
+                assert_eq!(got, A, "a transfer under way is not cut into");
+            }
+        }
+        for in_line in [A, B, C] {
+            let got = adopting_file(A, &[B, C], SlotGrant::Unknown, no, |f| *f == in_line, |f| *f != A);
+            assert_eq!(got, A, "nor is a place in line taken over");
         }
     }
 }

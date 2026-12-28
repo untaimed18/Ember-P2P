@@ -2478,7 +2478,7 @@ mod tests {
             index_queued_sources(&mut index, pfs);
             index.get(&ip).and_then(|entries| {
                 assert_eq!(entries.len(), 1, "listed once");
-                upload_server::path_b_divert_file(entries, user)
+                upload_server::path_b_files(entries, user).first().copied()
             })
         };
         assert_eq!(matched(&pfs), None, "never queued");

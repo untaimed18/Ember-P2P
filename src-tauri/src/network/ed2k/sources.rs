@@ -897,6 +897,18 @@ impl PerFileSourceList {
         self.find(ip, tcp_port, None).is_some_and(|s| s.called_back)
     }
 
+    /// Whether we are receiving data from the peer with `user_hash`, or from the
+    /// one at `ip` where either hash is unknown.
+    pub fn is_downloading_from(&self, user_hash: Option<[u8; 16]>, ip: Ipv4Addr) -> bool {
+        self.sources.iter().any(|s| {
+            matches!(s.state, DownloadSourceState::Downloading)
+                && match (s.source_user_hash, user_hash) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => s.ip == ip,
+                }
+        })
+    }
+
     /// A worker took a connection the peer with `user_hash` made to us from
     /// `ip:session_port`. Ties it to the row we asked a buddy to call that peer
     /// for, as eMule keeps buddy, UDP port and queue state in one client: what
@@ -946,6 +958,31 @@ impl PerFileSourceList {
         // not buy another run of them.
         if udp_port != 0 {
             s.udp_port = udp_port;
+        }
+    }
+
+    /// [`Self::note_called_back`] where the connection went to another download,
+    /// whose place at the peer it is for. This one is left as when its own
+    /// worker took such a connection and asked nothing over it: due another run
+    /// of requests in a minute, not once the one just answered runs out.
+    pub fn note_called_back_for_another(
+        &mut self,
+        user_hash: [u8; 16],
+        ip: Ipv4Addr,
+        session_port: u16,
+        udp_port: u16,
+        firewalled: bool,
+    ) {
+        self.note_called_back(user_hash, ip, session_port, udp_port, firewalled, true);
+        let waiting = self.sources.iter().find(|s| {
+            s.ip == ip
+                && s.source_user_hash == Some(user_hash)
+                && s.called_back
+                && matches!(s.state, DownloadSourceState::WaitCallbackKad)
+        });
+        if let Some(port) = waiting.map(|s| s.tcp_port) {
+            self.set_connecting(ip, port, None);
+            self.set_not_asked(ip, port, None);
         }
     }
 
@@ -4488,6 +4525,32 @@ impl SourceManager {
         self.lowid_files_matching(server_ip, server_port, tcp_port, user_hash, true)
     }
 
+    /// When we asked the LowID source of `file` that is `user_hash` to call back,
+    /// if it has yet to answer. For the files
+    /// [`Self::find_answered_callback_files`] found by that hash.
+    pub fn callback_awaited_since(
+        &self,
+        file: &[u8; 16],
+        server_ip: u32,
+        server_port: u16,
+        tcp_port: u16,
+        user_hash: [u8; 16],
+    ) -> Option<Instant> {
+        self.sources
+            .get(file)?
+            .iter()
+            .filter(|e| {
+                e.client_id > 0
+                    && e.tcp_port == tcp_port
+                    && e.server_ip == server_ip
+                    && e.server_port == server_port
+                    && e.user_hash == user_hash
+                    && e.awaits_callback_answer()
+            })
+            .filter_map(|e| e.last_callback_at)
+            .max()
+    }
+
     fn lowid_files_matching(
         &self,
         server_ip: u32,
@@ -5132,6 +5195,47 @@ mod tests {
         pfs.set_parts_busy(FIREWALLED, 51_000, None);
         assert!(matches!(pfs.sources[0].state, DownloadSourceState::WaitCallbackKad));
         assert_eq!(pfs.sources[0].callback_reasks_sent, 1);
+    }
+
+    /// The callback one download asked for can go to another, whose place at the
+    /// peer it is for. The peer did answer, and is asked again as if it had come.
+    #[test]
+    fn a_callback_that_went_to_another_download_is_an_answer_all_the_same() {
+        let mut asked = awaiting_callback();
+        asked.sources[0].callback_reasks_sent = MAX_CALLBACK_REASKS;
+        let mut turned_away = awaiting_callback();
+        turned_away.sources[0].callback_reasks_sent = MAX_CALLBACK_REASKS;
+        turned_away.note_called_back(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true, false);
+        turned_away.set_connecting(FIREWALLED, 51_000, None);
+        turned_away.set_not_asked(FIREWALLED, 51_000, None);
+        asked.note_called_back_for_another(FIREWALLED_USER, FIREWALLED, 51_000, 4672, true);
+
+        assert_eq!(asked.sources[0].session_port, None, "that connection is not its own");
+        for pfs in [&mut asked, &mut turned_away] {
+            assert!(pfs.sources[0].called_back);
+            assert!(matches!(pfs.sources[0].state, DownloadSourceState::Failed));
+            assert!((1..=60).contains(&pfs.sources[0].time_until_reask()));
+            pfs.sources[0].last_asked = ago(FILEREASKTIME_SECS + 1);
+            pfs.recall_firewalled(|_, _| false);
+            assert!(pfs.sources[0].kad_callback_reask_due());
+            assert_eq!((pfs.sources[0].fail_count, pfs.sources[0].callback_reasks_sent), (0, 0));
+        }
+
+        // One it has a place at, or is receiving from, stays as it is.
+        asked.set_downloading(FIREWALLED, 4662, None);
+        asked.note_called_back_for_another(FIREWALLED_USER, FIREWALLED, 52_000, 4672, true);
+        assert!(matches!(asked.sources[0].state, DownloadSourceState::Downloading));
+    }
+
+    #[test]
+    fn a_peer_is_downloaded_from_by_its_hash_or_else_its_address() {
+        let mut pfs = awaiting_callback();
+        assert!(!pfs.is_downloading_from(Some(FIREWALLED_USER), FIREWALLED), "only asked");
+        pfs.set_downloading(FIREWALLED, 4662, None);
+        assert!(pfs.is_downloading_from(Some(FIREWALLED_USER), ITS_BUDDY));
+        assert!(pfs.is_downloading_from(None, FIREWALLED));
+        assert!(!pfs.is_downloading_from(None, ITS_BUDDY));
+        assert!(!pfs.is_downloading_from(Some([0xC2; 16]), FIREWALLED), "someone else there");
     }
 
     /// User hashes travel in the clear, and anyone can publish a record under

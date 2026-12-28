@@ -1709,6 +1709,15 @@ pub struct KadCallbackParts {
     pub peer_hello_port: u16,
     pub peer_user_hash: [u8; 16],
     pub file_hash: [u8; 16],
+    /// Other files the connection could as well be for, should the download of
+    /// `file_hash` have no use for it. Empty where only that one will do.
+    pub other_files: Vec<[u8; 16]>,
+    /// Whether the peer connected to grant its slot. Looked for only where it
+    /// has a say: with `other_files`.
+    pub slot_grant: SlotGrant,
+    /// The file we had asked the peer to call back for, where the connection
+    /// goes to another: the peer has answered that request all the same.
+    pub called_back_for: Option<[u8; 16]>,
     pub reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     pub writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
     /// True if EmuleInfo exchange was already done (obfuscated connections).
@@ -1742,6 +1751,17 @@ pub struct KadCallbackParts {
     pub answers_server_callback: bool,
 }
 
+/// Whether a peer connected to us to grant its upload slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotGrant {
+    /// Its `OP_ACCEPTUPLOADREQ` has been seen.
+    Seen,
+    /// It was given the time to send one, and did not.
+    NotSeen,
+    /// Not looked for.
+    Unknown,
+}
+
 /// Path B (eMule queued-source model) inbound reconnect index.
 ///
 /// Maps a queued-source peer's IPv4 → the set of `(file_hash, optional user
@@ -1770,18 +1790,23 @@ pub fn reconnect_user_hash(uh: Option<[u8; 16]>) -> Option<[u8; 16]> {
     uh.filter(|h| *h != [0u8; 16])
 }
 
-/// Pick a file hash for Path B diversion from the reconnect index entries at
-/// `peer_v4`. Prefers an exact non-zero user-hash match; falls back to
+/// The files a Path B connection could be for, from the reconnect index entries
+/// at `peer_v4`; [`inbound_file`] picks from them. Prefers exact non-zero
+/// user-hash matches; falls back to
 /// unknown-hash entries only when the peer hash is also unknown or there is
 /// no conflicting known-hash entry for a different user at this IP.
-pub(crate) fn path_b_divert_file(
+pub(crate) fn path_b_files(
     entries: &[([u8; 16], Option<[u8; 16]>)],
     peer_user_hash: [u8; 16],
-) -> Option<[u8; 16]> {
+) -> Vec<[u8; 16]> {
+    let of = |user: Option<[u8; 16]>| -> Vec<[u8; 16]> {
+        entries.iter().filter(|(_, uh)| *uh == user).map(|(fh, _)| *fh).collect()
+    };
     let peer_uh = reconnect_user_hash(Some(peer_user_hash));
     if let Some(puh) = peer_uh {
-        if let Some((fh, _)) = entries.iter().find(|(_, uh)| *uh == Some(puh)) {
-            return Some(*fh);
+        let exact = of(Some(puh));
+        if !exact.is_empty() {
+            return exact;
         }
         // Known peer identity but no matching entry — do not steal another
         // user's unknown-hash OnQueue row at the same NAT IP.
@@ -1789,18 +1814,228 @@ pub(crate) fn path_b_divert_file(
             .iter()
             .any(|(_, uh)| matches!(uh, Some(h) if *h != puh));
         if has_other_known {
-            return None;
+            return Vec::new();
         }
-        return entries
-            .iter()
-            .find(|(_, uh)| uh.is_none())
-            .map(|(fh, _)| *fh);
     }
-    // Peer Hello hash unknown: only match unknown-hash entries.
-    entries
+    // Only unknown-hash entries, whether or not the peer named itself.
+    of(None)
+}
+
+/// Which download a connection an uploader opened to us goes to, of those it
+/// `matched`: `None` when it matched none, and it is then not a download's.
+///
+/// Several of our downloads can have the same uploader, which has one place for
+/// us in its queue, for one file. Given to a download of another file, the
+/// connection was closed by it, and with it went the turn it had brought.
+///
+/// `held` is the file whose place we know we hold there
+/// ([`peer_sessions::file_held_at`]): any other download turns the connection
+/// away, so it goes to that one even where only another was matched. `last` is
+/// the file last asked for ([`peer_sessions::last_file_asked_of`]), for where no
+/// place is on record, as with an Ember uploader; it only picks among the
+/// matched. With neither known it is the first, as it always was. Without a
+/// place on record any of the matched would do, so the rest are kept for when
+/// the chosen download cannot take the connection.
+///
+/// [`peer_sessions::file_held_at`]: super::peer_sessions::file_held_at
+/// [`peer_sessions::last_file_asked_of`]: super::peer_sessions::last_file_asked_of
+pub(crate) fn inbound_file(
+    matched: &[[u8; 16]],
+    held: Option<[u8; 16]>,
+    last: Option<[u8; 16]>,
+) -> Option<InboundFile> {
+    let first = *matched.first()?;
+    if let Some(file) = held {
+        return Some(InboundFile { file, others: Vec::new() });
+    }
+    let file = last.filter(|file| matched.contains(file)).unwrap_or(first);
+    let others = matched.iter().copied().filter(|other| *other != file).collect();
+    Some(InboundFile { file, others })
+}
+
+/// What [`inbound_file`] chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InboundFile {
+    pub file: [u8; 16],
+    /// See [`KadCallbackParts::other_files`].
+    pub others: Vec<[u8; 16]>,
+}
+
+/// The download an uploader at `ip` that we are queued on is granting its slot
+/// to, from the reconnect index `entries` there.
+fn push_grant_file(
+    entries: &[([u8; 16], Option<[u8; 16]>)],
+    user_hash: [u8; 16],
+    ip: std::net::Ipv4Addr,
+    listen_port: u16,
+) -> Option<InboundFile> {
+    inbound_file(
+        &path_b_files(entries, user_hash),
+        super::peer_sessions::file_held_at(Some(user_hash), ip, listen_port),
+        super::peer_sessions::last_file_asked_of(Some(user_hash), ip, listen_port),
+    )
+}
+
+/// The download a LowID source on `server` has connected for, and whether it
+/// may be answering a request of ours. The one it was last asked to call back
+/// for, if it has yet to; a peer that connects unasked grants the slot it was
+/// last asked for.
+fn server_callback_file(
+    sources: &SourceManager,
+    server: (u32, u16),
+    user_hash: [u8; 16],
+    ip: std::net::Ipv4Addr,
+    listen_port: u16,
+) -> Option<(InboundFile, bool)> {
+    let (server_ip, server_port) = server;
+    let matched =
+        sources.find_answered_callback_files(server_ip, server_port, listen_port, Some(user_hash));
+    let awaited = matched
         .iter()
-        .find(|(_, uh)| uh.is_none())
-        .map(|(fh, _)| *fh)
+        .filter_map(|file| {
+            let asked = sources.callback_awaited_since(file, server_ip, server_port, listen_port, user_hash)?;
+            Some((asked, *file))
+        })
+        .max()
+        .map(|(_, file)| file);
+    let last = super::peer_sessions::last_file_asked_of(Some(user_hash), ip, listen_port);
+    let mut chosen = inbound_file(
+        &matched,
+        super::peer_sessions::file_held_at(Some(user_hash), ip, listen_port),
+        awaited.or(last),
+    )?;
+    if let (Some(_), Some(last)) = (awaited, last) {
+        // The answer is no grant, so another download would ask over it, and
+        // must not take the place of the one last asked for.
+        chosen.others.retain(|other| *other == last);
+    }
+    Some((chosen, awaited.is_some()))
+}
+
+/// How long a peer that could have connected for several downloads is given to
+/// grant its slot. A granter does so right behind its Hello, once it has found
+/// the file on its disk, and a peer after our files asks for them within a few
+/// seconds; only one that waits for us to speak is held up for all of it.
+const SLOT_GRANT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Look for a slot grant where more than one download could take the connection
+/// (`others`). Nothing else turns on it, so any other is handed over at once.
+async fn look_for_slot_grant(
+    reader: &mut Box<dyn AsyncRead + Unpin + Send>,
+    others: &[[u8; 16]],
+    preauth_deadline: Option<tokio::time::Instant>,
+) -> SlotGrant {
+    if others.is_empty() {
+        return SlotGrant::Unknown;
+    }
+    let until = tokio::time::Instant::now() + SLOT_GRANT_WAIT;
+    let until = preauth_deadline.map_or(until, |deadline| deadline.min(until));
+    if read_plain_slot_grant(reader, until).await {
+        SlotGrant::Seen
+    } else {
+        SlotGrant::NotSeen
+    }
+}
+
+/// A pending KAD callback a connection has answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnsweredKadCallback {
+    /// The download the connection goes to.
+    file: [u8; 16],
+    /// See [`KadCallbackParts::called_back_for`].
+    called_back_for: Option<[u8; 16]>,
+    origin: Option<crate::types::SourceOrigin>,
+}
+
+/// Take the pending callback that a connection from the peer answers, if any.
+///
+/// A peer that holds a place for us connects for that file, whichever we had
+/// asked it to call back for. Otherwise the connection is for the file asked:
+/// what it was last asked for before that says nothing of this answer.
+fn take_answered_kad_callback(
+    cbs: &mut HashMap<PendingKadCallbackKey, Vec<PendingKadCallbackEntry>>,
+    user_hash: [u8; 16],
+    ip: std::net::Ipv4Addr,
+    listen_port: u16,
+) -> Option<AnsweredKadCallback> {
+    let held = super::peer_sessions::file_held_at(Some(user_hash), ip, listen_port);
+    let mut lookup_keys: Vec<PendingKadCallbackKey> = Vec::new();
+    if user_hash != [0u8; 16] {
+        lookup_keys.push(PendingKadCallbackKey::SourceUserHash(user_hash));
+        let swapped = cuint128_swap(&user_hash);
+        if swapped != user_hash {
+            lookup_keys.push(PendingKadCallbackKey::SourceUserHash(swapped));
+        }
+    }
+    if !ip.is_unspecified() {
+        lookup_keys.push(PendingKadCallbackKey::SourceIp(ip));
+    }
+
+    for key in lookup_keys {
+        let Some(entries) = cbs.get_mut(&key) else {
+            continue;
+        };
+        // An address can be several people's, told apart by port; a hash cannot.
+        let by_address = matches!(key, PendingKadCallbackKey::SourceIp(_));
+        let port_fits = |e: &PendingKadCallbackEntry| {
+            listen_port == 0 || e.expected_tcp_port == 0 || e.expected_tcp_port == listen_port
+        };
+        let for_held = held.and_then(|file| {
+            entries.iter().position(|e| e.file_hash == file && (!by_address || port_fits(e)))
+        });
+        let match_idx = if for_held.is_some() {
+            for_held
+        } else if matches!(key, PendingKadCallbackKey::SourceUserHash(_)) {
+            if entries.len() == 1 {
+                Some(0)
+            } else {
+                // One firewalled source can serve several files.
+                // Prefer a matching advertised TCP port when present;
+                // otherwise attach the callback to the most recently
+                // registered request rather than arbitrary Vec[0].
+                let by_port = (listen_port > 0).then(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            entry.expected_tcp_port == 0 || entry.expected_tcp_port == listen_port
+                        })
+                        .max_by_key(|(_, entry)| entry.registered_at)
+                        .map(|(idx, _)| idx)
+                });
+                by_port.flatten().or_else(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, entry)| entry.registered_at)
+                        .map(|(idx, _)| idx)
+                })
+            }
+        } else {
+            entries.iter().position(port_fits)
+        };
+        if let Some(idx) = match_idx {
+            let entry = entries.remove(idx);
+            if entries.is_empty() {
+                cbs.remove(&key);
+            }
+            let file = held.unwrap_or(entry.file_hash);
+            return Some(AnsweredKadCallback {
+                file,
+                called_back_for: (file != entry.file_hash).then_some(entry.file_hash),
+                origin: entry.origin,
+            });
+        }
+    }
+    None
+}
+
+/// The TCP port a peer's Hello says it listens on, 0 when it is cut short.
+fn hello_listen_port(hello_data: &[u8]) -> u16 {
+    match hello_data.get(21..23) {
+        Some(port) => u16::from_le_bytes([port[0], port[1]]),
+        None => 0,
+    }
 }
 
 static RECONNECT_INDEX: std::sync::OnceLock<std::sync::Arc<std::sync::RwLock<ReconnectIndex>>> =
@@ -10003,6 +10238,9 @@ impl UploadHandler {
                             peer_hello_port: hello_caps.tcp_port,
                             peer_user_hash,
                             file_hash,
+                            other_files: Vec::new(),
+                            slot_grant: SlotGrant::Unknown,
+                            called_back_for: None,
                             reader: dyn_reader,
                             writer: dyn_writer,
                             // The secure inbound branch already answered with
@@ -10037,13 +10275,16 @@ impl UploadHandler {
                         let guard = idx.read().unwrap_or_else(|e| e.into_inner());
                         guard
                             .get(&peer_v4)
-                            .and_then(|entries| path_b_divert_file(entries, peer_user_hash))
-                            .map(|file_hash| (peer_v4, file_hash))
+                            .and_then(|entries| {
+                                let port = hello_listen_port(&hello_data);
+                                push_grant_file(entries, peer_user_hash, peer_v4, port)
+                            })
+                            .map(|chosen| (peer_v4, chosen))
                     }
                     _ => None,
                 };
                 if let (Some(_), StreamReader::Boxed(secure_reader)) =
-                    (secure_grant_file, &mut reader)
+                    (&secure_grant_file, &mut reader)
                 {
                     // Bounded like the first read after the Hello below.
                     let pre_request = std::time::Duration::from_secs(PRE_REQUEST_TIMEOUT_SECS);
@@ -10054,7 +10295,7 @@ impl UploadHandler {
                         secure_grant_file = None;
                     }
                 }
-                if let Some((peer_v4, file_hash)) = secure_grant_file {
+                if let Some((peer_v4, InboundFile { file: file_hash, others })) = secure_grant_file {
                     let (StreamReader::Boxed(dyn_reader), StreamWriter::Boxed(dyn_writer)) =
                         (reader, writer)
                     else {
@@ -10080,6 +10321,9 @@ impl UploadHandler {
                             peer_hello_port,
                             peer_user_hash,
                             file_hash,
+                            other_files: others,
+                            slot_grant: SlotGrant::Seen,
+                            called_back_for: None,
                             reader: dyn_reader,
                             writer: dyn_writer,
                             // As for the connect-back above: the secure branch
@@ -10125,66 +10369,8 @@ impl UploadHandler {
                 }
                 cbs.retain(|_, v| !v.is_empty());
 
-                let mut lookup_keys: Vec<PendingKadCallbackKey> = Vec::new();
-                if peer_user_hash != [0u8; 16] {
-                    lookup_keys.push(PendingKadCallbackKey::SourceUserHash(peer_user_hash));
-                    let swapped = cuint128_swap(&peer_user_hash);
-                    if swapped != peer_user_hash {
-                        lookup_keys.push(PendingKadCallbackKey::SourceUserHash(swapped));
-                    }
-                }
-                if !peer_v4.is_unspecified() {
-                    lookup_keys.push(PendingKadCallbackKey::SourceIp(peer_v4));
-                }
-
-                let mut matched: Option<([u8; 16], Option<crate::types::SourceOrigin>)> = None;
-                'outer: for key in lookup_keys {
-                    let Some(entries) = cbs.get_mut(&key) else {
-                        continue;
-                    };
-                    let match_idx = if matches!(key, PendingKadCallbackKey::SourceUserHash(_)) {
-                        if entries.len() == 1 {
-                            Some(0)
-                        } else {
-                            // One firewalled source can serve several files.
-                            // Prefer a matching advertised TCP port when present;
-                            // otherwise attach the callback to the most recently
-                            // registered request rather than arbitrary Vec[0].
-                            let by_port = (peer_hello_port > 0).then(|| {
-                                entries
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, entry)| {
-                                        entry.expected_tcp_port == 0
-                                            || entry.expected_tcp_port == peer_hello_port
-                                    })
-                                    .max_by_key(|(_, entry)| entry.registered_at)
-                                    .map(|(idx, _)| idx)
-                            });
-                            by_port.flatten().or_else(|| {
-                                entries
-                                    .iter()
-                                    .enumerate()
-                                    .max_by_key(|(_, entry)| entry.registered_at)
-                                    .map(|(idx, _)| idx)
-                            })
-                        }
-                    } else {
-                        entries.iter().position(|e| {
-                            peer_hello_port == 0
-                                || e.expected_tcp_port == 0
-                                || e.expected_tcp_port == peer_hello_port
-                        })
-                    };
-                    if let Some(idx) = match_idx {
-                        let entry = entries.remove(idx);
-                        if entries.is_empty() {
-                            cbs.remove(&key);
-                        }
-                        matched = Some((entry.file_hash, entry.origin));
-                        break 'outer;
-                    }
-                }
+                let matched =
+                    take_answered_kad_callback(&mut cbs, peer_user_hash, peer_v4, peer_hello_port);
 
                 if matched.is_none() && !cbs.is_empty() {
                     // Diagnostic: an inbound connection arrived while we were
@@ -10215,7 +10401,7 @@ impl UploadHandler {
                 }
                 matched
             };
-            if let Some((file_hash, callback_origin)) = callback_file {
+            if let Some(AnsweredKadCallback { file: file_hash, called_back_for, origin }) = callback_file {
                 info!(
                     "Recognized KAD callback connection from {peer_addr} for file {}",
                     hex::encode(file_hash)
@@ -10242,12 +10428,15 @@ impl UploadHandler {
                     peer_hello_port,
                     peer_user_hash,
                     file_hash,
+                    other_files: Vec::new(),
+                    slot_grant: SlotGrant::Unknown,
+                    called_back_for,
                     reader: dyn_reader,
                     writer: dyn_writer,
                     emule_info_done: emule_done,
                     peer_caps: hello_caps.clone(),
                     friend_ember_hash: None,
-                    origin: callback_origin,
+                    origin,
                     answers_server_callback: false,
                 };
                 let _ = self.kad_callback_tx.send(parts).await;
@@ -10267,18 +10456,18 @@ impl UploadHandler {
                 0
             };
             {
-                let server_callback_file = {
+                let answered = {
                     let server_addr = self.shared_server_addr.read().await;
                     if let Some(addr) = *server_addr {
                         if let std::net::IpAddr::V4(v4) = addr.ip() {
                             let sm = self.source_manager.read().await;
-                            let matches = sm.find_answered_callback_files(
-                                u32::from_le_bytes(v4.octets()),
-                                addr.port(),
+                            server_callback_file(
+                                &sm,
+                                (u32::from_le_bytes(v4.octets()), addr.port()),
+                                peer_user_hash,
+                                peer_v4,
                                 peer_hello_port,
-                                Some(peer_user_hash),
-                            );
-                            matches.into_iter().next()
+                            )
                         } else {
                             None
                         }
@@ -10286,12 +10475,12 @@ impl UploadHandler {
                         None
                     }
                 };
-                if let Some(file_hash) = server_callback_file {
+                if let Some((InboundFile { file: file_hash, others }, asked)) = answered {
                     info!(
                         "Recognized server callback connection from {peer_addr} (port {peer_hello_port}) for file {}",
                         hex::encode(file_hash)
                     );
-                    let (dyn_reader, dyn_writer, emule_done) = match (reader, writer) {
+                    let (mut dyn_reader, dyn_writer, emule_done) = match (reader, writer) {
                         (StreamReader::Plain(r), StreamWriter::Plain(w)) => (
                             Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
                             Box::new(w) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
@@ -10307,12 +10496,21 @@ impl UploadHandler {
                             return Ok(());
                         }
                     };
+                    // One we asked to call back waits for us to speak.
+                    let slot_grant = if asked {
+                        SlotGrant::Unknown
+                    } else {
+                        look_for_slot_grant(&mut dyn_reader, &others, preauth_deadline).await
+                    };
                     let parts = KadCallbackParts {
                         peer_ip: peer_v4,
                         peer_port: peer_addr.port(),
                         peer_hello_port,
                         peer_user_hash,
                         file_hash,
+                        other_files: others,
+                        slot_grant,
+                        called_back_for: None,
                         reader: dyn_reader,
                         writer: dyn_writer,
                         emule_info_done: emule_done,
@@ -10342,21 +10540,21 @@ impl UploadHandler {
         // sources). Done BEFORE recording an upload request for abuse tracking
         // so a legitimate reconnect is never counted against the peer.
         if let Some(peer_v4) = diversion_ip {
-            let divert_file: Option<[u8; 16]> = {
+            let divert_file = {
                 let idx = reconnect_index();
                 let guard = idx.read().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .get(&peer_v4)
-                    .and_then(|entries| path_b_divert_file(entries, peer_user_hash))
+                guard.get(&peer_v4).and_then(|entries| {
+                    push_grant_file(entries, peer_user_hash, peer_v4, hello_listen_port(&hello_data))
+                })
             };
-            if let Some(file_hash) = divert_file {
+            if let Some(InboundFile { file: file_hash, others }) = divert_file {
                 info!(
                     "Inbound reconnect from {peer_addr} (user={}) matches a queued source for file {} — diverting to active download (Path B push-grant)",
                     crate::security::short_hash(&peer_user_hash),
                     hex::encode(file_hash),
                 );
                 crate::network::ed2k::multi_source::note_push_grant_diversion();
-                let (dyn_reader, dyn_writer, emule_done): (
+                let (mut dyn_reader, dyn_writer, emule_done): (
                     Box<dyn tokio::io::AsyncRead + Unpin + Send>,
                     Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
                     bool,
@@ -10372,6 +10570,8 @@ impl UploadHandler {
                         return Ok(());
                     }
                 };
+                let slot_grant =
+                    look_for_slot_grant(&mut dyn_reader, &others, preauth_deadline).await;
                 // Path-B peers are HighID push-grants, not server-LowID
                 // callbacks, so this listening port won't match a LowID row; we
                 // still carry it to keep the struct consistently populated.
@@ -10386,6 +10586,9 @@ impl UploadHandler {
                     peer_hello_port,
                     peer_user_hash,
                     file_hash,
+                    other_files: others,
+                    slot_grant,
+                    called_back_for: None,
                     reader: dyn_reader,
                     writer: dyn_writer,
                     emule_info_done: emule_done,
@@ -17294,6 +17497,13 @@ fn sent_ahead_of_slot_grant(proto: u8, opcode: u8) -> bool {
     proto == OP_EMULEPROT && matches!(opcode, OP_SECIDENTSTATE | OP_EMBER_FRIEND_REQ)
 }
 
+/// The same over a plain connection. The legacy `OP_EMULEINFO` comes from
+/// Ember before 1.7, and eMule may want its own address first.
+fn sent_ahead_of_plain_slot_grant(proto: u8, opcode: u8) -> bool {
+    proto == OP_EMULEPROT
+        && matches!(opcode, OP_SECIDENTSTATE | OP_EMBER_HELLO | OP_EMULEINFO | OP_PUBLICIP_REQ)
+}
+
 /// Read a friend's secure connection past its Hello up to the
 /// `OP_ACCEPTUPLOADREQ` of a slot grant, or to the first packet that rules
 /// one out, and say whether it was a grant. Either way `reader` is rewound:
@@ -17324,6 +17534,49 @@ async fn read_secure_slot_grant(
             Err(e) => break Err(e),
         }
     };
+    let RecordingReader { inner, seen } = recording;
+    *reader = Box::new(AsyncReadExt::chain(std::io::Cursor::new(seen), inner));
+    granted
+}
+
+/// Whether a plain connection opens with a slot grant, read past what may come
+/// ahead of one until `until` at the latest. `reader` is rewound, also where a
+/// packet was cut short or the read failed, for the download to meet that.
+///
+/// eMule has one connection for both directions, and asks for the file it wants
+/// of us just ahead of its accept. So a request does not rule a grant out, but
+/// it has to follow at once.
+async fn read_plain_slot_grant(
+    reader: &mut Box<dyn AsyncRead + Unpin + Send>,
+    until: tokio::time::Instant,
+) -> bool {
+    const MAX_PACKETS: usize = 8;
+    const MAX_BYTES: usize = 64 * 1024;
+    const AFTER_REQUEST: std::time::Duration = std::time::Duration::from_millis(500);
+    let mut recording = RecordingReader {
+        inner: std::mem::replace(reader, Box::new(tokio::io::empty())),
+        seen: Vec::new(),
+    };
+    let mut until = until;
+    let mut granted = false;
+    for _ in 0..MAX_PACKETS {
+        let read = read_packet_async_inner(&mut recording);
+        let Ok(Ok((proto, opcode, _))) = tokio::time::timeout_at(until, read).await else {
+            break;
+        };
+        if (proto, opcode) == (OP_EDONKEYHEADER, OP_ACCEPTUPLOADREQ) {
+            granted = true;
+            break;
+        }
+        if super::peer_sessions::is_request_to_us(proto, opcode) {
+            until = until.min(tokio::time::Instant::now() + AFTER_REQUEST);
+        } else if !sent_ahead_of_plain_slot_grant(proto, opcode) {
+            break;
+        }
+        if recording.seen.len() > MAX_BYTES {
+            break;
+        }
+    }
     let RecordingReader { inner, seen } = recording;
     *reader = Box::new(AsyncReadExt::chain(std::io::Cursor::new(seen), inner));
     granted
@@ -18158,14 +18411,150 @@ mod scoring_tests {
             (file_b, reconnect_user_hash(Some([0u8; 16]))),
         ];
         assert_eq!(normalized[1].1, None);
-        assert_eq!(path_b_divert_file(&normalized, user_a), Some(file_a));
+        assert_eq!(path_b_files(&normalized, user_a), [file_a]);
         // Unknown peer Hello may match unknown-hash OnQueue rows only.
-        assert_eq!(path_b_divert_file(&normalized, [0u8; 16]), Some(file_b));
+        assert_eq!(path_b_files(&normalized, [0u8; 16]), [file_b]);
         // Different known user must not steal via the unknown-hash fallback
         // while another known-hash entry exists at this IP.
-        assert_eq!(path_b_divert_file(&normalized, user_b), None);
+        assert!(path_b_files(&normalized, user_b).is_empty());
         let unknown_only = vec![(file_b, None)];
-        assert_eq!(path_b_divert_file(&unknown_only, [0u8; 16]), Some(file_b));
+        assert_eq!(path_b_files(&unknown_only, [0u8; 16]), [file_b]);
+        assert_eq!(path_b_files(&unknown_only, user_a), [file_b]);
+        let shared = vec![(file_a, Some(user_a)), (file_b, Some(user_a)), (file_b, Some(user_b))];
+        assert_eq!(path_b_files(&shared, user_a), [file_a, file_b], "every download queued at it");
+    }
+
+    /// Two downloads with one uploader: its connection goes to the one it has
+    /// queued us for, which was a matter of which came first.
+    #[test]
+    fn an_uploader_two_downloads_share_is_given_to_the_one_it_queued() {
+        let (a, b, c) = ([0x31u8; 16], [0x32u8; 16], [0x33u8; 16]);
+        let to = |file, others: &[[u8; 16]]| Some(InboundFile { file, others: others.to_vec() });
+        assert_eq!(inbound_file(&[], Some(a), Some(b)), None, "matched by nothing, it is not a download's");
+        assert_eq!(inbound_file(&[a, b], None, None), to(a, &[b]), "nothing known: as before");
+        assert_eq!(inbound_file(&[a, b, c], None, Some(b)), to(b, &[a, c]), "the rest in case it cannot");
+        assert_eq!(inbound_file(&[a, b], None, Some(c)), to(a, &[b]), "last asked for something not waiting");
+        assert_eq!(inbound_file(&[a, b], Some(b), Some(a)), to(b, &[]), "the place counts for more");
+        assert_eq!(inbound_file(&[a], Some(b), None), to(b, &[]), "the matched one would turn it away");
+    }
+
+    /// The same with the records themselves: whichever the choice sends it to is
+    /// one the A4AF check there lets ask.
+    #[test]
+    fn the_download_chosen_for_a_connection_does_not_turn_it_away() {
+        use crate::network::ed2k::peer_sessions as ps;
+        let (a, b) = ([0x34u8; 16], [0x35u8; 16]);
+        let (user, ip) = ([0x36u8; 16], std::net::Ipv4Addr::new(203, 0, 113, 77));
+        let entries = [(a, Some(user)), (b, Some(user))];
+        let choose = |entries: &[_]| push_grant_file(entries, user, ip, 4662).unwrap().file;
+        let turned_away = |file: [u8; 16]| {
+            // As the worker asks it: the connection's own port and the Hello's.
+            ps::queued_for_other_file(Some(user), ip, &[51_234, 4662], &file).is_some()
+        };
+        for held in [a, b] {
+            drop(ps::claim_file(Some(user), ip, &[4662], held));
+            for listed in [&entries[..], &entries[..1], &entries[1..]] {
+                assert_eq!(choose(listed), held);
+                assert!(!turned_away(choose(listed)));
+            }
+            assert!(turned_away(if held == a { b } else { a }), "which is how the turn was lost");
+            ps::release_file_claims(&held);
+        }
+        // An Ember uploader leaves no place on record, only what it was asked.
+        ps::note_upload_request(Some(user), ip, &[4662], b);
+        assert_eq!(choose(&entries), b);
+        ps::release_file_claims(&b);
+        assert_eq!(choose(&entries), a);
+    }
+
+    /// The same for a source we ask, through a buddy, to call back.
+    #[test]
+    fn an_answered_kad_callback_goes_to_the_file_the_peer_has_us_queued_for() {
+        use crate::network::ed2k::peer_sessions as ps;
+        let (a, b, c) = ([0x37u8; 16], [0x38u8; 16], [0x39u8; 16]);
+        let (user, ip) = ([0x3Au8; 16], std::net::Ipv4Addr::new(203, 0, 113, 78));
+        let entry = |file_hash, registered_at| PendingKadCallbackEntry {
+            file_hash,
+            expected_tcp_port: 0,
+            registered_at,
+            origin: None,
+        };
+        for key in [PendingKadCallbackKey::SourceUserHash(user), PendingKadCallbackKey::SourceIp(ip)] {
+            let pending = || HashMap::from([(key, vec![entry(a, 2), entry(b, 1)])]);
+            let take = |cbs: &mut HashMap<_, Vec<_>>| {
+                let got = take_answered_kad_callback(cbs, user, ip, 4662)?;
+                let left: Vec<_> = cbs.values().flatten().map(|e: &PendingKadCallbackEntry| e.file_hash).collect();
+                Some((got.file, got.called_back_for, left))
+            };
+            assert_eq!(take(&mut HashMap::new()), None);
+
+            // A request is newer than whatever was last asked for.
+            ps::note_upload_request(Some(user), ip, &[4662], b);
+            assert_eq!(take(&mut pending()), Some((a, None, vec![b])), "no place known: as before");
+            ps::release_file_claims(&b);
+
+            drop(ps::claim_file(Some(user), ip, &[4662], b));
+            assert_eq!(take(&mut pending()), Some((b, None, vec![a])), "its own request is the one used up");
+            ps::release_file_claims(&b);
+
+            drop(ps::claim_file(Some(user), ip, &[4662], c));
+            assert_eq!(take(&mut pending()), Some((c, Some(a), vec![b])), "and the one asked for is told");
+            ps::release_file_claims(&c);
+        }
+
+        // Someone else at that address was asked for the file we hold a place for.
+        let theirs = PendingKadCallbackEntry { expected_tcp_port: 5000, ..entry(a, 1) };
+        let mut cbs = HashMap::from([(PendingKadCallbackKey::SourceIp(ip), vec![theirs])]);
+        drop(ps::claim_file(Some(user), ip, &[4662], a));
+        assert_eq!(take_answered_kad_callback(&mut cbs, user, ip, 4662), None);
+        assert_eq!(cbs.len(), 1, "their answer is still to come");
+        ps::release_file_claims(&a);
+    }
+
+    /// The same for a LowID source on our server, which also connects unasked to
+    /// grant the slot, long after the callback that queued us.
+    #[test]
+    fn a_lowid_source_is_given_to_the_download_it_connects_for() {
+        use crate::network::ed2k::peer_sessions as ps;
+        let (a, b) = ([0x3Bu8; 16], [0x3Cu8; 16]);
+        let (user, ip) = ([0x3Du8; 16], std::net::Ipv4Addr::new(203, 0, 113, 79));
+        let server = (u32::from_le_bytes([203, 0, 113, 80]), 4661);
+        let mut sm = SourceManager::new();
+        for file in [a, b] {
+            sm.register_lowid_source(file, 5, 4662, server.0, server.1, user, 0, None);
+        }
+        let choose = |sm: &SourceManager| server_callback_file(sm, server, user, ip, 4662);
+        let to = |file, others: &[[u8; 16]], asked| {
+            Some((InboundFile { file, others: others.to_vec() }, asked))
+        };
+        assert_eq!(choose(&sm), None, "never asked to call back");
+
+        for (asked, other) in [(a, b), (b, a)] {
+            // Both confirmed as this peer's, neither awaiting an answer.
+            sm.mark_callback_sent(&a, 5);
+            sm.mark_callback_sent(&b, 5);
+            sm.link_lowid_callback_identity(server.0, server.1, 4662, user);
+            ps::note_upload_request(Some(user), ip, &[4662], asked);
+            assert_eq!(choose(&sm), to(asked, &[other], false), "unasked, it grants what it was last asked for");
+
+            sm.mark_callback_sent(&other, 5);
+            assert_eq!(choose(&sm), to(other, &[asked], true), "asked to call back, it answers that");
+            ps::note_upload_request(Some(user), ip, &[4662], other);
+            assert_eq!(choose(&sm), to(other, &[], true), "and no other takes the place it has there");
+
+            drop(ps::claim_file(Some(user), ip, &[4662], asked));
+            assert_eq!(choose(&sm), to(asked, &[], true), "the place counts for more");
+            ps::release_file_claims(&asked);
+        }
+    }
+
+    #[test]
+    fn the_listen_port_is_read_from_a_whole_hello_only() {
+        let mut hello = vec![0u8; 22];
+        assert_eq!(hello_listen_port(&hello), 0);
+        hello.push(0x12);
+        hello[21] = 0x36;
+        assert_eq!(hello_listen_port(&hello), 0x1236);
     }
 
     #[test]
@@ -19174,8 +19563,8 @@ mod handshake_read_and_identity_tests {
         let file_hash = [0x5A; 16];
         let friend_user_hash = [0x17; 16];
         assert_eq!(
-            path_b_divert_file(&[(file_hash, Some(friend_user_hash))], friend_user_hash),
-            Some(file_hash)
+            path_b_files(&[(file_hash, Some(friend_user_hash))], friend_user_hash),
+            [file_hash]
         );
 
         let opening = [
@@ -19222,6 +19611,84 @@ mod handshake_read_and_identity_tests {
         .await
         .unwrap());
         assert_eq!(read_bytes(&mut reader, sent.len()).await, sent);
+    }
+
+    /// Where two downloads could take a plain connection, a slot grant is found
+    /// behind all that may come ahead of it, and all of it is read again.
+    #[tokio::test]
+    async fn a_slot_grant_is_found_on_a_plain_connection() {
+        let hello = frame(OP_EMULEPROT, OP_EMBER_HELLO, &[7; 20]);
+        let challenge = frame(OP_EMULEPROT, OP_SECIDENTSTATE, &[2, 1, 2, 3, 4]);
+        let legacy = frame(OP_EMULEPROT, OP_EMULEINFO, &[0xAB, 0xCD]);
+        let accept = frame(OP_EDONKEYHEADER, OP_ACCEPTUPLOADREQ, &[]);
+        let request = frame(OP_EDONKEYHEADER, OP_REQUESTFILENAME, &[0x5A; 16]);
+        let multipacket = frame(OP_EMULEPROT, OP_MULTIPACKET, &[0x5A; 17]);
+        let friend = frame(OP_EMULEPROT, OP_EMBER_FRIEND_REQ, b"nick");
+        for (sent, expected) in [
+            (vec![&accept], SlotGrant::Seen),
+            (vec![&hello, &challenge, &accept], SlotGrant::Seen),
+            (vec![&legacy, &hello, &challenge, &accept], SlotGrant::Seen),
+            (vec![&challenge, &request, &multipacket, &accept], SlotGrant::Seen),
+            (vec![&challenge, &request], SlotGrant::NotSeen),
+            (vec![&multipacket], SlotGrant::NotSeen),
+            (vec![&friend, &accept], SlotGrant::NotSeen),
+            (vec![&challenge; 9], SlotGrant::NotSeen),
+        ] {
+            let sent: Vec<u8> = sent.into_iter().flatten().copied().collect();
+            let (mut peer, ours) = tokio::io::duplex(1024);
+            peer.write_all(&sent).await.unwrap();
+            let mut reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(ours);
+            let found = tokio::time::timeout(
+                Duration::from_secs(5),
+                look_for_slot_grant(&mut reader, &[[1; 16]], None),
+            );
+            assert_eq!(found.await.expect("a request is not waited on for long"), expected);
+            assert_eq!(read_bytes(&mut reader, sent.len()).await, sent, "nothing lost");
+        }
+    }
+
+    /// Silence, and a packet that stops midway or trickles in, hold a
+    /// connection no longer than the deadline; with one download to go to it is
+    /// not held at all.
+    #[tokio::test]
+    async fn looking_for_a_slot_grant_ends_at_its_deadline() {
+        let challenge = frame(OP_EMULEPROT, OP_SECIDENTSTATE, &[2, 1, 2, 3, 4]);
+        let two = vec![[1u8; 16]];
+        for (sent, others) in [(&challenge[..], &two), (&challenge[..8], &two), (&challenge[..], &vec![])] {
+            let (mut peer, ours) = tokio::io::duplex(1024);
+            peer.write_all(sent).await.unwrap();
+            let mut reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(ours);
+            let deadline = Some(tokio::time::Instant::now() + Duration::from_millis(30));
+            let deadline = if others.is_empty() { None } else { deadline };
+            let found = tokio::time::timeout(
+                Duration::from_secs(5),
+                look_for_slot_grant(&mut reader, others, deadline),
+            )
+            .await
+            .expect("not held up");
+            assert_eq!(found, if others.is_empty() { SlotGrant::Unknown } else { SlotGrant::NotSeen });
+            peer.write_all(b"the rest").await.unwrap();
+            let all = [sent, b"the rest"].concat();
+            assert_eq!(read_bytes(&mut reader, all.len()).await, all, "nothing lost");
+        }
+
+        let (mut peer, ours) = tokio::io::duplex(1024);
+        let trickle = tokio::spawn(async move {
+            for byte in challenge.iter().cycle() {
+                if peer.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(ours);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+        let found = tokio::time::timeout(
+            Duration::from_secs(5),
+            look_for_slot_grant(&mut reader, &two, Some(deadline)),
+        );
+        assert_eq!(found.await.expect("not held up"), SlotGrant::NotSeen);
+        trickle.abort();
     }
 
     /// More than a granter ever sends ahead of its accept is no grant, and
