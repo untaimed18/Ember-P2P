@@ -13,6 +13,10 @@
     // `stopTransfersBatch` import sat in the transfers page through every CI
     // run. This is the lint that catches that class on the way in.
     "noUnusedLocals": true,
+    // Past 20 MB of JavaScript, which the generated translations alone come to,
+    // svelte-check otherwise looks at nothing and reports 0 errors. An import of
+    // something that does not exist reached the app that way, as a 500 page.
+    "disableSizeLimit": true,
     "moduleResolution": "bundler"
   }
   // Path aliases are handled by https://svelte.dev/docs/kit/configuration#alias

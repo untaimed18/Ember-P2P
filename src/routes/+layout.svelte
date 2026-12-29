@@ -64,7 +64,7 @@
   } from '$lib/api/security';
   import {
     addActionToast, addToast, clearAllToasts, flushToastActions, onPendingUndoChange, reloadAfterToastActions,
-    setToastMessage, toastError, toastSuccess, toastInfo, toastWarning, toasts, toastsFor,
+    setToastMessage, toast as toastInfo, toastError, toastSuccess, toastWarning, toasts, toastsFor,
   } from '$lib/stores/toast';
   const channelToasts = toastsFor('channels');
   const libraryToasts = toastsFor('library');
