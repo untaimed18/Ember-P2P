@@ -1230,6 +1230,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         // Off until the user (or auto_connect_server) calls
         // `initiate_server_connect`, which flips this on for drop recovery.
         server_auto_reconnect: false,
+        server_reconnect_held_by_filter: false,
         server_reconnect_failures: 0,
         server_reconnect_network_down: false,
         server_last_attempt_failed: false,
@@ -2744,6 +2745,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         let geoip_for_load = geoip.clone();
         let geoip_dir = geoip_resource_dir.clone();
         Some(tokio::task::spawn_blocking(move || {
+            remove_ipfilter_leftovers(ipfilter_path.parent().unwrap_or(Path::new(".")));
             // An empty file means no ranges, as an absent one does; read as a
             // damaged list it would block every peer.
             if std::fs::metadata(&ipfilter_path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {

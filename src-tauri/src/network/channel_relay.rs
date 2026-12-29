@@ -188,7 +188,11 @@ pub(super) async fn maybe_dial_channel_neighbors(
             continue;
         }
         let node_id = ember::dht::EmberNodeId(ember::channel::channel_id_from_pubkey(&peer_pubkey));
-        if state.ember_dht.routing().get_contact(&node_id).is_some() {
+        // One at an address we refuse is reached by a tunnel or not at all.
+        let direct = state.ember_dht.routing().get_contact(&node_id);
+        let tunnel = state.channel_relay_outboxes.contains_key(&peer_pubkey)
+            || state.channel_relay_pending.contains(&peer_pubkey);
+        if direct.is_some_and(|contact| tunnel || !channel_address_refused(state, contact)) {
             continue;
         }
         state.channel_neighbor_lookup_at.insert(peer_pubkey, now);
@@ -414,7 +418,15 @@ pub(super) async fn apply_channel_neighbor_lookup(
     state
         .channel_neighbor_lookup_inflight
         .remove(&result.peer_pubkey);
-    if let Some((ip, port)) = result.endpoint {
+    // Held already, so looked up only as its address is refused: a ping would
+    // change nothing about that.
+    let node_id = ember::dht::EmberNodeId(ember::channel::channel_id_from_pubkey(&result.peer_pubkey));
+    let refused = state
+        .ember_dht
+        .routing()
+        .get_contact(&node_id)
+        .is_some_and(|contact| channel_address_refused(state, contact));
+    if let Some((ip, port)) = result.endpoint.filter(|_| !refused) {
         if !(state.external_ip == Some(ip) && port == advertised_udp_port(state)) {
             // Channel peers resolve over Ember UDP and must never enter the
             // friend-privilege set. This path only DHT-PINGs.

@@ -110,6 +110,18 @@ pub async fn bounded_send<T: Send>(
     }
 }
 
+/// Room in the queue for one command, waited for as [`bounded_send`] does. For
+/// a change that is saved first and must then reach the network task.
+pub async fn bounded_reserve<T: Send>(
+    sender: &tokio::sync::mpsc::Sender<T>,
+) -> Result<tokio::sync::mpsc::Permit<'_, T>, String> {
+    match tokio::time::timeout(CMD_SEND_TIMEOUT, sender.reserve()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(coded("network_busy", "The network task is unavailable")),
+        Err(_) => Err(coded("network_timeout", "The network is not responding")),
+    }
+}
+
 /// Await a oneshot reply from the network task with [`CMD_REPLY_TIMEOUT`].
 ///
 /// Drop-in replacement for `rx.await.map_err(|_| coded(dropped_code, msg))`:

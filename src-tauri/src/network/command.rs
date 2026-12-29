@@ -1778,7 +1778,7 @@ async fn handle_command_inner(
                 let primary_ok = match source_addr.ip() {
                     std::net::IpAddr::V4(primary_v4) => {
                         seen_addrs.insert((primary_v4, source_addr.port()));
-                        is_source_admissible(state, primary_v4, source_addr.port(), None)
+                        admit_new_source(state, primary_v4, source_addr.port(), None)
                     }
                     _ => false,
                 };
@@ -1800,7 +1800,7 @@ async fn handle_command_inner(
                         Ok(ip) => ip,
                         Err(_) => continue,
                     };
-                    if !is_source_admissible(state, parsed_ip, *extra_port, None) {
+                    if !admit_new_source(state, parsed_ip, *extra_port, None) {
                         continue;
                     }
                     if !seen_addrs.insert((parsed_ip, *extra_port)) {
@@ -4484,6 +4484,7 @@ async fn handle_command_inner(
             let contacts: Vec<_> = contacts
                 .into_iter()
                 .take(applied_bootstrap_contact_count(declared_count))
+                .filter(|contact| kad_contact_allowed(state, contact.ip))
                 .collect();
             // Insert-only: a supplied list is hearsay about contacts we may
             // already know better (`RoutingTable::insert_if_new`).
@@ -4576,20 +4577,23 @@ async fn handle_command_inner(
                     "Removed IP filter range {start_ip} - {end_ip}, total ranges: {}",
                     state.ip_filter.range_count()
                 );
-                state.server_list.mark_filtered(&state.ip_filter, settings.filter_servers_by_ip);
+                apply_server_ip_filter(state, shared_server_addr, app_handle, settings.filter_servers_by_ip).await;
             } else {
                 debug!("RemoveIpRange: no matching range {start_ip} - {end_ip}, or the list is still loading");
             }
         }
 
         NetworkCommand::UndoIpRangeEdit { edit, rest, tx } => {
-            undo_range_edit(state, edit, &rest);
+            if !undo_range_edit(state, edit, &rest) {
+                let _ = tx.send(false);
+                return;
+            }
             state
                 .ip_filter
                 .update_shared_snapshot(&state.shared_ip_filter);
             state.routing_table.evict_filtered_contacts();
             apply_server_ip_filter(state, shared_server_addr, app_handle, settings.filter_servers_by_ip).await;
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
 
         NetworkCommand::SetIpFilterEnabled { enabled } => {
@@ -4795,6 +4799,8 @@ async fn handle_command_inner(
             // verified bytes claim, because honouring them would let one
             // pasted link put contacts straight into lookup and publish
             // target selection.
+            let contacts: Vec<_> =
+                contacts.into_iter().filter(|contact| kad_contact_allowed(state, contact.ip)).collect();
             let count = contacts.len();
             info!("KAD bootstrap from {count} downloaded contact(s)");
             for c in &contacts {
@@ -5002,6 +5008,7 @@ async fn handle_command_inner(
 
         NetworkCommand::DisconnectServer => {
             info!("Disconnecting from ed2k server");
+            state.server_reconnect_held_by_filter = false;
             state.server_auto_reconnect = false;
             if let Some(handle) = state.pending_server_connect.take() {
                 handle.abort();

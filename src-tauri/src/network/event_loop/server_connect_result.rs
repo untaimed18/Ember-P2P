@@ -63,6 +63,7 @@ pub(in crate::network) async fn on_server_connect_result(
                                 app_handle,
                                 &format!("preferred server {ip}:{port} blocked by IP filter"),
                             );
+                            state.server_reconnect_held_by_filter = true;
                         }
                         return;
                     }
@@ -552,6 +553,7 @@ async fn follow_moved_server(
         let _ = app_handle.emit("server-status-changed", serde_json::json!({ "status": "disconnected" }));
         if state.server_auto_reconnect {
             abandon_server_auto_reconnect(state, app_handle, &format!("server {new_ip}:{port}: {reason}"));
+            state.server_reconnect_held_by_filter = matches!(reason, ServerDialRefusal::BlockedByIpFilter);
         }
     }
 }

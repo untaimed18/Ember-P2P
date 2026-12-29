@@ -516,6 +516,9 @@ pub(super) async fn send_ember_dht_frame_established(
     if !ember_has_live_session(state, contact) {
         return false;
     }
+    if channel_address_refused(state, contact) {
+        return false;
+    }
     match state
         .ember_transport
         .prepare_outgoing(contact.addr, Some(&contact.noise_pub), frame)
@@ -659,9 +662,15 @@ pub(super) async fn fanout_channel_gossip_retry(
     } else {
         state.ember_dht.build_channel_msg(body.clone()).1
     };
+    let mut tunnelled = Vec::new();
     for (pk, contact) in direct {
         if send_ember_dht_frame_established(socket, state, &contact, &frame).await {
             delivered = true;
+            // One whose filter refuses our address opens a tunnel to us, and
+            // drops what comes direct without a word. The line goes both ways.
+            if state.channel_relay_outboxes.contains_key(&pk) {
+                tunnelled.push(pk);
+            }
         } else {
             missing.push(pk);
         }
@@ -690,7 +699,7 @@ pub(super) async fn fanout_channel_gossip_retry(
     {
         delivered = true;
     }
-    for pk in &missing {
+    for pk in missing.iter().chain(&tunnelled) {
         if let Some((_, tx)) = state.channel_relay_outboxes.get(pk) {
             if tx.try_send(body.clone()).is_ok() {
                 state.ember_dht_overhead.record_upload(body.len() as u64);
@@ -730,6 +739,16 @@ pub(super) async fn overlay_forward_channel_gossip(
     overlay_send_channel_gossip(socket, state, channel_id, body, missing, &hops, via_members).await
 }
 
+/// Whether room frames neither go to nor come from this contact's address, as
+/// it is on the user's list or banned (`ember_non_dht_ip_filtered`). They reach
+/// the member through another one, or a tunnel (`channel_relay`).
+pub(super) fn channel_address_refused(state: &NetworkState, contact: &ember::dht::EmberContact) -> bool {
+    match contact.addr.ip().to_canonical() {
+        IpAddr::V4(ip) => is_public_address_refused(state, ip, state.ip_filter.ranges_ready()),
+        IpAddr::V6(_) => false,
+    }
+}
+
 /// Live-session hops an overlay relay for `missing` could go through, and
 /// whether they are room members rather than the non-member fallback.
 ///
@@ -753,7 +772,7 @@ pub(super) fn overlay_channel_hops(
             let node_id = ember::dht::EmberNodeId(ember::channel::channel_id_from_pubkey(pk));
             state.ember_dht.routing().get_contact(&node_id).cloned()
         })
-        .filter(|c| ember_has_live_session(state, c))
+        .filter(|c| ember_has_live_session(state, c) && !channel_address_refused(state, c))
         .take(3)
         .collect();
     // No non-member fallback. Current builds refuse to forward for a room they
@@ -3668,6 +3687,13 @@ async fn send_channel_unicast_on(
             charged = true;
             let (_rid, frame) = state.ember_dht.build_channel_msg(body.clone());
             if send_ember_dht_frame_established(socket, state, &contact, &frame).await {
+                // Through a tunnel as well, as in the fanout: they may refuse
+                // what comes from our address.
+                if let Some((_, tx)) = state.channel_relay_outboxes.get(&peer) {
+                    if tx.try_send(body.clone()).is_ok() {
+                        state.ember_dht_overhead.record_upload(body.len() as u64);
+                    }
+                }
                 return ChannelUnicast::Sent;
             }
         }

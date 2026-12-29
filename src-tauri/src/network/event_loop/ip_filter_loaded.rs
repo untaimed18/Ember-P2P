@@ -36,6 +36,11 @@ pub(in crate::network) async fn on_ip_filter_loaded(
     let Some(request) = state.ip_filter_loads.finish_running() else {
         return;
     };
+    if loaded.outcome.is_ok() {
+        state.ip_filter_loads.installed_failed_at = None;
+    } else if request.kind == LoadKind::Installed {
+        state.ip_filter_loads.installed_failed_at = Some(std::time::Instant::now());
+    }
     let (result, mut replayed) = match loaded.outcome {
         Ok(fresh) => {
             // The hits the new list takes over, up to now.
@@ -56,6 +61,11 @@ pub(in crate::network) async fn on_ip_filter_loaded(
             // everyone for want of.
             if request.kind != LoadKind::Installed {
                 load_ipfilter_on_enable(state).await;
+            }
+            if state.ip_filter.has_loaded_ranges() && !state.ip_filter_loads.is_busy() {
+                for edit in state.ip_filter_loads.keep_what_was_under() {
+                    record_range_edit(&state.data_dir, edit);
+                }
             }
             (Err(error), None)
         }

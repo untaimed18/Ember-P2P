@@ -839,6 +839,9 @@ pub async fn validate_fetch_url(
     validate_fetch_url_with(url, false).await
 }
 
+/// In every error of [`validate_fetch_url_with`] over a private address.
+pub const PRIVATE_ADDRESS_BLOCKED: &str = "private/loopback address";
+
 /// [`validate_fetch_url`] with [`parse_fetch_url_with`]'s scheme rule.
 pub async fn validate_fetch_url_with(
     url: &str,

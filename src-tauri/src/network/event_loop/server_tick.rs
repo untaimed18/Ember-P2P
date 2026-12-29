@@ -1220,6 +1220,7 @@ pub(in crate::network) async fn on_server_tick(
                 app_handle,
                 &format!("preferred server {preferred_ip}:{preferred_port}: {reason}"),
             );
+            state.server_reconnect_held_by_filter = matches!(reason, ServerDialRefusal::BlockedByIpFilter);
         } else if server_auto_reconnect_gives_up(state.server_reconnect_failures, settings) {
             abandon_server_auto_reconnect(
                 state,

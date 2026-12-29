@@ -14,7 +14,7 @@
   } from '$lib/api/kad';
   import { translateError } from '$lib/i18n';
   import { toastsFor } from '$lib/stores/toast';
-  import { formatDateTime, formatNumber } from '$lib/utils';
+  import { copyToClipboard, formatDateTime, formatNumber } from '$lib/utils';
   import IconX from './IconX.svelte';
   import { onMount, tick } from 'svelte';
   import { fade, scale } from 'svelte/transition';
@@ -29,6 +29,19 @@
   let peers = $state<BannedPeer[]>([]);
   let automatic = $state<AutomaticBan[]>([]);
   let total = $derived(peers.length + automatic.length);
+  /** More than this many get a search. */
+  const SEARCH_FROM = 8;
+  let query = $state('');
+  /** Kept until the dialog is opened again: an unban must not take it away. */
+  let searchable = $state(false);
+  let wanted = $derived(searchable ? query.trim().toLowerCase() : '');
+  const matches = (...texts: string[]) => texts.some((text) => text.toLowerCase().includes(wanted));
+  let shownPeers = $derived(
+    wanted ? peers.filter((p) => matches(p.name, p.user_hash, p.client_software, ...p.addresses)) : peers,
+  );
+  let shownAutomatic = $derived(
+    wanted ? automatic.filter((b) => matches(b.name, b.address, b.user_hash)) : automatic,
+  );
   let loaded = $state(false);
   /** Why the last load failed, until one succeeds. */
   let loadError = $state<string | null>(null);
@@ -99,6 +112,8 @@
   $effect(() => {
     if (!open) return;
     error = null;
+    query = '';
+    searchable = false;
     void load();
     const active = document.activeElement;
     if (active instanceof HTMLElement && active !== document.body) returnFocusEl = active;
@@ -110,6 +125,10 @@
       returnFocusEl = null;
       if (el) requestAnimationFrame(() => { if (document.contains(el)) el.focus(); });
     };
+  });
+
+  $effect(() => {
+    if (open && total > SEARCH_FROM) searchable = true;
   });
 
   $effect(() => {
@@ -133,6 +152,11 @@
     return addr.endsWith(':0') ? addr.slice(0, -2) : addr;
   }
 
+  async function copyHash(hash: string) {
+    if (await copyToClipboard(hash)) toastSuccess(m.common_copied());
+    else toastError(m.transfers_copy_failed());
+  }
+
   async function unban(peer: BannedPeer) {
     if (unbanning.includes(peer.user_hash)) return;
     unbanning = [...unbanning, peer.user_hash];
@@ -140,10 +164,10 @@
     try {
       await unbanPeer(peer.user_hash);
       if (unmounted) return;
-      const index = peers.findIndex((p) => p.user_hash === peer.user_hash);
+      const index = shownPeers.findIndex((p) => p.user_hash === peer.user_hash);
+      const next = index < 0 ? undefined : (shownPeers[index + 1] ?? shownPeers[index - 1]);
       peers = peers.filter((p) => p.user_hash !== peer.user_hash);
       count = total;
-      const next = index < 0 ? undefined : (peers[index] ?? peers[index - 1]);
       addActionToast(
         'success',
         m.security_unbanned_user({ name: displayName(peer) }),
@@ -191,10 +215,10 @@
     try {
       const free = await liftAutomaticBan(ban);
       if (unmounted) return;
-      const index = automatic.findIndex((b) => autoKey(b) === key);
+      const index = shownAutomatic.findIndex((b) => autoKey(b) === key);
+      const next = index < 0 ? undefined : (shownAutomatic[index + 1] ?? shownAutomatic[index - 1]);
       automatic = automatic.filter((b) => autoKey(b) !== key);
       count = total;
-      const next = index < 0 ? undefined : (automatic[index] ?? automatic[index - 1]);
       if (free) toastSuccess(m.security_autoban_lifted({ name: autoName(ban) }));
       else toastWarning(m.security_autoban_still_banned({ name: autoName(ban) }));
       await tick();
@@ -293,6 +317,23 @@
         <div class="banned-message error" role="alert">{error}</div>
       {/if}
 
+      {#if searchable}
+        <div class="banned-search">
+          <input
+            type="text"
+            bind:value={query}
+            placeholder={m.security_banned_search()}
+            aria-label={m.security_banned_search()}
+            onkeydown={(e) => {
+              if (e.key !== 'Escape' || !query) return;
+              e.preventDefault();
+              e.stopPropagation();
+              query = '';
+            }}
+          />
+        </div>
+      {/if}
+
       <div class="banned-body">
         {#if !loaded}
           <div class="banned-placeholder">
@@ -319,14 +360,18 @@
             </span>
             <p class="banned-empty-title">{m.security_banned_users_empty()}</p>
           </div>
+        {:else if shownPeers.length + shownAutomatic.length === 0}
+          <div class="banned-placeholder" role="status">
+            <p class="banned-empty-title">{m.security_banned_no_match()}</p>
+          </div>
         {:else}
-          {#if peers.length > 0}
+          {#if shownPeers.length > 0}
           <!-- Its own section, which the column headings stick within. -->
           <section>
           <div class="section-heading">
             <h4 id="banned-manual-title">
               {m.security_manual_bans_title()}
-              <span class="section-count">{formatNumber(peers.length)}</span>
+              <span class="section-count">{formatNumber(shownPeers.length)}</span>
             </h4>
             <p>{m.security_banned_users_hint()}</p>
           </div>
@@ -337,7 +382,7 @@
             <span></span>
           </div>
           <ul class="banned-list" aria-labelledby="banned-manual-title">
-            {#each peers as peer (peer.user_hash)}
+            {#each shownPeers as peer (peer.user_hash)}
               <li
                 class="banned-row"
                 animate:flip={{ duration: 200 * motion }}
@@ -346,7 +391,13 @@
                 <span class="avatar" class:unknown={!peer.name} aria-hidden="true">{initial(peer)}</span>
                 <div class="who">
                   <bdi dir="auto" class="name" class:unnamed={!peer.name}>{displayName(peer)}</bdi>
-                  <span class="hash" title={peer.user_hash}>{peer.user_hash}</span>
+                  <button
+                    type="button"
+                    class="hash hash-copy"
+                    title={`${peer.user_hash}\n${m.security_copy_hash()}`}
+                    aria-label={`${peer.user_hash}. ${m.security_copy_hash()}`}
+                    onclick={() => void copyHash(peer.user_hash)}
+                  >{peer.user_hash}</button>
                 </div>
                 <bdi dir="auto" class="client">{peer.client_software || '\u2014'}</bdi>
                 <span class="addr" title={peer.addresses.map((a) => (a.endsWith(':0') ? a.slice(0, -2) : a)).join('\n')}>
@@ -370,16 +421,16 @@
           </ul>
           </section>
           {/if}
-          {#if automatic.length > 0}
+          {#if shownAutomatic.length > 0}
             <div class="section-heading">
               <h4 id="banned-auto-title">
                 {m.security_autoban_title()}
-                <span class="section-count">{formatNumber(automatic.length)}</span>
+                <span class="section-count">{formatNumber(shownAutomatic.length)}</span>
               </h4>
               <p>{m.security_autoban_hint()}</p>
             </div>
             <ul class="banned-list" aria-labelledby="banned-auto-title">
-              {#each automatic as ban (autoKey(ban))}
+              {#each shownAutomatic as ban (autoKey(ban))}
                 <li
                   class="banned-row auto-row"
                   animate:flip={{ duration: 200 * motion }}
@@ -652,6 +703,27 @@
     font-size: var(--font-size-2xs);
     color: var(--text-muted);
   }
+  .hash-copy,
+  .hash-copy:hover:not(:disabled) {
+    background: none;
+    box-shadow: none;
+    color: var(--text-muted);
+  }
+  .hash-copy {
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 0;
+    border: none;
+    font-weight: inherit;
+    text-align: left;
+    cursor: copy;
+  }
+  .hash-copy:hover {
+    text-decoration: underline;
+  }
+  .hash-copy:focus-visible {
+    outline-offset: -1px;
+  }
   .client {
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
@@ -680,6 +752,29 @@
     justify-content: flex-end;
     padding: 12px 20px;
     border-top: 1px solid var(--border);
+  }
+
+  .banned-search {
+    padding: 10px 20px;
+    border-bottom: 1px solid var(--border);
+  }
+  .banned-search input {
+    width: 100%;
+  }
+
+  /* A small window with a large interface: the footer has to stay in it. */
+  @media (max-height: 520px) {
+    .banned-panel {
+      max-height: calc(100vh - 24px);
+    }
+    .banned-body,
+    .banned-placeholder {
+      min-height: 0;
+    }
+    .banned-header,
+    .banned-footer {
+      padding-block: 8px;
+    }
   }
 
   @media (max-width: 620px) {

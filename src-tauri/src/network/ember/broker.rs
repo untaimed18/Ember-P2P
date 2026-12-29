@@ -173,6 +173,9 @@ pub struct RelayCandidate {
     /// Kept apart from `refused_until` so a re-signed attestation, which lifts
     /// a friend's refusal, does not lift this too.
     pub busy_until: Option<Instant>,
+    /// Until when this relay is skipped because its address is on the user's IP
+    /// filter or banned, which no new attestation changes.
+    pub blocked_until: Option<Instant>,
     /// Which peer handed us this attestation, or `None` when we saw it on a
     /// swarm exchange rather than a friend's forward. Used only to bound one
     /// introducer's share of the list, never to decide trust — that rests
@@ -416,6 +419,7 @@ impl RelayCandidate {
             && self.expires_at_unix > now_unix
             && self.refused_until.is_none_or(|until| until <= now)
             && self.busy_until.is_none_or(|until| until <= now)
+            && self.blocked_until.is_none_or(|until| until <= now)
     }
 }
 
@@ -632,6 +636,19 @@ impl ConnectionBroker {
             }
         }
         self.relay_failed(attempt_key, reason, false).await;
+    }
+
+    /// Called when the relay picked is at an address we may not connect to. The
+    /// attempt fails and the relay is skipped for a while, for another to be
+    /// picked; not for good, as the filter can change.
+    pub async fn relay_is_blocked(&mut self, attempt_key: &str) {
+        if let Some((ip, ..)) = self.attempts.get(attempt_key).and_then(|a| a.relay) {
+            let until = Instant::now() + RELAY_REFUSAL_BACKOFF;
+            for c in self.relay_candidates.iter_mut().filter(|c| c.ip == ip) {
+                c.blocked_until = Some(until);
+            }
+        }
+        self.relay_failed(attempt_key, "the relay's address is blocked", false).await;
     }
 
     /// Called when the relay answered that it is at capacity. The attempt fails
@@ -880,6 +897,7 @@ impl ConnectionBroker {
             failures: 0,
             refused_until: None,
             busy_until: None,
+            blocked_until: None,
             introduced_by,
             last_seen: Instant::now(),
             relay_sessions: 0,
@@ -1980,8 +1998,16 @@ mod tests {
         broker.relay_refused_us(&attempt(3), "unknown attestation").await;
         assert!(
             broker.relay_candidates[0].refused_until.is_some(),
-            "a friend refusing the attestation it still holds is benched"
+            "a friend refusing the attestation it still holds is left out"
         );
+
+        // One at an address the filter blocks stays out whatever it signs.
+        broker.relay_candidates.clear();
+        broker.add_relay_candidate(attestation(relay, 4662, fresh), Some(friend_hash), None);
+        assert!(broker.attempt_low_to_low("t4", [4; 16], source(4), 4662, RelayTarget::default(), NatType::Symmetric, None).await);
+        broker.relay_is_blocked(&attempt(4)).await;
+        broker.add_relay_candidate(attestation(relay, 4662, fresh + 60), Some(friend_hash), None);
+        assert!(!broker.relay_candidates[0].is_usable(Instant::now(), unix_now()));
     }
 
     /// The relay is told the source's QUIC port whenever it is known, and the

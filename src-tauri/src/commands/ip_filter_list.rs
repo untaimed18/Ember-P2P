@@ -13,7 +13,7 @@ use super::security::{
     persist_ip_filter_enabled, IpFilterApplyResult, DEFAULT_IPFILTER_ARCHIVE_URL, MAX_RESPONSE_BYTES,
 };
 use crate::app_state::AppState;
-use crate::network::kad::ip_filter::{canonicalize_p2b_to_dat, count_valid_entries, sniff_ipfilter_ext};
+use crate::network::kad::ip_filter::{canonicalize_p2b_to_dat, count_valid_entries, list_shape, sniff_ipfilter_ext};
 
 /// How long a list the user or the daily update asks for may take. A transfer
 /// that stalls ends long before (`fetch_pinned_download`), so this is only for
@@ -26,7 +26,14 @@ pub(crate) async fn fetch(url: &str, limit: Duration) -> Result<Vec<u8>, String>
     let fetch = async {
         let response = crate::security::fetch_pinned_download(url)
             .await
-            .map_err(|e| coded_ctx("security_http_request_failed", "HTTP request failed", e))?
+            .map_err(|e| {
+                // Also where a redirect led.
+                if e.contains(crate::security::PRIVATE_ADDRESS_BLOCKED) {
+                    coded("security_address_private", "The address leads to a private network")
+                } else {
+                    coded_ctx("security_http_request_failed", "HTTP request failed", e)
+                }
+            })?
             .error_for_status()
             .map_err(|e| coded_ctx("security_http_error", "HTTP error", e))?;
         if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
@@ -67,7 +74,7 @@ pub(crate) async fn decode(raw: Vec<u8>, name: String) -> Result<(Vec<u8>, usize
 }
 
 /// The list in `raw` as the text `ipfilter.dat` is kept in, and how many
-/// entries it has. A zip or gzip file is unpacked, whatever it is called, and a
+/// ranges it blocks. A zip or gzip file is unpacked, whatever it is called, and a
 /// PeerGuardian binary list converted. `name` is its file name or address.
 ///
 /// Every list passes here before anything on disk or in memory is touched, so
@@ -98,7 +105,11 @@ fn decode_blocking(raw: Vec<u8>, name: &str) -> Result<(Vec<u8>, usize), String>
     // As the start reads it: `ipfilter.dat` holds either text format.
     match count_valid_entries(&text, "dat") {
         0 => Err(nothing()),
-        entries => Ok((text, entries)),
+        // As the Security page counts them: joined, and only what blocks.
+        _ => {
+            let ranges = list_shape(&text).ranges;
+            Ok((text, ranges))
+        }
     }
 }
 
@@ -236,6 +247,12 @@ async fn store(data_dir: &Path, text: Vec<u8>, from_default: bool, updating: boo
                 let _ = crate::ipfilter_update::write_record(&data_dir, &before);
             }
             return Err(failed(e));
+        }
+        // What the old list had under the user's own ranges says nothing about
+        // this one, should Ember end before it is read. One saved with those
+        // ranges in it cannot tell.
+        if !text.starts_with(crate::network::kad::ip_filter::SAVED_BY_EMBER) {
+            crate::storage::ipfilter_edits::update(&data_dir, |edits| edits.list_replaced());
         }
         if from_default {
             if let Err(e) = crate::ipfilter_update::note_installed(&data_dir, true) {

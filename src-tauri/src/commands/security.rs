@@ -613,7 +613,27 @@ pub async fn undo_ip_filter_edit(
         .parse()
         .map_err(|_| coded("security_invalid_end_ip", "Invalid end IP address"))?;
     let (start, end) = (u32::from(start), u32::from(end));
-    let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
+    // A list being read, as the first one is for this if the filter is off,
+    // is in within seconds.
+    const TRIES: usize = 20;
+    for _ in 0..TRIES {
+        if try_undo_ip_filter_edit(&app, &state, start, end, removed).await? {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err(coded("security_list_loading", "The IP filter list is still being read"))
+}
+
+/// False when a list is being read, and nothing was done.
+async fn try_undo_ip_filter_edit(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    start: u32,
+    end: u32,
+    removed: bool,
+) -> Result<bool, String> {
+    let data_dir = crate::storage::paths::resolve_data_dir_with_app(app);
     let mut rest = tokio::task::spawn_blocking(move || crate::network::range_edits_now(&data_dir))
         .await
         .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))?;
@@ -698,6 +718,11 @@ pub struct IpFilterUpdateInfo {
     pub from_default: bool,
     /// Unix seconds the installed list was written; 0 when unknown.
     pub updated_at: i64,
+    /// Unix seconds of the last automatic update that failed, if none has
+    /// worked since; else 0.
+    pub failed_at: i64,
+    /// It failed because the list it got cannot be right.
+    pub refused: bool,
 }
 
 #[ember_macros::command]
@@ -714,6 +739,8 @@ pub async fn get_ip_filter_update_info(
         auto_update,
         from_default: record.from_default,
         updated_at: record.updated_at,
+        failed_at: record.failed_at,
+        refused: record.refused,
     })
 }
 
@@ -871,6 +898,10 @@ pub(super) fn check_converted_ipfilter_size(canonical: &[u8]) -> Result<(), Stri
 /// address space, but it has nothing to say about an attacker-hosted list on
 /// an entirely ordinary public host, so the URL itself needs an authorization
 /// a compromised webview cannot produce.
+///
+/// That is about a list that looks like protection and is not. Such a webview
+/// can still switch the filter off (`set_ip_filter_enabled`) or unban someone
+/// without a question, which the Security page then shows.
 ///
 /// The installed entry count is read first and shown, because "this replaces
 /// the 245000 blocked ranges you have now" is the fact that makes an
@@ -1048,9 +1079,9 @@ static LIST_QUESTIONS: [ListQuestion; 10] = [
         locale: "zh-TW",
         title: "取代你的 IP 過濾器？",
         from: "Ember 將從以下位址下載 IP 過濾器：",
-        replaces: "它會取代你現有的清單（{count} 個已封鎖範圍）。",
-        none_installed: "目前沒有安裝清單。",
-        after: "隨後會啟用過濾器。自動更新會暫停，因為它只取代預設清單。\n\n僅當這是你自己的操作且信任該位址時才繼續：清單決定 Ember 會連線到誰。",
+        replaces: "它會取代你現有的列表（{count} 個已封鎖範圍）。",
+        none_installed: "目前沒有安裝列表。",
+        after: "隨後會啟用過濾器。自動更新會暫停，因為它只取代預設列表。\n\n僅當這是你自己的操作且信任該位址時才繼續：列表決定 Ember 會連線到誰。",
         download: "下載",
         cancel: "取消",
         separator: ",",
@@ -1207,18 +1238,23 @@ pub async fn set_antileech_patterns(
     state: crate::host::State<'_, AppState>,
     patterns: Vec<String>,
 ) -> Result<crate::types::AntiLeechReplaceResult, String> {
-    // Bound the pattern set so a runaway caller can't push an unbounded list
-    // (each pattern is compiled and held in memory by the network task).
-    if patterns.len() > 10_000 {
+    // What is past the filter's limits it would leave out: refused whole
+    // instead, so nothing the user typed is lost.
+    use crate::security::antileech::{MAX_PATTERNS, MAX_PATTERN_LEN};
+    let patterns: Vec<String> = patterns
+        .into_iter()
+        .filter(|p| !p.trim().is_empty() && !p.trim().starts_with('#'))
+        .collect();
+    if patterns.len() > MAX_PATTERNS {
         return Err(coded(
             "security_too_many_patterns",
-            "Too many anti-leech patterns (max 10000)",
+            format!("Too many anti-leech patterns (max {MAX_PATTERNS})"),
         ));
     }
-    if patterns.iter().any(|p| p.len() > 1024) {
+    if patterns.iter().any(|p| p.trim().len() > MAX_PATTERN_LEN) {
         return Err(coded(
             "security_pattern_too_long",
-            "Anti-leech pattern too long (max 1024 bytes)",
+            format!("Anti-leech pattern too long (max {MAX_PATTERN_LEN} bytes)"),
         ));
     }
     let (tx, rx) = oneshot::channel();
@@ -1246,6 +1282,7 @@ pub async fn set_antileech_enabled(
     // Persist the toggle before applying the runtime change. Unlike the older
     // one-way IP-filter command, this command has an ack, so we can avoid
     // returning an error after the live filter has already changed.
+    let was_enabled = state.config.read().await.settings.antileech_enabled;
     let (new_settings, old_save_data, new_save_data) = {
         let cfg = state.config.read().await;
         let old_settings = cfg.settings.clone();
@@ -1284,28 +1321,25 @@ pub async fn set_antileech_enabled(
     })?;
 
     let (tx, rx) = oneshot::channel();
-    if let Err(e) = state
-        .network_tx
-        .try_send(NetworkCommand::SetAntiLeechEnabled { enabled, tx })
-    {
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::storage::config::AppConfig::write_to_disk(
-                &old_save_data.0,
-                &old_save_data.1,
-                &old_save_data.2,
+    let switched = match bounded_send(&state.network_tx, NetworkCommand::SetAntiLeechEnabled { enabled, tx }).await {
+        Ok(()) => {
+            let answer = await_reply(
+                rx,
+                "security_failed_to_toggle_antileech",
+                "Failed to toggle anti-leech filter",
             )
-        })
-        .await;
-        return Err(coded_ctx("network_busy", "Network busy", e));
-    }
-
-    if let Err(e) = await_reply(
-        rx,
-        "security_failed_to_toggle_antileech",
-        "Failed to toggle anti-leech filter",
-    )
-    .await?
-    {
+            .await;
+            if answer.is_err() {
+                // No answer, so it may be switched yet: ask for it back.
+                let (tx, _) = oneshot::channel();
+                let back = NetworkCommand::SetAntiLeechEnabled { enabled: was_enabled, tx };
+                let _ = bounded_send(&state.network_tx, back).await;
+            }
+            answer.and_then(|result| result)
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = switched {
         let _ = tokio::task::spawn_blocking(move || {
             crate::storage::config::AppConfig::write_to_disk(
                 &old_save_data.0,

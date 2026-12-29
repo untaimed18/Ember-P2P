@@ -189,7 +189,8 @@ pub enum NetworkCommand {
         edit: RangeEdit,
         /// The edits that stay.
         rest: crate::storage::ipfilter_edits::IpFilterEdits,
-        tx: oneshot::Sender<()>,
+        /// Whether it was done, which it is not while a list is being read.
+        tx: oneshot::Sender<bool>,
     },
     SetIpFilterEnabled {
         enabled: bool,

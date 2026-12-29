@@ -19,7 +19,10 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import ToggleSwitch from '$lib/components/ToggleSwitch.svelte';
   import { passiveScroll } from '$lib/actions/passiveScroll';
-  import { formatNumber, formatRelativeTime } from '$lib/utils';
+  import { copyToClipboard, formatNumber, formatRelativeTime } from '$lib/utils';
+  import { parseIpRange } from '$lib/ipRange';
+  import { missingInterfaceNotice } from '$lib/networkBindWatch';
+  import { isShortcutLetter } from '$lib/shortcutKey';
   import { onMount, tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
@@ -43,7 +46,7 @@
     type IpFilterInstallEnd,
   } from '$lib/ipFilterWatch';
 
-  const { addActionToast, toastError } = toastsFor('network');
+  const { addActionToast, toastError, toastSuccess } = toastsFor('network');
 
   let stats = $state<IpFilterStats | null>(null);
   let loading = $state(true);
@@ -226,6 +229,14 @@
   onMount(() => {
     void loadUpdateInfo();
     const clock = setInterval(() => { nowSecs = Math.floor(Date.now() / 1000); }, 60_000);
+    // The hits go up as Ember runs. Only at the top of the list and while no
+    // row is pointed at or in focus, as the rows may trade places.
+    const refresh = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void loadUpdateInfo();
+      if (confirmRemoveOpen || ipBodyEl?.matches(':hover') || ipBodyEl?.contains(document.activeElement)) return;
+      if (stats ? ipScrollTop === 0 && !windowFetchRunning && !loading : !loading) void loadStats({ quiet: true });
+    }, 30_000);
     const stopShowing = showIpFilterInstallsWith(showInstallEnd);
     const unlisten: (() => void)[] = [];
     const on = <T,>(event: string, handle: (payload: T) => void) => {
@@ -238,13 +249,7 @@
     };
     // An automatic update that lands while the page is open: show it.
     on<IpFilterApplyResult>('ipfilter-auto-updated', (result) => {
-      if (result?.outcome === 'applied') {
-        flash(m.security_ipfilter_auto_updated({ entries: formatNumber(result.entryCount) }));
-      } else {
-        notice = m.security_ipfilter_auto_update_not_applied();
-      }
-      void loadStats({ quiet: true });
-      void loadUpdateInfo();
+      void showAutoUpdate(result?.outcome === 'applied');
     });
     // A list has been read, however long that took: the page may be saying
     // that there is none, or that it is yet to be switched to.
@@ -258,6 +263,7 @@
       unmounted = true;
       stopShowing();
       clearInterval(clock);
+      clearInterval(refresh);
       clearTimeout(flashTimer);
       clearTimeout(fetchTimer);
       for (const stop of unlisten) stop();
@@ -283,6 +289,16 @@
     } catch {
       // The switch stays as it was; the page works without the date.
     }
+  }
+
+  /** An automatic update is said to have come in. The chat window can send that
+   *  event too, so whether one did is read from Ember itself. */
+  async function showAutoUpdate(applied: boolean) {
+    const before = updateInfo?.updatedAt;
+    await Promise.all([loadUpdateInfo(), loadStats({ quiet: true })]);
+    if (unmounted || before === undefined || !updateInfo || updateInfo.updatedAt === before) return;
+    if (applied) flash(m.security_ipfilter_auto_updated({ entries: formatNumber(stats?.range_count ?? 0) }));
+    else notice = m.security_ipfilter_auto_update_not_applied();
   }
 
   async function persistAutoUpdate(next: boolean) {
@@ -325,11 +341,17 @@
     }
   }
 
+  /** The switch is on, but the updates wait. */
+  let autoUpdatePaused = $derived(
+    autoUpdate && ((updateInfo !== null && !updateInfo.fromDefault) || stats?.enabled === false),
+  );
   /** The switch's tooltip: what it does, and why it is waiting when it is. */
   let autoUpdateTitle = $derived(
-    autoUpdate && updateInfo && !updateInfo.fromDefault
-      ? m.security_auto_update_paused_title()
-      : m.security_auto_update_title(),
+    !autoUpdatePaused
+      ? m.security_auto_update_title()
+      : updateInfo && !updateInfo.fromDefault
+        ? m.security_auto_update_paused_title()
+        : m.security_auto_update_off_title(),
   );
 
   let loadStatsSeq = 0;
@@ -422,7 +444,11 @@
     // from one that was. Staying silent in the latter case is what left an
     // explicit Refresh looking like it had simply done nothing.
     if (!quiet || visibleLoadOutstanding) {
-      loadError = toErrorMsg(lastErr);
+      // With the chosen VPN away Ember does not start its network, and so
+      // answers nothing about the filter either.
+      const why = await missingInterfaceNotice();
+      if (unmounted || seq !== loadStatsSeq) return true;
+      loadError = why ?? toErrorMsg(lastErr);
       visibleLoadOutstanding = false;
     }
     loading = false;
@@ -572,27 +598,41 @@
     if (focusWithin) addRangeBtn?.focus();
   }
 
-  function isValidIpv4(ip: string): boolean {
-    const parts = ip.split('.');
-    if (parts.length !== 4) return false;
-    return parts.every(p => { const n = Number(p); return Number.isInteger(n) && n >= 0 && n <= 255 && p === String(n); });
+  let searchInputEl: HTMLInputElement | undefined = $state();
+
+  /** Ctrl+F, or `/` while nothing is being typed, goes to the search. */
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || !searchInputEl || e.altKey) return;
+    const el = e.target;
+    if (document.querySelector('[aria-modal="true"]') || (el instanceof Element && el.closest('.chat-dock'))) return;
+    const typing = el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))
+      && !(el instanceof HTMLInputElement && el.type === 'checkbox');
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl ? !e.shiftKey && isShortcutLetter(e, 'f') : !typing && e.key === '/') {
+      e.preventDefault();
+      searchInputEl.focus();
+      searchInputEl.select();
+    }
+  }
+
+  async function copyRange(entry: IpFilterEntry) {
+    const text = entry.start_ip === entry.end_ip ? entry.start_ip : `${entry.start_ip} - ${entry.end_ip}`;
+    // Not a banner, which would move the rows under the pointer.
+    if (await copyToClipboard(text)) toastSuccess(m.security_range_copied({ range: text }));
+    else toastError(m.transfers_copy_failed());
   }
 
   let addingRange = $state(false);
 
   async function handleAddRange() {
     if (addingRange) return;
-    const startIp = newStartIp.trim();
-    const endIp = newEndIp.trim();
-    const desc = newDescription.trim();
-    if (!startIp || !endIp) {
-      error = m.security_both_ips_required();
-      return;
-    }
-    if (!isValidIpv4(startIp) || !isValidIpv4(endIp)) {
+    const range = parseIpRange(newStartIp, newEndIp);
+    if (!range) {
       error = m.security_invalid_ip_format();
       return;
     }
+    const { start: startIp, end: endIp } = range;
+    const desc = newDescription.trim();
     error = null;
     addingRange = true;
     try {
@@ -692,6 +732,8 @@
   }
 </script>
 
+<svelte:window onkeydown={handleKeydown} />
+
 <div class="page-header">
   <div>
     <h2>{m.security_title()}</h2>
@@ -789,17 +831,21 @@
     <!-- Controls bar: toggles + stats inline -->
     <div class="controls-bar">
       <div class="controls-left">
-        <ToggleSwitch
-          bind:checked={stats.enabled}
-          label={m.settings_ip_filter_label()}
-          onchange={(v) => { void persistIpFilterEnabled(v); }}
-        />
-        <ToggleSwitch
-          bind:checked={stats.block_private}
-          label={m.settings_block_private_label()}
-          onchange={(v) => { void persistBlockPrivate(v); }}
-        />
-        <span class="auto-update-toggle" title={m.settings_filter_incoming_hint()}>
+        <span class="switch-title" title={m.security_filter_switch_title()}>
+          <ToggleSwitch
+            bind:checked={stats.enabled}
+            label={m.settings_ip_filter_label()}
+            onchange={(v) => { void persistIpFilterEnabled(v); }}
+          />
+        </span>
+        <span class="switch-title" title={m.security_block_private_title()}>
+          <ToggleSwitch
+            bind:checked={stats.block_private}
+            label={m.settings_block_private_label()}
+            onchange={(v) => { void persistBlockPrivate(v); }}
+          />
+        </span>
+        <span class="switch-title" title={m.settings_filter_incoming_hint()}>
           <ToggleSwitch
             bind:checked={filterIncoming}
             disabled={filterIncomingSaving}
@@ -810,7 +856,7 @@
         <!-- Refreshes the bundled default list once it is a day old: on a
              timer, and at the next launch when the day ran out while Ember
              was closed. -->
-        <span class="auto-update-toggle" title={autoUpdateTitle}>
+        <span class="switch-title" title={autoUpdateTitle}>
           <ToggleSwitch
             bind:checked={autoUpdate}
             disabled={autoUpdateSaving}
@@ -838,13 +884,13 @@
         <span class="inline-sep">&middot;</span>
         <!-- Stands out once something has been blocked, but not in red: a
              block is the filter working, not a fault to fix. -->
-        <span class="inline-stat" class:hits-stat={stats.total_hits > 0}>
+        <span class="inline-stat" class:hits-stat={stats.total_hits > 0} title={m.security_hits_title()}>
           {hitsCountText(stats.total_hits)}
         </span>
         {#if updateInfo && updateInfo.updatedAt > 0}
           <span class="inline-sep">&middot;</span>
           <span class="inline-stat" title={autoUpdateTitle}>
-            {autoUpdate && !updateInfo.fromDefault
+            {autoUpdatePaused
               ? m.security_list_updated_paused({ when: formatRelativeTime(updateInfo.updatedAt, nowSecs) })
               : m.security_list_updated({ when: formatRelativeTime(updateInfo.updatedAt, nowSecs) })}
           </span>
@@ -859,6 +905,14 @@
         {filterIncoming
           ? m.security_incoming_note_on()
           : m.security_incoming_note_off({ option: m.settings_filter_incoming_label() })}
+      </p>
+    {/if}
+
+    {#if autoUpdate && !autoUpdatePaused && updateInfo && updateInfo.failedAt > 0}
+      <p class="incoming-note">
+        {updateInfo.refused
+          ? m.security_auto_update_refused({ when: formatRelativeTime(updateInfo.failedAt, nowSecs) })
+          : m.security_auto_update_failed({ when: formatRelativeTime(updateInfo.failedAt, nowSecs) })}
       </p>
     {/if}
 
@@ -890,7 +944,7 @@
             <span class="add-field-label">{m.security_description_optional()}</span>
             <input bind:value={newDescription} placeholder={m.security_description_placeholder()} class="desc-input" aria-label={m.security_description_optional()} />
           </label>
-          <button type="submit" class="add-form-submit" aria-disabled={addingRange || !newStartIp.trim() || !newEndIp.trim()}>{m.common_add()}</button>
+          <button type="submit" class="add-form-submit" aria-disabled={addingRange || !newStartIp.trim()}>{m.common_add()}</button>
         </form>
       </div>
     {/if}
@@ -906,6 +960,7 @@
         <input
           type="text"
           class="search-input"
+          bind:this={searchInputEl}
           bind:value={searchQuery}
           placeholder={m.security_search_placeholder()}
           aria-label={m.security_search_placeholder()}
@@ -933,7 +988,7 @@
       </span>
     </div>
 
-    {#if matchedCount === 0 && !searchQuery.trim()}
+    {#if stats.range_count === 0}
       <div class="empty-state">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="56" height="56" aria-hidden="true">
           <path d="M12 2l7 4v6c0 4.4-3 8.5-7 10-4-1.5-7-5.6-7-10V6l7-4z"></path>
@@ -1012,9 +1067,18 @@
             {#each virtualIps.visible as entry, i (`${entry.start_ip}-${entry.end_ip}`)}
               <tr aria-rowindex={virtualIps.startIdx + i + 2} class:row-alt={((virtualIps.startIdx + i) & 1) === 1}>
                 <td class="ip-cell">
-                  <span class="ip-range">{entry.start_ip}</span>
-                  <span class="range-arrow">&rarr;</span>
-                  <span class="ip-range">{entry.end_ip}</span>
+                  <button
+                    type="button"
+                    class="range-copy"
+                    tabindex="-1"
+                    onclick={() => void copyRange(entry)}
+                    title={`${entry.start_ip} - ${entry.end_ip}\n${m.security_copy_range()}`}
+                    aria-label={`${entry.start_ip} - ${entry.end_ip}. ${m.security_copy_range()}`}
+                  >
+                    <span class="ip-range">{entry.start_ip}</span>
+                    <span class="range-arrow">&rarr;</span>
+                    <span class="ip-range">{entry.end_ip}</span>
+                  </button>
                 </td>
                 <td class="desc-cell" title={entry.description}>
                   <bdi dir="auto">{entry.description || '\u2014'}</bdi>
@@ -1036,6 +1100,12 @@
                     type="button"
                     class="btn-remove"
                     onclick={() => handleRemoveRange(entry)}
+                    onkeydown={(e) => {
+                      // The keyboard's way to copy the range, which is no tab stop.
+                      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || !isShortcutLetter(e, 'c')) return;
+                      e.preventDefault();
+                      void copyRange(entry);
+                    }}
                     title={m.security_remove_range_title()}
                     aria-label={m.security_remove_range_aria({ start: entry.start_ip, end: entry.end_ip })}
                   ><IconX size={13} /></button>
@@ -1173,7 +1243,7 @@
     gap: 18px;
     flex-wrap: wrap;
   }
-  .auto-update-toggle {
+  .switch-title {
     display: inline-flex;
   }
   .incoming-note {
@@ -1341,6 +1411,8 @@
   }
   .ip-table {
     width: 100%;
+    /* Some of the description too, whatever the window. */
+    min-width: 560px;
     border-collapse: collapse;
     font-size: var(--font-size-sm);
     table-layout: fixed;
@@ -1378,11 +1450,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .col-range { width: 36%; }
+  /* Two of the longest addresses, 33 characters of the rows' font. */
+  .col-range { width: calc(var(--font-size-sm) * 20 + 48px); }
   .col-desc { width: auto; }
   /* `.ip-table th` left-aligns every header and outranks a bare column class. */
   .ip-table th.col-hits,
-  .col-hits { width: 80px; text-align: right; }
+  .col-hits { width: calc(var(--font-size-sm) * 10); text-align: right; }
   .ip-table th.col-actions,
   .col-actions { width: 44px; text-align: center; }
 
@@ -1427,6 +1500,31 @@
   }
   .ip-range {
     color: var(--text-primary);
+  }
+  .range-copy,
+  .range-copy:hover:not(:disabled) {
+    background: none;
+    box-shadow: none;
+  }
+  .range-copy {
+    max-width: 100%;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    font: inherit;
+    line-height: inherit;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: copy;
+  }
+  .range-copy:hover .ip-range {
+    text-decoration: underline;
+    text-decoration-color: var(--text-muted);
+  }
+  .range-copy:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
   }
   .range-arrow {
     color: var(--text-muted);

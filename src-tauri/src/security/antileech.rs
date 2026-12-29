@@ -510,10 +510,10 @@ impl AntiLeechFilter {
                 "AntiLeech: refusing to enable — no compiled pattern set is loaded \
                  (load patterns or restore defaults first)"
             );
-            return Err(
-                "Anti-leech filter has no compiled patterns; load or restore defaults first"
-                    .to_string(),
-            );
+            return Err(crate::commands::errors::coded(
+                "security_antileech_no_patterns",
+                "Anti-leech filter has no compiled patterns; load or restore defaults first",
+            ));
         }
         self.enabled = enabled;
         self.requested = enabled;

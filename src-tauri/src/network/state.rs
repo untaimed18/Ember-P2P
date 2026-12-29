@@ -818,6 +818,9 @@ pub(super) struct NetworkState {
     /// Starts from settings; enabled on manual connect, disabled on manual disconnect
     /// or after auto-connect gives up on the preferred server.
     pub(super) server_auto_reconnect: bool,
+    /// It stopped because the IP filter blocks the preferred server, and goes
+    /// on once that is over (`apply_server_ip_filter`).
+    pub(super) server_reconnect_held_by_filter: bool,
     /// Consecutive preferred-server connection failures for exponential backoff
     /// (reset by a session that lasts). After [`AUTO_CONNECT_MAX_FAILURES`],
     /// auto-reconnect stops or, with auto-connect on, slows down.

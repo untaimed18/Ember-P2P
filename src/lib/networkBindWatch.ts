@@ -28,6 +28,13 @@ function isMissing(binding: NetworkBinding): binding is NetworkBinding & { state
   return binding.state === 'waiting' || binding.state === 'lost' || binding.state === 'changed';
 }
 
+/** Why nothing is sent at the moment, when that is the chosen network
+ *  interface being away; else null. */
+export async function missingInterfaceNotice(): Promise<string | null> {
+  const binding = await getNetworkBinding().catch(() => null);
+  return binding && isMissing(binding) ? noticeFor(binding) : null;
+}
+
 async function restart() {
   try {
     await flushToastActionsBeforeExit();

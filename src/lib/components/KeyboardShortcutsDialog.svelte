@@ -152,6 +152,14 @@
       ],
     },
     {
+      title: () => m.security_title(),
+      shortcuts: [
+        { keys: ['/'], label: () => m.shortcuts_library_focus_search() },
+        { keys: [modifierKey, 'F'], label: () => m.shortcuts_library_focus_search() },
+        { keys: [modifierKey, 'C'], label: () => m.shortcuts_security_copy_range() },
+      ],
+    },
+    {
       title: () => m.nav_settings(),
       shortcuts: [
         { keys: ['/'], label: () => m.shortcuts_library_focus_search() },

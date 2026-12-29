@@ -634,6 +634,7 @@ pub(super) async fn disconnect_connected_server_if_ip_filtered(
             app_handle,
             &format!("preferred server {ip}:{port} blocked by IP filter"),
         );
+        state.server_reconnect_held_by_filter = true;
     }
 }
 
@@ -647,6 +648,18 @@ pub(super) async fn apply_server_ip_filter(
     filter_servers_by_ip: bool,
 ) {
     let blocked = state.server_list.mark_filtered(&state.ip_filter, filter_servers_by_ip);
+    // The filter is what stopped the reconnecting, and is out of the way.
+    if state.server_reconnect_held_by_filter && !state.server_auto_reconnect {
+        let free = state.preferred_ed2k_server.as_ref().is_some_and(|(ip, port)| {
+            state.server_list.find_by_addr(ip, *port).is_some_and(|server| !server.filtered)
+        });
+        if free {
+            info!("The IP filter no longer blocks the server Ember was connected to; reconnecting");
+            state.server_reconnect_held_by_filter = false;
+            state.server_reconnect_failures = 0;
+            state.server_auto_reconnect = true;
+        }
+    }
     if blocked > 0 {
         info!("The IP filter blocks {blocked} of {} listed servers", state.server_list.len());
     }
@@ -670,6 +683,7 @@ pub(super) async fn apply_server_ip_filter(
                 app_handle,
                 &format!("preferred server {ip}:{port} blocked by IP filter"),
             );
+            state.server_reconnect_held_by_filter = true;
         }
     }
     disconnect_connected_server_if_ip_filtered(
@@ -877,6 +891,7 @@ pub(super) async fn initiate_server_connect(
         return Err(reason);
     }
     state.server_auto_reconnect = true;
+    state.server_reconnect_held_by_filter = false;
     state.server_reconnect_failures = 0;
     state.server_reconnect_network_down = false;
     state.server_last_attempt_failed = false;
@@ -1094,6 +1109,7 @@ pub(super) async fn forget_removed_server_as_target(
         .is_some_and(|(pip, pport)| pip == ip && *pport == port);
     if is_target {
         state.preferred_ed2k_server = None;
+        state.server_reconnect_held_by_filter = false;
         state.server_auto_reconnect = false;
         // An attempt still under way would log in to it anyway.
         if let Some(handle) = state.pending_server_connect.take() {

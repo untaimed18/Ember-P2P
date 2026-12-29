@@ -90,11 +90,15 @@ export async function downloadAndLoadIpfilter(): Promise<IpFilterApplyResult> {
 
 /** Where the installed IP filter came from and when. `fromDefault` is false
  *  for a list installed from a file or another URL, which the automatic
- *  updates leave alone. `updatedAt` is unix seconds, 0 when unknown. */
+ *  updates leave alone. `updatedAt` is unix seconds, 0 when unknown.
+ *  `failedAt` is when the last automatic update failed, 0 when none has since
+ *  one worked; `refused` when that was over a list that cannot be right. */
 export interface IpFilterUpdateInfo {
   autoUpdate: boolean;
   fromDefault: boolean;
   updatedAt: number;
+  failedAt: number;
+  refused: boolean;
 }
 
 export async function getIpFilterUpdateInfo(): Promise<IpFilterUpdateInfo> {

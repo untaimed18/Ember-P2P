@@ -1421,7 +1421,7 @@ pub(super) fn inject_source_on_word(
     // `is_special_use_v4` gate here — that would permanently deny LAN
     // peers even when the user turned private blocking off.
     if let Some(v4) = parsed_ip {
-        if !is_source_admissible(state, v4, source.peer_port, source.peer_user_hash.as_ref()) {
+        if !admit_new_source(state, v4, source.peer_port, source.peer_user_hash.as_ref()) {
             stats.dropped_full += transfer_ids.len();
             return stats;
         }

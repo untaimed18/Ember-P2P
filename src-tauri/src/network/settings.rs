@@ -5,6 +5,7 @@
 //! way `command.rs` does.
 
 use super::*;
+use crate::commands::errors::{coded, coded_ctx};
 
 pub(super) fn antileech_file_path(state: &NetworkState) -> std::path::PathBuf {
     state
@@ -22,6 +23,10 @@ pub(super) fn antileech_snapshot(state: &NetworkState) -> crate::types::AntiLeec
     }
 }
 
+fn antileech_not_saved(e: std::io::Error) -> String {
+    coded_ctx("security_antileech_save_failed", "Failed to save the anti-leech patterns", e)
+}
+
 pub(super) fn antileech_set_patterns(
     state: &NetworkState,
     patterns: Vec<String>,
@@ -35,13 +40,14 @@ pub(super) fn antileech_set_patterns(
     let (replacement, errors) =
         crate::security::antileech::AntiLeechFilter::from_patterns(patterns, requested);
     if !explicitly_empty && replacement.pattern_count() == 0 {
-        return Err(
-            "Every anti-leech pattern was invalid; the current filter was preserved".into(),
-        );
+        return Err(coded(
+            "security_antileech_all_invalid",
+            "Every anti-leech pattern was invalid; the current filter was preserved",
+        ));
     }
-    if let Err(e) = replacement.save_to_file(&antileech_file_path(state)) {
-        return Err(format!("Failed to persist anti-leech patterns: {e}"));
-    }
+    replacement
+        .save_to_file(&antileech_file_path(state))
+        .map_err(antileech_not_saved)?;
     *state.antileech.write() = replacement;
     Ok(crate::types::AntiLeechReplaceResult {
         snapshot: antileech_snapshot(state),
@@ -62,18 +68,11 @@ pub(super) fn antileech_reset_defaults(
 ) -> Result<crate::types::AntiLeechSnapshot, String> {
     let requested = state.antileech.read().requested();
     let defaults = crate::security::antileech::AntiLeechFilter::with_defaults(requested);
-    {
-        let mut f = state.antileech.write();
-        *f = defaults;
-    }
-    {
-        let f = state.antileech.read();
-        if let Err(e) = f.save_to_file(&antileech_file_path(state)) {
-            return Err(format!(
-                "Defaults restored in memory but persist failed: {e}"
-            ));
-        }
-    }
+    // Saved first: in force but not saved, they would be gone at the next start.
+    defaults
+        .save_to_file(&antileech_file_path(state))
+        .map_err(antileech_not_saved)?;
+    *state.antileech.write() = defaults;
     Ok(antileech_snapshot(state))
 }
 

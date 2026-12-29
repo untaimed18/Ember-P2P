@@ -2249,8 +2249,10 @@ pub(in crate::network) async fn on_upload_event(
                 if node_banned || ip_banned {
                     // The address on the transfer only. Other addresses filed
                     // under this user hash came from source records and
-                    // exchanges anyone can forge; the identity itself is
-                    // refused by hash from now on, whatever address it uses.
+                    // exchanges anyone can forge. The identity itself is not
+                    // used as a source from now on, whatever its address;
+                    // uploads to it go on from another one, as a hash is only
+                    // claimed and refusing it could shut out its owner.
                     apply_reputation_ban_ips(state, shared_banned_ips, peer_ip, &uh);
                 }
             }

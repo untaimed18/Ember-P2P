@@ -39,6 +39,16 @@ pub(in crate::network) async fn on_broker_tick(
                     }
 
                     if let Some((relay_ip, relay_port)) = relay_addr {
+                        // A friend's relay is dialled like anyone else.
+                        if !crate::security::is_special_use_v4(relay_ip)
+                            && (state.banned_ips.contains(&relay_ip) || state.ip_filter.would_block(relay_ip))
+                        {
+                            tracing::debug!("Broker: relay {relay_ip} for {attempt_key_owned} is filtered or banned");
+                            if let Some(ref mut broker) = state.connection_broker {
+                                broker.relay_is_blocked(&attempt_key_owned).await;
+                            }
+                            continue;
+                        }
                         let quic_ep = state.connection_broker.as_ref()
                             .and_then(|b| b.quic_endpoint().cloned());
                         let transfer_id = attempt_transfer_id.clone();

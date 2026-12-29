@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use crate::app_state::AppState;
-use crate::commands::errors::{await_reply, bounded_send, coded, coded_ctx};
+use crate::commands::errors::{await_reply, bounded_reserve, bounded_send, coded, coded_ctx};
 use crate::network::ember::crypto::INTRO_SECRET_LEN;
 #[cfg(debug_assertions)]
 use crate::network::ember::dht::publish::SignedRecord;
@@ -2229,6 +2229,9 @@ pub async fn ban_peer(state: crate::host::State<'_, AppState>, peer_id: String) 
         ));
     }
 
+    // The network task reads the banned users only at the start, so a ban that
+    // could not be told to it is not saved either.
+    let to_network = bounded_reserve(&state.network_tx).await?;
     let db = state.db.clone();
     let pid = peer_id.clone();
     tokio::task::spawn_blocking(move || db.ban_peer(&pid))
@@ -2236,18 +2239,7 @@ pub async fn ban_peer(state: crate::host::State<'_, AppState>, peer_id: String) 
         .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("peers_failed_ban_peer", "Failed to ban peer", e))?;
 
-    // Ban is already persisted to the DB above; the network task only
-    // needs the peer ID to drop any active connections. If the channel
-    // is full a current connection may linger briefly, but the ban
-    // itself takes effect on next reconnect via the persistent banlist.
-    if let Err(e) = state.network_tx.try_send(NetworkCommand::BanPeer {
-        peer_id_hex: peer_id,
-    }) {
-        tracing::warn!(
-            "Peer banned in DB, but live-connection drop was not enqueued (channel full): {e}"
-        );
-    }
-
+    to_network.send(NetworkCommand::BanPeer { peer_id_hex: peer_id });
     Ok(())
 }
 
@@ -2260,6 +2252,8 @@ pub async fn unban_peer(state: crate::host::State<'_, AppState>, peer_id: String
         ));
     }
 
+    // As in `ban_peer`.
+    let to_network = bounded_reserve(&state.network_tx).await?;
     let db = state.db.clone();
     let pid = peer_id.clone();
     tokio::task::spawn_blocking(move || db.unban_peer(&pid))
@@ -2267,18 +2261,7 @@ pub async fn unban_peer(state: crate::host::State<'_, AppState>, peer_id: String
         .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("peers_failed_unban_peer", "Failed to unban peer", e))?;
 
-    // Unban is already persisted to the DB above; the network task
-    // notification only refreshes the in-memory banned-IPs cache. If
-    // the channel is full the cache catches up on next refresh cycle
-    // — the user shouldn't see "unban failed" when the row is gone.
-    if let Err(e) = state.network_tx.try_send(NetworkCommand::UnbanPeer {
-        peer_id_hex: peer_id,
-    }) {
-        tracing::warn!(
-            "Peer unbanned in DB, but cache refresh was not enqueued (channel full): {e}"
-        );
-    }
-
+    to_network.send(NetworkCommand::UnbanPeer { peer_id_hex: peer_id });
     Ok(())
 }
 

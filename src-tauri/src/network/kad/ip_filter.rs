@@ -234,6 +234,20 @@ pub struct IpFilterStats {
     pub entries: Vec<IpFilterEntry>,
 }
 
+/// First line of a list Ember saved with the user's own changes in it, a
+/// comment to every reader: its rows under a range they added may be that
+/// range, and not what the list had there.
+pub const SAVED_BY_EMBER: &[u8] = b"# Saved by Ember with your own changes in it\n";
+
+/// `text` with [`SAVED_BY_EMBER`] before it.
+pub fn saved_by_ember(text: Vec<u8>) -> Vec<u8> {
+    [SAVED_BY_EMBER, &text].concat()
+}
+
+/// Written for a range without a description, as other programs expect one, and
+/// read back as none.
+const NO_DESCRIPTION: &str = "Ember imported range";
+
 /// The rows of an [`IpFilter`] as they stood when it was taken, for writing
 /// them out on another thread. Taking one copies two pointers; the filter
 /// copies its rows only if it is edited while one is still held.
@@ -254,11 +268,7 @@ impl IpFilterRows {
             let end = Ipv4Addr::from(range.end);
             let description = range.description.replace(['\r', '\n'], " ");
             let description = description.trim();
-            let description = if description.is_empty() {
-                "Ember imported range"
-            } else {
-                description
-            };
+            let description = if description.is_empty() { NO_DESCRIPTION } else { description };
             let level = range.access_level.min(255);
             format!("{start} - {end} , {level:03} , {description}\n").into_bytes()
         }
@@ -1377,11 +1387,12 @@ fn parse_ipfilter_line(line: &str) -> Option<ParsedIpFilterLine> {
 
     let access_level: u32 = parts[1].trim().parse().ok()?;
 
-    let description = if parts.len() >= 3 {
-        parts[2].trim().to_string()
-    } else {
-        String::new()
-    };
+    let description = parts
+        .get(2)
+        .map(|description| description.trim())
+        .filter(|description| *description != NO_DESCRIPTION)
+        .unwrap_or_default()
+        .to_string();
 
     // Range form is "start - end"; a bare single IP (no dash) is a /32 host.
     let ip_range_part = parts[0].trim();
@@ -1488,8 +1499,9 @@ pub fn fit_for_older_versions(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if data.len() <= OLDER_MAX_FILE_BYTES {
         return data.into();
     }
-    match with_descriptions_to_fit(data, OLDER_MAX_FILE_BYTES) {
+    match with_descriptions_to_fit(data, OLDER_MAX_FILE_BYTES - SAVED_BY_EMBER.len()) {
         Some(fitted) => {
+            let fitted = if data.starts_with(SAVED_BY_EMBER) { saved_by_ember(fitted) } else { fitted };
             info!(
                 "Shortened the IP filter's descriptions to store it in {} bytes instead of {}",
                 fitted.len(),
@@ -1847,6 +1859,14 @@ mod tests {
             Some(ParsedIpFilterLine::Block(range)) => range,
             other => panic!("expected block row, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_range_without_a_description_still_has_none_once_saved_and_read() {
+        let mut filter = IpFilter::new(true, false);
+        filter.add_ranges([(1, 2, String::new())]);
+        let saved = String::from_utf8(filter.canonical_dat_bytes()).unwrap();
+        assert_eq!(parse_block(saved.trim()).description, "");
     }
 
     #[test]

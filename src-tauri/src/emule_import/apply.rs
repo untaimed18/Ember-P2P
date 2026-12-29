@@ -151,7 +151,7 @@ fn apply_manifest(
     settings: &mut crate::types::AppSettings,
     config_path: &Path,
 ) -> Option<Applied> {
-    let Some(manifest) = read_manifest(data_dir) else {
+    let Some(mut manifest) = read_manifest(data_dir) else {
         retry_at_launch(data_dir, db);
         return None;
     };
@@ -218,7 +218,12 @@ fn apply_manifest(
             report.record("nodes", apply_nodes_dat(data_dir, &pending));
         }
         if manifest.ipfilter_dat {
-            report.record("ipfilter", apply_ipfilter(data_dir, &pending, &backup));
+            let result = apply_ipfilter(data_dir, &pending, &backup);
+            if result.is_err() {
+                // Switched on for the list that did not get there.
+                manifest.settings.ip_filter_enabled = None;
+            }
+            report.record("ipfilter", result);
         }
         let changes_settings = manifest.settings != SettingsChanges::default()
             || !manifest.shared_folders.is_empty();
@@ -481,6 +486,7 @@ fn apply_ipfilter(data_dir: &Path, pending: &Path, backup: &Path) -> anyhow::Res
     // so there is no such list without the note.
     crate::ipfilter_update::note_installed(data_dir, false)?;
     crate::security::atomic_write(&path, &list, false)?;
+    crate::storage::ipfilter_edits::update(data_dir, |edits| edits.list_replaced());
     Ok(ranges as u64)
 }
 

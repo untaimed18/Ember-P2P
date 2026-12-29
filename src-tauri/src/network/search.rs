@@ -1774,9 +1774,8 @@ pub(super) fn emit_search_results_event(
 /// `inject_source_into_active_transfers`: IP filter → banlist → self
 /// address → port 0 → reputation / self user-hash.
 ///
-/// Always uses `IpFilter::is_blocked_readonly` so call sites that only
-/// hold `&NetworkState` (search enrichment, live-source filters) work;
-/// the cache-miss cost is negligible next to dial / inject work.
+/// Counts no hit in the filter: this is asked of the same source again and
+/// again, by every search result and every retry. See [`admit_new_source`].
 pub(super) fn is_source_admissible(
     state: &NetworkState,
     ip: Ipv4Addr,
@@ -1786,7 +1785,7 @@ pub(super) fn is_source_admissible(
     if port == 0 {
         return false;
     }
-    if state.ip_filter.is_blocked_readonly(ip) {
+    if state.ip_filter.would_block(ip) {
         return false;
     }
     if state.banned_ips.contains(&ip) {
@@ -1826,6 +1825,24 @@ pub(super) fn is_callback_refused(state: &NetworkState, ip: Ipv4Addr, user_hash:
 pub(super) fn is_public_address_refused(state: &NetworkState, ip: Ipv4Addr, filtered: bool) -> bool {
     !crate::security::is_special_use_v4(ip)
         && (state.banned_ips.contains(&ip) || (filtered && state.ip_filter.would_block(ip)))
+}
+
+/// Whether a KAD contact from a list the user gave may be asked, as the routing
+/// table judges it: with the filter on and its list not in, only the built-in
+/// ones may.
+pub(super) fn kad_contact_allowed(state: &NetworkState, ip: Ipv4Addr) -> bool {
+    !state.banned_ips.contains(&ip) && !state.ip_filter.is_blocked_readonly_for_kad(ip)
+}
+
+/// [`is_source_admissible`] for a source on its way into a download, which is
+/// where the filter turns it away and a hit is counted.
+pub(super) fn admit_new_source(
+    state: &NetworkState,
+    ip: Ipv4Addr,
+    port: u16,
+    user_hash: Option<&[u8; 16]>,
+) -> bool {
+    port != 0 && !state.ip_filter.is_blocked_readonly(ip) && is_source_admissible(state, ip, port, user_hash)
 }
 
 /// Search-result IP gate: filter + banlist only (no port / hash yet).
