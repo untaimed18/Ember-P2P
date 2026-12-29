@@ -2110,7 +2110,6 @@ async fn handle_command_inner(
                         geoip: geoip.clone(),
                         tracker_registry: Some(state.tracker_registry.clone()),
                         sx_overhead: stats_manager.sx_counters.clone(),
-                        file_req_overhead: stats_manager.file_req_counters.clone(),
                         epx_overhead: stats_manager.epx_counters.clone(),
                     };
 
@@ -4476,7 +4475,7 @@ async fn handle_command_inner(
                         continue;
                     }
                     state.flood_protection.track_request(addr, 0x01);
-                    let _ = socket.send_to(&packet, addr).await;
+                    let _ = send_raw_kad(socket, state, &packet, addr).await;
                 }
             }
             info!("Sent bootstrap requests to {sample_size} contacts (table has {table_size})");
@@ -4650,7 +4649,7 @@ async fn handle_command_inner(
                             continue;
                         }
                         state.flood_protection.track_request(addr, 0x01);
-                        let _ = socket.send_to(&packet, addr).await;
+                        let _ = send_raw_kad(socket, state, &packet, addr).await;
                     }
                 }
                 info!(
@@ -4666,7 +4665,7 @@ async fn handle_command_inner(
                             continue;
                         }
                         state.flood_protection.track_request(addr, 0x01);
-                        let _ = socket.send_to(&packet, addr).await;
+                        let _ = send_raw_kad(socket, state, &packet, addr).await;
                     }
                 }
                 info!(
@@ -4723,7 +4722,7 @@ async fn handle_command_inner(
                     )),
                     Ok(packet) => {
                         state.flood_protection.track_request(addr, 0x01);
-                        match socket.send_to(&packet, addr).await {
+                        match send_raw_kad(socket, state, &packet, addr).await {
                             Ok(_) => {
                                 info!("Sent bootstrap request to {addr}");
                                 Ok(format!(
@@ -4765,7 +4764,7 @@ async fn handle_command_inner(
                     // K17: track outgoing bootstrap requests so the periodic
                     // sweeps do not double-send to the same contact.
                     state.flood_protection.track_request(addr, 0x01);
-                    let _ = socket.send_to(&packet, addr).await;
+                    let _ = send_raw_kad(socket, state, &packet, addr).await;
                 }
             }
             info!("Loaded {count} contacts from URL, bootstrapping");
@@ -4796,7 +4795,7 @@ async fn handle_command_inner(
                         continue;
                     }
                     state.flood_protection.track_request(addr, 0x01);
-                    if socket.send_to(&packet, addr).await.is_ok() {
+                    if send_raw_kad(socket, state, &packet, addr).await.is_ok() {
                         actually_sent += 1;
                     }
                 }
@@ -7315,9 +7314,10 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::GetReputationStats { tx } => {
+            let by_hand = shared_banned_hashes.read().map(|s| s.clone()).unwrap_or_default();
             let _ = tx.send(ReputationStatsInfo {
                 tracked_peers: state.reputation.tracked_count(),
-                banned_peers: state.reputation.banned_count(),
+                banned_peers: state.reputation.banned_count(&by_hand),
                 banned_ips: state.banned_ips.len(),
             });
         }

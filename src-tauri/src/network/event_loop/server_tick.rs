@@ -1161,7 +1161,6 @@ pub(in crate::network) async fn on_server_tick(
                 ed25519_pubkey,
                 ed25519_secret_key,
                 &stats_manager.sx_counters,
-                &stats_manager.file_req_counters,
                 &stats_manager.epx_counters,
             ).await;
         }

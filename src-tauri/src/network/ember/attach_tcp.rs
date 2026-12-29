@@ -156,6 +156,7 @@ pub async fn fetch_over_tcp<P>(
     on_progress: P,
     status_wait: Duration,
     status_waited: &mut Duration,
+    limiter: Option<&crate::bandwidth::limiter::BandwidthLimiter>,
 ) -> Result<FetchOutcome, FetchError>
 where
     P: FnMut(FetchProgress),
@@ -172,6 +173,7 @@ where
         on_progress,
         status_wait,
         status_waited,
+        limiter,
     )
     .await?;
     if outcome.complete {
@@ -313,6 +315,7 @@ mod tests {
             |_| {},
             Duration::from_secs(30),
             &mut Duration::default(),
+            None,
         )
         .await
         .expect("fetch");

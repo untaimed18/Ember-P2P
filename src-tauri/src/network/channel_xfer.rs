@@ -95,6 +95,7 @@ pub(super) async fn send_xfer_frame(
     }
     if let Some((_, tx)) = state.channel_relay_outboxes.get(&peer) {
         if tx.try_send(body.clone()).is_ok() {
+            state.ember_dht_overhead.record_upload(body.len() as u64);
             return true;
         }
     }
@@ -587,6 +588,7 @@ pub(super) async fn start_xfer_stream_fetch(
 
     let progress = Arc::new(StreamFetchProgress::default());
     let task_progress = progress.clone();
+    let limiter = state.bandwidth_limiter.clone();
     let tx = state.xfer_stream_tx.clone();
     let seed = state.local_ed25519_seed;
     let node_id = ember::channel::channel_id_from_pubkey(&peer);
@@ -608,6 +610,7 @@ pub(super) async fn start_xfer_stream_fetch(
                     root,
                     &part,
                     task_progress.clone(),
+                    &limiter,
                 )
                 .await;
                 match fetched {
@@ -677,6 +680,7 @@ async fn run_xfer_stream_fetch(
     root: [u8; 32],
     part: &std::fs::File,
     progress: Arc<StreamFetchProgress>,
+    limiter: &BandwidthLimiter,
 ) -> StreamFetchResult {
     let fall_back = |progress: &StreamFetchProgress| StreamFetchResult::FallBack {
         verified: progress.verified(),
@@ -734,6 +738,7 @@ async fn run_xfer_stream_fetch(
                     part,
                     &progress,
                     &mut status_waited,
+                    limiter,
                 )
                 .await;
             }
@@ -767,6 +772,7 @@ async fn run_xfer_stream_fetch(
             |at| progress.note(at),
             status_wait,
             &mut status_waited,
+            Some(limiter),
         )
         .await;
         let _ = send.finish();
@@ -858,6 +864,7 @@ async fn fetch_room_over_tcp(
     part: &std::fs::File,
     progress: &StreamFetchProgress,
     status_waited: &mut std::time::Duration,
+    limiter: &BandwidthLimiter,
 ) -> StreamFetchResult {
     info!("Ember Transfer: fetching over TCP; the sender's QUIC port did not answer in time");
     for attempt in 0..STREAM_FETCH_ATTEMPTS {
@@ -885,6 +892,7 @@ async fn fetch_room_over_tcp(
             |at| progress.note(at),
             status_wait,
             status_waited,
+            Some(limiter),
         )
         .await;
         if let Some(result) = settle_stream_fetch(fetched, progress) {
@@ -2077,9 +2085,18 @@ pub(super) fn apply_xfer_block_data(
     if recv.peer != sender {
         return;
     }
-    if let Err(e) = recv.write_block(offset, data) {
-        fail_xfer_recv_write(state, app_handle, xfer_id, &e);
-        return;
+    match recv.write_block(offset, data) {
+        // Billed only when new, so a member cannot slow our other downloads
+        // by sending the same block again.
+        Ok(true) => {
+            state.bandwidth_limiter.charge_download(data.len() as u64);
+            state.ember_dht_overhead.exclude_download(data.len() as u64);
+        }
+        Ok(false) => {}
+        Err(e) => {
+            fail_xfer_recv_write(state, app_handle, xfer_id, &e);
+            return;
+        }
     }
     if let Some(_pct) = recv.progress_step() {
         let (channel_id, peer, name, size, done) = (
@@ -2750,7 +2767,9 @@ pub(super) async fn drive_channel_transfers(
                 turns.drop_current();
                 continue;
             };
-            send_xfer_frame(socket, state, db, channel_id, peer, &plain).await;
+            if send_xfer_frame(socket, state, db, channel_id, peer, &plain).await {
+                state.ember_dht_overhead.exclude_upload(want as u64);
+            }
             state.xfer_send_last = Some(xfer_id);
             if let Some(send) = state.xfer_send.get_mut(&xfer_id) {
                 send.note_sent();
@@ -2982,6 +3001,7 @@ mod member_dial_tests {
                 [7; 32],
                 &part,
                 progress,
+                &BandwidthLimiter::new(0, 0),
             ),
         )
         .await

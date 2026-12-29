@@ -965,7 +965,6 @@ pub(super) async fn try_start_pending_download_from_known_sources(
     ed25519_pubkey: [u8; 32],
     ed25519_secret_key: [u8; 32],
     sx_overhead: &crate::storage::statistics::SharedSxOverheadCounters,
-    file_req_overhead: &crate::storage::statistics::SharedFileReqOverheadCounters,
     epx_overhead: &crate::storage::statistics::SharedSxOverheadCounters,
 ) -> bool {
     start_pending_download_worker(
@@ -987,7 +986,6 @@ pub(super) async fn try_start_pending_download_from_known_sources(
         ed25519_pubkey,
         ed25519_secret_key,
         sx_overhead,
-        file_req_overhead,
         epx_overhead,
         false,
     )
@@ -1017,7 +1015,6 @@ pub(super) async fn start_pending_download_for_callback(
     ed25519_pubkey: [u8; 32],
     ed25519_secret_key: [u8; 32],
     sx_overhead: &crate::storage::statistics::SharedSxOverheadCounters,
-    file_req_overhead: &crate::storage::statistics::SharedFileReqOverheadCounters,
     epx_overhead: &crate::storage::statistics::SharedSxOverheadCounters,
 ) -> bool {
     start_pending_download_worker(
@@ -1039,7 +1036,6 @@ pub(super) async fn start_pending_download_for_callback(
         ed25519_pubkey,
         ed25519_secret_key,
         sx_overhead,
-        file_req_overhead,
         epx_overhead,
         true,
     )
@@ -1065,7 +1061,6 @@ async fn start_pending_download_worker(
     ed25519_pubkey: [u8; 32],
     ed25519_secret_key: [u8; 32],
     sx_overhead: &crate::storage::statistics::SharedSxOverheadCounters,
-    file_req_overhead: &crate::storage::statistics::SharedFileReqOverheadCounters,
     epx_overhead: &crate::storage::statistics::SharedSxOverheadCounters,
     callback_stream_in_hand: bool,
 ) -> bool {
@@ -1320,7 +1315,6 @@ async fn start_pending_download_worker(
         tracker_registry: Some(state.tracker_registry.clone()),
         sx_overhead: sx_overhead.clone(),
         epx_overhead: epx_overhead.clone(),
-        file_req_overhead: file_req_overhead.clone(),
     };
     let dl_tid = ms_download.transfer_id.clone();
     let dl_tid2 = dl_tid.clone();

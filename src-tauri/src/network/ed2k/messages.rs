@@ -160,6 +160,66 @@ pub const OP_SECIDENTSTATE: u8 = 0x87;
 
 // Ember extensions (OP_EMULEPROT) — silently ignored by non-Ember peers
 pub const OP_EMBER_SOURCEEXCHANGE: u8 = 0xF0;
+
+/// Whether a peer packet is one the two ends exchange about a file: opening
+/// it, its parts, hashes and comment, the upload queue, and the requests for
+/// blocks. File data itself, source exchange and identity are not.
+pub fn is_file_request(protocol: u8, opcode: u8) -> bool {
+    match protocol {
+        OP_EDONKEYHEADER => matches!(
+            opcode,
+            OP_SETREQFILEID
+                | OP_FILESTATUS
+                | OP_REQUESTFILENAME
+                | OP_REQFILENAMEANSWER
+                | OP_FILEREQANSNOFIL
+                | OP_STARTUPLOADREQ
+                | OP_ACCEPTUPLOADREQ
+                | OP_CANCELTRANSFER
+                | OP_OUTOFPARTREQS
+                | OP_REQUESTPARTS
+                | OP_END_OF_DOWNLOAD
+                | OP_HASHSETREQ
+                | OP_HASHSETANSWER
+                | OP_QUEUERANK
+        ),
+        // `OP_QUEUEFULL` is `OP_MULTIPACKETANSWER` with nothing in it.
+        OP_EMULEPROT => matches!(
+            opcode,
+            OP_QUEUERANKING
+                | OP_FILEDESC
+                | OP_MULTIPACKET
+                | OP_MULTIPACKETANSWER
+                | OP_MULTIPACKET_EXT
+                | OP_MULTIPACKET_EXT2
+                | OP_MULTIPACKETANSWER_EXT2
+                | OP_REQUESTPARTS_I64
+                | OP_HASHSETREQUEST2
+                | OP_HASHSETANSWER2
+                | OP_AICHREQUEST
+                | OP_AICHANSWER
+                | OP_AICHFILEHASHREQ
+                | OP_AICHFILEHASHANS
+        ),
+        _ => false,
+    }
+}
+
+/// Count a peer packet of `payload_len` bytes on the wire that was sent, if it
+/// is a file request, for the Statistics page.
+pub fn note_packet_sent(protocol: u8, opcode: u8, payload_len: usize) {
+    if is_file_request(protocol, opcode) {
+        crate::storage::statistics::peer_requests().record_upload(6 + payload_len as u64);
+    }
+}
+
+/// [`note_packet_sent`] for one received, `protocol` being what the packet
+/// reads as once unpacked.
+pub fn note_packet_received(protocol: u8, opcode: u8, payload_len: usize) {
+    if is_file_request(protocol, opcode) {
+        crate::storage::statistics::peer_requests().record_download(6 + payload_len as u64);
+    }
+}
 pub const OP_EMBER_CHAT_MSG: u8 = 0xF1;
 pub const OP_EMBER_BROWSE_REQ: u8 = 0xF2;
 pub const OP_EMBER_BROWSE_RES: u8 = 0xF3;
@@ -3530,6 +3590,38 @@ pub fn parse_file_status(payload: &[u8]) -> io::Result<([u8; 16], Vec<bool>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File Requests on the Statistics page is these messages and no others:
+    /// file data counts as transferred, and source exchange has its own rows.
+    #[test]
+    fn file_requests_are_told_from_data_and_source_exchange() {
+        for (protocol, opcode) in [
+            (OP_EDONKEYHEADER, OP_REQUESTPARTS),
+            (OP_EMULEPROT, OP_REQUESTPARTS_I64),
+            (OP_EDONKEYHEADER, OP_STARTUPLOADREQ),
+            (OP_EMULEPROT, OP_QUEUERANKING),
+            (OP_EMULEPROT, OP_QUEUEFULL),
+            (OP_EMULEPROT, OP_MULTIPACKET_EXT2),
+            (OP_EMULEPROT, OP_HASHSETANSWER2),
+        ] {
+            assert!(is_file_request(protocol, opcode), "0x{protocol:02X} 0x{opcode:02X}");
+        }
+        for (protocol, opcode) in [
+            (OP_EDONKEYHEADER, OP_SENDINGPART),
+            (OP_EMULEPROT, OP_SENDINGPART_I64),
+            (OP_EMULEPROT, OP_COMPRESSEDPART),
+            (OP_EMULEPROT, OP_COMPRESSEDPART_I64),
+            (OP_EMULEPROT, OP_REQUESTSOURCES2),
+            (OP_EMULEPROT, OP_ANSWERSOURCES2),
+            (OP_EMULEPROT, OP_EMBER_SOURCEEXCHANGE),
+            (OP_EMULEPROT, OP_EMBER_CHAT_MSG),
+            // The same numbers as requests, under the other protocol.
+            (OP_EDONKEYHEADER, OP_ASKSHAREDFILESDIRANS),
+            (OP_EMULEPROT, OP_REQUESTPARTS),
+        ] {
+            assert!(!is_file_request(protocol, opcode), "0x{protocol:02X} 0x{opcode:02X}");
+        }
+    }
 
     const PUBLIC: std::net::Ipv4Addr = std::net::Ipv4Addr::new(203, 0, 113, 7);
     const PUBLIC_ID: u32 = u32::from_le_bytes([203, 0, 113, 7]);

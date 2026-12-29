@@ -862,7 +862,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         );
     // Shared with StatsManager below so send_kad_packet / Ember UDP
     // send-recv can record wire bytes without holding the manager.
-    let kad_upload_overhead = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let kad_overhead =
+        std::sync::Arc::new(crate::storage::statistics::SxOverheadCounters::default());
     let epx_overhead =
         std::sync::Arc::new(crate::storage::statistics::SxOverheadCounters::default());
     let ember_dht_overhead =
@@ -1221,7 +1222,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         pending_buddy_hashes: pending_buddy_hashes.clone(),
         shared_buddy_info: shared_buddy_info.clone(),
         shared_ip_filter: shared_ip_filter.clone(),
-        kad_upload_overhead: kad_upload_overhead.clone(),
+        bandwidth_limiter: bandwidth_limiter.clone(),
+        kad_overhead: kad_overhead.clone(),
         epx_overhead: epx_overhead.clone(),
         ember_dht_overhead: ember_dht_overhead.clone(),
         buddy_event_rx: None,
@@ -1850,7 +1852,9 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // Initialize statistics manager
     let mut stats_manager = StatsManager::new();
     stats_manager.load_cumulative(&db);
-    stats_manager.kad_upload_bytes = kad_upload_overhead;
+    stats_manager.kad_counters = kad_overhead;
+    stats_manager.file_req_counters = crate::storage::statistics::peer_requests().clone();
+    stats_manager.server_counters = crate::storage::statistics::server_session().clone();
     stats_manager.epx_counters = epx_overhead;
     stats_manager.ember_dht_counters = ember_dht_overhead;
 
@@ -3372,7 +3376,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let mut handled = 0usize;
                 while let Some(datagram) = next {
                     let (data, from) = (&datagram.data, datagram.from);
-                    let len = data.len();
                     if reachability::note_probe(data) {
                         // The connection doctor's outside-in probe: consumed
                         // here, and only recorded for the doctor to ask about.
@@ -3406,11 +3409,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     } else {
                         // This handler owns eD2K peer UDP as well as KAD.
                         last_kad_activity_at = monotonic_secs();
-                        stats_manager.add_overhead(
-                            crate::storage::statistics::OverheadCategory::Kad,
-                            crate::storage::statistics::OverheadDirection::Download,
-                            len as u64,
-                        );
                         handle_udp_packet(
                             &udp_socket,
                             data,
@@ -4021,7 +4019,15 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let __panic_result = std::panic::AssertUnwindSafe(async {
                 if let Some((queued_request_id, packet, addr)) = state.udp_search_queue.pop_front() {
                     let sock = server_udp.socket_handle();
-                    if let Err(e) = sock.send_to(&packet, addr).await {
+                    let sent = sock.send_to(&packet, addr).await;
+                    if let Ok(bytes) = sent {
+                        stats_manager.add_overhead(
+                            crate::storage::statistics::OverheadCategory::Server,
+                            crate::storage::statistics::OverheadDirection::Upload,
+                            bytes as u64,
+                        );
+                    }
+                    if let Err(e) = sent {
                         // Most common failures are transient ICMP-unreachable
                         // (Windows: WSAECONNRESET = "An existing connection
                         // was forcibly closed") from a previous packet to a

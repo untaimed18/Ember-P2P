@@ -4,7 +4,8 @@
   // cannot answer. Drawn from the history the backend already keeps.
   import * as m from '$lib/paraglide/messages';
   import type { RateHistory } from '$lib/api/statistics';
-  import { formatSpeed } from '$lib/utils';
+  import { rateScale, sampleTime, smoothRates, type RateSample } from '$lib/rateGraph';
+  import { formatClockTime, formatLiveSpeed as formatSpeed } from '$lib/utils';
 
   let { history }: { history: RateHistory | undefined } = $props();
 
@@ -14,8 +15,12 @@
   const WIDTH = 600;
   const HEIGHT = 140;
 
-  const samples = $derived<[number, number][]>(
-    range === 'recent' ? (history?.recent ?? []) : (history?.minutes ?? []),
+  /** Seconds each point of the five-minute view averages over: about what the
+   *  rates above the graph do, so its right edge agrees with them. */
+  const SMOOTHING = 10;
+
+  const samples = $derived<RateSample[]>(
+    range === 'recent' ? smoothRates(history?.recent ?? [], SMOOTHING) : (history?.minutes ?? []),
   );
   /** Slots across the axis, so a short history sits at the right, as "now". */
   const slots = $derived(range === 'recent' ? 300 : 60);
@@ -23,9 +28,28 @@
   const peak = $derived(
     samples.reduce((max, [down, up]) => Math.max(max, down, up), 0),
   );
-  /** At least 1 KiB/s, so an idle line sits on the floor instead of filling
-   *  the chart with noise. */
-  const scale = $derived(Math.max(peak, 1024));
+  const scale = $derived(rateScale(peak));
+
+  /** Where the pointer is across the plot, 0 to 1. Kept as a place rather than
+   *  a sample, so the readout stays under the pointer as the graph moves on. */
+  let pointer = $state<number | null>(null);
+  const picked = $derived.by(() => {
+    if (pointer === null || samples.length === 0) return null;
+    const slot = Math.round(pointer * (slots - 1)) - (slots - samples.length);
+    const index = Math.min(samples.length - 1, Math.max(0, slot));
+    const at = sampleTime(range, history?.recent_end ?? 0, samples.length, index);
+    return {
+      x: ((slots - samples.length + index) * WIDTH) / (slots - 1),
+      time: formatClockTime(at, range === 'recent' ? undefined : { hour: 'numeric', minute: '2-digit' }),
+      down: formatSpeed(samples[index][0]),
+      up: formatSpeed(samples[index][1]),
+    };
+  });
+
+  function point(event: PointerEvent & { currentTarget: HTMLElement }) {
+    const box = event.currentTarget.getBoundingClientRect();
+    if (box.width > 0) pointer = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+  }
 
   function points(which: 0 | 1): string {
     const offset = slots - samples.length;
@@ -74,13 +98,26 @@
   {#if samples.length < 2}
     <p class="empty">{range === 'hour' ? m.stats_graph_empty_hour() : m.stats_graph_empty()}</p>
   {:else}
-    <div class="plot">
-      <span class="peak">{formatSpeed(scale)}</span>
+    <!-- Pointing only adds exact values to a picture whose averages the
+         label below already gives. -->
+    <div class="plot" role="presentation" onpointermove={point} onpointerdown={point} onpointerleave={() => (pointer = null)}>
+      <span class="mark top">{formatSpeed(scale)}</span>
+      <span class="mark middle">{formatSpeed(scale / 2)}</span>
+      {#if picked}
+        <span class="readout">
+          {picked.time}
+          <span class="down">↓ {picked.down}</span>
+          <span class="up">↑ {picked.up}</span>
+        </span>
+      {/if}
       <svg viewBox="0 0 {WIDTH} {HEIGHT}" preserveAspectRatio="none" role="img" aria-label={summary}>
         <line class="grid" x1="0" y1={HEIGHT / 2} x2={WIDTH} y2={HEIGHT / 2} />
         <polygon class="down-area" points={downArea} />
         <polyline class="down-line" points={downLine} />
         <polyline class="up-line" points={upLine} />
+        {#if picked}
+          <line class="cursor" x1={picked.x} y1="0" x2={picked.x} y2={HEIGHT} />
+        {/if}
       </svg>
     </div>
     <div class="axis">
@@ -108,7 +145,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
     margin-bottom: 12px;
   }
 
@@ -151,13 +189,44 @@
     overflow: visible;
   }
 
-  .peak {
+  .mark,
+  .readout {
     position: absolute;
-    top: 0;
-    left: 0;
+    pointer-events: none;
     font-size: var(--font-size-2xs);
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+  }
+  /* Backed, so a line passing behind leaves them readable. */
+  .mark {
+    left: 0;
+    padding: 0 4px 0 0;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--bg-secondary) 80%, transparent);
+  }
+  .mark.top { top: 0; }
+  .mark.middle { top: 50%; }
+
+  .readout {
+    top: 0;
+    right: 0;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0 10px;
+    max-width: 75%;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+  }
+  .readout .down { color: var(--accent); }
+  .readout .up { color: var(--warning); }
+
+  .cursor {
+    stroke: var(--text-muted);
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
   }
 
   .grid {
@@ -198,8 +267,10 @@
 
   .legend {
     display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: center;
     align-items: center;
-    gap: 6px;
+    gap: 2px 6px;
   }
 
   .swatch {

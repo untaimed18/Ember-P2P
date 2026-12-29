@@ -521,7 +521,9 @@ pub(super) async fn send_ember_dht_frame_established(
         .prepare_outgoing(contact.addr, Some(&contact.noise_pub), frame)
     {
         ember::transport::OutgoingResult::Ready { packet } => {
-            socket.send_to(&packet, contact.addr).await.is_ok()
+            send_ember_udp(socket, &packet, contact.addr, &state.ember_dht_overhead)
+                .await
+                .is_ok()
         }
         _ => false,
     }
@@ -691,6 +693,7 @@ pub(super) async fn fanout_channel_gossip_retry(
     for pk in &missing {
         if let Some((_, tx)) = state.channel_relay_outboxes.get(pk) {
             if tx.try_send(body.clone()).is_ok() {
+                state.ember_dht_overhead.record_upload(body.len() as u64);
                 delivered = true;
             }
         }
@@ -3676,6 +3679,7 @@ async fn send_channel_unicast_on(
         charged = true;
         if let Some((_, tx)) = state.channel_relay_outboxes.get(&peer) {
             if tx.try_send(body.clone()).is_ok() {
+                state.ember_dht_overhead.record_upload(body.len() as u64);
                 return ChannelUnicast::Sent;
             }
         }

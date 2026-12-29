@@ -1132,7 +1132,7 @@ pub(super) async fn send_kad_callback_req(
         debug!("KAD CallbackReq to {buddy_addr} deferred: buddy's per-minute budget spent");
         return false;
     }
-    match udp_socket.send_to(&packet, buddy_addr).await {
+    match super::kad_io::send_raw_kad(udp_socket, state, &packet, buddy_addr).await {
         Ok(_) => true,
         Err(e) => {
             warn!("Failed to send KAD CallbackReq to {buddy_addr}: {e}");
@@ -1169,7 +1169,7 @@ pub(super) async fn send_direct_callback_req(
         }
         _ => None,
     };
-    match udp_socket.send_to(obf_pkt.as_deref().unwrap_or(&pkt), addr).await {
+    match super::kad_io::send_peer_udp(udp_socket, obf_pkt.as_deref().unwrap_or(&pkt), addr).await {
         Ok(_) => {
             info!("Sent OP_DIRECTCALLBACKREQ to type-6 source {addr} (obfuscated={})", obf_pkt.is_some());
             true

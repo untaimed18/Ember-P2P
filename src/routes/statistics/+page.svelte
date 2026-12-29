@@ -22,30 +22,22 @@
   let loading = $state(true);
   let error: string | null = $state(null);
   let refreshInterval: ReturnType<typeof setInterval> | null = null;
-  /** Sequence number of the call holding the in-flight gate, 0 when idle. A
-   *  forced refresh takes the gate over, so the poll it overlapped must not
-   *  release it when it lands first. */
-  let busySeq = 0;
-  let requestSeq = 0;
-  /** Newest call whose results were applied. An older call landing later is
-   *  discarded rather than rolling the dashboard back. */
-  let appliedSeq = 0;
   let tickCounter = $state(0);
   let unmounted = false;
-  // Monotonic session elapsed from the backend at last successful poll,
-  // plus the local tick counter at that moment — interpolate between polls
-  // without falling back to wall-clock math (H1).
+  // Session time from the backend at the last successful poll, plus the local
+  // tick counter at that moment — interpolate between polls without falling
+  // back to wall-clock math (H1).
   let elapsedAtFetch = 0;
   let tickAtFetch = 0;
 
-  // Reputation-tracker snapshot. Loaded alongside stats on the same
-  // 2-second cadence. `null` before the first successful fetch so the
-  // UI can render a "—" placeholder instead of zeros (zeros are
-  // misleading when the backend is briefly unreachable).
+  // Reputation-tracker snapshot, on the same 2-second cadence as the stats.
+  // `null` before the first successful fetch so the section can say so instead
+  // of showing zeros (zeros are misleading when the backend is briefly
+  // unreachable).
   let repStats = $state<ReputationStatsInfo | null>(null);
-  // True after at least one reputation fetch failed while we still have
-  // no snapshot — drives the unavailable hint under Peer Reputation.
-  let repUnavailable = $state(false);
+  let failedRepLoads = $state(0);
+  /** Unix seconds of the last load that brought reputation figures. */
+  let repLoadedAt = $state(0);
 
   /** Retry / Refresh clicks still in flight, which show as a busy button. */
   let manualLoads = $state(0);
@@ -57,69 +49,104 @@
   /** Unix seconds of the last load that brought stats. */
   let lastLoadedAt = $state(0);
 
-  async function loadStats(opts: { force?: boolean } = {}) {
-    if (unmounted) return;
-    // A user-initiated retry (the error screen button) bypasses the poll's
-    // in-flight gate so it never silently no-ops while a 2s poll happens to be
-    // mid-flight. Watchdog timers are local to each call so a forced retry
-    // running concurrently with a poll can't clobber the other's timer id.
-    if (busySeq !== 0 && !opts.force) return;
-    const seq = ++requestSeq;
-    busySeq = seq;
-    if (opts.force) manualLoads++;
-    try {
-      // Fire both fetches concurrently — they hit different backend
-      // paths (stats reads a cached snapshot; reputation reads the
-      // in-memory tracker) so there's no reason to serialise. If
-      // reputation fails we still surface transfer stats; the inverse
-      // is protected by the existing error path.
-      // allSettled so a stats timeout can't discard an already-resolved
-      // reputation result (and vice versa) — they're independent fetches.
-      const [statsResult, repResult] = await Promise.allSettled([
-        withTimeout(getStatistics(), 'get_statistics', 4000),
-        // Reputation rides the same watchdog as stats. Unlike
-        // getStatistics() (a direct cached-snapshot read), this round-trips
-        // through the network task's command channel, whose reply timeout
-        // is 10s. Because both fetches share the in-flight gate, a
-        // briefly-busy network loop would otherwise stall the entire
-        // dashboard refresh for up to 10s even though the transfer stats
-        // themselves resolved instantly. Bound it independently.
-        withTimeout(getReputationStats(), 'get_reputation_stats', 4000),
-      ]);
-      if (unmounted || seq < appliedSeq) return;
-      appliedSeq = seq;
-      if (repResult.status === 'fulfilled') {
-        repStats = repResult.value;
-        repUnavailable = false;
-      } else if (!repStats) {
-        // First successful stats paint with a failed reputation fetch:
-        // keep the section visible with an unavailable hint instead of
-        // hiding Peer Reputation entirely for the session.
-        repUnavailable = true;
-      }
-      if (statsResult.status === 'fulfilled') {
-        stats = statsResult.value;
-        elapsedAtFetch = statsResult.value.session_elapsed_secs ?? 0;
-        tickAtFetch = tickCounter;
-        error = null;
-        failedLoads = 0;
-        lastLoadedAt = Math.floor(Date.now() / 1000);
-      } else {
-        failedLoads++;
-        // Only surface a blocking error screen on the very first load.
-        // Once we have data, a transient poll failure must not blank the
-        // whole dashboard — keep showing the last-known stats.
-        if (!stats) error = translateError(statsResult.reason, m.error_operation_failed());
-      }
-    } catch (e) {
-      if (unmounted || seq < appliedSeq) return;
-      failedLoads++;
-      if (!stats) error = translateError(e, m.error_operation_failed());
-    } finally {
-      if (!unmounted) loading = false;
-      if (busySeq === seq) busySeq = 0;
-      if (opts.force) manualLoads--;
+  // The backend answers from a copy the network keeps up to date every second,
+  // so if the network stops, loads go on succeeding with the same figures. Told
+  // by the graph's newest second no longer moving: over several loads, so
+  // coming back to a page that was hidden does not count, and over some time,
+  // so pressing Refresh repeatedly does not either.
+  const STOPPED_AFTER_LOADS = 4;
+  const STOPPED_AFTER_MS = 8000;
+  let graphEnd = 0;
+  let graphEndSince = 0;
+  let sameEndLoads = 0;
+  let networkStopped = $state(false);
+  /** Whether the session time still runs in the backend. While it does not,
+   *  counting on between loads only made the figure flick back at each one. */
+  let clockRunning = $state(false);
+
+  function noteGraphEnd(end: number) {
+    const now = performance.now();
+    if (end !== graphEnd) {
+      graphEnd = end;
+      graphEndSince = now;
+      sameEndLoads = 0;
+    } else {
+      sameEndLoads++;
     }
+    // 0 until the network has started, which may be waiting for a VPN.
+    networkStopped =
+      end > 0 && sameEndLoads >= STOPPED_AFTER_LOADS && now - graphEndSince >= STOPPED_AFTER_MS;
+    clockRunning = end > 0 && sameEndLoads < 2;
+  }
+
+  /** Runs `load` one call at a time. A forced one (Refresh, Retry) goes ahead
+   *  beside a poll that is still out, so a click never silently does nothing;
+   *  an answer that lands after a newer one is dropped rather than rolling the
+   *  figures back. */
+  function poller<T>(load: () => Promise<T>, apply: (value: T) => void, fail: (error: unknown) => void) {
+    let holder = 0;
+    let requested = 0;
+    let applied = 0;
+    return async (force: boolean) => {
+      if (unmounted || (holder !== 0 && !force)) return;
+      const seq = ++requested;
+      holder = seq;
+      try {
+        const value = await load();
+        if (unmounted || seq < applied) return;
+        applied = seq;
+        apply(value);
+      } catch (e) {
+        if (unmounted || seq < applied) return;
+        fail(e);
+      } finally {
+        if (holder === seq) holder = 0;
+      }
+    };
+  }
+
+  const loadTransferStats = poller(
+    () => withTimeout(getStatistics(), 'get_statistics', 4000),
+    (value) => {
+      stats = value;
+      elapsedAtFetch = value.session_elapsed_secs ?? 0;
+      tickAtFetch = tickCounter;
+      error = null;
+      failedLoads = 0;
+      lastLoadedAt = Math.floor(Date.now() / 1000);
+      noteGraphEnd(value.rate_history?.recent_end ?? 0);
+      loading = false;
+    },
+    (e) => {
+      failedLoads++;
+      // Only surface a blocking error screen on the very first load. Once we
+      // have data, a transient poll failure must not blank the whole
+      // dashboard — keep showing the last-known stats.
+      if (!stats) error = translateError(e, m.error_operation_failed());
+      loading = false;
+    },
+  );
+
+  // On its own, not beside the stats: those are read from a ready copy, while
+  // this asks the network loop, which can take seconds when it is busy and
+  // held the whole page back for as long.
+  const loadReputation = poller(
+    () => withTimeout(getReputationStats(), 'get_reputation_stats', 4000),
+    (value) => {
+      repStats = value;
+      failedRepLoads = 0;
+      repLoadedAt = Math.floor(Date.now() / 1000);
+    },
+    () => {
+      failedRepLoads++;
+    },
+  );
+
+  async function loadStats(opts: { force?: boolean } = {}) {
+    const force = opts.force ?? false;
+    if (force) manualLoads++;
+    await Promise.all([loadTransferStats(force), loadReputation(force)]);
+    if (force) manualLoads--;
   }
 
   let tickInterval: ReturnType<typeof setInterval> | null = null;
@@ -153,8 +180,15 @@
   let sessionTime = $derived.by(() => {
     void tickCounter;
     if (!stats) return 0;
-    return elapsedAtFetch + Math.max(0, tickCounter - tickAtFetch);
+    return elapsedAtFetch + (clockRunning ? Math.max(0, tickCounter - tickAtFetch) : 0);
   });
+
+  // Over the running time as last reported, so it moves with the figures it is
+  // worked out from. Nothing yet in the first seconds, when it says little.
+  function averageRate(bytes: number): number {
+    const secs = stats?.session_elapsed_secs ?? 0;
+    return secs >= 5 ? bytes / secs : 0;
+  }
 
   let cumConnTime = $derived(
     stats ? stats.cum_conn_time + sessionTime : 0
@@ -199,6 +233,13 @@
         + (stats.overhead_epx ?? 0)
         + (stats.overhead_ember_dht ?? 0)
       : 0
+  );
+
+  // As for the totals above, the saved part leaves this session out.
+  let allTimeOverhead = $derived(
+    stats
+      ? stats.cum_down_overhead + stats.cum_up_overhead + stats.session_down_overhead + stats.session_up_overhead
+      : 0,
   );
 
   function overheadPct(part: number): number {
@@ -258,6 +299,17 @@
   <p class="term-help-text" id="term-help-{id}" hidden={openHelp !== id}>{help}</p>
 {/snippet}
 
+{#snippet relayedLine(bytes: number)}
+  <p class="relayed-line">
+    <span class="term-row">
+      {m.stats_relayed()}
+      {@render termButton('relayed', m.stats_relayed())}
+    </span>
+    <span class="relayed-value">{formatBytes(bytes)}</span>
+  </p>
+  {@render termHelp('relayed', m.stats_relayed_help())}
+{/snippet}
+
 <div class="page-header">
   <div>
     <h2>{m.stats_title()}</h2>
@@ -291,6 +343,8 @@
   {:else if stats}
     {#if failedLoads >= STALE_AFTER_FAILURES && lastLoadedAt > 0}
       <p class="stale-hint" role="status">{m.stats_stale_since({ time: formatClockTime(lastLoadedAt) })}</p>
+    {:else if networkStopped}
+      <p class="stale-hint" role="status">{m.stats_stopped_since({ time: formatClockTime(stats.rate_history?.recent_end ?? 0) })}</p>
     {/if}
 
     <!-- Hero cards -->
@@ -305,6 +359,7 @@
         <div class="hero-body">
           <span class="value">{formatRate(stats.session_down_rate)}</span>
           <span class="label">{m.stats_download_rate()}</span>
+          <span class="sub">{m.stats_average_peak({ average: formatRate(averageRate(stats.session_downloaded)), peak: formatRate(stats.session_peak_down_rate ?? 0) })}</span>
         </div>
       </div>
       <div class="stat-card hero-card">
@@ -317,6 +372,7 @@
         <div class="hero-body">
           <span class="value">{formatRate(stats.session_up_rate)}</span>
           <span class="label">{m.stats_upload_rate()}</span>
+          <span class="sub">{m.stats_average_peak({ average: formatRate(averageRate(stats.session_uploaded)), peak: formatRate(stats.session_peak_up_rate ?? 0) })}</span>
         </div>
       </div>
       <div class="stat-card hero-card">
@@ -394,9 +450,16 @@
           </div>
           <div class="big-stat">
             <span class="big-value">{formatNumber(stats.session_completed_up)}</span>
-            <span class="big-sub">{m.stats_completed()}</span>
+            <span class="term-row">
+              <span class="big-sub">{m.stats_completed_uploads()}</span>
+              {@render termButton('whole-files', m.stats_completed_uploads())}
+            </span>
           </div>
         </div>
+        {@render termHelp('whole-files', m.stats_whole_files_help())}
+        {#if stats.session_relayed > 0}
+          {@render relayedLine(stats.session_relayed)}
+        {/if}
       </section>
     </div>
 
@@ -435,14 +498,30 @@
           <span class="cum-value">{formatNumber(stats.cum_completed_down + stats.session_completed_down)}</span>
         </div>
         <div class="cum-item">
-          <span class="cum-label">{m.stats_completed_uploads()}</span>
+          <span class="term-row cum-label">
+            {m.stats_completed_uploads()}
+            {@render termButton('whole-files-total', m.stats_completed_uploads())}
+          </span>
           <span class="cum-value">{formatNumber(stats.cum_completed_up + stats.session_completed_up)}</span>
         </div>
         <div class="cum-item">
           <span class="cum-label">{m.stats_upload_download_ratio()}</span>
           <span class="cum-value" class:ratio-good={allTimeRatio !== null && allTimeRatio >= 1} class:ratio-low={allTimeRatio !== null && allTimeRatio < 1}>{allTimeRatioLabel}</span>
         </div>
+        <div class="cum-item">
+          <span class="cum-label">{m.stats_total_overhead()}</span>
+          <span class="cum-value">{formatBytes(allTimeOverhead)}</span>
+        </div>
+        <div class="cum-item">
+          <span class="term-row cum-label">
+            {m.stats_relayed()}
+            {@render termButton('relayed-total', m.stats_relayed())}
+          </span>
+          <span class="cum-value">{formatBytes((stats.cum_relayed ?? 0) + (stats.session_relayed ?? 0))}</span>
+        </div>
       </div>
+      {@render termHelp('whole-files-total', m.stats_whole_files_help())}
+      {@render termHelp('relayed-total', m.stats_relayed_help())}
     </section>
 
     <!-- Overhead -->
@@ -512,8 +591,13 @@
             </svg>
           </span>
           <h3>{m.stats_peer_reputation()}</h3>
-          <span class="head-aside">{m.stats_live_counters()}</span>
+          {#if failedRepLoads < STALE_AFTER_FAILURES}
+            <span class="head-aside">{m.stats_live_counters()}</span>
+          {/if}
         </div>
+        {#if failedRepLoads >= STALE_AFTER_FAILURES}
+          <p class="stale-hint rep-stale" role="status">{m.stats_reputation_stale({ time: formatClockTime(repLoadedAt) })}</p>
+        {/if}
         <div class="reputation-row">
           <div class="rep-stat">
             <span class="term-row">
@@ -545,7 +629,7 @@
         {@render termHelp('rep-banned-peers', m.stats_banned_peers_hint())}
         {@render termHelp('rep-banned-ips', m.stats_banned_ips_hint())}
       </section>
-    {:else if stats && repUnavailable}
+    {:else if failedRepLoads > 0}
       <section class="card">
         <div class="card-head">
           <span class="section-icon" aria-hidden="true">
@@ -555,7 +639,6 @@
             </svg>
           </span>
           <h3>{m.stats_peer_reputation()}</h3>
-          <span class="head-aside">{m.stats_live_counters()}</span>
         </div>
         <p class="rep-unavailable">{m.stats_reputation_unavailable()}</p>
       </section>
@@ -570,6 +653,10 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+    /* The cards below fold by the room the page has, not the window, which
+       the sidebar shares: 478 px of it in the smallest window at the largest
+       interface size. */
+    container: stats / inline-size;
   }
 
   .stale-hint {
@@ -584,8 +671,11 @@
     grid-template-columns: repeat(4, 1fr);
     gap: 12px;
   }
-  @media (max-width: 980px) {
-    .hero-row { grid-template-columns: repeat(2, 1fr); }
+  @container stats (max-width: 1080px) {
+    .hero-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @container stats (max-width: 520px) {
+    .hero-row { grid-template-columns: minmax(0, 1fr); }
   }
   /* The shared `.stat-card`, with an icon beside the number. */
   .hero-card {
@@ -611,9 +701,13 @@
   .time-icon  { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
   .ratio-icon { background: color-mix(in srgb, var(--stat-ratio) 14%, transparent); color: var(--stat-ratio); }
   .hero-body { display: flex; flex-direction: column; min-width: 0; }
+  /* Wraps between a number and its unit rather than running out of the card. */
   .hero-card .value {
     margin-top: 0;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+  }
+  .hero-card .sub {
+    font-variant-numeric: tabular-nums;
   }
   .hero-card .label {
     margin-top: 2px;
@@ -631,6 +725,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
     margin-bottom: 14px;
     padding-bottom: 10px;
     border-bottom: 1px solid var(--border);
@@ -664,8 +759,8 @@
     grid-template-columns: 1fr 1fr;
     gap: 12px;
   }
-  @media (max-width: 760px) {
-    .section-row { grid-template-columns: 1fr; }
+  @container stats (max-width: 640px) {
+    .section-row { grid-template-columns: minmax(0, 1fr); }
   }
 
   /* ---- Transfer cards ---- */
@@ -674,7 +769,7 @@
     grid-template-columns: 1fr 1fr;
     gap: 16px;
   }
-  .big-stat { display: flex; flex-direction: column; align-items: center; }
+  .big-stat { display: flex; flex-direction: column; align-items: center; text-align: center; min-width: 0; }
   .big-value {
     font-size: var(--font-size-2xl);
     font-weight: 700;
@@ -689,19 +784,38 @@
     letter-spacing: 0.04em;
   }
 
+  .transfer-card .term-help-text { margin-top: 12px; }
+  .relayed-line {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    margin: 14px 0 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+  }
+  .relayed-value {
+    font-weight: 500;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
   .down-color { color: var(--accent); }
   .up-color   { color: var(--warning); }
 
   /* ---- Cumulative grid ---- */
   .cum-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 18px 24px;
   }
-  @media (max-width: 760px) {
-    .cum-grid { grid-template-columns: repeat(2, 1fr); }
+  @container stats (max-width: 860px) {
+    .cum-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
-  .cum-item { display: flex; flex-direction: column; }
+  .cum-grid ~ .term-help-text { margin-top: 14px; }
+  .cum-item { display: flex; flex-direction: column; justify-content: space-between; }
   .cum-label {
     font-size: var(--font-size-xs);
     color: var(--text-muted);
@@ -735,6 +849,12 @@
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
     white-space: nowrap;
+  }
+  /* Label and figure on one line, the bar under them. */
+  @container stats (max-width: 520px) {
+    .oh-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .oh-track { grid-area: 2 / 1 / 3 / 3; }
+    .oh-label { white-space: normal; }
   }
   .term-row {
     display: inline-flex;
@@ -820,6 +940,12 @@
     border-top: 1px solid var(--border);
     justify-content: start;
   }
+  @container stats (max-width: 720px) {
+    .overhead-session-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      justify-content: stretch;
+    }
+  }
 
   /* Reputation row on the statistics page. Stat pills side-by-side
      mirror the "total / active" pattern the overhead session row uses,
@@ -832,6 +958,7 @@
     gap: 16px 32px;
     padding: 4px 0 2px;
   }
+  .rep-stale { margin-bottom: 10px; }
   .rep-stat {
     display: flex;
     flex-direction: column;

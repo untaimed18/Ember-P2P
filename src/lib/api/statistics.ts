@@ -7,13 +7,19 @@ export interface TransferStats {
   session_up_overhead: number;
   session_down_rate: number;
   session_up_rate: number;
+  /** The highest rates shown this session. */
+  session_peak_down_rate: number;
+  session_peak_up_rate: number;
+  /** Passed on between friends; not in `session_uploaded`. */
+  session_relayed: number;
   session_completed_down: number;
   session_completed_up: number;
   session_start_time: number;
-  /** Monotonic seconds since session start (prefer over wall-clock math). */
+  /** Seconds Ember has been running, sleep left out (prefer over wall-clock math). */
   session_elapsed_secs: number;
   cum_downloaded: number;
   cum_uploaded: number;
+  cum_relayed: number;
   cum_down_overhead: number;
   cum_up_overhead: number;
   cum_conn_time: number;
@@ -32,7 +38,7 @@ export interface TransferStats {
 
 /** Recent rates, oldest first. Each sample is `[down, up]` in bytes/second. */
 export interface RateHistory {
-  /** Unix seconds of the newest sample in `recent`. */
+  /** Unix seconds of the newest sample in `recent`; 0 until the network runs. */
   recent_end: number;
   /** About one sample a second, the last five minutes. */
   recent: [number, number][];

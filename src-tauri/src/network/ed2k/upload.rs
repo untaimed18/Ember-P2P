@@ -14203,6 +14203,7 @@ impl UploadHandler {
                                     &mut slot_bw,
                                     slot_guard.slot_seq(),
                                     (6 + part_payload.len()) as u64,
+                                    chunk_len as u64,
                                 )
                                 .await?;
                                 let write_start = std::time::Instant::now();
@@ -14367,6 +14368,7 @@ impl UploadHandler {
                                 &mut slot_bw,
                                 slot_guard.slot_seq(),
                                 (6 + part_payload.len()) as u64,
+                                chunk_len as u64,
                             )
                             .await?;
                             let write_start = std::time::Instant::now();
@@ -14884,7 +14886,7 @@ impl UploadHandler {
                         // per connection, but writing it unmetered still pushed
                         // those bytes outside the user's configured upload cap —
                         // across many connections, a meaningful share of it.
-                        self.acquire_upload_bandwidth((6 + resp.len()) as u64)
+                        self.acquire_upload_bandwidth((6 + resp.len()) as u64, 0)
                             .await?;
                         write_packet_async(
                             &mut writer,
@@ -14942,7 +14944,7 @@ impl UploadHandler {
                         let resp = listing.encode_dirs();
                         dir_browse = Some(listing);
                         dir_browse_answers_served = 0;
-                        self.acquire_upload_bandwidth((6 + resp.len()) as u64)
+                        self.acquire_upload_bandwidth((6 + resp.len()) as u64, 0)
                             .await?;
                         write_packet_async(
                             &mut writer,
@@ -15025,7 +15027,7 @@ impl UploadHandler {
                         files,
                         hello_caps.supports_large_files,
                     );
-                    self.acquire_upload_bandwidth((6 + resp.len()) as u64)
+                    self.acquire_upload_bandwidth((6 + resp.len()) as u64, 0)
                         .await?;
                     write_packet_async(
                         &mut writer,
@@ -15149,7 +15151,7 @@ impl UploadHandler {
                                 // is far larger than the request that triggered
                                 // it, and writing it unmetered let this handler
                                 // push bytes outside the configured limit.
-                                self.acquire_upload_bandwidth((6 + resp.len()) as u64)
+                                self.acquire_upload_bandwidth((6 + resp.len()) as u64, 0)
                                     .await?;
                                 write_packet_async(
                                     &mut writer,
@@ -15364,7 +15366,7 @@ impl UploadHandler {
                                     continue;
                                 };
                                 // Same accounting as the legacy answer above.
-                                self.acquire_upload_bandwidth((6 + resp.len()) as u64)
+                                self.acquire_upload_bandwidth((6 + resp.len()) as u64, 0)
                                     .await?;
                                 write_packet_async(
                                     &mut writer,
@@ -15813,7 +15815,7 @@ impl UploadHandler {
                                     // Recovery data is ~180 KiB of tree hashes
                                     // for a 20-byte request; meter it like any
                                     // other upload.
-                                    self.acquire_upload_bandwidth((6 + resp.len()) as u64)
+                                    self.acquire_upload_bandwidth((6 + resp.len()) as u64, 0)
                                         .await?;
                                     write_packet_async(
                                         &mut writer,
@@ -17179,6 +17181,7 @@ impl UploadHandler {
         slot: &mut SlotBandwidth,
         slot_seq: Option<u64>,
         bytes: u64,
+        data: u64,
     ) -> anyhow::Result<()> {
         let allowed = self.bandwidth_limiter.effective_upload_rate();
         // Unlimited (0 here, `_UI32_MAX` in eMule) leaves nothing to divide, and
@@ -17188,7 +17191,7 @@ impl UploadHandler {
             .filter(|_| allowed > 0)
             .and_then(|seq| self.slot_order.position(seq))
         else {
-            return self.acquire_upload_bandwidth(bytes).await;
+            return self.acquire_upload_bandwidth(bytes, data).await;
         };
 
         let share = slot_share_per_sec(allowed, open_slots, index);
@@ -17220,7 +17223,7 @@ impl UploadHandler {
             }
         }
 
-        let result = self.acquire_upload_bandwidth(bytes).await;
+        let result = self.acquire_upload_bandwidth(bytes, data).await;
         if result.is_ok() {
             slot.charge(bytes, share);
         }
@@ -17229,8 +17232,9 @@ impl UploadHandler {
 
     /// Acquire upload tokens, aborting promptly if the network disconnects
     /// while parked in the token bucket (tight limits can otherwise stall
-    /// teardown for many seconds after Disconnect).
-    async fn acquire_upload_bandwidth(&self, bytes: u64) -> anyhow::Result<()> {
+    /// teardown for many seconds after Disconnect). `data` of `bytes` are file
+    /// data, the part that counts as uploaded.
+    async fn acquire_upload_bandwidth(&self, bytes: u64, data: u64) -> anyhow::Result<()> {
         if self
             .halted_for_shutdown
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -17238,7 +17242,7 @@ impl UploadHandler {
             return Err(FaultlessSessionEnd::NetworkStopped.into());
         }
         tokio::select! {
-            ok = self.bandwidth_limiter.acquire_upload(bytes) => {
+            ok = self.bandwidth_limiter.acquire_upload_framed(bytes, data) => {
                 if ok {
                     Ok(())
                 } else {
@@ -17650,6 +17654,8 @@ async fn read_packet_after_protocol<R: AsyncReadExt + Unpin>(
             remaining -= want;
         }
     }
+    let unpacked_protocol = if protocol == OP_PACKEDPROT { OP_EMULEPROT } else { protocol };
+    super::messages::note_packet_received(unpacked_protocol, opcode, payload_len);
     if protocol == OP_PACKEDPROT {
         let mut decoder = flate2::read::ZlibDecoder::new(&payload[..]);
         let mut unpacked = Vec::new();
@@ -17696,6 +17702,7 @@ async fn write_packet_async<W: AsyncWriteExt + Unpin + ?Sized>(
         writer.write_u8(opcode).await?;
         writer.write_all(payload).await?;
         writer.flush().await?;
+        super::messages::note_packet_sent(protocol, opcode, payload.len());
         Ok::<_, std::io::Error>(())
     };
     match tokio::time::timeout(WRITE_PACKET_TIMEOUT, fut).await {

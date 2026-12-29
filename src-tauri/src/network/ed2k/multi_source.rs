@@ -2539,10 +2539,6 @@ pub struct MultiSourceDownload {
     /// Ember Peer Exchange (`OP_EMBER_SOURCEEXCHANGE`) wire bytes.
     /// Drained into `OverheadCategory::Epx`.
     pub epx_overhead: crate::storage::statistics::SharedSxOverheadCounters,
-    /// Same idea as `sx_overhead`, but for file-open/queue handshake bytes
-    /// (hashset request/answer, StartUploadReq/AcceptUploadReq/QueueFull/
-    /// QueueRanking). Drained into `OverheadCategory::FileRequest`.
-    pub file_req_overhead: crate::storage::statistics::SharedFileReqOverheadCounters,
 }
 
 async fn check_control(control: &TransferControl) -> anyhow::Result<()> {
@@ -3835,7 +3831,6 @@ impl MultiSourceDownload {
             let fh_clone = self.friend_hashes.clone();
             let sx_oh = self.sx_overhead.clone();
             let epx_oh = self.epx_overhead.clone();
-            let file_req_oh = self.file_req_overhead.clone();
 
             let fail_etx = event_tx.clone();
             let fail_tid = self.transfer_id.clone();
@@ -3917,7 +3912,6 @@ impl MultiSourceDownload {
                         nick_for_src.clone(),
                         sx_oh.clone(),
                         epx_oh.clone(),
-                        file_req_oh.clone(),
                         // No pre-established stream — this is the initial-
                         // sources path; we always dial these peers fresh.
                         None,
@@ -4394,7 +4388,6 @@ impl MultiSourceDownload {
                             let inj_fh = self.friend_hashes.clone();
                             let inj_sx_oh = self.sx_overhead.clone();
                             let inj_epx_oh = self.epx_overhead.clone();
-                            let inj_file_req_oh = self.file_req_overhead.clone();
                             let inj_missing_parts = peers_missing_parts.clone();
                             let inj_disk_full = disk_full.clone();
                             let inj_outcomes = source_outcomes.clone();
@@ -4421,7 +4414,6 @@ impl MultiSourceDownload {
                                         inj_nick,
                                         inj_sx_oh,
                                         inj_epx_oh,
-                                        inj_file_req_oh,
                                         // Metadata-only injection (peer
                                         // discovered via KAD/server source
                                         // exchange); no pre-handshaked
@@ -4645,7 +4637,6 @@ impl MultiSourceDownload {
                             let inj_fh = self.friend_hashes.clone();
                             let inj_sx_oh = self.sx_overhead.clone();
                             let inj_epx_oh = self.epx_overhead.clone();
-                            let inj_file_req_oh = self.file_req_overhead.clone();
                             let inj_missing_parts = peers_missing_parts.clone();
                             let inj_disk_full = disk_full.clone();
                             let inj_outcomes = source_outcomes.clone();
@@ -4672,7 +4663,6 @@ impl MultiSourceDownload {
                                         inj_nick,
                                         inj_sx_oh,
                                         inj_epx_oh,
-                                        inj_file_req_oh,
                                         // The crucial bit: hand the
                                         // already-handshaked stream to
                                         // download_parts_from_source so it
@@ -5045,7 +5035,6 @@ impl MultiSourceDownload {
                     let a_fh = self.friend_hashes.clone();
                     let a_sx_oh = self.sx_overhead.clone();
                     let a_epx_oh = self.epx_overhead.clone();
-                    let a_file_req_oh = self.file_req_overhead.clone();
                     let a_missing_parts = peers_missing_parts.clone();
                     let a_disk_full = disk_full.clone();
                     let a_outcomes = source_outcomes.clone();
@@ -5072,7 +5061,6 @@ impl MultiSourceDownload {
                                 a_nick,
                                 a_sx_oh,
                                 a_epx_oh,
-                                a_file_req_oh,
                                 stream,
                                 a_missing_parts,
                                 Some(src_drop_tx),
@@ -5804,7 +5792,6 @@ impl MultiSourceDownload {
                 let r_fh = self.friend_hashes.clone();
                 let r_sx_oh = self.sx_overhead.clone();
                 let r_epx_oh = self.epx_overhead.clone();
-                let r_file_req_oh = self.file_req_overhead.clone();
                 let r_sem = conn_budget.clone();
                 // The outer loop drains this at the top of the next round
                 // and promotes the peer's cooldown — see `CooldownKind`.
@@ -5846,7 +5833,6 @@ impl MultiSourceDownload {
                             r_nick,
                             r_sx_oh,
                             r_epx_oh,
-                            r_file_req_oh,
                             // Retry round always re-dials; the original
                             // pre-established stream (if any) was consumed
                             // by the initial attempt and is no longer
@@ -7002,7 +6988,6 @@ async fn download_parts_from_source(
     our_nickname: String,
     sx_overhead: crate::storage::statistics::SharedSxOverheadCounters,
     epx_overhead: crate::storage::statistics::SharedSxOverheadCounters,
-    file_req_overhead: crate::storage::statistics::SharedFileReqOverheadCounters,
     // `pre_established`: if `Some`, skip TCP connect + obfuscation +
     // Hello + EmuleInfo because the upload listener already did all
     // of that for an inbound KAD/server callback. We adopt the
@@ -9593,12 +9578,10 @@ async fn download_parts_from_source(
                     &hashset_req2,
                 )
                 .await?;
-                file_req_overhead.record_upload((6 + hashset_req2.len()) as u64);
             } else {
                 let hashset_req = build_hashset_request(file_hash);
                 write_packet_async_ms(&mut *writer, OP_EDONKEYHEADER, OP_HASHSETREQ, &hashset_req)
                     .await?;
-                file_req_overhead.record_upload((6 + hashset_req.len()) as u64);
             }
             hashset_answer_due = true;
             // Read up to 5 packets waiting for the hashset answer.
@@ -9622,7 +9605,6 @@ async fn download_parts_from_source(
                             &tracker,
                             &shared_aich_master,
                             &source.peer_ip,
-                            &file_req_overhead,
                             _src_idx,
                         )
                         .await;
@@ -9630,10 +9612,9 @@ async fn download_parts_from_source(
                         drop(hashset_request.take());
                         break;
                     }
-                    Ok((proto, opcode, payload))
+                    Ok((proto, opcode, _))
                         if proto == OP_EDONKEYHEADER && opcode == OP_ACCEPTUPLOADREQ =>
                     {
-                        file_req_overhead.record_download((6 + payload.len()) as u64);
                         early_upload_accept = true;
                         debug!("Source {} received AcceptUploadReq while waiting for hashset — stopping hashset wait", _src_idx);
                         break;
@@ -9921,7 +9902,6 @@ async fn download_parts_from_source(
                 &upload_req,
             )
             .await?;
-            file_req_overhead.record_upload((6 + upload_req.len()) as u64);
             if let std::net::IpAddr::V4(v4) = addr.ip() {
                 peer_sessions::note_upload_request(
                     Some(peer_user_hash),
@@ -10034,7 +10014,6 @@ async fn download_parts_from_source(
                 }
             };
             if proto == OP_EDONKEYHEADER && opcode == OP_ACCEPTUPLOADREQ {
-                file_req_overhead.record_download((6 + payload.len()) as u64);
                 queued_guard.armed = false;
                 queued_count.fetch_sub(1, Ordering::Relaxed);
                 active_count.fetch_add(1, Ordering::Relaxed);
@@ -10053,7 +10032,6 @@ async fn download_parts_from_source(
                 break;
             }
             if proto == OP_EMULEPROT && opcode == OP_QUEUEFULL && payload.is_empty() {
-                file_req_overhead.record_download(6u64);
                 emit_source!("queue_full", None, 0u64);
                 // Not queued after all, so no grant will come on this socket.
                 peer_conn.held.set_awaiting_grant(false);
@@ -10090,13 +10068,11 @@ async fn download_parts_from_source(
                         &tracker,
                         &shared_aich_master,
                         &source.peer_ip,
-                        &file_req_overhead,
                         _src_idx,
                     )
                     .await;
                     drop(hashset_request.take());
                 } else {
-                    file_req_overhead.record_download((6 + payload.len()) as u64);
                     debug!("Ignoring a hashset source {_src_idx} was not asked for");
                 }
                 continue;
@@ -10118,12 +10094,10 @@ async fn download_parts_from_source(
                 )
                 .await;
             } else if proto == OP_EMULEPROT && opcode == OP_QUEUERANKING && payload.len() >= 2 {
-                file_req_overhead.record_download((6 + payload.len()) as u64);
                 let rank = u16::from_le_bytes([payload[0], payload[1]]);
                 last_rank = Some(rank as u32);
                 emit_source!("queued", Some(rank as u32), 0u64);
             } else if proto == OP_EDONKEYHEADER && opcode == OP_QUEUERANK && payload.len() >= 4 {
-                file_req_overhead.record_download((6 + payload.len()) as u64);
                 let rank = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 last_rank = Some(rank);
                 emit_source!("queued", Some(rank), 0u64);
@@ -11732,12 +11706,10 @@ async fn download_parts_from_source(
                     // OP_QUEUEFULL (0x93) shares its opcode with OP_MULTIPACKETANSWER;
                     // QueueFull always has an empty payload.
                     (OP_EMULEPROT, OP_QUEUEFULL) if payload.is_empty() => {
-                        file_req_overhead.record_download(6u64);
                         emit_source!("queue_full", None, 0u64);
                         anyhow::bail!("peer revoked upload slot (QueueFull during transfer)");
                     }
                     (OP_EMULEPROT, OP_QUEUERANKING) if payload.len() >= 2 => {
-                        file_req_overhead.record_download((6 + payload.len()) as u64);
                         let rank = u16::from_le_bytes([payload[0], payload[1]]);
                         emit_source!("queued", Some(rank as u32), 0u64);
                         set_queued_at_peer(true);
@@ -11762,13 +11734,11 @@ async fn download_parts_from_source(
                                 &tracker,
                                 &shared_aich_master,
                                 &source.peer_ip,
-                                &file_req_overhead,
                                 _src_idx,
                             )
                             .await;
                             drop(hashset_request.take());
                         } else {
-                            file_req_overhead.record_download((6 + payload.len()) as u64);
                             debug!("Ignoring a hashset source {_src_idx} was not asked for");
                         }
                     }
@@ -13804,12 +13774,10 @@ async fn take_hashset_answer(
     tracker: &Arc<RwLock<PartTracker>>,
     shared_aich_master: &SharedAichPin,
     peer_ip: &str,
-    file_req_overhead: &crate::storage::statistics::SharedFileReqOverheadCounters,
     src_idx: usize,
 ) -> bool {
     use super::messages::*;
     if proto == OP_EDONKEYHEADER && opcode == OP_HASHSETANSWER {
-        file_req_overhead.record_download((6 + payload.len()) as u64);
         if let Ok((_h, hashes)) = parse_hashset_answer(payload) {
             debug!(
                 "Got hashset with {} part hashes from source {}",
@@ -13827,7 +13795,6 @@ async fn take_hashset_answer(
     if !(proto == OP_EMULEPROT && opcode == OP_HASHSETANSWER2) {
         return false;
     }
-    file_req_overhead.record_download((6 + payload.len()) as u64);
     let Ok(resp) = parse_hashset_answer2(payload) else {
         return true;
     };
@@ -14250,6 +14217,9 @@ async fn read_packet_body_ms<R: AsyncReadExt + Unpin + ?Sized>(
             .map_err(desynced_io_error)?;
         remaining -= want;
     }
+    let unpacked_protocol =
+        if protocol == OP_PACKEDPROT { super::messages::OP_EMULEPROT } else { protocol };
+    super::messages::note_packet_received(unpacked_protocol, opcode, payload_len);
     if protocol == OP_PACKEDPROT {
         use std::io::Read;
         let mut decoder = ZlibDecoder::new(&payload[..]);
@@ -14292,6 +14262,7 @@ pub(super) async fn write_packet_async_ms<W: AsyncWriteExt + Unpin + ?Sized>(
     writer.write_u8(opcode).await?;
     writer.write_all(payload).await?;
     writer.flush().await?;
+    super::messages::note_packet_sent(protocol, opcode, payload.len());
     Ok(())
 }
 

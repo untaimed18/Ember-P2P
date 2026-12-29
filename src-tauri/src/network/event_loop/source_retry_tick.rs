@@ -684,7 +684,6 @@ pub(in crate::network) async fn on_source_retry_tick(
                 ed25519_pubkey,
                 ed25519_secret_key,
                 &stats_manager.sx_counters,
-                &stats_manager.file_req_counters,
                 &stats_manager.epx_counters,
             )
             .await;
@@ -836,7 +835,6 @@ pub(in crate::network) async fn on_source_retry_tick(
                 ed25519_pubkey,
                 ed25519_secret_key,
                 &stats_manager.sx_counters,
-                &stats_manager.file_req_counters,
                 &stats_manager.epx_counters,
             )
             .await;
@@ -922,7 +920,6 @@ pub(in crate::network) async fn on_source_retry_tick(
             ed25519_pubkey,
             ed25519_secret_key,
             &stats_manager.sx_counters,
-            &stats_manager.file_req_counters,
             &stats_manager.epx_counters,
         )
         .await;
@@ -1217,7 +1214,6 @@ pub(in crate::network) async fn on_source_retry_tick(
                 geoip: geoip.clone(),
                 tracker_registry: Some(state.tracker_registry.clone()),
                 sx_overhead: stats_manager.sx_counters.clone(),
-                file_req_overhead: stats_manager.file_req_counters.clone(),
                 epx_overhead: stats_manager.epx_counters.clone(),
             };
             let tx = dl_event_tx.clone();
@@ -1463,7 +1459,6 @@ pub(in crate::network) async fn on_source_retry_tick(
                 geoip: geoip.clone(),
                 tracker_registry: Some(state.tracker_registry.clone()),
                 sx_overhead: stats_manager.sx_counters.clone(),
-                file_req_overhead: stats_manager.file_req_counters.clone(),
                 epx_overhead: stats_manager.epx_counters.clone(),
             };
             let dl_tid = ms_download.transfer_id.clone();
@@ -1851,7 +1846,7 @@ pub(in crate::network) async fn on_source_retry_tick(
         // Release the SourceManager lock BEFORE doing any network I/O.
         drop(sm);
         for (addr, pkt) in &to_send {
-            let _ = udp_socket.send_to(pkt, *addr).await;
+            let _ = send_peer_udp(udp_socket, pkt, *addr).await;
         }
     }
 

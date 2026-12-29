@@ -150,7 +150,7 @@ pub(in crate::network) async fn on_bootstrap_tick(
                         // hardcoded-node bootstrap reply was dropped as
                         // "unsolicited", stalling cold-start bootstrap.
                         state.flood_protection.track_request(addr, 0x01);
-                        let _ = udp_socket.send_to(&packet, addr).await;
+                        let _ = send_raw_kad(udp_socket, state, &packet, addr).await;
                     }
                 }
             }

@@ -797,8 +797,10 @@ pub(super) struct NetworkState {
     pub(super) shared_buddy_info: upload_server::SharedBuddyInfo,
     /// Shared IP filter snapshot for the upload handler
     pub(super) shared_ip_filter: kad::ip_filter::SharedIpFilter,
-    /// Lock-free KAD upload wire bytes (drained into StatsManager each second)
-    pub(super) kad_upload_overhead: crate::storage::statistics::SharedKadUploadOverhead,
+    /// The limiter every transfer shares, for the receives this loop starts.
+    pub(super) bandwidth_limiter: Arc<BandwidthLimiter>,
+    /// KAD wire bytes, both ways. Same Arc as `StatsManager::kad_counters`.
+    pub(super) kad_overhead: crate::storage::statistics::SharedSxOverheadCounters,
     /// Ember Peer Exchange wire bytes (`OP_EMBER_SOURCEEXCHANGE`).
     /// Same Arc as `StatsManager::epx_counters`.
     pub(super) epx_overhead: crate::storage::statistics::SharedSxOverheadCounters,

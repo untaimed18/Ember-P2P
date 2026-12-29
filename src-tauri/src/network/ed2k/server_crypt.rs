@@ -182,6 +182,7 @@ impl ObfuscatedReadHalf {
                 remaining -= want;
             }
         }
+        super::server::note_packet_received(opcode, payload_len);
 
         if protocol == 0xD4 {
             let decompressed = decompress_payload(&payload)

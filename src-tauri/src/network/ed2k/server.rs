@@ -355,7 +355,9 @@ impl ServerWriteHalf {
                     io::ErrorKind::TimedOut,
                     "server write timed out",
                 ))
-            })
+            })?;
+        note_packet_sent(wire);
+        Ok(())
     }
 }
 
@@ -470,6 +472,7 @@ impl Ed2kServerConnection {
                 "server login write timed out",
             ))
         })?;
+        note_packet_sent(&wire_packet);
 
         let mut session = ServerSession {
             client_id: 0,
@@ -1895,6 +1898,17 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         (events, closed)
+    }
+
+    /// The network loop counts these as source exchange already.
+    #[test]
+    fn source_packets_are_left_out_of_the_server_count() {
+        for opcode in [OP_GETSOURCES, OP_GETSOURCES_OBFU, OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU] {
+            assert!(is_source_packet(opcode));
+        }
+        for opcode in [OP_LOGINREQUEST, OP_OFFERFILES, OP_SEARCHREQUEST, OP_SEARCHRESULT, OP_SERVERLIST] {
+            assert!(!is_source_packet(opcode));
+        }
     }
 
     #[tokio::test]
@@ -3544,6 +3558,26 @@ pub(super) async fn read_step<T>(
     }
 }
 
+/// Whether a server packet asks for sources or answers that, which the network
+/// loop counts as source exchange.
+fn is_source_packet(opcode: u8) -> bool {
+    matches!(opcode, OP_GETSOURCES | OP_GETSOURCES_OBFU | OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU)
+}
+
+/// Count a packet received from the server, of `payload_len` bytes on the wire.
+pub(super) fn note_packet_received(opcode: u8, payload_len: usize) {
+    if !is_source_packet(opcode) {
+        crate::storage::statistics::server_session().record_download(6 + payload_len as u64);
+    }
+}
+
+/// Count a whole packet sent to the server.
+fn note_packet_sent(wire: &[u8]) {
+    if !wire.get(5).is_some_and(|opcode| is_source_packet(*opcode)) {
+        crate::storage::statistics::server_session().record_upload(wire.len() as u64);
+    }
+}
+
 /// The rest of a server packet, once its protocol byte has been consumed.
 ///
 /// Split out so the reader can wait indefinitely for the *first* byte — where
@@ -3586,6 +3620,7 @@ async fn read_server_packet_after_protocol<R: AsyncReadExt + Unpin>(
             remaining -= want;
         }
     }
+    note_packet_received(opcode, payload_len);
 
     if protocol == OP_PACKEDPROT {
         let decompressed =

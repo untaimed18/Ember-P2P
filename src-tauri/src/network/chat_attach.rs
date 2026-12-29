@@ -2227,6 +2227,7 @@ async fn accept_offer(
         cancel_tx,
         row,
         credits: credits.clone(),
+        limiter: state.bandwidth_limiter.clone(),
     };
     let friend = ctx.friend;
     let handle = tokio::spawn(run_fetch(ctx));
@@ -2259,6 +2260,8 @@ struct FetchCtx {
     row: ChatAttachmentRow,
     /// Where the friend is credited for the file once it has verified.
     credits: Arc<tokio::sync::RwLock<CreditManager>>,
+    /// Where what arrives is counted as downloaded.
+    limiter: Arc<crate::bandwidth::limiter::BandwidthLimiter>,
 }
 
 /// Why a receive stopped.
@@ -2514,6 +2517,7 @@ async fn receive_with_retries(ctx: &FetchCtx, part: &std::fs::File) -> Result<()
             },
             status_wait,
             &mut status_waited,
+            Some(&ctx.limiter),
         )
         .await;
         let _ = send.finish();
@@ -2642,6 +2646,7 @@ async fn receive_over_tcp(
             },
             next_status_wait(*status_waited),
             status_waited,
+            Some(&ctx.limiter),
         )
         .await;
         match fetched {

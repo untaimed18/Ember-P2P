@@ -380,10 +380,19 @@ impl ReputationManager {
         self.peers.len()
     }
 
-    /// Number of currently banned peers.
-    pub fn banned_count(&self) -> usize {
+    /// Number of currently banned peers: for their behaviour, or by hand.
+    ///
+    /// `by_hand` is the lasting list of the latter. A manual ban is mirrored
+    /// here too, but only for [`BAN_DURATION`], after which the peer would drop
+    /// out of the count while still banned.
+    pub fn banned_count(&self, by_hand: &std::collections::HashSet<[u8; 16]>) -> usize {
         let now = now_secs();
-        self.peers.values().filter(|p| p.is_banned(now)).count()
+        let for_behaviour = self
+            .peers
+            .iter()
+            .filter(|(id, p)| p.is_banned(now) && !by_hand.contains(*id))
+            .count();
+        for_behaviour + by_hand.len()
     }
 
     /// Clear an active ban for a specific peer (manual unban from the UI).
@@ -1221,6 +1230,23 @@ mod tests {
         assert!(!manager.is_banned(&id));
         assert!(manager.score(&id) > BAN_THRESHOLD);
         assert!(!manager.clear_ban(&[8u8; 16]), "an unknown peer has nothing to clear");
+    }
+
+    /// A peer banned by hand counts once while its mirrored ban runs, and
+    /// still counts after that has lapsed.
+    #[test]
+    fn a_manual_ban_counts_for_as_long_as_it_lasts() {
+        let mut manager = ReputationManager::new();
+        let by_hand = std::collections::HashSet::from([[7u8; 16]]);
+        manager.apply_manual_ban(&[7u8; 16]);
+        for _ in 0..10 {
+            manager.record_event(&[8u8; 16], ReputationEvent::CorruptData);
+        }
+        assert_eq!(manager.banned_count(&by_hand), 2);
+
+        manager.peers.get_mut(&[7u8; 16]).unwrap().banned_until = Some(now_secs() - 1);
+        assert_eq!(manager.banned_count(&by_hand), 2);
+        assert_eq!(manager.banned_count(&Default::default()), 1);
     }
 
     #[test]

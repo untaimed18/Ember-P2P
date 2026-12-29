@@ -469,7 +469,7 @@ pub(super) async fn ping_ember_udp_peer(
     {
         ember::transport::OutgoingResult::Ready { packet }
         | ember::transport::OutgoingResult::HandshakeStarted { packet } => {
-            if let Err(e) = socket.send_to(&packet, addr).await {
+            if let Err(e) = send_ember_udp(socket, &packet, addr, &state.ember_dht_overhead).await {
                 debug!("Ember channel neighbor: ping to {addr} failed: {e}");
             }
         }
@@ -838,6 +838,7 @@ pub(super) async fn apply_channel_relay_event(
             }
         }
         ChannelRelayEvent::Frame { peer_pubkey, body, .. } => {
+            state.ember_dht_overhead.record_download(body.len() as u64);
             let from_id =
                 ember::dht::EmberNodeId(ember::channel::channel_id_from_pubkey(&peer_pubkey));
             handle_inbound_channel_gossip(

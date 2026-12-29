@@ -26,6 +26,10 @@ const PRIORITY_UPLOAD_PERCENT: u64 = 80;
 /// a congested path — leaves the uplink to the slots rather than idle.
 const PRIORITY_RESERVE_DIVISOR: u64 = 4;
 
+/// The most download [`BandwidthLimiter::charge_download`] may owe, in seconds
+/// of the limit.
+const DOWNLOAD_DEBT_SECS: u64 = 2;
+
 /// eMule-style bandwidth limiter with token bucket and partial acquisition.
 ///
 /// Key differences from a naive token bucket:
@@ -53,7 +57,17 @@ pub struct BandwidthLimiter {
     /// Upload already sent by [`Self::charge_upload`] beyond the tokens there
     /// were. Paid off from the next refills before anything reaches the bucket.
     upload_debt: AtomicU64,
+    /// Bytes [`Self::charge_download`] took in that the other downloads have
+    /// yet to make room for, out of at most half of each refill.
+    download_debt: AtomicU64,
+    /// Every metered byte sent, which is what the limit, the daily quota and
+    /// the speed test go by. `uploaded_data` and `relayed` are the parts of it
+    /// the Statistics page shows; the rest is protocol traffic.
     total_uploaded: AtomicU64,
+    /// File data we sent for ourselves.
+    uploaded_data: AtomicU64,
+    /// Passed on between two other peers.
+    relayed: AtomicU64,
     total_downloaded: AtomicU64,
     smoothed_upload: AtomicU64,
     smoothed_download: AtomicU64,
@@ -83,7 +97,10 @@ impl BandwidthLimiter {
             upload_refill_rem: AtomicU64::new(0),
             download_refill_rem: AtomicU64::new(0),
             upload_debt: AtomicU64::new(0),
+            download_debt: AtomicU64::new(0),
             total_uploaded: AtomicU64::new(0),
+            uploaded_data: AtomicU64::new(0),
+            relayed: AtomicU64::new(0),
             total_downloaded: AtomicU64::new(0),
             smoothed_upload: AtomicU64::new(0),
             smoothed_download: AtomicU64::new(0),
@@ -97,19 +114,31 @@ impl BandwidthLimiter {
     /// and tokens cannot be obtained without bypassing the cap. Callers must
     /// abort the transfer rather than send unbounded.
     pub async fn acquire_upload(&self, bytes: u64) -> bool {
+        self.acquire_upload_framed(bytes, bytes).await
+    }
+
+    /// [`Self::acquire_upload`] for `bytes` of which only `data` are file data.
+    pub async fn acquire_upload_framed(&self, bytes: u64, data: u64) -> bool {
         let max = self.max_upload_rate.load(Ordering::Relaxed);
-        if max == 0 {
-            self.total_uploaded.fetch_add(bytes, Ordering::Relaxed);
-            return true;
-        }
-        if !self
-            .drain_tokens(&self.upload_tokens, bytes, &self.max_upload_rate)
-            .await
+        if max != 0
+            && !self
+                .drain_tokens(&self.upload_tokens, bytes, &self.max_upload_rate)
+                .await
         {
             return false;
         }
-        self.total_uploaded.fetch_add(bytes, Ordering::Relaxed);
+        self.count_upload(bytes, data);
         true
+    }
+
+    fn count_upload(&self, bytes: u64, data: u64) {
+        self.total_uploaded.fetch_add(bytes, Ordering::Relaxed);
+        self.uploaded_data.fetch_add(data.min(bytes), Ordering::Relaxed);
+    }
+
+    fn count_relayed(&self, bytes: u64) {
+        self.total_uploaded.fetch_add(bytes, Ordering::Relaxed);
+        self.relayed.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Register an upload that goes ahead of the eD2K slots — a friend reading
@@ -163,7 +192,7 @@ impl BandwidthLimiter {
                 }
             }
         }
-        self.total_uploaded.fetch_add(bytes, Ordering::Relaxed);
+        self.count_upload(bytes, bytes);
         true
     }
 
@@ -179,33 +208,17 @@ impl BandwidthLimiter {
     ///
     /// Unlimited (0) is reported as fully granted and still counted.
     pub fn try_take_upload(&self, max_bytes: u64) -> u64 {
-        if max_bytes == 0 {
-            return 0;
-        }
+        let took = self.take_upload_now(max_bytes);
+        self.count_upload(took, took);
+        took
+    }
+
+    /// [`Self::try_take_upload`] without counting what was taken.
+    fn take_upload_now(&self, max_bytes: u64) -> u64 {
         if self.max_upload_rate.load(Ordering::Relaxed) == 0 {
-            self.total_uploaded.fetch_add(max_bytes, Ordering::Relaxed);
             return max_bytes;
         }
-        loop {
-            let current = self.upload_tokens.load(Ordering::Acquire);
-            if current == 0 {
-                return 0;
-            }
-            let take = max_bytes.min(current);
-            if self
-                .upload_tokens
-                .compare_exchange_weak(
-                    current,
-                    current - take,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                self.total_uploaded.fetch_add(take, Ordering::Relaxed);
-                return take;
-            }
-        }
+        take_tokens(&self.upload_tokens, max_bytes)
     }
 
     /// Bill `bytes` of upload that has already gone out, without waiting.
@@ -214,7 +227,7 @@ impl BandwidthLimiter {
     /// queueing it behind the slots: what the bucket holds is taken now, the
     /// rest is owed and paid from the next refills before the slots see any of
     /// it. The debt is capped at two seconds of the limit, so a burst of
-    /// control frames costs the slots at most that.
+    /// control frames costs the slots at most that. None of it is file data.
     pub fn charge_upload(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -251,6 +264,34 @@ impl BandwidthLimiter {
                     Some(debt.saturating_add(owed).min(cap))
                 });
         }
+    }
+
+    /// Bill `bytes` of a friend's or room file that have already arrived,
+    /// without waiting: the counterpart of [`Self::charge_upload`].
+    ///
+    /// Such a file is not itself held to the limit. Its sender gives up on a
+    /// reader that falls behind, after 60 s without a write or 90 s without
+    /// progress, and has up to 8 MiB on its way by then, so at a low limit
+    /// pacing the reads ended the transfer. The other downloads make room
+    /// instead, out of half of each refill at most, so they keep moving too.
+    /// Nothing is taken from the bucket itself: that is their half.
+    pub fn charge_download(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.total_downloaded.fetch_add(bytes, Ordering::Relaxed);
+        let max = self.max_download_rate.load(Ordering::Relaxed);
+        if max == 0 {
+            return;
+        }
+        let cap = max.saturating_mul(DOWNLOAD_DEBT_SECS);
+        // `fetch_update`: see its use in `charge_upload`.
+        #[allow(deprecated)]
+        let _ = self
+            .download_debt
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |debt| {
+                Some(debt.saturating_add(bytes).min(cap))
+            });
     }
 
     /// Acquire download bandwidth. Returns `false` if the refill task has died
@@ -356,7 +397,9 @@ impl BandwidthLimiter {
             let add = match self
                 .upload_debt
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |debt| {
-                    (debt > 0).then(|| debt - debt.min(add))
+                    // Capped again: the limit may have come down since, and a
+                    // debt run up at the old one would take minutes to pay.
+                    (debt > 0).then(|| debt.min(max_up.saturating_mul(2)).saturating_sub(add))
                 }) {
                 Ok(debt) => add - debt.min(add),
                 Err(_) => add,
@@ -399,6 +442,21 @@ impl BandwidthLimiter {
             let add = numer / divisor;
             self.download_refill_rem
                 .store(numer % divisor, Ordering::Relaxed);
+            // Half at most: see `charge_download`. Capped again as on the
+            // upload side.
+            let half = add / 2;
+            #[allow(deprecated)]
+            let add = match self
+                .download_debt
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |debt| {
+                    (debt > 0).then(|| {
+                        debt.min(max_down.saturating_mul(DOWNLOAD_DEBT_SECS))
+                            .saturating_sub(half)
+                    })
+                }) {
+                Ok(debt) => add - debt.min(half),
+                Err(_) => add,
+            };
             let cap = max_down.saturating_mul(2);
             loop {
                 let current = self.download_tokens.load(Ordering::Relaxed);
@@ -414,6 +472,7 @@ impl BandwidthLimiter {
             }
         } else {
             self.download_refill_rem.store(0, Ordering::Relaxed);
+            self.download_debt.store(0, Ordering::Relaxed);
         }
         self.refill_notify.notify_waiters();
     }
@@ -611,8 +670,8 @@ impl BandwidthLimiter {
     /// While anything is uploading, this spends only what sits *above* a
     /// quarter of the cap, so the reserve `file_uploads_own_uplink` keys on is
     /// genuinely maintained. With the uplink otherwise idle there is nobody to
-    /// protect, so the whole bucket is fair game. Unlimited caps just count the
-    /// bytes so the UI still sees the traffic.
+    /// protect, so the whole bucket is fair game. Counted as relayed, not as an
+    /// upload of ours, whether or not there is a cap.
     pub async fn yield_then_take_upload(&self, bytes: u64) {
         let mut remaining = bytes;
         while remaining > 0 {
@@ -622,7 +681,7 @@ impl BandwidthLimiter {
             // `2 * cap`, which no amount of refilling could ever satisfy.
             let cap = self.effective_upload_rate();
             if cap == 0 {
-                self.total_uploaded.fetch_add(remaining, Ordering::Relaxed);
+                self.count_relayed(remaining);
                 return;
             }
             // Nothing will ever add tokens again, so waiting is waiting
@@ -630,7 +689,7 @@ impl BandwidthLimiter {
             // no failure channel, so count the bytes and let the transfer that
             // is about to be torn down anyway proceed.
             if !self.refill_alive.load(Ordering::Acquire) {
-                self.total_uploaded.fetch_add(remaining, Ordering::Relaxed);
+                self.count_relayed(remaining);
                 return;
             }
             let tokens = self.available_upload_tokens();
@@ -639,7 +698,8 @@ impl BandwidthLimiter {
             } else {
                 tokens
             };
-            let took = self.try_take_upload(remaining.min(budget));
+            let took = self.take_upload_now(remaining.min(budget));
+            self.count_relayed(took);
             if took == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
@@ -650,6 +710,16 @@ impl BandwidthLimiter {
 
     pub fn total_uploaded(&self) -> u64 {
         self.total_uploaded.load(Ordering::Relaxed)
+    }
+
+    /// File data sent for ourselves, out of [`Self::total_uploaded`].
+    pub fn uploaded_data(&self) -> u64 {
+        self.uploaded_data.load(Ordering::Relaxed)
+    }
+
+    /// Bytes passed on between other peers, out of [`Self::total_uploaded`].
+    pub fn relayed(&self) -> u64 {
+        self.relayed.load(Ordering::Relaxed)
     }
 
     pub fn total_downloaded(&self) -> u64 {
@@ -953,6 +1023,78 @@ mod tests {
         assert_eq!(bw.available_upload_tokens(), 0, "two seconds owed at most");
         bw.refill_tokens_incremental(1, 1);
         assert_eq!(bw.available_upload_tokens(), 1_000);
+    }
+
+    /// The limit covers every byte; the Statistics page wants to know whose
+    /// they were.
+    #[tokio::test]
+    async fn uploads_are_told_apart_by_what_they_were() {
+        for cap in [0, 1_000_000] {
+            let bw = BandwidthLimiter::new(cap, 0);
+            assert!(bw.acquire_upload(100).await);
+            assert!(bw.acquire_upload_framed(130, 100).await);
+            assert!(bw.priority_upload().acquire(50).await);
+            assert_eq!(bw.try_take_upload(25), 25);
+            assert_eq!(bw.uploaded_data(), 275);
+
+            bw.charge_upload(40);
+            bw.yield_then_take_upload(1_000).await;
+            assert_eq!(bw.uploaded_data(), 275, "neither is file data of ours");
+            assert_eq!(bw.relayed(), 1_000);
+            assert_eq!(bw.total_uploaded(), 275 + 30 + 40 + 1_000, "all of it was sent");
+        }
+    }
+
+    /// A friend's file is billed after it arrives. The other downloads pay for
+    /// it, but keep half of every refill however much of it there is.
+    #[test]
+    fn a_download_charge_leaves_the_others_half_of_each_refill() {
+        let tokens = |bw: &BandwidthLimiter| bw.download_tokens.load(Ordering::Relaxed);
+        let bw = BandwidthLimiter::new(0, 1_000);
+        assert_eq!(super::take_tokens(&bw.download_tokens, u64::MAX), 1_000);
+        bw.charge_download(700);
+        bw.refill_tokens_incremental(1, 1);
+        assert_eq!(tokens(&bw), 500);
+        bw.refill_tokens_incremental(1, 1);
+        assert_eq!(tokens(&bw), 500 + 800, "200 were still owed");
+        assert_eq!(bw.total_downloaded(), 700);
+
+        // Far more than the limit, for as long as it likes, and arriving
+        // between a refill and the download that was waiting for it.
+        assert_eq!(super::take_tokens(&bw.download_tokens, u64::MAX), 1_300);
+        bw.charge_download(1_000_000);
+        for _ in 0..50 {
+            bw.refill_tokens_incremental(1, 1);
+            bw.charge_download(1_000_000);
+            assert_eq!(super::take_tokens(&bw.download_tokens, u64::MAX), 500);
+        }
+        // And two seconds' worth, at half speed, once it is over.
+        for _ in 0..4 {
+            bw.refill_tokens_incremental(1, 1);
+            assert_eq!(super::take_tokens(&bw.download_tokens, u64::MAX), 500);
+        }
+        bw.refill_tokens_incremental(1, 1);
+        assert_eq!(tokens(&bw), 1_000);
+    }
+
+    /// A debt run up under a high limit must not outlast a lower one, nor
+    /// survive the limit being lifted.
+    #[test]
+    fn a_debt_shrinks_with_the_limit() {
+        let bw = BandwidthLimiter::new(1_000_000, 1_000_000);
+        bw.charge_download(u64::from(u32::MAX));
+        bw.charge_upload(u64::from(u32::MAX));
+        bw.set_limits(1_000, 1_000);
+        for _ in 0..5 {
+            bw.refill_tokens_incremental(1, 1);
+        }
+        assert_eq!(bw.download_debt.load(Ordering::Relaxed), 0);
+        assert!(bw.available_upload_tokens() > 0);
+
+        bw.charge_download(u64::from(u32::MAX));
+        bw.set_limits(0, 0);
+        bw.refill_tokens_incremental(1, 1);
+        assert_eq!(bw.download_debt.load(Ordering::Relaxed), 0);
     }
 
     #[test]

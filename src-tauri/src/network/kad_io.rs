@@ -238,16 +238,39 @@ pub(super) async fn send_prepaid_kad_packet(
         socket.send_to(packet, addr).await
     };
     match &result {
-        Ok(n) => {
-            if *n > 0 {
-                state
-                    .kad_upload_overhead
-                    .fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        Ok(n) => state.kad_overhead.record_upload(*n as u64),
         Err(e) => {
             debug!("UDP send to {addr} failed: {e}");
         }
+    }
+    result
+}
+
+/// Send a KAD datagram as it is and count it: a bootstrap request, or one
+/// already encrypted. Charging the request budget is the caller's.
+pub(super) async fn send_raw_kad(
+    socket: &UdpSocket,
+    state: &NetworkState,
+    packet: &[u8],
+    addr: SocketAddr,
+) -> std::io::Result<usize> {
+    let result = socket.send_to(packet, addr).await;
+    if let Ok(n) = result {
+        state.kad_overhead.record_upload(n as u64);
+    }
+    result
+}
+
+/// Send an eD2K client datagram — a queue reask, its answer, a callback
+/// request — and count it with the file requests peers exchange over TCP.
+pub(super) async fn send_peer_udp(
+    socket: &UdpSocket,
+    packet: &[u8],
+    addr: SocketAddr,
+) -> std::io::Result<usize> {
+    let result = socket.send_to(packet, addr).await;
+    if let Ok(n) = result {
+        crate::storage::statistics::peer_requests().record_upload(n as u64);
     }
     result
 }
@@ -432,8 +455,9 @@ pub(super) async fn send_kad_response(
     } else {
         socket.send_to(packet, addr).await
     };
-    if let Err(e) = &result {
-        debug!("UDP response to {addr} failed: {e}");
+    match &result {
+        Ok(n) => state.kad_overhead.record_upload(*n as u64),
+        Err(e) => debug!("UDP response to {addr} failed: {e}"),
     }
     result
 }
@@ -1118,9 +1142,9 @@ pub(super) async fn send_kad_udp_firewall_result(
                 sender_key,
                 receiver_udp_key,
             );
-            socket.send_to(&encrypted, addr).await
+            send_raw_kad(socket, state, &encrypted, addr).await
         } else {
-            socket.send_to(&packet, addr).await
+            send_raw_kad(socket, state, &packet, addr).await
         };
         if let Err(e) = result {
             debug!("Failed to send FirewallUdp result to {addr}: {e}");

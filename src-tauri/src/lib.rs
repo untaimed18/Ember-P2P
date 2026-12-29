@@ -1551,7 +1551,13 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     let cached_searches: Arc<RwLock<Vec<crate::types::KadSearchInfo>>> = Arc::new(RwLock::new(Vec::new()));
     let cached_servers: Arc<RwLock<Vec<crate::types::ServerInfo>>> = Arc::new(RwLock::new(Vec::new()));
     let cached_connected_server: Arc<RwLock<Option<crate::types::ServerInfo>>> = Arc::new(RwLock::new(None));
-    let cached_transfer_stats: Arc<RwLock<crate::storage::statistics::TransferStats>> = Arc::new(RwLock::new(Default::default()));
+    // The saved totals from the start: only the running network updates this,
+    // and it waits for as long as the VPN Ember is tied to is down.
+    let cached_transfer_stats: Arc<RwLock<crate::storage::statistics::TransferStats>> = {
+        let mut saved = crate::storage::statistics::StatsManager::new();
+        saved.load_cumulative(&db);
+        Arc::new(RwLock::new(saved.stats))
+    };
     let cached_shared_files: Arc<RwLock<Vec<crate::types::FileInfo>>> = Arc::new(RwLock::new(Vec::new()));
     let hash_cancel_flags: Arc<RwLock<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> = Arc::new(RwLock::new(std::collections::HashMap::new()));
     let fresh_part_hashes: Arc<RwLock<std::collections::HashMap<[u8; 16], Vec<[u8; 16]>>>> = Arc::new(RwLock::new(std::collections::HashMap::new()));

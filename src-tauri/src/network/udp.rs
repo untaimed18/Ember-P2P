@@ -589,7 +589,7 @@ pub(super) async fn answer_reask_file_ping(
                 > ed2k::upload::MAX_UPLOAD_QUEUE_SIZE
             {
                 let resp = vec![OP_EMULEPROT, ed2k::messages::OP_QUEUEFULL_UDP];
-                let _ = socket.send_to(&resp, from).await;
+                let _ = send_peer_udp(socket, &resp, from).await;
                 debug!("UDP reask from {from} for {hash_hex}: not queued, queue full");
             } else {
                 debug!(
@@ -612,7 +612,7 @@ pub(super) async fn answer_reask_file_ping(
                 state.external_ip,
                 state.obfuscation_enabled,
             );
-            let _ = socket.send_to(&resp, from).await;
+            let _ = send_peer_udp(socket, &resp, from).await;
             debug!("Refused UDP reask from {from} for oversized {hash_hex}");
             return;
         };
@@ -624,7 +624,7 @@ pub(super) async fn answer_reask_file_ping(
             state.external_ip,
             state.obfuscation_enabled,
         );
-        let _ = socket.send_to(&resp, from).await;
+        let _ = send_peer_udp(socket, &resp, from).await;
         debug!(
             "Answered UDP reask from {from} for {hash_hex}: file available, rank={rank}"
         );
@@ -636,7 +636,7 @@ pub(super) async fn answer_reask_file_ping(
         debug!("UDP reask from {from} for {hash_hex}: library not loaded; not answering");
     } else {
         let resp = vec![OP_EMULEPROT, ed2k::messages::OP_FILENOTFOUND_UDP];
-        let _ = socket.send_to(&resp, from).await;
+        let _ = send_peer_udp(socket, &resp, from).await;
         ed2k::upload::note_reask_file_not_found();
         debug!("Answered UDP reask from {from} for {hash_hex}: file not found");
     }
@@ -747,11 +747,23 @@ pub(super) async fn handle_udp_packet_inner(
         }
         _ => state.ip_filter.is_blocked_readonly_for_kad(from_ipv4),
     };
+    // Counted even when dropped below: it still came down the line. What an
+    // eD2K client sent goes with the file requests, once that is known.
+    let count = |state: &NetworkState, from_client: bool| {
+        if from_client {
+            crate::storage::statistics::peer_requests().record_download(data.len() as u64);
+        } else {
+            state.kad_overhead.record_download(data.len() as u64);
+        }
+    };
+    let plain_client = matches!(data.first(), Some(&(OP_EDONKEYHEADER | OP_EMULEPROT)));
     if udp_blocked {
+        count(state, plain_client);
         debug!("Dropping UDP packet from blocked IP {from}");
         return;
     }
     if state.banned_ips.contains(&from_ipv4) {
+        count(state, plain_client);
         debug!("Dropping UDP packet from banned peer {from}");
         return;
     }
@@ -764,6 +776,7 @@ pub(super) async fn handle_udp_packet_inner(
         kad::obfuscation::try_decrypt_client_ed2k_packet(data, &state.user_hash, from_ipv4.octets())
             .filter(|plain| plain[0] == OP_EDONKEYHEADER || plain[0] == OP_EMULEPROT);
     let request_obfuscated = decrypted_client_packet.is_some();
+    count(state, plain_client || request_obfuscated);
     let data: &[u8] = decrypted_client_packet.as_deref().unwrap_or(data);
     if request_obfuscated && state.ip_filter.is_blocked_readonly(from_ipv4) {
         debug!("Dropping obfuscated eD2K UDP packet from blocked IP {from}");

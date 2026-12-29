@@ -222,7 +222,6 @@ pub(in crate::network) async fn on_buddy_event(
                         geoip: geoip.clone(),
                         tracker_registry: Some(state.tracker_registry.clone()),
                         sx_overhead: stats_manager.sx_counters.clone(),
-                        file_req_overhead: stats_manager.file_req_counters.clone(),
                         epx_overhead: stats_manager.epx_counters.clone(),
                     };
                     let dl_tid = ms_download.transfer_id.clone();

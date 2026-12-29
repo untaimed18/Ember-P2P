@@ -1455,6 +1455,7 @@ pub async fn fetch_attachment_waiting<R, W, P>(
     on_progress: P,
     status_wait: std::time::Duration,
     status_waited: &mut std::time::Duration,
+    limiter: Option<&crate::bandwidth::limiter::BandwidthLimiter>,
 ) -> Result<FetchOutcome, FetchError>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1473,11 +1474,13 @@ where
         on_progress,
         status_wait,
         status_waited,
+        limiter,
     )
     .await
 }
 
 /// [`fetch_attachment_waiting`] with the request sent under `stream_type`.
+/// What arrives is billed to `limiter`, which counts it as downloaded.
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_stream_waiting<R, W, P>(
     stream_type: u8,
@@ -1491,6 +1494,7 @@ pub async fn fetch_stream_waiting<R, W, P>(
     mut on_progress: P,
     status_wait: std::time::Duration,
     status_waited: &mut std::time::Duration,
+    limiter: Option<&crate::bandwidth::limiter::BandwidthLimiter>,
 ) -> Result<FetchOutcome, FetchError>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1570,7 +1574,13 @@ where
         let len = info
             .chunk_len(index)
             .ok_or_else(|| FetchError::Corrupt("chunk index past the end".into()))?;
+        let mut billed = 0;
         read_full(recv, &mut buf[..len], |filled| {
+            // As it arrives, so what a dropped stream brought counts as well.
+            if let Some(limiter) = limiter {
+                limiter.charge_download((filled - billed) as u64);
+            }
+            billed = filled;
             on_progress(FetchProgress {
                 received: total + filled as u64,
                 verified: total,
@@ -1752,6 +1762,7 @@ mod tests {
             on_progress,
             ATTACH_STATUS_TIMEOUT,
             &mut std::time::Duration::default(),
+            None,
         )
         .await
     }
@@ -2633,6 +2644,8 @@ mod tests {
             )
             .await
         });
+        // Billed, not held back: with no refill task a wait would never end.
+        let limiter = crate::bandwidth::limiter::BandwidthLimiter::new(0, 10);
         let part = temp_path("room-part");
         let outcome = fetch_stream_waiting(
             ROOM_XFER_STREAM_MSG_TYPE,
@@ -2646,10 +2659,12 @@ mod tests {
             |_| {},
             ATTACH_STATUS_TIMEOUT,
             &mut std::time::Duration::default(),
+            Some(&limiter),
         )
         .await
         .expect("room fetch");
         assert!(outcome.complete);
+        assert_eq!(limiter.total_downloaded(), size, "every byte counted, once");
         assert_eq!(std::fs::read(&part).expect("part"), data);
         let _ = server.await;
 
@@ -2842,6 +2857,7 @@ mod tests {
             |_| {},
             ATTACH_STATUS_TIMEOUT,
             &mut waited,
+            None,
         )
         .await;
         server.await.expect("join");

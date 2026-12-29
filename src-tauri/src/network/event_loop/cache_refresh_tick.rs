@@ -45,7 +45,8 @@ pub(in crate::network) async fn on_cache_refresh_tick(
     state.stats.kad_users_estimate = state.routing_table.estimate_count();
     state.stats.upload_speed = bandwidth_limiter.smoothed_upload_speed();
     state.stats.download_speed = bandwidth_limiter.smoothed_download_speed();
-    state.stats.total_uploaded = bandwidth_limiter.total_uploaded();
+    // The figure the Statistics page shows for the session.
+    state.stats.total_uploaded = bandwidth_limiter.uploaded_data();
     state.stats.total_downloaded = bandwidth_limiter.total_downloaded();
     state.stats.upnp_mapped = state.upnp_mapped;
     state.stats.buddy_status = match state.buddy_manager.state() {
