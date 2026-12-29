@@ -64,6 +64,17 @@ export function extensionFromPath(path: string): string {
   return base.slice(dot + 1);
 }
 
+/** `ext`, what follows the last dot of a name, if it looks like an extension;
+ *  else `''`. For showing one of no known type: of "Dr. Strange full movie" it
+ *  is the rest of the name. eMule finds none there either, as Windows takes
+ *  nothing with a space in it for one, and shows no unknown ones at all.
+ *
+ *  Short, and not a year, a resolution or a version ("2019", "1080p", "04"),
+ *  though the parts of a split file are numbers (`.001`). */
+export function plausibleExtension(ext: string | null | undefined): string {
+  return ext && /^(?:[a-z][a-z0-9_]{0,7}|\d{3}|(?=\d+[a-z])[a-z0-9]{2,3})$/i.test(ext) ? ext : '';
+}
+
 /** Category for an extension (no dot, any case); `''` when it fits none, which
  *  only the `All` filter matches. */
 export function fileTypeKey(ext: string): FileTypeKey | '' {

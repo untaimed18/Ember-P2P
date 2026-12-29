@@ -1,5 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { FILE_TYPE_FILTERS, extensionFromPath, fileTypeKey } from './fileTypes';
+import { FILE_TYPE_FILTERS, extensionFromPath, fileTypeKey, plausibleExtension } from './fileTypes';
+
+describe('plausibleExtension', () => {
+  it.each(['xyz', 'MKV', 'torrent', 'r00', '001', '7z', '3ds'])('shows %j', (ext) => {
+    expect(plausibleExtension(ext)).toBe(ext);
+  });
+
+  it.each([
+    ' Strange full movie',
+    'mkv ',
+    '2019',
+    '1080p',
+    '04',
+    'x264-GROUP',
+    'averylongword',
+    '(2019)',
+    'серия',
+    '',
+    undefined,
+  ])('leaves out %j', (ext) => {
+    expect(plausibleExtension(ext)).toBe('');
+  });
+});
 
 describe('extensionFromPath', () => {
   it('takes the extension of the last segment on either separator', () => {

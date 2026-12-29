@@ -89,7 +89,7 @@
   import DialogIcon from '$lib/components/DialogIcon.svelte';
   import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
-  import { extensionFromPath, fileTypeKey } from '$lib/fileTypes';
+  import { extensionFromPath, fileTypeKey, plausibleExtension } from '$lib/fileTypes';
   import { splitHighlights } from '$lib/highlight';
   import { foldForSearch } from '$lib/dockSearch';
   import { getLocale } from '$lib/paraglide/runtime';
@@ -1384,7 +1384,7 @@
     switch (column) {
       case 'name': return name;
       case 'size': return formatSize(result.file.size);
-      case 'type': return `${resultTypeLabel(result)} ${result.file_type || result.file.extension || ''}`.trim();
+      case 'type': return `${resultTypeLabel(result)} ${result.file_type || plausibleExtension(result.file.extension)}`.trim();
       case 'sources': return String(result.availability);
       case 'origin': return `${originLabel(result.result_origin || '')} ${result.result_origin || ''}`.trim();
       case 'hash': return result.file.hash;
@@ -1393,7 +1393,7 @@
           name,
           formatSize(result.file.size),
           resultTypeLabel(result),
-          result.file_type || result.file.extension || '',
+          result.file_type || plausibleExtension(result.file.extension),
           String(result.availability),
           originLabel(result.result_origin || ''),
           result.result_origin || '',
@@ -1443,7 +1443,7 @@
     const cached = sortLabelCache.get(result);
     if (cached !== undefined) return cached;
     const shown = field === 'name' ? displayName(result)
-      : field === 'type' ? resultTypeLabel(result) || result.file.extension || ''
+      : field === 'type' ? resultTypeLabel(result) || plausibleExtension(result.file.extension)
       : originLabel(result.result_origin || '');
     const label = shown.replace(DEFAULT_IGNORABLE_RE, '');
     sortLabelCache.set(result, label);
@@ -6575,7 +6575,7 @@
               class:size-variant={result.size_variant}
               title={result.size_variant ? m.search_size_variant_title() : undefined}
             >{formatSize(result.file.size)}</td>
-            <td class="col-type">{resultTypeLabel(result) || result.file.extension || '\u2014'}</td>
+            <td class="col-type">{resultTypeLabel(result) || plausibleExtension(result.file.extension) || '\u2014'}</td>
             <td class="col-origin" title={originText}>
               {#if originChips.length > 0}
                 <span class="origin-chips">
