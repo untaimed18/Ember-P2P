@@ -892,6 +892,11 @@ fn temp_dir_in(data_dir: &Path, tag: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// Files Ember makes again by itself, so one too large for a backup is left out
+/// of it instead of failing it. `known2_64.met` is never trimmed: an eMule
+/// profile brings gigabytes.
+const REBUILDABLE_FILES: &[&str] = &["known2_64.met", "aich_cache.dat"];
+
 fn too_large_to_back_up(name: &str, size: u64) -> String {
     coded_ctx(
         "backup_export_failed",
@@ -964,6 +969,13 @@ fn build_archive(
             let _ = std::fs::remove_file(&snapshot);
             entry
         } else {
+            let too_large = REBUILDABLE_FILES.contains(&spec.name)
+                && std::fs::metadata(data_dir.join(spec.name)).is_ok_and(|meta| meta.len() > spec.max_bytes());
+            if too_large {
+                tracing::warn!("Leaving {} out of the backup: it is too large", spec.name);
+                skipped.push(spec.name.to_string());
+                continue;
+            }
             let bytes = match std::fs::read(data_dir.join(spec.name)) {
                 Ok(raw) if spec.secret => {
                     // Unwrap here or the restored file is unreadable to any
@@ -5755,6 +5767,23 @@ mod tests {
             .expect("a locked chat must not fail the backup");
         assert_eq!(skipped, vec![CHAT_KEY_FILE.to_string()]);
         assert!(manifest.files.iter().all(|f| f.name != CHAT_KEY_FILE));
+        assert!(manifest.files.iter().any(|f| f.name == "config.json"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_export_leaves_out_a_recovery_file_too_large_for_it_and_reports_it() {
+        let dir = scratch("export-large-recovery");
+        let db = source_with_database(&dir);
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        std::fs::File::create(dir.join("known2_64.met")).unwrap().set_len(MAX_ENTRY_BYTES + 1).unwrap();
+        let scratch_dir = temp_dir_in(&dir, "backup-tmp").unwrap();
+
+        let (_, manifest, skipped) = build_archive(&dir, &scratch_dir, &db, "1.9.3", None)
+            .expect("a file Ember can make again must not fail the backup");
+        assert_eq!(skipped, vec!["known2_64.met".to_string()]);
+        assert!(manifest.files.iter().all(|f| f.name != "known2_64.met"));
         assert!(manifest.files.iter().any(|f| f.name == "config.json"));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

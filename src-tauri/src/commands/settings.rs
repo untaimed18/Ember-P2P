@@ -662,6 +662,245 @@ fn approved_by_save(settings: &AppSettings, added_shared_folders: &[String]) -> 
         .collect()
 }
 
+/// What sharing the finished downloads of a changed download folder takes.
+#[derive(Debug, PartialEq, Eq)]
+struct DownloadsShare {
+    /// The new `Downloads`, canonical.
+    folder: String,
+    /// It is offered whole. Otherwise it is listed with nothing offered, so
+    /// finished downloads stay in the Library as files not shared.
+    offered: bool,
+    /// It was there already, so what is in it, or saved there by something
+    /// else, may be the user's own.
+    existed: bool,
+    /// It lies in a shared folder already, or around one, and is not listed
+    /// again. Only what is not offered has to come along.
+    covered: bool,
+    /// The folders that would stop being shared, files there already included:
+    /// `covered`, and there on disk.
+    takes_off: Vec<String>,
+    /// Shared folders inside it, which go on being offered where it is not.
+    /// `normalize_path_key` forms.
+    shares_inside: Vec<String>,
+    /// Folders in it that are not offered, as `normalize_path_key` forms: the
+    /// ones the user unshared in the old one, a category's for example.
+    unshared: Vec<String>,
+    /// The share this one takes the place of: the old `Downloads`, empty.
+    replaces: Option<String>,
+}
+
+/// The share of finished downloads that is to follow a changed download folder,
+/// with what the user unshared in it. `None` when the folder did not change,
+/// when the old one was in no shared folder, and when the new one cannot be in
+/// one, or is and nothing was unshared. Creates nothing. Blocking.
+///
+/// Ember shares that folder itself on a new install, and says so where the
+/// download folder is chosen. Left on the old one, finished downloads were in
+/// the Library until a restart and then in no shared folder.
+fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Option<DownloadsShare> {
+    use std::path::{Path, PathBuf};
+    let changed = !settings.download_folder.is_empty()
+        && !old.download_folder.is_empty()
+        && normalized_path_components(Path::new(&settings.download_folder))
+            != normalized_path_components(Path::new(&old.download_folder));
+    if !changed {
+        return None;
+    }
+    let before = Path::new(&old.download_folder).join("Downloads");
+    let before_parts = normalized_path_components(&before);
+    let was_listed = settings.shared_folders.iter().any(|shared| {
+        [PathBuf::from(shared), approved_form(shared)]
+            .iter()
+            .any(|folder| before_parts.starts_with(&normalized_path_components(folder)))
+    });
+    let completed = Path::new(&settings.download_folder).join("Downloads");
+    if !was_listed {
+        return None;
+    }
+    let resolved = Path::new(&settings.download_folder).canonicalize().and_then(|root| {
+        match std::fs::symlink_metadata(&completed) {
+            // The save makes it, before it approves it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((root.join("Downloads"), false)),
+            Err(error) => Err(error),
+            // The save approves this folder without asking for it by name, so
+            // it has to be the one inside, not wherever a link of its name leads.
+            Ok(_) => {
+                let folder = completed.canonicalize()?;
+                if folder.parent() == Some(root.as_path()) {
+                    Ok((folder, true))
+                } else {
+                    Err(std::io::Error::other("it is a link to another folder"))
+                }
+            }
+        }
+    });
+    let (folder, existed) = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            warn!("Finished downloads in {} are not shared: {error}", completed.display());
+            return None;
+        }
+    };
+    let data_dir = crate::storage::paths::resolve_data_dir();
+    let data_dir = data_dir.canonicalize().unwrap_or(data_dir);
+    let covered = settings
+        .shared_folders
+        .iter()
+        .any(|shared| shared_folder_overlaps(shared, &completed) || shared_folder_overlaps(shared, &folder));
+    if !covered
+        && (settings.shared_folders.len() >= MAX_SHARED_FOLDERS
+            || shared_paths_overlap(&folder, &data_dir)
+            || crate::sharing::path_has_sensitive_component(&folder)
+            || crate::sharing::room_library::overlaps_download_folder(&folder))
+    {
+        warn!("Finished downloads in {} are not shared: that folder cannot be", folder.display());
+        return None;
+    }
+    use crate::search::index::normalize_path_key;
+    let lists = &settings.pending_folder_allowlists;
+    let mut offered = settings.share_completed_downloads
+        && crate::sharing::indexer::AllowlistOffers::new(lists).offers_folder(&before.to_string_lossy());
+    let new_key = normalize_path_key(&folder.to_string_lossy());
+    let old_keys: Vec<String> = [Some(before.clone()), before.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .map(|path| normalize_path_key(&path.to_string_lossy()))
+        .collect();
+    let mut unshared: Vec<String> = lists
+        .keys()
+        .filter_map(|listed| old_keys.iter().find_map(|old| listed.strip_prefix(old.as_str())))
+        .filter(|below| below.starts_with(std::path::MAIN_SEPARATOR))
+        .map(|below| format!("{new_key}{below}"))
+        .collect();
+    unshared.sort();
+    unshared.dedup();
+    let mut takes_off = Vec::new();
+    if covered {
+        // Only what is offered at the new place now has to be restricted. A
+        // list of its own where the one around it already withholds would hide
+        // finished downloads from the scan, which reads the shared folder's.
+        let now = crate::sharing::indexer::AllowlistOffers::new(lists);
+        let offers_in = |key: &str| now.offers(&format!("{key}{}x", std::path::MAIN_SEPARATOR));
+        unshared.retain(|key| offered && offers_in(key));
+        offered |= !offers_in(&new_key);
+        if offered && unshared.is_empty() {
+            return None;
+        }
+        takes_off = if !offered {
+            existed.then(|| folder.to_string_lossy().into_owned()).into_iter().collect()
+        } else {
+            unshared.iter().filter(|key| Path::new(key).is_dir()).cloned().collect()
+        };
+    }
+    // Not the folder itself: on its own list it would be offered whole.
+    let shares_inside = settings
+        .shared_folders
+        .iter()
+        .map(|shared| normalize_path_key(shared))
+        .filter(|key| {
+            !shared_folder_paths_equal(key, &new_key) && crate::security::path_within_dir(key, &new_key)
+        })
+        .collect();
+    // Not with something unshared in it, which goes with its listing while a
+    // download can still finish there. Nor where the old folder lies inside the
+    // new one: the next start puts a download folder that is the system's own
+    // back to `Ember` inside it.
+    let before_is_empty = offered
+        && unshared.is_empty()
+        && !before_parts.starts_with(&normalized_path_components(Path::new(&settings.download_folder)))
+        && match std::fs::read_dir(&before) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound && Path::new(&old.download_folder).is_dir(),
+        };
+    let replaces = settings
+        .shared_folders
+        .iter()
+        .find(|shared| before_is_empty && normalized_path_components(Path::new(shared)) == before_parts)
+        .cloned();
+    let folder = folder.to_string_lossy().into_owned();
+    Some(DownloadsShare { folder, offered, existed, covered, takes_off, shares_inside, unshared, replaces })
+}
+
+impl DownloadsShare {
+    /// What to ask first: files that were there already would become shared, or
+    /// stop being so.
+    fn question(&self) -> Option<SaveQuestion> {
+        if self.covered {
+            (!self.takes_off.is_empty()).then(|| SaveQuestion::KeepDownloadsShared(self.takes_off.clone()))
+        } else {
+            (self.offered && self.existed).then(|| SaveQuestion::ShareDownloads(self.folder.clone()))
+        }
+    }
+
+    /// The share as that was answered. `None` to leave everything as it is.
+    fn answered(self, yes: bool) -> Option<Self> {
+        match self.covered {
+            true => (!yes).then_some(self),
+            false => Some(Self { offered: yes, ..self }),
+        }
+    }
+
+    fn apply(&self, settings: &mut AppSettings) {
+        if !self.covered {
+            if let Some(empty) = &self.replaces {
+                settings.shared_folders.retain(|folder| folder != empty);
+            }
+            settings.shared_folders.push(self.folder.clone());
+        }
+        // An empty list offers nothing of its folder; one the user unshares in
+        // the Library gets the same.
+        if !self.offered {
+            let key = crate::search::index::normalize_path_key(&self.folder);
+            settings.pending_folder_allowlists.insert(key, self.shares_inside.clone());
+        }
+        // Under an empty list they are covered, and one of their own would hide
+        // what is saved there from the scan, which reads the folder's alone.
+        for folder in self.unshared.iter().filter(|_| self.offered) {
+            settings.pending_folder_allowlists.insert(folder.clone(), Vec::new());
+        }
+    }
+}
+
+/// The `Downloads` of the download folder, and the key of its list, when it has
+/// a list of its own that does not offer the folder: from when sharing finished
+/// downloads was off or declined, or unshared in the Library. Blocking.
+fn downloads_listed_unshared(settings: &AppSettings) -> Option<(String, String)> {
+    let completed = std::path::Path::new(&settings.download_folder).join("Downloads");
+    let resolved = completed.canonicalize().unwrap_or_else(|_| completed.clone());
+    let lists = &settings.pending_folder_allowlists;
+    let key = [&resolved, &completed]
+        .into_iter()
+        .map(|path| crate::search::index::normalize_path_key(&path.to_string_lossy()))
+        .find(|key| lists.contains_key(key))?;
+    let folder = resolved.to_string_lossy().into_owned();
+    (!crate::sharing::indexer::AllowlistOffers::new(lists).offers_folder(&key)).then_some((folder, key))
+}
+
+/// The folder finished downloads go to, when it is not shared though Ember
+/// shared it at first: the download folder was changed before a save took the
+/// share along. Someone who took it off the shared list, or unshared it, has done
+/// so to the first one, so that being shared still is what tells the two apart.
+/// Blocking.
+pub(crate) fn unshared_downloads_folder(settings: &AppSettings) -> Option<String> {
+    use std::path::Path;
+    if cfg!(feature = "server") || !settings.share_completed_downloads || settings.download_folder.is_empty() {
+        return None;
+    }
+    let seeded = Path::new(&crate::types::default_download_folder()).join("Downloads");
+    let completed = Path::new(&settings.download_folder).join("Downloads");
+    let still_listed = settings
+        .shared_folders
+        .iter()
+        .any(|shared| shared_folder_paths_equal(shared, &seeded.to_string_lossy()));
+    let still_offered = crate::sharing::indexer::AllowlistOffers::new(&settings.pending_folder_allowlists)
+        .offers_folder(&seeded.to_string_lossy());
+    (still_listed
+        && still_offered
+        && !settings.shared_folders.iter().any(|shared| shared_folder_overlaps(shared, &completed))
+        && completed.is_dir())
+    .then(|| completed.to_string_lossy().into_owned())
+}
+
 /// What a save did to the release folder (`release_share`), for once it is
 /// written: the folder it was, and where its files go now.
 struct ReleaseFolderChange {
@@ -870,11 +1109,23 @@ pub fn get_network_binding() -> crate::net_bind::BindingStatus {
 /// would bloat `config.json`, block the async runtime on serialize, and
 /// potentially exhaust memory. Values are deliberately generous vs. normal use.
 const MAX_PATH_LEN: usize = 4 * 1024;
-const MAX_SHARED_FOLDERS: usize = 512;
+pub(crate) const MAX_SHARED_FOLDERS: usize = 512;
 const MAX_URL_LEN: usize = 2 * 1024;
 const MAX_FILENAME_CLEANUPS_LEN: usize = 16 * 1024;
 use crate::bandwidth::MAX_CONFIGURED_SPEED_BPS;
 use crate::network::ed2k::sources::MIN_SOURCES_PER_FILE;
+
+/// Refuse another shared folder once there are as many as Ember takes.
+pub(crate) fn room_for_shared_folder(settings: &AppSettings) -> Result<(), String> {
+    if settings.shared_folders.len() < MAX_SHARED_FOLDERS {
+        return Ok(());
+    }
+    Err(coded_ctx(
+        "settings_too_many_shared_folders",
+        format!("Too many shared folders (max {MAX_SHARED_FOLDERS})"),
+        MAX_SHARED_FOLDERS,
+    ))
+}
 
 /// Longest download category name, in characters; the menu and the filter chip
 /// show it whole.
@@ -1390,13 +1641,9 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
             MAX_PATH_LEN,
         ));
     }
-    if settings.shared_folders.len() > MAX_SHARED_FOLDERS {
-        return Err(coded_ctx(
-            "settings_too_many_shared_folders",
-            format!("Too many shared folders (max {MAX_SHARED_FOLDERS})"),
-            MAX_SHARED_FOLDERS,
-        ));
-    }
+    // Not their number: this decides on load too, and a config with too many
+    // was set aside whole and replaced by defaults. What adds one checks it,
+    // see [`room_for_shared_folder`].
     for folder in &settings.shared_folders {
         if folder.len() > MAX_PATH_LEN {
             return Err(coded_ctx(
@@ -1409,9 +1656,9 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
     // `folder_priorities` has no natural bound from the UI (unlike
     // `shared_folders`, which the sharing commands already cap), so a
     // hand-edited `config.json` could otherwise grow this map and its key
-    // lengths unboundedly, slowing settings load/save. Mirror the
-    // shared-folder limits.
-    if settings.folder_priorities.len() > MAX_SHARED_FOLDERS {
+    // lengths unboundedly, slowing settings load/save. One for each shared
+    // folder is always fine.
+    if settings.folder_priorities.len() > MAX_SHARED_FOLDERS.max(settings.shared_folders.len()) {
         return Err(coded_ctx(
             "settings_too_many_folder_priorities",
             format!("Too many folder priorities (max {MAX_SHARED_FOLDERS})"),
@@ -1788,6 +2035,11 @@ enum SaveQuestion {
     DeletePermanently,
     /// The download folder, to approve whatever is at its path now.
     ReapproveDownloadFolder(String),
+    /// The new download folder's `Downloads`, which was there already.
+    ShareDownloads(String),
+    /// Folders for finished downloads that are shared at the new place and were
+    /// not at the old one.
+    KeepDownloadsShared(Vec<String>),
 }
 
 /// What the user has answered for this save so far. An answer holds only for
@@ -1815,6 +2067,8 @@ async fn ask_before_saving(app: &crate::host::AppHandle, state: &AppState, quest
         SaveQuestion::ReapproveDownloadFolder(folder) => {
             download_root_reapproval_authorized(app, state.approved_roots.clone(), folder).await
         }
+        SaveQuestion::ShareDownloads(folder) => confirm_downloads_share(app, folder).await,
+        SaveQuestion::KeepDownloadsShared(folders) => confirm_downloads_kept_shared(app, folders).await,
     }
 }
 
@@ -2130,6 +2384,55 @@ async fn save_settings_pass(
     } else {
         false
     };
+    let followed_downloads = {
+        let (new, old) = (settings.clone(), old_settings.clone());
+        tokio::task::spawn_blocking(move || downloads_share_to_follow(&new, &old))
+            .await
+            .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?
+    };
+    // One Ember makes only ever holds what Ember puts there. One that was there
+    // can be where a browser saves.
+    let followed_downloads = match followed_downloads.as_ref().and_then(DownloadsShare::question) {
+        Some(question) => match answers.to(&question) {
+            Some(yes) => followed_downloads.and_then(|share| share.answered(yes)),
+            None => return Ok(SaveStep::Ask(question)),
+        },
+        None => followed_downloads,
+    };
+    if let Some(share) = &followed_downloads {
+        share.apply(&mut settings);
+        info!(
+            "Finished downloads go to {} now, {}",
+            share.folder,
+            if share.offered { "which is shared" } else { "which is not shared" }
+        );
+    }
+    // Sharing them turned on, with their folder listed as offering nothing:
+    // every one would go on being held back by it.
+    let mut opened_downloads = None;
+    if settings.share_completed_downloads && !old_settings.share_completed_downloads {
+        let asked = settings.clone();
+        let listed = tokio::task::spawn_blocking(move || downloads_listed_unshared(&asked))
+            .await
+            .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?;
+        if let Some((folder, key)) = listed {
+            let question = SaveQuestion::ShareDownloads(folder.clone());
+            match answers.to(&question) {
+                Some(true) => {
+                    settings.pending_folder_allowlists.remove(&key);
+                    settings.withheld_folder_files.remove(&key);
+                    opened_downloads = Some(folder);
+                }
+                Some(false) => {}
+                None => return Ok(SaveStep::Ask(question)),
+            }
+        }
+    }
+    if settings.shared_folders.len() > MAX_SHARED_FOLDERS
+        && settings.shared_folders.len() > old_settings.shared_folders.len()
+    {
+        room_for_shared_folder(&settings)?;
+    }
     let (removed_shared_folders, added_shared_folders) =
         shared_folder_changes(&old_settings.shared_folders, &settings.shared_folders);
     // Per-folder defaults, pending file intents, and page cursors have no
@@ -2229,7 +2532,12 @@ async fn save_settings_pass(
     {
         let roots = settings.configured_roots();
         let mut explicit_additions = Vec::new();
-        let release_additions = approved_by_save(&settings, &added_shared_folders);
+        let mut release_additions = approved_by_save(&settings, &added_shared_folders);
+        // Not one in a folder shared already: that one's approval stands, or is
+        // for the user to renew.
+        release_additions.extend(
+            followed_downloads.iter().filter(|share| !share.covered).map(|share| share.folder.clone()),
+        );
         if download_folder_changed {
             // Moving the download folder approves a new sandbox root and
             // redirects every future download, so the path must have come from
@@ -2485,6 +2793,9 @@ async fn save_settings_pass(
     };
     drop(_settings_save_guard);
 
+    if let Some(folder) = opened_downloads {
+        crate::commands::sharing::queue_rescan(&app, vec![std::path::PathBuf::from(folder)]);
+    }
     if !removed_shared_folders.is_empty() || !added_shared_folders.is_empty() {
         // Revoke removed roots from the upload path immediately — the spawned
         // reconcile repeats this, but the guarantee must hold before this
@@ -3843,6 +4154,34 @@ async fn confirm_permanent_delete(app: &crate::host::AppHandle) -> bool {
     .await
 }
 
+/// Ask, natively, whether the `Downloads` of a newly chosen download folder is
+/// shared, when there are files in it already: it can be the user's own.
+pub(crate) async fn confirm_downloads_share(app: &crate::host::AppHandle, folder: &str) -> bool {
+    let prompt = format!(
+        "Finished downloads go to:\n\n{}\n\nIf you share this folder, everything in it is offered to other people, including files that are there already and ones added later. If you don't, new downloads are listed in your Library without being shared.",
+        elide_for_dialog(folder)
+    );
+    crate::host::confirm(
+        app,
+        crate::host::Confirm::new("Share your finished downloads?", prompt, "Share the folder", "Don't share"),
+    )
+    .await
+}
+
+/// Ask, natively, whether folders the user shares go on being shared now that
+/// finished downloads go there, which were not shared where they went before.
+async fn confirm_downloads_kept_shared(app: &crate::host::AppHandle, folders: &[String]) -> bool {
+    let list = folders.iter().map(|folder| elide_for_dialog(folder)).collect::<Vec<_>>().join("\n");
+    let prompt = format!(
+        "Finished downloads go here now:\n\n{list}\n\nThat is in a folder you share. In your old download folder, they were not shared.\n\nIf you keep sharing it, new downloads there are offered to other people. If you stop, nothing in it is shared any more, including files that are there already."
+    );
+    crate::host::confirm(
+        app,
+        crate::host::Confirm::new("Keep sharing your finished downloads?", prompt, "Keep sharing", "Stop sharing"),
+    )
+    .await
+}
+
 /// Ask, natively, before a site joins the web-services list.
 ///
 /// The list decides where [`open_web_service`] may send the user, and that
@@ -4510,6 +4849,142 @@ mod tests {
         assert_eq!(ember_link_url("website"), Some(EMBER_WEBSITE_URL));
         assert_eq!(ember_link_url("GitHub"), None, "names are lowercase");
         assert_eq!(ember_link_url("https://evil.example/"), None);
+    }
+
+    /// Finished downloads stay shared when the download folder changes, if they
+    /// were; files already in the new one are asked about first.
+    #[test]
+    fn the_share_of_finished_downloads_follows_the_download_folder() {
+        // Not the temp folder: on Windows that is in AppData, which is never shared.
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "ember-downloads-share-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let (first, second) = (base.join("first"), base.join("second"));
+        std::fs::create_dir_all(first.join("Downloads")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let old = AppSettings {
+            download_folder: text(&first),
+            shared_folders: vec![text(&first.join("Downloads"))],
+            ..Default::default()
+        };
+        let new = AppSettings { download_folder: text(&second), ..old.clone() };
+        assert_eq!(downloads_share_to_follow(&old, &old), None, "nothing changed");
+
+        let share = downloads_share_to_follow(&new, &old).expect("follows");
+        assert!(shared_folder_paths_equal(&share.folder, &text(&second.canonicalize().unwrap().join("Downloads"))));
+        assert!(share.offered && !share.existed);
+        assert_eq!(share.replaces, Some(text(&first.join("Downloads"))), "the old one is empty");
+        assert!(!second.join("Downloads").exists(), "the save makes it");
+
+        std::fs::write(first.join("Downloads").join("a.bin"), b"x").unwrap();
+        std::fs::create_dir(second.join("Downloads")).unwrap();
+        let share = downloads_share_to_follow(&new, &old).expect("follows");
+        assert!(share.existed, "asked about, empty or not");
+        assert_eq!(share.replaces, None, "its files stay shared");
+
+        let not_listed = AppSettings { shared_folders: Vec::new(), ..new.clone() };
+        assert_eq!(downloads_share_to_follow(&not_listed, &old), None, "taken off the list before");
+        let off = AppSettings { share_completed_downloads: false, ..new.clone() };
+        assert!(!downloads_share_to_follow(&off, &old).expect("listed").offered);
+
+        // What was unshared in the old one is not offered in the new one: the
+        // whole of it, under a folder shared around it too, or a category's.
+        let offers = |settings: &AppSettings, path: &std::path::Path| {
+            crate::sharing::indexer::AllowlistOffers::new(&settings.pending_folder_allowlists).offers(&text(path))
+        };
+        let key = |path: &std::path::Path| crate::search::index::normalize_path_key(&text(path));
+        for shared in [first.join("Downloads"), first.clone()] {
+            let mut unshared = AppSettings { shared_folders: vec![text(&shared)], ..new.clone() };
+            unshared.pending_folder_allowlists.insert(key(&first.join("Downloads")), Vec::new());
+            let share = downloads_share_to_follow(&unshared, &old).expect("listed");
+            assert!(!share.offered && share.replaces.is_none());
+            assert_eq!(downloads_listed_unshared(&unshared), None, "not the new one yet");
+            share.apply(&mut unshared);
+            assert!(!offers(&unshared, &second.join("Downloads").join("new.bin")));
+            assert_eq!(downloads_listed_unshared(&unshared).map(|(folder, _)| folder), Some(share.folder.clone()));
+        }
+        // In a folder shared already, only the restriction comes along.
+        let mut inside = new.clone();
+        inside.shared_folders.push(text(&second));
+        inside.pending_folder_allowlists.insert(key(&first.join("Downloads")), Vec::new());
+        let share = downloads_share_to_follow(&inside, &old).expect("restricted");
+        assert_eq!(
+            share.question(),
+            Some(SaveQuestion::KeepDownloadsShared(vec![share.folder.clone()])),
+            "files there already would stop being shared"
+        );
+        let shares = inside.shared_folders.len();
+        let share = share.answered(false).expect("stops");
+        share.apply(&mut inside);
+        assert_eq!(downloads_share_to_follow(&inside, &old), None, "not offered there now");
+        assert_eq!(inside.shared_folders.len(), shares, "not listed twice");
+        assert!(!offers(&inside, &second.join("Downloads").join("new.bin")));
+        assert!(offers(&inside, &second.join("other.bin")));
+        // A category's alone, asked about once there is such a folder there.
+        let mut inside = new.clone();
+        inside.shared_folders.push(text(&second));
+        inside.pending_folder_allowlists.insert(key(&first.join("Downloads").join("Private")), Vec::new());
+        let share = downloads_share_to_follow(&inside, &old).expect("restricted");
+        assert!(share.offered && share.question().is_none());
+        std::fs::create_dir(second.join("Downloads").join("Private")).unwrap();
+        let share = downloads_share_to_follow(&inside, &old).expect("restricted");
+        assert!(matches!(share.question(), Some(SaveQuestion::KeepDownloadsShared(folders)) if folders.len() == 1));
+        assert_eq!(downloads_share_to_follow(&inside, &old).unwrap().answered(true), None, "left as it is");
+        share.apply(&mut inside);
+        assert!(!offers(&inside, &second.join("Downloads").join("Private").join("new.bin")));
+        assert!(offers(&inside, &second.join("Downloads").join("new.bin")));
+        // Listed itself, as after going back to an earlier download folder.
+        let mut itself = new.clone();
+        itself.shared_folders.push(text(&second.join("Downloads")));
+        itself.pending_folder_allowlists.insert(key(&first.join("Downloads")), Vec::new());
+        let share = downloads_share_to_follow(&itself, &old).expect("restricted");
+        share.answered(false).expect("stops").apply(&mut itself);
+        assert!(!offers(&itself, &second.join("Downloads").join("new.bin")));
+        // Around a shared folder, that one goes on being offered.
+        let mut around = new.clone();
+        around.shared_folders.push(text(&second.join("Downloads").join("Music")));
+        around.pending_folder_allowlists.insert(key(&first.join("Downloads")), Vec::new());
+        downloads_share_to_follow(&around, &old).expect("restricted").apply(&mut around);
+        assert!(!offers(&around, &second.join("Downloads").join("new.bin")));
+        assert!(offers(&around, &second.join("Downloads").join("Music").join("a.mp3")));
+        let mut category = new.clone();
+        category.pending_folder_allowlists.insert(key(&first.join("Downloads").join("Private")), Vec::new());
+        let share = downloads_share_to_follow(&category, &old).expect("follows");
+        assert!(share.offered);
+        share.apply(&mut category);
+        assert!(offers(&category, &second.join("Downloads").join("new.bin")));
+        assert!(!offers(&category, &second.join("Downloads").join("Private").join("new.bin")));
+        // Declined, one empty list covers both.
+        let mut declined = new.clone();
+        declined.pending_folder_allowlists.insert(key(&first.join("Downloads").join("Private")), Vec::new());
+        let lists_before = declined.pending_folder_allowlists.len();
+        DownloadsShare { offered: false, ..share }.apply(&mut declined);
+        assert_eq!(declined.pending_folder_allowlists.len(), lists_before + 1);
+        assert!(!offers(&declined, &second.join("Downloads").join("Private").join("new.bin")));
+        let mut covered = new.clone();
+        covered.shared_folders.push(text(&second));
+        assert_eq!(downloads_share_to_follow(&covered, &old), None, "shared already");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// More shared folders than the limit once had the whole config set aside
+    /// on load. Adding one past it is what is refused.
+    #[test]
+    fn too_many_shared_folders_refuse_another_and_not_the_settings() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let mut settings = AppSettings {
+            shared_folders: (0..MAX_SHARED_FOLDERS + 5)
+                .map(|n| base.join(format!("ember-many-{n}")).to_string_lossy().into_owned())
+                .collect(),
+            ..Default::default()
+        };
+        validate_settings(&settings).expect("a config that has them loads");
+        assert!(room_for_shared_folder(&settings).is_err());
+        settings.shared_folders.truncate(MAX_SHARED_FOLDERS - 1);
+        assert!(room_for_shared_folder(&settings).is_ok());
     }
 
     /// The release folder is listed while a release-sharing setting is on,

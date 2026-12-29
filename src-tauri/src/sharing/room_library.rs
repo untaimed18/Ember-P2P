@@ -551,7 +551,9 @@ impl Catalog {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
-                if crate::sharing::indexer::walk_skips_metadata(&metadata) {
+                if crate::sharing::indexer::walk_skips_metadata(&metadata)
+                    || crate::sharing::indexer::is_online_only(&metadata)
+                {
                     continue;
                 }
                 let path = entry.path();

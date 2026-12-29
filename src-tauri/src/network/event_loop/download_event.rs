@@ -255,11 +255,20 @@ fn completed_download_sharing(settings: &AppSettings, category: &str) -> (bool, 
     )
 }
 
+/// Our own record says public only while we still share the file from somewhere
+/// (`shared_elsewhere`): records outlive the files, and one of a copy deleted
+/// long ago made a friend's restricted file public. One that says restricted
+/// always stands.
 fn completed_download_friends_only(
     from_restricting_friend: bool,
     existing_record: Option<bool>,
+    shared_elsewhere: bool,
 ) -> bool {
-    existing_record.unwrap_or(from_restricting_friend)
+    match existing_record {
+        Some(false) if shared_elsewhere => false,
+        Some(true) => true,
+        _ => from_restricting_friend,
+    }
 }
 
 /// Give a restored download whose finished copy was not its file back the
@@ -629,7 +638,8 @@ pub(in crate::network) async fn on_download_event(
                     // or narrow it by hash. A deleted historical `known.met`
                     // record must not bypass the category's sharing rule when
                     // the file is re-downloaded later.
-                    let held_elsewhere = {
+                    // The second: from somewhere we share it, too.
+                    let (held_elsewhere, shared_elsewhere) = {
                         let completed_key = crate::search::index::normalize_path_key(
                             &completed_path.to_string_lossy(),
                         );
@@ -639,7 +649,7 @@ pub(in crate::network) async fn on_download_event(
                             )
                         });
                         let index = local_index.read().await;
-                        let mut other = false;
+                        let (mut other, mut shared) = (false, false);
                         for p in index
                             .paths_for_hash(&file_hash)
                             .into_iter()
@@ -650,30 +660,61 @@ pub(in crate::network) async fn on_download_event(
                                 && stale_default_key.as_deref() != Some(key.as_str())
                             {
                                 other = true;
-                                break;
+                                shared |= index.get_by_path(&p).is_some_and(|row| row.shared);
                             }
                         }
-                        other
+                        (other, shared)
                     };
                     let (share_completed, category_friends_only) = if !held_elsewhere {
                         completed_download_sharing(settings, &category)
                     } else {
                         (true, false)
                     };
+                    let friends_only = category_friends_only
+                        || completed_download_friends_only(
+                            from_restricting_friend,
+                            existing.as_ref().map(|record| record.friends_only),
+                            shared_elsewhere,
+                        );
+                    // The folder it landed in may be one the user unshared, or
+                    // shares only in part: the next scan would take it off the
+                    // network again.
+                    let listed_there = match app_handle.try_state::<crate::app_state::AppState>() {
+                        Some(app) => {
+                            let config = app.config.read().await;
+                            crate::sharing::indexer::AllowlistOffers::with_withheld(
+                                &config.settings.pending_folder_allowlists,
+                                &config.settings.withheld_folder_files,
+                            )
+                            .offers(&completed_path.to_string_lossy())
+                        }
+                        None => true,
+                    };
+                    // How content we hold elsewhere is shared is decided there.
+                    let folder_offers = listed_there || held_elsewhere;
+                    if !listed_there {
+                        // Off the loop: a settings save holds the lock this
+                        // takes while it waits for the loop.
+                        tokio::spawn(crate::commands::sharing::withhold_finished_download(
+                            app_handle.clone(),
+                            completed_path.to_string_lossy().into_owned(),
+                        ));
+                    }
                     // Recorded in the share intent before the file is indexed
                     // or published, as the user's own choice: a scan finding
                     // the file afterwards, or a catalog lost later, must not
-                    // offer what the settings kept back. Off the loop: these
-                    // are fsync'd writes.
-                    if !share_completed || category_friends_only {
+                    // offer what the settings kept back. A friend's restriction
+                    // as well, which known.met alone lost when it could not be
+                    // saved. Off the loop: these are fsync'd writes.
+                    if !share_completed || !folder_offers || friends_only {
                         let recorded = tokio::task::spawn_blocking(move || {
-                            if !share_completed {
-                                crate::storage::share_intent::set_explicit_batch_from(
-                                    &[(fh, false)],
-                                    crate::storage::share_intent::UnshareOrigin::User,
-                                )?;
+                            use crate::storage::share_intent::UnshareOrigin;
+                            if !share_completed || !folder_offers {
+                                let origin =
+                                    if share_completed { UnshareOrigin::Allowlist } else { UnshareOrigin::User };
+                                crate::storage::share_intent::set_explicit_batch_from(&[(fh, false)], origin)?;
                             }
-                            if category_friends_only {
+                            if friends_only {
                                 crate::storage::share_intent::set_friends_only_batch(&[(fh, true)])?;
                             }
                             Ok::<_, std::io::Error>(())
@@ -684,6 +725,7 @@ pub(in crate::network) async fn on_download_event(
                         }
                     }
                     let completed_shared = share_completed
+                        && folder_offers
                         && crate::storage::share_intent::effective_shared(
                             &fh,
                             existing
@@ -800,11 +842,7 @@ pub(in crate::network) async fn on_download_event(
                             .map(|record| record.last_shared)
                             .unwrap_or(0),
                         is_shared: completed_shared,
-                        friends_only: category_friends_only
-                            || completed_download_friends_only(
-                                from_restricting_friend,
-                                existing.as_ref().map(|record| record.friends_only),
-                            ),
+                        friends_only,
                         complete_sources: existing
                             .as_ref()
                             .map(|record| record.complete_sources)
@@ -925,6 +963,9 @@ pub(in crate::network) async fn on_download_event(
                             }
                         }
                     });
+                    // The record is for every copy of the content, the row for
+                    // this one: another may be shared while its folder is not.
+                    let row_shared = completed_shared && listed_there;
                     let completed_friends_only = record.friends_only;
                     known_files.add_or_update(record.clone());
                     // Kept back by the settings: saved soon as a restriction
@@ -997,7 +1038,7 @@ pub(in crate::network) async fn on_download_event(
                             .map(|record| record.complete_sources)
                             .unwrap_or(0),
                         folder,
-                        shared: completed_shared,
+                        shared: row_shared,
                         friends_only: completed_friends_only,
                         shared_kad: false,
                         shared_ed2k: false,
@@ -1033,16 +1074,17 @@ pub(in crate::network) async fn on_download_event(
                         // row the watcher found first reads public. Only this
                         // path is ours to restrict; other copies of the hash
                         // keep their own scope.
-                        if completed_friends_only {
-                            if let Some(mut row) = index
-                                .get_by_path(&shared_file.path)
-                                .filter(|row| !row.friends_only)
-                                .cloned()
-                            {
-                                row.friends_only = true;
-                                index.remove_file_by_path(&shared_file.path);
-                                index.add_file(row);
-                            }
+                        if let Some(mut row) = index
+                            .get_by_path(&shared_file.path)
+                            .filter(|row| {
+                                (completed_friends_only && !row.friends_only) || (!row_shared && row.shared)
+                            })
+                            .cloned()
+                        {
+                            row.friends_only |= completed_friends_only;
+                            row.shared &= row_shared;
+                            index.remove_file_by_path(&shared_file.path);
+                            index.add_file(row);
                         }
                         // The same for a download the settings keep unshared.
                         if !completed_shared {
@@ -2296,20 +2338,27 @@ mod friends_only_completion_tests {
 
     #[test]
     fn new_copy_of_a_friends_restricted_file_completes_friends_only() {
-        assert!(completed_download_friends_only(true, None));
+        assert!(completed_download_friends_only(true, None, false));
+    }
+
+    #[test]
+    fn a_record_of_a_file_we_no_longer_have_does_not_lift_a_friends_restriction() {
+        assert!(completed_download_friends_only(true, Some(false), false));
     }
 
     #[test]
     fn a_friends_restriction_does_not_override_our_public_record() {
-        assert!(!completed_download_friends_only(true, Some(false)));
+        assert!(!completed_download_friends_only(true, Some(false), true));
     }
 
     #[test]
     fn prior_restriction_is_kept_and_public_stays_public() {
-        assert!(completed_download_friends_only(false, Some(true)));
-        assert!(completed_download_friends_only(true, Some(true)));
-        assert!(!completed_download_friends_only(false, Some(false)));
-        assert!(!completed_download_friends_only(false, None));
+        for held in [true, false] {
+            assert!(completed_download_friends_only(false, Some(true), held));
+            assert!(completed_download_friends_only(true, Some(true), held));
+            assert!(!completed_download_friends_only(false, Some(false), held));
+            assert!(!completed_download_friends_only(false, None, held));
+        }
     }
 
     #[test]

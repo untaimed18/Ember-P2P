@@ -284,6 +284,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "set_ip_filter_enabled",
     "set_room_library_open",
     "share_browser_selection",
+    "share_downloads_folder",
     "share_library_files",
     "show_feed_item",
     "silent_update_now",

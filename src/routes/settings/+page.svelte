@@ -737,8 +737,13 @@
             size: formatSize(summary.bytes),
             path: summary.path,
           });
+      const tooLarge = summary.skipped.filter((name) => name !== 'chat-history.key');
       showBackupMsg(
-        summary.skipped.length > 0 ? `${done} ${m.settings_backup_export_skipped_chat_key()}` : done,
+        [
+          done,
+          ...(summary.skipped.length > tooLarge.length ? [m.settings_backup_export_skipped_chat_key()] : []),
+          ...(tooLarge.length > 0 ? [m.settings_backup_export_skipped_large({ files: tooLarge.join(', ') })] : []),
+        ].join(' '),
         'success',
       );
     } catch (e) {

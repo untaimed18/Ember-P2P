@@ -7,6 +7,9 @@
     getUnapprovedSharedFolders,
     reapproveSharedFolder,
     reapproveSharedFolders,
+    getUnsharedDownloadsFolder,
+    shareDownloadsFolder,
+    getOnlineOnlyCount,
     reloadSharedFiles,
     getScanStatus,
     getHashingPaused,
@@ -184,6 +187,10 @@
    *  busy drives have a visible explanation. */
   let hashTopUp = $state<[number, number] | null>(null);
   let scanTruncated = $state(false);
+  /** Where finished downloads go, while that is not shared though it should be. */
+  let unsharedDownloads: string | null = $state(null);
+  let sharingDownloads = $state(false);
+  let onlineOnlyCount = $state(0);
   let error: string | null = $state(null);
   // Tracks the message last shown by a failed `refresh()` so we can clear
   // the banner on the next successful load without clobbering an unrelated
@@ -1311,6 +1318,8 @@
       getUnapprovedSharedFolders().catch(() => undefined),
       // Like the two above: a failure keeps the categories shown.
       getFileCategories().catch(() => undefined),
+      getUnsharedDownloadsFolder().catch(() => undefined),
+      getOnlineOnlyCount().catch(() => undefined),
     ]);
     // The watchdog must not discard the in-flight result. A large library can
     // take longer than 5s, and racing Promise.race used to drop that payload
@@ -1326,7 +1335,7 @@
       }
     }, 5000);
     try {
-      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories] = await work;
+      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newUnsharedDownloads, newOnlineOnly] = await work;
       if (!mounted || gen !== loadGen) return;
       folders = newFolders;
       if (newFileCategories && !sameFileCategories(fileCategories, newFileCategories)) {
@@ -1346,6 +1355,10 @@
       filesEtag = snapshot.etag;
       folderPriorities = newPriorities;
       scanTruncated = newScanTruncated;
+      if (newUnsharedDownloads !== undefined) {
+        unsharedDownloads = newUnsharedDownloads === dismissedDownloadsFolder() ? null : newUnsharedDownloads;
+      }
+      if (newOnlineOnly !== undefined) onlineOnlyCount = newOnlineOnly === dismissedOnlineOnly() ? 0 : newOnlineOnly;
       if (newAggregateStats !== undefined) aggregateStats = newAggregateStats;
       initialLoadDone = true;
       firstLoadSlow = false;
@@ -2391,6 +2404,11 @@
     for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && !f.shared) n++;
     return n;
   });
+  let checkedShareRestrictedCount = $derived.by(() => {
+    let n = 0;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && !f.shared && f.friends_only) n++;
+    return n;
+  });
   /** Checked, hashed files the tag could go on, and ones it could come off. */
   let checkedTaggableCount = $derived.by(() => {
     let n = 0;
@@ -2605,9 +2623,10 @@
     }
   }
 
-  /** Share the checked files that are not shared; `friendsOnly` restricts
-   *  each batch first, so none is offered to everyone on the way. */
-  async function bulkShare(friendsOnly = false) {
+  /** Share the checked files that are not shared. `keep` leaves the ones that
+   *  are friends-only so; the others set it for all of them, each batch before
+   *  it is shared, so none is offered to everyone on the way. */
+  async function bulkShare(mode: 'keep' | 'friends' | 'everyone' = 'keep') {
     if (bulkBusy) return;
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash && !f.shared);
@@ -2617,17 +2636,13 @@
       else toastWarning(m.library_no_hashed_in_selection());
       return;
     }
+    const friendsOnly = mode === 'friends' || (mode === 'keep' && targets.every((f) => f.friends_only));
     bulkBusy = true;
     try {
-      const count = await runBulkBatches(targets, friendsOnly
-        ? async (paths) => {
-            await setFilesFriendsOnly(paths, true);
-            return shareLibraryFiles(paths);
-          }
-        : async (paths) => {
-            await setFilesFriendsOnly(paths, false);
-            return shareLibraryFiles(paths);
-          });
+      const count = await runBulkBatches(targets, async (paths) => {
+        if (mode !== 'keep') await setFilesFriendsOnly(paths, mode === 'friends');
+        return shareLibraryFiles(paths);
+      });
       toastSuccess(friendsOnly
         ? plural(count, {
             one: () => m.library_shared_friends_one({ count: formatNumber(count) }),
@@ -4175,8 +4190,12 @@
           else await shareOneFile(f);
           break;
         case 'share_friends':
-          if (multi) await bulkShare(true);
+          if (multi) await bulkShare('friends');
           else await shareOneFileFriendsOnly(f);
+          break;
+        case 'share_everyone':
+          if (multi) await bulkShare('everyone');
+          else await shareOneFileWithEveryone(f);
           break;
         case 'send_to_friend': {
           if (!extra) break;
@@ -4219,7 +4238,15 @@
     offerUnshareUndo(m.library_unshared_named({ name: f.name }), copies);
   }
 
+  /** Share it as it is marked: one that is friends-only with friends only. */
   async function shareOneFile(f: FileInfo) {
+    if (f.friends_only) return shareOneFileFriendsOnly(f);
+    await shareLibraryFiles([f.path]);
+    await refresh();
+    toastSuccess(m.library_shared_named({ name: f.name }));
+  }
+
+  async function shareOneFileWithEveryone(f: FileInfo) {
     if (f.friends_only) await setFilesFriendsOnly([f.path], false);
     await shareLibraryFiles([f.path]);
     await refresh();
@@ -4396,6 +4423,57 @@
   }
 
   const PRIORITY_CHOICES: FileInfo['priority'][] = ['verylow', 'low', 'normal', 'high', 'release', 'auto'];
+
+  const DOWNLOADS_SHARE_DISMISSED_KEY = 'library-downloads-share-dismissed';
+
+  function dismissedDownloadsFolder(): string | null {
+    try {
+      return localStorage.getItem(DOWNLOADS_SHARE_DISMISSED_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  function dismissUnsharedDownloads() {
+    try {
+      if (unsharedDownloads) localStorage.setItem(DOWNLOADS_SHARE_DISMISSED_KEY, unsharedDownloads);
+    } catch {
+      // Asked again next time, then.
+    }
+    unsharedDownloads = null;
+  }
+
+  // Dismissed by number: someone who keeps files online on purpose is told again
+  // only when that changes.
+  const ONLINE_ONLY_DISMISSED_KEY = 'library-online-only-dismissed';
+
+  function dismissedOnlineOnly(): number {
+    try {
+      return Number(localStorage.getItem(ONLINE_ONLY_DISMISSED_KEY) ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  function dismissOnlineOnly() {
+    try {
+      localStorage.setItem(ONLINE_ONLY_DISMISSED_KEY, String(onlineOnlyCount));
+    } catch {
+      // Shown again next time, then.
+    }
+    onlineOnlyCount = 0;
+  }
+
+  async function handleShareDownloads() {
+    if (sharingDownloads) return;
+    sharingDownloads = true;
+    try {
+      if (await shareDownloadsFolder()) unsharedDownloads = null;
+      // Not shared can also mean it no longer needed to be.
+      await refresh(true);
+    } catch (e: unknown) { toastError(toErr(e)); }
+    finally { sharingDownloads = false; }
+  }
 
   async function handleUnshareFolder(path: string) {
     try {
@@ -6285,6 +6363,19 @@
         <span class="scan-text">{m.library_scan_truncated({ limit: formatNumber(100000) })}</span>
       </div>
     {/if}
+    {#if unsharedDownloads}
+      <div class="scan-banner scan-warning" role="status">
+        <span class="scan-text">{m.library_downloads_unshared({ path: unsharedDownloads })}</span>
+        <button class="scan-btn resume-btn" onclick={handleShareDownloads} disabled={sharingDownloads}>{m.library_downloads_share()}</button>
+        <button class="scan-btn" onclick={dismissUnsharedDownloads}>{m.common_dismiss()}</button>
+      </div>
+    {/if}
+    {#if onlineOnlyCount > 0}
+      <div class="scan-banner" role="status">
+        <span class="scan-text">{m.library_online_only({ count: formatNumber(onlineOnlyCount) })}</span>
+        <button class="scan-btn" onclick={dismissOnlineOnly}>{m.common_dismiss()}</button>
+      </div>
+    {/if}
     <!-- With nothing listed, the empty state below says the same and offers
          the same button, so only one of the two is shown. -->
     {#if unapprovedFolders.length > 0 && files.length > 0}
@@ -6409,7 +6500,7 @@
         <span class="bulk-sep" aria-hidden="true"></span>
         {#if checkedShareCount > 0}
           <button class="tb-btn" disabled={bulkBusy} onclick={() => bulkShare()} title={m.library_bulk_share_title()}>{m.library_bulk_share()}</button>
-          <button class="tb-btn" disabled={bulkBusy} onclick={() => bulkShare(true)} title={m.library_share_friends_title()}>{m.library_share_friends()}</button>
+          <button class="tb-btn" disabled={bulkBusy} onclick={() => bulkShare('friends')} title={m.library_share_friends_title()}>{m.library_share_friends()}</button>
         {/if}
         {#if checkedShareCount === 0 || checkedUnshareCount > 0}
           <button class="tb-btn" disabled={bulkBusy || checkedUnshareCount === 0} onclick={bulkUnshare} title={checkedUnshareCount === 0 ? m.library_bulk_need_hashed() : m.library_bulk_unshare_title()}>{m.library_bulk_unshare()}</button>
@@ -6557,8 +6648,8 @@
             <button
               class="drawer-icon-btn drawer-action-share"
               disabled={drawerBusy}
-              title={m.library_share_file_title()}
-              aria-label={m.library_share_file_title()}
+              title={selectedFile.friends_only ? m.library_share_friends_title() : m.library_share_file_title()}
+              aria-label={selectedFile.friends_only ? m.library_share_friends() : m.library_share_file_title()}
               onclick={() => { const f = selectedFile; if (f) void drawerChange(() => shareOneFile(f)); }}
             >
               {@render globeIcon(false)}
@@ -7250,12 +7341,21 @@
           {multi ? m.library_ctx_unshare_count({ count: formatNumber(checkedUnshareCount) }) : m.library_bulk_unshare()}
         </button>
       {:else}
-        <button class="ctx-item" role="menuitem" disabled={bulkLocked} onclick={() => ctxAction('share')}>
-          {multi ? m.library_ctx_share_count({ count: formatNumber(checkedShareCount) }) : m.library_bulk_share()}
-        </button>
+        <!-- One marked friends-only offers its two choices by name: a plain
+             "Share" beside them would not say which it is. -->
+        {#if multi || !ctxMenu.file.friends_only}
+          <button class="ctx-item" role="menuitem" disabled={bulkLocked} onclick={() => ctxAction('share')}>
+            {multi ? m.library_ctx_share_count({ count: formatNumber(checkedShareCount) }) : m.library_bulk_share()}
+          </button>
+        {/if}
         <button class="ctx-item" role="menuitem" disabled={bulkLocked} title={m.library_share_friends_title()} onclick={() => ctxAction('share_friends')}>
           {multi ? m.library_ctx_share_friends_count({ count: formatNumber(checkedShareCount) }) : m.library_share_friends()}
         </button>
+        {#if multi ? checkedShareRestrictedCount > 0 : ctxMenu.file.friends_only}
+          <button class="ctx-item" role="menuitem" disabled={bulkLocked} onclick={() => ctxAction('share_everyone')}>
+            {multi ? m.library_ctx_share_everyone_count({ count: formatNumber(checkedShareCount) }) : m.library_share_everyone()}
+          </button>
+        {/if}
       {/if}
     {:else}
       <button class="ctx-item ctx-disabled" role="menuitem" disabled>{m.library_hashing_in_progress()}</button>

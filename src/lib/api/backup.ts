@@ -9,8 +9,8 @@ export interface BackupSummary {
   files: number;
   /** Unix seconds. */
   created_at: number;
-  /** Files left out because they could not be read: only `chat-history.key`,
-   *  when chat is locked. */
+  /** Files left out: `chat-history.key`, unreadable while chat is locked, and
+   *  recovery files too large for a backup, which Ember makes again. */
   skipped: string[];
 }
 

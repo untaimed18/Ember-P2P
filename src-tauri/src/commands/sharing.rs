@@ -1021,6 +1021,68 @@ async fn forget_gone_paths(state: &AppState, paths: Vec<String>) {
     }
 }
 
+/// Take files deleted through Ember off the lists of what partly shared folders
+/// offer. A name left there offered whatever was saved under it next, unasked.
+/// Off the withheld ones too, except where the name is all that keeps a file off
+/// the network. Not for a file merely seen to be gone: many programs save by
+/// deleting and writing anew. Best effort, after the file is gone.
+async fn unlist_deleted_files(state: &AppState, paths: &[String]) {
+    let gone: HashSet<String> =
+        paths.iter().map(|path| crate::search::index::normalize_path_key(path)).collect();
+    if let Err(e) = edit_folder_lists(state, |allowlists, withheld| {
+        drop_folder_list_entries(allowlists, withheld, &gone)
+    })
+    .await
+    {
+        warn!("Failed to take deleted files off their folders' lists: {e}");
+    }
+}
+
+/// Drop the entries in `gone`. A folder left with none stays listed, offering
+/// nothing. A withheld name stays where the folder's flat entry would offer it.
+/// Returns whether anything changed.
+fn drop_folder_list_entries(
+    allowlists: &mut std::collections::HashMap<String, Vec<String>>,
+    withheld: &mut std::collections::HashMap<String, Vec<String>>,
+    gone: &HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    for entries in allowlists.values_mut() {
+        let before = entries.len();
+        entries.retain(|entry| !gone.contains(entry));
+        changed |= entries.len() != before;
+    }
+    for (folder, entries) in withheld.iter_mut() {
+        let flat_offers = |key: &str| {
+            allowlists.get(folder).is_some_and(|listed| {
+                listed.iter().any(|entry| crate::sharing::indexer::flat_entry_offers(entry, key))
+            })
+        };
+        let before = entries.len();
+        entries.retain(|entry| !gone.contains(entry) || flat_offers(entry));
+        changed |= entries.len() != before;
+    }
+    changed
+}
+
+/// Keep a finished download that its partly shared folder does not offer in the
+/// Library, as a file unshared there: a scan walks only what the lists name.
+pub(crate) async fn withhold_finished_download(app: crate::host::AppHandle, path: String) {
+    let state = app.state::<AppState>();
+    let key = crate::search::index::normalize_path_key(&path);
+    let edited = edit_folder_lists(&state, |allowlists, withheld| {
+        innermost_listed_folder(allowlists, &path)
+            .map(str::to_string)
+            .is_some_and(|folder| add_withheld(withheld, &folder, vec![key]))
+    })
+    .await;
+    match edited {
+        // A scan may have passed before the list had it, and dropped the row.
+        Ok(()) => queue_rescan(&app, vec![std::path::PathBuf::from(path)]),
+        Err(e) => warn!("Could not keep a finished download listed as not shared: {e}"),
+    }
+}
+
 /// One file Ember moved: from where, to where, and the content hash it was
 /// moved as (empty when it had none), which is what the bookkeeping after it
 /// matches on as well as the path.
@@ -5440,6 +5502,7 @@ pub(crate) async fn add_shared_folder_approved(
                     "Nothing was shared because it was not confirmed",
                 ));
             }
+            crate::commands::settings::room_for_shared_folder(&config.settings)?;
             let mut new_settings = config.settings.clone();
             new_settings.shared_folders.push(canonical_str.clone());
             set_added_folder_allowlist(
@@ -7293,6 +7356,53 @@ fn unapproved_among(
             std::fs::symlink_metadata(path).is_ok() && registry.verify_root(path).is_err()
         })
         .collect()
+}
+
+/// The folder finished downloads go to, when it should be shared and is not;
+/// see [`crate::commands::settings::unshared_downloads_folder`].
+#[ember_macros::command]
+pub async fn get_unshared_downloads_folder(
+    state: crate::host::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let settings = state.config.read().await.settings.clone();
+    tokio::task::spawn_blocking(move || crate::commands::settings::unshared_downloads_folder(&settings))
+        .await
+        .map_err(|error| coded_ctx("sharing_task_failed", "Task failed", error))
+}
+
+/// Share that folder once the user has confirmed it in a native dialog. The
+/// page names nothing: the folder is worked out here again. Returns whether it
+/// is shared.
+#[ember_macros::command]
+pub async fn share_downloads_folder(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+) -> Result<bool, String> {
+    let settings = state.config.read().await.settings.clone();
+    let folder = tokio::task::spawn_blocking(move || {
+        crate::commands::settings::unshared_downloads_folder(&settings)
+            .and_then(|folder| std::path::Path::new(&folder).canonicalize().ok())
+            .map(|folder| folder.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|error| coded_ctx("sharing_task_failed", "Task failed", error))?;
+    let Some(folder) = folder else {
+        return Ok(false);
+    };
+    if !crate::commands::settings::confirm_downloads_share(&app, &folder).await {
+        return Ok(false);
+    }
+    let approved = [folder.clone()];
+    add_shared_folder_approved(app, state, folder, None, ShareApproval::Confirmed(&approved)).await?;
+    Ok(true)
+}
+
+/// How many files the last scans left out because they are only online, as
+/// OneDrive keeps the ones it has not downloaded.
+#[ember_macros::command]
+pub async fn get_online_only_count(state: crate::host::State<'_, AppState>) -> Result<usize, String> {
+    let folders = state.config.read().await.settings.shared_folders.clone();
+    Ok(crate::sharing::indexer::online_only_in(&folders))
 }
 
 /// Walk folders the user has just re-approved.
@@ -10340,6 +10450,7 @@ pub(crate) async fn delete_indexed_library_file(
     // named here or its Ember records live out their TTL and light the badge
     // again on the next launch.
     unpublish_ember_files(&state.network_tx, unpublish).await;
+    unlist_deleted_files(state, &[canonical_str.clone(), file_path.clone()]).await;
     forget_gone_paths(state, vec![canonical_str.clone(), file_path.clone()]).await;
     reconcile_shared_files_best_effort(&state.network_tx).await;
     let _ = app.emit(
@@ -10530,6 +10641,7 @@ pub async fn remove_missing_files(
         discard_fresh_part_hashes(&state.fresh_part_hashes, &removed_hashes).await;
         refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
         unpublish_ember_files(&state.network_tx, unpublish).await;
+        unlist_deleted_files(&state, &really_missing).await;
         forget_gone_paths(&state, really_missing).await;
         reconcile_shared_files_best_effort(&state.network_tx).await;
         let _ = app.emit(
@@ -11725,6 +11837,30 @@ mod tests {
         );
         assert!(walked.offers(&a) && walked.offers(&in_sub), "what it offered stays walked");
         assert!(!walked.offers(&format!("{folder}{sep}never-listed.mp3")));
+    }
+
+    /// A deleted file's name left on the list shared whatever was saved under
+    /// it next.
+    #[test]
+    fn a_deleted_file_leaves_its_folders_lists() {
+        let mut allowlists = std::collections::HashMap::from([
+            ("d".to_string(), vec!["d/a".to_string(), "d/b".to_string()]),
+            ("e".to_string(), vec!["e/a".to_string()]),
+        ]);
+        let sep = std::path::MAIN_SEPARATOR;
+        let in_flat = format!("{}{sep}x", crate::search::index::normalize_path_key("f"));
+        allowlists.insert("f".to_string(), vec![crate::sharing::indexer::flat_entry("f")]);
+        let mut withheld = std::collections::HashMap::from([
+            ("d".to_string(), vec!["d/c".to_string()]),
+            ("f".to_string(), vec![in_flat.clone()]),
+        ]);
+        let gone = HashSet::from(["d/a".to_string(), "d/c".to_string(), "e/a".to_string(), in_flat.clone()]);
+        assert!(drop_folder_list_entries(&mut allowlists, &mut withheld, &gone));
+        assert_eq!(allowlists["d"], ["d/b"]);
+        assert!(allowlists["e"].is_empty(), "still a partly shared folder, offering nothing");
+        assert!(withheld["d"].is_empty());
+        assert_eq!(withheld["f"], [in_flat], "the flat share would offer it");
+        assert!(!drop_folder_list_entries(&mut allowlists, &mut withheld, &gone));
     }
 
     /// Unsharing a folder shared whole, or a subfolder of one, has to stop the

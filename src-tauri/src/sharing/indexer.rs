@@ -324,6 +324,12 @@ impl DiscoveryScope {
     fn admits_dir(&self, key: &str) -> bool {
         self.ancestors.contains(key) || allowlist_permits(&self.entries, key)
     }
+
+    /// The entry at `key` was itself chosen, or leads to one that was, rather
+    /// than only sitting in a chosen folder.
+    fn names(&self, key: &str) -> bool {
+        self.entries.contains(key) || self.ancestors.contains(key)
+    }
 }
 
 /// A [`DiscoveryScope`] for every partly shared folder, built once for a pass
@@ -516,24 +522,117 @@ pub fn is_excluded_share_location(path: &Path) -> bool {
     false
 }
 
-/// Entries discovery refuses on sight, whatever their name: reparse points,
-/// and what Windows marks hidden *and* system — how it flags what it owns on a
-/// volume (recycle bins, restore points, desktop.ini). A shared drive root
-/// walks straight into them.
+/// Entries discovery refuses on sight, whatever their name: what Windows marks
+/// hidden *and* system — how it flags what it owns on a volume (recycle bins,
+/// restore points, desktop.ini). A shared drive root walks straight into them.
+///
+/// Links are for the caller to refuse, by `is_symlink`: that is every reparse
+/// point that leads somewhere else. OneDrive marks its files and folders with
+/// one too, and refusing them all left a share in OneDrive empty.
 #[cfg(target_os = "windows")]
 pub(crate) fn walk_skips_metadata(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const HIDDEN_SYSTEM: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
-    let attributes = metadata.file_attributes();
-    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & HIDDEN_SYSTEM == HIDDEN_SYSTEM
+    metadata.file_attributes() & HIDDEN_SYSTEM == HIDDEN_SYSTEM
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn walk_skips_metadata(_metadata: &std::fs::Metadata) -> bool {
     false
+}
+
+/// Hidden, as the share picker leaves it out: sharing the folder around it must
+/// not offer what the picker never showed. Elsewhere than on Windows the picker
+/// lists dot files, so nothing counts as hidden.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_hidden(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_hidden(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// A file whose contents are not on this computer, only its name: reading one
+/// makes OneDrive download it, so hashing a folder of them would fetch it all.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_online_only(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    metadata.is_file()
+        && metadata.file_attributes() & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_online_only(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Refuse to read a file that went online only after it was listed.
+fn refuse_online_only(path: &Path, metadata: &std::fs::Metadata) -> anyhow::Result<()> {
+    if is_online_only(metadata) {
+        anyhow::bail!("not on this computer, only online: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Answers for a path without a walk what the walk would: whether it, or a
+/// folder between it and its shared root, is hidden and was not chosen by name.
+/// Blocking.
+pub(crate) struct HiddenPaths {
+    roots: Vec<String>,
+    scopes: DiscoveryScopes,
+    folders: std::collections::HashMap<std::path::PathBuf, bool>,
+}
+
+impl HiddenPaths {
+    /// `lists` as [`discovery_lists`] makes them.
+    pub(crate) fn new(roots: Vec<String>, lists: &std::collections::HashMap<String, Vec<String>>) -> Self {
+        Self { roots, scopes: DiscoveryScopes::new(lists), folders: Default::default() }
+    }
+
+    pub(crate) fn hides(&mut self, path: &Path) -> bool {
+        // Nothing counts as hidden elsewhere, see [`is_hidden`].
+        if !cfg!(windows) {
+            return false;
+        }
+        let text = path.to_string_lossy();
+        let Some(root) = self.roots.iter().find(|root| crate::security::path_within_dir(&text, root)) else {
+            return false;
+        };
+        let scope = self.scopes.for_root(root);
+        let hidden = |at: &Path| {
+            std::fs::symlink_metadata(at).is_ok_and(|metadata| is_hidden(&metadata))
+                && !scope.is_some_and(|scope| scope.names(&normalize_path_key(&at.to_string_lossy())))
+        };
+        let root_key = normalize_path_key(root);
+        let below_root = path
+            .ancestors()
+            .skip(1)
+            .take_while(|at| normalize_path_key(&at.to_string_lossy()) != root_key)
+            .collect::<Vec<_>>();
+        hidden(path)
+            || below_root.into_iter().any(|at| *self.folders.entry(at.to_path_buf()).or_insert_with(|| hidden(at)))
+    }
+}
+
+/// How many online-only files the last walk of each folder left out.
+fn online_only_seen() -> &'static parking_lot::Mutex<std::collections::HashMap<String, usize>> {
+    static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// How many files in `folders` the last scan left out for being online only.
+pub fn online_only_in(folders: &[String]) -> usize {
+    let seen = online_only_seen().lock();
+    folders.iter().filter_map(|folder| seen.get(&normalize_path_key(folder))).sum()
 }
 
 /// True when every key under the directory keyed `dir_key` (which ends in a
@@ -788,12 +887,18 @@ impl FileIndexer {
             return ScopedDiscovery::Removed;
         }
         let key = normalize_path_key(&path.to_string_lossy());
+        let skips = |at: &Path, metadata: &std::fs::Metadata| {
+            metadata.is_symlink()
+                || walk_skips_metadata(metadata)
+                || (is_hidden(metadata)
+                    && !scope.is_some_and(|scope| scope.names(&normalize_path_key(&at.to_string_lossy()))))
+        };
         for ancestor in path.ancestors().skip(1) {
             if ancestor == root || !ancestor.starts_with(root) {
                 break;
             }
             match std::fs::symlink_metadata(ancestor) {
-                Ok(metadata) if metadata.is_symlink() || walk_skips_metadata(&metadata) => {
+                Ok(metadata) if skips(ancestor, &metadata) => {
                     return ScopedDiscovery::Removed;
                 }
                 Ok(_) => {}
@@ -810,7 +915,7 @@ impl FileIndexer {
             }
             Err(_) => return ScopedDiscovery::Skip,
         };
-        if metadata.is_symlink() || walk_skips_metadata(&metadata) {
+        if skips(path, &metadata) || is_online_only(&metadata) {
             return ScopedDiscovery::Removed;
         }
         if metadata.is_dir() {
@@ -964,6 +1069,8 @@ impl FileIndexer {
             };
         }
 
+        let online_only = std::cell::RefCell::new(Vec::<String>::new());
+
         // Returns false when `directory` cannot be listed.
         let enqueue_children = |directory: &Path,
                                 pending: &mut BTreeMap<String, (std::path::PathBuf, bool)>,
@@ -1009,8 +1116,25 @@ impl FileIndexer {
                 #[cfg(target_os = "windows")]
                 {
                     if let Ok(metadata) = entry.metadata() {
+                        let hidden = is_hidden(&metadata);
+                        let online = is_online_only(&metadata);
                         if walk_skips_metadata(&metadata) {
                             continue;
+                        }
+                        if hidden || online {
+                            let key = normalize_path_key(&entry_path.to_string_lossy());
+                            if hidden && !scope.is_some_and(|scope| scope.names(&key)) {
+                                continue;
+                            }
+                            if online {
+                                if scope.is_none_or(|scope| scope.admits_file(&key))
+                                    && cursor.is_none_or(|value| key.as_str() > value)
+                                    && !is_excluded_share_file_name(&entry_path)
+                                {
+                                    online_only.borrow_mut().push(key);
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1199,6 +1323,19 @@ impl FileIndexer {
             );
         }
         info!("Discovered {} files from {dir}", files.len());
+        {
+            let mut seen = online_only_seen().lock();
+            let key = normalize_path_key(dir);
+            // A resumed page adds to what the ones before it left out.
+            // What lies past this page's end is counted by the next.
+            let before = seen.remove(&key).filter(|_| cursor.is_some()).unwrap_or(0);
+            let on_page = |key: &&String| next_cursor.as_ref().is_none_or(|end| *key <= end);
+            let count = before + online_only.borrow().iter().filter(on_page).count();
+            if count > 0 {
+                info!("Left out {count} files in {dir} that are not on this computer");
+                seen.insert(key, count);
+            }
+        }
         DiscoveryResult {
             files,
             truncated,
@@ -1276,7 +1413,10 @@ impl FileIndexer {
                     continue;
                 }
                 let metadata = entry.metadata().ok();
-                if metadata.as_ref().is_some_and(walk_skips_metadata) {
+                if metadata
+                    .as_ref()
+                    .is_some_and(|metadata| walk_skips_metadata(metadata) || is_hidden(metadata) || is_online_only(metadata))
+                {
                     continue;
                 }
                 let entry_path = entry.path();
@@ -1391,6 +1531,7 @@ impl FileIndexer {
         if before.is_symlink() {
             anyhow::bail!("refusing to hash symlink: {}", path.display());
         }
+        refuse_online_only(path, &before)?;
         let before_modified = before.modified().ok();
         let (ed2k, aich, part_hashes, ember) =
             hash_file_combined_cancellable(path, cancelled, progress)?;
@@ -1473,6 +1614,7 @@ impl FileIndexer {
         if before.is_symlink() {
             anyhow::bail!("refusing to hash symlink: {}", path.display());
         }
+        refuse_online_only(path, &before)?;
         let before_modified = before.modified().ok();
 
         let (aich, ember, part_hashes) = if want.aich {
@@ -2333,6 +2475,56 @@ mod tests {
         assert!(offers.offers(&root.join("later.mp3").to_string_lossy()));
         assert!(!offers.offers(&root.join("sub").join("c.mp3").to_string_lossy()));
         assert!(!offers.offers_folder(&root.join("sub").to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The share picker leaves hidden files and folders out, so sharing the
+    /// folder around them must not offer them. One chosen by name is shared.
+    #[cfg(windows)]
+    #[test]
+    fn hidden_entries_are_shared_only_when_chosen() {
+        let root = scratch_tree("hidden");
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::write(root.join("plain.mp3"), b"x").unwrap();
+        std::fs::write(root.join("kept.mp3"), b"x").unwrap();
+        std::fs::write(root.join("secret").join("in.mp3"), b"x").unwrap();
+        for name in ["kept.mp3", "secret"] {
+            let status = std::process::Command::new("attrib").arg("+h").arg(root.join(name)).status().unwrap();
+            assert!(status.success());
+        }
+        let names = |scope: Option<&DiscoveryScope>| {
+            let result = FileIndexer::discover_directory_page_in(&root.to_string_lossy(), None, scope);
+            let mut names: Vec<String> = result.files.into_iter().map(|file| file.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(None), ["plain.mp3"]);
+        let inside = root.join("secret").to_string_lossy().into_owned();
+        let kept = root.join("kept.mp3").to_string_lossy().into_owned();
+        assert_eq!(names(Some(&DiscoveryScope::new(&[inside, kept]))), ["in.mp3", "kept.mp3"]);
+
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let whole = DiscoveryScopes::new(&std::collections::HashMap::new());
+        for path in [root.join("kept.mp3"), root.join("secret").join("in.mp3")] {
+            assert!(matches!(
+                FileIndexer::discover_scoped_path(&roots, &whole, &path),
+                ScopedDiscovery::Removed
+            ));
+        }
+        let mut hidden = HiddenPaths::new(roots.clone(), &std::collections::HashMap::new());
+        assert!(hidden.hides(&root.join("kept.mp3")) && hidden.hides(&root.join("secret").join("in.mp3")));
+        assert!(!hidden.hides(&root.join("plain.mp3")));
+        let lists = std::collections::HashMap::from([(
+            normalize_path_key(&root.to_string_lossy()),
+            vec![normalize_path_key(&root.join("secret").to_string_lossy())],
+        )]);
+        assert!(!HiddenPaths::new(roots.clone(), &lists).hides(&root.join("secret").join("in.mp3")), "chosen");
+        let measured = FileIndexer::measure_directories(
+            std::slice::from_ref(&root),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(measured.files, 1, "the picker's count agrees");
         let _ = std::fs::remove_dir_all(&root);
     }
 

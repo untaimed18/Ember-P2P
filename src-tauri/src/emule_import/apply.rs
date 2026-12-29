@@ -540,6 +540,10 @@ fn apply_settings(
         }) {
             continue;
         }
+        if crate::commands::settings::room_for_shared_folder(&settings).is_err() {
+            tracing::warn!("eMule import: too many shared folders; {folder} and the ones after it were left out");
+            break;
+        }
         settings.shared_folders.push(folder.clone());
         let flat = manifest.flat_shares.iter().find(|share| share.folder == *folder);
         let limit = flat.map(|share| (flat_share_entries(share), Vec::new()));

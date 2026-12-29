@@ -2240,12 +2240,17 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             let hydration_folders = current_shared_folders.clone();
             let hydration_refused = refused_roots.clone();
             let hydration_paths = known_paths.clone();
-            let hydration_allowlists = {
+            let (hydration_allowlists, mut hydration_hidden) = {
                 let state = startup_app.state::<AppState>();
                 let cfg = state.config.read().await;
-                crate::sharing::indexer::AllowlistOffers::with_withheld(
-                    &cfg.settings.pending_folder_allowlists,
-                    &cfg.settings.withheld_folder_files,
+                let (allowlists, withheld) =
+                    (&cfg.settings.pending_folder_allowlists, &cfg.settings.withheld_folder_files);
+                (
+                    crate::sharing::indexer::AllowlistOffers::with_withheld(allowlists, withheld),
+                    crate::sharing::indexer::HiddenPaths::new(
+                        hydration_folders.clone(),
+                        &crate::sharing::indexer::discovery_lists(allowlists, withheld),
+                    ),
                 )
             };
             let hydrated_records = tokio::task::spawn_blocking(move || {
@@ -2315,6 +2320,11 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                             }
                             _ => return false,
                         };
+                        if crate::sharing::indexer::is_online_only(&metadata)
+                            || hydration_hidden.hides(record_path)
+                        {
+                            return false;
+                        }
                         let modified_at = metadata
                             .modified()
                             .ok()

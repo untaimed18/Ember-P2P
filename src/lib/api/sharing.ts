@@ -213,6 +213,23 @@ export async function reapproveSharedFolders(): Promise<ReapproveReport> {
   return invoke('reapprove_shared_folders');
 }
 
+/** The folder finished downloads go to, when Ember should be sharing it and is
+ *  not, because the download folder was changed in an older version. */
+export async function getUnsharedDownloadsFolder(): Promise<string | null> {
+  return invoke('get_unshared_downloads_folder');
+}
+
+/** Ask the user, in a native dialog, to share that folder. Returns whether it
+ *  is shared now. */
+export async function shareDownloadsFolder(): Promise<boolean> {
+  return invoke('share_downloads_folder');
+}
+
+/** Files the last scans left out because they are only online, as in OneDrive. */
+export async function getOnlineOnlyCount(): Promise<number> {
+  return invoke('get_online_only_count');
+}
+
 export async function getFolderPriorities(): Promise<Record<string, string>> {
   return invoke('get_folder_priorities');
 }

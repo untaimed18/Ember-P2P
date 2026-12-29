@@ -27,6 +27,9 @@ pub struct ObjectIdentity {
     /// `PartialEq` impl below.
     #[serde(default)]
     pub attributes: u32,
+    /// It leads somewhere else: a link, a junction or a mount point. Not a file
+    /// or folder that only carries a mark of the storage it is kept by, see
+    /// [`keeps_its_own_data`].
     #[serde(default)]
     pub reparse_point: bool,
     /// Object birth time in Unix nanoseconds, or `0` when unknown (Windows,
@@ -74,8 +77,53 @@ impl PartialEq for ObjectIdentity {
 /// a btime-capable filesystem always reports one — reads as a no-op change and
 /// would silently fail open at any call site that had them the other way round.
 fn same_approved_object(stored: &ObjectIdentity, live: &ObjectIdentity) -> bool {
+    // Up to 1.9.2 a OneDrive folder was recorded as a reparse point like any
+    // link. It is one still, by its attributes, and not one that leads away.
+    let recorded_as_link = stored.reparse_point
+        && !live.reparse_point
+        && live.attributes & WINDOWS_REPARSE_ATTRIBUTE != 0;
+    let stored = &ObjectIdentity { reparse_point: stored.reparse_point && !recorded_as_link, ..*stored };
     stored == live
         && (stored.created_ns == 0 || live.created_ns == 0 || stored.created_ns == live.created_ns)
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`; no other system's identities have attributes.
+const WINDOWS_REPARSE_ATTRIBUTE: u32 = 0x400;
+
+/// Whether a reparse point with `tag` is an ordinary file or folder where it
+/// is, marked by the storage that keeps it: OneDrive and other cloud folders,
+/// deduplicated and compressed files. Anything else may lead elsewhere.
+#[cfg(windows)]
+fn keeps_its_own_data(tag: u32) -> bool {
+    const CLOUD: u32 = 0x9000_001A;
+    // `IO_REPARSE_TAG_CLOUD_1` to `_F` differ in these bits alone.
+    const CLOUD_VARIANT: u32 = 0x0000_F000;
+    const ONEDRIVE: u32 = 0x8000_0021;
+    const DEDUP: u32 = 0x8000_0013;
+    const WOF: u32 = 0x8000_0017;
+    tag & !CLOUD_VARIANT == CLOUD || matches!(tag, ONEDRIVE | DEDUP | WOF)
+}
+
+/// Whether the open object leads somewhere else. One whose tag cannot be read
+/// is taken to.
+#[cfg(windows)]
+fn leads_elsewhere(handle: windows_sys::Win32::Foundation::HANDLE, attributes: u32) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+    };
+    if attributes & WINDOWS_REPARSE_ATTRIBUTE == 0 {
+        return false;
+    }
+    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    read == 0 || !keeps_its_own_data(info.ReparseTag)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1195,7 +1243,7 @@ pub(crate) fn object_identity_from_file(file: &File) -> io::Result<ObjectIdentit
 pub(crate) fn object_identity_from_file(file: &File) -> io::Result<ObjectIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1207,7 +1255,7 @@ pub(crate) fn object_identity_from_file(file: &File) -> io::Result<ObjectIdentit
         volume_serial: info.dwVolumeSerialNumber as u64,
         file_id: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         attributes: info.dwFileAttributes,
-        reparse_point: (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+        reparse_point: leads_elsewhere(file.as_raw_handle().cast(), info.dwFileAttributes),
         created_ns: 0,
     })
 }
@@ -3214,8 +3262,8 @@ pub fn object_identity(path: &Path) -> io::Result<ObjectIdentity> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     let wide = windows_wide_path(path);
@@ -3235,6 +3283,7 @@ pub fn object_identity(path: &Path) -> io::Result<ObjectIdentity> {
     }
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let result = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    let reparse_point = result != 0 && leads_elsewhere(handle, info.dwFileAttributes);
     let close_result = unsafe { CloseHandle(handle) };
     if result == 0 {
         return Err(io::Error::last_os_error());
@@ -3246,7 +3295,7 @@ pub fn object_identity(path: &Path) -> io::Result<ObjectIdentity> {
         volume_serial: info.dwVolumeSerialNumber as u64,
         file_id: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         attributes: info.dwFileAttributes,
-        reparse_point: (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+        reparse_point,
         created_ns: 0,
     })
 }
@@ -3730,6 +3779,36 @@ mod tests {
     /// written, not because callers may choose an order: `verify` passes the
     /// persisted record as `stored`. If a future change makes the `0` wildcard
     /// one-sided, the second assertion here is the one expected to fail.
+    #[cfg(windows)]
+    #[test]
+    fn only_marks_of_the_storage_itself_are_not_links() {
+        for tag in [0x9000_001A, 0x9000_601A, 0x9000_F01A, 0x8000_0021, 0x8000_0013, 0x8000_0017] {
+            assert!(keeps_its_own_data(tag), "{tag:#x}");
+        }
+        // A symlink, a junction or mount point, WSL's symlink, an app alias.
+        for tag in [0xA000_000C, 0xA000_0003, 0xA000_001D, 0x8000_001B, 0] {
+            assert!(!keeps_its_own_data(tag), "{tag:#x}");
+        }
+    }
+
+    /// 1.9.2 recorded a OneDrive folder as a link. The folder must keep its
+    /// approval, and a folder turned into a real link must lose it.
+    #[test]
+    fn a_cloud_folder_recorded_as_a_link_keeps_its_approval() {
+        let folder = ObjectIdentity {
+            volume_serial: 7,
+            file_id: 9,
+            attributes: WINDOWS_REPARSE_ATTRIBUTE,
+            reparse_point: false,
+            created_ns: 0,
+        };
+        let recorded = ObjectIdentity { reparse_point: true, ..folder };
+        assert!(same_approved_object(&recorded, &folder));
+        assert!(!same_approved_object(&folder, &recorded), "it leads elsewhere now");
+        let plain = ObjectIdentity { attributes: 0, ..folder };
+        assert!(!same_approved_object(&recorded, &plain), "a link, replaced by a folder");
+    }
+
     #[test]
     fn same_approved_object_ignores_unknown_birth_time_but_not_a_known_mismatch() {
         let base = ObjectIdentity {

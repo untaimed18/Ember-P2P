@@ -150,21 +150,20 @@ pub(super) fn hash16_is_friends_only(
 
 /// True when we already hold `hash` under our own public scope. A friend's
 /// restriction must not override that: the user chose to share this content
-/// openly before the friend's copy entered the picture. known.met decides when
-/// it has a record, as it does on completion; otherwise a library row does.
+/// openly before the friend's copy entered the picture. It takes a shared row:
+/// a known.met record outlives the file, and one alone says only what was
+/// shared once. The record can still say restricted, as on completion.
 pub(super) fn hash16_has_public_copy(
     hash: &[u8; 16],
     local_index: &crate::search::index::LocalIndex,
     known_files: &KnownFileList,
 ) -> bool {
-    if let Some(record) = known_files.find_by_hash(hash) {
-        return !record.friends_only;
-    }
     let hex = hex::encode(hash);
     local_index
         .get_by_hash(&hex)
         .or_else(|| local_index.get_by_hash(&hex.to_ascii_uppercase()))
-        .is_some_and(|f| !f.friends_only)
+        .is_some_and(|f| f.shared && !f.friends_only)
+        && known_files.find_by_hash(hash).is_none_or(|record| !record.friends_only)
 }
 
 /// Whether our note on `hash` may go out to KAD: it names the file, its size
@@ -1122,6 +1121,15 @@ mod known_friends_only_snapshot_tests {
         );
         known.add_or_update(rec(hash, false, "/r.bin"));
         assert!(hash16_has_public_copy(&hash, &index, &known));
+        assert!(
+            !hash16_has_public_copy(&hash, &LocalIndex::new(), &known),
+            "a record of a file no longer in the library"
+        );
+        let mut unshared_row = public_share(&hex);
+        unshared_row.shared = false;
+        let mut unshared_index = LocalIndex::new();
+        unshared_index.add_file(unshared_row);
+        assert!(!hash16_has_public_copy(&hash, &unshared_index, &known), "a copy we do not share");
 
         let mut restricted_row = public_share(&hex);
         restricted_row.friends_only = true;

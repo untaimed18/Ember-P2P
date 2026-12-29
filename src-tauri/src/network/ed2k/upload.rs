@@ -7832,6 +7832,14 @@ impl UploadHandler {
                 })
                 .await
                 .ok()?;
+                // One OneDrive has taken off this computer since it was listed
+                // cannot be read, or only by having it downloaded again.
+                let opened = opened.and_then(|(verified, file)| {
+                    if crate::sharing::indexer::is_online_only(&file.metadata()?) {
+                        return Err(std::io::Error::other("the file is only online"));
+                    }
+                    Ok((verified, file))
+                });
                 let (verified_path, opened) = match opened {
                     Ok(opened) => opened,
                     Err(error) => {
