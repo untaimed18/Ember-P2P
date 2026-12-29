@@ -1725,7 +1725,8 @@ fn file_to_local_result(file: &FileInfo) -> SearchResult {
 /// (`Audio`, `Video`, `Image`, `Pro`, `Doc`, `Arc`, `Iso`, `EmuleCollection`).
 /// Mirrors eMule `GetED2KFileTypeSearchTerm` / `otherfunctions.cpp`. Modern
 /// formats (webm, opus, svg, etc.) that postdate eMule are included in the
-/// appropriate category.
+/// appropriate category. The page has the same lists (`src/lib/fileTypes.ts`),
+/// which `fileTypes.test.ts` checks.
 pub fn infer_file_type(extension: &str) -> String {
     match extension.to_lowercase().as_str() {
         // Audio -- eMule ED2KFT_AUDIO + modern additions (opus)
@@ -1733,7 +1734,8 @@ pub fn infer_file_type(extension: &str) -> String {
         | "cda" | "dmf" | "dsm" | "dts" | "far" | "flac" | "it" | "m1a" | "m2a" | "m4a" | "mdl"
         | "med" | "mid" | "midi" | "mka" | "mod" | "mp1" | "mp2" | "mp3" | "mpa" | "mpc"
         | "mtm" | "ogg" | "opus" | "psm" | "ptm" | "ra" | "rmi" | "s3m" | "snd" | "stm" | "umx"
-        | "wav" | "wma" | "xm" => "Audio".into(),
+        | "wav" | "wma" | "xm" | "dff" | "dsf" | "m4r" | "oga" | "tak" | "tta" | "weba" | "wv"
+        | "kar" | "mxm" | "vdjstems" => "Audio".into(),
 
         // Video -- eMule ED2KFT_VIDEO + modern additions (webm)
         "3g2" | "3gp" | "3gp2" | "3gpp" | "amv" | "asf" | "avi" | "bik" | "divx" | "dvr-ms"
@@ -1741,30 +1743,37 @@ pub fn infer_file_type(extension: &str) -> String {
         | "m4b" | "m4v" | "mkv" | "mov" | "movie" | "mp1v" | "mp2v" | "mp4" | "mpe" | "mpeg"
         | "mpg" | "mpv" | "mpv1" | "mpv2" | "ogm" | "pva" | "qt" | "ram" | "ratdvd" | "rm"
         | "rmm" | "rmvb" | "rv" | "smil" | "smk" | "swf" | "tp" | "ts" | "vid" | "video"
-        | "vob" | "vp6" | "webm" | "wm" | "wmv" | "xvid" => "Video".into(),
+        | "vob" | "vp6" | "webm" | "wm" | "wmv" | "xvid" | "f4v" | "mts" | "mxf" | "ogv"
+        | "cdg" => "Video".into(),
 
         // Image -- eMule ED2KFT_IMAGE + modern additions (svg, webp)
         "bmp" | "emf" | "gif" | "ico" | "jfif" | "jpe" | "jpeg" | "jpg" | "pct" | "pcx" | "pic"
         | "pict" | "png" | "psd" | "psp" | "svg" | "tga" | "tif" | "tiff" | "webp" | "wmf"
-        | "wmp" | "xif" => "Image".into(),
+        | "wmp" | "xif" | "ai" | "arw" | "avif" | "cr2" | "cr3" | "dng" | "eps" | "heic" | "heif"
+        | "jp2" | "jxl" | "nef" => "Image".into(),
 
         // Program -- eMule ED2KFT_PROGRAM + modern additions (apk, deb, rpm, scr, app)
         "bat" | "cmd" | "com" | "exe" | "hta" | "js" | "jse" | "msc" | "vbe" | "vbs" | "wsf"
-        | "wsh" | "apk" | "app" | "deb" | "rpm" | "scr" => "Pro".into(),
+        | "wsh" | "apk" | "app" | "deb" | "rpm" | "scr" | "appimage" | "ipk" | "jar" | "msix"
+        | "ps1" => "Pro".into(),
 
         // Document -- eMule ED2KFT_DOCUMENT + modern additions (docx, xlsx, pptx, odt, etc.)
+        // and subtitles, but for `sub`, which eMule has as a CD image's
         "chm" | "css" | "diz" | "doc" | "dot" | "hlp" | "htm" | "html" | "nfo" | "pdf" | "pps"
         | "ppt" | "ps" | "rtf" | "text" | "txt" | "wri" | "xls" | "xml" | "docx" | "xlsx"
-        | "pptx" | "odt" | "ods" | "odp" | "epub" | "djvu" | "lit" | "mobi" | "azw" => "Doc".into(),
+        | "pptx" | "odt" | "ods" | "odp" | "epub" | "djvu" | "lit" | "mobi" | "azw"
+        | "ass" | "azw3" | "csv" | "docm" | "fb2" | "idx" | "log" | "md" | "pptm" | "smi" | "srt"
+        | "ssa" | "vtt" | "xlsm" | "gp3" | "gp4" | "gp5" | "gpx" | "md5" | "sfv" | "torrent" => "Doc".into(),
 
         // Archive -- eMule ED2KFT_ARCHIVE + modern additions (xz)
         "7z" | "ace" | "alz" | "arc" | "arj" | "bz2" | "cab" | "cbr" | "cbz" | "gz" | "hqx"
         | "lha" | "lzh" | "msi" | "pak" | "par" | "par2" | "rar" | "sit" | "sitx" | "tar"
-        | "tbz2" | "tgz" | "xpi" | "xz" | "z" | "zip" => "Arc".into(),
+        | "tbz2" | "tgz" | "xpi" | "xz" | "z" | "zip" | "cb7" | "cbt" | "lz" | "lzma" | "tbz" | "txz"
+        | "zipx" | "zst" => "Arc".into(),
 
         // CD-Image -- eMule ED2KFT_CDIMAGE
         "bin" | "bwa" | "bwi" | "bws" | "bwt" | "ccd" | "cue" | "dmg" | "img" | "iso" | "mdf"
-        | "mds" | "nrg" | "sub" | "toast" => "Iso".into(),
+        | "mds" | "nrg" | "sub" | "toast" | "cdi" | "chd" | "isz" | "vhd" | "vhdx" => "Iso".into(),
 
         // Collection
         "emulecollection" => "EmuleCollection".into(),

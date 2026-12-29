@@ -1,25 +1,35 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { FILE_TYPE_FILTERS, extensionFromPath, fileTypeKey, plausibleExtension } from './fileTypes';
+import { FILE_TYPE_FILTERS, extensionFromPath, fileTypeKey, networkFileType } from './fileTypes';
 
-describe('plausibleExtension', () => {
-  it.each(['xyz', 'MKV', 'torrent', 'r00', '001', '7z', '3ds'])('shows %j', (ext) => {
-    expect(plausibleExtension(ext)).toBe(ext);
+describe('networkFileType', () => {
+  it('goes by the extension, then by the published type', () => {
+    expect(networkFileType('JPG', 'Video')).toBe('Image');
+    expect(networkFileType('srt', '')).toBe('Doc');
+    expect(networkFileType('Love', 'Video')).toBe('Video');
   });
 
-  it.each([
-    ' Strange full movie',
-    'mkv ',
-    '2019',
-    '1080p',
-    '04',
-    'x264-GROUP',
-    'averylongword',
-    '(2019)',
-    'серия',
-    '',
-    undefined,
-  ])('leaves out %j', (ext) => {
-    expect(plausibleExtension(ext)).toBe('');
+  it.each(['Love', ' Strange full movie', 'duckload', '2019', '', undefined])('knows no type for %j', (ext) => {
+    expect(networkFileType(ext, '')).toBe('');
+    expect(networkFileType(ext, 'made up')).toBe('');
+  });
+
+  // Rust: one arm per type, `"a" | "b" => "Audio".into(),`.
+  it('has the same lists as the backend', () => {
+    const rust = readFileSync(fileURLToPath(new URL('../../src-tauri/src/search/index.rs', import.meta.url)), 'utf8');
+    const body = rust.split('pub fn infer_file_type(')[1].split('_ => String::new()')[0].replace(/\/\/.*$/gm, '');
+    const theirs = new Map<string, string>();
+    for (const [, exts, type] of body.matchAll(/((?:"[^"]+"[\s|]*)+)=>\s*"(\w+)"\.into\(\)/g)) {
+      for (const [, ext] of exts.matchAll(/"([^"]+)"/g)) theirs.set(ext, type);
+    }
+    expect(new Set(theirs.values()).size).toBe(FILE_TYPE_FILTERS.length - 1);
+    for (const [ext, type] of theirs) expect([ext, networkFileType(ext, '')]).toEqual([ext, type]);
+
+    const page = readFileSync(fileURLToPath(new URL('./fileTypes.ts', import.meta.url)), 'utf8');
+    const ours = [...page.matchAll(/_EXTS: ReadonlySet<string> = new Set\(\[([^\]]*)\]\)/g)]
+      .flatMap(([, list]) => [...list.matchAll(/'([^']+)'/g)].map(([, ext]) => ext));
+    expect(ours.toSorted()).toEqual([...theirs.keys()].toSorted());
   });
 });
 

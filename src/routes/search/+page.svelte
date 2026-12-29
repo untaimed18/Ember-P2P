@@ -89,7 +89,7 @@
   import DialogIcon from '$lib/components/DialogIcon.svelte';
   import DialogCardTitle from '$lib/components/DialogCardTitle.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
-  import { extensionFromPath, fileTypeKey, plausibleExtension } from '$lib/fileTypes';
+  import { extensionFromPath, fileTypeKey, networkFileType } from '$lib/fileTypes';
   import { splitHighlights } from '$lib/highlight';
   import { foldForSearch } from '$lib/dockSearch';
   import { getLocale } from '$lib/paraglide/runtime';
@@ -1384,7 +1384,7 @@
     switch (column) {
       case 'name': return name;
       case 'size': return formatSize(result.file.size);
-      case 'type': return `${resultTypeLabel(result)} ${result.file_type || plausibleExtension(result.file.extension)}`.trim();
+      case 'type': return `${resultTypeLabel(result)} ${resultType(result)}`.trim();
       case 'sources': return String(result.availability);
       case 'origin': return `${originLabel(result.result_origin || '')} ${result.result_origin || ''}`.trim();
       case 'hash': return result.file.hash;
@@ -1393,7 +1393,7 @@
           name,
           formatSize(result.file.size),
           resultTypeLabel(result),
-          result.file_type || plausibleExtension(result.file.extension),
+          resultType(result),
           String(result.availability),
           originLabel(result.result_origin || ''),
           result.result_origin || '',
@@ -1443,7 +1443,7 @@
     const cached = sortLabelCache.get(result);
     if (cached !== undefined) return cached;
     const shown = field === 'name' ? displayName(result)
-      : field === 'type' ? resultTypeLabel(result) || plausibleExtension(result.file.extension)
+      : field === 'type' ? resultTypeLabel(result)
       : originLabel(result.result_origin || '');
     const label = shown.replace(DEFAULT_IGNORABLE_RE, '');
     sortLabelCache.set(result, label);
@@ -1706,67 +1706,6 @@
     return `nohash:${result.file.name}:${result.file.size}`;
   }
 
-  // Built once, and as sets rather than arrays.
-  //
-  // These were array literals inside `inferSearchTypeFromExtension`, so every
-  // call allocated up to eight arrays and scanned them linearly. The backend
-  // leaves `file_type` empty for KAD/Ember hits — which is why that function
-  // exists — so sorting by the Type column ran it twice per comparison: at the
-  // 15,000-row tab cap, on the order of 400,000 calls and millions of array
-  // allocations per sort, repeated on every `visibleResults` sync while a
-  // search streamed. `sortField` is persisted, so once a user sorted by Type
-  // every later search stayed wedged.
-  // Keep in sync with `search::index::infer_file_type` (eMule ED2KFT_*).
-  const EXT_TYPE_SETS: ReadonlyArray<readonly [ReadonlySet<string>, string]> = [
-    [new Set([
-      'aac', 'ac3', 'aif', 'aifc', 'aiff', 'amr', 'ape', 'au', 'aud', 'audio',
-      'cda', 'dmf', 'dsm', 'dts', 'far', 'flac', 'it', 'm1a', 'm2a', 'm4a', 'mdl',
-      'med', 'mid', 'midi', 'mka', 'mod', 'mp1', 'mp2', 'mp3', 'mpa', 'mpc',
-      'mtm', 'ogg', 'opus', 'psm', 'ptm', 'ra', 'rmi', 's3m', 'snd', 'stm', 'umx',
-      'wav', 'wma', 'xm',
-    ]), 'Audio'],
-    [new Set([
-      '3g2', '3gp', '3gp2', '3gpp', 'amv', 'asf', 'avi', 'bik', 'divx', 'dvr-ms',
-      'flc', 'fli', 'flic', 'flv', 'hdmov', 'ifo', 'm1v', 'm2t', 'm2ts', 'm2v',
-      'm4b', 'm4v', 'mkv', 'mov', 'movie', 'mp1v', 'mp2v', 'mp4', 'mpe', 'mpeg',
-      'mpg', 'mpv', 'mpv1', 'mpv2', 'ogm', 'pva', 'qt', 'ram', 'ratdvd', 'rm',
-      'rmm', 'rmvb', 'rv', 'smil', 'smk', 'swf', 'tp', 'ts', 'vid', 'video',
-      'vob', 'vp6', 'webm', 'wm', 'wmv', 'xvid',
-    ]), 'Video'],
-    [new Set([
-      'bmp', 'emf', 'gif', 'ico', 'jfif', 'jpe', 'jpeg', 'jpg', 'pct', 'pcx', 'pic',
-      'pict', 'png', 'psd', 'psp', 'svg', 'tga', 'tif', 'tiff', 'webp', 'wmf',
-      'wmp', 'xif',
-    ]), 'Image'],
-    [new Set([
-      'bat', 'cmd', 'com', 'exe', 'hta', 'js', 'jse', 'msc', 'vbe', 'vbs', 'wsf',
-      'wsh', 'apk', 'app', 'deb', 'rpm', 'scr',
-    ]), 'Pro'],
-    [new Set([
-      'chm', 'css', 'diz', 'doc', 'dot', 'hlp', 'htm', 'html', 'nfo', 'pdf', 'pps',
-      'ppt', 'ps', 'rtf', 'text', 'txt', 'wri', 'xls', 'xml', 'docx', 'xlsx',
-      'pptx', 'odt', 'ods', 'odp', 'epub', 'djvu', 'lit', 'mobi', 'azw',
-    ]), 'Doc'],
-    [new Set([
-      '7z', 'ace', 'alz', 'arc', 'arj', 'bz2', 'cab', 'cbr', 'cbz', 'gz', 'hqx',
-      'lha', 'lzh', 'msi', 'pak', 'par', 'par2', 'rar', 'sit', 'sitx', 'tar',
-      'tbz2', 'tgz', 'xpi', 'xz', 'z', 'zip',
-    ]), 'Arc'],
-    [new Set([
-      'bin', 'bwa', 'bwi', 'bws', 'bwt', 'ccd', 'cue', 'dmg', 'img', 'iso', 'mdf',
-      'mds', 'nrg', 'sub', 'toast',
-    ]), 'Iso'],
-    [new Set(['emulecollection']), 'EmuleCollection'],
-  ];
-
-  function inferSearchTypeFromExtension(extension: string | null | undefined): string {
-    const ext = (extension ?? '').toLowerCase();
-    for (const [exts, label] of EXT_TYPE_SETS) {
-      if (exts.has(ext)) return label;
-    }
-    return '';
-  }
-
   /** Resolved type per result row.
    *
    *  Memoised because the sort comparator, the filter haystack and the type
@@ -1780,7 +1719,7 @@
     if (cached !== undefined) return cached;
     // By the name shown first, as the backend's type filter goes by it: the
     // published type is whatever its publisher says.
-    const resolved = inferSearchTypeFromExtension(result.file.extension) || result.file_type;
+    const resolved = networkFileType(result.file.extension, result.file_type);
     resultTypeCache.set(result, resolved);
     return resolved;
   }
@@ -1795,7 +1734,7 @@
       case 'Arc': return m.library_type_archive();
       case 'Iso': return m.search_filetype_cd_image();
       case 'EmuleCollection': return m.search_filetype_collection();
-      default: return resultType(result);
+      default: return '';
     }
   }
 
@@ -6575,7 +6514,7 @@
               class:size-variant={result.size_variant}
               title={result.size_variant ? m.search_size_variant_title() : undefined}
             >{formatSize(result.file.size)}</td>
-            <td class="col-type">{resultTypeLabel(result) || plausibleExtension(result.file.extension) || '\u2014'}</td>
+            <td class="col-type">{resultTypeLabel(result) || '\u2014'}</td>
             <td class="col-origin" title={originText}>
               {#if originChips.length > 0}
                 <span class="origin-chips">

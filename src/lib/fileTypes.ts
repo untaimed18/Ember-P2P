@@ -18,6 +18,7 @@ const AUDIO_EXTS: ReadonlySet<string> = new Set([
   'dmf','dsm','dts','far','flac','it','m1a','m2a','m4a','mdl','med',
   'mid','midi','mka','mod','mp1','mp2','mp3','mpa','mpc','mtm','ogg',
   'opus','psm','ptm','ra','rmi','s3m','snd','stm','umx','wav','wma','xm',
+  'dff','dsf','m4r','oga','tak','tta','weba','wv','kar','mxm','vdjstems',
 ]);
 const VIDEO_EXTS: ReadonlySet<string> = new Set([
   '3g2','3gp','3gp2','3gpp','amv','asf','avi','bik','divx','dvr-ms',
@@ -25,31 +26,35 @@ const VIDEO_EXTS: ReadonlySet<string> = new Set([
   'm4b','m4v','mkv','mov','movie','mp1v','mp2v','mp4','mpe','mpeg',
   'mpg','mpv','mpv1','mpv2','ogm','pva','qt','ram','ratdvd','rm',
   'rmm','rmvb','rv','smil','smk','swf','tp','ts','vid','video','vob',
-  'vp6','webm','wm','wmv','xvid',
+  'vp6','webm','wm','wmv','xvid','f4v','mts','mxf','ogv','cdg',
 ]);
 const IMAGE_EXTS: ReadonlySet<string> = new Set([
   'bmp','emf','gif','ico','jfif','jpe','jpeg','jpg','pct','pcx','pic',
   'pict','png','psd','psp','svg','tga','tif','tiff','webp','wmf','wmp','xif',
+  'ai','arw','avif','cr2','cr3','dng','eps','heic','heif','jp2','jxl','nef',
 ]);
 const ARCHIVE_EXTS: ReadonlySet<string> = new Set([
   '7z','ace','alz','arc','arj','bz2','cab','cbr','cbz','gz','hqx',
   'lha','lzh','msi','pak','par','par2','rar','sit','sitx','tar',
   'tbz2','tgz','xpi','xz','z','zip',
+  'cb7','cbt','lz','lzma','tbz','txz','zipx','zst',
 ]);
 const DOCUMENT_EXTS: ReadonlySet<string> = new Set([
   'chm','css','diz','doc','docx','dot','djvu','epub','hlp','htm',
   'html','lit','mobi','azw','nfo','ods','odt','odp','pdf','pps',
   'ppt','pptx','ps','rtf','text','txt','wri','xls','xlsx','xml',
+  'ass','azw3','csv','docm','fb2','idx','log','md','pptm','smi','srt',
+  'ssa','vtt','xlsm','gp3','gp4','gp5','gpx','md5','sfv','torrent',
 ]);
 /** Same set as `search::index::infer_file_type`'s Program arm (eMule
- *  ED2KFT_PROGRAM, plus apk/deb/rpm/scr/app). */
+ *  ED2KFT_PROGRAM and later kinds). */
 const PROGRAM_EXTS: ReadonlySet<string> = new Set([
   'apk','app','bat','cmd','com','deb','exe','hta','js','jse','msc',
-  'rpm','scr','vbe','vbs','wsf','wsh',
+  'rpm','scr','vbe','vbs','wsf','wsh','appimage','ipk','jar','msix','ps1',
 ]);
 const CD_DVD_EXTS: ReadonlySet<string> = new Set([
   'bin','bwa','bwi','bws','bwt','ccd','cue','dmg','img','iso',
-  'mdf','mds','nrg','sub','toast',
+  'mdf','mds','nrg','sub','toast','cdi','chd','isz','vhd','vhdx',
 ]);
 /** Same extension as `search::index::infer_file_type`'s Collection arm. A
  *  `.txt` link list stays a Document. */
@@ -64,15 +69,28 @@ export function extensionFromPath(path: string): string {
   return base.slice(dot + 1);
 }
 
-/** `ext`, what follows the last dot of a name, if it looks like an extension;
- *  else `''`. For showing one of no known type: of "Dr. Strange full movie" it
- *  is the rest of the name. eMule finds none there either, as Windows takes
- *  nothing with a space in it for one, and shows no unknown ones at all.
- *
- *  Short, and not a year, a resolution or a version ("2019", "1080p", "04"),
- *  though the parts of a split file are numbers (`.001`). */
-export function plausibleExtension(ext: string | null | undefined): string {
-  return ext && /^(?:[a-z][a-z0-9_]{0,7}|\d{3}|(?=\d+[a-z])[a-z0-9]{2,3})$/i.test(ext) ? ext : '';
+/** What the networks call each category: eMule's `FT_FILETYPE` strings, as
+ *  `search::index::infer_file_type` gives them. */
+const NETWORK_TYPES: Readonly<Record<FileTypeKey, string>> = {
+  Audio: 'Audio',
+  Video: 'Video',
+  Image: 'Image',
+  Archive: 'Arc',
+  Document: 'Doc',
+  Program: 'Pro',
+  'CD/DVD': 'Iso',
+  Collection: 'EmuleCollection',
+};
+const KNOWN_NETWORK_TYPES: ReadonlySet<string> = new Set(Object.values(NETWORK_TYPES));
+
+/** The type of a search result as the networks call it: by its extension, or
+ *  as `published` with it; `''` when neither is one of Ember's types. What
+ *  follows the last dot of a name may be no extension at all ("To.Love"), and
+ *  eMule shows nothing for those either. */
+export function networkFileType(ext: string | null | undefined, published: string | null | undefined): string {
+  const key = fileTypeKey(ext ?? '');
+  if (key) return NETWORK_TYPES[key];
+  return published && KNOWN_NETWORK_TYPES.has(published) ? published : '';
 }
 
 /** Category for an extension (no dot, any case); `''` when it fits none, which
