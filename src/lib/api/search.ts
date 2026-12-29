@@ -129,6 +129,7 @@ export type Ed2kLinkFile = {
   size: number;
   hash: string;
   emberFileHash?: string | null;
+  aichHash?: string | null;
 };
 
 export async function formatEd2kLink(
@@ -263,6 +264,17 @@ export async function findSources(
 
 export async function findNotes(fileHash: string, fileSize: number): Promise<SearchResult[]> {
   return invoke('find_notes', { fileHash, fileSize });
+}
+
+/** Whether we have a note on this file out on KAD. */
+export async function hasPublishedNote(fileHash: string): Promise<boolean> {
+  return invoke('has_published_note', { fileHash });
+}
+
+/** Stop publishing our note on this file. Copies already out expire within
+ *  about a day. */
+export async function removePublishedNote(fileHash: string): Promise<void> {
+  return invoke('remove_published_note', { fileHash });
 }
 
 export async function publishNote(fileHash: string, rating: number, comment: string, fileName?: string, fileSize?: number): Promise<string> {

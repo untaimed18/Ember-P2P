@@ -433,6 +433,7 @@ const MAIN_WINDOW_ONLY = [
     callers: [["silentUpdateSkip", ["src/lib/stores/silentUpdate.ts"]]],
   },
   { command: "publish_note", rust: "commands/search.rs", callers: [["publishNote", ["src/lib/api/search.ts"]]] },
+  { command: "remove_published_note", rust: "commands/search.rs", callers: [["removePublishedNote", ["src/lib/api/search.ts"]]] },
   {
     command: "set_file_comment",
     rust: "commands/comments.rs",

@@ -7051,6 +7051,15 @@ impl Database {
         Ok(())
     }
 
+    /// Whether a note of ours on this file is being republished.
+    pub fn has_published_note(&self, file_hash: &str) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM published_notes WHERE file_hash = ?1)",
+            params![file_hash],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Stop republishing our note on a file.
     pub fn delete_published_note(&self, file_hash: &str) -> anyhow::Result<()> {
         self.conn

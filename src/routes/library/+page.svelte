@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     deleteSharedFile,
+    deleteSharedFiles,
     removeSharedFolder,
     getSharedFilesIfChanged,
     getSharedFolders,
@@ -145,6 +146,7 @@
   import { BP_SM, MQ_MAX_LG } from '$lib/layoutBreakpoints';
   import { createMaxWaitDebounce } from '$lib/debounce';
   import { createSortMemo, sortWithMemo } from '$lib/sortMemo';
+  import { foldForSearch } from '$lib/dockSearch';
   import { isShortcutLetter } from '$lib/shortcutKey';
   import {
     applySharedFileStats,
@@ -241,7 +243,7 @@
   // Bound to the virtualized file table; used by arrow-key navigation
   // to scroll the new selection into view (the row may not exist in
   // the DOM yet because the table is virtualized).
-  let libraryTableRef: { scrollRowIntoView: (i: number) => void; focusGrid: () => void; openColumnMenu: (e: MouseEvent) => void } | undefined = $state(undefined);
+  let libraryTableRef: { scrollRowIntoView: (i: number) => void; focusGrid: () => void; scrollToTop: () => void; openColumnMenu: (e: MouseEvent) => void } | undefined = $state(undefined);
   let filterFolder: string | null = $state(null);
   let expandedFolders: Set<string> = $state(new Set());
   /** `upgrading` is how many files in this pass are a one-time index top-up
@@ -619,12 +621,12 @@
     try {
       // De-dupe by hash: two collection rows can share one ed2k hash.
       const seen = new Set<string>();
-      const files: Array<{ name: string; size: number; hash: string }> = [];
+      const files: Array<{ name: string; size: number; hash: string; aichHash?: string }> = [];
       for (const f of loadedCollection.files) {
         const h = f.hash?.trim();
         if (!h || seen.has(h)) continue;
         seen.add(h);
-        files.push({ name: f.name, size: f.size, hash: h });
+        files.push({ name: f.name, size: f.size, hash: h, aichHash: f.aich_hash || undefined });
       }
       if (files.length === 0) {
         toastWarning(m.library_copy_all_none());
@@ -660,11 +662,11 @@
     return () => clearTimeout(timer);
   });
   let collectionNamesLower = $derived(
-    createCollectionOpen ? hashedLibraryFiles.map((f) => f.name.toLowerCase()) : [],
+    createCollectionOpen ? hashedLibraryFiles.map((f) => foldForSearch(f.name)) : [],
   );
   let collectionFilteredFiles = $derived.by(() => {
     if (!createCollectionOpen) return [];
-    const q = collectionQuery.trim().toLowerCase();
+    const q = foldForSearch(collectionQuery.trim());
     if (!q) return hashedLibraryFiles;
     return hashedLibraryFiles.filter((_, i) => collectionNamesLower[i].includes(q));
   });
@@ -1073,7 +1075,7 @@
   function withMatchKeys(f: FileInfo): LibraryRow {
     return {
       ...f,
-      matchName: f.name.toLowerCase(),
+      matchName: foldForSearch(f.name),
       matchType: fileTypeKey(f.extension),
       matchPath: normalizePathForMatch(f.path),
     };
@@ -1327,6 +1329,7 @@
       for (const resolve of refreshWaiters) resolve();
     }, REFRESH_WAIT_CAP_MS);
     if (!initialLoadDone) firstLoadSlow = false;
+    renamedDuringLoad = new Map();
     const work = Promise.all([
       getSharedFolders(),
       getSharedFilesIfChanged(force ? null : filesEtag),
@@ -1374,7 +1377,7 @@
       if (!stoppedByUser) scanning = isScanning;
       // Unshared files stay listed, as Not shared, so they can be shared again
       // from here.
-      const listed = snapshot.files;
+      const listed = snapshot.files && withRenames(snapshot.files);
       const previousIndex = movedAway ? rowIndexByPath : null;
       if (listed) {
         files = listed.map(withMatchKeys);
@@ -1467,6 +1470,36 @@
 
   function toErr(e: unknown): string {
     return translateError(e, m.error_operation_failed());
+  }
+
+  /** Nothing is being hashed, so a file without a hash could not be read. */
+  function hashingIdle(): boolean {
+    return initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing && !hashingUnconfirmed;
+  }
+
+  let scanAnnounced = false;
+  let scanFinished = $state(false);
+  let scanAnnouncement = $derived.by(() => {
+    if (stoppingHashing) return m.library_stopping_hashing();
+    if (hashProgress && hashProgress.total > 0) {
+      const tenths = Math.min(10, Math.floor((hashProgress.current / hashProgress.total) * 10));
+      return m.library_scan_announce({ percent: formatNumber(tenths * 10) });
+    }
+    // Between two folders the page does not know yet whether more comes.
+    if (scanning || (hashingUnconfirmed && !stoppedByUser)) return m.library_scanning_files();
+    return scanFinished ? m.library_scan_announce_done() : '';
+  });
+  $effect(() => {
+    const active = scanning || !!hashProgress || stoppingHashing || (hashingUnconfirmed && !stoppedByUser);
+    if (active) scanFinished = false;
+    else if (scanAnnounced) scanFinished = !stoppedByUser;
+    scanAnnounced = active;
+  });
+
+  /** Why the files picked have no hash, as the table's own rows say it. */
+  function selectionUnhashedText(): string {
+    if (stoppedByUser) return m.library_unhashed_stopped();
+    return hashingIdle() ? m.library_selection_unread() : m.library_selection_still_hashing();
   }
 
   function copiedLinksText(count: number): string {
@@ -1870,7 +1903,7 @@
   // emits no trailing newline, so joining chunks reproduces the same output.
   const ED2K_LINK_IPC_BATCH = 10_000;
   async function formatEd2kLinksChunked(
-    entries: Array<{ name: string; size: number; hash: string; emberFileHash?: string | null }>,
+    entries: Array<{ name: string; size: number; hash: string; emberFileHash?: string | null; aichHash?: string | null }>,
   ): Promise<string> {
     if (entries.length <= ED2K_LINK_IPC_BATCH) return formatEd2kLinks(entries);
     const parts: string[] = [];
@@ -2235,6 +2268,8 @@
       // count, until Resume / Reload / Add folder or a revisit.
       hashTopUp = null;
       stoppedByUser = true;
+      // Only the poll clears it, and that rests while stopped.
+      hashingUnconfirmed = false;
       hashingStateEpoch += 1;
       // Keep `stoppedByUser` true: it's exactly what gates the "Resume
       // hashing" banner. Clearing it here (the old behaviour) meant the
@@ -2282,7 +2317,7 @@
   // `shared-file-stats` upload counter ticks never re-run string/path/scope
   // predicates over tens of thousands of rows when `!showNeverRequestedOnly`.
   let structuralFilteredIndices = $derived.by((): number[] | null => {
-    const q = debouncedQuery.trim().toLowerCase();
+    const q = foldForSearch(debouncedQuery.trim());
     const hasFolder = !!filterFolder;
     const folder = filterFolder;
     const hasQuery = q.length > 0;
@@ -2584,7 +2619,7 @@
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash);
     if (targets.length === 0) {
-      toastWarning(checked.some(f => !f.hash) ? m.library_selection_still_hashing() : m.library_no_hashed_in_selection());
+      toastWarning(checked.some(f => !f.hash) ? selectionUnhashedText() : m.library_no_hashed_in_selection());
       return;
     }
     bulkBusy = true;
@@ -2612,7 +2647,7 @@
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash && f.shared);
     if (targets.length === 0) {
-      if (checked.some(f => !f.hash)) toastWarning(m.library_selection_still_hashing());
+      if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
       else if (checked.length > 0) toastWarning(m.library_selection_none_shared());
       else toastWarning(m.library_no_hashed_in_selection());
       return;
@@ -2694,7 +2729,7 @@
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash && !f.shared);
     if (targets.length === 0) {
-      if (checked.some(f => !f.hash)) toastWarning(m.library_selection_still_hashing());
+      if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
       else if (checked.length > 0) toastWarning(m.library_selection_none_unshared());
       else toastWarning(m.library_no_hashed_in_selection());
       return;
@@ -2734,7 +2769,7 @@
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash && f.shared && f.friends_only !== friendsOnly);
     if (targets.length === 0) {
-      if (checked.some(f => !f.hash)) toastWarning(m.library_selection_still_hashing());
+      if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
       else if (checked.length > 0) toastWarning(m.library_selection_scope_unchanged());
       else toastWarning(m.library_no_hashed_in_selection());
       return;
@@ -2786,6 +2821,11 @@
     });
   }
 
+  /** Files per delete request; the backend takes up to 100. */
+  const DELETE_BATCH = 20;
+  /** Whether a delete under way can be stopped, or has been asked to. */
+  let deleteStop = $state<'offered' | 'asked' | null>(null);
+
   async function bulkDelete() {
     if (bulkBusy) return;
     const targets = getCheckedFiles();
@@ -2832,25 +2872,46 @@
       let deleted = 0;
       const deletedPaths = new Set<string>();
       const failures: string[] = [];
-      // One IPC per file, so this is the slowest bulk action by a wide margin
-      // and the one most in need of saying where it has got to.
+      // In parts, so Stop has somewhere to act and the count moves.
+      const nameOf = new Map(targets.map((f) => [f.path, f.name]));
       bulkProgress = { done: 0, total: targets.length };
-      for (const [index, f] of targets.entries()) {
+      deleteStop = 'offered';
+      // Files a part was asked for, whatever came of it. A part whose answer
+      // got lost may have been deleted all the same, so nothing is said of it.
+      let tried = 0;
+      for (let start = 0; start < targets.length; start += DELETE_BATCH) {
+        // Read afresh: Stop is pressed while a part runs.
+        if ((deleteStop as string | null) === 'asked') break;
+        const part = targets.slice(start, start + DELETE_BATCH);
+        let answered = 0;
+        let kept = false;
         try {
-          await deleteSharedFile(f.path, f.hash || undefined);
-          deleted++;
-          deletedPaths.add(f.path);
+          for (const outcome of await deleteSharedFiles(part.map((f) => f.path))) {
+            answered++;
+            if (outcome.error === null) {
+              deleted++;
+              deletedPaths.add(outcome.path);
+            } else {
+              failures.push(`${nameOf.get(outcome.path) ?? outcome.path}: ${toErr(outcome.error)}`);
+              const code = codedErrorOf(outcome.error)?.code;
+              kept ||= code === 'sharing_delete_declined' || code === 'sharing_delete_declined_trash';
+            }
+          }
         } catch (e: unknown) {
-          failures.push(`${f.name}: ${toErr(e)}`);
-          // "Keep file" in the backend's delete-permanently question (a file
-          // the Recycle Bin will not take): the rest are very likely in the
-          // same place, so stop rather than ask again for every one of them.
-          const code = codedErrorOf(e)?.code;
-          if (code === 'sharing_delete_declined' || code === 'sharing_delete_declined_trash') break;
+          failures.push(toErr(e));
+          tried = start + part.length;
+          break;
         }
-        bulkProgress = { done: index + 1, total: targets.length };
+        tried = start + answered;
+        // "Keep file" in the backend's delete-permanently question (a file
+        // the Recycle Bin will not take): the rest are very likely in the
+        // same place, so stop rather than ask again for every one of them.
+        if (kept || answered < part.length) break;
+        bulkProgress = { done: start + answered, total: targets.length };
       }
+      deleteStop = null;
       bulkProgress = null;
+      const notTried = targets.length - tried;
       if (selectedPath && deletedPaths.has(selectedPath)) {
         selectedPath = neighbourOutside(selectedPath, deletedPaths);
       }
@@ -2871,8 +2932,16 @@
       if (failures.length > 0) {
         toastError(failures[0]);
       }
+      if (notTried > 0) {
+        toastInfo(plural(notTried, {
+          one: () => m.library_delete_not_tried_one({ count: formatNumber(notTried) }),
+          oneShowsCount: true,
+          other: () => m.library_delete_not_tried_other({ count: formatNumber(notTried) }),
+        }));
+      }
     } catch (e: unknown) { toastError(toErr(e)); }
     finally {
+      deleteStop = null;
       bulkProgress = null;
       bulkBusy = false;
     }
@@ -2894,7 +2963,7 @@
     const checked = getCheckedFiles();
     const targets = checked.filter((f) => !!f.hash && hasEmberTag(f.name) !== add);
     if (targets.length === 0) {
-      if (checked.some((f) => !f.hash)) toastWarning(m.library_selection_still_hashing());
+      if (checked.some((f) => !f.hash)) toastWarning(selectionUnhashedText());
       else toastInfo(add ? m.library_tag_none_to_add() : m.library_tag_none_to_remove());
       return;
     }
@@ -3033,6 +3102,44 @@
     while (bulkBusy) await new Promise((resolve) => setTimeout(resolve, 200));
   }
 
+  /** Files renamed since the load under way began. Its rows can be from before,
+   *  and brought the old name back, closing the drawer on an unsaved comment. */
+  let renamedDuringLoad = new Map<string, { to: string; hash: string }>();
+  function noteRenames(renamed: { from: string; to: string }[]) {
+    if (!busy) return;
+    const hashes = new Map(files.map((row) => [row.path, row.hash]));
+    // By where each is now. One renamed again keeps all its names, on the same
+    // entry: the rows can be from after any of them.
+    const now = new Map([...renamedDuringLoad.values()].map((entry) => [entry.to, entry]));
+    for (const { from, to } of renamed) {
+      const entry = now.get(from) ?? { to, hash: hashes.get(from) ?? '' };
+      entry.to = to;
+      renamedDuringLoad.set(from, entry);
+      now.delete(from);
+      now.set(to, entry);
+    }
+  }
+  function withRenames(rows: FileInfo[]): FileInfo[] {
+    if (renamedDuringLoad.size === 0) return rows;
+    // By content as well: another file may have taken the old name since.
+    const newPath = (row: FileInfo): string | null => {
+      const renamed = renamedDuringLoad.get(row.path);
+      return renamed && renamed.hash === row.hash && renamed.to !== row.path ? renamed.to : null;
+    };
+    // Rows already under their new names, which an old one would repeat.
+    const there = new Set(rows.filter((row) => newPath(row) === null).map((row) => row.path));
+    const out: FileInfo[] = [];
+    for (const row of rows) {
+      const path = newPath(row);
+      if (path === null) out.push(row);
+      else if (!there.has(path)) {
+        const name = path.replace(/^.*[/\\]/, '');
+        out.push({ ...row, path, name, extension: extensionFromPath(name) });
+      }
+    }
+    return out;
+  }
+
   /** Keep the open file and the checked rows on files that were renamed.
    *
    *  The rows are renamed here too rather than left to the reload: until it
@@ -3040,6 +3147,7 @@
    *  the comment being written was reset. */
   function followRenamedPaths(renamed: { from: string; to: string }[]) {
     if (renamed.length === 0) return;
+    noteRenames(renamed);
     const to = new Map(renamed.map((r) => [r.from, r.to]));
     const rename = (rows: LibraryRow[]): LibraryRow[] =>
       rows.map((row) => {
@@ -3053,7 +3161,7 @@
           path,
           name,
           extension,
-          matchName: name.toLowerCase(),
+          matchName: foldForSearch(name),
           matchType: fileTypeKey(extension),
           matchPath: normalizePathForMatch(path),
         };
@@ -3078,7 +3186,7 @@
     const checked = getCheckedFiles();
     const targets = checked.filter(f => !!f.hash);
     if (targets.length === 0) {
-      toastWarning(checked.some(f => !f.hash) ? m.library_selection_still_hashing() : m.library_no_hashed_in_selection());
+      toastWarning(checked.some(f => !f.hash) ? selectionUnhashedText() : m.library_no_hashed_in_selection());
       return;
     }
     try {
@@ -3300,6 +3408,21 @@
       .slice(0, TOP_PANEL_SIZE);
   });
   let topMaxValue = $derived(topFiles.length === 0 ? 0 : topValueFor(topFiles[0]));
+  // Another search, filter or order is another list: shown from its start, not
+  // from wherever the last one was scrolled to. Before `revealSelected` goes to
+  // its row, which waits for a tick.
+  let listShown = '';
+  $effect(() => {
+    const now = [
+      debouncedQuery, filterFolder, typeFilter, sizeFilter, activeCategoryFilter, shareScopeFilter,
+      showDuplicatesOnly, showMissingOnly, showNeverRequestedOnly, sortField, sortAsc,
+    ].join('\0');
+    if (now === listShown) return;
+    const first = listShown === '';
+    listShown = now;
+    if (!first) untrack(() => libraryTableRef?.scrollToTop());
+  });
+
   async function revealSelected(path: string) {
     const visibleIdx = sortedFiles.findIndex((f) => f.path === path);
     if (visibleIdx >= 0) {
@@ -3480,6 +3603,15 @@
    *  many characters (UTF-16 units, as `length` counts), so a longer one is
    *  kept in full here and on other Ember peers but shown short on eMule. */
   const EMULE_COMMENT_LIMIT = 128;
+  /** What the backend stores, in UTF-8 bytes: a Russian letter takes two and a
+   *  Chinese one three, so `maxlength` alone lets in more than can be saved.
+   *  Said rather than cut: cutting took the end off what was already written. */
+  const COMMENT_MAX_BYTES = 4096;
+  let commentOver = $derived(
+    ourComment.length * 3 <= COMMENT_MAX_BYTES
+      ? 0
+      : Math.max(0, new TextEncoder().encode(ourComment).length - COMMENT_MAX_BYTES),
+  );
 
   async function handleSaveComment() {
     const hash = selectedHash;
@@ -3490,7 +3622,7 @@
     if (commentLoading || commentLoadFailed) return;
     // The button's own gating, for Ctrl+Enter: no second save while one is in
     // flight, and no "Saved" for a write of what is already saved.
-    if (commentSaveState === 'saving' || !commentDirty) return;
+    if (commentSaveState === 'saving' || !commentDirty || commentOver > 0) return;
     commentSaveState = 'saving';
     commentSaveMessage = m.library_saving();
     // What is being saved, not what the editor holds when the save returns:
@@ -3912,7 +4044,7 @@
       const checked = getCheckedFiles();
       const targets = checked.filter(f => !!f.hash);
       if (targets.length === 0) {
-        toastWarning(checked.some(f => !f.hash) ? m.library_selection_still_hashing() : m.library_no_hashed_in_selection());
+        toastWarning(checked.some(f => !f.hash) ? selectionUnhashedText() : m.library_no_hashed_in_selection());
         return;
       }
       try {
@@ -3935,7 +4067,7 @@
     // Held on to: the selection can change or clear while the copy runs.
     const f = selectedFile;
     if (f && !f.hash) {
-      toastWarning(m.library_selection_still_hashing());
+      toastWarning(selectionUnhashedText());
       return;
     }
     if (!f?.hash) return;
@@ -6430,8 +6562,11 @@
 
   <!-- Main: file list -->
   <div class="file-list-area" class:drawer-open={!!selectedFile}>
+    <!-- Always in the page, and with a tenth at a time: read out as shown, the
+         line below was every file's name for as long as a scan ran. -->
+    <span class="sr-only" role="status">{scanAnnouncement}</span>
     {#if stoppingHashing || scanning || hashProgress}
-      <div class="scan-banner" role="status">
+      <div class="scan-banner">
         <span class="spinner xs" aria-hidden="true"></span>
         <span class="scan-text">
           {#if stoppingHashing}
@@ -6606,11 +6741,12 @@
         onToggleCheckAll={toggleCheckAll}
         missingPaths={missingPathSet}
         notSharedTitle={notSharedReason}
-        hashingIdle={initialLoadDone && !scanning && !hashProgress && !stoppedByUser && !stoppingHashing && !hashingUnconfirmed}
+        hashingIdle={hashingIdle()}
       />
     {/if}
 
-    {#if checkedCount > 0}
+    <!-- Also after Clear, while files are being deleted: Stop is here. -->
+    {#if checkedCount > 0 || deleteStop}
       <div class="bulk-action-bar" bind:offsetHeight={bulkBarHeight} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
         <span class="bulk-count">{plural(checkedCount, { one: () => m.library_bulk_count_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.library_bulk_count_other({ count: formatNumber(checkedCount) }) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
         {#if checkedHiddenCount > 0}
@@ -6665,6 +6801,9 @@
             })}
           </span>
         {/if}
+        {#if deleteStop}
+          <button class="tb-btn" disabled={deleteStop === 'asked'} onclick={() => (deleteStop = 'asked')}>{m.common_stop()}</button>
+        {/if}
         <button class="tb-btn tb-danger" disabled={bulkBusy} onclick={bulkDelete} title={m.library_bulk_delete_title()}>{m.common_delete()}</button>
         <button class="tb-btn" onclick={clearChecked} title={m.library_bulk_clear_title()}>{m.common_clear()}</button>
       </div>
@@ -6687,7 +6826,7 @@
   {#if selectedFile}
     <div
       class="detail-drawer"
-      style:--drawer-clear="{(checkedCount > 0 ? bulkBarHeight : 0) + statusBarHeight}px"
+      style:--drawer-clear="{(checkedCount > 0 || deleteStop ? bulkBarHeight : 0) + statusBarHeight}px"
       transition:fly={{ x: 24, duration: prefersReducedMotion.current ? 0 : 200 }}
     >
       <div class="drawer-header">
@@ -6816,7 +6955,7 @@
           </div>
         {:else if !selectedFile.hash}
           <div class="drawer-alert drawer-alert-warn" role="status">
-            <span>{m.library_drawer_hashing()}</span>
+            <span>{stoppedByUser ? m.library_unhashed_stopped() : hashingIdle() ? m.library_hash_unread_title() : m.library_drawer_hashing()}</span>
           </div>
         {/if}
 
@@ -7086,7 +7225,7 @@
                     class="comment-input"
                     placeholder={m.library_add_comment_placeholder()}
                     bind:value={ourComment}
-                    maxlength="4096"
+                    maxlength={COMMENT_MAX_BYTES}
                     rows="2"
                     aria-describedby={ourComment.length > EMULE_COMMENT_LIMIT ? 'comment-limit-note' : undefined}
                     onkeydown={(e) => {
@@ -7106,7 +7245,7 @@
                   <button
                     class="comment-save"
                     onclick={handleSaveComment}
-                    disabled={commentSaveState === 'saving' || commentLoading || !commentDirty}
+                    disabled={commentSaveState === 'saving' || commentLoading || !commentDirty || commentOver > 0}
                   >
                     {commentSaveState === 'saving' ? m.library_saving() : m.common_save()}
                   </button>
@@ -7115,6 +7254,9 @@
                   <div class="comment-limit-note" id="comment-limit-note">
                     {m.library_comment_emule_limit({ count: formatNumber(ourComment.length), limit: formatNumber(EMULE_COMMENT_LIMIT) })}
                   </div>
+                {/if}
+                {#if commentOver > 0}
+                  <div class="comment-limit-note comment-too-long" role="alert">{m.library_comment_too_long()}</div>
                 {/if}
                 <div class="comment-limit-note">{m.library_comment_kad_note()}</div>
                 <!-- Always in the page, so screen readers hear what is put in it. -->
@@ -7165,15 +7307,16 @@
   {@const feedTargetCount = feedTargets(ctxMenu.file).length}
   {@const multi = ctxActsOnChecked(ctxMenu.file)}
   {@const bulkLocked = multi && bulkBusy}
+  {@const onlyThis = multi ? m.library_ctx_this_file_suffix() : ''}
   <!-- `bulkLocked`: the bulk actions drop a request made while another runs. -->
   <div class="ctx-menu" role="menu" bind:this={ctxMenuEl} use:ctxMenuPosition={{ x: ctxMenu.x, y: ctxMenu.y }}>
     <div class="ctx-header" role="presentation">
       <bdi dir="auto">{ctxMenu.file.name}</bdi>
     </div>
-    <button class="ctx-item" role="menuitem" onclick={() => ctxAction('properties')}>{m.library_properties()}</button>
-    <button class="ctx-item" role="menuitem" onclick={() => ctxAction('open_file')}>{isServer ? m.server_save_to_computer() : m.library_open_file()}</button>
+    <button class="ctx-item" role="menuitem" onclick={() => ctxAction('properties')}>{m.library_properties()}{onlyThis}</button>
+    <button class="ctx-item" role="menuitem" onclick={() => ctxAction('open_file')}>{isServer ? m.server_save_to_computer() : m.library_open_file()}{onlyThis}</button>
     {#if !isServer}
-      <button class="ctx-item" role="menuitem" onclick={() => ctxAction('open_folder')}>{m.library_open_folder()}</button>
+      <button class="ctx-item" role="menuitem" onclick={() => ctxAction('open_folder')}>{m.library_open_folder()}{onlyThis}</button>
     {/if}
     <button
       class="ctx-item"
@@ -7181,14 +7324,14 @@
       disabled={!fileHashed}
       title={fileHashed ? undefined : m.library_rename_not_hashed()}
       onclick={() => ctxAction('rename')}
-    >{m.library_rename()}</button>
+    >{m.library_rename()}{onlyThis}</button>
     <button
       class="ctx-item"
       role="menuitem"
       disabled={!fileHashed}
       title={fileHashed ? m.library_web_sources_menu_title() : m.library_web_sources_not_hashed()}
       onclick={() => ctxAction('web_sources')}
-    >{m.library_web_sources_menu()}</button>
+    >{m.library_web_sources_menu()}{onlyThis}</button>
     {#if tagAddTargets.length > 0}
       <button class="ctx-item" role="menuitem" disabled={bulkBusy} title={m.library_bulk_tag_title()} onclick={() => ctxAction('tag_add')}>
         {tagAddTargets.length > 1
@@ -7370,7 +7513,7 @@
         disabled={!relatedSearchReady}
         onclick={() => ctxAction('find_related')}
         title={relatedSearchReady ? m.search_ctx_find_related_title() : m.search_ctx_find_related_unavailable()}
-      >{m.search_ctx_find_related()}</button>
+      >{m.search_ctx_find_related()}{onlyThis}</button>
       <!-- eMule's right-click → Web services. Shown even when nothing is
            configured, so the feature is discoverable from the file it applies
            to rather than only from Settings. -->
@@ -7392,7 +7535,7 @@
           }
         }}
       >
-        {m.webservices_ctx_menu()}
+        {m.webservices_ctx_menu()}{onlyThis}
         {#if ctxWebSub}
           {@const hash = ctxMenu.file.hash ?? ''}
           <div class="ctx-submenu" role="menu" use:ctxSubmenuPlacement>
@@ -7439,7 +7582,7 @@
           onclick={(e) => clickHoverSub(e, 'send')}
           onkeydown={(e) => onSubmenuKey(e, 'send')}
         >
-          {m.library_send_to_friend()}
+          {m.library_send_to_friend()}{onlyThis}
           {#if ctxSendSub}
             <div class="ctx-submenu ctx-scroll" role="menu" use:ctxSubmenuPlacement>
               {#if sendableFriends.length === 0}
@@ -7457,11 +7600,14 @@
         <button
           class="ctx-item"
           role="menuitem"
+          disabled={ctxMenu.file.friends_only}
           onclick={() => ctxAction('republish')}
-          title={$networkStats.status === 'connected'
-            ? m.library_republish_title_online()
-            : m.library_republish_title_offline()}
-        >{m.library_republish_kad()}{$networkStats.status !== 'connected' ? m.library_republish_offline_suffix() : ''}</button>
+          title={ctxMenu.file.friends_only
+            ? m.error_sharing_republish_not_public()
+            : $networkStats.status === 'connected'
+              ? m.library_republish_title_online()
+              : m.library_republish_title_offline()}
+        >{m.library_republish_kad()}{$networkStats.status !== 'connected' ? m.library_republish_offline_suffix() : ''}{onlyThis}</button>
         <button
           class="ctx-item"
           role="menuitemcheckbox"
@@ -7495,7 +7641,7 @@
         {/if}
       {/if}
     {:else}
-      <button class="ctx-item ctx-disabled" role="menuitem" disabled>{m.library_hashing_in_progress()}</button>
+      <button class="ctx-item ctx-disabled" role="menuitem" disabled>{stoppedByUser ? m.library_hashing_stopped() : hashingIdle() ? m.library_hash_unread() : m.library_hashing_in_progress()}</button>
     {/if}
     <div class="ctx-sep" role="separator"></div>
     <button class="ctx-item ctx-danger" role="menuitem" disabled={bulkLocked} onclick={() => ctxAction('delete')}>
@@ -9288,6 +9434,7 @@
     font-size: var(--font-size-xs);
     color: var(--text-secondary);
   }
+  .comment-too-long { color: var(--danger); }
   .comment-peers {
     margin-top: 4px;
     display: flex;

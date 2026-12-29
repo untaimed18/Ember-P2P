@@ -63,7 +63,27 @@ describe('sortWithMemo', () => {
     expect(sortWithMemo(rows, bySpeed, memo, 'speed:asc', idOf, null).map(idOf)).toEqual(['b', 'a']);
     sortWithMemo(rows, bySpeed, memo, 'speed:asc', idOf, null);
     expect(bySpeed.mock.calls.length).toBeGreaterThan(1);
-    expect(memo.order).toEqual([]);
+  });
+
+  it('sorts live keys from the last order, which takes about one pass', () => {
+    const memo = createSortMemo();
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), name: '', speed: (i * 7919) % 1000 }));
+    const bySpeed = vi.fn((a: Row, b: Row) => a.speed - b.speed);
+    sortWithMemo(rows, bySpeed, memo, 'speed', idOf, null);
+    bySpeed.mockClear();
+    const next = rows.slice(1).map((row) => (row.id === '5' ? { ...row, speed: 5000 } : row));
+    next.push({ id: 'new', name: '', speed: -1 });
+    const sorted = sortWithMemo(next, bySpeed, memo, 'speed', idOf, null);
+    expect(sorted.map((row) => row.speed)).toEqual(next.map((row) => row.speed).sort((a, b) => a - b));
+    expect(bySpeed.mock.calls.length).toBeLessThan(3000);
+  });
+
+  it('sorts live keys of a very large list', () => {
+    const memo = createSortMemo();
+    const rows = Array.from({ length: 200_000 }, (_, i) => ({ id: String(i), name: '', speed: -i }));
+    const bySpeed = (a: Row, b: Row) => a.speed - b.speed;
+    sortWithMemo([], bySpeed, memo, 'speed', idOf, null);
+    expect(sortWithMemo(rows, bySpeed, memo, 'speed', idOf, null)[0].id).toBe('199999');
   });
 
   it('does not reuse an order when ids repeat', () => {

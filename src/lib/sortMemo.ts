@@ -21,11 +21,30 @@ export function createSortMemo(): SortMemo {
   return { token: '', order: [], keys: new Map() };
 }
 
+/** `rows` with those named in `order` first, in that order. */
+function inOrder<T>(rows: readonly T[], order: readonly string[], idOf: (row: T) => string): T[] {
+  const byId = new Map(rows.map((row) => [idOf(row), row]));
+  // Ids that repeat cannot be told apart.
+  if (byId.size !== rows.length) return [...rows];
+  const out: T[] = [];
+  for (const id of order) {
+    const row = byId.get(id);
+    if (row === undefined) continue;
+    out.push(row);
+    byId.delete(id);
+  }
+  // Not spread: a call takes only so many arguments, and a library has more.
+  for (const row of byId.values()) out.push(row);
+  return out;
+}
+
 /**
  * `rows` sorted by `compare`, reusing `memo`'s order when `token` and every
  * row's `orderKey` are unchanged. `orderKey` must cover everything `compare`
  * reads, tie-breaks included; pass `null` for a sort on figures that move with
- * every update, which always sorts and clears the memo.
+ * every update, which always sorts. It starts from the last order then: few rows
+ * change places between two updates, and a list nearly in order is sorted in
+ * about one pass.
  *
  * Mutates `memo`. Never mutates `rows`.
  */
@@ -38,10 +57,11 @@ export function sortWithMemo<T>(
   orderKey: ((row: T) => string | number) | null,
 ): T[] {
   if (orderKey === null) {
-    memo.token = '';
-    memo.order = [];
+    const live = (memo.token === token ? inOrder(rows, memo.order, idOf) : [...rows]).sort(compare);
+    memo.token = token;
+    memo.order = live.map(idOf);
     memo.keys = new Map();
-    return [...rows].sort(compare);
+    return live;
   }
   if (memo.token === token && memo.keys.size === rows.length) {
     const byId = new Map<string, T>();

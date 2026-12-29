@@ -1735,6 +1735,22 @@ impl TransferManager {
         Some(active_now)
     }
 
+    /// Keep a download to friends, with what is served of it, wherever in the
+    /// list it is.
+    pub fn mark_friends_only(&mut self, id: &str) {
+        if let Some(row) = self.active.get_mut(id) {
+            row.friends_only = true;
+        } else if let Some(row) = self.queue.iter_mut().find(|row| row.id == id) {
+            row.friends_only = true;
+        } else if let Some(at) = self.completed.iter().position(|row| row.id == id) {
+            self.completed[at].friends_only = true;
+            self.completed_changed();
+        }
+        if let Some(control) = self.get_control(id) {
+            control.mark_friends_only();
+        }
+    }
+
     pub fn update_status(&mut self, id: &str, status: TransferStatus) {
         if let Some(transfer) = self.active.get_mut(id) {
             transfer.status = status;

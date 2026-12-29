@@ -346,6 +346,7 @@ pub async fn download_collection_files(
     let mut oversize_count = 0usize;
     let mut failed_count = 0usize;
     let mut in_library_count = 0usize;
+    let mut disk_answers = true;
     for file in files {
         // Deliberately no `file.size == 0` rejection: a zero-byte ed2k file is
         // a legitimate entry and `start_download` takes it, so dropping it here
@@ -416,6 +417,28 @@ pub async fn download_collection_files(
                 continue;
             }
         };
+
+        // One that failed goes on from what it has, where it was going to. Asked
+        // no further once the disk kept us waiting for the answer: each time
+        // holds up every other download.
+        if disk_answers {
+            let asked = std::time::Instant::now();
+            let revived = super::transfers::revive_failed_for_entry(
+                &app,
+                &state,
+                &file.hash.to_ascii_lowercase(),
+                file.size,
+                expected_aich.as_deref(),
+                add_paused,
+            )
+            .await;
+            disk_answers =
+                revived.is_some() || asked.elapsed() < super::transfers::FAILED_PARTIAL_CHECK_BUDGET;
+            if revived == Some(true) {
+                queued_count += 1;
+                continue;
+            }
+        }
 
         // As a link's would be: a collection says nothing of who may have it.
         let friends_only = super::transfers::known_friends_only(&state, &file.hash).await;

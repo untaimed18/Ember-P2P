@@ -1559,6 +1559,15 @@ async fn handle_command_inner(
                     .is_some_and(|t| t.friends_only);
             if transfer_friends_only {
                 control.mark_friends_only();
+                // Marked before it got here, a failed one resumed say, it can
+                // still be published from when it was public.
+                if let Some(hash) = parse_ed2k_hash16(file_hash.trim()) {
+                    if state.publish_manager.has_record(&md4_bytes_to_kad_id(&hash))
+                        && !hash16_has_public_copy(&hash, &*local_index.read().await, known_files)
+                    {
+                        withdraw_from_open_network(state, known_files, &HashSet::from([hash]));
+                    }
+                }
             }
             // Seed expected BLAKE3 from search/UI so verify does not depend
             // solely on having processed an Ember keyword hit this session.
@@ -2536,6 +2545,13 @@ async fn handle_command_inner(
             let kad_hash = md4_bytes_to_kad_id(&raw_bytes);
             state.publish_manager.reset_source_publish(&kad_hash);
             state.publish_manager.reset_keyword_publish(&kad_hash);
+            // The saved time too, or the next library change brings it back.
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&raw_bytes);
+            if let Some(record) = known_files.find_by_hash_mut(&raw) {
+                record.last_publish_src = 0;
+                known_files.mark_dirty();
+            }
             info!(
                 "Scheduled immediate KAD republish for file hash {}",
                 &file_hash_hex[..file_hash_hex.len().min(16)]
@@ -5902,6 +5918,10 @@ async fn handle_command_inner(
             }
         }
 
+        NetworkCommand::RemoveNote { file_hash, tx } => {
+            let _ = tx.send(keep_library_note(state, db, local_index, &file_hash, 0, "").await);
+        }
+
         NetworkCommand::SetFileComment {
             file_hash,
             rating,
@@ -5934,7 +5954,7 @@ async fn handle_command_inner(
             // app shows and shares is what a restart will have.
             let result = match saved {
                 Ok(Ok(())) => {
-                    keep_library_note(state, db, local_index, &file_hash, rating, &comment).await;
+                    let _ = keep_library_note(state, db, local_index, &file_hash, rating, &comment).await;
                     state
                         .comment_manager
                         .write()

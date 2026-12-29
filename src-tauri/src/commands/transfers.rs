@@ -557,6 +557,9 @@ struct ReviveLink {
     extra_sources: Vec<(String, u16)>,
     friend_ember_hash: Option<[u8; 16]>,
     add_paused: bool,
+    /// Known by now to be a file a friend keeps to theirs, whatever was known
+    /// when the download began.
+    friends_only: bool,
 }
 
 /// Queue a Failed download again from the `.part` it kept, as a Resume does a
@@ -572,10 +575,24 @@ async fn revive_failed_download(
     link: Option<ReviveLink>,
 ) -> Result<Option<Transfer>, String> {
     let paused = link.as_ref().is_some_and(|link| link.add_paused);
+    let friends_only = link.as_ref().is_some_and(|link| link.friends_only);
+    if friends_only {
+        // Saved first, so a quit in between cannot bring it back public.
+        let (db, id) = (state.db.clone(), transfer_id.to_string());
+        tokio::task::spawn_blocking(move || db.mark_transfer_friends_only(&id))
+            .await
+            .map_err(|e| coded_ctx("transfers_start_download_failed", "Failed to save download before starting it", e))?
+            .map_err(|e| coded_ctx("transfers_start_download_failed", "Failed to save download before starting it", e))?;
+    }
     let revived = {
         let mut manager = state.transfer_manager.write().await;
         if !manager.is_failed_resumable(transfer_id) {
             return Ok(None);
+        }
+        if friends_only {
+            // Also when it cannot start just now: a later Resume says nothing
+            // of it.
+            manager.mark_friends_only(transfer_id);
         }
         let Some(remaining) = manager
             .get_transfer(transfer_id)
@@ -585,6 +602,9 @@ async fn revive_failed_download(
         };
         ensure_pending_download_budget(&manager, &[remaining])?;
         manager.revive_failed(transfer_id, paused).and_then(|active_now| {
+            if friends_only {
+                manager.mark_friends_only(transfer_id);
+            }
             Some((
                 manager.get_transfer(transfer_id)?.clone(),
                 active_now,
@@ -634,6 +654,59 @@ async fn revive_failed_download(
         fail_unstarted_download(Some(app), state, &row.id).await;
     }
     Ok(Some(row))
+}
+
+/// Resume the failed download of `file_hash` whose progress is kept, as adding
+/// its link again does, for a collection's entry. Not one pinned to another
+/// AICH root than the entry names, or of another size. Whether there was one and
+/// it goes on; `None` when the disk did not say in time whether its progress is
+/// there. The caller holds the download admission.
+pub(super) async fn revive_failed_for_entry(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    file_hash: &str,
+    file_size: u64,
+    expected_aich: Option<&str>,
+    add_paused: bool,
+) -> Option<bool> {
+    let failed_id = {
+        let manager = state.transfer_manager.read().await;
+        if manager.has_pending_for_hash(file_hash) {
+            return Some(false);
+        }
+        manager.resumable_failed_id_for_hash(file_hash).filter(|id| {
+            // A feed's download is private and stays the feed's.
+            !crate::sharing::feed_downloads::is_feed_download(id)
+                && manager.is_failed_resumable(id)
+                && manager.get_transfer(id).is_some_and(|row| {
+                    row.total_size == file_size
+                        && expected_aich.is_none_or(|pin| row.expected_aich.as_deref() == Some(pin))
+                })
+        })
+    };
+    let Some(failed_id) = failed_id else {
+        return Some(false);
+    };
+    let roots = state.config.read().await.settings.download_roots();
+    if !check_failed_partial(roots, failed_id.clone()).await? {
+        return Some(false);
+    }
+    let link = ReviveLink {
+        peer_ip: String::new(),
+        peer_port: 0,
+        extra_sources: Vec::new(),
+        friend_ember_hash: None,
+        add_paused,
+        // As for a new download of it.
+        friends_only: known_friends_only(state, file_hash).await,
+    };
+    Some(match revive_failed_download(app, state, &failed_id, Some(link)).await {
+        Ok(revived) => revived.is_some(),
+        Err(error) => {
+            tracing::warn!("Could not resume failed download {}: {error}", transfer_id_short(&failed_id));
+            false
+        }
+    })
 }
 
 /// [`revive_failed_download`] for a Resume of `transfer_id`, once its `.part`
@@ -2056,6 +2129,7 @@ pub(crate) async fn start_download_to(
                     extra_sources: parsed_extras.clone(),
                     friend_ember_hash,
                     add_paused,
+                    friends_only: from_restricting_friend,
                 };
                 let was_feed_download = crate::sharing::feed_downloads::is_feed_download(&failed_id);
                 if let Some(folder) = &feed_folder {

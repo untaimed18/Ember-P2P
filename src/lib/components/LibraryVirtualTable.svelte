@@ -180,6 +180,11 @@
     }
   });
 
+  export function scrollToTop() {
+    if (scrollContainer) scrollContainer.scrollTop = 0;
+    scrollTop = 0;
+  }
+
   /** Give the grid the keyboard, without scrolling it. */
   export function focusGrid() {
     scrollContainer?.focus({ preventScroll: true });

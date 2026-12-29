@@ -224,6 +224,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "create_feed",
     "delete_feed",
     "delete_shared_file",
+    "delete_shared_files",
     "discard_emule_import",
     "discard_pending_restore",
     "download_and_load_ipfilter",

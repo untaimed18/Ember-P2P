@@ -248,7 +248,7 @@ impl Collection {
                 MAX_COLLECTION_BYTES / (1024 * 1024)
             ));
         }
-        let content = std::fs::read_to_string(path)?;
+        let (content, is_text) = decode_text(&std::fs::read(path)?);
         let mut files = Vec::new();
         let name = path
             .file_stem()
@@ -274,6 +274,10 @@ impl Collection {
                 cf.folder = folder.clone();
                 files.push(cf);
             }
+        }
+        // Any bytes at all are something in a code page.
+        if !is_text && files.is_empty() {
+            return Err(anyhow::anyhow!("Not a collection or a list of links"));
         }
 
         Ok(Collection {
@@ -395,6 +399,56 @@ impl Collection {
 
 /// Collection files come from other users; strip controls and bidi overrides
 /// before any name/author reaches the UI.
+/// The text of a link list, however it was saved: UTF-8, UTF-16 with its mark as
+/// Notepad writes it, or the code page of an older Windows. One accented letter
+/// in the last kept the whole list from opening. With whether it is text for
+/// certain, which the code page alone never says.
+fn decode_text(bytes: &[u8]) -> (String, bool) {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|pair| unit([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return (utf16(rest, u16::from_le_bytes), true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return (utf16(rest, u16::from_be_bytes), true);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), true),
+        Err(_) => (decode_code_page(bytes), false),
+    }
+}
+
+#[cfg(windows)]
+fn decode_code_page(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+    let latin1 = || bytes.iter().map(|&byte| char::from(byte)).collect();
+    let Ok(length) = i32::try_from(bytes.len()) else {
+        return latin1();
+    };
+    // SAFETY: `bytes` is valid for `length` bytes, and a null buffer of size 0
+    // asks for the length needed.
+    let needed =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0) };
+    let mut units = vec![0u16; usize::try_from(needed).unwrap_or(0)];
+    // SAFETY: as above, with `units` valid for the `needed` units it holds.
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), length, units.as_mut_ptr(), needed) };
+    if needed <= 0 || written != needed {
+        return latin1();
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// No code page to ask: every byte as the letter Western Windows had there, or
+/// near enough.
+#[cfg(not(windows))]
+fn decode_code_page(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
 fn sanitize_collection_text(value: &str) -> String {
     crate::security::sanitize_remote_text(value, 4096)
 }
@@ -771,6 +825,23 @@ mod tests {
 
     /// A text collection carries folders as directive lines a link reader
     /// skips, one per change, and an older text collection has none.
+    #[test]
+    fn a_link_list_is_read_however_it_was_saved() {
+        let text = "caf\u{e9}\r\nb";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let le: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        let be: Vec<u8> = units.iter().flat_map(|unit| unit.to_be_bytes()).collect();
+        let known = (text.to_string(), true);
+        assert_eq!(decode_text(text.as_bytes()), known);
+        assert_eq!(decode_text(&[&[0xEF, 0xBB, 0xBF], text.as_bytes()].concat()), known);
+        assert_eq!(decode_text(&[&[0xFF, 0xFE][..], &le].concat()), known);
+        assert_eq!(decode_text(&[&[0xFE, 0xFF][..], &be].concat()), known);
+        // Which letter depends on this computer; the lines around it do not.
+        let (old, certain) = decode_text(b"ed2k://|file|caf\xe9.bin|1|\r\nplain");
+        assert!(!certain);
+        assert!(old.starts_with("ed2k://|file|caf") && old.ends_with("plain"), "{old}");
+    }
+
     /// eMule writes a size in the smallest number type that holds it. Read as
     /// nothing, a small file came out as 0 bytes and its download never ended.
     #[test]

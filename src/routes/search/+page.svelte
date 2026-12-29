@@ -1,6 +1,6 @@
 <script lang="ts">
   import SearchBar from '$lib/components/SearchBar.svelte';
-  import { searchFiles, searchWatchdogSecs, cancelSearch, searchMore, findNotes, publishNote, markSpam, markNotSpam, undoMarkSpam, type PriorSpamVerdict, explainSpamResult, getDownloadHistory, getSearchFirstSeen, removeDownloadHistoryEntry, formatEd2kLink, formatEd2kLinks, SEARCH_METHODS, type SearchMethod, type RelatedPlan } from '$lib/api/search';
+  import { searchFiles, searchWatchdogSecs, cancelSearch, searchMore, findNotes, publishNote, hasPublishedNote, removePublishedNote, markSpam, markNotSpam, undoMarkSpam, type PriorSpamVerdict, explainSpamResult, getDownloadHistory, getSearchFirstSeen, removeDownloadHistoryEntry, formatEd2kLink, formatEd2kLinks, SEARCH_METHODS, type SearchMethod, type RelatedPlan } from '$lib/api/search';
   import {
     pendingRelatedSearch,
     relationKindLabel,
@@ -3646,6 +3646,8 @@
     }
     const requestId = ++notesRequestId;
     const fileHash = result.file.hash;
+    ownNotePublished = false;
+    if (fileHash) refreshOwnNote(fileHash);
     const key = resultKey(result);
     const query = currentSearchQuery();
     // A library file still being hashed has nothing to look notes or a spam
@@ -3814,11 +3816,42 @@
   /** The file the publish `publishingNote` describes is for. */
   let publishingHash: string | null = null;
 
+  /** A note of ours on the file shown is out on KAD. */
+  let ownNotePublished = $state(false);
+  let removingNote = $state(false);
+  /** Asked again after each change as well: the dialog may have been closed and
+   *  opened for the same file since. */
+  function refreshOwnNote(hash: string) {
+    hasPublishedNote(hash)
+      .then((has) => { if (selectedResult?.file.hash === hash) ownNotePublished = has; })
+      .catch(() => {});
+  }
+  async function handleRemoveNote() {
+    const hash = selectedResult?.file.hash;
+    if (!hash || removingNote) return;
+    removingNote = true;
+    const requestId = notesRequestId;
+    try {
+      await removePublishedNote(hash);
+      if (requestId === notesRequestId) {
+        showPublishMessage(m.search_note_removed(), true, 6000);
+      } else {
+        addToast('success', m.search_note_removed());
+      }
+    } catch (e: unknown) {
+      addToast('error', translateError(e, m.search_publish_failed()));
+    } finally {
+      removingNote = false;
+      refreshOwnNote(hash);
+    }
+  }
+
   async function handlePublishNote() {
     if (!selectedResult?.file.hash || publishingNote) return;
     publishingNote = true;
     const publishId = ++publishSeq;
     publishingHash = selectedResult.file.hash;
+    const publishedHash = publishingHash;
     publishMessage = '';
     // The backend can take seconds to answer, and the dialog may be showing
     // another file by then: that file's form and status line are not this
@@ -3847,6 +3880,8 @@
         return;
       }
       showPublishMessage(text, true, 3000);
+      // Queued: not in the database by the time it is asked below.
+      if (raw === 'search_note_publish_queued') safeTimeout(() => refreshOwnNote(publishedHash), 8000);
       noteComment = '';
       noteRating = 0;
     } catch (e: unknown) {
@@ -3857,6 +3892,7 @@
       }
       showPublishMessage(text, false, 5000);
     } finally {
+      if (publishedHash) refreshOwnNote(publishedHash);
       if (publishId === publishSeq) {
         publishingNote = false;
         publishingHash = null;
@@ -6759,6 +6795,9 @@
                 <span class="dlg-count" aria-hidden="true">{[...noteComment].length}/128</span>
               </span>
               <button onclick={handlePublishNote} disabled={publishingNote || !selectedResult.file.hash}>{publishingNote ? m.search_publishing() : m.search_publish_note()}</button>
+              {#if ownNotePublished}
+                <button type="button" class="ghost" onclick={handleRemoveNote} disabled={removingNote || publishingNote}>{m.search_remove_note()}</button>
+              {/if}
               {#if publishMessage}
                 <span class={publishSuccess ? 'success-msg' : 'error-msg'}>{publishMessage}</span>
               {/if}

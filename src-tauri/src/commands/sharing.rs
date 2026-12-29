@@ -1979,6 +1979,15 @@ pub async fn rename_library_file(
     if old_name == sanitized {
         return Ok(RenameReport { path: indexed_path, warning: None });
     }
+    // The next scan leaves such a name out, and the file would be gone from
+    // the Library with nothing having said why.
+    if crate::sharing::indexer::is_excluded_share_file_name(std::path::Path::new(&sanitized)) {
+        return Err(coded_ctx(
+            "sharing_rename_not_shareable",
+            "Files of this kind are not kept in the Library",
+            sanitized,
+        ));
+    }
     let allowed_dirs = {
         let config = state.config.read().await;
         shared_access_dirs(&config)
@@ -3592,6 +3601,14 @@ pub(crate) async fn recycle_library_file(
                     format!("the file changed before it could be moved to the {TRASH_NAME}"),
                 ));
             }
+            // Asked before the shell is: it would put its own question first,
+            // and then again at every try.
+            if !can_be_deleted(&verified) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "it is open in another program, or access to it is denied",
+                ));
+            }
             move_to_trash(&verified).map_err(std::io::Error::other)
         })
         .await
@@ -3602,10 +3619,22 @@ pub(crate) async fn recycle_library_file(
                 return Err(coded_ctx("sharing_invalid_path", "Invalid or changed path", e));
             }
             // Windows' own "too big for the Recycle Bin, delete permanently?"
-            // answered no. Asking it again five times is not a retry.
-            Err(e) if e.to_string().contains("aborted") => {
-                recycle_error = Some(e);
-                break;
+            // answered no. That is the answer to our question below too, which
+            // put the same thing to the user again, one hurried click away.
+            // The shell says the same of a file it could not touch, which is
+            // why that is looked at first.
+            Err(e) if trash_was_aborted(&e) => {
+                tracing::info!("Kept {}: {e}", path.display());
+                return Err(delete_declined());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if attempt == ATTEMPTS {
+                    return Err(coded_ctx(
+                        "sharing_delete_failed",
+                        format!("Failed to delete {}", path.display()),
+                        e,
+                    ));
+                }
             }
             Err(e) => recycle_error = Some(e),
         }
@@ -3629,19 +3658,41 @@ pub(crate) async fn recycle_library_file(
     )
     .await;
     if !confirmed {
-        // A code per platform, as the page names the bin by platform.
-        #[cfg(windows)]
-        return Err(coded(
-            "sharing_delete_declined",
-            "The file was kept: it could not go to the Recycle Bin",
-        ));
-        #[cfg(not(windows))]
-        return Err(coded(
-            "sharing_delete_declined_trash",
-            "The file was kept: it could not go to the Trash",
-        ));
+        return Err(delete_declined());
     }
     delete_file_with_retry(path, allowed_roots, expected, 6, 250).await
+}
+
+/// Whether Windows' shell gave up on moving a file to the bin.
+fn trash_was_aborted(error: &std::io::Error) -> bool {
+    cfg!(windows)
+        && matches!(
+            error.get_ref().and_then(|inner| inner.downcast_ref::<trash::Error>()),
+            Some(trash::Error::Unknown { description }) if description.contains("aborted")
+        )
+}
+
+/// Whether the file at `path` could be deleted this moment. Blocking.
+#[cfg(windows)]
+fn can_be_deleted(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    std::fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(path).is_ok()
+}
+
+#[cfg(not(windows))]
+fn can_be_deleted(_path: &std::path::Path) -> bool {
+    true
+}
+
+/// The user kept a file the bin will not take. A code per platform, as the page
+/// names the bin by platform.
+fn delete_declined() -> String {
+    if cfg!(windows) {
+        coded("sharing_delete_declined", "The file was kept: it could not go to the Recycle Bin")
+    } else {
+        coded("sharing_delete_declined_trash", "The file was kept: it could not go to the Trash")
+    }
 }
 
 /// Whether a [`recycle_library_file`] error is the user keeping the file at
@@ -11274,6 +11325,95 @@ pub(crate) async fn delete_indexed_library_file(
     state: &AppState,
     file_path: &str,
 ) -> Result<(std::path::PathBuf, bool), String> {
+    let canonical = trash_indexed_file(app, state, file_path).await?;
+    let mut gone = DeletedFiles::default();
+    gone.take(state, &canonical, file_path).await;
+    let removed = !gone.rows.is_empty();
+    settle_deleted_files(app, state, gone).await;
+    Ok((canonical, removed))
+}
+
+/// Files deleted since the Library's lists and the networks were last told.
+#[derive(Default)]
+struct DeletedFiles {
+    paths: Vec<String>,
+    rows: Vec<FileInfo>,
+}
+
+impl DeletedFiles {
+    /// Take up one, deleted just now. Its row goes at once, or a new file put
+    /// there would be taken for it, and so does its place on the list of a
+    /// partly shared folder: left there while a long selection is worked off,
+    /// a crash would have whatever is saved under the name next shared unasked.
+    async fn take(&mut self, state: &AppState, canonical: &std::path::Path, asked: &str) {
+        let canonical = canonical.to_string_lossy().into_owned();
+        {
+            let mut index = state.local_index.write().await;
+            let row =
+                index.remove_file_by_path(&canonical).or_else(|| index.remove_file_by_path(asked));
+            self.rows.extend(row);
+        }
+        let paths = [canonical, asked.to_string()];
+        unlist_deleted_files(state, &paths).await;
+        self.paths.extend(paths);
+    }
+}
+
+/// The most files one [`delete_shared_files`] call takes. The page sends a
+/// large selection in parts, and stops or reports between them.
+const MAX_DELETE_BATCH: usize = 100;
+
+/// What became of one file of a [`delete_shared_files`] call.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeleteOutcome {
+    pub path: String,
+    /// The coded error, for a file that is still there.
+    pub error: Option<String>,
+}
+
+/// [`delete_shared_file`] for several files: the Library and the networks are
+/// brought up to date once for all of them. Ends early when the user keeps a
+/// file the bin will not take, since the rest are likely in the same place; the
+/// files after it are not in the answer.
+#[ember_macros::command]
+pub async fn delete_shared_files(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    file_paths: Vec<String>,
+) -> Result<Vec<DeleteOutcome>, String> {
+    check_path_batch(&file_paths, MAX_DELETE_BATCH)?;
+    let mut outcomes = Vec::with_capacity(file_paths.len());
+    let mut gone = DeletedFiles::default();
+    for path in file_paths {
+        match trash_indexed_file(&app, &state, &path).await {
+            Ok(canonical) => {
+                gone.take(&state, &canonical, &path).await;
+                outcomes.push(DeleteOutcome { path, error: None });
+            }
+            Err(error) => {
+                let declined = delete_was_declined(&error);
+                outcomes.push(DeleteOutcome { path, error: Some(error) });
+                if declined {
+                    break;
+                }
+            }
+        }
+    }
+    if !gone.paths.is_empty() {
+        info!("Deleted {} shared files", gone.rows.len());
+        settle_deleted_files(&app, &state, gone).await;
+    }
+    Ok(outcomes)
+}
+
+/// The file half of [`delete_indexed_library_file`]: off the disk, with the
+/// Library still to be told by [`DeletedFiles::take`] and
+/// [`settle_deleted_files`]. Returns the canonical path.
+async fn trash_indexed_file(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    file_path: &str,
+) -> Result<std::path::PathBuf, String> {
     let file_path = file_path.to_string();
     // This command is the Library's destructive action. Do not let its broad
     // shared/download containment scope become a generic delete primitive for
@@ -11338,31 +11478,34 @@ pub(crate) async fn delete_indexed_library_file(
     .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))??;
 
     recycle_library_file(app, &canonical, &allowed_dirs, &expected_identity, permanently).await?;
+    Ok(canonical)
+}
 
-    let canonical_str = canonical.to_string_lossy().to_string();
-    let (removed, removed_hashes, unpublish) = {
-        let mut index = state.local_index.write().await;
-        let removed = index
-            .remove_file_by_path(&canonical_str)
-            .or_else(|| index.remove_file_by_path(&file_path));
-        let hashes = removed
-            .as_ref()
-            .and_then(|file| fresh_part_hash_key(&file.hash))
-            .into_iter()
+/// Bring the page's list and the networks up to date after files were deleted.
+async fn settle_deleted_files(app: &crate::host::AppHandle, state: &AppState, gone: DeletedFiles) {
+    let (last_copies, removed_hashes, unpublish) = {
+        let index = state.local_index.read().await;
+        let hashes = gone
+            .rows
+            .iter()
+            .filter_map(|file| fresh_part_hash_key(&file.hash))
             .collect::<HashSet<_>>();
         let hashes = unreferenced_fresh_part_hashes(index.all_files(), &hashes);
-        let gone: Vec<String> = removed.as_ref().map(|file| file.hash.clone()).into_iter().collect();
-        let unpublish = hashes_no_longer_offered(&index, &gone);
-        (removed, hashes, unpublish)
+        let contents: Vec<String> = gone.rows.iter().map(|file| file.hash.clone()).collect();
+        let unpublish = hashes_no_longer_offered(&index, &contents);
+        let last_copies: Vec<String> =
+            contents.into_iter().filter(|hash| index.get_by_hash(hash).is_none()).collect();
+        (last_copies, hashes, unpublish)
     };
     // The mirrors kept for its content go with the last copy in the Library.
-    if let Some(file) = removed.as_ref() {
-        let last_copy = state.local_index.read().await.get_by_hash(&file.hash).is_none();
-        if last_copy {
-            let db = state.db.clone();
-            let hash = file.hash.clone();
-            let _ = tokio::task::spawn_blocking(move || db.delete_library_web_mirrors(&hash)).await;
-        }
+    if !last_copies.is_empty() {
+        let db = state.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for hash in &last_copies {
+                let _ = db.delete_library_web_mirrors(hash);
+            }
+        })
+        .await;
     }
     discard_fresh_part_hashes(&state.fresh_part_hashes, &removed_hashes).await;
     refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
@@ -11372,14 +11515,12 @@ pub(crate) async fn delete_indexed_library_file(
     // named here or its Ember records live out their TTL and light the badge
     // again on the next launch.
     unpublish_ember_files(&state.network_tx, unpublish).await;
-    unlist_deleted_files(state, &[canonical_str.clone(), file_path.clone()]).await;
-    forget_gone_paths(state, vec![canonical_str.clone(), file_path.clone()]).await;
+    forget_gone_paths(state, gone.paths).await;
     reconcile_shared_files_best_effort(&state.network_tx).await;
     let _ = app.emit(
         "shared-files-changed",
         serde_json::json!({ "file_deleted": true }),
     );
-    Ok((canonical, removed.is_some()))
 }
 
 /// Check the filesystem for every file being offered and return the list of
@@ -11587,13 +11728,17 @@ pub async fn republish_file(
             "Invalid file hash (expected 32-char hex MD4)",
         ));
     }
-    let file_exists = {
+    let (file_exists, public) = {
         let index = state.local_index.read().await;
-        index
-            .all_files()
-            .iter()
-            .any(|f| !f.hash.is_empty() && f.hash.eq_ignore_ascii_case(&cleaned))
+        let mut copies = index.files_with_hash(&cleaned.to_ascii_lowercase()).peekable();
+        (copies.peek().is_some(), copies.any(FileInfo::is_public_listable))
     };
+    if file_exists && !public {
+        return Err(coded(
+            "sharing_republish_not_public",
+            "Only files shared with everyone are published to KAD",
+        ));
+    }
     if !file_exists {
         return Err(coded(
             "sharing_file_not_in_index",
@@ -12997,6 +13142,30 @@ mod tests {
 
     /// One folder past the page cap must not keep every other folder's deleted
     /// files in the index: each folder whose own page is complete reconciles.
+    #[test]
+    fn an_aborted_move_to_the_bin_is_told_by_its_kind() {
+        let unknown = |text: &str| std::io::Error::other(trash::Error::Unknown { description: text.into() });
+        assert_eq!(trash_was_aborted(&unknown("Some operations were aborted")), cfg!(windows));
+        assert!(!trash_was_aborted(&unknown("something else")));
+        let named = trash::Error::CouldNotAccess { target: "C:\\x\\aborted.mkv".into() };
+        assert!(!trash_was_aborted(&std::io::Error::other(named)), "only a file's name says so");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_by_another_program_cannot_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("ember-delete-{}", rand::random::<u64>()));
+        std::fs::write(&path, b"x").unwrap();
+        assert!(can_be_deleted(&path));
+        // Shared for reading only, as a player holds it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(!can_be_deleted(&path));
+        drop(held);
+        assert!(path.exists() && can_be_deleted(&path), "asking deletes nothing");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn a_row_added_during_a_walk_outlives_it() {
         let root = if cfg!(windows) { "C:\\dl" } else { "/dl" };

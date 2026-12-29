@@ -372,6 +372,11 @@ pub enum NetworkCommand {
     UpdateSettings {
         settings: Box<AppSettings>,
     },
+    /// Stop publishing our note on a file to KAD.
+    RemoveNote {
+        file_hash: String,
+        tx: oneshot::Sender<Result<(), String>>,
+    },
     SetFileComment {
         file_hash: String,
         rating: u8,

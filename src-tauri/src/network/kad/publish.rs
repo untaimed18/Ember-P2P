@@ -624,13 +624,18 @@ impl PublishManager {
         }
     }
 
-    /// MD4 file hashes that have completed at least one KAD source publish
-    /// (this session or restored from known.met `last_publish_src`). Used by
-    /// the Library KAD badge so it means "published", not merely "connected".
+    /// MD4 file hashes with a KAD source publish that other nodes still hold
+    /// (this session's or restored from known.met `last_publish_src`). Used by
+    /// the Library KAD badge so it means "can be found", and not that it once
+    /// could: a stamp from before two weeks away lit it too.
+    ///
+    /// Half an hour over the time they keep one: it is due again just as it
+    /// runs out, and in a large library its turn takes a while to come.
     pub fn source_published_md4_hashes(&self) -> std::collections::HashSet<[u8; 16]> {
+        let oldest = chrono::Utc::now().timestamp() - super::store::SOURCE_TTL_SECS - 1800;
         self.records
             .iter()
-            .filter(|(_, record)| record.last_source_publish > 0)
+            .filter(|(_, record)| record.last_source_publish > oldest)
             .map(|(id, _)| kad_id_to_md4_bytes(id))
             .collect()
     }
@@ -824,6 +829,7 @@ impl PublishManager {
     pub fn reset_source_publish(&mut self, file_hash: &KadId) {
         if let Some(record) = self.records.get_mut(file_hash) {
             record.last_source_publish = 0;
+            record.file.last_source_publish = 0;
         }
     }
 
@@ -1726,6 +1732,18 @@ mod tests {
         p.add_file(named(4, "holiday four"));
         p.remove_file(&KadId([4; 16]));
         assert!(p.keyword_records[&word].new_files.is_empty());
+    }
+
+    #[test]
+    fn a_listing_counts_as_published_only_while_it_lasts() {
+        let mut p = make_publisher(false);
+        let now = chrono::Utc::now().timestamp();
+        for (id, at) in [(1, now - 60), (2, now - 14 * 86_400), (3, 0)] {
+            p.add_file(PublishableFile { last_source_publish: at, ..named(id, "x") });
+        }
+        assert_eq!(p.source_published_md4_hashes(), [[1u8; 16]].into_iter().collect());
+        p.reset_source_publish(&KadId([1; 16]));
+        assert!(p.source_published_md4_hashes().is_empty(), "asked to publish again");
     }
 
     /// A drive that drops out and comes back does not publish every keyword of

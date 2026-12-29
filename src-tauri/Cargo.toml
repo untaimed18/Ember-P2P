@@ -280,6 +280,9 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 windows-sys = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    # `MultiByteToWideChar`, for a link list saved in an older Windows' code page
+    # (see `ed2k::collection::decode_text`).
+    "Win32_Globalization",
     # `GetBestInterface` and `GetIfEntry2`, to tell whether internet traffic
     # leaves through a VPN's adapter (see `src/vpn.rs`); the other two carry
     # the types `MIB_IF_ROW2` and `GetIfEntry2` are declared with.

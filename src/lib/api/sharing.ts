@@ -387,6 +387,14 @@ export async function getPartlySharedFolders(): Promise<string[]> {
   return invoke('get_partly_shared_folders');
 }
 
+/** Delete several files, at most 100 a call. A file the user chose to keep ends
+ *  it: the ones after it are not in the answer. */
+export async function deleteSharedFiles(
+  filePaths: string[],
+): Promise<{ path: string; error: string | null }[]> {
+  return invoke('delete_shared_files', { filePaths });
+}
+
 /** Whether the Library's records could not be saved the last times. */
 export async function getLibrarySaveFailing(): Promise<boolean> {
   return invoke('get_library_save_failing');

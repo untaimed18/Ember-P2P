@@ -86,7 +86,7 @@ const MAX_KEYWORD_EVICTIONS_PER_PUBLISH: usize = 8;
 /// publish, and caps its load-based backoff so we always renew before
 /// theirs would expire — keep the two in sync if this changes.
 pub(super) const KEYWORD_TTL_SECS: i64 = 86_400; // 24 hours
-const SOURCE_TTL_SECS: i64 = 18_000; // 5 hours
+pub(super) const SOURCE_TTL_SECS: i64 = 18_000; // 5 hours
 const NOTES_TTL_SECS: i64 = 86_400; // 24 hours
 const MAX_NOTES_PER_FILE: usize = 150;
 /// Share of `MAX_TOTAL_ENTRIES` that stored notes may occupy.

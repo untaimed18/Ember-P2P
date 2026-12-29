@@ -258,7 +258,8 @@ pub(super) async fn kad_note_may_publish_now(
 /// Put the rating and comment the user saved in the Library among the notes
 /// published to KAD, as eMule does with its own, or take them off again when
 /// both are empty. The scheduler sends them, and only while
-/// [`kad_note_may_publish`] allows it.
+/// [`kad_note_may_publish`] allows it. An error, logged already, when the
+/// database was not brought along: a restart then has what was there before.
 pub(super) async fn keep_library_note(
     state: &mut NetworkState,
     db: &Arc<Database>,
@@ -266,9 +267,9 @@ pub(super) async fn keep_library_note(
     file_hash: &str,
     rating: u8,
     comment: &str,
-) {
+) -> Result<(), String> {
     let Some(raw) = parse_ed2k_hash16(file_hash) else {
-        return;
+        return Ok(());
     };
     let kad_id = md4_bytes_to_kad_id(&raw);
     // One still on its way out carries the old text, and would be put back as
@@ -310,11 +311,13 @@ pub(super) async fn keep_library_note(
         None => db.delete_published_note(&key),
     })
     .await;
-    match saved {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!("Failed to keep the KAD note for {file_hash}: {e}"),
-        Err(e) => warn!("Keeping the KAD note for {file_hash} failed: {e}"),
-    }
+    let error = match saved {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+    };
+    warn!("Failed to keep the KAD note for {file_hash}: {error}");
+    Err(error)
 }
 
 /// The running store searches for notes on any of `kad_ids`.

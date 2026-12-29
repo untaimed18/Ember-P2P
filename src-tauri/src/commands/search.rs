@@ -949,6 +949,43 @@ pub async fn find_sources(
     }
 }
 
+/// Whether we have a note on this file out on KAD.
+#[ember_macros::command]
+pub async fn has_published_note(
+    state: crate::host::State<'_, AppState>,
+    file_hash: String,
+) -> Result<bool, String> {
+    let key = md4_bytes_to_kad_id(&parse_exact_file_hash(&file_hash)?).to_hex();
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.has_published_note(&key))
+        .await
+        .map_err(|e| coded_ctx("search_note_lookup_failed", "Could not look up the note", e))?
+        .map_err(|e| coded_ctx("search_note_lookup_failed", "Could not look up the note", e))
+}
+
+/// Stop publishing our note on a file. KAD has no message to take one back, so
+/// the copies already out go as they expire, within about a day.
+#[ember_macros::command]
+pub async fn remove_published_note(
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+    file_hash: String,
+) -> Result<(), String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let file_hash = hex::encode(parse_exact_file_hash(&file_hash)?);
+    let (tx, rx) = oneshot::channel();
+    let busy = || coded("search_network_busy_retry", "Network is busy, please try again");
+    state
+        .network_tx
+        .try_send(NetworkCommand::RemoveNote { file_hash, tx })
+        .map_err(|_| busy())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(e))) => Err(coded_ctx("search_note_remove_failed", "Could not remove the note", e)),
+        _ => Err(busy()),
+    }
+}
+
 #[ember_macros::command]
 pub async fn publish_note(
     window: crate::host::WebviewWindow,
@@ -1205,6 +1242,9 @@ pub struct Ed2kLinkFileInput {
     pub hash: String,
     #[serde(default)]
     pub ember_file_hash: Option<String>,
+    /// 40 hex digits, as a collection's entry carries it.
+    #[serde(default)]
+    pub aich_hash: Option<String>,
 }
 
 /// Soft cap for a single clipboard batch. Larger libraries should export a
@@ -1246,11 +1286,16 @@ pub async fn format_ed2k_links(
             let t = h.trim();
             (t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit())).then_some(t)
         });
+        let aich = f
+            .aich_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
         out.push_str(&hash::format_ed2k_link_with_mirrors(
             &f.name,
             f.size,
             &f.hash,
-            None,
+            aich,
             ember,
             mirrors.get(&f.hash.to_ascii_lowercase()).map_or(&[][..], Vec::as_slice),
             &[],
