@@ -4872,7 +4872,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             _ = stats_save_timer.tick() => {
                 let __panic_result = std::panic::AssertUnwindSafe(async {
                 if !stats_save_in_flight {
-                    let pairs = stats_manager.cumulative_save_pairs();
+                    let pairs = stats_manager.save_pairs(&db);
                     let db_for_save = db.clone();
                     let tx = periodic_save_result_tx.clone();
                     stats_save_in_flight = true;
@@ -5286,7 +5286,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         &transfer_manager,
         &source_manager,
         &credit_manager,
-        &stats_manager,
+        &mut stats_manager,
         &mut known_files,
         ember_hash,
         ed25519_secret_key,

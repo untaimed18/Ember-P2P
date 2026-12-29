@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "1 ora fa",
   "stats_graph_axis_now": "Adesso",
   "stats_graph_aria": "Download medio {down}, upload medio {up} nel periodo mostrato",
-  "stats_graph_empty": "Il grafico si riempie nei primi secondi.",
+  "stats_graph_empty": "Il grafico inizia pochi secondi dopo che Ember è online.",
   "stats_graph_empty_hour": "La vista di un'ora si riempie dopo un paio di minuti di esecuzione di Ember.",
   "stats_session_time": "Durata sessione",
   "stats_session_upload_ratio": "Rapporto di upload della sessione",
@@ -4299,7 +4299,7 @@
   "kad_stat_public_ports": "Porte pubbliche",
   "kad_stat_stun_keepalive_help": "Ember chiede regolarmente a un server STUN pubblico quale indirizzo e quali porte vede Internet per te. In questo modo il router non chiude quelle porte quando non succede nulla. «Attivo» significa che è in funzione ora; non serve se il router inoltra le porte di Ember.",
   "kad_stat_public_ports_help": "Le porte TCP e UDP su cui gli altri utenti ti raggiungono, come le vede Internet. Possono essere diverse da quelle nelle Impostazioni se il router o il provider le traduce. Un trattino significa che non sono ancora confermate.",
-  "kad_explain_term": "Che cos'è {term}?",
+  "kad_explain_term": "Spiegazione: {term}",
   "kad_stat_firewall_kad": "Firewall KAD",
   "kad_tiles_kad_note": "I valori di IP esterno, firewall, TCP e UDP provengono dalla rete KAD di eMule, che controlla la connessione separatamente da Ember, quindi possono differire dalla raggiungibilità di Ember mostrata sopra.",
   "layout_policy_reset_title": "I ban o le valutazioni salvati vanno reimpostati",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Media {average} · Picco {peak}",
   "stats_total_overhead": "Overhead totale",
   "stats_stopped_since": "Il servizio di rete di Ember non si aggiorna più. Vengono mostrati i dati delle {time}. Se il problema persiste, riavvia Ember.",
-  "stats_reputation_stale": "Impossibile aggiornare questi conteggi. Vengono mostrati i dati delle {time}."
+  "stats_reputation_stale": "Impossibile aggiornare questi conteggi. Vengono mostrati i dati delle {time}.",
+  "stats_ratio_help": "Quanto hai caricato diviso per quanto hai scaricato. Verde significa che hai restituito almeno quanto hai preso; ∞ significa che hai caricato senza scaricare nulla."
 }

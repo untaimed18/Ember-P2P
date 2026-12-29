@@ -20,10 +20,12 @@
   const SMOOTHING = 10;
 
   const samples = $derived<RateSample[]>(
-    range === 'recent' ? smoothRates(history?.recent ?? [], SMOOTHING) : (history?.minutes ?? []),
+    range === 'recent'
+      ? smoothRates(history?.recent ?? [], SMOOTHING)
+      : [...(history?.minutes ?? []), ...(history?.minute ? [history.minute] : [])],
   );
   /** Slots across the axis, so a short history sits at the right, as "now". */
-  const slots = $derived(range === 'recent' ? 300 : 60);
+  const slots = $derived(range === 'recent' ? 300 : 61);
 
   const peak = $derived(
     samples.reduce((max, [down, up]) => Math.max(max, down, up), 0),

@@ -2769,6 +2769,10 @@ pub(super) async fn drive_channel_transfers(
             };
             if send_xfer_frame(socket, state, db, channel_id, peer, &plain).await {
                 state.ember_dht_overhead.exclude_upload(want as u64);
+            } else {
+                // Nobody took it: what was paid, and counted, for this block
+                // goes to the next.
+                state.xfer_upload_credit += want as u64;
             }
             state.xfer_send_last = Some(xfer_id);
             if let Some(send) = state.xfer_send.get_mut(&xfer_id) {

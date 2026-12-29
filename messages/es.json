@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "hace 1 hora",
   "stats_graph_axis_now": "Ahora",
   "stats_graph_aria": "Descarga media {down}, subida media {up} en el periodo mostrado",
-  "stats_graph_empty": "El gráfico se completa en los primeros segundos.",
+  "stats_graph_empty": "El gráfico empieza unos segundos después de que Ember se conecte.",
   "stats_graph_empty_hour": "La vista de una hora se completa cuando Ember lleva un par de minutos en marcha.",
   "stats_session_time": "Tiempo de sesión",
   "stats_session_upload_ratio": "Ratio de subida (sesión)",
@@ -4299,7 +4299,7 @@
   "kad_stat_public_ports": "Puertos públicos",
   "kad_stat_stun_keepalive_help": "Ember pregunta periódicamente a un servidor STUN público qué dirección y puertos ve Internet para ti. Así también evita que el router cierre esos puertos mientras no hay actividad. «Activo» significa que se está haciendo ahora; no hace falta si tu router reenvía los puertos de Ember.",
   "kad_stat_public_ports_help": "Los puertos TCP y UDP por los que otros usuarios te alcanzan, tal como se ven desde Internet. Pueden ser distintos de los de Ajustes si tu router o tu proveedor de Internet los traduce. Un guion significa que aún no se han confirmado.",
-  "kad_explain_term": "¿Qué es {term}?",
+  "kad_explain_term": "Explicación: {term}",
   "kad_stat_firewall_kad": "Cortafuegos de KAD",
   "kad_tiles_kad_note": "Los datos de IP externa, cortafuegos, TCP y UDP vienen de la red KAD de eMule, que comprueba tu conexión por separado de Ember, así que pueden no coincidir con la accesibilidad de Ember de arriba.",
   "layout_policy_reset_title": "Hay que restablecer los bloqueos o valoraciones guardados",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Media {average} · Máximo {peak}",
   "stats_total_overhead": "Sobrecarga total",
   "stats_stopped_since": "El servicio de red de Ember ha dejado de actualizarse. Se muestran los datos de las {time}. Si no se resuelve, reinicia Ember.",
-  "stats_reputation_stale": "No se pudieron actualizar estas cifras. Se muestran los datos de las {time}."
+  "stats_reputation_stale": "No se pudieron actualizar estas cifras. Se muestran los datos de las {time}.",
+  "stats_ratio_help": "Lo que has subido dividido entre lo que has descargado. Verde significa que has devuelto al menos tanto como has tomado; ∞ significa que has subido sin descargar nada."
 }

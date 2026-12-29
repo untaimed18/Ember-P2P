@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "1 godz. temu",
   "stats_graph_axis_now": "Teraz",
   "stats_graph_aria": "Średnie pobieranie {down}, średnie wysyłanie {up} w wyświetlanym okresie",
-  "stats_graph_empty": "Wykres zapełni się w ciągu pierwszych kilku sekund.",
+  "stats_graph_empty": "Wykres pojawi się kilka sekund po połączeniu Ember z siecią.",
   "stats_graph_empty_hour": "Widok godzinowy zapełni się, gdy Ember będzie działać od kilku minut.",
   "stats_session_time": "Czas sesji",
   "stats_session_upload_ratio": "Współczynnik wysyłania w sesji",
@@ -4310,7 +4310,7 @@
   "kad_stat_public_ports": "Porty publiczne",
   "kad_stat_stun_keepalive_help": "Ember regularnie pyta publiczny serwer STUN, jaki adres i jakie porty widzi u ciebie internet. Dzięki temu router nie zamyka tych portów, gdy nic się nie dzieje. „Aktywne” oznacza, że funkcja działa teraz; nie jest potrzebna, gdy router przekierowuje porty Ember.",
   "kad_stat_public_ports_help": "Porty TCP i UDP, na których inni użytkownicy mogą się z tobą łączyć, widziane z internetu. Mogą się różnić od portów w Ustawieniach, gdy router lub dostawca internetu je tłumaczy. Kreska oznacza, że nie zostały jeszcze potwierdzone.",
-  "kad_explain_term": "Co to jest {term}?",
+  "kad_explain_term": "Wyjaśnienie: {term}",
   "kad_stat_firewall_kad": "Zapora KAD",
   "kad_tiles_kad_note": "Odczyty zewnętrznego IP, zapory, TCP i UDP pochodzą z sieci KAD eMule, która sprawdza twoje połączenie niezależnie od Ember, więc mogą się różnić od widocznej wyżej osiągalności w Ember.",
   "layout_policy_reset_title": "Zapisane blokady lub oceny trzeba zresetować",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Średnio {average} · Szczyt {peak}",
   "stats_total_overhead": "Łączny narzut",
   "stats_stopped_since": "Usługa sieciowa Ember przestała się aktualizować. Wyświetlane są dane z {time}. Jeśli to nie minie, uruchom Ember ponownie.",
-  "stats_reputation_stale": "Nie udało się odświeżyć tych liczb. Wyświetlane są dane z {time}."
+  "stats_reputation_stale": "Nie udało się odświeżyć tych liczb. Wyświetlane są dane z {time}.",
+  "stats_ratio_help": "Ilość wysłanych danych podzielona przez ilość pobranych. Kolor zielony oznacza, że oddajesz co najmniej tyle, ile bierzesz; ∞ oznacza, że wysyłasz, nic nie pobierając."
 }

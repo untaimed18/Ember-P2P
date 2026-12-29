@@ -855,8 +855,8 @@
   "stats_graph_axis_recent": "il y a 5 min",
   "stats_graph_axis_hour": "il y a 1 heure",
   "stats_graph_axis_now": "Maintenant",
-  "stats_graph_aria": "Réception moyenne {down}, envoi moyen {up} sur la période affichée",
-  "stats_graph_empty": "Le graphique se remplit au cours des premières secondes.",
+  "stats_graph_aria": "Téléchargement moyen {down}, envoi moyen {up} sur la période affichée",
+  "stats_graph_empty": "Le graphique démarre quelques secondes après la connexion d'Ember.",
   "stats_graph_empty_hour": "La vue sur une heure se remplit après quelques minutes d'exécution d'Ember.",
   "stats_session_time": "Durée de session",
   "stats_session_upload_ratio": "Ratio d'envoi de la session",
@@ -4299,7 +4299,7 @@
   "kad_stat_public_ports": "Ports publics",
   "kad_stat_stun_keepalive_help": "Ember demande régulièrement à un serveur STUN public quelle adresse et quels ports Internet voit pour vous. Cela empêche aussi votre routeur de fermer ces ports quand rien ne se passe. « Actif » signifie que c'est en cours ; ce n'est pas nécessaire si votre routeur redirige les ports d'Ember.",
   "kad_stat_public_ports_help": "Les ports TCP et UDP par lesquels les autres utilisateurs vous joignent, tels que vus depuis Internet. Ils peuvent différer de ceux des Paramètres si votre routeur ou votre fournisseur d'accès les traduit. Un tiret signifie qu'ils ne sont pas encore confirmés.",
-  "kad_explain_term": "Qu'est-ce que {term} ?",
+  "kad_explain_term": "Explication : {term}",
   "kad_stat_firewall_kad": "Pare-feu KAD",
   "kad_tiles_kad_note": "Les valeurs d’IP externe, de pare-feu, de TCP et d’UDP viennent du réseau KAD d’eMule, qui vérifie votre connexion indépendamment d’Ember : elles peuvent donc différer de l’accessibilité d’Ember affichée plus haut.",
   "layout_policy_reset_title": "Les bannissements ou notes enregistrés doivent être réinitialisés",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Moyenne {average} · Pic {peak}",
   "stats_total_overhead": "Surcharge totale",
   "stats_stopped_since": "Le service réseau d’Ember ne se met plus à jour. Affichage des valeurs de {time}. Si cela persiste, redémarrez Ember.",
-  "stats_reputation_stale": "Impossible d’actualiser ces nombres. Affichage des valeurs de {time}."
+  "stats_reputation_stale": "Impossible d’actualiser ces nombres. Affichage des valeurs de {time}.",
+  "stats_ratio_help": "Ce que vous avez envoyé divisé par ce que vous avez téléchargé. Vert : vous avez rendu au moins autant que vous avez pris ; ∞ : vous avez envoyé sans rien télécharger."
 }

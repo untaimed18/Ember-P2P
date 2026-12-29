@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "1 hour ago",
   "stats_graph_axis_now": "Now",
   "stats_graph_aria": "Average download {down}, average upload {up} over the period shown",
-  "stats_graph_empty": "The graph fills in over the first few seconds.",
+  "stats_graph_empty": "The graph starts a few seconds after Ember goes online.",
   "stats_graph_empty_hour": "The hour view fills in once Ember has been running for a couple of minutes.",
   "stats_session_time": "Session Time",
   "stats_session_upload_ratio": "Session Upload Ratio",
@@ -4310,7 +4310,7 @@
   "kad_stat_public_ports": "Public Ports",
   "kad_stat_stun_keepalive_help": "Ember regularly asks a public STUN server which address and ports the internet sees for you. This also keeps your router from closing those ports while nothing is happening. Active means it is running now; it isn't needed when your router forwards Ember's ports.",
   "kad_stat_public_ports_help": "The TCP and UDP ports other users reach you on, as seen from the internet. They can differ from the ports in Settings when your router or internet provider translates them. A dash means they haven't been confirmed yet.",
-  "kad_explain_term": "What is {term}?",
+  "kad_explain_term": "Explanation: {term}",
   "kad_stat_firewall_kad": "KAD firewall",
   "kad_tiles_kad_note": "The external IP, firewall, TCP and UDP readings come from eMule's KAD network, which checks your connection separately from Ember, so they can differ from Ember's reachability above.",
   "layout_policy_reset_title": "Saved bans or ratings need resetting",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Average {average} · Peak {peak}",
   "stats_total_overhead": "Total Overhead",
   "stats_stopped_since": "Ember's network service has stopped updating. Showing figures from {time}. If this doesn't clear up, restart Ember.",
-  "stats_reputation_stale": "Couldn't refresh these counts. Showing figures from {time}."
+  "stats_reputation_stale": "Couldn't refresh these counts. Showing figures from {time}.",
+  "stats_ratio_help": "What you uploaded divided by what you downloaded. Green means you gave back at least as much as you took; ∞ means you uploaded without downloading anything."
 }

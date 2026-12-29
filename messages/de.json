@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "vor 1 Stunde",
   "stats_graph_axis_now": "Jetzt",
   "stats_graph_aria": "Durchschnittlich {down} Download und {up} Upload im gezeigten Zeitraum",
-  "stats_graph_empty": "Das Diagramm füllt sich in den ersten Sekunden.",
+  "stats_graph_empty": "Das Diagramm beginnt wenige Sekunden, nachdem Ember online ist.",
   "stats_graph_empty_hour": "Die Stundenansicht füllt sich, sobald Ember einige Minuten läuft.",
   "stats_session_time": "Sitzungsdauer",
   "stats_session_upload_ratio": "Upload-Verhältnis der Sitzung",
@@ -4310,7 +4310,7 @@
   "kad_stat_public_ports": "Öffentliche Ports",
   "kad_stat_stun_keepalive_help": "Ember fragt regelmäßig bei einem öffentlichen STUN-Server nach, unter welcher Adresse und welchen Ports das Internet Sie sieht. Das verhindert auch, dass Ihr Router diese Ports schließt, während gerade nichts passiert. „Aktiv“ heißt, dass das gerade läuft; wenn Ihr Router die Ports von Ember weiterleitet, ist es nicht nötig.",
   "kad_stat_public_ports_help": "Die TCP- und UDP-Ports, über die andere Nutzer Sie erreichen, so wie das Internet sie sieht. Sie können von den Ports in den Einstellungen abweichen, wenn Ihr Router oder Ihr Internetanbieter sie umsetzt. Ein Strich bedeutet, dass sie noch nicht bestätigt sind.",
-  "kad_explain_term": "Was ist {term}?",
+  "kad_explain_term": "Erklärung: {term}",
   "kad_stat_firewall_kad": "KAD-Firewall",
   "kad_tiles_kad_note": "Die Werte für externe IP, Firewall, TCP und UDP stammen aus dem KAD-Netzwerk von eMule, das Ihre Verbindung unabhängig von Ember prüft. Sie können daher von der Erreichbarkeit von Ember oben abweichen.",
   "layout_policy_reset_title": "Gespeicherte Sperren oder Bewertungen müssen zurückgesetzt werden",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Schnitt {average} · Spitze {peak}",
   "stats_total_overhead": "Gesamter Overhead",
   "stats_stopped_since": "Der Netzwerkdienst von Ember liefert keine neuen Werte mehr. Angezeigt werden die Werte von {time}. Falls das so bleibt, starten Sie Ember neu.",
-  "stats_reputation_stale": "Diese Zahlen konnten nicht aktualisiert werden. Angezeigt werden die Werte von {time}."
+  "stats_reputation_stale": "Diese Zahlen konnten nicht aktualisiert werden. Angezeigt werden die Werte von {time}.",
+  "stats_ratio_help": "Was Sie hochgeladen haben, geteilt durch das, was Sie heruntergeladen haben. Grün heißt, Sie haben mindestens so viel gegeben wie genommen; ∞ heißt, Sie haben hochgeladen, ohne etwas herunterzuladen."
 }

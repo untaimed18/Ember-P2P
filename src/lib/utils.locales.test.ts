@@ -26,6 +26,9 @@ describe('durations in the app language', () => {
     expect(formatDurationSecs(3 * 86400 + 4 * 3600)).toBe('3d 4h');
     expect(formatElapsed(3600 + 5 * 60 + 9)).toBe('1h 05m 09s');
     expect(formatElapsed(65)).toBe('1m 05s');
+    expect(formatElapsed(86399)).toBe('23h 59m 59s');
+    expect(formatElapsed(86400)).toBe('1d 00h 00m');
+    expect(formatElapsed(30 * 86400 + 4 * 3600 + 5 * 60 + 9)).toBe('30d 04h 05m');
     expect(formatElapsed(0)).toBe('0s');
     expect(formatRemaining(2048, 1024, 1024)).toBe('1s (1 KB)');
   });

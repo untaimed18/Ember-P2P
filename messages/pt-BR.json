@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "1 hora atrás",
   "stats_graph_axis_now": "Agora",
   "stats_graph_aria": "Download médio {down}, upload médio {up} no período mostrado",
-  "stats_graph_empty": "O gráfico é preenchido nos primeiros segundos.",
+  "stats_graph_empty": "O gráfico começa alguns segundos depois que o Ember fica online.",
   "stats_graph_empty_hour": "A visão de uma hora é preenchida depois que o Ember roda por alguns minutos.",
   "stats_session_time": "Tempo de Sessão",
   "stats_session_upload_ratio": "Proporção de Upload da Sessão",
@@ -4299,7 +4299,7 @@
   "kad_stat_public_ports": "Portas públicas",
   "kad_stat_stun_keepalive_help": "O Ember pergunta regularmente a um servidor STUN público qual endereço e quais portas a internet vê para você. Isso também impede que o roteador feche essas portas enquanto nada acontece. Ativo significa que isso está em andamento agora; não é necessário se o seu roteador encaminha as portas do Ember.",
   "kad_stat_public_ports_help": "As portas TCP e UDP pelas quais outros usuários chegam até você, como vistas pela internet. Elas podem ser diferentes das portas nas Configurações quando o roteador ou o provedor de internet as traduz. Um traço significa que ainda não foram confirmadas.",
-  "kad_explain_term": "O que é {term}?",
+  "kad_explain_term": "Explicação: {term}",
   "kad_stat_firewall_kad": "Firewall do KAD",
   "kad_tiles_kad_note": "Os dados de IP externo, firewall, TCP e UDP vêm da rede KAD do eMule, que verifica sua conexão separadamente do Ember, então podem ser diferentes da acessibilidade do Ember mostrada acima.",
   "layout_policy_reset_title": "Os banimentos ou avaliações salvos precisam ser redefinidos",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "Média {average} · Pico {peak}",
   "stats_total_overhead": "Sobrecarga Total",
   "stats_stopped_since": "O serviço de rede do Ember parou de atualizar. Exibindo os dados das {time}. Se isso não se resolver, reinicie o Ember.",
-  "stats_reputation_stale": "Não foi possível atualizar estas contagens. Exibindo os dados das {time}."
+  "stats_reputation_stale": "Não foi possível atualizar estas contagens. Exibindo os dados das {time}.",
+  "stats_ratio_help": "O que você enviou dividido pelo que baixou. Verde significa que você devolveu pelo menos o que pegou; ∞ significa que você enviou sem baixar nada."
 }

@@ -49,8 +49,8 @@ describe('sampleTime', () => {
     expect(sampleTime('recent', 1_000, 300, 0)).toBe(701);
   });
 
-  it('names the minutes that were over', () => {
-    expect(sampleTime('hour', 6_030, 3, 2)).toBe(5_940);
-    expect(sampleTime('hour', 6_030, 3, 0)).toBe(5_820);
+  it('names minutes by their start, the last being under way', () => {
+    expect(sampleTime('hour', 6_030, 3, 2)).toBe(6_000);
+    expect(sampleTime('hour', 6_030, 3, 0)).toBe(5_880);
   });
 });

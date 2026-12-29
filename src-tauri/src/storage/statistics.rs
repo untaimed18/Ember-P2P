@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::database::Database;
+use crate::bandwidth::limiter::BandwidthLimiter;
 
 const MAX_RATE_HISTORY: usize = 300;
 
@@ -78,6 +79,10 @@ pub struct RateHistory {
     /// One average per completed minute, the last hour. Minutes the process
     /// did not see (a sleep) are zeros, so the axis stays true to the clock.
     pub minutes: Vec<[u64; 2]>,
+    /// The average of the minute under way, or the current rate in its first
+    /// seconds, when that would swing with every block.
+    #[serde(default)]
+    pub minute: [u64; 2],
 }
 
 /// The minute being averaged for [`RateHistory::minutes`].
@@ -90,6 +95,19 @@ struct MinuteAccumulator {
     /// clock ticking every 1.01 s crosses a second boundary early now and then,
     /// and rounding each tick up made the hour view read a tenth too low.
     millis: u64,
+}
+
+impl MinuteAccumulator {
+    /// The rate so far. Not for one that has covered no time.
+    fn per_second(&self) -> [u64; 2] {
+        let rate = |bytes: u64| (u128::from(bytes) * 1000 / u128::from(self.millis.max(1))) as u64;
+        [rate(self.down), rate(self.up)]
+    }
+
+    /// [`Self::per_second`] once there is enough of it to mean something.
+    fn average(&self) -> Option<[u64; 2]> {
+        (self.millis >= 10_000).then(|| self.per_second())
+    }
 }
 
 /// Lock-free counters that the ed2k upload / transfer / multi_source
@@ -189,11 +207,22 @@ pub struct StatsManager {
     /// sleep, which put whole nights into the all-time uptime.
     running: Duration,
     last_tick: Instant,
+    /// Whether the saved totals have been read. Until they have, nothing is
+    /// saved: the start date would become today's for good.
+    loaded: bool,
 }
 
 /// A gap between ticks longer than this is the computer having slept, not a
 /// late tick, and is left out of the running time.
 const SLEEP_GAP: Duration = Duration::from_secs(60);
+
+/// Whether `Instant` runs on while the computer sleeps, as on Windows. There a
+/// clock well ahead of it was set, not slept through. Linux's stands still, so
+/// the two look alike and are taken for a sleep.
+const INSTANT_COUNTS_SLEEP: bool = cfg!(windows);
+
+/// How far ahead the clock has to jump, in seconds, to have been set.
+const CLOCK_SET: i64 = 30;
 
 /// `gap` as time Ember was running for.
 fn awake(gap: Duration) -> Duration {
@@ -226,6 +255,7 @@ impl StatsManager {
             kad_counters: Arc::new(SxOverheadCounters::default()),
             running: Duration::ZERO,
             last_tick: Instant::now(),
+            loaded: false,
         }
     }
 
@@ -234,7 +264,7 @@ impl StatsManager {
     /// loop's periodic stats tick (same cadence as `refresh_rate`) so
     /// the UI sees fresh totals without burdening every send/recv site
     /// with a Mutex.
-    pub fn drain_sx_counters(&mut self) {
+    fn drain_sx_counters(&mut self) {
         let counters = [
             (OverheadCategory::Server, self.server_counters.clone()),
             (OverheadCategory::Kad, self.kad_counters.clone()),
@@ -255,6 +285,7 @@ impl StatsManager {
         match db.load_statistics() {
             Err(e) => tracing::warn!("Failed to load cumulative statistics: {e}"),
             Ok(rows) => {
+                self.loaded = true;
                 for (key, value) in rows {
                     match key.as_str() {
                         "cum_downloaded" => self.stats.cum_downloaded = value.max(0) as u64,
@@ -277,7 +308,16 @@ impl StatsManager {
         }
     }
 
-    pub fn cumulative_save_pairs(&self) -> Vec<(&'static str, i64)> {
+    /// What to save now. Reads the saved totals first if that failed earlier,
+    /// and is empty while it still does.
+    pub fn save_pairs(&mut self, db: &Database) -> Vec<(&'static str, i64)> {
+        if !self.loaded {
+            self.load_cumulative(db);
+        }
+        if self.loaded { self.cumulative_save_pairs() } else { Vec::new() }
+    }
+
+    fn cumulative_save_pairs(&self) -> Vec<(&'static str, i64)> {
         let safe_add = |a: u64, b: u64| -> i64 {
             let sum = a.saturating_add(b);
             if sum > i64::MAX as u64 {
@@ -330,6 +370,18 @@ impl StatsManager {
         ]
     }
 
+    /// Take in what the limiter and the overhead counters have counted so far.
+    pub fn read_counters(&mut self, limiter: &BandwidthLimiter) {
+        self.session_down_counter.store(limiter.total_downloaded(), Ordering::Relaxed);
+        // File data of our own: what was relayed for friends has its own line,
+        // and protocol traffic is overhead.
+        self.session_up_counter.store(limiter.uploaded_data(), Ordering::Relaxed);
+        self.stats.session_downloaded = limiter.total_downloaded();
+        self.stats.session_uploaded = limiter.uploaded_data();
+        self.stats.session_relayed = limiter.relayed();
+        self.drain_sx_counters();
+    }
+
     /// The once-a-second tick: [`Self::record_rate_after`] at the present time.
     pub fn record_rate(&mut self) {
         let tick = Instant::now();
@@ -357,17 +409,22 @@ impl StatsManager {
         self.last_up_snapshot = up;
 
         // After the clock steps back the history's newer ticks lie ahead of
-        // `now`, where the graph cannot place them.
-        // Shift them to end just before it, keeping the five minutes intact.
+        // `now`, where the graph cannot place them; after it is set forward
+        // they lie too far behind, and the graph would show a gap that never
+        // was. Shift them to end where the time since says.
+        let mut clock_set = false;
+        let since = i64::try_from(gap.as_secs()).unwrap_or(i64::MAX).max(1);
         if let Some(&(newest, _)) = self.down_rate_history.back() {
-            if now < newest {
-                let shift = newest - (now - 1);
+            let ahead = now.saturating_sub(newest).saturating_sub(since);
+            clock_set = now < newest || (INSTANT_COUNTS_SLEEP && ahead > CLOCK_SET);
+            if clock_set {
+                let shift = now.saturating_sub(since).saturating_sub(newest);
                 for (at, _) in self
                     .down_rate_history
                     .iter_mut()
                     .chain(self.up_rate_history.iter_mut())
                 {
-                    *at -= shift;
+                    *at = at.saturating_add(shift);
                 }
             }
         }
@@ -396,11 +453,16 @@ impl StatsManager {
             stats.session_peak_up_rate = stats.session_peak_up_rate.max(stats.session_up_rate);
         }
 
-        self.fold_into_minutes(now, gap, down_delta, up_delta);
+        let last_tick = clock_set.then(|| now.saturating_sub(since));
+        self.fold_into_minutes(now, gap, last_tick, down_delta, up_delta);
         self.stats.rate_history = RateHistory {
             recent_end: now,
             recent: Self::recent_series(&self.down_rate_history, &self.up_rate_history, now),
             minutes: self.minute_history.iter().copied().collect(),
+            minute: self.minute_acc.average().unwrap_or([
+                self.stats.session_down_rate as u64,
+                self.stats.session_up_rate as u64,
+            ]),
         };
     }
 
@@ -439,16 +501,16 @@ impl StatsManager {
     /// minutes skipped since, as zeros — once the clock has moved past it.
     /// `gap` is the time since the previous tick, so a minute with a
     /// stall averages its bytes over the time that passed, not the ticks.
-    fn fold_into_minutes(&mut self, now: i64, gap: Duration, down: u64, up: u64) {
+    /// `last_tick` is when that was by a clock that has been set since.
+    fn fold_into_minutes(&mut self, now: i64, gap: Duration, last_tick: Option<i64>, down: u64, up: u64) {
         let minute = now.div_euclid(60);
         let acc = &mut self.minute_acc;
         if acc.millis > 0 && minute != acc.minute {
-            let per_second =
-                |bytes: u64| (u128::from(bytes) * 1000 / u128::from(acc.millis)) as u64;
-            let average = [per_second(acc.down), per_second(acc.up)];
-            self.minute_history.push_back(average);
-            // A clock that jumped backwards has nothing to fill.
-            let skipped = (minute - acc.minute - 1).clamp(0, MAX_MINUTE_HISTORY as i64);
+            self.minute_history.push_back(acc.per_second());
+            // Those the clock was set over were not skipped, only those slept
+            // through.
+            let last = last_tick.map_or(acc.minute, |at| at.div_euclid(60));
+            let skipped = minute.saturating_sub(last).saturating_sub(1).clamp(0, MAX_MINUTE_HISTORY as i64);
             for _ in 0..skipped {
                 self.minute_history.push_back([0, 0]);
             }
@@ -635,6 +697,119 @@ mod tests {
         }
         let saved = mgr.cumulative_save_pairs();
         assert!(saved.contains(&("cum_conn_time", 1_090)), "{saved:?}");
+    }
+
+    /// The hour view ends in the minute under way: the current rate at first,
+    /// then its average.
+    #[test]
+    fn the_minute_under_way_is_there_from_its_first_second() {
+        let mut mgr = StatsManager::new();
+        let start: i64 = 1_790_000_040;
+        for i in 0..60 {
+            mgr.session_down_counter.fetch_add(100, Ordering::Relaxed);
+            tick(&mut mgr, start + i);
+        }
+        for i in 60..75 {
+            mgr.session_down_counter.fetch_add(400, Ordering::Relaxed);
+            tick(&mut mgr, start + i);
+            if i == 60 {
+                let now = mgr.stats.rate_history.minute[0];
+                assert_eq!(now, mgr.stats.session_down_rate as u64);
+                assert!((100..400).contains(&now), "{now}");
+            }
+        }
+        assert_eq!(mgr.stats.rate_history.minutes, vec![[100, 0]]);
+        assert_eq!(mgr.stats.rate_history.minute, [400, 0]);
+    }
+
+    /// Setting the clock an hour ahead used to blank the hour view and empty
+    /// the five-minute one, as if the computer had slept through it.
+    #[cfg(windows)]
+    #[test]
+    fn a_clock_set_forward_keeps_the_graph() {
+        let mut mgr = StatsManager::new();
+        let start: i64 = 1_790_000_040;
+        for i in 0..600 {
+            mgr.session_down_counter.fetch_add(100, Ordering::Relaxed);
+            tick(&mut mgr, start + i);
+        }
+        let minutes = mgr.stats.rate_history.minutes.len();
+        mgr.session_down_counter.fetch_add(100, Ordering::Relaxed);
+        mgr.record_rate_after(start + 599 + 3600, Duration::from_secs(1));
+        let history = &mgr.stats.rate_history;
+        assert_eq!(history.recent.len(), MAX_RATE_HISTORY);
+        assert!(history.recent.iter().all(|slot| *slot == [100, 0]), "{:?}", history.recent);
+        assert!(history.minutes.len() <= minutes + 1);
+        assert!(history.minutes.iter().all(|minute| *minute == [100, 0]), "{:?}", history.minutes);
+
+        // Asleep for ten minutes, and the clock put an hour back on waking:
+        // the ten minutes still show.
+        mgr.record_rate_after(start + 599 + 600, Duration::from_secs(600));
+        let slept = mgr.stats.rate_history.minutes.iter().filter(|minute| **minute == [0, 0]).count();
+        assert!((9..=10).contains(&slept), "{slept}");
+    }
+
+    /// A table that cannot be read is no empty one, and a row that makes no
+    /// sense costs only itself.
+    #[test]
+    fn an_unreadable_table_is_not_taken_for_a_new_one() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-stats-broken-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        {
+            let db = Database::open_at(&path).expect("open");
+            db.save_statistics(&[("cum_downloaded", 500)]).expect("save");
+            let direct = rusqlite::Connection::open(&path).expect("second connection");
+            direct
+                .execute("INSERT INTO statistics (key, value) VALUES ('cum_uploaded', 'x')", [])
+                .expect("a value that is no number");
+            let mut mgr = StatsManager::new();
+            mgr.load_cumulative(&db);
+            assert!(mgr.loaded);
+            assert_eq!((mgr.stats.cum_downloaded, mgr.stats.cum_uploaded), (500, 0));
+            mgr.stats.session_uploaded = 9;
+            db.save_statistics(&mgr.save_pairs(&db)).expect("saved over it");
+
+            direct.execute("ALTER TABLE statistics RENAME TO gone", []).expect("rename");
+            let mut mgr = StatsManager::new();
+            assert!(mgr.save_pairs(&db).is_empty());
+            assert!(!mgr.loaded);
+            direct.execute("ALTER TABLE gone RENAME TO statistics", []).expect("rename back");
+            assert!(mgr.save_pairs(&db).contains(&("cum_uploaded", 9)));
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// The totals are not saved over before they were read, and are read again
+    /// when it is time to save.
+    #[test]
+    fn nothing_is_saved_until_the_saved_totals_were_read() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-stats-load-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        {
+            let db = Database::open_at(&path).expect("open");
+            db.save_statistics(&[("cum_downloaded", 500), ("stat_last_reset", 1_000)]).expect("save");
+            // As after a failed read at the start.
+            let mut mgr = StatsManager::new();
+            assert!(!mgr.loaded);
+            let limiter = BandwidthLimiter::new(0, 0);
+            limiter.charge_download(70);
+            mgr.read_counters(&limiter);
+            let saved = mgr.save_pairs(&db);
+            assert!(saved.contains(&("cum_downloaded", 570)), "{saved:?}");
+            assert!(saved.contains(&("stat_last_reset", 1_000)), "{saved:?}");
+            assert!(mgr.loaded);
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// Speeds after waking are those since waking, not spread over the night.

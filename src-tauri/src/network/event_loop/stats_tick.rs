@@ -167,16 +167,7 @@ pub(in crate::network) async fn on_stats_tick(
         // reported on this tick rather than the next.
         flush_channel_delivery_notes(state, db, app_handle).await;
     }
-    stats_manager.session_down_counter.store(bandwidth_limiter.total_downloaded(), std::sync::atomic::Ordering::Relaxed);
-    // File data of our own: what was relayed for friends has its own line, and
-    // protocol traffic is overhead.
-    stats_manager.session_up_counter.store(bandwidth_limiter.uploaded_data(), std::sync::atomic::Ordering::Relaxed);
-    stats_manager.stats.session_relayed = bandwidth_limiter.relayed();
-    // Fold the lock-free byte counters into their
-    // Statistics-page categories. Without this drain, those
-    // rows only show traffic recorded directly on the
-    // network loop (server UDP, source requests).
-    stats_manager.drain_sx_counters();
+    stats_manager.read_counters(bandwidth_limiter);
     stats_manager.record_rate();
     // Keep the Statistics IPC cache in lock-step with the 1s rate
     // tick. This is its only writer: a snapshot written anywhere

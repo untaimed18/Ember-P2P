@@ -6903,19 +6903,18 @@ impl Database {
     pub fn load_statistics(&self) -> anyhow::Result<Vec<(String, i64)>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT key, value FROM statistics")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .filter_map(|r| match r {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    tracing::warn!("Skipping malformed statistics row: {e}");
-                    None
-                }
-            })
-            .collect();
-        Ok(rows)
+        let mut rows = stmt.query([])?;
+        let mut pairs = Vec::new();
+        // Only a row that reads but makes no sense is skipped. An error in
+        // getting at the next one fails the load: taken for the end of the
+        // table, it passed off some of the totals, or none, as all of them.
+        while let Some(row) = rows.next()? {
+            match row.get::<_, String>(0).and_then(|key| Ok((key, row.get::<_, i64>(1)?))) {
+                Ok(pair) => pairs.push(pair),
+                Err(e) => tracing::warn!("Skipping malformed statistics row: {e}"),
+            }
+        }
+        Ok(pairs)
     }
 
     pub fn save_statistics(&self, pairs: &[(&str, i64)]) -> anyhow::Result<()> {
@@ -6930,9 +6929,17 @@ impl Database {
                 tx.prepare("INSERT OR REPLACE INTO statistics (key, value) VALUES (?1, ?2)")?;
             for (key, value) in pairs {
                 let to_write = if key.starts_with("cum_") {
-                    let existing: i64 = read_stmt
-                        .query_row(params![key], |row| row.get(0))
-                        .unwrap_or(0);
+                    let existing: i64 = match read_stmt.query_row(params![key], |row| row.get(0)) {
+                        Ok(existing) => existing,
+                        // Nothing stored yet, or nothing that is a number.
+                        Err(
+                            rusqlite::Error::QueryReturnedNoRows
+                            | rusqlite::Error::InvalidColumnType(..)
+                            | rusqlite::Error::IntegralValueOutOfRange(..),
+                        ) => 0,
+                        // Not known to be lower than what is stored.
+                        Err(e) => return Err(e.into()),
+                    };
                     (*value).max(existing)
                 } else {
                     *value

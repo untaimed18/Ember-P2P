@@ -15,7 +15,7 @@ pub(in crate::network) async fn save_on_shutdown(
     transfer_manager: &Arc<RwLock<TransferManager>>,
     source_manager: &Arc<RwLock<SourceManager>>,
     credit_manager: &Arc<RwLock<CreditManager>>,
-    stats_manager: &StatsManager,
+    stats_manager: &mut StatsManager,
     known_files: &mut KnownFileList,
     ember_hash: [u8; 16],
     ed25519_secret_key: [u8; 32],
@@ -433,7 +433,7 @@ pub(in crate::network) async fn save_on_shutdown(
 
     // Drain any in-flight periodic statistics save before the final write.
     // The 60s timer spawns a detached `spawn_blocking` with an older snapshot
-    // of `cumulative_save_pairs()`. Landing after the final save cannot roll
+    // of `save_pairs()`. Landing after the final save cannot roll
     // totals back — `save_statistics` keeps the larger of the stored and
     // written value of every cumulative counter — so a writer that outlives
     // this join is no reason to skip the final save.
@@ -495,7 +495,14 @@ pub(in crate::network) async fn save_on_shutdown(
         }
     }
 
-    let pairs = stats_manager.cumulative_save_pairs();
+    // What moved since the last tick, which was up to a couple of seconds of
+    // full speed.
+    stats_manager.read_counters(&state.bandwidth_limiter);
+    let pairs = stats_manager.save_pairs(db);
+    if pairs.is_empty() {
+        error!("The saved statistics could not be read, so this session's are not added to them");
+    }
+    let to_save = pairs.len();
     let stats_db = db.clone();
     let writer = tokio::task::spawn_blocking(move || stats_db.save_statistics(&pairs));
     match tokio::time::timeout_at(
@@ -504,6 +511,7 @@ pub(in crate::network) async fn save_on_shutdown(
     )
     .await
     {
+        Ok(Ok(Ok(()))) if to_save == 0 => {}
         Ok(Ok(Ok(()))) => info!("Statistics saved on shutdown"),
         Ok(Ok(Err(e))) => error!("Failed to save statistics on shutdown: {e}"),
         Ok(Err(e)) => error!("Statistics shutdown writer failed: {e}"),

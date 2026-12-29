@@ -379,13 +379,16 @@ export function formatTimeLeft(secs: number): string {
 
 /**
  * Format elapsed seconds down to the second, zero-padding minutes and seconds
- * so a live counter keeps its width (e.g. "1h 05m 09s").
+ * so a live counter keeps its width (e.g. "1h 05m 09s"). From a day on, days
+ * take the place of the seconds ("3d 04h 05m").
  */
 export function formatElapsed(secs: number): string {
   const total = Number.isFinite(secs) && secs > 0 ? Math.floor(secs) : 0;
-  const h = Math.floor(total / 3600);
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
   const min = Math.floor((total % 3600) / 60);
   const s = total % 60;
+  if (d > 0) return formatDurationParts([[d, 'day'], [h, 'hour'], [min, 'minute']], true);
   if (h > 0) return formatDurationParts([[h, 'hour'], [min, 'minute'], [s, 'second']], true);
   if (min > 0) return formatDurationParts([[min, 'minute'], [s, 'second']], true);
   return formatDurationParts([[s, 'second']]);

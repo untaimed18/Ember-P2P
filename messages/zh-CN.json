@@ -856,7 +856,7 @@
   "stats_graph_axis_hour": "1 小时前",
   "stats_graph_axis_now": "现在",
   "stats_graph_aria": "所示时段内平均下载 {down}，平均上传 {up}",
-  "stats_graph_empty": "图表会在最初几秒内填充。",
+  "stats_graph_empty": "Ember 上线几秒后，图表就会开始显示。",
   "stats_graph_empty_hour": "Ember 运行几分钟后，小时视图就会填充。",
   "stats_session_time": "会话时长",
   "stats_session_upload_ratio": "会话上传比率",
@@ -4299,7 +4299,7 @@
   "kad_stat_public_ports": "公网端口",
   "kad_stat_stun_keepalive_help": "Ember 会定期向公共 STUN 服务器询问互联网看到的你的地址和端口，这也能防止路由器在空闲时关闭这些端口。“活跃”表示正在进行；如果路由器已转发 Ember 的端口，则不需要这项功能。",
   "kad_stat_public_ports_help": "从互联网看到的、其他用户用来连接你的 TCP 和 UDP 端口。如果路由器或网络运营商对端口做了转换，它们可能与设置中的端口不同。短横线表示尚未确认。",
-  "kad_explain_term": "{term} 是什么？",
+  "kad_explain_term": "说明：{term}",
   "kad_stat_firewall_kad": "KAD 防火墙",
   "kad_tiles_kad_note": "外部 IP、防火墙、TCP 和 UDP 数据来自 eMule 的 KAD 网络，它独立于 Ember 检查你的连接，因此可能与上方 Ember 的可达性不一致。",
   "layout_policy_reset_title": "需要重置已保存的封禁或评分",
@@ -5595,5 +5595,6 @@
   "stats_average_peak": "平均 {average} · 峰值 {peak}",
   "stats_total_overhead": "总开销",
   "stats_stopped_since": "Ember 的网络服务已停止更新。当前显示的是 {time} 的数据。如果情况没有恢复，请重启 Ember。",
-  "stats_reputation_stale": "无法刷新这些计数。当前显示的是 {time} 的数据。"
+  "stats_reputation_stale": "无法刷新这些计数。当前显示的是 {time} 的数据。",
+  "stats_ratio_help": "你的上传量除以下载量。绿色表示你回馈的不少于你获取的；∞ 表示你只上传而没有下载。"
 }

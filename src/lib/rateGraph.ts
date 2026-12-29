@@ -37,8 +37,8 @@ export function rateScale(peak: number): number {
 }
 
 /** Unix seconds a sample stands for. `end` is the time of the newest second;
- *  the newest minute is the last one that was over by then. */
+ *  the newest minute is the one under way then. */
 export function sampleTime(range: 'recent' | 'hour', end: number, count: number, index: number): number {
   const back = count - 1 - index;
-  return range === 'recent' ? end - back : (Math.floor(end / 60) - 1 - back) * 60;
+  return range === 'recent' ? end - back : (Math.floor(end / 60) - back) * 60;
 }

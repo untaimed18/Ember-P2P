@@ -8,7 +8,7 @@
     formatDateTime,
     formatDecimal,
     formatNumber,
-    formatSpeed as formatRate,
+    formatLiveSpeed as formatRate,
     formatDurationSecs as formatDuration,
     formatElapsed,
     withTimeout,
@@ -19,6 +19,9 @@
   import { translateError } from '$lib/i18n';
 
   let stats = $state<TransferStats | null>(null);
+  /** The term whose explanation is open. A button rather than only a hover
+   *  title, so the keyboard and touch can reach it too. */
+  let openHelp = $state<string | null>(null);
   let loading = $state(true);
   let error: string | null = $state(null);
   let refreshInterval: ReturnType<typeof setInterval> | null = null;
@@ -167,6 +170,8 @@
     }, 2000);
     tickInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      // Stands still with the figures around it once the page calls them old.
+      if (failedLoads >= STALE_AFTER_FAILURES) return;
       tickCounter++;
     }, 1000);
     return () => {
@@ -221,6 +226,14 @@
     return formatDecimal(ratio, 2);
   }
 
+  /** What a ratio is judged on is what it shows, so 1.00 is never in the
+   *  warning colour, and not before enough has moved for it to mean anything. */
+  const RATIO_FROM_BYTES = 10 * 1024 * 1024;
+  function ratioTone(ratio: number | null, down: number, up: number): '' | 'ratio-good' | 'ratio-low' {
+    if (ratio === null || down + up < RATIO_FROM_BYTES) return '';
+    return Math.round(ratio * 100) >= 100 ? 'ratio-good' : 'ratio-low';
+  }
+
   let sessionRatioLabel = $derived(formatRatio(sessionRatio));
   let allTimeRatioLabel = $derived(formatRatio(allTimeRatio));
 
@@ -255,6 +268,13 @@
   // was six bar charts of it with nothing saying what any of them are or why
   // a large number there is fine.
   type OverheadRow = { key: string; label: string; help: string; value: number; cls: string };
+  /** The pointer or the keyboard is in the rows, or an explanation in them is
+   *  open: they keep the order they were in, so none moves as it is reached
+   *  for. A row that moves also loses the focus. */
+  let overheadPointed = $state(false);
+  let overheadFocused = $state(false);
+  let overheadHeld = $derived(overheadPointed || overheadFocused || (openHelp?.startsWith('oh-') ?? false));
+  let overheadOrder: string[] = [];
   let overheadRows = $derived.by<OverheadRow[]>(() => {
     if (!stats) return [];
     const rows: OverheadRow[] = [
@@ -265,7 +285,12 @@
       { key: 'epx', label: m.stats_overhead_epx(), help: m.stats_overhead_epx_help(), value: stats.overhead_epx ?? 0, cls: 'oh-epx' },
       { key: 'emberdht', label: m.stats_overhead_ember_dht(), help: m.stats_overhead_ember_dht_help(), value: stats.overhead_ember_dht ?? 0, cls: 'oh-ember-dht' },
     ];
-    return rows.sort((a, b) => b.value - a.value);
+    if (overheadHeld && overheadOrder.length > 0) {
+      return rows.sort((a, b) => overheadOrder.indexOf(a.key) - overheadOrder.indexOf(b.key));
+    }
+    rows.sort((a, b) => b.value - a.value);
+    overheadOrder = rows.map((row) => row.key);
+    return rows;
   });
 
   // Friendly "Apr 18, 2026" rendering for the cumulative-since label.
@@ -279,9 +304,20 @@
     });
   }
 
-  /** The term whose explanation is open. A button rather than only a hover
-   *  title, so the keyboard and touch can reach it too. */
-  let openHelp = $state<string | null>(null);
+  // Said in a region that is always on the page: one that arrives together
+  // with its text is often not read out.
+  let notice = $derived.by(() => {
+    if (!stats) return '';
+    if (failedLoads >= STALE_AFTER_FAILURES && lastLoadedAt > 0) {
+      return m.stats_stale_since({ time: formatClockTime(lastLoadedAt) });
+    }
+    if (networkStopped) return m.stats_stopped_since({ time: formatClockTime(stats.rate_history?.recent_end ?? 0) });
+    return '';
+  });
+
+  // Marked as unavailable rather than disabled, which would drop the keyboard
+  // focus of whoever just pressed it.
+  let refreshBusy = $derived(loading || manualLoads > 0);
 </script>
 
 {#snippet termButton(id: string, label: string)}
@@ -316,7 +352,13 @@
     <p class="page-subtitle">{m.stats_page_subtitle()}</p>
   </div>
   <div class="header-actions">
-    <button class="ghost" onclick={() => loadStats({ force: true })} disabled={loading || manualLoads > 0} aria-busy={manualLoads > 0}>
+    <button
+      class="ghost"
+      class:busy={refreshBusy}
+      onclick={() => { if (!refreshBusy) loadStats({ force: true }); }}
+      aria-disabled={refreshBusy}
+      aria-busy={manualLoads > 0}
+    >
       {#if manualLoads > 0}<span class="spinner xs" aria-hidden="true"></span>{/if}
       {m.common_refresh()}
     </button>
@@ -324,8 +366,9 @@
 </div>
 
 <div class="page-content">
+  <p class="stale-hint" class:quiet={!notice} role="status">{notice}</p>
   {#if loading}
-    <div class="empty-state">
+    <div class="empty-state" role="status">
       <div class="spinner lg"></div>
       <p>{m.stats_loading()}</p>
     </div>
@@ -335,18 +378,18 @@
          which meant it alone ignored the theme's error treatment. -->
     <div class="empty-state">
       <p class="empty-title">{error}</p>
-      <button class="empty-action" onclick={() => loadStats({ force: true })} disabled={manualLoads > 0} aria-busy={manualLoads > 0}>
+      <button
+        class="empty-action"
+        class:busy={manualLoads > 0}
+        onclick={() => { if (manualLoads === 0) loadStats({ force: true }); }}
+        aria-disabled={manualLoads > 0}
+        aria-busy={manualLoads > 0}
+      >
         {#if manualLoads > 0}<span class="spinner xs" aria-hidden="true"></span>{/if}
         {m.common_retry()}
       </button>
     </div>
   {:else if stats}
-    {#if failedLoads >= STALE_AFTER_FAILURES && lastLoadedAt > 0}
-      <p class="stale-hint" role="status">{m.stats_stale_since({ time: formatClockTime(lastLoadedAt) })}</p>
-    {:else if networkStopped}
-      <p class="stale-hint" role="status">{m.stats_stopped_since({ time: formatClockTime(stats.rate_history?.recent_end ?? 0) })}</p>
-    {/if}
-
     <!-- Hero cards -->
     <div class="hero-row">
       <div class="stat-card hero-card">
@@ -399,11 +442,15 @@
           </svg>
         </div>
         <div class="hero-body">
-          <span class="value" class:ratio-good={sessionRatio !== null && sessionRatio >= 1} class:ratio-low={sessionRatio !== null && sessionRatio < 1}>{sessionRatioLabel}</span>
-          <span class="label">{m.stats_session_upload_ratio()}</span>
+          <span class="value {ratioTone(sessionRatio, stats.session_downloaded, stats.session_uploaded)}">{sessionRatioLabel}</span>
+          <span class="term-row label">
+            {m.stats_session_upload_ratio()}
+            {@render termButton('ratio', m.stats_session_upload_ratio())}
+          </span>
         </div>
       </div>
     </div>
+    {@render termHelp('ratio', m.stats_ratio_help())}
 
     <RateGraph history={stats.rate_history} />
 
@@ -505,8 +552,11 @@
           <span class="cum-value">{formatNumber(stats.cum_completed_up + stats.session_completed_up)}</span>
         </div>
         <div class="cum-item">
-          <span class="cum-label">{m.stats_upload_download_ratio()}</span>
-          <span class="cum-value" class:ratio-good={allTimeRatio !== null && allTimeRatio >= 1} class:ratio-low={allTimeRatio !== null && allTimeRatio < 1}>{allTimeRatioLabel}</span>
+          <span class="term-row cum-label">
+            {m.stats_upload_download_ratio()}
+            {@render termButton('ratio-total', m.stats_upload_download_ratio())}
+          </span>
+          <span class="cum-value {ratioTone(allTimeRatio, totalDown, totalUp)}">{allTimeRatioLabel}</span>
         </div>
         <div class="cum-item">
           <span class="cum-label">{m.stats_total_overhead()}</span>
@@ -521,6 +571,7 @@
         </div>
       </div>
       {@render termHelp('whole-files-total', m.stats_whole_files_help())}
+      {@render termHelp('ratio-total', m.stats_ratio_help())}
       {@render termHelp('relayed-total', m.stats_relayed_help())}
     </section>
 
@@ -536,7 +587,14 @@
         <span class="head-aside">{m.stats_overhead_session_aside()} · {m.stats_overhead_total({ bytes: formatBytes(totalOverhead) })}</span>
       </div>
 
-      <div class="overhead-bars">
+      <div
+        class="overhead-bars"
+        role="presentation"
+        onpointerenter={() => (overheadPointed = true)}
+        onpointerleave={() => (overheadPointed = false)}
+        onfocusin={(e) => (overheadFocused = e.target instanceof Element && e.target.matches(':focus-visible'))}
+        onfocusout={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) overheadFocused = false; }}
+      >
         {#each overheadRows as row (row.key)}
           <div class="oh-row">
             <span class="term-row">
@@ -595,9 +653,9 @@
             <span class="head-aside">{m.stats_live_counters()}</span>
           {/if}
         </div>
-        {#if failedRepLoads >= STALE_AFTER_FAILURES}
-          <p class="stale-hint rep-stale" role="status">{m.stats_reputation_stale({ time: formatClockTime(repLoadedAt) })}</p>
-        {/if}
+        <p class="stale-hint rep-stale" class:quiet={failedRepLoads < STALE_AFTER_FAILURES} role="status">
+          {failedRepLoads >= STALE_AFTER_FAILURES ? m.stats_reputation_stale({ time: formatClockTime(repLoadedAt) }) : ''}
+        </p>
         <div class="reputation-row">
           <div class="rep-stat">
             <span class="term-row">
@@ -663,6 +721,20 @@
     margin: 0;
     font-size: var(--font-size-sm);
     color: var(--warning);
+  }
+  /* Nothing to say: there for screen readers, taking no room. */
+  .stale-hint.quiet { position: absolute; margin: 0; }
+
+  /* As a disabled button looks, under the pointer too. */
+  .empty-action.busy,
+  .header-actions .ghost.busy,
+  .header-actions .ghost.busy:hover:not(:disabled) {
+    background: var(--bg-disabled);
+    color: var(--text-disabled);
+    border-color: var(--border);
+    box-shadow: none;
+    opacity: 0.7;
+    cursor: not-allowed;
   }
 
   /* ---- Hero row ---- */
@@ -834,16 +906,19 @@
   .ratio-low  { color: var(--warning); }
 
   /* ---- Overhead bars ---- */
+  /* One grid for every row, so all bars start and end together and equal
+     shares are equally long, whatever the labels. */
   .overhead-bars {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
     gap: 10px;
   }
+  .overhead-bars > :global(p) { grid-column: 1 / -1; }
   .oh-row {
     display: grid;
-    grid-template-columns: max-content minmax(0, 1fr) 90px;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
-    gap: 10px;
   }
   .oh-label {
     font-size: var(--font-size-sm);
@@ -852,7 +927,7 @@
   }
   /* Label and figure on one line, the bar under them. */
   @container stats (max-width: 520px) {
-    .oh-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .oh-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
     .oh-track { grid-area: 2 / 1 / 3 / 3; }
     .oh-label { white-space: normal; }
   }

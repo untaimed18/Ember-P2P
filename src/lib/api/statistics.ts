@@ -44,6 +44,8 @@ export interface RateHistory {
   recent: [number, number][];
   /** One average per completed minute, the last hour. */
   minutes: [number, number][];
+  /** The minute under way. */
+  minute?: [number, number];
 }
 
 export async function getStatistics(): Promise<TransferStats> {
