@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "Bei Dateien, die für alle freigegeben sind, werden Ihre Bewertung und Ihr Kommentar wie bei eMule auch im KAD-Netzwerk veröffentlicht.",
   "error_sharing_undo_gone": "Das lässt sich nicht mehr rückgängig machen",
   "library_undo_left_one": "{count} Datei wurde noch gehasht oder hat sich seitdem geändert und bleibt daher „Nicht freigegeben“",
-  "library_undo_left_other": "{count} Dateien wurden noch gehasht oder haben sich seitdem geändert und bleiben daher „Nicht freigegeben“"
+  "library_undo_left_other": "{count} Dateien wurden noch gehasht oder haben sich seitdem geändert und bleiben daher „Nicht freigegeben“",
+  "library_drop_own_data": "„{folder}“ kann nicht freigegeben werden, weil Ember darin seine eigenen Daten aufbewahrt. Geben Sie stattdessen die gewünschten Ordner darin frei.",
+  "library_save_failing": "Ember konnte die Einträge Ihrer Bibliothek zweimal in Folge nicht speichern. Prüfen Sie, ob der Datenträger voll ist. Bis das Speichern gelingt, können letzte Änderungen und Summen beim Beenden verloren gehen.",
+  "library_digest_backfill_stopped": "Dateiprüfungen im Hintergrund angehalten. „Neu laden“ setzt sie fort."
 }

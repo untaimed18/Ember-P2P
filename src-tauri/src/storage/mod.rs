@@ -2,6 +2,7 @@ pub mod category_folders;
 pub mod config;
 pub mod database;
 pub mod deferred_removals;
+pub mod early_uploads;
 pub mod identity;
 pub mod ipfilter_edits;
 pub mod known_files;

@@ -19,6 +19,7 @@
     stopHashing,
     previewStopHashing,
     hashTopUpStatus,
+    stopHashTopUp,
     resumeHashing,
     setFilePriority,
     unshareFile,
@@ -2200,6 +2201,14 @@
     if (scanning || hashProgress) {
       stopConfirmVisible = true;
     }
+  }
+
+  async function handleStopTopUp() {
+    try {
+      await stopHashTopUp();
+      hashTopUp = null;
+      toastInfo(m.library_digest_backfill_stopped());
+    } catch (e: unknown) { toastError(toErr(e)); }
   }
 
   function handleStopCancel() {
@@ -6445,13 +6454,14 @@
         </div>
       {/if}
     {:else if hashTopUp}
-      <!-- Deliberately not the scan banner: no spinner, no Stop button, and it
+      <!-- Deliberately not the scan banner: no spinner, and it
            does not claim the Library is incomplete. Every file counted here is
            already shared, searchable and downloadable; what is being added is
            an AICH root, an Ember digest, or both — repair and verification data
            for whoever downloads it, never a condition of serving it. -->
       <div class="backfill-note">
-        {m.library_digest_backfill({ current: formatNumber(hashTopUp[0]), total: formatNumber(hashTopUp[1]) })}
+        <span class="backfill-text">{m.library_digest_backfill({ current: formatNumber(hashTopUp[0]), total: formatNumber(hashTopUp[1]) })}</span>
+        <button class="scan-btn stop-btn" onclick={handleStopTopUp}>{m.common_stop()}</button>
       </div>
     {/if}
     {#if stopConfirmVisible}
@@ -7721,7 +7731,11 @@
   .scan-text { flex: 1; }
   /* Quieter than `.scan-banner` on purpose: this is an explanation for disk
      activity, not a state the user is waiting on. */
+  .backfill-text { flex: 1 1 auto; min-width: 0; }
   .backfill-note {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     padding: 5px 12px;
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);

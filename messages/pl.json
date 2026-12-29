@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "W przypadku plików udostępnianych wszystkim twoja ocena i komentarz są też publikowane w sieci KAD, tak jak w eMule.",
   "error_sharing_undo_gone": "Tego nie można już cofnąć",
   "library_undo_left_one": "{count} plik był jeszcze haszowany lub zmienił się od tego czasu, więc pozostaje „Nieudostępniony”",
-  "library_undo_left_other": "Pliki, które były jeszcze haszowane lub zmieniły się od tego czasu i pozostają „Nieudostępnione”: {count}"
+  "library_undo_left_other": "Pliki, które były jeszcze haszowane lub zmieniły się od tego czasu i pozostają „Nieudostępnione”: {count}",
+  "library_drop_own_data": "Nie można udostępnić „{folder}”, ponieważ Ember trzyma tam własne dane. Udostępnij zamiast tego wybrane foldery wewnątrz.",
+  "library_save_failing": "Ember dwa razy z rzędu nie zdołał zapisać danych biblioteki. Sprawdź, czy dysk nie jest pełny. Dopóki zapis się nie uda, ostatnie zmiany i sumy mogą przepaść po zamknięciu programu.",
+  "library_digest_backfill_stopped": "Zatrzymano sprawdzanie plików w tle. „Załaduj ponownie” je wznowi."
 }

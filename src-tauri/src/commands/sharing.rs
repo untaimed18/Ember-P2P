@@ -324,6 +324,33 @@ pub(crate) fn is_hash_cancellation(error: &anyhow::Error, cancel_flag: &AtomicBo
     cancel_flag.load(Ordering::Relaxed) || error.root_cause().to_string() == "cancelled"
 }
 
+/// Whether the row at `path` was there when a walk began (`before`) and is not
+/// any more: renamed, moved or deleted in Ember since. The walk may have found
+/// the file before that, and would put it back beside its new name.
+fn row_gone_since(index: &LocalIndex, before: &HashSet<u64>, path: &str) -> bool {
+    before.contains(&crate::sharing::paged_cycle::fingerprint(path)) && index.get_by_path(path).is_none()
+}
+
+/// The rows under `folders` that were not indexed yet when a walk began
+/// (`before`) and that it did not find (`found`), both as path fingerprints.
+fn rows_added_since(
+    index: &LocalIndex,
+    before: &HashSet<u64>,
+    found: &HashSet<u64>,
+    folders: &[String],
+) -> Vec<FileInfo> {
+    index
+        .all_files()
+        .iter()
+        .filter(|file| {
+            let print = crate::sharing::paged_cycle::fingerprint(&file.path);
+            !before.contains(&print) && !found.contains(&print)
+        })
+        .filter(|file| file_in_shared_folders(&file.path, folders))
+        .cloned()
+        .collect()
+}
+
 /// Whether a row still wants one of the background repairs.
 ///
 /// The startup path in `lib.rs` resolves `known.met` itself rather than going
@@ -2710,7 +2737,7 @@ pub(crate) async fn reconcile_shared_folder_roots(
         // guarantees every newly-added root is picked up without duplicating
         // the per-folder scan machinery here.
         let state_ref = app.state::<AppState>();
-        match reload_shared_files(app.clone(), state_ref).await {
+        match reload_library(app.clone(), state_ref).await {
             // Another pass holds the scan slot, and it was planned without
             // these roots, so nothing would ever have scanned them. Wait it out
             // with a scan of just these.
@@ -3867,13 +3894,25 @@ const BACKFILL_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(2
 /// is: it is keyed on the library, not on whichever scan happened to notice.
 static HASH_TOP_UP: std::sync::OnceLock<tokio::sync::Mutex<HashTopUp>> = std::sync::OnceLock::new();
 
+/// Reads of a file in the background pass before it waits for a restart. A file
+/// open elsewhere is free later on; one on a failing disk is a whole read each
+/// time.
+const TOP_UP_TRIES: u8 = 3;
+
 #[derive(Default)]
 struct HashTopUp {
     running: bool,
     cancel: Option<Arc<AtomicBool>>,
+    /// Wanted again before the worker told to stop had ended; it goes on then.
+    restart: bool,
+    /// The user stopped it. Scans then add to the queue without starting it,
+    /// until a Reload or Resume.
+    held: bool,
     /// Paths already queued or done this session, so overlapping scans of the
     /// same folders do not hash the same file twice.
     seen: HashSet<String>,
+    /// How often each file could not be read, up to [`TOP_UP_TRIES`].
+    failed: std::collections::HashMap<String, u8>,
     /// Content hashes this pass already has a file queued for.
     ///
     /// Both repairs are derived from the bytes, so one answer covers every copy
@@ -3891,6 +3930,14 @@ struct HashTopUp {
     queued: Vec<TopUpRow>,
     done: usize,
     total: usize,
+}
+
+impl HashTopUp {
+    /// Let a later scan offer `row` again.
+    fn release(&mut self, row: &TopUpRow) {
+        self.seen.remove(&crate::search::index::normalize_path_key(&row.path));
+        self.queued_hashes.remove(&row.hash.to_ascii_lowercase());
+    }
 }
 
 fn hash_top_up() -> &'static tokio::sync::Mutex<HashTopUp> {
@@ -3921,6 +3968,14 @@ pub(crate) async fn queue_hash_top_up(app: crate::host::AppHandle, files: &[File
         return;
     }
     let mut state = hash_top_up().lock().await;
+    // Again now that nobody can stop it in between: both are set before the
+    // pass is told to stop, which takes this lock.
+    {
+        let app_state = app.state::<AppState>();
+        if app_state.hashing_paused.load(Ordering::Acquire) || app_state.bw_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+    }
     for file in files {
         // A row with no ed2k hash has never been hashed and belongs to the
         // scan, not here; a row with both top-ups already present would be a
@@ -3946,7 +4001,10 @@ pub(crate) async fn queue_hash_top_up(app: crate::host::AppHandle, files: &[File
         state.total += 1;
         state.queued.push(row);
     }
-    if state.running || state.queued.is_empty() {
+    if state.running && !state.held && state.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        state.restart = true;
+    }
+    if state.running || state.held || state.queued.is_empty() {
         return;
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -3992,7 +4050,8 @@ pub(crate) fn hash_top_up_running() -> bool {
 /// never computed is simply still missing one, and the next launch finds it
 /// again.
 pub(crate) async fn cancel_hash_top_up() {
-    let state = hash_top_up().lock().await;
+    let mut state = hash_top_up().lock().await;
+    state.restart = false;
     if let Some(cancel) = state.cancel.as_ref() {
         cancel.store(true, Ordering::Relaxed);
     }
@@ -4001,7 +4060,7 @@ pub(crate) async fn cancel_hash_top_up() {
 /// `(done, total)` for the Library's status line, or `None` when idle.
 pub(crate) async fn hash_top_up_progress() -> Option<(usize, usize)> {
     let state = hash_top_up().lock().await;
-    state.running.then_some((state.done, state.total))
+    (state.running && !state.held).then_some((state.done, state.total))
 }
 
 /// Fill in missing AICH roots and Ember digests, quietly, for as long as it
@@ -4018,7 +4077,7 @@ pub(crate) async fn hash_top_up_progress() -> Option<(usize, usize)> {
 /// and is served throughout, so there is no pending id to finalize, nothing to
 /// abandon on failure, and cancelling costs only the work not yet done. A file
 /// that fails, or that changed underneath us, is just left for next time.
-async fn run_hash_top_up(app: crate::host::AppHandle, cancel: Arc<AtomicBool>) {
+async fn run_hash_top_up(app: crate::host::AppHandle, mut cancel: Arc<AtomicBool>) {
     let state = app.state::<AppState>();
     let local_index = state.local_index.clone();
     let file_cache = state.cached_shared_files.clone();
@@ -4038,6 +4097,10 @@ async fn run_hash_top_up(app: crate::host::AppHandle, cancel: Arc<AtomicBool>) {
         // later scan happened to queue more.
         let batch = {
             let mut backfill = hash_top_up().lock().await;
+            if std::mem::take(&mut backfill.restart) {
+                cancel = Arc::new(AtomicBool::new(false));
+                backfill.cancel = Some(cancel.clone());
+            }
             let batch = std::mem::take(&mut backfill.queued);
             if batch.is_empty() || cancel.load(Ordering::Relaxed) {
                 // Cancelled with work still queued — put it back rather than
@@ -4099,7 +4162,12 @@ async fn run_hash_top_up(app: crate::host::AppHandle, cancel: Arc<AtomicBool>) {
                 NextHash::Done => break,
             };
             if cancel.load(Ordering::Relaxed) {
+                let index = started.index;
                 pipeline.drain_started(started);
+                // As for the reads abandoned below: a later scan may offer it.
+                let mut backfill = hash_top_up().lock().await;
+                backfill.done = backfill.done.saturating_add(1);
+                backfill.release(&batch[index]);
                 break;
             }
             let file = &batch[started.index];
@@ -4193,7 +4261,20 @@ async fn run_hash_top_up(app: crate::host::AppHandle, cancel: Arc<AtomicBool>) {
                             updated_since_reconcile += 1;
                         }
                     }
-                    _ => debug!("Hash top-up failed for {}: {e}", file.name),
+                    _ if is_hash_cancellation(&e, &cancel) => {
+                        hash_top_up().lock().await.release(file);
+                    }
+                    _ => {
+                        debug!("Hash top-up failed for {}: {e}", file.name);
+                        // Offered again by a later scan, a few times.
+                        let key = crate::search::index::normalize_path_key(&file.path);
+                        let mut backfill = hash_top_up().lock().await;
+                        let tries = backfill.failed.entry(key).or_insert(0);
+                        *tries += 1;
+                        if *tries < TOP_UP_TRIES {
+                            backfill.release(file);
+                        }
+                    }
                 },
                 Err(e) => warn!("Hash top-up task panicked for {}: {e}", file.name),
             }
@@ -4283,12 +4364,7 @@ async fn run_hash_top_up(app: crate::host::AppHandle, cancel: Arc<AtomicBool>) {
                 .saturating_add(abandoned.len());
             for index in abandoned {
                 if let Some(file) = batch.get(index) {
-                    backfill
-                        .seen
-                        .remove(&crate::search::index::normalize_path_key(&file.path));
-                    backfill
-                        .queued_hashes
-                        .remove(&file.hash.to_ascii_lowercase());
+                    backfill.release(file);
                 }
             }
             for index in unstarted {
@@ -5751,8 +5827,11 @@ pub(crate) async fn add_shared_folder_approved(
                 ),
             )
         };
+        let walk_stop = cancel_flag.clone();
         let discovery = match tokio::task::spawn_blocking(move || {
-            FileIndexer::discover_root_page_in(&discover_path, None, scope.as_ref())
+            crate::sharing::indexer::stoppable(&walk_stop, || {
+                FileIndexer::discover_root_page_in(&discover_path, None, scope.as_ref())
+            })
         })
         .await
         {
@@ -6600,8 +6679,20 @@ pub async fn share_dropped_paths(app: crate::host::AppHandle, paths: Vec<std::pa
         let mut broad: Vec<String> = Vec::new();
         let mut parents: Vec<String> = Vec::new();
         let mut files: Vec<String> = Vec::new();
+        // Folders with Ember's own data in them, which cannot be shared. Asking
+        // "Share anyway?" about one and then refusing it told the user nothing.
+        let mut own_data: Vec<String> = Vec::new();
+        let data_dir = crate::storage::paths::resolve_data_dir();
+        let data_dir = data_dir.canonicalize().unwrap_or(data_dir);
+        let holds_own_data =
+            |dir: &std::path::Path| dir.canonicalize().is_ok_and(|dir| data_dir.starts_with(dir));
         for path in paths {
-            if path.is_dir() {
+            if path.is_dir() && holds_own_data(&path) {
+                own_data.push(path.to_string_lossy().into_owned());
+            } else if let Some(parent) = path.parent().filter(|parent| path.is_file() && holds_own_data(parent)) {
+                // Its folder would have to be shared for it.
+                own_data.push(parent.to_string_lossy().into_owned());
+            } else if path.is_dir() {
                 // Compare canonically, or a drop of `C:\Users\you\..\you` walks
                 // straight past the check it is here to fail.
                 let covers_home = path
@@ -6625,14 +6716,23 @@ pub async fn share_dropped_paths(app: crate::host::AppHandle, paths: Vec<std::pa
             list.sort();
             list.dedup();
         }
-        (folders, broad, parents, files)
+        (folders, broad, parents, files, own_data)
     })
     .await;
-    let Ok((folders, broad, parents, files)) = sorted else {
+    let Ok((folders, broad, parents, files, own_data)) = sorted else {
         return;
     };
 
+    if let Some(folder) = own_data.first() {
+        let _ = app.emit(
+            "shared-folder-drop-rejected",
+            serde_json::json!({ "reason": "own_data", "folder": folder }),
+        );
+    }
     if folders.is_empty() && broad.is_empty() && parents.is_empty() {
+        if !own_data.is_empty() {
+            return;
+        }
         // Every path vanished between the drop and the stat, or none of them was
         // a file or a directory. Saying nothing is the one remaining way a drop
         // can look exactly like one the app never received.
@@ -7708,7 +7808,7 @@ async fn scan_reapproved_folders(app: &crate::host::AppHandle, folders: &[String
         info!("Hashing is stopped; re-approved shared folders will be scanned on resume");
         return true;
     }
-    match reload_shared_files(app.clone(), state).await {
+    match reload_library(app.clone(), state).await {
         Err(error) if error.contains("sharing_reload_in_flight") => {
             tokio::spawn(settle_recheck_without_watcher(
                 app.clone(),
@@ -8945,6 +9045,16 @@ pub async fn reload_shared_files(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
 ) -> Result<(), String> {
+    hash_top_up().lock().await.held = false;
+    reload_library(app, state).await
+}
+
+/// [`reload_shared_files`] on Ember's own account, which leaves the background
+/// checks stopped if the user stopped them.
+pub(crate) async fn reload_library(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+) -> Result<(), String> {
     reload_shared_files_page(app, &state, MAX_CHAINED_SCAN_PAGES, None).await
 }
 
@@ -9325,7 +9435,7 @@ async fn reload_when_free(app: crate::host::AppHandle) {
         {
             return;
         }
-        match reload_shared_files(app.clone(), state).await {
+        match reload_library(app.clone(), state).await {
             Err(error) if error.contains("sharing_reload_in_flight") => {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(RELOAD_BUSY_RETRY_MAX);
@@ -9590,6 +9700,30 @@ async fn reload_shared_files_page(
             discovery_allowlists.clone()
         };
 
+        let walk_stop = cancel_flag.clone();
+        // What was indexed before the folders are walked. A download that
+        // finishes meanwhile gets a row the walk may have passed already, and
+        // not being found is no reason to take that one away. A rescan of a few
+        // paths is over too soon for that; one of a whole folder is not.
+        let walks_whole_folder = scope.as_ref().is_none_or(|paths| {
+            paths.iter().any(|path| {
+                let path = path.to_string_lossy();
+                folders.iter().any(|folder| paths_equal_ignore_case(folder, &path))
+            })
+        });
+        let indexed_before: Option<HashSet<u64>> = if !walks_whole_folder {
+            None
+        } else {
+            let index = local_index.read().await;
+            Some(
+                index
+                    .all_files()
+                    .iter()
+                    .map(|file| crate::sharing::paged_cycle::fingerprint(&file.path))
+                    .collect(),
+            )
+        };
+
         // `truncated` gates the user-facing cap warning; `incomplete` gates
         // reconciliation, per folder. A resumed page is always partial but only
         // rarely truncated, so they cannot share one flag.
@@ -9648,11 +9782,13 @@ async fn reload_shared_files_page(
             for folder in &discovery_folders {
                 let key = crate::search::index::normalize_path_key(folder);
                 let cursor = discovery_cursors.get(&key).cloned();
-                let result = FileIndexer::discover_root_page_in(
-                    folder,
-                    cursor.as_deref(),
-                    scopes.for_root(folder),
-                );
+                let result = crate::sharing::indexer::stoppable(&walk_stop, || {
+                    FileIndexer::discover_root_page_in(
+                        folder,
+                        cursor.as_deref(),
+                        scopes.for_root(folder),
+                    )
+                });
                 truncated |= result.reached_file_cap();
                 if result.partial {
                     incomplete.push(folder.clone());
@@ -9925,8 +10061,27 @@ async fn reload_shared_files_page(
         let (finished_cycles, doomed_rows) =
             spare_rows_back_on_disk(&local_index, finished_cycles, reloaded_folders.clone(), recheck_lists).await;
         let authoritative = authoritative_folders(&reloaded_folders, &discovery_incomplete);
+        let found: HashSet<u64> = if indexed_before.is_some() {
+            discovered
+                .iter()
+                .map(|file| crate::sharing::paged_cycle::fingerprint(&file.path))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let (removed_fresh_hashes, placeholders_before_pass, unpublish) = {
             let mut index = local_index.write().await;
+            if let Some(indexed_before) = &indexed_before {
+                discovered.retain(|file| !row_gone_since(&index, indexed_before, &file.path));
+                let added = rows_added_since(&index, indexed_before, &found, &reloaded_folders);
+                // A paged cycle that began with this walk counts them as
+                // indexed, and would take them for missing at its end.
+                crate::sharing::paged_cycle::cycles()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .note_found(added.iter().map(|file| file.path.as_str()));
+                discovered.extend(added);
+            }
             let placeholders_before_pass = unhashed_placeholders_under(&index, &reloaded_folders);
             let before = (!authoritative.is_empty() || !settling.is_empty() || !finished_cycles.is_empty()).then(|| {
                 index
@@ -10434,6 +10589,26 @@ pub async fn stop_hashing(state: crate::host::State<'_, AppState>) -> Result<Vec
     }
     info!("Stop hashing requested, cancelled {count} active tasks");
     Ok(result)
+}
+
+/// Whether the Library's records could not be saved the last times. The event
+/// that says so as it happens finds nobody where no page is open.
+#[ember_macros::command]
+pub async fn get_library_save_failing() -> Result<bool, String> {
+    Ok(crate::network::library_save_failing())
+}
+
+/// Stop the background digest pass alone, until a Reload. Unlike
+/// [`stop_hashing`] this pauses nothing else: new files are still hashed.
+#[ember_macros::command]
+pub async fn stop_hash_top_up() -> Result<(), String> {
+    let mut state = hash_top_up().lock().await;
+    state.held = true;
+    state.restart = false;
+    if let Some(cancel) = state.cancel.as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// How far along the background hash top-up is, or `None` when it is not
@@ -12822,6 +12997,28 @@ mod tests {
 
     /// One folder past the page cap must not keep every other folder's deleted
     /// files in the index: each folder whose own page is complete reconciles.
+    #[test]
+    fn a_row_added_during_a_walk_outlives_it() {
+        let root = if cfg!(windows) { "C:\\dl" } else { "/dl" };
+        let sep = std::path::MAIN_SEPARATOR;
+        let at = |name: &str| format!("{root}{sep}{name}");
+        let print = |path: &String| crate::sharing::paged_cycle::fingerprint(path);
+        let mut index = LocalIndex::new();
+        for name in ["old.bin", "deleted.bin", "finished.bin", "found.bin"] {
+            index.add_file(indexed_file(&at(name), &format!("{name:0<32}")));
+        }
+        let before: HashSet<u64> = ["old.bin", "deleted.bin"].map(|name| print(&at(name))).into();
+        let found: HashSet<u64> = ["old.bin", "found.bin"].map(|name| print(&at(name))).into();
+        let kept = rows_added_since(&index, &before, &found, &[root.to_string()]);
+        assert_eq!(kept.iter().map(|file| file.path.clone()).collect::<Vec<_>>(), [at("finished.bin")]);
+        assert!(rows_added_since(&index, &before, &found, &["/elsewhere".to_string()]).is_empty());
+
+        assert!(!row_gone_since(&index, &before, &at("old.bin")));
+        assert!(!row_gone_since(&index, &before, &at("new-on-disk.bin")), "never had a row");
+        index.remove_file_by_path(&at("old.bin"));
+        assert!(row_gone_since(&index, &before, &at("old.bin")), "renamed or deleted in Ember");
+    }
+
     /// The Undo of unsharing a folder puts its lists back as they were, and
     /// leaves alone one the user has changed since.
     #[test]

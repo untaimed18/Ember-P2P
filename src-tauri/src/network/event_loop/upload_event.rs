@@ -130,6 +130,16 @@ fn note_no_known_record(index: &LocalIndex, hash_hex: &str, what: &str) {
     }
 }
 
+/// Whether `hash_hex` is being downloaded: what else is served without a record,
+/// a feed's list say, gets none later either.
+async fn is_downloading(transfer_manager: &RwLock<TransferManager>, hash_hex: &str) -> bool {
+    let manager = transfer_manager.read().await;
+    manager.active.values().chain(manager.queue.iter()).any(|transfer| {
+        transfer.direction == TransferDirection::Download
+            && transfer.file_hash.eq_ignore_ascii_case(hash_hex)
+    })
+}
+
 /// Free a friend's outbound-dial slot when the attempt that reserved it ends.
 /// An attempt that outlived its reservation (pruned at ten minutes, or
 /// replaced by a newer dial) finds a different instant there and leaves it.
@@ -293,6 +303,9 @@ pub(in crate::network) async fn on_upload_event(
                 file_hash.copy_from_slice(&bytes);
                 let persisted_alltime = known_files
                     .add_all_time_transferred(&file_hash, uploaded_bytes);
+                if !persisted_alltime && is_downloading(transfer_manager, &hash_hex).await {
+                    crate::storage::early_uploads::add(&file_hash, uploaded_bytes, 0, 0);
+                }
                 let counters = {
                     let mut index = local_index.write().await;
                     if !persisted_alltime {
@@ -359,6 +372,9 @@ pub(in crate::network) async fn on_upload_event(
                         inc_requests,
                         inc_accepted,
                     );
+                    if !persisted_alltime && is_downloading(transfer_manager, file_hash).await {
+                        crate::storage::early_uploads::add(&fh, 0, inc_requests, inc_accepted);
+                    }
                     let counters = {
                         let mut idx = local_index.write().await;
                         if !persisted_alltime {

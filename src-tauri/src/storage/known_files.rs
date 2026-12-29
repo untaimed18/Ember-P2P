@@ -2324,7 +2324,15 @@ impl KnownFileList {
             let mut tag_count: u32 = 0;
 
             if !record.file_name.is_empty() {
-                write_string_tag(&mut tags, FT_FILENAME, &record.file_name)?;
+                // eMule reads a name without the mark in the local code page,
+                // garbling any that is not plain ASCII, and then hashes the
+                // file again for want of a record under its name.
+                if record.file_name.is_ascii() {
+                    write_string_tag(&mut tags, FT_FILENAME, &record.file_name)?;
+                } else {
+                    let marked = format!("\u{FEFF}{}", record.file_name);
+                    write_string_tag(&mut tags, FT_FILENAME, &marked)?;
+                }
                 tag_count += 1;
             }
             write_u32_tag(&mut tags, FT_EMBER_TAGSET, EMBER_TAGSET_EMULE_IDS)?;
@@ -2879,13 +2887,50 @@ pub fn migrate_aich_v2(data_dir: &Path) {
 /// Return the file's last-modification time in nanoseconds since the Unix
 /// epoch, or None if the file doesn't exist or the filesystem doesn't
 /// expose a modified timestamp.
-fn mtime_ns(path: &Path) -> Option<u64> {
+pub(crate) fn mtime_ns(path: &Path) -> Option<u64> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
     mtime
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_nanos() as u64)
+}
+
+/// The time of the known.met that `index`, the start of a known_paths.dat, was
+/// saved beside; see [`KnownFileList::load_path_index`].
+pub(crate) fn path_index_pair_ns(index: &[u8]) -> Option<u64> {
+    let version = *index.get(4)?;
+    if !index.starts_with(b"NXPI") || !(2..=3).contains(&version) {
+        return None;
+    }
+    Some(u64::from_le_bytes(index.get(5..13)?.try_into().ok()?))
+}
+
+/// Give the known.met in `dir` the time its path index was saved beside. For a
+/// pair that was copied together: the copy has a time of its own, and the index
+/// would be taken for another catalog's and every renamed file hashed again.
+pub(crate) fn pair_path_index(dir: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, Write};
+    let (catalog, index) = (dir.join("known.met"), dir.join("known_paths.dat"));
+    let mut head = [0u8; 13];
+    std::fs::File::open(&index)?.read_exact(&mut head)?;
+    let Some(ns) = path_index_pair_ns(&head).filter(|ns| *ns > 0) else {
+        return Ok(());
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&catalog)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns))?;
+    // A file system with coarser times has rounded it. The index then takes
+    // the time the catalog did get.
+    let got = mtime_ns(&catalog).ok_or_else(|| std::io::Error::other("known.met has no time"))?;
+    if got != ns {
+        let mut index = std::fs::OpenOptions::new().write(true).open(&index)?;
+        index.seek(std::io::SeekFrom::Start(5))?;
+        index.write_all(&got.to_le_bytes())?;
+        index.sync_all()?;
+    }
+    Ok(())
 }
 
 fn write_string_tag(buf: &mut Vec<u8>, name_id: u8, value: &str) -> anyhow::Result<()> {
@@ -5058,6 +5103,55 @@ mod tests {
         assert!(error.is::<CatalogUnreadable>(), "{error}");
         drop(held);
         assert_eq!(KnownFileList::load_checked(&path).unwrap().file_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// eMule takes a name without the mark to be in the local code page.
+    #[test]
+    fn a_name_that_is_not_ascii_is_marked_for_emule() {
+        let dir = std::env::temp_dir().join(format!("ember-known-met-name-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known.met");
+        for (name, marked) in [("plain.bin", false), ("caf\u{e9} \u{444}.bin", true)] {
+            let _ = std::fs::remove_file(&path);
+            let mut list = KnownFileList::new();
+            let mut record = sample_record();
+            record.file_name = name.to_string();
+            let hash = record.file_hash;
+            list.add_or_update(record);
+            list.save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let with_mark = [&[0xEF, 0xBB, 0xBF], name.as_bytes()].concat();
+            assert_eq!(bytes.windows(with_mark.len()).any(|at| at == with_mark), marked, "{name}");
+            let loaded = KnownFileList::load_checked(&path).unwrap();
+            assert_eq!(loaded.find_by_hash(&hash).unwrap().file_name, name, "and read back without it");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Copied together, the two files are still each other's once the catalog
+    /// has its old time back.
+    #[test]
+    fn a_copied_pair_is_matched_again() {
+        let dir = std::env::temp_dir().join(format!("ember-known-met-pair-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known.met");
+        let mut list = KnownFileList::new();
+        list.add_or_update(sample_record());
+        list.save(&path).unwrap();
+        let index = std::fs::read(dir.join("known_paths.dat")).unwrap();
+        assert_eq!(path_index_pair_ns(&index), mtime_ns(&path));
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        assert!(KnownFileList::load_checked(&path).unwrap().path_index.is_empty(), "taken for another's");
+        pair_path_index(&dir).unwrap();
+        assert!(!KnownFileList::load_checked(&path).unwrap().path_index.is_empty());
+        assert_eq!(path_index_pair_ns(b"NXPI\x01aaaaaaaa"), None, "version 1 has no time");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

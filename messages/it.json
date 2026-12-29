@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "Per i file condivisi con tutti, la tua valutazione e il tuo commento vengono pubblicati anche su KAD, come in eMule.",
   "error_sharing_undo_gone": "Non è più possibile annullare questa operazione",
   "library_undo_left_one": "{count} file era ancora in fase di hashing o è cambiato nel frattempo, quindi resta «Non condiviso»",
-  "library_undo_left_other": "{count} file erano ancora in fase di hashing o sono cambiati nel frattempo, quindi restano «Non condivisi»"
+  "library_undo_left_other": "{count} file erano ancora in fase di hashing o sono cambiati nel frattempo, quindi restano «Non condivisi»",
+  "library_drop_own_data": "«{folder}» non può essere condivisa perché Ember vi conserva i propri dati. Condividi invece le cartelle al suo interno che desideri.",
+  "library_save_failing": "Ember non è riuscito a salvare i dati della libreria per due volte di fila. Controlla che il disco non sia pieno. Finché il salvataggio non riesce, le modifiche e i totali recenti possono andare persi alla chiusura.",
+  "library_digest_backfill_stopped": "Controlli in background interrotti. «Ricarica» li riprende."
 }

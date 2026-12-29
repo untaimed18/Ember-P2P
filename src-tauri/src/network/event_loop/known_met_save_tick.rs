@@ -929,6 +929,27 @@ pub(in crate::network) async fn finish_known_met_save(
     }
 }
 
+/// Saves of known.met that failed in a row.
+static FAILED_SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the last two saves failed, for a page that was not there to hear it.
+pub(crate) fn library_save_failing() -> bool {
+    FAILED_SAVES.load(std::sync::atomic::Ordering::Relaxed) >= 2
+}
+
+/// Whether the user is to be told, given one more save's outcome: at the second
+/// failure in a row, and not again until one has worked. One alone is usually a
+/// backup tool or antivirus holding the file.
+fn save_failure_is_news(failed_before: &std::sync::atomic::AtomicU32, failed: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    if failed {
+        failed_before.fetch_add(1, Ordering::Relaxed) == 1
+    } else {
+        failed_before.store(0, Ordering::Relaxed);
+        false
+    }
+}
+
 /// A save reported back. Commands that arrived while it ran are picked up by
 /// the next one, which the loop starts on its next pass.
 pub(in crate::network) async fn on_known_met_save_result(
@@ -938,9 +959,19 @@ pub(in crate::network) async fn on_known_met_save_result(
     shared_friends_only_hashes: &upload_server::SharedFriendsOnlyHashes,
     known_met_save_in_flight: &mut bool,
     known_met_save_started_at: &mut Option<tokio::time::Instant>,
+    app_handle: &crate::host::AppHandle,
 ) {
     *known_met_save_in_flight = false;
     *known_met_save_started_at = None;
+    if save_failure_is_news(&FAILED_SAVES, result.result.is_err()) {
+        let _ = app_handle.emit("library-save-failing", ());
+    }
+    if matches!(result.result, Ok(true)) {
+        // After the records that took counts over, so a crash finds them in one
+        // of the two.
+        let data_dir = state.data_dir.clone();
+        tokio::task::spawn_blocking(move || crate::storage::early_uploads::save(&data_dir));
+    }
     let covered_commands = !state.catalog_commits.in_flight.is_empty();
     finish_known_met_save(&mut state.catalog_commits, known_files, result).await;
     if covered_commands {
@@ -1609,6 +1640,15 @@ mod tests {
         commits.begin_save(&mut known);
         commits.settle_saved(&mut known, true, &unrestricted());
         assert!(!commits.has_standing_unshares());
+    }
+
+    #[test]
+    fn the_user_hears_of_failing_saves_once() {
+        let failed = std::sync::atomic::AtomicU32::new(0);
+        let mut told = |ok: bool| save_failure_is_news(&failed, !ok);
+        assert_eq!([false, false, false].map(&mut told), [false, true, false]);
+        assert!(!told(true));
+        assert_eq!([false, false].map(&mut told), [false, true], "and again after one that worked");
     }
 
     #[test]

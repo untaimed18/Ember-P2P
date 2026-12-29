@@ -1620,6 +1620,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     {
         let data_dir = storage::paths::resolve_data_dir_with_app(&app_handle);
         storage::known_files::migrate_aich_v2(&data_dir);
+        storage::early_uploads::load(&data_dir);
         // Sealed bytes from the withdrawn room-attachment feature. The
         // rows that described them went with schema v34, so without
         // this the blobs are unreferenced files nothing will ever open
@@ -2015,7 +2016,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                             None => {
                                 let turn = sharing::disk::walk_turn(std::path::Path::new(&f));
                                 let _walking = turn.lock().unwrap_or_else(|e| e.into_inner());
-                                let result = FileIndexer::discover_directory_page_in(
+                                let result = FileIndexer::discover_pages_in(
                                     &f,
                                     cursor.as_deref(),
                                     scope.as_ref(),
@@ -2052,6 +2053,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         let mut refused_roots: Vec<String> = Vec::new();
         // Read nothing of: a drive not plugged in, a share offline.
         let mut unreachable_roots: Vec<String> = Vec::new();
+        // Inside a share that was read, and could not be listed themselves.
+        let mut unreadable_folders: Vec<String> = Vec::new();
         for (folder, handle) in discovery_handles {
             match handle.await {
                 Ok((refused, gone, result)) => {
@@ -2084,6 +2087,9 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                         );
                     }
                     startup_cursor_updates.insert(folder, result.next_cursor);
+                    // What a folder that could not be listed holds is unknown,
+                    // not gone, as for a whole share that is away.
+                    unreadable_folders.extend(result.unreadable);
                     all_discovered.extend(result.files);
                 }
                 Err(e) => {
@@ -2253,8 +2259,9 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         // the Library had loaded, and a feed saved or published then
         // dropped every item on it for good.
         let hydrate_paged = startup_cursor_updates.values().any(Option::is_some);
-        if hydrate_paged || !unreachable_roots.is_empty() {
+        if hydrate_paged || !unreachable_roots.is_empty() || !unreadable_folders.is_empty() {
             let hydration_unreachable = unreachable_roots.clone();
+            let hydration_unreadable = unreadable_folders.clone();
             let mut known_paths = all_discovered
                 .iter()
                 .map(|file| crate::search::index::normalize_path_key(&file.path))
@@ -2329,6 +2336,14 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                             .any(|root| crate::security::path_within_dir(&record.file_path, root))
                         {
                             return true;
+                        }
+                        // Its drive is there, so what the walk leaves out
+                        // can be told and is.
+                        if hydration_unreadable
+                            .iter()
+                            .any(|folder| crate::security::path_within_dir(&record.file_path, folder))
+                        {
+                            return !hydration_hidden.hides(record_path);
                         }
                         if !hydrate_paged {
                             return false;

@@ -392,9 +392,11 @@ fn share_status_for(
             // unshared subfolder's) limits what the next scan offers, or
             // because files under it were taken off the network one at a
             // time. Both are fixed by sharing the folder.
+            // As `offer_state` keys them: a drive's root is kept without the
+            // separator it ends in, and was never found here.
             let key = normalize_path_key(&display);
             let held_back = offers
-                .get(&key)
+                .get(key.trim_end_matches(['/', '\\']))
                 .is_some_and(|offer| offer.offered < offer.indexed);
             return if limited_at_or_under(allowlists, &display) || held_back {
                 ShareBrowserStatus::Partial

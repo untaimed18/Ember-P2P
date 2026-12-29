@@ -634,6 +634,10 @@ pub(in crate::network) async fn save_on_shutdown(
         ),
     }
     state.catalog_commits.abandon();
+    let early_dir = state.data_dir.clone();
+    let early_save =
+        tokio::task::spawn_blocking(move || crate::storage::early_uploads::save(&early_dir));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), early_save).await;
     // Drain remaining AICH sets into the append queue, bounded as the
     // periodic timer bounds it.
     let mut shutdown_dropped = 0usize;

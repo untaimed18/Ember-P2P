@@ -74,7 +74,7 @@
   import SupportDialog from '$lib/components/SupportDialog.svelte';
   import { afterNavigate, goto } from '$app/navigation';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-  import { confirmDroppedFolders, dismissDroppedFolders } from '$lib/api/sharing';
+  import { getLibrarySaveFailing, confirmDroppedFolders, dismissDroppedFolders } from '$lib/api/sharing';
   import { takePendingDownloadOverflowNotice } from '$lib/api/transfers';
   import { getEmuleImportReport } from '$lib/api/emuleImport';
   import type { AppSettings } from '$lib/types';
@@ -466,6 +466,7 @@
     let unlistenKeptUnshared: UnlistenFn | null = null;
     let unlistenDropPending: UnlistenFn | null = null;
     let unlistenDropRejected: UnlistenFn | null = null;
+    let unlistenLibrarySave: UnlistenFn | null = null;
     let unlistenDownloadFolder: UnlistenFn | null = null;
     let unlistenDiskSpace: UnlistenFn | null = null;
     const stopClipboardWatch = isServer ? () => {} : startClipboardWatch();
@@ -830,16 +831,32 @@
       .then((fn) => { if (mounted) unlistenDropPending = fn; else fn(); })
       .catch((e) => console.error('Failed to register drop-pending listener:', e));
 
-    listen<{ reason?: string; limit?: number }>('shared-folder-drop-rejected', (event) => {
+    listen<{ reason?: string; limit?: number; folder?: string }>('shared-folder-drop-rejected', (event) => {
       if (!mounted) return;
+      const reason = event.payload?.reason;
       toastWarning(
-        event.payload?.reason === 'too_many'
+        reason === 'too_many'
           ? m.library_drop_too_many({ limit: event.payload?.limit ?? 0 })
-          : m.library_drop_nothing(),
+          : reason === 'own_data'
+            ? m.library_drop_own_data({ folder: event.payload?.folder ?? '' })
+            : m.library_drop_nothing(),
       );
     })
       .then((fn) => { if (mounted) unlistenDropRejected = fn; else fn(); })
       .catch((e) => console.error('Failed to register drop-rejected listener:', e));
+
+    let librarySaveToast: number | undefined;
+    const reportLibrarySave = () => {
+      if (!mounted) return;
+      if (librarySaveToast !== undefined && get(toasts).some((t) => t.id === librarySaveToast)) return;
+      librarySaveToast = addToast('error', m.library_save_failing(), 0);
+    };
+    listen('library-save-failing', reportLibrarySave)
+      .then((fn) => { if (mounted) unlistenLibrarySave = fn; else fn(); })
+      .catch((e) => console.error('Failed to register library-save-failing listener:', e));
+    void getLibrarySaveFailing()
+      .then((failing) => { if (failing) reportLibrarySave(); })
+      .catch(() => {});
 
     readPolicyState();
 
@@ -1065,6 +1082,7 @@
       if (unlistenKeptUnshared) unlistenKeptUnshared();
       if (unlistenDropPending) unlistenDropPending();
       if (unlistenDropRejected) unlistenDropRejected();
+      if (unlistenLibrarySave) unlistenLibrarySave();
       if (unlistenDownloadFolder) unlistenDownloadFolder();
       if (unlistenDiskSpace) unlistenDiskSpace();
       stopClipboardWatch();

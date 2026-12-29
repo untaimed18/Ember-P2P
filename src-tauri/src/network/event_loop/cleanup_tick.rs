@@ -81,6 +81,8 @@ pub(in crate::network) async fn on_cleanup_tick(
     nat_probe_started_at: &mut Option<tokio::time::Instant>,
     pending_kad_callbacks: &upload_server::PendingKadCallbacks,
 ) {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::storage::early_uploads::save(&data_dir));
     // Deliberately not gated on KAD status. This sweep is the only
     // bound on `pending_udp_reasks` and `server_udp_source_reask_at`,
     // both of which are filled by server-driven source discovery

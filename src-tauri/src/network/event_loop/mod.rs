@@ -82,6 +82,7 @@ pub(super) use self::kad_callback::on_kad_callback_conn;
 pub(super) use self::kad_process_tick::on_kad_process_tick;
 pub(super) use self::kad_publish_tick::on_kad_publish_tick;
 pub(super) use self::ip_filter_loaded::{next_disk_result, on_ip_filter_loaded, DiskResult};
+pub(crate) use self::known_met_save_tick::library_save_failing;
 pub(super) use self::known_met_save_tick::{
     finish_known_met_save, on_known_met_save_result, on_known_met_save_tick,
     start_known_met_save, CatalogCommits, CommitReply, PriorIntents, ShareScope,

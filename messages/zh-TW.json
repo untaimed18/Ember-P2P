@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "對於向所有人共享的檔案，你的評分和評論也會像 eMule 那樣發佈到 KAD 網路。",
   "error_sharing_undo_gone": "此操作已無法復原",
   "library_undo_left_one": "{count} 個檔案當時仍在雜湊計算中或之後已變更，因此保持「未共享」",
-  "library_undo_left_other": "{count} 個檔案當時仍在雜湊計算中或之後已變更，因此保持「未共享」"
+  "library_undo_left_other": "{count} 個檔案當時仍在雜湊計算中或之後已變更，因此保持「未共享」",
+  "library_drop_own_data": "無法共享「{folder}」，因為 Ember 在其中保存自己的資料。請改為共享其中你需要的資料夾。",
+  "library_save_failing": "Ember 連續兩次未能儲存你的媒體庫記錄。請檢查磁碟是否已滿。在儲存成功之前，最近的變更和統計可能會在關閉 Ember 時遺失。",
+  "library_digest_backfill_stopped": "背景檔案檢查已停止。重新載入後會繼續。"
 }

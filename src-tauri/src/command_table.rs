@@ -134,6 +134,8 @@ ember_macros::command_table! {
     commands::sharing::stop_hashing,
     commands::sharing::preview_stop_hashing,
     commands::sharing::hash_top_up_status,
+    commands::sharing::stop_hash_top_up,
+    commands::sharing::get_library_save_failing,
     commands::sharing::resume_hashing,
     #[desktop] commands::sharing::open_shared_file,
     commands::sharing::resolve_media_asset_path,

@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "For files shared with everyone, your rating and comment are also published on KAD, as in eMule.",
   "error_sharing_undo_gone": "This can no longer be undone",
   "library_undo_left_one": "{count} file was still being hashed or has changed since, so it stays Not shared",
-  "library_undo_left_other": "{count} files were still being hashed or have changed since, so they stay Not shared"
+  "library_undo_left_other": "{count} files were still being hashed or have changed since, so they stay Not shared",
+  "library_drop_own_data": "“{folder}” can't be shared, because Ember keeps its own data inside it. Share the folders in it that you want instead.",
+  "library_save_failing": "Ember couldn't save your Library's records twice in a row. Check that your disk isn't full. Until a save works, recent changes and totals can be lost when Ember closes.",
+  "library_digest_backfill_stopped": "Background file checks stopped. Reload continues them."
 }

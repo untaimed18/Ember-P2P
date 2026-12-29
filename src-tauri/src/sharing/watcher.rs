@@ -369,7 +369,7 @@ impl SharedFoldersWatcher {
                 let result = match &scope {
                     RescanScope::Full => {
                         info!("FS watcher: triggering full shared-folder rescan");
-                        crate::commands::sharing::reload_shared_files(
+                        crate::commands::sharing::reload_library(
                             app_for_handler.clone(),
                             state_ref,
                         )

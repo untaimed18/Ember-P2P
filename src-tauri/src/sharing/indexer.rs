@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::{debug, info, warn};
 
@@ -94,6 +94,31 @@ impl DiscoveryResult {
     pub fn saw_nothing(&self) -> bool {
         self.frontier_trimmed && self.files.is_empty() && self.next_cursor.is_none()
     }
+}
+
+thread_local! {
+    /// The Stop of the scan walking folders on this thread; see [`stoppable`].
+    static WALK_STOP: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn walk_stopped() -> bool {
+    WALK_STOP.with_borrow(|stop| stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)))
+}
+
+/// Run `walk` so that setting `stop` ends its folder walks between two
+/// entries. A walk ended so has seen nothing, which no caller takes for an
+/// empty folder. For a caller that looks at `stop` itself afterwards.
+pub fn stoppable<T>(stop: &std::sync::Arc<AtomicBool>, walk: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            WALK_STOP.set(None);
+        }
+    }
+    let _clear = Clear;
+    WALK_STOP.set(Some(stop.clone()));
+    walk()
 }
 
 /// Whether `folder`, a shared root, is gone from the very volume it was
@@ -826,7 +851,39 @@ impl FileIndexer {
         })
     }
 
-    /// [`Self::discover_directory_page_in`] for a shared root, refused while
+    /// [`Self::discover_directory_page_in`], going on where a page ended early
+    /// for want of room in its frontier rather than at the file cap. Such a
+    /// page left the rest of a very large folder to a later scan, and unlike at
+    /// the cap nothing said so. Each part is as bounded as a page is.
+    pub fn discover_pages_in(
+        root: &str,
+        cursor: Option<&str>,
+        scope: Option<&DiscoveryScope>,
+    ) -> DiscoveryResult {
+        let mut whole = Self::discover_directory_page_in(root, cursor, scope);
+        while whole.truncated && !whole.frontier_trimmed && whole.files.len() < MAX_DISCOVERED_FILES {
+            let Some(from) = whole.next_cursor.clone() else {
+                break;
+            };
+            let next = Self::discover_directory_page_in(root, Some(&from), scope);
+            // The folder went away in between, or the walk was stopped: what
+            // was found stands, and a later scan goes on from here.
+            if next.saw_nothing() || next.next_cursor.as_ref().is_some_and(|end| *end <= from) {
+                break;
+            }
+            whole.files.extend(next.files);
+            whole.unreadable.extend(next.unreadable);
+            whole.truncated = next.truncated;
+            whole.frontier_trimmed |= next.frontier_trimmed;
+            whole.next_cursor = next.next_cursor;
+            // A later part always omits what came before it, which here is not
+            // missing: only the first part's own start counts.
+            whole.partial = whole.truncated || whole.frontier_trimmed || cursor.is_some();
+        }
+        whole
+    }
+
+    /// [`Self::discover_pages_in`] for a shared root, refused while
     /// the root is not approved; see [`Self::refuse_unapproved_root`].
     pub fn discover_root_page_in(
         root: &str,
@@ -834,7 +891,7 @@ impl FileIndexer {
         scope: Option<&DiscoveryScope>,
     ) -> DiscoveryResult {
         Self::refuse_unapproved_root(root)
-            .unwrap_or_else(|| Self::discover_directory_page_in(root, cursor, scope))
+            .unwrap_or_else(|| Self::discover_pages_in(root, cursor, scope))
     }
 
     /// Resolve one event path under `roots` the way a full walk of its root
@@ -1094,6 +1151,9 @@ impl FileIndexer {
                 }
             };
             for entry in entries {
+                if walk_stopped() {
+                    return true;
+                }
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
@@ -1214,6 +1274,9 @@ impl FileIndexer {
         let mut last_processed: Option<String> = None;
 
         while let Some((key, (entry_path, is_directory))) = pending.pop_first() {
+            if walk_stopped() {
+                break;
+            }
             if dropped_floor.as_ref().is_some_and(|floor| key >= *floor) {
                 stopped_at_gap = true;
                 break;
@@ -1283,6 +1346,14 @@ impl FileIndexer {
                 }
             }
             last_processed = Some(key);
+        }
+        if walk_stopped() {
+            info!("Stopped listing {dir}");
+            return DiscoveryResult {
+                partial: true,
+                frontier_trimmed: true,
+                ..DiscoveryResult::default()
+            };
         }
         // Emptied without reaching the gap: everything kept emitted nothing
         // (empty folders, excluded names), and what was let go is still
@@ -2112,6 +2183,44 @@ mod tests {
         }
         FRONTIER_CAP.with(|cap| cap.set(MAX_PENDING_FRONTIER));
         assert!(found, "the file after the run is reached");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder too large for one frontier is listed in one go all the same,
+    /// and then counts as listed whole.
+    #[test]
+    fn a_folder_larger_than_the_frontier_is_listed_to_its_end() {
+        let root = scratch_tree("pages");
+        for i in 0..10 {
+            std::fs::write(root.join(format!("f{i}.bin")), b"x").unwrap();
+        }
+        let root_str = root.to_string_lossy().to_string();
+        FRONTIER_CAP.with(|cap| cap.set(4));
+        let whole = FileIndexer::discover_pages_in(&root_str, None, None);
+        let resumed = FileIndexer::discover_pages_in(
+            &root_str,
+            Some(&normalize_path_key(&root.join("f3.bin").to_string_lossy())),
+            None,
+        );
+        FRONTIER_CAP.with(|cap| cap.set(MAX_PENDING_FRONTIER));
+        assert_eq!(whole.files.len(), 10);
+        assert!(!whole.partial && whole.next_cursor.is_none());
+        assert_eq!(resumed.files.len(), 6);
+        assert!(resumed.partial, "what came before the cursor is not in it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A walk that was stopped is not an empty folder.
+    #[test]
+    fn a_stopped_walk_has_seen_nothing() {
+        let root = scratch_tree("stopped");
+        std::fs::write(root.join("f.bin"), b"x").unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let stop = std::sync::Arc::new(AtomicBool::new(true));
+        let page = stoppable(&stop, || FileIndexer::discover_pages_in(&root_str, None, None));
+        assert!(page.saw_nothing() && page.partial);
+        let page = FileIndexer::discover_pages_in(&root_str, None, None);
+        assert_eq!(page.files.len(), 1, "and only that one is stopped");
         let _ = std::fs::remove_dir_all(&root);
     }
 

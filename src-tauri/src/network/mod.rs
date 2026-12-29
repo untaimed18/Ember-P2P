@@ -210,6 +210,7 @@ pub(crate) use self::downloads::{
 pub(crate) use self::channel_xfer::{dismiss_landed_receive, landed_receive};
 pub(crate) use self::friends::{deliver_friend_request_verdict, FriendRequestVerdict};
 pub use self::search::SearchMoreOutcome;
+pub(crate) use self::event_loop::library_save_failing;
 pub(crate) use self::search::clip_note_comment;
 pub use self::server::{clear_server_log_history, server_log_history, ServerLogLine};
 pub use self::state::{
@@ -4786,6 +4787,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     &shared_friends_only_hashes,
                     &mut known_met_save_in_flight,
                     &mut known_met_save_started_at,
+                    &app_handle,
                 )
                 .await;
                 if state.known_met_save_soon {

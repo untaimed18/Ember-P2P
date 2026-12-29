@@ -387,6 +387,17 @@ export async function getPartlySharedFolders(): Promise<string[]> {
   return invoke('get_partly_shared_folders');
 }
 
+/** Whether the Library's records could not be saved the last times. */
+export async function getLibrarySaveFailing(): Promise<boolean> {
+  return invoke('get_library_save_failing');
+}
+
+/** Stop the background file checks until the next Reload. New files are still
+ *  hashed. */
+export async function stopHashTopUp(): Promise<void> {
+  return invoke('stop_hash_top_up');
+}
+
 /** Share all of a shared folder again. Asks in a native dialog first; false
  *  when the user said no. */
 export async function shareFolderWhole(path: string): Promise<boolean> {

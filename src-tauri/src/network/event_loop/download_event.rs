@@ -967,6 +967,16 @@ pub(in crate::network) async fn on_download_event(
                     let row_shared = completed_shared && listed_there;
                     let completed_friends_only = record.friends_only;
                     known_files.add_or_update(record.clone());
+                    // What went out while it was downloading. Added to the
+                    // record as it is now: a scan may have made one first, and
+                    // the update above leaves that one's totals alone.
+                    let early = crate::storage::early_uploads::take(&fh);
+                    known_files.add_all_time_transferred(&fh, early.bytes);
+                    known_files.bump_share_interest(&fh, early.requests, early.accepted);
+                    let (all_requested, all_accepted, all_transferred) =
+                        known_files.find_by_hash(&fh).map_or((0, 0, 0), |kept| {
+                            (kept.all_time_requested, kept.all_time_accepted, kept.all_time_transferred)
+                        });
                     // Kept back by the settings: saved soon as a restriction
                     // is, so a crash before the periodic save cannot leave a
                     // file with no record and no denial, which the next scan
@@ -1020,18 +1030,9 @@ pub(in crate::network) async fn on_download_event(
                         requests: 0,
                         accepted: 0,
                         bytes_transferred: 0,
-                        alltime_requests: existing
-                            .as_ref()
-                            .map(|record| record.all_time_requested)
-                            .unwrap_or(0),
-                        alltime_accepted: existing
-                            .as_ref()
-                            .map(|record| record.all_time_accepted)
-                            .unwrap_or(0),
-                        alltime_transferred: existing
-                            .as_ref()
-                            .map(|record| record.all_time_transferred)
-                            .unwrap_or(0),
+                        alltime_requests: all_requested,
+                        alltime_accepted: all_accepted,
+                        alltime_transferred: all_transferred,
                         complete_sources: existing
                             .as_ref()
                             .map(|record| record.complete_sources)

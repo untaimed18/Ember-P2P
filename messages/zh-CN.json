@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "对于向所有人共享的文件，你的评分和评论也会像 eMule 那样发布到 KAD 网络。",
   "error_sharing_undo_gone": "此操作已无法撤销",
   "library_undo_left_one": "{count} 个文件当时仍在哈希计算中或之后已更改，因此保持“未共享”",
-  "library_undo_left_other": "{count} 个文件当时仍在哈希计算中或之后已更改，因此保持“未共享”"
+  "library_undo_left_other": "{count} 个文件当时仍在哈希计算中或之后已更改，因此保持“未共享”",
+  "library_drop_own_data": "无法共享“{folder}”，因为 Ember 在其中保存自己的数据。请改为共享其中你需要的文件夹。",
+  "library_save_failing": "Ember 连续两次未能保存你的库记录。请检查磁盘是否已满。在保存成功之前，最近的更改和统计可能会在关闭 Ember 时丢失。",
+  "library_digest_backfill_stopped": "后台文件检查已停止。重新加载后会继续。"
 }

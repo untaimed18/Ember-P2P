@@ -5572,5 +5572,8 @@
   "library_comment_kad_note": "En los archivos compartidos con todos, tu valoración y tu comentario también se publican en KAD, como en eMule.",
   "error_sharing_undo_gone": "Esto ya no se puede deshacer",
   "library_undo_left_one": "{count} archivo aún se estaba procesando o ha cambiado desde entonces, así que sigue como «No compartido»",
-  "library_undo_left_other": "{count} archivos aún se estaban procesando o han cambiado desde entonces, así que siguen como «No compartido»"
+  "library_undo_left_other": "{count} archivos aún se estaban procesando o han cambiado desde entonces, así que siguen como «No compartido»",
+  "library_drop_own_data": "«{folder}» no se puede compartir porque Ember guarda ahí sus propios datos. Comparte en su lugar las carpetas de dentro que quieras.",
+  "library_save_failing": "Ember no ha podido guardar los registros de tu biblioteca dos veces seguidas. Comprueba que el disco no esté lleno. Hasta que se guarden, los cambios y totales recientes pueden perderse al cerrar Ember.",
+  "library_digest_backfill_stopped": "Comprobaciones en segundo plano detenidas. Al recargar continuarán."
 }

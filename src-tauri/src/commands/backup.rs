@@ -446,6 +446,10 @@ struct Manifest {
     /// [`WEBVIEW_PREFS_NAME`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     webview_prefs: Option<ManifestEntry>,
+    /// `known_paths.dat` was saved beside this very `known.met`. The restored
+    /// copies are told so again, since the pair is known by the file's time.
+    #[serde(default)]
+    path_index_paired: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -472,6 +476,9 @@ struct PendingRestore {
     /// Staging also holds [`WEBVIEW_PREFS_NAME`].
     #[serde(default)]
     webview_prefs: bool,
+    /// [`Manifest::path_index_paired`].
+    #[serde(default)]
+    path_index_paired: bool,
 }
 
 #[derive(Serialize)]
@@ -959,6 +966,11 @@ fn build_archive(
     let mut extra_entries = Vec::new();
     let mut skipped = Vec::new();
     let mut total = 0u64;
+    let catalog_time = || crate::storage::known_files::mtime_ns(&data_dir.join("known.met"));
+    // Taken right around the two reads: a save in between leaves two files that
+    // are not each other's.
+    let mut catalog_time_before = None;
+    let mut path_index_paired = false;
     for spec in BACKUP_FILES {
         let entry = if spec.database {
             let snapshot = scratch.join("ember.db.snapshot");
@@ -975,6 +987,9 @@ fn build_archive(
                 tracing::warn!("Leaving {} out of the backup: it is too large", spec.name);
                 skipped.push(spec.name.to_string());
                 continue;
+            }
+            if spec.name == "known.met" {
+                catalog_time_before = catalog_time();
             }
             let bytes = match std::fs::read(data_dir.join(spec.name)) {
                 Ok(raw) if spec.secret => {
@@ -1017,6 +1032,12 @@ fn build_archive(
                     ))
                 }
             };
+            if spec.name == "known_paths.dat" {
+                let saved_beside = crate::storage::known_files::path_index_pair_ns(&bytes);
+                path_index_paired = saved_beside.is_some()
+                    && saved_beside == catalog_time_before
+                    && catalog_time_before == catalog_time();
+            }
             let size = bytes.len() as u64;
             if size > spec.max_bytes() {
                 return Err(too_large_to_back_up(spec.name, size));
@@ -1073,6 +1094,7 @@ fn build_archive(
         files: entries,
         extra_files: extra_entries,
         webview_prefs,
+        path_index_paired,
     };
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| coded_ctx("backup_export_failed", "Failed to write the manifest", e))?;
@@ -2341,6 +2363,7 @@ fn stage_restore(
         schema_version,
         files: staged.clone(),
         webview_prefs: webview_prefs.is_some(),
+        path_index_paired: manifest.path_index_paired,
     };
     let marker = serde_json::to_vec_pretty(&pending)
         .map_err(|e| coded_ctx("backup_restore_failed", "Failed to stage the restore", e))?;
@@ -2616,6 +2639,12 @@ pub fn apply_pending_restore(data_dir: &Path) -> std::io::Result<StartupRestore>
     } else {
         None
     };
+    let has = |name: &str| pending.files.iter().any(|file| file == name);
+    if pending.path_index_paired && has("known.met") && has("known_paths.dat") {
+        if let Err(e) = crate::storage::known_files::pair_path_index(data_dir) {
+            tracing::warn!("Renamed files will be hashed again after this restore: {e}");
+        }
+    }
     hand_over_webview_prefs(data_dir, &staging, pending.webview_prefs);
     mark_apply_finished(&staging);
     retire_applied_staging(&staging);
@@ -3881,6 +3910,7 @@ mod tests {
             schema_version: 1,
             files: vec!["config.json".to_string()],
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -3925,6 +3955,7 @@ mod tests {
             schema_version: 1,
             files: vec!["config.json".to_string(), "identity.json".to_string()],
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -3967,6 +3998,7 @@ mod tests {
             schema_version: 1,
             files: vec!["config.json".to_string(), "identity.json".to_string()],
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -4311,6 +4343,7 @@ mod tests {
             schema_version: 1,
             files: files.iter().map(|f| (*f).to_string()).collect(),
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -4619,6 +4652,7 @@ mod tests {
             schema_version: 1,
             files: vec!["config.json".to_string()],
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -4650,6 +4684,7 @@ mod tests {
             schema_version: crate::storage::database::MAX_SUPPORTED_SCHEMA_VERSION + 1,
             files: vec!["config.json".to_string()],
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -4694,6 +4729,7 @@ mod tests {
             schema_version: 1,
             files: vec!["evil.exe".to_string()],
             webview_prefs: false,
+            path_index_paired: false,
         };
         std::fs::write(
             staging.join(STAGING_MARKER),
@@ -4907,6 +4943,7 @@ mod tests {
                 .collect(),
             extra_files: Vec::new(),
             webview_prefs: None,
+            path_index_paired: false,
         }
     }
 
