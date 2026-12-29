@@ -28,6 +28,7 @@ fn lookup_query_due_to_stall(request: &EmberSearchRequest, now: std::time::Insta
 pub(in crate::network) async fn on_ember_search_tick(
     udp_socket: &Arc<UdpSocket>,
     state: &mut NetworkState,
+    local_index: &Arc<RwLock<LocalIndex>>,
     settings: &AppSettings,
     dl_event_tx: &mpsc::Sender<DownloadEvent>,
     bandwidth_limiter: &Arc<BandwidthLimiter>,
@@ -1084,6 +1085,7 @@ pub(in crate::network) async fn on_ember_search_tick(
                     app_handle,
                     spam_filter,
                     comment_manager,
+                    local_index,
                     settings,
                     request_id,
                     results,

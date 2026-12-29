@@ -26,6 +26,7 @@ ember_macros::command_table! {
     commands::search::find_sources,
     commands::search::publish_note,
     commands::search::has_published_note,
+    commands::search::list_published_notes,
     commands::search::remove_published_note,
     commands::search::format_ed2k_link,
     commands::search::format_ed2k_links,

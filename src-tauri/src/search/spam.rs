@@ -30,6 +30,9 @@ const SPAM_SOURCE_HIT: u32 = 10;
 const SPAM_STRONG_TOKEN_HIT: u32 = 25;
 const SPAM_WEAK_TOKEN_HIT: u32 = 8;
 const SPAM_FAKE_URL_HIT: u32 = 25;
+/// Points this side must give a file before what strangers say of it can hide
+/// it: one middling signal, or two weak ones.
+const SPAM_CORROBORATION: u32 = 20;
 /// Cap on the total filename-pattern contribution so a name stuffed with many
 /// weak tokens can't dominate the score on its own.
 const SPAM_PATTERN_MAX: u32 = 30;
@@ -499,6 +502,12 @@ impl BatchSpamContext {
             .map(|h| normalize_hash(&h))
             .filter(|h| !h.is_empty())
             .collect();
+    }
+
+    /// Add to the files [`Self::is_owned`] answers for.
+    pub fn add_owned_hashes(&mut self, hashes: impl IntoIterator<Item = String>) {
+        self.owned_hashes
+            .extend(hashes.into_iter().map(|h| normalize_hash(&h)).filter(|h| !h.is_empty()));
     }
 
     /// Keep the batch signals `results` were already flagged with, for a pass
@@ -2470,6 +2479,16 @@ impl SpamFilter {
             }
         }
 
+        // Points from what strangers say about the file, kept apart: they can
+        // give any file junk copies, other names and a fake rating, which
+        // together used to hide an honest one. Hiding takes something on this
+        // side that agrees, and more than a coincidence: a word like "patch",
+        // a size near that of some file marked once, or the server it came
+        // from do not count.
+        let mut network = 0u32;
+        let weak_pattern =
+            if fake_pattern_is_strong_canonical(&canonical) { 0 } else { pattern_score };
+
         // Community verdict: a file the network has voted "fake".
         let mut community_applied = false;
         if network_signals
@@ -2478,7 +2497,7 @@ impl SpamFilter {
         {
             let frac = community.fake_votes as f32 / community.total_votes as f32;
             if frac >= FAKE_RATING_MAJORITY {
-                score += SPAM_FAKE_RATING_HIT;
+                network += SPAM_FAKE_RATING_HIT;
                 reasons.push(SpamReason::new(
                     SpamReasonCode::CommunityFakeMajority,
                     &[
@@ -2488,11 +2507,11 @@ impl SpamFilter {
                     ],
                 ));
                 community_applied = true;
-                // ≥3-vote majority is enough corroboration for Aggressive ×1.2
-                // so a well-voted fake can hide; two sybils never reach here.
+                // ≥3-vote majority is enough corroboration for Aggressive ×1.2;
+                // two sybils never reach here.
                 strong_local = true;
             } else if frac >= FAKE_RATING_SOME {
-                score += SPAM_FAKE_RATING_NEARHIT;
+                network += SPAM_FAKE_RATING_NEARHIT;
                 reasons.push(SpamReason::new(
                     SpamReasonCode::CommunityFakeSome,
                     &[
@@ -2507,7 +2526,7 @@ impl SpamFilter {
         // Search-result FT_FILERATING / Kad note tag on the hit itself — a
         // weak prior, not enough to hide a row on its own.
         if network_signals && !community_applied && result.rating == Some(1) {
-            score += SPAM_FAKE_RATING_NEARHIT;
+            network += SPAM_FAKE_RATING_NEARHIT;
             reasons.push(SpamReason::new(
                 SpamReasonCode::ResultRatedFake,
                 &[(SpamParam::Weight, SPAM_FAKE_RATING_NEARHIT)],
@@ -2530,7 +2549,7 @@ impl SpamFilter {
                 carried.hash_many_names
             };
             if let Some(count) = name_hashes {
-                score += SPAM_BATCH_NAME_MANY_HASHES_HIT;
+                network += SPAM_BATCH_NAME_MANY_HASHES_HIT;
                 reasons.push(SpamReason::new(
                     SpamReasonCode::BatchNameManyHashes,
                     &[
@@ -2541,7 +2560,7 @@ impl SpamFilter {
                 strong_local = true;
             }
             if let Some(count) = hash_names {
-                score += SPAM_BATCH_HASH_MANY_NAMES_HIT;
+                network += SPAM_BATCH_HASH_MANY_NAMES_HIT;
                 reasons.push(SpamReason::new(
                     SpamReasonCode::BatchHashManyNames,
                     &[
@@ -2559,7 +2578,7 @@ impl SpamFilter {
             }
             if (batch.enabled && batch.source_concentrated(result)) || carried.source_concentration
             {
-                score += SPAM_BATCH_SOURCE_CONCENTRATION_HIT;
+                network += SPAM_BATCH_SOURCE_CONCENTRATION_HIT;
                 reasons.push(SpamReason::new(
                     SpamReasonCode::BatchSourceConcentration,
                     &[(SpamParam::Weight, SPAM_BATCH_SOURCE_CONCENTRATION_HIT)],
@@ -2582,6 +2601,8 @@ impl SpamFilter {
                 &[(SpamParam::Weight, SPAM_SOURCE_HIT)],
             ));
         }
+
+        let corroborated = score - weak_pattern >= SPAM_CORROBORATION;
 
         if let Some(sip) = server_ip.and_then(extract_ip) {
             if self.db.spam_server_ips.contains(&sip) {
@@ -2631,6 +2652,9 @@ impl SpamFilter {
             }
         }
 
+        let own = score;
+        score += network;
+
         if profile == SpamFilterProfile::Aggressive && strong_local {
             let boosted = (score as f32 * 1.2).round() as u32;
             if boosted > score {
@@ -2640,6 +2664,9 @@ impl SpamFilter {
                 ));
                 score = boosted;
             }
+        }
+        if !corroborated && own < threshold {
+            score = score.min(threshold - 1);
         }
 
         if reasons.is_empty() {
@@ -3258,7 +3285,10 @@ impl SpamFilter {
         let clean = results
             .iter()
             .filter(|r| {
-                !Self::is_spam(score_without_server_signals(&r.spam_reason_details), profile)
+                // Not spam even with those signals. The reasons alone can add
+                // up to more than the score they were held to.
+                !r.is_spam
+                    || !Self::is_spam(score_without_server_signals(&r.spam_reason_details), profile)
             })
             .count();
         if clean == 0 {
@@ -4685,8 +4715,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Everything strangers can say about an honest file, all at once: junk
+    /// copies under its name, other names for its hash, a fake majority. It is
+    /// scored, and shown, but only something this side knows can hide it.
     #[test]
-    fn three_fake_votes_flag_on_aggressive_not_balanced() {
+    fn strangers_alone_cannot_hide_a_file() {
+        let dir = temp_dir("strangers");
+        let mut filter = SpamFilter::load(&dir);
+        let name = "Garden Planner Deluxe 2026.mkv";
+        let honest = sized_result(&"1".repeat(32), name, 700_000_000, &[]);
+        let mut rows = vec![honest.clone()];
+        for other in ["Ocean Documentary.mkv", "Jazz Piano Lessons.mkv", "Winter Cooking.mkv", "Chess Openings.mkv"] {
+            rows.push(sized_result(&"1".repeat(32), other, 700_000_000, &[]));
+        }
+        for i in 2..12 {
+            rows.push(sized_result(&format!("{i:032x}"), name, 700_000_000 + i as u64 * 50_000_000, &[]));
+        }
+        let batch = BatchSpamContext::analyze(&rows);
+        let community = CommunityRating { fake_votes: 9, total_votes: 10 };
+        for profile in [SpamFilterProfile::Balanced, SpamFilterProfile::Aggressive] {
+            let verdict = filter.explain_result(&honest, &[], None, profile, community, &batch);
+            assert!(verdict.reason_details.len() >= 3, "every signal fires: {:?}", verdict.reasons);
+            assert!(!verdict.is_spam, "hidden by strangers on {profile:?}, score {}", verdict.score);
+            assert_eq!(verdict.score, SpamFilter::threshold_for_profile(profile) - 1);
+        }
+        // Nor does a size that happens to be near a marked file's.
+        filter.mark_spam(&sized_result(&"f".repeat(32), "Zebra Quilting Handbook.mkv", 700_000_500, &[]), &[], None);
+        let verdict = filter.explain_result(&honest, &[], None, SpamFilterProfile::Aggressive, community, &batch);
+        assert!(verdict.reason_details.iter().any(|r| r.code == "size_signature"), "{:?}", verdict.reasons);
+        assert!(!verdict.is_spam, "score {}", verdict.score);
+        // One mark of a copy is this side agreeing.
+        filter.mark_spam(&rows[5], &[], None);
+        let verdict = filter.explain_result(&honest, &[], None, SpamFilterProfile::Balanced, community, &batch);
+        assert!(verdict.is_spam, "score {}", verdict.score);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn three_fake_votes_alone_hide_nothing() {
         let dir = temp_dir("three-fakes");
         let filter = SpamFilter::load(&dir);
         let community = CommunityRating {
@@ -4703,8 +4769,8 @@ mod tests {
             &BatchSpamContext::default(),
         );
         assert!(
-            agg.is_spam,
-            "majority fake should hide on aggressive, score {}",
+            !agg.is_spam && agg.score > 0,
+            "majority fake alone must stay under aggressive, score {}",
             agg.score
         );
         let bal = filter.explain_result(

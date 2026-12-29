@@ -31,8 +31,12 @@ import type { SearchResult } from '$lib/types';
  *  page and not outlive the window. */
 export const SEARCH_STORAGE_KEY = 'ember.searchTabs.v1';
 
-/** Tabs kept: the one on screen, and the last of the others in the strip. */
+/** Tabs kept with their rows: the one on screen, and the last of the others in
+ *  the strip. The rest come back with their search alone, to be run again. */
 export const PERSIST_MAX_TABS = 8;
+
+/** Tabs kept at all: every one the strip can hold (`MAX_SEARCH_TABS`). */
+export const PERSIST_MAX_LISTED_TABS = 20;
 
 /**
  * Rows kept per tab. Well past a screenful, and far enough below the 15 000 a
@@ -108,6 +112,7 @@ function usableRow(row: unknown): row is SearchResult {
 function rowsWorthStoring(raw: unknown, limit: number): { rows: SearchResult[]; shed: number } {
   const rows = (Array.isArray(raw) ? raw : []).filter(usableRow);
   const usable = rows.length;
+  if (limit <= 0) return { rows: [], shed: usable };
   if (usable > limit) shedWeakestRows(rows, limit);
   return { rows, shed: usable - rows.length };
 }
@@ -187,6 +192,9 @@ export function forPersist(tab: SearchTab, limit = PERSIST_MAX_RESULTS): SearchT
       ? tab.interruption
       : tab.isSearching ? m.search_interrupted_by_reload() : undefined,
     startedAt: undefined,
+    // Nothing is left to replace them.
+    earlier: tab.earlier && rows.length > 0 ? 'kept' : undefined,
+    waiting: undefined,
     // A `Map` does not survive JSON, and `mergeIntoTab` rebuilds it from its
     // length check whenever it is missing.
     resultIndex: undefined,
@@ -212,20 +220,26 @@ export function buildPersistPayload(
   activeId: string | null,
   limit = PERSIST_MAX_RESULTS,
 ): PersistedSearch {
+  const withRows = tabsWorthStoring(tabs, activeId);
   return {
-    tabs: tabsWorthStoring(tabs, activeId).map((t) => forPersist(t, limit)),
+    tabs: tabs
+      .slice(-PERSIST_MAX_LISTED_TABS)
+      // A related search cannot be run again from its tab, so without its rows
+      // there is nothing to bring back.
+      .filter((t) => withRows.has(t) || (!t.related && !!t.query))
+      .map((t) => forPersist(t, withRows.has(t) ? limit : 0)),
     activeId,
   };
 }
 
-/** The tabs a reload brings back, in strip order. The last ones in the strip,
+/** The tabs a reload brings back with their rows. The last ones in the strip,
  *  and the one on screen wherever it is: Search again re-runs a tab in its
  *  own place, so a tab near the start can be the newest. */
-function tabsWorthStoring(tabs: SearchTab[], activeId: string | null): SearchTab[] {
+function tabsWorthStoring(tabs: SearchTab[], activeId: string | null): Set<SearchTab> {
   const last = tabs.slice(-PERSIST_MAX_TABS);
   const active = tabs.find((t) => t.id === activeId);
-  if (!active || last.includes(active)) return last;
-  return [active, ...tabs.slice(-(PERSIST_MAX_TABS - 1))];
+  if (!active || last.includes(active)) return new Set(last);
+  return new Set([active, ...tabs.slice(-(PERSIST_MAX_TABS - 1))]);
 }
 
 /**
@@ -288,7 +302,7 @@ export function parsePersistedSearch(raw: string | null): PersistedSearch {
     )
     .filter((t) => !seenIds.has(t.id) && !!seenIds.add(t.id))
     .map((t) => forPersist(t))
-    .slice(-PERSIST_MAX_TABS);
+    .slice(-PERSIST_MAX_LISTED_TABS);
   const activeRaw = typeof obj.activeId === 'string' ? obj.activeId : null;
   const activeId =
     activeRaw && tabs.some((t) => t.id === activeRaw) ? activeRaw : tabs[0]?.id ?? null;

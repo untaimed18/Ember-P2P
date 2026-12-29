@@ -804,8 +804,11 @@ pub(super) fn stop_ed2k_udp_search_if_capped(state: &mut NetworkState, app_handl
     maybe_finish_active_search(state, app_handle, request_id);
 }
 
+/// One KAD walk of a search. An `OR` can have several, one per side
+/// ([`kad_lookup_keywords`]); see [`settle_kad_walk`] for how they end.
 pub(super) struct PendingKeywordSearch {
-    pub(super) tx: oneshot::Sender<Vec<SearchResult>>,
+    /// The search's reply, held by one of its walks.
+    pub(super) tx: Option<oneshot::Sender<Vec<SearchResult>>>,
     pub(super) local_results: Vec<SearchResult>,
     /// Positive (non-negated) keywords, used for spam scoring of streamed
     /// results. The full boolean tree lives in `query_expr`.
@@ -820,6 +823,36 @@ pub(super) struct PendingKeywordSearch {
     /// never reaches a full batch is still flushed before the walk ends.
     pub(super) last_streamed_at: std::time::Instant,
     pub(super) file_type_filter: Option<String>,
+}
+
+/// The KAD walk that held `tx` and found `rows` is over and off
+/// `pending_keyword_searches`. While the search has another, that one takes both
+/// over; the last to end answers for all of them and ends the KAD leg.
+pub(super) fn settle_kad_walk(
+    state: &mut NetworkState,
+    app_handle: &crate::host::AppHandle,
+    request_id: u64,
+    tx: Option<oneshot::Sender<Vec<SearchResult>>>,
+    rows: Vec<SearchResult>,
+) {
+    if let Some(other) = state
+        .pending_keyword_searches
+        .values_mut()
+        .find(|pending| pending.request_id == request_id)
+    {
+        other.local_results.extend(rows);
+        other.tx = other.tx.take().or(tx);
+        return;
+    }
+    if let Some(tx) = tx {
+        let _ = tx.send(rows);
+    }
+    if let Some(active) = state.active_search_request.as_mut() {
+        if active.request_id == request_id {
+            active.kad_pending = false;
+        }
+    }
+    maybe_finish_active_search(state, app_handle, request_id);
 }
 
 pub(super) struct PendingServerSearch {
@@ -851,6 +884,8 @@ pub(super) struct ActiveSearchRequest {
     /// Only a request where both ran can say anything about their relative
     /// recall — see `note_dht_recall_sample`.
     pub(super) kad_ran: bool,
+    /// The most nodes and results its KAD walks have reported together.
+    pub(super) kad_progress: (usize, usize),
     pub(super) ember_ran: bool,
     /// Absolute unix timestamp after which the UDP global-search leg is
     /// force-completed regardless of `server_udp_search_age`. That age
@@ -982,6 +1017,7 @@ impl ActiveSearchRequest {
             udp_pending: false,
             ember_pending: false,
             kad_ran: false,
+            kad_progress: (0, 0),
             ember_ran: false,
             udp_search_deadline: 0,
             udp_search_sent_ips: HashSet::new(),
@@ -1695,6 +1731,7 @@ pub(super) async fn enrich_and_emit_search_results(
     app_handle: &crate::host::AppHandle,
     spam_filter: &Arc<RwLock<crate::search::spam::SpamFilter>>,
     comment_manager: &Arc<RwLock<CommentManager>>,
+    local_index: &Arc<RwLock<LocalIndex>>,
     settings: &AppSettings,
     request_id: u64,
     mut results: Vec<SearchResult>,
@@ -1736,6 +1773,19 @@ pub(super) async fn enrich_and_emit_search_results(
                 result.origin_server_ip = Some(sip.to_string());
             }
         }
+    }
+
+    // Ask the Library by hash as rows arrive. The search starts out knowing
+    // only the files whose names match it, so one held under another name was
+    // flagged like any stranger's.
+    if let Some(acc) = accumulated_batch.as_deref_mut() {
+        let idx = local_index.read().await;
+        acc.add_owned_hashes(
+            results
+                .iter()
+                .filter(|r| idx.get_by_hash(&r.file.hash).is_some())
+                .map(|r| r.file.hash.clone()),
+        );
     }
 
     let mut upgrades = Vec::new();
@@ -1823,7 +1873,23 @@ pub(super) async fn enrich_and_emit_search_results(
                 false,
                 batch_for_score,
             );
-            upgrades.retain(|r| r.is_spam);
+            // Flagged or not, the row on screen takes what was found out about
+            // it: a mark made later goes by the reasons a row holds. One not
+            // flagged only if it passes the search's filters, or a row they
+            // left out would turn up after all.
+            let nothing = crate::search::spam::SpamReasonCode::NoSignals.as_code();
+            upgrades.retain(|r| {
+                r.is_spam
+                    || (r.spam_reason_details.iter().any(|reason| reason.code != nothing)
+                        && crate::search::merge::result_matches_client_filters(
+                            r,
+                            file_type_filter.as_deref(),
+                            min_size,
+                            max_size,
+                            file_extension,
+                            min_availability,
+                        ))
+            });
         }
     }
 
@@ -2071,13 +2137,7 @@ pub(super) fn finalize_removed_searches_with_keyword_results(
                     local_results.extend(network_results);
                 }
             }
-            let _ = tx.send(local_results);
-            if let Some(active) = state.active_search_request.as_mut() {
-                if active.request_id == request_id {
-                    active.kad_pending = false;
-                }
-            }
-            maybe_finish_active_search(state, app_handle, request_id);
+            settle_kad_walk(state, app_handle, request_id, tx, local_results);
         }
         // Ember rendezvous lookup: nobody is waiting on the result, the point
         // is purely the Noise keys it carries. Clear the slot either way so a
@@ -2421,7 +2481,7 @@ pub(super) fn cancel_search_request(state: &mut NetworkState, app_handle: &crate
 
     for sid in &cancelled {
         if let Some(PendingKeywordSearch {
-            tx, local_results, ..
+            tx: Some(tx), local_results, ..
         }) = state.pending_keyword_searches.remove(sid)
         {
             let _ = tx.send(local_results);

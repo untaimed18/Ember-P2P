@@ -69,6 +69,69 @@ fn fold_str(s: &str) -> String {
     s.chars().map(fold_char).collect()
 }
 
+/// Cleanup strings that are also parts of ordinary words, and so are removed
+/// only as whole ones: "Overpowered" was shown as "Over".
+const TITLE_WORDS: &[&str] = &["shared", "powered", "sponsored"];
+
+/// The cleanup strings read as the end of a web address, and removed only from
+/// one. Any other, `.rip` say, is the user's own and goes wherever it stands.
+const ADDRESS_ENDINGS: &[&str] = &[
+    ".com", ".net", ".org", ".info", ".biz", ".de", ".at", ".ch", ".es", ".fr", ".it", ".pl", ".pt", ".br", ".ru",
+    ".su", ".cn", ".tw", ".nl", ".be", ".uk", ".us", ".eu", ".co", ".cc", ".io", ".me", ".to", ".tv", ".ws", ".xyz",
+];
+
+/// Names that end like an address and are none.
+const NOT_ADDRESSES: &[&str] = &["asp.net", "vb.net", "ado.net"];
+
+fn is_address_ending(pattern: &str) -> bool {
+    ADDRESS_ENDINGS.contains(&pattern)
+}
+
+/// What stands between a web address and the rest of a name.
+fn is_address_break(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '[' | ']' | '(' | ')' | '{' | '}' | '_' | '-' | '+' | '=' | ',' | '!' | '&' | '@')
+}
+
+/// `s` with each run between breaks put through `word`; the breaks stay.
+fn map_words(s: &str, is_break: impl Fn(char) -> bool, word: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(s.len());
+    for piece in s.split_inclusive(&is_break) {
+        let end = piece.char_indices().next_back().filter(|(_, c)| is_break(*c)).map_or(piece.len(), |(at, _)| at);
+        out.push_str(&word(&piece[..end]));
+        out.push_str(&piece[end..]);
+    }
+    out
+}
+
+/// `word` without the ending of a web address, when it is one: it says so
+/// (`www.site.com`), or it is one name and an ending (`site.com`). Only the
+/// first, since a title can follow it, and dots between the words of a title
+/// are left alone. ".Net" and ".De" used to go from there too, showing
+/// "The.Network" as "Thework".
+fn strip_address_ending(word: &str, endings: &[String]) -> String {
+    let lower = fold_str(word);
+    let named = lower.contains("www.") || lower.contains("://");
+    if !named && (lower.matches('.').count() != 1 || NOT_ADDRESSES.contains(&lower.as_str())) {
+        return word.to_string();
+    }
+    let chars: Vec<char> = word.chars().collect();
+    // `fold_str` maps char for char.
+    let lower: Vec<char> = lower.chars().collect();
+    let ending_at = |at: usize| {
+        endings.iter().map(|end| (end, end.chars().count())).find(|(end, len)| {
+            lower[at..].iter().copied().take(*len).eq(end.chars())
+                && !lower.get(at + len).is_some_and(|c| c.is_alphanumeric())
+        })
+    };
+    let found = (1..chars.len())
+        .filter(|&at| chars[at] == '.')
+        .find_map(|at| ending_at(at).map(|(_, len)| (at, len)));
+    match found {
+        Some((at, len)) => chars[..at].iter().chain(&chars[at + len..]).collect(),
+        None => word.to_string(),
+    }
+}
+
 /// Clean up a filename for display. Removes promotional text, replaces separators
 /// with spaces, strips bracketed ads, and applies title case.
 pub fn cleanup_filename(name: &str, cleanup_strings: &[String]) -> String {
@@ -83,13 +146,24 @@ pub fn cleanup_filename(name: &str, cleanup_strings: &[String]) -> String {
     // that the upstream wire-name sanitizer never saw, so sanitize after it.
     let mut result = crate::security::sanitize_remote_text(&url_decode(&stem), usize::MAX);
 
-    for pattern in cleanup_strings {
-        let pat_lower = fold_str(pattern);
-        if pat_lower.is_empty() {
+    // Address endings first, while the `www.` that marks an address is there.
+    let (endings, others): (Vec<String>, Vec<String>) = cleanup_strings
+        .iter()
+        .map(|pattern| fold_str(pattern))
+        .filter(|pattern| !pattern.is_empty())
+        .partition(|pattern| is_address_ending(pattern));
+    if !endings.is_empty() {
+        result = map_words(&result, is_address_break, |word| strip_address_ending(word, &endings));
+    }
+    for pat_lower in &others {
+        if TITLE_WORDS.contains(&pat_lower.as_str()) {
+            result = map_words(&result, |c| !c.is_alphanumeric(), |word| {
+                if fold_str(word) == *pat_lower { String::new() } else { word.to_string() }
+            });
             continue;
         }
         let chars: Vec<char> = result.chars().collect();
-        result = remove_all_case_insensitive(&chars, &pat_lower)
+        result = remove_all_case_insensitive(&chars, pat_lower)
             .into_iter()
             .collect();
     }
@@ -429,6 +503,28 @@ mod tests {
         let result = cleanup_filename("Song_-_Artist_[www.site.com].mp3", &default_cleanup());
         assert!(!result.contains("www"));
         assert!(!result.contains("site"));
+    }
+
+    /// ".net" in "The.Network" is a dot between two words, not a web address.
+    #[test]
+    fn an_ordinary_title_keeps_its_letters() {
+        for (raw, expected) in [
+            ("The.Network.2010.avi", "The Network 2010.avi"),
+            ("The.Dead.Zone.mkv", "The Dead Zone.mkv"),
+            ("La.Casa.De.Papel.mkv", "La Casa De Papel.mkv"),
+            ("Learning.ASP.NET.pdf", "Learning ASP NET.pdf"),
+            ("ASP.NET Core.pdf", "ASP NET Core.pdf"),
+            ("www.site.com.La.Casa.De.Papel.mkv", "Site La Casa De Papel.mkv"),
+            ("The.Organization.Community.txt", "The Organization Community.txt"),
+            ("Overpowered.2019.mkv", "Overpowered 2019.mkv"),
+            // Still an address wherever one is written.
+            ("www.site.com.The.Dead.Zone.avi", "Site The Dead Zone.avi"),
+            ("The Dead Zone - site.net.avi", "The Dead Zone - Site.avi"),
+            ("The Dead Zone (site.org).avi", "The Dead Zone (Site).avi"),
+            ("Song shared by Someone.mp3", "Song By Someone.mp3"),
+        ] {
+            assert_eq!(cleanup_filename(raw, &default_cleanup()), expected, "cleaning {raw:?}");
+        }
     }
 
     #[test]

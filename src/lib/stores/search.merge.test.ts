@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: async () => [] }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 vi.mock('$app/environment', () => ({ dev: false, browser: false }));
 
-const { appendSearchResults, openSearchTab, rivalSizes, searchTabs } = await import('$lib/stores/search');
+const { appendSearchResults, openSearchTab, patchSearchTabByRequestId, rivalSizes, searchTabs } = await import('$lib/stores/search');
 
 function row(hash: string, size: number, origin = 'KAD', name = 'movie.avi'): SearchResult {
   return {
@@ -26,6 +26,76 @@ function row(hash: string, size: number, origin = 'KAD', name = 'movie.avi'): Se
 function tabRows(requestId: number): SearchResult[] {
   return get(searchTabs).find((t) => t.requestId === requestId)?.results ?? [];
 }
+
+describe('searching again', () => {
+  const tabOf = (requestId: number) => get(searchTabs).find((t) => t.requestId === requestId)!;
+  const finish = (requestId: number) =>
+    patchSearchTabByRequestId(requestId, (t) => ({ ...t, isSearching: false }));
+  /** A finished search with `rows`, run again. */
+  function again(...rows: SearchResult[]) {
+    const first = openSearchTab('film', 'global');
+    appendSearchResults(first.requestId, rows);
+    finish(first.requestId);
+    return openSearchTab('film', 'global', undefined, undefined, undefined, first.tabId).requestId;
+  }
+
+  it('shows the old results until a network gives new ones', () => {
+    const id = again(row('a1', 1), row('a2', 2));
+    expect(tabRows(id)).toHaveLength(2);
+    expect(tabOf(id).earlier).toBe('shown');
+
+    // The Library answers at once; it is no reason to drop the list.
+    appendSearchResults(id, [row('mine', 3, 'Local')]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['a1', 'a2']);
+
+    appendSearchResults(id, [row('b1', 4)]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['mine', 'b1']);
+    expect(tabOf(id).earlier).toBeUndefined();
+    appendSearchResults(id, [row('b2', 5)]);
+    expect(tabRows(id)).toHaveLength(3);
+  });
+
+  it('keeps them when the new search ends with nothing', () => {
+    const id = again(row('c1', 1));
+    appendSearchResults(id, [row('mine', 3, 'Local')]);
+    finish(id);
+    expect(tabOf(id).earlier).toBe('kept');
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['c1', 'mine']);
+    // The reply can still come after the end.
+    appendSearchResults(id, [row('late', 9)]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['late']);
+    expect(tabOf(id).earlier).toBeUndefined();
+  });
+
+  it('does not trade them for spam, which would leave the page empty', () => {
+    const id = again(row('e1', 1));
+    appendSearchResults(id, [{ ...row('junk', 2), is_spam: true }]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['e1']);
+    // Seen again, it comes without its flag.
+    appendSearchResults(id, [row('junk', 2, 'UDP')]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['e1']);
+    appendSearchResults(id, [row('new', 3)]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['junk', 'new']);
+  });
+
+  it('adds what Search More finds to a list that was kept', () => {
+    const id = again(row('f1', 1));
+    finish(id);
+    patchSearchTabByRequestId(id, (t) => ({ ...t, isSearching: true }));
+    appendSearchResults(id, [row('more', 2)]);
+    expect(tabRows(id).map((r) => r.file.hash)).toEqual(['f1', 'more']);
+  });
+
+  it('keeps them when another search takes over', () => {
+    const id = again(row('d1', 1));
+    const tabId = tabOf(id).id;
+    openSearchTab('other', 'global');
+    const left = get(searchTabs).find((t) => t.id === tabId)!;
+    expect(left.earlier).toBe('kept');
+    expect(left.interruption).toBeTruthy();
+    expect(left.results).toHaveLength(1);
+  });
+});
 
 describe('merging rows for one hash', () => {
   it('keeps a row claiming another size apart instead of folding it in', () => {
@@ -88,6 +158,35 @@ describe('merging rows for one hash', () => {
     expect(rows[0].file.size).toBe(700);
     expect(rows[0].size_variant).toBeUndefined();
     expect(rivalSizes(rows, rows[0])).toEqual([]);
+  });
+
+  it('takes the kind of file from the name it shows', () => {
+    const { requestId } = openSearchTab('setup', 'global');
+    const named = (name: string, extension: string) => {
+      const r = row('hh', 700, 'KAD', name);
+      return { ...r, file: { ...r.file, extension } };
+    };
+    appendSearchResults(requestId, [named('setup.exe', 'exe')]);
+    appendSearchResults(requestId, [named('Film.avi', 'avi')]);
+    expect(tabRows(requestId)[0].file.name).toBe('setup.exe');
+    expect(tabRows(requestId)[0].file.extension).toBe('exe');
+  });
+
+  it('takes a file the Library holds off the spam list, whichever row says so first', () => {
+    const flagged = { ...row('ii', 700), is_spam: true, spam_rating: 80, spam_reasons: ['junk'] };
+    const mine = {
+      ...row('ii', 700),
+      spam_reasons: ['Already in your Library'],
+      spam_reason_details: [{ code: 'owned_file' }] as SearchResult['spam_reason_details'],
+    };
+    for (const order of [[flagged, mine], [mine, flagged]]) {
+      const { requestId } = openSearchTab('mine again', 'global');
+      for (const r of order) appendSearchResults(requestId, [r]);
+      const [shown] = tabRows(requestId);
+      expect(shown.is_spam).toBe(false);
+      expect(shown.spam_rating).toBe(0);
+      expect(shown.spam_reasons).toEqual(['Already in your Library']);
+    }
   });
 
   it('finds no rival for a file listed at one size', () => {

@@ -500,8 +500,10 @@ pub(super) fn reset_ed2k_server_session(state: &mut NetworkState, app_handle: &c
             let _ = tx.send(pending.results);
         }
         if let Some(active) = state.active_search_request.as_mut() {
-            if active.request_id == request_id {
+            if active.request_id == request_id && active.server_pending {
                 active.server_pending = false;
+                // Without it the search read as finished, server and all.
+                emit_search_notice(app_handle, request_id, "ServerDropped");
             }
         }
         maybe_finish_active_search(state, app_handle, request_id);
@@ -522,6 +524,7 @@ pub(super) fn reset_ed2k_server_session(state: &mut NetworkState, app_handle: &c
             changed = true;
         }
         if changed {
+            emit_search_notice(app_handle, rid, "ServerDropped");
             maybe_finish_active_search(state, app_handle, rid);
         }
     }

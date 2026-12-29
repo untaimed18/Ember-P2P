@@ -16,4 +16,6 @@ export const SEARCH_NOTICES: ReadonlySet<string> = new Set([
   'ServerNoLargeFiles',
   'NetworkNoKeyword',
   'ShortWords',
+  'OrLimit',
+  'ServerDropped',
 ]);

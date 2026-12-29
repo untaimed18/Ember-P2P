@@ -204,6 +204,8 @@ export type Ed2kLinkInfo = {
   ember?: string;
   /** The link's `s=` HTTP/HTTPS mirrors that can be used, if any. */
   web_sources?: string[];
+  /** The people the link names as having the file, as `ip:port`. */
+  sources?: string[];
 };
 
 export async function parseEd2kLink(link: string): Promise<Ed2kLinkInfo> {
@@ -271,6 +273,22 @@ export async function findNotes(fileHash: string, fileSize: number): Promise<Sea
 /** Whether we have a note on this file out on KAD. */
 export async function hasPublishedNote(fileHash: string): Promise<boolean> {
   return invoke('has_published_note', { fileHash });
+}
+
+/** A note of ours out on KAD. */
+export type OwnNote = {
+  file_hash: string;
+  file_name: string | null;
+  file_size: number | null;
+  rating: number;
+  comment: string;
+  /** Unix seconds; 0 when it has yet to go out. */
+  last_publish: number;
+};
+
+/** Every note Ember publishes for us, the latest first. */
+export async function listPublishedNotes(): Promise<OwnNote[]> {
+  return invoke('list_published_notes');
 }
 
 /** Stop publishing our note on this file. Copies already out expire within

@@ -7556,8 +7556,8 @@ pub async fn library_hashes_among(
     };
     // Off the runtime: a library on a network drive can be slow to answer, and
     // one gone offline answers each path only at the SMB timeout. Past the
-    // bound nothing counts as owned, as when the check fails: the worst case is
-    // a result or link offered for a file the user cannot reach anyway.
+    // bound that is an error, as when the check fails: "none of them" would
+    // have Search download again what is only out of reach for the moment.
     let check = tokio::task::spawn_blocking(move || {
         candidates
             .into_iter()
@@ -7565,17 +7565,13 @@ pub async fn library_hashes_among(
             .map(|(hash, _)| hash)
             .collect::<Vec<String>>()
     });
-    match tokio::time::timeout(LIBRARY_HASH_CHECK_TIMEOUT, check).await {
-        Ok(Ok(owned)) => Ok(owned),
-        Ok(Err(e)) => {
-            warn!("library_hashes_among: the disk check failed: {e}");
-            Ok(Vec::new())
-        }
-        Err(_) => {
-            warn!("library_hashes_among: the disk check took too long; treating none as owned");
-            Ok(Vec::new())
-        }
-    }
+    let why = match tokio::time::timeout(LIBRARY_HASH_CHECK_TIMEOUT, check).await {
+        Ok(Ok(owned)) => return Ok(owned),
+        Ok(Err(e)) => format!("the disk check failed: {e}"),
+        Err(_) => "the disk check took too long".to_string(),
+    };
+    warn!("library_hashes_among: {why}");
+    Err(coded("sharing_task_failed", why))
 }
 
 /// How long [`library_hashes_among`] waits on the disk.

@@ -556,7 +556,7 @@ fn add(emberd: &impl Ask, links: &[String], as_json: bool) -> Result<(), String>
                 "fileSize": link.get("size").and_then(Value::as_u64).unwrap_or(0),
                 "peerIp": "",
                 "peerPort": 0,
-                "extraSources": null,
+                "extraSources": link.get("sources").cloned().unwrap_or(Value::Null),
                 // A link is not trusted to name the digest a download is
                 // checked against, as the web pages do not let it.
                 "emberFileHash": null,

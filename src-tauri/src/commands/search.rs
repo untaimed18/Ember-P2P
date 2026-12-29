@@ -963,6 +963,50 @@ pub async fn has_published_note(
         .map_err(|e| coded_ctx("search_note_lookup_failed", "Could not look up the note", e))
 }
 
+/// One of our notes out on KAD, for the page that lists them.
+#[derive(serde::Serialize)]
+pub struct OwnNote {
+    pub file_hash: String,
+    /// Absent for a note published before names were kept with them.
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
+    pub rating: u8,
+    pub comment: String,
+    /// When it last went out, in Unix seconds; 0 when it has yet to.
+    pub last_publish: i64,
+}
+
+/// Every note Ember publishes for us, the latest first.
+#[ember_macros::command]
+pub async fn list_published_notes(
+    window: crate::host::WebviewWindow,
+    state: crate::host::State<'_, AppState>,
+) -> Result<Vec<OwnNote>, String> {
+    crate::commands::chat_window::require_main_window(&window)?;
+    let failed = |e: String| coded_ctx("search_note_lookup_failed", "Could not look up the note", e);
+    let db = state.db.clone();
+    let rows = tokio::task::spawn_blocking(move || db.load_published_notes())
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .map_err(|e| failed(e.to_string()))?;
+    let mut notes: Vec<OwnNote> = rows
+        .into_iter()
+        .filter_map(|(kad_hash, rating, comment, last_publish, file_name, file_size)| {
+            let id = crate::network::kad::types::KadId::from_hex(&kad_hash)?;
+            Some(OwnNote {
+                file_hash: hex::encode(crate::network::kad::publish::kad_id_to_md4_bytes(&id)),
+                file_name: file_name.filter(|name| !name.is_empty()),
+                file_size: file_size.filter(|&size| size > 0),
+                rating,
+                comment,
+                last_publish,
+            })
+        })
+        .collect();
+    notes.sort_by_key(|note| std::cmp::Reverse(note.last_publish));
+    Ok(notes)
+}
+
 /// Stop publishing our note on a file. KAD has no message to take one back, so
 /// the copies already out go as they expire, within about a day.
 #[ember_macros::command]
@@ -1316,6 +1360,9 @@ pub struct Ed2kLinkInfo {
     /// The link's `s=` HTTP/HTTPS mirrors that could be used, normalized.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub web_sources: Vec<String>,
+    /// The people the link says have the file, as `ip:port`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 /// The usable web sources of `link`, normalized and capped.
@@ -1351,6 +1398,7 @@ pub fn parse_ed2k_link(link: String) -> Result<Ed2kLinkInfo, String> {
             aich,
             ember,
             web_sources: link_web_sources(&link),
+            sources: hash::ed2k_link_sources(&link),
         })
         .map_err(|error| {
             coded_ctx(
@@ -1417,6 +1465,7 @@ pub fn parse_ed2k_links(text: String) -> Result<Ed2kLinkBatch, String> {
                 aich,
                 ember,
                 web_sources: link_web_sources(link),
+                sources: hash::ed2k_link_sources(link),
             }),
             Err(_) => invalid += 1,
         }

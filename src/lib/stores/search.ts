@@ -16,6 +16,7 @@ import {
 } from '$lib/searchPersistence';
 import { appSettings } from './settings';
 import { isChatWindow } from '$lib/windowRole';
+import * as m from '$lib/paraglide/messages';
 import { dev } from '$app/environment';
 
 /** Marks a tab as the result of "find related files" rather than a typed
@@ -76,6 +77,13 @@ export type SearchTab = {
    *  show anyway (a timeout, a failure): `error` is only for a tab left with
    *  nothing. */
   interruption?: string;
+  /** The rows are those of the search this one ran again. `shown` while new
+   *  ones may still replace them, `kept` once it ended without any from the
+   *  networks. */
+  earlier?: 'shown' | 'kept';
+  /** Library rows of the new search, waiting for that: the Library answers at
+   *  once, and two rows of it are no replacement for a list. */
+  waiting?: SearchResult[];
   /** When the search was started, as `Date.now()`. Absent on tabs restored
    *  from storage, which are old by definition. */
   startedAt?: number;
@@ -560,6 +568,11 @@ function hasSpamExplanation(row: SearchResult): boolean {
   return !!(row.spam_reasons?.length || row.spam_reason_details?.length);
 }
 
+/** Whether the backend scored a row as a file the Library holds. */
+function saysOwned(row: SearchResult): boolean {
+  return !row.is_spam && !!row.spam_reason_details?.some((reason) => reason.code === 'owned_file');
+}
+
 function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResult {
   const mergedAddresses = Array.from(new Set([...(existing.source_addresses || []), ...(incoming.source_addresses || [])])).slice(0, MAX_SOURCE_ADDRS);
   // Backend ed2k resights emit absolute noted availability; take max so we do
@@ -595,8 +608,13 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
   const spam_rating = override
     ? override.spamRating
     : Math.max(existing.spam_rating ?? 0, incoming.spam_rating ?? 0);
+  // The Library was asked by hash and has this very file: that settles it,
+  // whichever pass said so, and a flag from before the answer is no more.
+  const owned = !override && (saysOwned(existing) || saysOwned(incoming));
   const is_spam = override
     ? override.isSpam
+    : owned
+    ? false
     // Search channels can disagree or report partial spam evaluation. Treat a
     // positive classification and the highest observed score conservatively;
     // a later unflagged hit must not erase an earlier warning for the same file
@@ -641,6 +659,8 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
   const otherSignals = takeIncomingSignals ? existing : incoming;
   const spamSignals = override?.reasons
     ? { spam_reasons: override.reasons, spam_reason_details: undefined }
+    : owned
+    ? (saysOwned(incoming) ? incoming : existing)
     : is_spam && !hasSpamExplanation(preferredSignals) && hasSpamExplanation(otherSignals)
       ? otherSignals
       : preferredSignals;
@@ -653,7 +673,9 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
       name: preferredName,
       size: existing.file.size || incoming.file.size,
       hash: incoming.file.hash || existing.file.hash,
-      extension: incoming.file.extension || existing.file.extension,
+      // The type goes by this, and is of the file under the name shown: taken
+      // from a hidden name, "setup.exe" was drawn as a video.
+      extension: (preferredName === existingName ? existing : incoming).file.extension,
       // An AICH root is not voted on the way the Ember digest is — it arrives
       // whole from an `h=` link or known.met — so first non-empty wins here.
       aich_hash: existing.file.aich_hash || incoming.file.aich_hash,
@@ -681,7 +703,7 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
     rating: existing.rating ?? incoming.rating,
     comment: existing.comment ?? incoming.comment,
     media: hasMedia ? media : existing.media || incoming.media,
-    spam_rating,
+    spam_rating: owned ? 0 : spam_rating,
     is_spam,
     origin_server_ip: existing.origin_server_ip || incoming.origin_server_ip,
     spam_reasons: spamSignals.spam_reasons,
@@ -781,6 +803,38 @@ function electSize(results: SearchResult[], index: Map<string, number>, variantA
  */
 function mergeIntoTab(tab: SearchTab, incoming: SearchResult[]): SearchTab {
   if (incoming.length === 0) return tab;
+  // Search More on a list that was kept adds to it, as to any other.
+  if (tab.earlier === 'kept' && tab.isSearching) return mergeRows({ ...tab, earlier: undefined }, incoming);
+  if (tab.earlier) {
+    const waiting = [...(tab.waiting ?? []), ...incoming];
+    const fresh = mergeRows({
+      ...tab,
+      results: [],
+      resultIndex: new Map(),
+      shed: undefined,
+      shedKeys: undefined,
+      memoryShed: undefined,
+      earlier: undefined,
+      waiting: undefined,
+    }, waiting);
+    // The old list goes for the first row a network gave. Not for spam, which
+    // hidden would leave the page empty; judged once merged, since a second
+    // sighting of a row comes without its flag.
+    if (fresh.results.some((r) => r.result_origin !== 'Local' && !r.is_spam)) return fresh;
+    return tab.earlier === 'shown' ? { ...tab, waiting } : mergeRows(tab, incoming);
+  }
+  return mergeRows(tab, incoming);
+}
+
+/** A search run again has ended: rows of the last one still here are what
+ *  there is, with whatever the Library had to add. */
+function endEarlier(tab: SearchTab): SearchTab {
+  if (tab.isSearching || tab.earlier !== 'shown') return tab;
+  return mergeRows({ ...tab, earlier: 'kept', waiting: undefined }, tab.waiting ?? []);
+}
+
+function mergeRows(tab: SearchTab, incoming: SearchResult[]): SearchTab {
+  if (incoming.length === 0) return tab;
   const results = tab.results.slice();
   let index = tab.resultIndex;
   // Results are deduplicated by key, so one entry per row is the invariant.
@@ -852,7 +906,7 @@ function updateTabByRequestId(
 ): SearchTab[] {
   const i = tabs.findIndex((t) => t.requestId === requestId);
   if (i === -1) return tabs;
-  const updated = fn(tabs[i]);
+  const updated = endEarlier(fn(tabs[i]));
   if (updated === tabs[i]) return tabs;
   const next = [...tabs];
   next[i] = updated;
@@ -1288,8 +1342,9 @@ async function cancelSearchWithRetry(requestId: number): Promise<void> {
  * invoke/searchFiles, and the tabs closed to make room for it.
  *
  * With `replaceTabId` naming an open tab, the new one takes that tab's place in
- * the strip instead of going on the end — Search again — and, the count being
- * unchanged, nothing is closed to make room.
+ * the strip instead of going on the end — Search again — with its rows until
+ * new ones arrive (`SearchTab.earlier`), and, the count being unchanged,
+ * nothing is closed to make room.
  */
 export function openSearchTab(
   query: string,
@@ -1330,7 +1385,13 @@ export function openSearchTab(
       notContinuable(t.requestId);
       if (!t.isSearching) return t.canSearchMore ? { ...t, canSearchMore: false } : t;
       stoppedOthers = true;
-      return { ...t, isSearching: false, progress: null, requestId: newSearchNonce() };
+      return endEarlier({
+        ...t,
+        isSearching: false,
+        progress: null,
+        requestId: newSearchNonce(),
+        interruption: m.search_interrupted_by_newer(),
+      });
     });
     const replaceAt = replaceTabId === undefined ? -1 : next.findIndex((t) => t.id === replaceTabId);
     if (replaceAt !== -1) {
@@ -1338,6 +1399,15 @@ export function openSearchTab(
       pendingByRequest.delete(replaced.requestId);
       continuedSearchRequests.delete(replaced.requestId);
       searchPageView.scrollByTab.delete(replaced.id);
+      if (replaced.results.length > 0) {
+        // Shown until there is something to show instead: a search that
+        // fails, or finds nothing, used to cost the list it was run from.
+        tab.results = replaced.results;
+        tab.resultIndex = undefined;
+        tab.shed = replaced.shed;
+        tab.memoryShed = replaced.memoryShed;
+        tab.earlier = 'shown';
+      }
       next[replaceAt] = tab;
     } else {
       next.push(tab);

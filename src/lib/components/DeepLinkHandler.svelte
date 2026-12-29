@@ -42,7 +42,8 @@
   import IconX from '$lib/components/IconX.svelte';
   import { cancelIncomingCollection, presentIncomingCollection } from '$lib/stores/collection';
   import { toastsFor } from '$lib/stores/toast';
-  const { toastSuccess, toastError } = toastsFor('downloads');
+  import { libraryHasHashes, libraryHashesAmong } from '$lib/api/sharing';
+  const { addActionToast, toastSuccess, toastError } = toastsFor('downloads');
   import { codedErrorOf, translateError } from '$lib/i18n';
   import { serverMetDownloadedText } from '$lib/commandReplies';
   import { plural } from '$lib/plural';
@@ -226,6 +227,67 @@
    *  and that link is already acknowledged. */
   let passNavigated = false;
 
+  type OwnedLink = { name: string; start: () => ReturnType<typeof startDownload> };
+  /** Links of this pass whose file the Library has, offered together once it
+   *  is through. */
+  let passOwned: OwnedLink[] = [];
+
+  /** Say which files the Library has already, and download them again only if
+   *  asked to, as Search and Transfers do. */
+  function offerOwnedLinks(owned: OwnedLink[]) {
+    const count = owned.length;
+    addActionToast(
+      'info',
+      count === 1
+        ? m.transfers_already_in_library({ name: owned[0].name })
+        : plural(count, {
+            one: () => m.library_already_have_one({ count: formatNumber(count) }),
+            oneShowsCount: true,
+            other: () => m.library_already_have_other({ count: formatNumber(count) }),
+          }),
+      { label: m.transfers_download_anyway(), run: () => void downloadOwnedLinks(owned) },
+      () => {},
+    );
+  }
+
+  async function downloadOwnedLinks(owned: OwnedLink[]) {
+    let queued = 0;
+    let already = 0;
+    for (const { name, start } of owned) {
+      try {
+        const res = await start();
+        if (res.already_queued) already += 1;
+        else queued += 1;
+        if (owned.length === 1) {
+          toastSuccess(res.already_queued ? alreadyQueuedText(res, name) : m.search_queued_name({ name }));
+        }
+      } catch (e: unknown) {
+        toastError(`${name}: ${translateError(e)}`);
+      }
+    }
+    if (owned.length > 1 && queued > 0) {
+      const count = formatNumber(queued);
+      toastSuccess(plural(queued, {
+        one: () => m.search_bulk_queued_one({ count }),
+        oneShowsCount: true,
+        other: () => m.search_bulk_queued_other({ count }),
+      }));
+    } else if (owned.length > 1 && already > 0) {
+      toastSuccess(m.search_already_in_queue());
+    }
+    openTransfersAfterDownload(queued, deepLinkGoto);
+  }
+
+  /** Whether the Library has a file. A drive that does not answer leaves its
+   *  own list to go by; without that either, the file is downloaded. */
+  async function libraryHas(hash: string): Promise<boolean> {
+    try {
+      return (await libraryHashesAmong([hash])).size > 0;
+    } catch {
+      return (await libraryHasHashes([hash]).catch(() => [])).length > 0;
+    }
+  }
+
   async function handlePayload(raw: string, pendingId: string, prepared?: Prepared): Promise<HandleResult> {
     const payload = raw.trim();
     let preview: DeepLinkPreview;
@@ -256,18 +318,23 @@
         // Do not pass `eh=` / `info.ember` into startDownload. A pasted or
         // OS-delivered link is untrusted; pinning that digest would make the
         // first writer we hear from the BLAKE3 we verify against.
-        const res = await startDownload(
+        const start = () => startDownload(
           info.hash,
           info.name,
           info.size,
           '',
           0,
-          undefined,
+          info.sources,
           undefined,
           info.aich,
           undefined,
           info.web_sources,
         );
+        if (await libraryHas(info.hash.toLowerCase())) {
+          passOwned.push({ name: preview.name ?? info.name, start });
+          return 'done';
+        }
+        const res = await start();
         if (!destroyed) {
           // Use the previewed name, not the re-parsed raw one: `preview.name`
           // has been through `sanitize_remote_text` (which strips bidi
@@ -539,6 +606,9 @@
           }));
         }
         batchQueued = 0;
+        // Even torn down meanwhile: these links are already acknowledged.
+        if (passOwned.length > 0) offerOwnedLinks(passOwned);
+        passOwned = [];
         if (!destroyed && !passNavigated) openTransfersAfterDownload(passQueued, deepLinkGoto);
         passQueued = 0;
         passNavigated = false;

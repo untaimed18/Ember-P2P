@@ -693,6 +693,7 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                             app_handle,
                             spam_filter,
                             comment_manager,
+                            local_index,
                             settings,
                             request_id,
                             search_results,

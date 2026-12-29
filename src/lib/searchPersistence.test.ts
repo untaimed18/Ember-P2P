@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PERSIST_MAX_LISTED_TABS,
   PERSIST_MAX_RESULTS,
   PERSIST_MAX_TABS,
   RESTORED_REQUEST_ID,
@@ -255,22 +256,45 @@ describe('buildPersistPayload', () => {
     expect(restored.tabs[0].results).toHaveLength(2);
   });
 
-  it('keeps the newest tabs when there are too many', () => {
-    const tabs = Array.from({ length: PERSIST_MAX_TABS + 3 }, (_, i) => tab(`t${i}`));
-    const payload = buildPersistPayload(tabs, null);
+  const withRows = (tabs: SearchTab[]) => tabs.filter((t) => t.results.length > 0).map((t) => t.id);
 
-    expect(payload.tabs).toHaveLength(PERSIST_MAX_TABS);
-    expect(payload.tabs.at(-1)?.id).toBe(`t${PERSIST_MAX_TABS + 2}`);
+  it('keeps every tab, the older ones without their rows', () => {
+    const tabs = Array.from({ length: PERSIST_MAX_TABS + 3 }, (_, i) => tab(`t${i}`));
+    const { tabs: kept } = buildPersistPayload(tabs, null);
+
+    expect(kept.map((t) => t.id)).toEqual(tabs.map((t) => t.id));
+    expect(withRows(kept)).toEqual(tabs.slice(3).map((t) => t.id));
+    // Which is what says so on the page, and offers to search again.
+    expect(kept[0].memoryShed).toBe(1);
+    expect(kept[0].query).toBe('q-t0');
+    expect(parsePersistedSearch(JSON.stringify({ tabs: kept, activeId: 't0' })).tabs).toHaveLength(tabs.length);
   });
 
-  it('keeps the tab on screen wherever it sits in the strip', () => {
-    const tabs = Array.from({ length: PERSIST_MAX_TABS + 3 }, (_, i) => tab(`t${i}`));
-    const payload = buildPersistPayload(tabs, 't1');
+  it('drops an older related tab, which could not be searched again', () => {
+    const tabs = Array.from({ length: PERSIST_MAX_TABS + 2 }, (_, i) => tab(`t${i}`));
+    tabs[0].related = { seedLabel: 's', queryLabel: '', kinds: [] };
+    expect(buildPersistPayload(tabs, null).tabs.map((t) => t.id)).not.toContain('t0');
+  });
 
-    expect(payload.tabs).toHaveLength(PERSIST_MAX_TABS);
-    expect(payload.tabs[0].id).toBe('t1');
-    expect(payload.tabs.at(-1)?.id).toBe(`t${PERSIST_MAX_TABS + 2}`);
-    expect(new Set(payload.tabs.map((t) => t.id)).size).toBe(PERSIST_MAX_TABS);
+  it('keeps no more tabs than the strip holds', () => {
+    const tabs = Array.from({ length: PERSIST_MAX_LISTED_TABS + 5 }, (_, i) => tab(`t${i}`));
+    expect(buildPersistPayload(tabs, null).tabs).toHaveLength(PERSIST_MAX_LISTED_TABS);
+  });
+
+  it('keeps earlier rows as what the search is left with', () => {
+    const again = { ...tab('a', 2), earlier: 'shown' as const, waiting: [result('mine')] };
+    const [saved] = buildPersistPayload([again], 'a').tabs;
+    expect(saved.earlier).toBe('kept');
+    expect(saved.waiting).toBeUndefined();
+  });
+
+  it('keeps the rows of the tab on screen wherever it sits in the strip', () => {
+    const tabs = Array.from({ length: PERSIST_MAX_TABS + 3 }, (_, i) => tab(`t${i}`));
+    const kept = withRows(buildPersistPayload(tabs, 't1').tabs);
+
+    expect(kept).toHaveLength(PERSIST_MAX_TABS);
+    expect(kept[0]).toBe('t1');
+    expect(kept.at(-1)).toBe(`t${PERSIST_MAX_TABS + 2}`);
   });
 
   it('marks a tab saved while it was searching as cut short', () => {

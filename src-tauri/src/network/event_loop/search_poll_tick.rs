@@ -8,6 +8,7 @@ use super::*;
 pub(in crate::network) async fn on_search_poll_tick(
     udp_socket: &Arc<UdpSocket>,
     state: &mut NetworkState,
+    local_index: &Arc<RwLock<LocalIndex>>,
     settings: &AppSettings,
     dl_event_tx: &mpsc::Sender<DownloadEvent>,
     bandwidth_limiter: &Arc<BandwidthLimiter>,
@@ -331,20 +332,45 @@ pub(in crate::network) async fn on_search_poll_tick(
             let Some(search) = state.search_manager.get(&sid) else { continue; };
             if search.completed { continue; }
             let Some(pending) = state.pending_keyword_searches.get(&sid) else { continue; };
-            let unique_count = {
-                let unique: std::collections::HashSet<&kad::types::KadId> =
-                    search.results.iter().map(|r| &r.id).collect();
-                unique.len()
-            };
-            let _ = app_handle.emit(
-                "search-progress",
-                SearchProgressEvent {
-                    request_id: pending.request_id,
-                    nodes_contacted: search.queried.len(),
-                    results_so_far: unique_count,
-                    phase: format!("{:?}", search.phase),
-                },
-            );
+            // Of every walk the search still has, or an `OR` would show the
+            // counts of its sides in turn.
+            let mut unique: std::collections::HashSet<&kad::types::KadId> = std::collections::HashSet::new();
+            let mut nodes_contacted = 0;
+            for (walk, other) in &state.pending_keyword_searches {
+                if other.request_id == pending.request_id {
+                    if let Some(walk) = state.search_manager.get(walk) {
+                        unique.extend(walk.results.iter().map(|r| &r.id));
+                        nodes_contacted += walk.queried.len();
+                    }
+                }
+            }
+            let mut results_so_far = unique.len();
+            // Not backwards when one of them is done and gone.
+            if let Some(active) = state
+                .active_search_request
+                .as_mut()
+                .filter(|active| active.request_id == pending.request_id)
+            {
+                nodes_contacted = nodes_contacted.max(active.kad_progress.0);
+                results_so_far = results_so_far.max(active.kad_progress.1);
+                active.kad_progress = (nodes_contacted, results_so_far);
+            }
+            let speaks = state
+                .pending_keyword_searches
+                .iter()
+                .filter(|(_, other)| other.request_id == pending.request_id)
+                .all(|(walk, _)| walk.0 >= sid.0);
+            if speaks {
+                let _ = app_handle.emit(
+                    "search-progress",
+                    SearchProgressEvent {
+                        request_id: pending.request_id,
+                        nodes_contacted,
+                        results_so_far,
+                        phase: format!("{:?}", search.phase),
+                    },
+                );
+            }
 
             let new_results = search.results.len();
             if kad_keyword_batch_due(
@@ -407,6 +433,7 @@ pub(in crate::network) async fn on_search_poll_tick(
                         app_handle,
                         spam_filter,
                         comment_manager,
+                        local_index,
                         settings,
                         pending_request_id,
                         batch,
@@ -820,13 +847,7 @@ pub(in crate::network) async fn on_search_poll_tick(
             // the oneshot on `active.server_pending`/`udp_pending` here
             // keeps the awaited command call latency bounded by the KAD
             // leg instead of the sum of all three.
-            let _ = tx.send(local_results);
-            if let Some(active) = state.active_search_request.as_mut() {
-                if active.request_id == request_id {
-                    active.kad_pending = false;
-                }
-            }
-            maybe_finish_active_search(state, app_handle, request_id);
+            settle_kad_walk(state, app_handle, request_id, tx, local_results);
         } else if state.ember_rendezvous_search == Some(sid) {
             // Ember rendezvous lookup. Its whole purpose is the
             // Noise keys the returned sources carry — the DHT bridge

@@ -960,6 +960,48 @@ pub fn ed2k_link_web_sources(link: &str) -> Vec<String> {
         .collect()
 }
 
+/// Sources read from one link; what a download will take of them.
+const MAX_LINK_SOURCES: usize = 64;
+
+/// The people an ed2k file link names as having the file, as `ip:port`: the
+/// `|sources,…|/` segment after the link's closing `/`, where eMule and
+/// [`format_ed2k_link_with_mirrors`] write it. Only plain public IPv4
+/// addresses. Host names, which eMule looks up, are left out: a link must not
+/// make this machine ask a name server about a host it chose.
+pub fn ed2k_link_sources(link: &str) -> Vec<String> {
+    let normalized = normalize_ed2k_uri(link);
+    let Some(inner) = strip_prefix_ignore_ascii_case(&normalized, "ed2k://|file|") else {
+        return Vec::new();
+    };
+    let inner = inner.split(['\n', '\r']).next().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for segment in inner.split('|').skip(3).skip_while(|seg| !seg.starts_with('/')).skip(1) {
+        let Some(list) = strip_prefix_ignore_ascii_case(segment, "sources") else {
+            continue;
+        };
+        // eMule's expiry date, `sources@YYMMDD`: past it the addresses are
+        // likely someone else's.
+        let expiry = list.split(',').next().and_then(|head| head.strip_prefix('@'));
+        if expiry.is_some_and(|day| {
+            chrono::NaiveDate::parse_from_str(&format!("20{day}"), "%Y%m%d")
+                .is_ok_and(|day| day < chrono::Utc::now().date_naive())
+        }) {
+            continue;
+        }
+        for source in list.split(',').skip(1) {
+            let Ok(std::net::SocketAddr::V4(addr)) = source.trim().parse::<std::net::SocketAddr>() else {
+                continue;
+            };
+            let usable = addr.port() != 0 && !crate::network::kad::ip_filter::is_private_or_reserved(*addr.ip());
+            let source = addr.to_string();
+            if usable && out.len() < MAX_LINK_SOURCES && !out.contains(&source) {
+                out.push(source);
+            }
+        }
+    }
+    out
+}
+
 /// A web source percent-encoded whole (`s=https%3A%2F%2F…`), as a web page has
 /// to write it: left as it is, a browser reads the `https:` in a clicked link
 /// as an empty port and drops the colon. eMule decodes the whole link, so the
@@ -1011,6 +1053,27 @@ mod link_tests {
     fn base32_all_zero_aich() {
         let b32 = aich_hex_to_base32(AICH_HEX).expect("encode");
         assert_eq!(b32, "A".repeat(32));
+    }
+
+    /// Written into every "with source" link, and until now read by eMule only.
+    #[test]
+    fn a_links_sources_are_read_back() {
+        let written = vec![("8.8.8.8".to_string(), 4662), ("9.9.9.9".to_string(), 5000)];
+        let link = format_ed2k_link_ext("a.bin", 5, HASH, Some(AICH_HEX), None, &written);
+        assert_eq!(ed2k_link_sources(&link), ["8.8.8.8:4662", "9.9.9.9:5000"]);
+        // As a browser hands it over.
+        assert_eq!(ed2k_link_sources(&link.replace('|', "%7C")), ["8.8.8.8:4662", "9.9.9.9:5000"]);
+
+        let with = |sources: &str| ed2k_link_sources(&format!("ed2k://|file|a.bin|5|{HASH}|/|{sources}|/"));
+        assert_eq!(with("sources@990101,8.8.8.8:4662"), ["8.8.8.8:4662"], "eMule's expiry date");
+        assert!(with("sources@200101,8.8.8.8:4662").is_empty(), "long past it");
+        assert!(with("sources,192.168.1.2:4662,127.0.0.1:80,example.org:4662,8.8.8.8:0,8.8.8.8").is_empty());
+        assert_eq!(with("sources,8.8.8.8:4662,8.8.8.8:4662").len(), 1);
+        let many = (1..200).map(|n| format!(",8.8.8.{n}:4662")).collect::<String>();
+        assert_eq!(with(&format!("sources{many}")).len(), MAX_LINK_SOURCES);
+        // Before the closing `/` it is not a source list, nor in another link.
+        assert!(ed2k_link_sources(&format!("ed2k://|file|a.bin|5|{HASH}|sources,8.8.8.8:4662|/")).is_empty());
+        assert!(ed2k_link_sources(&format!("ed2k://|file|a.bin|5|{HASH}|/\n|sources,8.8.8.8:4662|/")).is_empty());
     }
 
     #[test]

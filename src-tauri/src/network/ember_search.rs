@@ -337,7 +337,7 @@ pub(super) fn ember_walk_plan(
     let mut taken: Vec<[u8; 16]> = std::iter::once(own_key).chain(plan.keys()).collect();
     // The branches each walk serves, by its normalised key.
     let mut groups: Vec<([u8; 16], Vec<String>)> = Vec::new();
-    for branch in ember_or_branches(&expr) {
+    for branch in or_branches(&expr) {
         let query = branch.join(" ");
         let hashed = compute_keyword_hashes(&query);
         let Some((key, _)) = hashed.first() else {
@@ -400,14 +400,14 @@ fn common_extra_keys<'a>(
 /// `AND` takes the side with fewer sets, each joined by what the other side
 /// requires; the excluded side of a `NOT` adds nothing. For a query without
 /// its short words, which would each be a side no walk can cover.
-fn ember_or_branches(expr: &crate::search::query::QueryExpr) -> Vec<Vec<String>> {
+pub(super) fn or_branches(expr: &crate::search::query::QueryExpr) -> Vec<Vec<String>> {
     use crate::search::query::QueryExpr;
     match expr {
         QueryExpr::Term(term) => vec![vec![term.clone()]],
         QueryExpr::Short(_) => vec![Vec::new()],
         QueryExpr::Or(l, r) => {
-            let mut branches = ember_or_branches(l);
-            for branch in ember_or_branches(r) {
+            let mut branches = or_branches(l);
+            for branch in or_branches(r) {
                 if !branches.contains(&branch) {
                     branches.push(branch);
                 }
@@ -415,7 +415,7 @@ fn ember_or_branches(expr: &crate::search::query::QueryExpr) -> Vec<Vec<String>>
             branches
         }
         QueryExpr::And(l, r) => {
-            let (left, right) = (ember_or_branches(l), ember_or_branches(r));
+            let (left, right) = (or_branches(l), or_branches(r));
             let (mut branches, other) = if right.len() < left.len() { (right, l) } else { (left, r) };
             let required = other.required_terms();
             for branch in &mut branches {
@@ -427,7 +427,7 @@ fn ember_or_branches(expr: &crate::search::query::QueryExpr) -> Vec<Vec<String>>
             }
             branches
         }
-        QueryExpr::Not(l, _) => ember_or_branches(l),
+        QueryExpr::Not(l, _) => or_branches(l),
     }
 }
 

@@ -1885,6 +1885,18 @@ fn hold_for_publisher(feed: Option<&FeedStart>, transfer_id: &str, file_hash: &s
     }
 }
 
+/// The peer a download is started from: the one given, or the first of the
+/// others when there is none. The network task reads the others only beside a
+/// first one, so the sources an eD2K link names were dropped without a word.
+fn first_peer_of(peer_ip: String, peer_port: u16, extras: &[(String, u16)]) -> (String, u16) {
+    if peer_port == 0 || crate::security::names_no_peer_address(&peer_ip) {
+        if let Some((ip, port)) = extras.first() {
+            return (ip.clone(), *port);
+        }
+    }
+    (peer_ip, peer_port)
+}
+
 /// [`start_download`], for a download from a feed when `feed` says which.
 /// Such a download is private (see `sharing::feed_downloads`), marked before
 /// its row is saved or the network hears of it, kept off the Transfers page,
@@ -1970,6 +1982,7 @@ pub(crate) async fn start_download_to(
             Some((ip_str, port))
         })
         .collect();
+    let (peer_ip, peer_port) = first_peer_of(peer_ip, peer_port, &parsed_extras);
 
     // Zero-byte ed2k files are valid (hash must be empty-file MD4 on the network stack).
 
@@ -4718,6 +4731,18 @@ pub async fn recover_archive(
 #[allow(clippy::await_holding_lock)]
 mod ipc_lifecycle_tests {
     use super::*;
+
+    /// A link names people and no first peer, and the network task takes the
+    /// others only beside one.
+    #[test]
+    fn a_download_without_a_peer_starts_from_the_first_of_the_others() {
+        let others = vec![("8.8.8.8".to_string(), 4662), ("9.9.9.9".to_string(), 5000)];
+        let first = |ip: &str, port| first_peer_of(ip.to_string(), port, &others);
+        assert_eq!(first("", 0), others[0]);
+        assert_eq!(first("0.0.0.0", 4662), others[0]);
+        assert_eq!(first("1.1.1.1", 4662), ("1.1.1.1".to_string(), 4662));
+        assert_eq!(first_peer_of(String::new(), 0, &[]), (String::new(), 0));
+    }
 
     #[test]
     fn one_budget_rejects_n_plus_one_for_every_admission_source() {

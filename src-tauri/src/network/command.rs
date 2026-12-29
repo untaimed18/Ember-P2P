@@ -516,6 +516,30 @@ fn kad_lookup_keyword(terms: &[String]) -> Option<&String> {
         .reduce(|best, term| if term.len() > best.len() { term } else { best })
 }
 
+/// Sides of an `OR` looked up on KAD, each a walk of its own; as on Ember.
+const MAX_KAD_OR_WALKS: usize = 3;
+
+/// The terms a KAD search walks to, and whether sides of an `OR` were left out.
+///
+/// One when some term is in every match, since its key holds them all. An `OR`
+/// with none has a key per side, and walking just one found one side only.
+fn kad_lookup_keywords(expr: &crate::search::query::QueryExpr) -> (Vec<String>, bool) {
+    if let Some(keyword) = kad_lookup_keyword(&expr.required_terms()) {
+        return (vec![keyword.clone()], false);
+    }
+    let mut keywords: Vec<String> = Vec::new();
+    for branch in expr.without_short_words().iter().flat_map(or_branches) {
+        if let Some(keyword) = kad_lookup_keyword(&branch) {
+            if !keywords.contains(keyword) {
+                keywords.push(keyword.clone());
+            }
+        }
+    }
+    let left_out = keywords.len() > MAX_KAD_OR_WALKS;
+    keywords.truncate(MAX_KAD_OR_WALKS);
+    (keywords, left_out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_command_inner(
     socket: &UdpSocket,
@@ -932,16 +956,14 @@ async fn handle_command_inner(
                     kad_skip_phase = Some("KadBusy");
                     break 'kad false;
                 };
-                // Longest term every match contains, so the one key walked
-                // holds all of them; only an OR with no shared term falls
-                // back to a key that can see just part of the answer.
-                let required = query_expr.required_terms();
-                let Some(primary_keyword) =
-                    kad_lookup_keyword(&required).or_else(|| kad_lookup_keyword(&keywords))
-                else {
+                let (lookup_keywords, sides_left_out) = kad_lookup_keywords(&query_expr);
+                let Some((primary_keyword, other_sides)) = lookup_keywords.split_first() else {
                     kad_skip_phase = Some("KadBusy");
                     break 'kad false;
                 };
+                if sides_left_out {
+                    emit_search_notice(app_handle, request_id, "OrLimit");
+                }
                 let keyword_hash = kad::publish::keyword_to_kad_id(primary_keyword);
                 info!(
                     "Searching KAD ({} keywords) -> hash {}",
@@ -987,7 +1009,7 @@ async fn handle_command_inner(
                     &search_constraints,
                 );
                 if let Some(search) = state.search_manager.get_mut(&sid) {
-                    search.search_terms_data = kad_search_expr;
+                    search.search_terms_data = kad_search_expr.clone();
                     search.answer_filter = Some(query_expr.clone());
                 }
                 // Claim the oneshot before marking the leg pending. The other
@@ -998,21 +1020,52 @@ async fn handle_command_inner(
                     tracing::error!("KAD search: tx already consumed");
                     break 'kad false;
                 };
-                active_request.kad_pending = true;
                 active_request.kad_ran = true;
-                state.pending_keyword_searches.insert(
-                    sid,
-                    PendingKeywordSearch {
-                        tx: search_tx,
-                        local_results: local_results.take().unwrap_or_default(),
-                        keywords,
-                        query_expr,
-                        request_id,
-                        last_streamed_count: 0,
-                        last_streamed_at: std::time::Instant::now(),
-                        file_type_filter,
-                    },
-                );
+                let walk = |tx, local_results| PendingKeywordSearch {
+                    tx,
+                    local_results,
+                    keywords: keywords.clone(),
+                    query_expr: query_expr.clone(),
+                    request_id,
+                    last_streamed_count: 0,
+                    last_streamed_at: std::time::Instant::now(),
+                    file_type_filter: file_type_filter.clone(),
+                };
+                state.pending_keyword_searches.insert(sid, walk(None, Vec::new()));
+                for keyword in other_sides {
+                    let target = kad::publish::keyword_to_kad_id(keyword);
+                    let closest = state
+                        .routing_table
+                        .find_closest_prefer_verified(&target, SEARCH_INITIAL_CONTACTS);
+                    let side = start_kad_search(state, app_handle, target, SearchType::FindKeyword, closest);
+                    if side == SearchId(0) || state.pending_keyword_searches.contains_key(&side) {
+                        emit_search_notice(app_handle, request_id, "OrLimit");
+                        continue;
+                    }
+                    if let Some(search) = state.search_manager.get_mut(&side) {
+                        search.search_terms_data = kad_search_expr.clone();
+                        search.answer_filter = Some(query_expr.clone());
+                    }
+                    state.pending_keyword_searches.insert(side, walk(None, Vec::new()));
+                }
+                // The reply goes with a walk only once all have started:
+                // starting one can take the place of an older one, and a leg
+                // with none left would never end.
+                let rows = local_results.take().unwrap_or_default();
+                match state
+                    .pending_keyword_searches
+                    .values_mut()
+                    .find(|pending| pending.request_id == request_id)
+                {
+                    Some(pending) => {
+                        pending.tx = Some(search_tx);
+                        pending.local_results = rows;
+                        active_request.kad_pending = true;
+                    }
+                    None => {
+                        let _ = search_tx.send(rows);
+                    }
+                }
                 true
             };
 
@@ -7427,6 +7480,22 @@ mod search_request_tests {
         assert_eq!(lookup("big flac").as_deref(), Some("flac"));
         // Bytes, as the publisher counts them: two CJK characters are six.
         assert_eq!(lookup("abcd 東京").as_deref(), Some("東京"));
+    }
+
+    /// `matrix OR reloaded` was looked up as `reloaded` alone.
+    #[test]
+    fn an_or_is_looked_up_on_kad_by_each_of_its_sides() {
+        let lookup = |query: &str| super::kad_lookup_keywords(&parse(query).unwrap());
+        let one = |keyword: &str| (vec![keyword.to_string()], false);
+        assert_eq!(lookup("matrix OR reloaded"), (vec!["matrix".into(), "reloaded".into()], false));
+        assert_eq!(lookup("(big lebowski) OR (blade runner)").0, ["lebowski", "runner"]);
+        assert_eq!(lookup("(ubuntu OR debian) 24").0, ["ubuntu", "debian"]);
+        // One key holds every match when some word is in all of them.
+        assert_eq!(lookup("matrix (dvd OR bluray)"), one("matrix"));
+        assert_eq!(lookup("matrix reloaded -cam"), one("reloaded"));
+        assert_eq!(lookup("matrix OR matrix"), one("matrix"));
+        let (keywords, left_out) = lookup("one1 OR two2 OR three OR four");
+        assert_eq!((keywords.len(), left_out), (3, true));
     }
 
     #[test]

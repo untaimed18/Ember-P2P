@@ -179,7 +179,12 @@ export async function getSharedFileCount(): Promise<{ count: number; total_bytes
 /** Which of `hashes` are in the library (shared or not), lowercased. At most
  *  5,000 per call. */
 export async function libraryHasHashes(hashes: string[]): Promise<string[]> {
-  return invoke('library_has_hashes', { hashes });
+  const found: string[] = [];
+  // The backend's cap on one request (`MAX_LIBRARY_HASH_CHECK`).
+  for (let i = 0; i === 0 || i < hashes.length; i += 5_000) {
+    found.push(...(await invoke<string[]>('library_has_hashes', { hashes: hashes.slice(i, i + 5_000) })));
+  }
+  return found;
 }
 
 export async function getSharedFolders(): Promise<string[]> {

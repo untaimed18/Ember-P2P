@@ -3641,6 +3641,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let __panic_result = std::panic::AssertUnwindSafe(on_search_poll_tick(
                     &udp_socket,
                     &mut state,
+                    &local_index,
                     &settings,
                     &dl_event_tx,
                     &bandwidth_limiter,
@@ -5058,6 +5059,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let __panic_result = std::panic::AssertUnwindSafe(on_ember_search_tick(
                     &udp_socket,
                     &mut state,
+                    &local_index,
                     &settings,
                     &dl_event_tx,
                     &bandwidth_limiter,

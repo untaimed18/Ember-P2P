@@ -9,8 +9,9 @@
   } from '$lib/relatedSearch';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import SpamDataDialog from '$lib/components/SpamDataDialog.svelte';
+  import OwnNotesDialog from '$lib/components/OwnNotesDialog.svelte';
   import { getSettings } from '$lib/api/settings';
-  import { libraryHashesAmong } from '$lib/api/sharing';
+  import { libraryHasHashes, libraryHashesAmong } from '$lib/api/sharing';
   import { isUploadCounterPhase } from '$lib/sharedFileStats';
   import { getEmberDiagnostics } from '$lib/api/ember';
   import { setTransfersCategory, startDownload } from '$lib/api/transfers';
@@ -143,6 +144,9 @@
   let syncedTabId: string | null = null;
   let syncedLength = 0;
   let syncedPatchEpoch = 0;
+  /** Whether the rows shown were a search's earlier ones: a list that takes
+   *  their place can be longer, and is not one more batch to wait for. */
+  let syncedEarlier = false;
 
   function syncVisibleResults(list: SearchResult[], tabId: string | null) {
     if (resultsSyncTimer !== null) {
@@ -152,6 +156,13 @@
     syncedTabId = tabId;
     syncedLength = list.length;
     syncedPatchEpoch = get(searchRowPatchEpoch);
+    const earlier = !!untrack(() => activeTab)?.earlier;
+    // Another list altogether: there is no order of it to hold on to.
+    if (syncedEarlier && !earlier) {
+      heldOrder = null;
+      lastSort = null;
+    }
+    syncedEarlier = earlier;
     resultsSyncedAt = Date.now();
     visibleResults = list;
   }
@@ -174,6 +185,7 @@
       tabId !== syncedTabId ||
       list.length < syncedLength ||
       patchEpoch !== syncedPatchEpoch ||
+      (syncedEarlier && !activeTab?.earlier) ||
       elapsed >= RESULTS_SYNC_MIN_INTERVAL_MS ||
       (syncedLength === 0 && list.length > 0)
     ) {
@@ -246,6 +258,13 @@
         const tab = activeTab;
         if (tab?.error) {
           announceSearch(m.search_failed_with({ error: tab.error }));
+          return;
+        }
+        if (tab?.interruption || tab?.earlier) {
+          announceSearch([
+            tab.interruption && m.search_interrupted({ reason: tab.interruption }),
+            tab.earlier && m.search_earlier_kept(),
+          ].filter(Boolean).join('. '));
           return;
         }
         const found = tab?.results.length ?? 0;
@@ -616,7 +635,7 @@
     | { kind: 'copy-all-links'; results: SearchResult[] }
     /** Listed with another size as likely to be right. The rows as they were
      *  asked about: what is ticked can change while the question is up. */
-    | { kind: 'download-size'; rows: SearchResult[]; checked: boolean; category?: string };
+    | { kind: 'download-size'; rows: SearchResult[]; checked: boolean; owned: boolean; category?: string };
   // Raw: only ever replaced, and a copy-all holds thousands of rows.
   let pendingConfirm: ConfirmAction | null = $state.raw(null);
   /** What the dialog asks, kept past the answer so its buttons do not change
@@ -797,8 +816,7 @@
    * availability without embedding IPs — starting a download would fetch a file
    * this library already holds.
    *
-   * Mirrors the exact early exit in `download()`, so the in-library badge and
-   * the disabled button always agree with what the action would do.
+   * For how the row is drawn. `download()` asks the Library itself, by hash.
    */
   function isInLibraryOnly(r: SearchResult): boolean {
     if (!r.result_origin?.includes('Local')) return false;
@@ -888,6 +906,10 @@
   );
   let showSpamHelp = $state(false);
   let spamDataOpen = $state(false);
+  let ownNotesOpen = $state(false);
+  /** Room the toolbar for ticked rows takes at the bottom of the page, which
+   *  a row the arrow keys bring into view has to clear. */
+  let bulkBarHeight = $state(0);
   let contextMenu: { x: number; y: number; result: SearchResult } | null = $state(null);
   let ctxWebSub = $state(false);
   let ctxCategorySub = $state(false);
@@ -979,6 +1001,21 @@
   let columnVis = $state<Record<MediaColumn, boolean>>({ ...DEFAULT_COLUMN_VIS });
   let showColumnMenu = $state(false);
   let syntaxHelpEl = $state<HTMLDetailsElement | undefined>(undefined);
+
+  /** Shift a panel that just opened so all of it is on the page. Each hangs
+   *  from its button's right edge, and in a narrow window that button can be
+   *  at the left, which put half the panel behind the sidebar. */
+  function keepPanelInView(e: Event) {
+    const details = e.currentTarget as HTMLDetailsElement;
+    const panel = details.querySelector<HTMLElement>('.syntax-popover, .column-menu-panel');
+    if (!details.open || !panel || panel.style.position === 'fixed') return;
+    panel.style.translate = '';
+    const rect = panel.getBoundingClientRect();
+    const left = (details.closest('.search-page')?.getBoundingClientRect().left ?? 0) + 8;
+    const over = rect.right - (window.innerWidth - 8);
+    const shift = rect.left < left ? left - rect.left : over > 0 ? -Math.min(over, rect.left - left) : 0;
+    if (shift !== 0) panel.style.translate = `${Math.round(shift)}px`;
+  }
   let tableHelpEl = $state<HTMLDetailsElement | undefined>(undefined);
 
   type ColumnKey = 'name' | 'size' | 'type' | 'origin' | 'sources' | MediaColumn | 'history';
@@ -1716,7 +1753,9 @@
   function resultType(result: SearchResult): string {
     const cached = resultTypeCache.get(result);
     if (cached !== undefined) return cached;
-    const resolved = result.file_type || inferSearchTypeFromExtension(result.file.extension);
+    // By the name shown first, as the backend's type filter goes by it: the
+    // published type is whatever its publisher says.
+    const resolved = inferSearchTypeFromExtension(result.file.extension) || result.file_type;
     resultTypeCache.set(result, resolved);
     return resolved;
   }
@@ -1776,6 +1815,8 @@
       case 'ServerNoLargeFiles': return m.search_notice_server_no_large_files();
       case 'NetworkNoKeyword': return m.search_notice_library_only();
       case 'ShortWords': return m.search_notice_short_words();
+      case 'OrLimit': return m.search_notice_or_limit();
+      case 'ServerDropped': return m.search_notice_server_dropped();
       default: return null;
     }
   }
@@ -2246,7 +2287,13 @@
   let orderHeld = $derived(pointerOverResults || contextMenu !== null);
   /** The order being held, for the sort and tab it was taken under. Written
    *  only by `sortPass`, which it exists to carry between passes. */
-  let heldOrder: { sortKey: string; tabId: string | null; ranks: Map<string, number> } | null = null;
+  let heldOrder: {
+    sortKey: string;
+    tabId: string | null;
+    ranks: Map<string, number>;
+    /** Rows there were when the hold began; ranks from here on came since. */
+    settled: number;
+  } | null = null;
 
   // Filter and the spam tally in one walk of the list; the sort is `sortPass`.
   let filterPass = $derived.by(() => {
@@ -2355,7 +2402,7 @@
     if (same && lastSort && (held || lastSort.sorted)) {
       if (!held) heldOrder = null;
       else if (!heldOrder || heldOrder.sortKey !== sortKey || heldOrder.tabId !== tabId) {
-        heldOrder = { sortKey, tabId, ranks: rowRanks(lastSort.rows, resultKey) };
+        heldOrder = { sortKey, tabId, ranks: rowRanks(lastSort.rows, resultKey), settled: lastSort.rows.length };
       }
       return lastSort.rows;
     }
@@ -2425,13 +2472,20 @@
     } else {
       out.sort(compare);
       sorted = true;
-      heldOrder = held ? { sortKey, tabId, ranks: rowRanks(out, resultKey) } : null;
+      heldOrder = held ? { sortKey, tabId, ranks: rowRanks(out, resultKey), settled: out.length } : null;
     }
     lastSort = { input, sortKey, tabId, rows: out, sorted, firstSeen };
     return out;
   });
 
   let filteredResults: SearchResult[] = $derived(sortPass);
+  /** Rows at the end of the list only because its order is being held. */
+  let unsortedCount = $derived.by(() => {
+    const rows = sortPass;
+    const held = orderHeld ? heldOrder : null;
+    if (!held || held.ranks.size === held.settled) return 0;
+    return rows.reduce((n, r) => n + ((held.ranks.get(resultKey(r)) ?? 0) >= held.settled ? 1 : 0), 0);
+  });
   let spamHiddenCount = $derived(filterPass.spamCount);
   let ownedHiddenCount = $derived(filterPass.ownedCount);
   /** Rows hidden by both the spam and the owned filter: in neither count. */
@@ -2881,6 +2935,23 @@
       filterMinSources = s.filterMinSources;
     };
   }
+
+  /** The strip shows two rows of tabs; keep the one on screen among them. By
+   *  its own scroll, not `scrollIntoView`, which would move the page too. */
+  let tabStripEl: HTMLDivElement | undefined = $state();
+  $effect(() => {
+    const id = $activeSearchTabId;
+    const strip = tabStripEl;
+    if (!id || !strip) return;
+    void tick().then(() => {
+      const el = strip.querySelector(`[data-search-tab-id="${CSS.escape(id)}"]`)?.closest('.search-tab');
+      if (!el) return;
+      const box = strip.getBoundingClientRect();
+      const tab = el.getBoundingClientRect();
+      if (tab.top < box.top) strip.scrollTop -= box.top - tab.top + 8;
+      else if (tab.bottom > box.bottom) strip.scrollTop += tab.bottom - box.bottom + 10;
+    });
+  });
 
   function selectSearchTab(tabId: string) {
     // Clicking the tab already shown is not a switch, and must not throw away
@@ -3454,6 +3525,7 @@
       canSearchMore: false,
       progress: null,
       error: null,
+      interruption: undefined,
     }));
     // Before the invoke: Stop is offered from here on, and must already know
     // to keep this id.
@@ -3465,7 +3537,12 @@
       if (!outcome.started) {
         if (continuedRequestIds.delete(requestId)) {
           const waiting = outcome.not_connected;
-          patchSearchTabByRequestId(requestId, (tab) => ({ ...tab, isSearching: false, canSearchMore: waiting }));
+          patchSearchTabByRequestId(requestId, (tab) => ({
+            ...tab,
+            isSearching: false,
+            canSearchMore: waiting,
+            interruption: t.interruption,
+          }));
           addToast('info', waiting ? m.search_network_need_server_hint() : m.search_more_nothing_left());
         }
         return;
@@ -3487,7 +3564,12 @@
       );
     } catch (e: unknown) {
       continuedRequestIds.delete(requestId);
-      patchSearchTabByRequestId(requestId, (tab) => ({ ...tab, isSearching: false, canSearchMore: true }));
+      patchSearchTabByRequestId(requestId, (tab) => ({
+        ...tab,
+        isSearching: false,
+        canSearchMore: true,
+        interruption: t.interruption,
+      }));
       addToast('error', translateError(e, m.search_more_failed()));
     } finally {
       searchMoreBusy = false;
@@ -3512,7 +3594,12 @@
       // `search-complete` the cancel emits says whether Search More can
       // carry on. Until then its rows wait outside the tab.
       stoppingSearchRequests.add(stoppedId);
-      patchSearchTabByRequestId(stoppedId, (tab) => ({ ...tab, isSearching: false, progress: null }));
+      patchSearchTabByRequestId(stoppedId, (tab) => ({
+        ...tab,
+        isSearching: false,
+        progress: null,
+        interruption: m.search_interrupted_by_stop(),
+      }));
     } else {
       // Same discard protocol as `performClearResults`: the backend answers a
       // cancel by resolving the pending `search_files` oneshot with everything
@@ -3527,6 +3614,7 @@
         isSearching: false,
         progress: null,
         canSearchMore: false,
+        interruption: m.search_interrupted_by_stop(),
       }));
     }
     forgetSettledRequest(stoppedId);
@@ -3553,7 +3641,10 @@
   function dismissTabError() {
     const id = get(activeSearchTabId);
     if (!id) return;
-    searchTabs.update((tabs) => tabs.map((tab) => (tab.id === id ? { ...tab, error: null } : tab)));
+    // The banner goes, not the reason: an empty tab would otherwise say the
+    // search found nothing.
+    searchTabs.update((tabs) => tabs.map((tab) =>
+      tab.id === id ? { ...tab, error: null, interruption: tab.interruption ?? tab.error ?? undefined } : tab));
   }
 
   /**
@@ -3672,6 +3763,12 @@
     // Load notes and spam explanation independently so one slow request
     // does not block the other from rendering in the details panel.
     void (async () => {
+      if (get(networkStats).status !== 'connected') {
+        // Nobody can be asked, which is not the same as nobody having one.
+        notesError = m.search_notes_kad_offline();
+        loadingNotes = false;
+        return;
+      }
       try {
         const loadedNotes = await findNotes(result.file.hash, result.file.size);
         if (!selectedResult || selectedResult.file.hash !== fileHash || requestId !== notesRequestId) return;
@@ -3774,6 +3871,13 @@
 
   function closeSpamTooltip() {
     spamTooltipKey = null;
+  }
+
+  /** The whole page scrolls in a short window; what is fixed beside a row
+   *  would stay put, as in `onResultsScroll`. */
+  function onPageScroll() {
+    if (spamTooltipKey !== null) closeSpamTooltip();
+    namesOpen = null;
   }
 
   function onResultsScroll() {
@@ -3988,15 +4092,74 @@
   }
 
   /** Ask before a download whose size another result disputes. */
-  function askAboutSize(rows: SearchResult[], checked: boolean, message: string, category?: string) {
-    pendingConfirm = { kind: 'download-size', rows, checked, category };
+  function askAboutSize(ask: Omit<Extract<ConfirmAction, { kind: 'download-size' }>, 'kind'>, message: string) {
+    if (destroyed || confirmOpen) {
+      // The page has been left, or is asking something else, since the
+      // download was asked for: a toast is where this can still be answered.
+      addActionToast('warning', message, { label: m.transfers_download_anyway(), run: () => downloadAtSize(ask) }, () => {});
+      return;
+    }
+    pendingConfirm = { kind: 'download-size', ...ask };
     confirmKind = 'download-size';
     confirmTitle = m.search_size_doubt_title();
     confirmMessage = message;
     confirmOpen = true;
   }
 
-  async function download(result: SearchResult, category?: string, sizeAccepted = false) {
+  /** What was asked about by `askAboutSize`, once the answer is yes. */
+  function downloadAtSize(ask: { rows: SearchResult[]; checked: boolean; owned: boolean; category?: string }) {
+    const accepted = { size: true, owned: ask.owned };
+    if (ask.checked) void downloadChecked(ask.category, ask.rows, accepted);
+    else void download(ask.rows[0], ask.category, accepted);
+  }
+
+  /** Which of `rows` are files the Library has, by hash and as it is now: a
+   *  copy under another name, or one a network lists sources for, was
+   *  downloaded again whole without a word. */
+  async function ownedHashesAmong(rows: SearchResult[]): Promise<Set<string>> {
+    const hashes = [...new Set(rows.map((r) => r.file.hash?.trim().toLowerCase()).filter((h): h is string => !!h))];
+    if (hashes.length === 0) return new Set();
+    try {
+      return await libraryHashesAmong(hashes);
+    } catch (e) {
+      // A drive asleep or out of reach. The Library's own list still knows,
+      // and asking about a file that turns out to be gone is the lesser harm.
+      console.warn('search: could not check the library before a download', e);
+      return new Set(await libraryHasHashes(hashes).catch(() =>
+        rows.filter(isInLibraryOnly).map((r) => r.file.hash.toLowerCase())));
+    }
+  }
+
+  /** Say which files the Library has already, and offer to download them all
+   *  the same, as Transfers does for a pasted link. */
+  function offerOwned(rows: SearchResult[], category?: string, listed?: SearchResult[]) {
+    const count = rows.length;
+    addActionToast(
+      'info',
+      count === 1
+        ? m.transfers_already_in_library({ name: displayName(rows[0]) })
+        : plural(count, {
+            one: () => m.library_already_have_one({ count: formatNumber(count) }),
+            oneShowsCount: true,
+            other: () => m.library_already_have_other({ count: formatNumber(count) }),
+          }),
+      {
+        label: m.transfers_download_anyway(),
+        run: () => {
+          if (count === 1) void download(rows[0], category, { owned: true, listed });
+          else void downloadChecked(category, rows, { owned: true, listed });
+        },
+      },
+      () => {},
+    );
+  }
+
+  /** What a download has been asked about already: its size, or having the file.
+   *  `listed` is the tab it was asked for in, which may not be on screen by the
+   *  time a toast is answered. */
+  type Accepted = { size?: boolean; owned?: boolean; listed?: SearchResult[] };
+
+  async function download(result: SearchResult, category?: string, accepted: Accepted = {}) {
     const key = resultKey(result);
     if (downloadPending[key]) return;
     // The row's download button disables itself once `getDownloadTransfer`
@@ -4016,8 +4179,8 @@
       (a) => a && a !== 'local'
     );
 
-    // Before the hash, which a library file still being hashed has not got.
-    if (isInLibraryOnly(result)) {
+    // A library file still being hashed has no hash to be downloaded by.
+    if (!result.file.hash?.trim() && isInLibraryOnly(result)) {
       addDownloadToast('info', m.search_already_in_library());
       return;
     }
@@ -4028,21 +4191,32 @@
     }
     if (justStarted.has(result.file.hash)) return;
 
-    const rivals = sizeAccepted ? [] : rivalSizes(activeTab?.results ?? [], result);
+    // Read now: another tab can be on screen once the Library has answered.
+    const listed = accepted.listed ?? activeTab?.results ?? [];
+    if (!accepted.owned) {
+      downloadPending[key] = true;
+      const owned = await ownedHashesAmong([result]).finally(() => { downloadPending[key] = false; });
+      if (owned.size > 0) {
+        offerOwned([result], category, listed);
+        return;
+      }
+      // Asked for again while the Library was looking, or by then under way.
+      if (justStarted.has(result.file.hash) || getBlockingDownloadTransfer(result)) return;
+    }
+
+    const rivals = accepted.size ? [] : rivalSizes(listed, result);
     if (rivals.length > 0) {
-      askAboutSize([result], false, m.search_size_doubt({
+      askAboutSize({ rows: [result], checked: false, owned: true, category }, m.search_size_doubt({
         size: exactSize(result.file.size),
         sizes: rivals.map(exactSize).join(' · '),
-      }), category);
+      }));
       return;
     }
 
     // Empty `source_addresses` is fine when we have a hash: KAD/server
     // results often report availability without embedding peer IPs. The
     // backend starts with `{ ip: '', port: 0 }` and runs full source
-    // discovery. The one case handled above is the row this library can
-    // already satisfy: an addressless hit for a file we share is a download
-    // of a file we hold, whichever network also reported it.
+    // discovery.
 
     downloadPending[key] = true;
     try {
@@ -4650,6 +4824,9 @@
               shed: undefined,
               shedKeys: undefined,
               memoryShed: undefined,
+              earlier: undefined,
+              waiting: undefined,
+              interruption: undefined,
               error: null,
               isSearching: false,
               // Its id is gone, so the network cannot continue it.
@@ -4688,10 +4865,8 @@
       performCloseAllSearchTabs(action.ids);
     } else if (action.kind === 'copy-all-links') {
       void copyLinksFor(action.results, 'all');
-    } else if (action.checked) {
-      void downloadChecked(action.category, action.rows);
     } else {
-      void download(action.rows[0], action.category, true);
+      downloadAtSize(action);
     }
   }
 
@@ -4813,6 +4988,8 @@
     const scroller = resultsScrollEl;
     const body = resultsBodyEl;
     if (!scroller || !body) return;
+    // In a short window the list itself can be below what the page shows.
+    scroller.scrollIntoView({ block: 'nearest' });
     const scrollerTop = scroller.getBoundingClientRect().top;
     const bodyTop = body.getBoundingClientRect().top - scrollerTop + scroller.scrollTop;
     const headerHeight = body.parentElement?.querySelector('thead')?.getBoundingClientRect().height ?? 0;
@@ -5059,31 +5236,57 @@
     confirmOpen = true;
   }
 
-  /** `accepted`: the rows to download as they are, their sizes asked about. */
-  async function downloadChecked(category?: string, accepted?: SearchResult[]) {
-    if (bulkDownloadPending) return;
-    const ticked = accepted ?? filteredResults.filter((r) => checkedKeys.has(resultKey(r)));
+  /** Download the ticked rows, or `rows` when an answer was about those.
+   *  `accepted` as for `download`. */
+  async function downloadChecked(
+    category?: string,
+    rows?: SearchResult[],
+    accepted: Accepted = {},
+  ) {
+    if (bulkDownloadPending) {
+      // An answer is gone once given: ask once more rather than drop it while
+      // another batch is under way.
+      if (rows && accepted.size) {
+        askAboutSize(
+          { rows, checked: true, owned: !!accepted.owned, category },
+          m.search_size_doubt_many({ count: formatNumber(rows.length) }),
+        );
+      } else if (rows) {
+        offerOwned(rows, category, accepted.listed);
+      }
+      return;
+    }
+    const inTab = accepted.listed ?? activeTab?.results ?? [];
+    const ticked = rows ?? filteredResults.filter((r) => checkedKeys.has(resultKey(r)));
     if (ticked.length === 0) return;
     // One download per file: ticked beside the file's own row, a size variant
     // could be the one that started, with a size the file does not have.
     const toDownload = oneResultPerHash(ticked);
-    if (!accepted) {
+    bulkDownloadPending = true;
+    const owned = accepted.owned ? new Set<string>() : await ownedHashesAmong(toDownload);
+    bulkDownloadPending = false;
+    const has = (r: SearchResult) =>
+      r.file.hash?.trim() ? owned.has(r.file.hash.trim().toLowerCase()) : isInLibraryOnly(r);
+    if (!accepted.size) {
       // Only files listed more than once can be in doubt, so the whole tab is
       // gone through once rather than once per ticked file.
       const wanted = new Set(toDownload.map((r) => r.file.hash));
       const listed = new Map<string, SearchResult[]>();
-      for (const r of activeTab?.results ?? []) {
+      for (const r of inTab) {
         if (!r.file.hash || !wanted.has(r.file.hash)) continue;
         const rows = listed.get(r.file.hash);
         if (rows) rows.push(r);
         else listed.set(r.file.hash, [r]);
       }
       const doubtful = toDownload.filter((r) =>
-        !isInLibraryOnly(r)
+        !has(r)
         && !getBlockingDownloadTransfer(r)
         && rivalSizes(listed.get(r.file.hash) ?? [], r).length > 0);
       if (doubtful.length > 0) {
-        askAboutSize(ticked, true, m.search_size_doubt_many({ count: formatNumber(doubtful.length) }), category);
+        askAboutSize(
+          { rows: ticked, checked: true, owned: !!accepted.owned, category },
+          m.search_size_doubt_many({ count: formatNumber(doubtful.length) }),
+        );
         return;
       }
     }
@@ -5095,6 +5298,8 @@
     let queued = 0;
     let failed = 0;
     let skippedLocal = 0;
+    /** Those of them that could be downloaded all the same. */
+    const skippedOwned: SearchResult[] = [];
     let alreadyQueued = 0;
     const failures: string[] = [];
     const started: string[] = [];
@@ -5113,8 +5318,9 @@
         const networkAddrs = (result.source_addresses ?? []).filter((a) => a && a !== 'local');
         // Before the hash: a library file still being hashed has none yet,
         // and is in the library all the same.
-        if (isInLibraryOnly(result)) {
+        if (has(result)) {
           skippedLocal++;
+          if (result.file.hash?.trim()) skippedOwned.push(result);
           continue;
         }
         if (!result.file.hash?.trim()) {
@@ -5244,9 +5450,10 @@
             oneShowsCount: true,
             other: () => m.search_bulk_failed_summary_other({ failed: failedText, details }),
           }));
-    } else if (skippedLocal > 0) {
+    } else if (skippedLocal > skippedOwned.length) {
       addDownloadToast('info', m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
     }
+    if (skippedOwned.length > 0) offerOwned(skippedOwned, category, inTab);
     // Not with failures: the rows still ticked here are the ones to retry.
     if (failed === 0) openTransfersAfterDownload(queued);
   }
@@ -5332,7 +5539,7 @@
   onkeydown={(e) => {
   // The spam data dialog takes its own keys; Ctrl+C there must not copy a
   // result's link from behind it.
-  if (spamDataOpen) return;
+  if (spamDataOpen || ownNotesOpen) return;
   if (e.key === 'Escape') {
     const openHelp = [syntaxHelpEl, tableHelpEl].find((help) => help?.open);
     if (openHelp) {
@@ -5440,6 +5647,7 @@
   if (handleResultsKeydown(e)) e.preventDefault();
 }} />
 
+<div class="search-page" onscroll={onPageScroll} style:scroll-padding-bottom="{checkedCount > 0 ? bulkBarHeight : 0}px">
 <div class="page-header">
   <div>
     <h2>{m.search_title()}</h2>
@@ -5493,7 +5701,7 @@
     </select>
     <span id="search-type-hint" class="sr-only">{m.search_filetype_search_for_title()}</span>
   </label>
-  <details class="syntax-help" bind:this={syntaxHelpEl}>
+  <details class="syntax-help" bind:this={syntaxHelpEl} ontoggle={keepPanelInView}>
     <summary title={m.search_syntax_help()} aria-label={m.search_syntax_help()}>?</summary>
     <div class="syntax-popover" role="note">
       {#if searchMethod !== 'ember'}
@@ -5542,7 +5750,7 @@
 </div>
 
 {#if $searchTabs.length > 0}
-  <div class="search-tabs" role="tablist" aria-label={m.search_sessions_aria()}>
+  <div class="search-tabs" role="tablist" aria-label={m.search_sessions_aria()} bind:this={tabStripEl}>
     {#each $searchTabs as tab (tab.id)}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -5936,11 +6144,27 @@
            answering "nothing" is a fact about its index rather than something
            the user can retype. Saying so is the difference between the
            feature looking broken and looking finished. -->
-      <p class="empty-title">{activeTab?.related ? m.search_no_results_related() : m.search_no_results()}</p>
-      <!-- A search that failed is explained by the banner above; advice to
-           reword the query would point at the wrong cause. -->
-      {#if !activeTab?.error}
-        <p class="empty-sub">{activeTab?.related ? m.search_no_results_related_hint() : m.search_no_results_hint()}</p>
+      {#if (activeTab?.memoryShed ?? 0) > 0}
+        <!-- One of the older tabs a restart brings back without its rows. -->
+        <p class="empty-title">{m.search_rows_not_kept()}</p>
+        <p class="empty-sub">{m.search_rows_not_kept_hint()}</p>
+      {:else if activeTab?.interruption}
+        <!-- Cut off before it had anything: not a query to reword. -->
+        <p class="empty-title">{m.search_interrupted({ reason: activeTab.interruption })}</p>
+        {#if !activeTab.related && activeTab.query}
+          <p class="empty-sub">{m.search_interrupted_hint()}</p>
+        {/if}
+      {:else}
+        <p class="empty-title">{activeTab?.related ? m.search_no_results_related() : m.search_no_results()}</p>
+        <!-- A search that failed is explained by the banner above; advice to
+             reword the query would point at the wrong cause. -->
+        {#if !activeTab?.error}
+          <p class="empty-sub">{activeTab?.related ? m.search_no_results_related_hint() : m.search_no_results_hint()}</p>
+        {/if}
+      {/if}
+      {#if activeTab && !activeTab.related && activeTab.query && ((activeTab.memoryShed ?? 0) > 0 || activeTab.interruption)}
+        {@const again = activeTab}
+        <button type="button" class="secondary" onclick={() => searchAgain(again)}>{m.search_again_tab()}</button>
       {/if}
       {#if extensionOnlyHintExt}
         <p class="empty-sub">{m.search_extension_keyword_hint({ ext: extensionOnlyHintExt })}</p>
@@ -5992,6 +6216,9 @@
             <button type="button" class="ghost results-spam-show" onclick={revealSpamInTab}>{m.search_show_spam()}</button>
           </span>
         {/if}
+        {#if activeTab?.earlier}
+          <p class="results-extension-hint">{activeTab.earlier === 'shown' ? m.search_earlier_shown() : m.search_earlier_kept()}</p>
+        {/if}
         {#if extensionOnlyHintExt}
           <p class="results-extension-hint">{m.search_extension_keyword_hint({ ext: extensionOnlyHintExt })}</p>
         {/if}
@@ -6013,13 +6240,13 @@
         {/if}
       </div>
       <div class="results-info-actions">
-        <details class="syntax-help table-help" bind:this={tableHelpEl}>
+        <details class="syntax-help table-help" bind:this={tableHelpEl} ontoggle={keepPanelInView}>
           <summary title={m.search_table_help()} aria-label={m.search_table_help()}>?</summary>
           <div class="syntax-popover" role="note">
             <p>{m.search_double_click_hint()}</p>
           </div>
         </details>
-        <details class="column-menu" bind:open={showColumnMenu} bind:this={columnMenuEl}>
+        <details class="column-menu" bind:open={showColumnMenu} bind:this={columnMenuEl} ontoggle={keepPanelInView}>
           <summary class="column-menu-summary" title={m.search_columns_aria()} aria-label={m.search_columns_aria()} aria-haspopup="true">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
               <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
@@ -6054,22 +6281,6 @@
         <button class="secondary clear-results-btn" onclick={requestClearResults}>{m.search_clear_results()}</button>
       </div>
     </div>
-    {#if checkedCount > 0}
-      <div class="bulk-actions" role="toolbar" aria-label={m.search_bulk_actions_aria()} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
-        <span class="bulk-count">{m.search_bulk_selected({ count: formatNumber(checkedCount) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
-        <button class="bulk-download-btn" onclick={() => downloadChecked()} disabled={bulkDownloadPending}>
-          {bulkDownloadPending ? m.search_downloading_ellipsis() : plural(checkedCount, { one: () => m.search_bulk_download_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_download_other({ count: formatNumber(checkedCount) }) })}
-        </button>
-        <button class="secondary bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
-          {copyingLinks === 'checked' ? m.library_copying() : plural(checkedCount, { one: m.search_bulk_copy_link_one, other: () => m.search_bulk_copy_links_other({ count: formatNumber(checkedCount) }) })}
-        </button>
-        <button class="secondary bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
-        <button class="secondary bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
-        {#if bulkDownloadMessage}
-          <span class={bulkDownloadHasFailures ? 'error-msg' : 'success-msg'}>{bulkDownloadMessage}</span>
-        {/if}
-      </div>
-    {/if}
     <!-- The rows in the DOM are a ~28-row window over `filteredResults`, and the
          spacers standing in for the rest stay `aria-hidden` — their cells are
          empty, so anything that announced them would read out a run of blank
@@ -6348,14 +6559,14 @@
             <td class="col-action">
               <!-- Visible per-row download trigger so the primary
                    action isn't only discoverable via double-click or
-                   the right-click menu. Disabled-state mirrors the
-                   `download()` function's early-exit checks so the
-                   button is faithful to what the action would do. -->
+                   the right-click menu. For a file the Library has it
+                   shows a tick, and `download()` says so and offers to
+                   download it all the same. -->
               {#if isInLibraryOnly(result)}
                 <button
                   class="row-dl-btn"
                   type="button"
-                  disabled
+                  onclick={(e) => { e.stopPropagation(); void download(result); }}
                   title={m.search_action_already_in_library_title()}
                   aria-label={m.search_action_already_in_library_aria({ name: displayName(result) })}
                 >
@@ -6407,6 +6618,12 @@
         {/if}
       </tbody>
     </table>
+    {#if unsortedCount > 0}
+      <!-- Takes no room and no clicks: the rows under it stay where they are. -->
+      <div class="unsorted-note" aria-hidden="true">
+        <span>{m.search_unsorted_rows({ count: formatNumber(unsortedCount) })}</span>
+      </div>
+    {/if}
     {#if filteredResults.length === 0 && visibleResults.length > 0}
       <div class="empty-state">
         {#if hasActiveFilters}
@@ -6478,7 +6695,7 @@
         <button
           class="ctx-item"
           role="menuitem"
-          disabled={isInLibraryOnly(contextMenu.result) || !!getBlockingDownloadTransfer(contextMenu.result)}
+          disabled={!!getBlockingDownloadTransfer(contextMenu.result)}
           title={isInLibraryOnly(contextMenu.result)
             ? m.search_action_already_in_library_title()
             : getBlockingDownloadTransfer(contextMenu.result) ? m.search_action_already_downloading_title() : undefined}
@@ -6498,7 +6715,7 @@
         {#if checkedCount > 1}
           <button class="ctx-item" role="menuitem" onclick={() => { downloadChecked(); closeContextMenu(); }}>{m.search_ctx_download_selected({ count: formatNumber(checkedCount) })}</button>
         {/if}
-        {#if !ctxCategoryToChecked && (isInLibraryOnly(contextMenu.result) || getBlockingDownloadTransfer(contextMenu.result))}
+        {#if !ctxCategoryToChecked && getBlockingDownloadTransfer(contextMenu.result)}
           <button class="ctx-item" role="menuitem" disabled>{m.search_ctx_download_to_category()}</button>
         {:else}
           <div
@@ -6854,6 +7071,10 @@
                 <input id="note-comment" type="text" maxlength="128" bind:value={noteComment} placeholder={m.search_comment_placeholder()} />
                 <span class="dlg-count" aria-hidden="true">{[...noteComment].length}/128</span>
               </span>
+              <p class="note-public">
+                {m.search_note_public_hint()}
+                <button type="button" class="note-list-btn" onclick={() => (ownNotesOpen = true)}>{m.search_own_notes_open()}</button>
+              </p>
               <button onclick={handlePublishNote} disabled={publishingNote || !selectedResult.file.hash}>{publishingNote ? m.search_publishing() : m.search_publish_note()}</button>
               {#if ownNotePublished}
                 <button type="button" class="ghost" onclick={handleRemoveNote} disabled={removingNote || publishingNote}>{m.search_remove_note()}</button>
@@ -6879,7 +7100,7 @@
           {/if}
           <button
             type="button"
-            disabled={isInLibraryOnly(selectedResult) || !!getBlockingDownloadTransfer(selectedResult) || !!downloadPending[resultKey(selectedResult)]}
+            disabled={!!getBlockingDownloadTransfer(selectedResult) || !!downloadPending[resultKey(selectedResult)]}
             title={isInLibraryOnly(selectedResult)
               ? m.search_action_already_in_library_title()
               : getBlockingDownloadTransfer(selectedResult) ? m.search_action_already_downloading_title() : undefined}
@@ -6891,8 +7112,28 @@
     {/if}
   {/if}
 </div>
+{#if checkedCount > 0}
+  <!-- Under the list, not above it: opening there, it pushed every row down
+       under a pointer about to tick the next one. -->
+  <div class="bulk-actions" bind:offsetHeight={bulkBarHeight} role="toolbar" aria-label={m.search_bulk_actions_aria()} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
+    <span class="bulk-count">{m.search_bulk_selected({ count: formatNumber(checkedCount) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
+    <button class="bulk-download-btn" onclick={() => downloadChecked()} disabled={bulkDownloadPending}>
+      {bulkDownloadPending ? m.search_downloading_ellipsis() : plural(checkedCount, { one: () => m.search_bulk_download_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_download_other({ count: formatNumber(checkedCount) }) })}
+    </button>
+    <button class="secondary bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
+      {copyingLinks === 'checked' ? m.library_copying() : plural(checkedCount, { one: m.search_bulk_copy_link_one, other: () => m.search_bulk_copy_links_other({ count: formatNumber(checkedCount) }) })}
+    </button>
+    <button class="secondary bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
+    <button class="secondary bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
+    {#if bulkDownloadMessage}
+      <span class={bulkDownloadHasFailures ? 'error-msg' : 'success-msg'}>{bulkDownloadMessage}</span>
+    {/if}
+  </div>
+{/if}
+</div>
 
 <SpamDataDialog bind:open={spamDataOpen} />
+<OwnNotesDialog bind:open={ownNotesOpen} onremoved={(hash) => refreshOwnNote(hash)} />
 
 <ConfirmDialog
   bind:open={confirmOpen}
@@ -6924,6 +7165,69 @@
 
 <style>
   .note-rating.fake { color: var(--danger); }
+
+  .note-public {
+    flex: 1 1 100%;
+    margin: 0;
+    font-size: var(--font-size-xs);
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .note-list-btn {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--accent);
+    font-size: inherit;
+    cursor: pointer;
+  }
+
+  .note-list-btn:hover {
+    text-decoration: underline;
+  }
+
+  /* The page scrolls as a whole once its bars leave the results too little
+     room: the list used to shrink to nothing instead. */
+  .search-page {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden auto;
+  }
+
+  .search-page > * {
+    flex-shrink: 0;
+  }
+
+  .search-page > .results-scroll {
+    min-height: 220px;
+  }
+
+  .unsorted-note {
+    position: sticky;
+    bottom: 8px;
+    left: 0;
+    z-index: 3;
+    height: 0;
+    display: flex;
+    justify-content: center;
+    align-items: flex-end;
+    pointer-events: none;
+  }
+
+  .unsorted-note span {
+    max-width: calc(100% - 16px);
+    padding: 4px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    text-align: center;
+    background: var(--bg-secondary);
+    box-shadow: var(--shadow-md);
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+  }
 
   .search-area {
     display: flex;
@@ -7013,7 +7317,9 @@
     padding: 8px 20px 10px;
     align-items: center;
     border-bottom: 1px solid var(--border);
-    overflow-x: auto;
+    /* Two rows of tabs and the edge of a third, which says there are more. */
+    max-height: 108px;
+    overflow: hidden auto;
     background: linear-gradient(to bottom, color-mix(in srgb, var(--bg-secondary) 88%, transparent), transparent);
   }
 
@@ -7483,6 +7789,11 @@
   }
 
   .results-info {
+    /* Stays put while a narrow window scrolls the table sideways. */
+    position: sticky;
+    left: 0;
+    /* Over the table's header, which its menus open across. */
+    z-index: 4;
     padding: 10px 20px;
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
@@ -7634,13 +7945,17 @@
   }
 
   .bulk-actions {
+    /* In sight in a window too short for the whole page. */
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 8px 20px;
     background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
-    border-bottom: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+    border-top: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
   }
 
   .bulk-count {
@@ -8006,6 +8321,9 @@
 
   table {
     table-layout: fixed;
+    /* Below this the number columns were a digit wide; the list scrolls
+       sideways instead. */
+    min-width: 760px;
   }
 
   thead th {
