@@ -84,4 +84,13 @@ describe('pickBestServer', () => {
     const failedLast = server('Last', { ...addr, fail_count: 5 });
     expect(pickBestServer([failedLast, quiet], addr)?.name).toBe('Quiet');
   });
+
+  it('never offers a server the IP filter blocks', () => {
+    const addr = { ip: '10.9.9.9', port: 4242 };
+    const last = server('Last', { ...addr, filtered: true });
+    const sunrise = server('Sunrise', { ip: '176.123.5.89', port: 4725, filtered: true });
+    const normal = server('Normal', { fail_count: 5 });
+    expect(pickBestServer([last, sunrise, normal], addr)?.name).toBe('Normal');
+    expect(pickBestServer([last, sunrise], addr)).toBeNull();
+  });
 });

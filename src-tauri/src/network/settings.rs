@@ -307,9 +307,7 @@ pub(super) async fn apply_settings_update(
         .write()
         .await
         .set_max_per_file(settings.max_sources_per_file);
-    if settings.filter_servers_by_ip {
-        apply_server_ip_filter(state, shared_server_addr, app_handle, true).await;
-    }
+    apply_server_ip_filter(state, shared_server_addr, app_handle, settings.filter_servers_by_ip).await;
 }
 
 /// Tell every friend connected now what we are called, so their card changes

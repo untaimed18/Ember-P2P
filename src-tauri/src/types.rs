@@ -2503,6 +2503,9 @@ pub struct ServerInfo {
     #[serde(default = "default_server_priority")]
     pub priority: String,
     pub fail_count: u32,
+    /// The IP filter blocks its address, so it is listed and not used.
+    #[serde(default)]
+    pub filtered: bool,
     #[serde(default)]
     pub client_id: u32,
     #[serde(default)]

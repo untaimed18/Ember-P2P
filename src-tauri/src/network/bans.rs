@@ -85,6 +85,7 @@ pub(super) fn apply_persistent_ip_ban(
     reason: &str,
     ttl_secs: u64,
 ) {
+    note_ban_change();
     if banned_ips.insert(ip) {
         warn!(
             "Auto-ban: banning IP {ip} for {}h ({reason})",
@@ -134,12 +135,12 @@ pub(super) const AUTO_BAN_TTL_BEHAVIOUR_SECS: u64 = 2 * 3600;
 /// Lifetime for a ban earned by *evidence about content*, where the peer either
 /// sent bytes that failed a hash or broke the protocol outright.
 ///
-/// eMule has no equivalent — its corruption handling drops the source rather than
-/// banning the address — so this is Ember's own, and the long durable ban is
-/// defensible here in a way it is not for a timing heuristic: the signal is
-/// deterministic, the peer produced it by sending us data, and no honest client
-/// behind a shared address can trip it on another's behalf.
-pub(super) const AUTO_BAN_TTL_CONTENT_SECS: u64 = 7 * 24 * 3600;
+/// Longer than the other, as the peer produced this evidence by sending us
+/// data, but hours all the same. The ban is on the address, so everyone behind
+/// the same VPN exit or CGNAT is shut out with the one who earned it, and a
+/// part damaged on our own disk looks just like one sent damaged. It was a
+/// week.
+pub(super) const AUTO_BAN_TTL_CONTENT_SECS: u64 = 4 * 3600;
 
 // The split only means something while the two differ. Collapsing them — in
 // either direction — would silently restore one lifetime for both kinds of
@@ -159,20 +160,37 @@ pub(super) const MAX_BANNED_IPS: usize = 10_000;
 /// KAD timers and IPC included — and every other `Database` user with it.
 pub(super) type BannedIpsSyncInputs = (Vec<crate::types::PeerInfo>, Vec<Ipv4Addr>);
 
+/// Bans and unbans made this session, so that a rebuild whose rows were read
+/// before the latest of them can be told from one that knows of it.
+static BAN_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Note a ban or unban, before or after its rows are written. A rebuild under
+/// way is dropped for it, and the next one, a minute on, has it.
+pub(super) fn note_ban_change() {
+    BAN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Where [`note_ban_change`] has got to.
+pub(super) fn ban_changes() -> u64 {
+    BAN_CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Kick off the durable half of the ban-set rebuild on the blocking pool.
 ///
 /// One outstanding read at a time, so a slow disk cannot queue a backlog of
 /// identical queries. A failed read is reported as `None` so the receiver
-/// keeps the current set instead of wiping bans.
+/// keeps the current set instead of wiping bans, and so is one that a ban or
+/// an unban overtook.
 pub(super) fn request_banned_ips_sync(
     in_flight: &mut bool,
     db: &Arc<Database>,
-    tx: &mpsc::UnboundedSender<Option<BannedIpsSyncInputs>>,
+    tx: &mpsc::UnboundedSender<(u64, Option<BannedIpsSyncInputs>)>,
 ) {
     if *in_flight {
         return;
     }
     *in_flight = true;
+    let asked_at = ban_changes();
     let db = db.clone();
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
@@ -185,11 +203,11 @@ pub(super) fn request_banned_ips_sync(
         let _ = landed_rx.recv();
         match (db.get_peers(), db.get_banned_ips()) {
             (Ok(peers), Ok(auto_bans)) => {
-                let _ = tx.send(Some((peers, auto_bans)));
+                let _ = tx.send((asked_at, Some((peers, auto_bans))));
             }
             _ => {
                 warn!("banned_ips sync skipped: DB read failed; keeping in-memory set");
-                let _ = tx.send(None);
+                let _ = tx.send((asked_at, None));
             }
         }
     });
@@ -244,7 +262,7 @@ pub(super) fn apply_reputation_ban_ips(
 ) {
     let mut any = false;
     for ip in ips {
-        state.reputation.mirror_node_ban_to_ip(ip);
+        state.reputation.mirror_node_ban_to_ip(ip, user_hash);
         if state.banned_ips.insert(ip) {
             warn!(
                 "Reputation ban: banning IP {} (user_hash {})",

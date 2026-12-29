@@ -4914,9 +4914,10 @@ fn a_timing_ban_lasts_emules_two_hours_not_a_week() {
         crate::network::ed2k::upload::BAN_DURATION_SECS,
         "the persisted lifetime and the in-memory tracker's must be one number"
     );
-    // Content evidence keeps the long ban; that the two stay distinct is
-    // pinned at compile time beside the constants.
-    assert_eq!(AUTO_BAN_TTL_CONTENT_SECS, 7 * 24 * 3600);
+    // Content evidence earns a longer one, but not a week either: that ban is
+    // by address too. That the two stay distinct is pinned at compile time
+    // beside the constants.
+    assert_eq!(AUTO_BAN_TTL_CONTENT_SECS, 4 * 3600);
 }
 
 /// The server accounts for source requests per connection, so the ceiling

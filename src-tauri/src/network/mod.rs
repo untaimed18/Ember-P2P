@@ -186,7 +186,7 @@ use self::kad_io::*;
 use self::kad_search::*;
 use self::nat_mapping::*;
 use self::persistence::*;
-pub(crate) use self::persistence::write_ipfilter_dat_superseding;
+pub(crate) use self::persistence::{write_ipfilter_dat_superseding, write_ipfilter_dat_updating};
 use self::publishing::*;
 use self::search::*;
 use self::server::*;
@@ -908,6 +908,10 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         .flat_map(|p| p.addresses.iter())
         .filter_map(|addr| addr.rsplit_once(':').and_then(|(ip, _)| ip.parse().ok()))
         .collect();
+    // A ban an older version placed for a week ends when one placed now would.
+    if let Err(error) = db.cap_auto_bans(AUTO_BAN_TTL_CONTENT_SECS) {
+        warn!("Could not shorten old automatic bans: {error}");
+    }
     banned_ips.extend(
         db.get_banned_ips()
             .map_err(|error| anyhow::anyhow!("failed to load automatic bans: {error}"))?,
@@ -2592,7 +2596,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // Durable inputs for the enforced-ban rebuild, read off the event loop.
     // `None` means the read failed and the current set must be kept.
     let (banned_ips_sync_tx, mut banned_ips_sync_rx) =
-        mpsc::unbounded_channel::<Option<BannedIpsSyncInputs>>();
+        mpsc::unbounded_channel::<(u64, Option<BannedIpsSyncInputs>)>();
     let mut banned_ips_sync_in_flight = false;
     let mut nat_probe_packet_tx: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>> = None;
     let (udp_map_ka_result_tx, mut udp_map_ka_result_rx) =
@@ -3183,13 +3187,14 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             pending_auto_connect_server = false;
             // Only a server still in the user's own list: the resume file is
             // untrusted, and this is the one value in it that makes Ember dial.
+            // Nor one the IP filter blocks, which would be refused.
             let resuming = resume_server.is_some();
             let resumed = resume_server.take().filter(|(ip, port)| {
                 state
                     .server_list
                     .servers()
                     .iter()
-                    .any(|s| &s.ip == ip && s.port == *port)
+                    .any(|s| &s.ip == ip && s.port == *port && !s.filtered)
             });
             // Without it, fall back to the ordinary auto-connect target only
             // for a user who has auto-connect on: a resume goes back to the
@@ -4020,7 +4025,12 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 let __panic_result = std::panic::AssertUnwindSafe(async {
                 if let Some((queued_request_id, packet, addr)) = state.udp_search_queue.pop_front() {
                     let sock = server_udp.socket_handle();
-                    let sent = sock.send_to(&packet, addr).await;
+                    // The filter may have come to block it since it was queued.
+                    let sent = if state.server_list.is_filtered_address(addr.ip()) {
+                        Err(std::io::Error::other("blocked by the IP filter"))
+                    } else {
+                        sock.send_to(&packet, addr).await
+                    };
                     if let Ok(bytes) = sent {
                         stats_manager.add_overhead(
                             crate::storage::statistics::OverheadCategory::Server,

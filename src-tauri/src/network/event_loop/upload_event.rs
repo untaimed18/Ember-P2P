@@ -2259,11 +2259,12 @@ pub(in crate::network) async fn on_upload_event(
         UploadEventKind::PeerAutoBanned { ip, reason, user_hash } => {
             // Manual live-session capture (hash-banned peer caught
             // mid-upload): persist against the peer row only — not
-            // the 7-day auto-ban table — so unban_peer remains the
-            // sole lifetime authority.
+            // the auto-ban table, whose rows end by themselves — so
+            // unban_peer remains the sole lifetime authority.
             let is_manual_capture = user_hash.is_some()
                 && reason.starts_with("manual peer ban");
             if is_manual_capture {
+                note_ban_change();
                 if state.banned_ips.insert(*ip) {
                     warn!("Manual ban capture: banning IP {ip} ({reason})");
                 }

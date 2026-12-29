@@ -39,7 +39,9 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
         *server_udp_ping_idx = server_udp_ping_idx.wrapping_add(1);
         let server = state.server_list.servers()[idx].clone();
         let now = crate::network::monotonic_secs();
-        match server_udp.send_status_ping(&server, now).await {
+        // One the IP filter blocks is not spoken to at all.
+        let pinged = if server.filtered { Ok((0, false)) } else { server_udp.send_status_ping(&server, now).await };
+        match pinged {
             Ok((bytes, obfuscated)) if bytes > 0 => {
                 state
                     .server_list
@@ -151,7 +153,7 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                     let ip_str = addr.ip().to_string();
                     if state.server_list.has_placeholder_name(&ip_str, tcp_port) {
                         if let Some(entry) =
-                            state.server_list.find_by_addr(&ip_str, tcp_port).cloned()
+                            state.server_list.find_by_addr(&ip_str, tcp_port).filter(|s| !s.filtered).cloned()
                         {
                             let now = crate::network::monotonic_secs();
                             match server_udp.send_desc_request(&entry, now).await {

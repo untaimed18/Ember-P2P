@@ -3133,6 +3133,8 @@ pub async fn download_ipfilter(
             e,
         )
     })?;
+    let extracted =
+        crate::commands::security::check_default_list(extracted, data_dir.clone(), false).await?;
 
     let filter_path = data_dir.join("ipfilter.dat");
     {

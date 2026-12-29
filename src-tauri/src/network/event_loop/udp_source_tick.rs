@@ -18,6 +18,10 @@ pub(in crate::network) async fn on_udp_source_tick(
         let Some((packet, addr)) = state.udp_source_queue.pop_front() else {
             break;
         };
+        // The filter may have come to block it since it was queued.
+        if state.server_list.is_filtered_address(addr.ip()) {
+            continue;
+        }
         let sock = server_udp.socket_handle();
         let pkt_len = packet.len() as u64;
         // Compute the canonical (TCP_port) lookup key from the

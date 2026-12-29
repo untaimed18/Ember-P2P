@@ -559,6 +559,18 @@ impl IpFilter {
         false
     }
 
+    /// Whether `ip` is blocked, asked about rather than turned away: nothing
+    /// is counted as a hit.
+    pub fn would_block(&self, ip: Ipv4Addr) -> bool {
+        let ip_u32 = u32::from(ip);
+        crate::security::is_bogus_v4(ip)
+            || (self.block_private && crate::security::is_lan_or_cgnat_v4(ip))
+            || (self.enabled
+                && (!self.ranges_ready
+                    || self.blocked_ranges.get(self.blocked_ranges.partition_point(|range| range.end < ip_u32))
+                        .is_some_and(|range| range.start <= ip_u32)))
+    }
+
     /// KAD UDP ingress while ranges may still be loading — see
     /// [`IpFilterSnapshot::is_blocked_for_kad`].
     pub fn is_blocked_readonly_for_kad(&self, ip: Ipv4Addr) -> bool {
@@ -1324,6 +1336,57 @@ pub fn count_valid_entries(data: &[u8], ext_hint: &str) -> usize {
         _ => count_text_entries(data, true),
     }
 }
+
+/// How much a list blocks: its ranges once merged, and the part of all IPv4
+/// addresses inside them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListShape {
+    pub ranges: usize,
+    pub share: f64,
+}
+
+/// The shape of the text of an `ipfilter.dat`. Blocking for a large one.
+pub fn list_shape(data: &[u8]) -> ListShape {
+    let mut rows: Vec<(u32, u32)> = text_rows(data)
+        .filter(|range| range.access_level < IPFILTER_BLOCK_LEVEL)
+        .map(|range| (range.start, range.end))
+        .collect();
+    rows.sort_unstable();
+    let (mut ranges, mut covered) = (0usize, 0u64);
+    let mut current: Option<(u32, u32)> = None;
+    for (start, end) in rows {
+        match &mut current {
+            Some((_, last)) if start <= last.saturating_add(1) => *last = end.max(*last),
+            _ => {
+                covered += current.map_or(0, |(from, to)| u64::from(to - from) + 1);
+                current = Some((start, end));
+                ranges += 1;
+            }
+        }
+    }
+    covered += current.map_or(0, |(from, to)| u64::from(to - from) + 1);
+    ListShape { ranges, share: covered as f64 / (1u64 << 32) as f64 }
+}
+
+/// Whether a list downloaded from the default address is not to be believed.
+///
+/// One valid row used to be enough to replace the installed list, so a mistake
+/// at the source could take the protection away, or block nearly everyone. In
+/// December 2026 the default list had 789,229 ranges, covering 19.6% of all
+/// addresses. `installed` is the list it would replace unasked, which it should
+/// not fall far short of, or outgrow without being any longer: that is one
+/// range gone wrong. `None` when the user asked for the download.
+pub fn implausible_list(new: ListShape, installed: Option<ListShape>) -> bool {
+    new.share > 0.5
+        || new.ranges < MIN_DEFAULT_LIST_RANGES
+        || installed.is_some_and(|old| {
+            new.ranges < old.ranges / 2
+                || (new.ranges < old.ranges.saturating_mul(2) && new.share > 0.25 && new.share > 2.0 * old.share)
+        })
+}
+
+/// Fewer ranges than this are not the default list, whoever asks.
+const MIN_DEFAULT_LIST_RANGES: usize = 1000;
 
 /// `data`, the text of an `ipfilter.dat` about to be stored, small enough for
 /// Ember 1.9.0 and older to read after a downgrade. A larger list is written in
@@ -2152,6 +2215,47 @@ mod tests {
         let plain = load("whole.dat", list.as_bytes());
         assert_eq!(plain.0, Some(3));
         assert_eq!(load("fitted.dat", &fitted), plain, "loads and takes edits as the whole list does");
+    }
+
+    #[test]
+    fn asking_about_an_address_agrees_with_blocking_it_and_counts_nothing() {
+        let mut filter = IpFilter::new(true, true);
+        assert!(filter.would_block(Ipv4Addr::new(8, 8, 8, 8)), "no list yet");
+        for (start, end) in [((8, 0, 0, 0), (8, 0, 0, 255)), ((9, 0, 0, 0), (9, 0, 0, 0))] {
+            let ip = |(a, b, c, d)| Ipv4Addr::new(a, b, c, d);
+            filter.add_range(ip(start), ip(end), "x".into());
+        }
+        filter.mark_ranges_ready();
+        let asked: Vec<bool> = [[7, 255, 255, 255], [8, 0, 0, 0], [8, 0, 0, 255], [8, 0, 1, 0], [9, 0, 0, 0], [9, 0, 0, 1], [192, 168, 1, 1]]
+            .map(|octets| filter.would_block(Ipv4Addr::from(octets)))
+            .into();
+        assert_eq!(asked, [false, true, true, false, true, false, true]);
+        assert_eq!(filter.get_stats().total_hits, 0);
+        filter.set_enabled(false);
+        assert!(!filter.would_block(Ipv4Addr::new(8, 0, 0, 0)));
+    }
+
+    #[test]
+    fn a_list_is_judged_by_its_length_and_what_it_covers() {
+        let shape = list_shape(
+            b"1.0.0.0 - 1.255.255.255 , 0 , a\n1.5.0.0 - 2.255.255.255 , 0 , overlaps\n\
+              3.0.0.0 - 3.255.255.255 , 0 , adjacent\n9.9.9.9 , 0 , one\n8.8.8.8 , 200 , allowed\n",
+        );
+        assert_eq!(shape.ranges, 2);
+        assert!((shape.share - 3.0 / 256.0).abs() < 1e-6);
+        assert_eq!(list_shape(b"0.0.0.0 - 255.255.255.255 , 0 , all\n"), ListShape { ranges: 1, share: 1.0 });
+
+        let list = |ranges, share| ListShape { ranges, share };
+        let usual = Some(list(60_000, 0.2));
+        assert!(!implausible_list(list(59_000, 0.21), usual));
+        assert!(!implausible_list(list(200_000, 0.24), usual), "a longer list is welcome");
+        assert!(implausible_list(list(1, 0.0), usual), "all but empty");
+        assert!(implausible_list(list(60_000, 0.45), usual), "suddenly twice as much");
+        assert!(implausible_list(list(1, 1.0), None), "everyone, asked for or not");
+        assert!(implausible_list(list(10, 0.01), None), "next to nothing, asked for or not");
+        assert!(!implausible_list(list(20_000, 0.1), None), "a shorter one the user asked for");
+        assert!(!implausible_list(list(60_000, 0.3), Some(list(0, 0.0))), "over an empty one");
+        assert!(!implausible_list(list(60_000, 0.3), Some(list(1, 0.0))), "over a damaged one");
     }
 
     #[test]

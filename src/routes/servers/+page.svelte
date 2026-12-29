@@ -400,9 +400,7 @@
     connecting = true;
     error = null;
     try {
-      if (connectedServer && (connectedServer.ip !== target.ip || connectedServer.port !== target.port)) {
-        log(m.servers_log_switching({ from_ip: connectedServer.ip, from_port: connectedServer.port, to_ip: target.ip, to_port: target.port }));
-      }
+      // The backend logs leaving the server we are with, unless it refuses.
       await connectToServer(target.ip, target.port);
       if (gen !== connectGen) {
         // The user hit Cancel while this connect was in flight. `connectToServer`
@@ -1330,6 +1328,9 @@
                         </svg>
                       </span>
                       <bdi dir="auto">{server.name || m.servers_unnamed()}</bdi>
+                      {#if server.filtered}
+                        <span class="filtered-tag" title={m.servers_blocked_by_filter_title()}>{m.servers_blocked_by_filter()}</span>
+                      {/if}
                     </span>
                   </td>
                   <td class="ip-cell">{server.ip} : {server.port}</td>
@@ -1898,6 +1899,16 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .filtered-tag {
+    flex-shrink: 0;
+    padding: 0 6px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--warning) 16%, transparent);
+    color: var(--warning);
+    font-size: var(--font-size-2xs);
+    line-height: 16px;
   }
 
   .server-icon {

@@ -5380,6 +5380,58 @@ impl Database {
         Ok(())
     }
 
+    /// Let no automatic ban run longer than `max_secs` from now.
+    pub fn cap_auto_bans(&self, max_secs: u64) -> anyhow::Result<()> {
+        let latest = chrono::Utc::now().timestamp().saturating_add(max_secs as i64);
+        self.conn.lock().execute(
+            "UPDATE banned_ips SET expires_at = ?1 WHERE expires_at = 0 OR expires_at > ?1",
+            params![latest],
+        )?;
+        Ok(())
+    }
+
+    /// Every automatic ban still running, the latest first: `(ip, reason,
+    /// expires_at)`.
+    pub fn list_auto_bans(&self) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT ip, reason, expires_at FROM banned_ips
+             WHERE expires_at = 0 OR expires_at > ?1
+             ORDER BY banned_at DESC, ip",
+        )?;
+        let rows = stmt
+            .query_map(params![chrono::Utc::now().timestamp()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// The name and client software last seen for a user hash, empty when
+    /// there is no record of it.
+    pub fn credit_name(&self, user_hash: &[u8; 16]) -> anyhow::Result<(String, String)> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT peer_name, client_software FROM credits WHERE user_hash = ?1",
+                params![&user_hash[..]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Whether a peer banned by hand is on record at `ip`.
+    pub fn banned_peer_has_address(&self, ip: std::net::Ipv4Addr) -> anyhow::Result<bool> {
+        let ip = ip.to_string();
+        Ok(self.get_banned_peers()?.iter().any(|(_, addresses, _, _)| {
+            addresses
+                .iter()
+                .any(|address| address.rsplit_once(':').map_or(address.as_str(), |(host, _)| host) == ip)
+        }))
+    }
+
     /// Load all auto-banned IPs that have not yet expired. Expired rows
     /// are pruned as a side effect so the table stays bounded.
     pub fn get_banned_ips(&self) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
@@ -22397,6 +22449,25 @@ mod tests {
         assert_eq!(db.get_banned_ips().expect("load"), vec![ip]);
         db.unban_ip(ip).expect("unban");
         assert!(db.get_banned_ips().expect("load after unban").is_empty());
+    }
+
+    /// A week-long ban of an older version ends when one placed now would.
+    #[test]
+    fn automatic_bans_are_listed_and_capped() {
+        let db = banned_ips_db();
+        let now = chrono::Utc::now().timestamp();
+        let ip = |last| std::net::Ipv4Addr::new(203, 0, 113, last);
+        db.ban_ip(ip(1), "corruption blackbox", (now + 7 * 24 * 3600) as u64).unwrap();
+        db.ban_ip(ip(2), "flood", (now + 600) as u64).unwrap();
+        db.ban_ip(ip(3), "over", (now - 1) as u64).unwrap();
+
+        db.cap_auto_bans(4 * 3600).unwrap();
+        let mut listed = db.list_auto_bans().unwrap();
+        listed.sort();
+        let ends: Vec<_> = listed.iter().map(|(ip, reason, until)| (ip.as_str(), reason.as_str(), until - now)).collect();
+        assert_eq!(ends.len(), 2, "one that ran out is not listed");
+        assert!(matches!(ends[0], ("203.0.113.1", "corruption blackbox", 14_400..=14_405)));
+        assert_eq!(ends[1], ("203.0.113.2", "flood", 600));
     }
 
     /// The banned list names a peer from its credit record, since the ban

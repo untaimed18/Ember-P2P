@@ -33,8 +33,12 @@ const BAN_THRESHOLD: i32 = -200;
 /// avoid penalising unrelated peers behind the same NAT.
 const IP_BAN_THRESHOLD: i32 = -400;
 
-/// How long a ban lasts.
+/// How long a ban on an identity lasts.
 const BAN_DURATION: Duration = Duration::from_secs(24 * 3600);
+
+/// How long one on an address does. Everyone behind the same VPN exit or CGNAT
+/// is shut out with it, so it is hours, as for `AUTO_BAN_TTL_CONTENT_SECS`.
+const IP_BAN_DURATION: Duration = Duration::from_secs(4 * 3600);
 
 /// Maximum number of tracked peers (evict oldest low-reputation entries).
 const MAX_TRACKED_PEERS: usize = 10_000;
@@ -168,6 +172,10 @@ pub struct IpReputation {
     /// As [`PeerReputation::penalty`], across every identity at this address.
     #[serde(default)]
     pub penalty: i32,
+    /// The identity whose ban this address was taken into, so the two are
+    /// shown as one and lifted together.
+    #[serde(default)]
+    pub banned_with: Option<[u8; 16]>,
 }
 
 impl IpReputation {
@@ -178,6 +186,7 @@ impl IpReputation {
             last_interaction: now,
             banned_until: None,
             penalty: 0,
+            banned_with: None,
         }
     }
 
@@ -190,7 +199,9 @@ impl IpReputation {
         // negative delta and on not already being banned.
         let banworthy = self.score <= IP_BAN_THRESHOLD || self.penalty <= IP_BAN_THRESHOLD;
         if delta < 0 && banworthy && !self.is_banned(now) {
-            self.banned_until = Some(now + BAN_DURATION.as_secs());
+            self.banned_until = Some(now + IP_BAN_DURATION.as_secs());
+            // For the address itself, over every identity seen there.
+            self.banned_with = None;
         }
     }
 
@@ -437,7 +448,7 @@ impl ReputationManager {
     /// `banned_ips` rebuilds (which re-seed from
     /// `currently_banned_ips`) keep enforcing that address for the
     /// reputation TTL even when the IP is not yet in SourceManager.
-    pub fn mirror_node_ban_to_ip(&mut self, ip: std::net::Ipv4Addr) {
+    pub fn mirror_node_ban_to_ip(&mut self, ip: std::net::Ipv4Addr, node_id: &[u8; 16]) {
         let now = now_secs();
         let key = ip.octets();
         let entry = self
@@ -445,11 +456,37 @@ impl ReputationManager {
             .entry(key)
             .or_insert_with(|| IpReputation::new(key, now));
         entry.last_interaction = now;
-        entry.banned_until = Some(now + BAN_DURATION.as_secs());
+        entry.banned_until = Some(now + IP_BAN_DURATION.as_secs());
+        entry.banned_with = Some(*node_id);
         if self.ips.len() > MAX_TRACKED_IPS {
             self.evict_stale_ips();
         }
         self.touch();
+    }
+
+    /// Every ban in force for behaviour, as `(address, identity, until)`: an
+    /// address with the identity it was banned with, then the identities no
+    /// address is shut for, or no longer. Without those in `by_hand`, which are
+    /// the user's own bans.
+    pub fn bans_for_behaviour(
+        &self,
+        by_hand: &std::collections::HashSet<[u8; 16]>,
+    ) -> Vec<(Option<std::net::Ipv4Addr>, Option<[u8; 16]>, u64)> {
+        let now = now_secs();
+        let mut bans: Vec<_> = self
+            .ips
+            .values()
+            .filter(|entry| entry.is_banned(now) && !entry.banned_with.is_some_and(|id| by_hand.contains(&id)))
+            .map(|entry| (Some(std::net::Ipv4Addr::from(entry.ip)), entry.banned_with, entry.banned_until.unwrap_or(now)))
+            .collect();
+        let with_address: std::collections::HashSet<[u8; 16]> = bans.iter().filter_map(|(_, id, _)| *id).collect();
+        bans.extend(
+            self.peers
+                .iter()
+                .filter(|(id, peer)| peer.is_banned(now) && !by_hand.contains(*id) && !with_address.contains(*id))
+                .map(|(id, peer)| (None, Some(*id), peer.banned_until.unwrap_or(now))),
+        );
+        bans
     }
 
     /// IPv4 addresses whose IP-reputation ban has not yet expired.
@@ -563,8 +600,8 @@ impl ReputationManager {
     ///
     /// Loaded entries are normalized: `score` is clamped to
     /// `[MIN_REPUTATION, MAX_REPUTATION]` and `banned_until` is
-    /// capped to at most `now + BAN_DURATION` (with 1-hour skew
-    /// allowance). This prevents a tampered or hand-edited
+    /// capped to at most `now + BAN_DURATION`, or `IP_BAN_DURATION` for an
+    /// address (with 1-hour skew allowance). This prevents a tampered or hand-edited
     /// `reputation.json` from bypassing the runtime invariants
     /// enforced by `apply_event`/`record_event` (e.g. setting
     /// `banned_until = u64::MAX` for a permanent ban, or
@@ -607,6 +644,7 @@ impl ReputationManager {
 
         let now = now_secs();
         let max_ban = now.saturating_add(BAN_DURATION.as_secs() + 3600);
+        let max_ip_ban = now.saturating_add(IP_BAN_DURATION.as_secs() + 3600);
         let mut peers = HashMap::with_capacity(entries.len());
         let mut newest_interaction = 0u64;
         for mut entry in entries {
@@ -623,10 +661,7 @@ impl ReputationManager {
         for mut entry in ip_entries {
             entry.score = entry.score.clamp(MIN_REPUTATION, MAX_REPUTATION);
             entry.penalty = entry.penalty.clamp(MIN_REPUTATION, 0);
-            entry.banned_until =
-                entry
-                    .banned_until
-                    .map(|until| if until > max_ban { max_ban } else { until });
+            entry.banned_until = entry.banned_until.map(|until| until.min(max_ip_ban));
             newest_interaction = newest_interaction.max(entry.last_interaction);
             ips.insert(entry.ip, entry);
         }

@@ -615,6 +615,19 @@ pub enum NetworkCommand {
     GetReputationStats {
         tx: oneshot::Sender<ReputationStatsInfo>,
     },
+    /// The bans in force for behaviour: address, identity, and unix time they
+    /// end (`ReputationManager::bans_for_behaviour`).
+    ListBehaviourBans {
+        tx: oneshot::Sender<Vec<(Option<std::net::Ipv4Addr>, Option<[u8; 16]>, u64)>>,
+    },
+    /// Lift an automatic ban, wherever it is kept, on an address, an identity
+    /// or both. Answers whether that let the peer back in: a ban the user
+    /// placed there stays.
+    LiftAutoBan {
+        ip: Option<std::net::Ipv4Addr>,
+        user_hash: Option<[u8; 16]>,
+        tx: oneshot::Sender<Result<bool, String>>,
+    },
     /// Snapshot of Ember diagnostic counters (EPX events, broker punch /
     /// relay outcomes, mesh peer count). Backs the developer-facing
     /// `get_ember_diagnostics` Tauri command; not on the regular

@@ -15,6 +15,24 @@ const BAN_CORRUPTION_RATIO: f64 = 0.32;
 /// valid data.
 const MIN_BYTES_FOR_BAN_DECISION: u64 = 3 * EMBLOCKSIZE;
 
+/// Failures an address must be the only sender of before it is banned: bad
+/// blocks AICH pinned down, or whole parts it could not narrow.
+///
+/// A whole part is 9 MB, so one alone passed both limits above, and a single
+/// damaged part, our own disk's doing as easily as the sender's, banned an
+/// address and everyone sharing it.
+const MIN_STRIKES_FOR_BAN: u32 = 2;
+
+/// How long a failure counts toward [`MIN_STRIKES_FOR_BAN`].
+const STRIKE_MEMORY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Failures of one part this close together are one failure: AICH reports each
+/// bad block of a damaged part by itself, in one go.
+const SAME_FAILURE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Addresses with failures remembered at once.
+const MAX_STRUCK_IPS: usize = 4096;
+
 /// Cap on distinct files tracked at once. Each file's own block list is
 /// already bounded by `MAX_BLOCKS_BEFORE_COMPACT`, but nothing previously
 /// bounded the number of *files* — downloads that are paused, stopped or
@@ -65,6 +83,15 @@ pub struct CorruptionBlackBox {
     /// Oldest-first insertion order of `records` keys, used to evict the
     /// longest-tracked file when `MAX_TRACKED_FILES` is exceeded.
     insertion_order: std::collections::VecDeque<[u8; 16]>,
+    /// Failures each address was the only sender of, over every file.
+    strikes: HashMap<Ipv4Addr, Strikes>,
+}
+
+struct Strikes {
+    count: u32,
+    /// The part that failed last, as file and index, and when.
+    part: ([u8; 16], u64),
+    last: std::time::Instant,
 }
 
 impl CorruptionBlackBox {
@@ -72,7 +99,31 @@ impl CorruptionBlackBox {
         Self {
             records: HashMap::new(),
             insertion_order: std::collections::VecDeque::new(),
+            strikes: HashMap::new(),
         }
+    }
+
+    /// Count one more failure of `ip`'s, unless it belongs to the last one
+    /// (see [`SAME_FAILURE`]), and say how many there are.
+    fn strike(&mut self, ip: Ipv4Addr, part: ([u8; 16], u64), now: std::time::Instant) -> u32 {
+        self.strikes.retain(|_, s| now.saturating_duration_since(s.last) < STRIKE_MEMORY);
+        if self.strikes.len() >= MAX_STRUCK_IPS && !self.strikes.contains_key(&ip) {
+            if let Some(oldest) = self.strikes.iter().min_by_key(|(_, s)| s.last).map(|(ip, _)| *ip) {
+                self.strikes.remove(&oldest);
+            }
+        }
+        let entry = self.strikes.entry(ip).or_insert(Strikes { count: 0, part, last: now });
+        let same = entry.part == part && now.saturating_duration_since(entry.last) < SAME_FAILURE;
+        if entry.count == 0 || !same {
+            entry.count = entry.count.saturating_add(1);
+        }
+        (entry.part, entry.last) = (part, now);
+        entry.count
+    }
+
+    /// Forget what `ip` was blamed for, once its ban is lifted by hand.
+    pub fn forgive(&mut self, ip: Ipv4Addr) {
+        self.strikes.remove(&ip);
     }
 
     /// Records which IP sent a byte range. Overlapping regions from different
@@ -435,7 +486,8 @@ impl CorruptionBlackBox {
     /// narrowing (or a later single-contributor failure) is required before
     /// corrupt bytes count toward the ban ratio. It is equally a no-op when
     /// part of the range has no recorded sender (see
-    /// [`Self::part_fully_attributed`]).
+    /// [`Self::part_fully_attributed`]), and nobody is banned over a first
+    /// failure (see [`MIN_STRIKES_FOR_BAN`]).
     pub fn corrupted_part(
         &mut self,
         file_hash: &[u8; 16],
@@ -443,11 +495,14 @@ impl CorruptionBlackBox {
         part_end: u64,
     ) -> Vec<Ipv4Addr> {
         let contributors = self.corrupted_part_contributors(file_hash, part_start, part_end);
-        if contributors.len() != 1
-            || !self.part_fully_attributed(file_hash, part_start, part_end)
-        {
+        let mut only = contributors.into_iter();
+        let (Some(sender), None) = (only.next(), only.next()) else {
+            return Vec::new();
+        };
+        if !self.part_fully_attributed(file_hash, part_start, part_end) {
             return Vec::new();
         }
+        let strikes = self.strike(sender, (*file_hash, part_start / PARTSIZE), std::time::Instant::now());
 
         if let Some(blocks) = self.records.get_mut(file_hash) {
             for block in blocks.iter_mut() {
@@ -466,6 +521,10 @@ impl CorruptionBlackBox {
             None => return Vec::new(),
         };
 
+        if strikes < MIN_STRIKES_FOR_BAN {
+            return Vec::new();
+        }
+
         // Gather per-IP totals across ALL records for this file.
         let mut ip_total: HashMap<Ipv4Addr, u64> = HashMap::new();
         let mut ip_corrupt: HashMap<Ipv4Addr, u64> = HashMap::new();
@@ -479,7 +538,8 @@ impl CorruptionBlackBox {
         }
 
         let mut ban_list = Vec::new();
-        for (ip, corrupt_bytes) in &ip_corrupt {
+        // Only the one that just failed: its strikes are the ones counted.
+        for (ip, corrupt_bytes) in ip_corrupt.iter().filter(|(ip, _)| **ip == sender) {
             if *corrupt_bytes < EMBLOCKSIZE {
                 continue;
             }
@@ -574,9 +634,49 @@ mod tests {
             good,
         );
 
-        let banned = bb.corrupted_part(&h, 0, MIN_BYTES_FOR_BAN_DECISION);
-        assert!(banned.contains(&bad));
+        assert!(
+            bb.corrupted_part(&h, 0, MIN_BYTES_FOR_BAN_DECISION).is_empty(),
+            "one failure bans nobody, however much of the part it takes with it"
+        );
+        // It spoils another part.
+        bb.record_data(h, PARTSIZE, PARTSIZE + MIN_BYTES_FOR_BAN_DECISION, bad);
+        let banned = bb.corrupted_part(&h, PARTSIZE, PARTSIZE + MIN_BYTES_FOR_BAN_DECISION);
+        assert_eq!(banned, [bad]);
         assert!(!banned.contains(&good));
+    }
+
+    /// AICH names every bad block of one damaged part, one after the other.
+    #[test]
+    fn the_blocks_of_one_damaged_part_are_one_failure() {
+        let mut bb = CorruptionBlackBox::new();
+        let (h, sender) = (hash(4), ip(10, 0, 0, 1));
+        bb.record_data(h, 0, 10 * EMBLOCKSIZE, sender);
+        for block in 0..10 {
+            assert!(bb.corrupted_part(&h, block * EMBLOCKSIZE, (block + 1) * EMBLOCKSIZE).is_empty(), "block {block}");
+        }
+
+        let (part, start) = ((h, 0), std::time::Instant::now());
+        let mut bb = CorruptionBlackBox::new();
+        assert_eq!(bb.strike(sender, part, start), 1);
+        assert_eq!(bb.strike(sender, part, start + SAME_FAILURE / 2), 1);
+        assert_eq!(bb.strike(sender, part, start + SAME_FAILURE * 2), 2, "sent again, and failed again");
+        assert_eq!(bb.strike(sender, (h, 1), start + SAME_FAILURE * 2), 3, "another part");
+        assert_eq!(bb.strike(sender, part, start + STRIKE_MEMORY * 2), 1, "forgotten after a day");
+    }
+
+    /// Spoiling one part in each of several files is as good a reason as
+    /// several in one, and a pinned-down block counts like a whole part.
+    #[test]
+    fn failures_count_over_every_file_until_forgiven() {
+        let bad = ip(10, 0, 0, 1);
+        let mut bb = CorruptionBlackBox::new();
+        for (id, banned) in [(1, false), (2, true)] {
+            bb.record_data(hash(id), 0, MIN_BYTES_FOR_BAN_DECISION, bad);
+            assert_eq!(!bb.corrupted_part(&hash(id), 0, EMBLOCKSIZE).is_empty(), banned, "file {id}");
+        }
+        bb.forgive(bad);
+        bb.record_data(hash(3), 0, MIN_BYTES_FOR_BAN_DECISION, bad);
+        assert!(bb.corrupted_part(&hash(3), 0, EMBLOCKSIZE).is_empty());
     }
 
     #[test]
@@ -851,6 +951,7 @@ mod tests {
 
         bb.record_data(h, 0, MIN_BYTES_FOR_BAN_DECISION, finisher);
         assert!(bb.part_fully_attributed(&h, 0, part_end));
-        assert_eq!(bb.corrupted_part(&h, 0, part_end), vec![finisher]);
+        assert!(bb.corrupted_part(&h, 0, part_end).is_empty(), "a first failure");
+        assert!(bb.records[&h].iter().all(|b| b.corrupt), "but its own");
     }
 }

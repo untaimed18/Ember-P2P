@@ -2266,6 +2266,17 @@ impl PerFileSourceList {
         }
     }
 
+    /// The ban on `ip` was lifted by hand: its rows go back to the ordinary
+    /// retry instead of sitting out [`BANNED_PARK_SECS`].
+    pub fn release_banned(&mut self, ip: Ipv4Addr) {
+        for s in self.sources.iter_mut().filter(|s| s.ip == ip) {
+            if matches!(s.state, DownloadSourceState::Banned) {
+                s.state = DownloadSourceState::Failed;
+                s.state_changed = Instant::now();
+            }
+        }
+    }
+
     /// Too many concurrent connections; retry later.
     pub fn set_too_many_conns(&mut self, ip: Ipv4Addr, port: u16, user_hash: Option<[u8; 16]>) {
         if let Some(s) = self.find_mut(ip, port, user_hash) {

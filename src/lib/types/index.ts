@@ -778,6 +778,8 @@ export interface ServerInfo {
   is_static: boolean;
   priority: ServerPriority;
   fail_count: number;
+  /** The IP filter blocks its address, so it is listed and not used. */
+  filtered?: boolean;
   client_id: number;
   is_low_id: boolean;
 }

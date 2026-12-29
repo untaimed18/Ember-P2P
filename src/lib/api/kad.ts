@@ -42,6 +42,28 @@ export async function getBannedPeers(): Promise<BannedPeer[]> {
   return invoke('get_banned_peers');
 }
 
+/** A ban Ember placed by itself, on an address, an identity or both. */
+export interface AutomaticBan {
+  /** Empty when only the identity is banned. */
+  address: string;
+  /** Hex, or empty when only the address is banned. */
+  user_hash: string;
+  name: string;
+  client_software: string;
+  reason: 'corrupt' | 'flood' | 'protocol' | 'behavior';
+  /** Unix seconds. */
+  expires_at: number;
+}
+
+export async function getAutomaticBans(): Promise<AutomaticBan[]> {
+  return invoke('get_automatic_bans');
+}
+
+/** False when a ban the user placed keeps the peer out all the same. */
+export async function liftAutomaticBan(ban: AutomaticBan): Promise<boolean> {
+  return invoke('lift_automatic_ban', { address: ban.address, userHash: ban.user_hash });
+}
+
 export async function kadConnect(): Promise<void> {
   return withTimeout(invoke('kad_connect'), 'KAD connect');
 }

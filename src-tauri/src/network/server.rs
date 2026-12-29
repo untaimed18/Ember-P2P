@@ -585,10 +585,10 @@ pub(super) async fn handle_server_disconnect(
 
 /// Tear down an already-up eD2K session whose IP is now blocked.
 ///
-/// First-launch merge admits servers while `!ranges_ready` so `server.met`
-/// is not wiped. Auto-connect waits; a manual Connect in that window can
-/// still be up when the parse finishes. `remove_filtered` drops the list
-/// row — this drops the live TCP session too. No-op while fail-closed.
+/// Servers are admitted while `!ranges_ready`. Auto-connect waits; a manual
+/// Connect in that window can still be up when the parse finishes.
+/// `mark_filtered` keeps the row out of use — this drops the live TCP
+/// session too. No-op while fail-closed.
 pub(super) async fn disconnect_connected_server_if_ip_filtered(
     state: &mut NetworkState,
     shared_server_addr: &Arc<RwLock<Option<SocketAddr>>>,
@@ -637,27 +637,40 @@ pub(super) async fn disconnect_connected_server_if_ip_filtered(
     }
 }
 
-/// Drop blocked servers from `server.met` and disconnect if the live
-/// session is now in the list. Safe to call after any range load/reload.
+/// Mark the listed servers the filter blocks, and disconnect if the live
+/// session is with one. To call after any change to the ranges or to either
+/// switch, off as well as on.
 pub(super) async fn apply_server_ip_filter(
     state: &mut NetworkState,
     shared_server_addr: &Arc<RwLock<Option<SocketAddr>>>,
     app_handle: &crate::host::AppHandle,
     filter_servers_by_ip: bool,
 ) {
-    if !filter_servers_by_ip {
-        return;
+    let blocked = state.server_list.mark_filtered(&state.ip_filter, filter_servers_by_ip);
+    if blocked > 0 {
+        info!("The IP filter blocks {blocked} of {} listed servers", state.server_list.len());
     }
-    let removed = state.server_list.remove_filtered(&mut state.ip_filter);
-    if removed > 0 {
-        let met_path = state.data_dir.join("server.met");
-        spawn_save_server_met(
-            &state.server_list,
-            met_path,
-            &state.server_met_save_generation,
-            &state.server_met_save_lock,
-        );
-        info!("Removed {removed} IP-filtered servers from server list");
+    // An attempt under way would log in to it all the same.
+    let blocked_target = state.preferred_ed2k_server.clone().filter(|(ip, port)| {
+        state.pending_server_connect.is_some()
+            && state.server_list.find_by_addr(ip, *port).is_some_and(|server| server.filtered)
+    });
+    if let Some((ip, port)) = blocked_target {
+        if let Some(handle) = state.pending_server_connect.take() {
+            handle.abort();
+        }
+        warn!("Server {ip}:{port} blocked by IP filter, giving up the connection attempt");
+        emit_server_log(app_handle, log_line::blocked(&format!("{ip}:{port}")));
+        *shared_server_addr.write().await = None;
+        state.stats.server_status = "disconnected".to_string();
+        let _ = app_handle.emit("server-status-changed", serde_json::json!({ "status": "disconnected" }));
+        if state.server_auto_reconnect {
+            abandon_server_auto_reconnect(
+                state,
+                app_handle,
+                &format!("preferred server {ip}:{port} blocked by IP filter"),
+            );
+        }
     }
     disconnect_connected_server_if_ip_filtered(
         state,
@@ -1117,6 +1130,7 @@ pub(super) fn server_entry_to_info(server: &ServerEntry) -> ServerInfo {
         is_static: server.is_static,
         priority: server.priority.as_str().to_string(),
         fail_count: server.fail_count,
+        filtered: server.filtered,
         client_id: 0,
         is_low_id: false,
     }
@@ -1163,6 +1177,7 @@ pub(super) fn connected_server_info(state: &NetworkState) -> Option<ServerInfo> 
             .as_str()
             .to_string(),
         fail_count: 0,
+        filtered: false,
         client_id: state.server_client_id,
         is_low_id: state.low_id,
     })

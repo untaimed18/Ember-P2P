@@ -244,6 +244,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "import_backup",
     "kad_bootstrap_url",
     "library_shared_states",
+    "lift_automatic_ban",
     "list_network_interfaces",
     "list_room_library_members",
     "mark_not_spam",

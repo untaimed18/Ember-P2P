@@ -59,6 +59,10 @@ pub struct IpFilterRecord {
     /// Unix seconds of the last automatic attempt that failed; 0 when none.
     #[serde(default)]
     pub failed_at: i64,
+    /// That attempt got a list that cannot be right (`implausible_list`). It
+    /// will be the same one for a while, so the next waits a day.
+    #[serde(default)]
+    pub refused: bool,
 }
 
 fn default_true() -> bool {
@@ -86,7 +90,7 @@ pub fn read_record(data_dir: &Path) -> IpFilterRecord {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0);
-    IpFilterRecord { from_default: true, updated_at, failed_at: 0 }
+    IpFilterRecord { from_default: true, updated_at, failed_at: 0, refused: false }
 }
 
 fn write_record(data_dir: &Path, record: &IpFilterRecord) {
@@ -107,6 +111,7 @@ pub fn note_installed(data_dir: &Path, from_default: bool) {
             from_default,
             updated_at: chrono::Utc::now().timestamp(),
             failed_at: 0,
+            refused: false,
         },
     );
 }
@@ -118,9 +123,10 @@ pub fn note_installed(data_dir: &Path, from_default: bool) {
 /// retry off until the clock caught up with it, which could be years.
 fn update_due(record: &IpFilterRecord, now: i64) -> bool {
     let since = |at: i64| if at > now { i64::MAX } else { now.saturating_sub(at) };
+    let retry_after = if record.refused { MAX_AGE_SECS } else { RETRY_AFTER_FAILURE_SECS };
     record.from_default
         && since(record.updated_at) >= MAX_AGE_SECS
-        && since(record.failed_at) >= RETRY_AFTER_FAILURE_SECS
+        && since(record.failed_at) >= retry_after
 }
 
 /// Start the scheduler. Call once, after `AppState` is managed.
@@ -191,6 +197,7 @@ pub async fn maybe_update(app: &AppHandle) {
             tracing::warn!("Automatic IP filter update failed: {error}");
             let failed = IpFilterRecord {
                 failed_at: chrono::Utc::now().timestamp(),
+                refused: error.contains("security_ipfilter_implausible"),
                 ..record
             };
             let dir = data_dir.clone();
@@ -207,23 +214,26 @@ mod tests {
 
     #[test]
     fn a_default_list_is_updated_once_it_is_a_day_old() {
-        let record = IpFilterRecord { from_default: true, updated_at: 1_000_000, failed_at: 0 };
+        let record = IpFilterRecord { from_default: true, updated_at: 1_000_000, failed_at: 0, refused: false };
         assert!(!update_due(&record, 1_000_000 + DAY - 1));
         assert!(update_due(&record, 1_000_000 + DAY));
     }
 
     #[test]
     fn a_list_the_user_installed_from_elsewhere_is_left_alone() {
-        let record = IpFilterRecord { from_default: false, updated_at: 0, failed_at: 0 };
+        let record = IpFilterRecord { from_default: false, updated_at: 0, failed_at: 0, refused: false };
         assert!(!update_due(&record, 10 * DAY));
     }
 
     #[test]
     fn a_failed_attempt_waits_before_the_next() {
         let now = 10 * DAY;
-        let record = IpFilterRecord { from_default: true, updated_at: 0, failed_at: now - 60 };
+        let mut record = IpFilterRecord { from_default: true, updated_at: 0, failed_at: now - 60, refused: false };
         assert!(!update_due(&record, now));
         assert!(update_due(&record, now - 60 + RETRY_AFTER_FAILURE_SECS));
+        record.refused = true;
+        assert!(!update_due(&record, now - 60 + RETRY_AFTER_FAILURE_SECS));
+        assert!(update_due(&record, now - 60 + DAY));
     }
 
     /// Times written while the clock ran ahead do not hold updates off once
@@ -232,12 +242,12 @@ mod tests {
     fn a_time_from_a_clock_that_ran_ahead_does_not_hold_the_update_off() {
         let now = 10 * DAY;
         let ahead = now + 365 * DAY;
-        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: ahead, failed_at: 0 }, now));
-        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: 0, failed_at: ahead }, now));
+        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: ahead, failed_at: 0, refused: false }, now));
+        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: 0, failed_at: ahead, refused: true }, now));
     }
 
     #[test]
     fn no_list_at_all_is_due_at_once() {
-        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: 0, failed_at: 0 }, DAY));
+        assert!(update_due(&IpFilterRecord { from_default: true, updated_at: 0, failed_at: 0, refused: false }, DAY));
     }
 }

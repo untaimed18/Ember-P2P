@@ -6277,6 +6277,28 @@ pub fn register_udp_banned_hashes(banned_hashes: &SharedBannedHashes) {
     *UDP_BANNED_HASHES.write() = Some(banned_hashes.clone());
 }
 
+/// One of the running listener's own counts of who asks too much, for
+/// [`forgive_address`].
+type ListenerTracker<T> = parking_lot::RwLock<Option<std::sync::Weak<tokio::sync::Mutex<T>>>>;
+
+static ABUSE_TRACKER: ListenerTracker<AbuseTracker> = parking_lot::RwLock::new(None);
+static FILE_REQUEST_TRACKER: ListenerTracker<FileRequestTracker> = parking_lot::RwLock::new(None);
+
+/// Lift the ban the listener itself keeps on `ip` for asking too often, which
+/// the shared set of banned addresses knows nothing of, and forget the
+/// strikes that led to one.
+pub async fn forgive_address(ip: std::net::Ipv4Addr) {
+    let ip = std::net::IpAddr::V4(ip);
+    let tracker = ABUSE_TRACKER.read().as_ref().and_then(std::sync::Weak::upgrade);
+    if let Some(tracker) = tracker {
+        tracker.lock().await.entries.remove(&ip);
+    }
+    let tracker = FILE_REQUEST_TRACKER.read().as_ref().and_then(std::sync::Weak::upgrade);
+    if let Some(tracker) = tracker {
+        tracker.lock().await.entries.retain(|_, (_, _, at)| *at != ip);
+    }
+}
+
 pub(super) fn udp_hash_is_banned(user_hash: &[u8; 16]) -> bool {
     *user_hash != [0u8; 16]
         && UDP_BANNED_HASHES
@@ -6613,7 +6635,11 @@ pub async fn start_upload_server(
         pending_kad_callbacks,
         kad_callback_tx,
         udp_fw_check_tx,
-        abuse_tracker: Arc::new(tokio::sync::Mutex::new(AbuseTracker::new())),
+        abuse_tracker: {
+            let tracker = Arc::new(tokio::sync::Mutex::new(AbuseTracker::new()));
+            *ABUSE_TRACKER.write() = Some(Arc::downgrade(&tracker));
+            tracker
+        },
         relay_abuse: parking_lot::Mutex::new(AbuseTracker::with_limits(RELAY_ABUSE_LIMITS)),
         aich_cache: Arc::new(tokio::sync::Mutex::new(AichCache::new())),
         part_hash_cache: Arc::new(tokio::sync::Mutex::new(PartHashCache::new())),
@@ -6631,7 +6657,11 @@ pub async fn start_upload_server(
         ember_payload,
         ember_payload_generation,
         geoip,
-        file_request_tracker: Arc::new(tokio::sync::Mutex::new(FileRequestTracker::new())),
+        file_request_tracker: {
+            let tracker = Arc::new(tokio::sync::Mutex::new(FileRequestTracker::new()));
+            *FILE_REQUEST_TRACKER.write() = Some(Arc::downgrade(&tracker));
+            tracker
+        },
         slot_notify,
         slot_holders: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         push_grant_in_flight: Arc::new(parking_lot::Mutex::new(HashSet::new())),

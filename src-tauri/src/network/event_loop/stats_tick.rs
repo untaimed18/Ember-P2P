@@ -22,7 +22,7 @@ pub(in crate::network) async fn on_stats_tick(
     ed25519_pubkey: [u8; 32],
     ed25519_secret_key: [u8; 32],
     banned_ips_sync_in_flight: &mut bool,
-    banned_ips_sync_rx: &mut mpsc::UnboundedReceiver<Option<BannedIpsSyncInputs>>,
+    banned_ips_sync_rx: &mut mpsc::UnboundedReceiver<(u64, Option<BannedIpsSyncInputs>)>,
     channel_neighbor_lookup_rx: &mut mpsc::UnboundedReceiver<ChannelNeighborLookupResult>,
     channel_neighbor_lookup_tx: &mpsc::UnboundedSender<ChannelNeighborLookupResult>,
     channel_relay_event_rx: &mut mpsc::UnboundedReceiver<ChannelRelayEvent>,
@@ -77,10 +77,11 @@ pub(in crate::network) async fn on_stats_tick(
     }
     // Apply any enforced-ban rebuild whose DB reads finished on the
     // blocking pool. A failed read arrives as `None` and keeps the
-    // current set (fail-closed) rather than wiping bans.
-    while let Ok(inputs) = banned_ips_sync_rx.try_recv() {
+    // current set (fail-closed) rather than wiping bans. Rows read before the
+    // latest ban or unban would undo it, so those are left for the next one.
+    while let Ok((asked_at, inputs)) = banned_ips_sync_rx.try_recv() {
         *banned_ips_sync_in_flight = false;
-        if let Some((peers, auto_bans)) = inputs {
+        if let Some((peers, auto_bans)) = inputs.filter(|_| asked_at == ban_changes()) {
             let before = state.banned_ips.len();
             apply_enforced_banned_ips(state, shared_banned_ips, peers, auto_bans);
             if state.banned_ips.len() > MAX_BANNED_IPS {

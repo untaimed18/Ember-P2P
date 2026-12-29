@@ -2858,6 +2858,7 @@ async fn handle_command_inner(
                 // older stored addresses use `0.0.0.0` as a placeholder, and
                 // relayed sessions are recorded in the rest of the block.
                 ips_to_ban.retain(|ip| ip.octets()[0] != 0);
+                note_ban_change();
                 for ip in &ips_to_ban {
                     state.banned_ips.insert(*ip);
                 }
@@ -2921,6 +2922,8 @@ async fn handle_command_inner(
         }
 
         NetworkCommand::UnbanPeer { peer_id_hex } => {
+            note_ban_change();
+            let banned_before = state.banned_ips.clone();
             // `commands::peers::unban_peer` already cleared the row before it
             // enqueued this, so the write below is normally a no-op — but the
             // two are not ordered by anything. `BanPeer` upserts `banned = 1`
@@ -3020,6 +3023,11 @@ async fn handle_command_inner(
                 }
                 if let Ok(mut shared) = shared_banned_ips.write() {
                     *shared = state.banned_ips.clone();
+                }
+            }
+            for ip in banned_before.difference(&state.banned_ips) {
+                for pfs in state.per_file_sources.values_mut() {
+                    pfs.release_banned(*ip);
                 }
             }
             info!("Unbanned peer {peer_id_hex}");
@@ -4638,6 +4646,7 @@ async fn handle_command_inner(
                     "Removed IP filter range {start_ip} - {end_ip}, total ranges: {}",
                     state.ip_filter.range_count()
                 );
+                state.server_list.mark_filtered(&state.ip_filter, settings.filter_servers_by_ip);
             } else {
                 debug!("RemoveIpRange: no matching range {start_ip} - {end_ip}, or the list is still loading");
             }
@@ -4668,6 +4677,9 @@ async fn handle_command_inner(
                 .update_shared_snapshot(&state.shared_ip_filter);
             if ready {
                 state.routing_table.evict_filtered_contacts();
+            }
+            // Off as well: the servers it blocked are free to use again.
+            if ready || !enabled {
                 apply_server_ip_filter(
                     state,
                     shared_server_addr,
@@ -4687,6 +4699,7 @@ async fn handle_command_inner(
             state.routing_table.set_block_private_ips(block_private);
             purge_ember_ip_blocked_peers(state);
             state.ember_dht.set_block_private_ips(block_private);
+            apply_server_ip_filter(state, shared_server_addr, app_handle, settings.filter_servers_by_ip).await;
             info!("Block private IPs: {block_private}");
         }
 
@@ -7450,6 +7463,52 @@ async fn handle_command_inner(
                 banned_peers: state.reputation.banned_count(&by_hand),
                 banned_ips: state.banned_ips.len(),
             });
+        }
+
+        NetworkCommand::ListBehaviourBans { tx } => {
+            let by_hand = shared_banned_hashes.read().map(|s| s.clone()).unwrap_or_default();
+            let _ = tx.send(state.reputation.bans_for_behaviour(&by_hand));
+        }
+
+        NetworkCommand::LiftAutoBan { ip, user_hash, tx } => {
+            let by_hand = user_hash
+                .is_some_and(|hash| shared_banned_hashes.read().is_ok_and(|set| set.contains(&hash)));
+            if let Some(hash) = user_hash.filter(|_| !by_hand) {
+                state.reputation.clear_ban(&hash);
+            }
+            let Some(ip) = ip else {
+                let _ = tx.send(Ok(!by_hand));
+                return;
+            };
+            note_ban_change();
+            let write_db = db.clone();
+            let written = run_ban_write(move || {
+                write_db.unban_ip(ip)?;
+                write_db.banned_peer_has_address(ip)
+            })
+            .await;
+            let outcome = match written {
+                Ok(Ok(held)) => {
+                    state.reputation.clear_ip_ban(ip);
+                    state.corruption_blackbox.forgive(ip);
+                    ed2k::upload::forgive_address(ip).await;
+                    // It stays shut for a peer the user banned there.
+                    if !held {
+                        state.banned_ips.remove(&ip);
+                        if let Ok(mut shared) = shared_banned_ips.write() {
+                            *shared = state.banned_ips.clone();
+                        }
+                        for pfs in state.per_file_sources.values_mut() {
+                            pfs.release_banned(ip);
+                        }
+                    }
+                    info!("Lifted the automatic ban on {ip}");
+                    Ok(!held && !by_hand)
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("the ban could not be written".to_string()),
+            };
+            let _ = tx.send(outcome);
         }
 
         NetworkCommand::Shutdown { .. } => {}

@@ -25,7 +25,7 @@
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
-  import { getSettings } from '$lib/api/settings';
+  import { getSettings, patchSettings } from '$lib/api/settings';
   import { appSettings, setAppSettings } from '$lib/stores/settings';
   import { get } from 'svelte/store';
   import { networkStats } from '$lib/stores/network';
@@ -234,6 +234,30 @@
       error = toErrorMsg(e);
     } finally {
       autoUpdateSaving = false;
+    }
+  }
+
+  // --- Peers that connect to us ---
+  let filterIncoming = $state(get(appSettings)?.filter_incoming_connections ?? false);
+  let filterIncomingSaving = $state(false);
+  // The same switch is in Settings.
+  $effect(() => {
+    const saved = $appSettings?.filter_incoming_connections;
+    if (saved !== undefined && !untrack(() => filterIncomingSaving)) filterIncoming = saved;
+  });
+
+  async function persistFilterIncoming(next: boolean) {
+    filterIncomingSaving = true;
+    try {
+      const { settings, outcome } = await patchSettings({ filter_incoming_connections: next });
+      setAppSettings(settings);
+      if (outcome === 'deferred') flash(m.settings_save_live_apply_deferred());
+    } catch (e: unknown) {
+      error = toErrorMsg(e);
+      // The save may have gone through even so; ask rather than assume.
+      filterIncoming = await getSettings().then((s) => s.filter_incoming_connections, () => !next);
+    } finally {
+      filterIncomingSaving = false;
     }
   }
 
@@ -690,6 +714,14 @@
           label={m.settings_block_private_label()}
           onchange={(v) => { void persistBlockPrivate(v); }}
         />
+        <span class="auto-update-toggle" title={m.settings_filter_incoming_hint()}>
+          <ToggleSwitch
+            bind:checked={filterIncoming}
+            disabled={filterIncomingSaving}
+            label={m.settings_filter_incoming_label()}
+            onchange={(v) => { void persistFilterIncoming(v); }}
+          />
+        </span>
         <!-- Refreshes the bundled default list once it is a day old: on a
              timer, and at the next launch when the day ran out while Ember
              was closed. -->
@@ -725,6 +757,16 @@
         {/if}
       </div>
     </div>
+
+    {#if stats.enabled && stats.ranges_ready}
+      <!-- Off by default, which nothing here used to say: a range added to
+           shut someone out left them downloading. -->
+      <p class="incoming-note">
+        {filterIncoming
+          ? m.security_incoming_note_on()
+          : m.security_incoming_note_off({ option: m.settings_filter_incoming_label() })}
+      </p>
+    {/if}
 
     {#if stats.enabled && !stats.ranges_ready}
       <div class="error-banner" role="alert">
@@ -1002,6 +1044,14 @@
   .auto-update-toggle {
     display: inline-flex;
   }
+  .incoming-note {
+    margin: 0;
+    padding: 6px 16px;
+    font-size: var(--font-size-sm);
+    line-height: 1.45;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border);
+  }
   .controls-right {
     display: flex;
     align-items: center;
@@ -1140,20 +1190,20 @@
    * `overflow: auto; flex: 1`) the table area would grow to the
    * height of its contents — 60,000+ rows × 28px = 1.6M pixels of
    * single-row spacer — and the browser would stall trying to lay
-   * that out. Here the page is overflow: hidden and the only scroll
-   * container is the table body.
+   * that out. Here the table body is what scrolls; the page does only
+   * where a small window leaves the table less than its least height.
    */
   .security-content {
     flex: 1;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow: auto;
     min-height: 0;
   }
 
   /* --- Table --- */
   .table-area {
-    flex: 1;
+    flex: 1 0 200px;
     overflow: auto;
     min-height: 0;
   }

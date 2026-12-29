@@ -15,12 +15,14 @@ const FAILED_SERVER_FAILS = 3;
  *  ones; within each, fewest failures then most users. Low is never chosen
  *  for you. A server that has failed repeatedly is passed over while any
  *  other is left, and when none is, the one with the fewest failures then
- *  most users is offered rather than nothing. Startup auto-connect
+ *  most users is offered rather than nothing. One the IP filter blocks is
+ *  never offered: the backend would refuse it. Startup auto-connect
  *  (`resolve_auto_connect_target`) has rules of its own. */
 export function pickBestServer(
-  servers: readonly ServerInfo[],
+  listed: readonly ServerInfo[],
   last: { ip: string; port: number } | null = null,
 ): ServerInfo | null {
+  const servers = listed.filter((s) => !s.filtered);
   const usable = (s: ServerInfo) => s.priority !== 'low' && s.fail_count < FAILED_SERVER_FAILS;
   const lastServer = last && servers.find((s) => s.ip === last.ip && s.port === last.port);
   if (lastServer && usable(lastServer)) return lastServer;

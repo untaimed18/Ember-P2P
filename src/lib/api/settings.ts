@@ -74,6 +74,35 @@ export async function updateSettings(
   return result;
 }
 
+/** Whether a save was refused because another one came first. The settings
+ *  read again and the change made to those will go through. */
+export function isSettingsRevisionConflict(error: unknown): boolean {
+  const raw = error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : '';
+  if (!raw || raw[0] !== '{') return false;
+  try {
+    const parsed = JSON.parse(raw) as { __coded?: unknown; code?: unknown };
+    return parsed.__coded === true && parsed.code === 'settings_stale_revision';
+  } catch {
+    return false;
+  }
+}
+
+/** Save `patch` over the settings as they are now, once more if another save
+ *  gets in between. */
+export async function patchSettings(patch: Partial<AppSettings>): Promise<UpdateSettingsResult> {
+  const save = async () => updateSettings({ ...(await getSettings()), ...patch });
+  try {
+    return await save();
+  } catch (e: unknown) {
+    if (!isSettingsRevisionConflict(e)) throw e;
+    return save();
+  }
+}
+
 /** Open the native picker for the download folder, returning the chosen path
  *  or `null` if the user cancelled.
  *

@@ -163,6 +163,8 @@ ember_macros::command_table! {
     commands::peers::ban_peer,
     commands::peers::unban_peer,
     commands::peers::get_banned_peers,
+    commands::peers::get_automatic_bans,
+    commands::peers::lift_automatic_ban,
     commands::peers::add_friend,
     commands::peers::remove_friend,
     commands::peers::block_friend,

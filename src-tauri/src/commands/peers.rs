@@ -2321,6 +2321,109 @@ pub async fn get_banned_peers(
         .collect())
 }
 
+/// A ban Ember placed by itself, as the Security page lists it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AutoBanInfo {
+    /// Empty for a ban on an identity no address is on record for.
+    pub address: String,
+    /// The identity banned with it, hex, or empty.
+    pub user_hash: String,
+    pub name: String,
+    pub client_software: String,
+    /// `corrupt`, `flood`, `protocol` or `behavior`; the page has the words.
+    pub reason: &'static str,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Which of the page's reasons a stored one is.
+fn auto_ban_reason(stored: &str) -> &'static str {
+    if stored.starts_with("corruption") {
+        "corrupt"
+    } else if stored.starts_with("protocol") {
+        "protocol"
+    } else {
+        "flood"
+    }
+}
+
+#[ember_macros::command]
+pub async fn get_automatic_bans(
+    state: crate::host::State<'_, AppState>,
+) -> Result<Vec<AutoBanInfo>, String> {
+    // The network task keeps those for behaviour. An unanswered question is an
+    // error, not a list without them.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    bounded_send(&state.network_tx, NetworkCommand::ListBehaviourBans { tx }).await?;
+    let for_behaviour = await_reply(rx, "peers_no_response", "No response").await?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<AutoBanInfo>> {
+        let mut bans: Vec<AutoBanInfo> = db
+            .list_auto_bans()?
+            .into_iter()
+            .map(|(address, reason, expires_at)| AutoBanInfo {
+                address,
+                user_hash: String::new(),
+                name: String::new(),
+                client_software: String::new(),
+                reason: auto_ban_reason(&reason),
+                expires_at,
+            })
+            .collect();
+        for (ip, user_hash, until) in for_behaviour {
+            let (name, client_software) = match &user_hash {
+                Some(hash) => db.credit_name(hash)?,
+                None => Default::default(),
+            };
+            let address = ip.map(|ip| ip.to_string()).unwrap_or_default();
+            let user_hash = user_hash.map(hex::encode).unwrap_or_default();
+            let expires_at = i64::try_from(until).unwrap_or(i64::MAX);
+            // One address, one row, however many reasons it is shut out for.
+            if let Some(row) = bans.iter_mut().find(|row| !address.is_empty() && row.address == address) {
+                row.expires_at = row.expires_at.max(expires_at);
+                (row.user_hash, row.name, row.client_software) = (user_hash, name, client_software);
+                continue;
+            }
+            bans.push(AutoBanInfo { address, user_hash, name, client_software, reason: "behavior", expires_at });
+        }
+        Ok(bans)
+    })
+    .await
+    .map_err(|e| coded_ctx("peers_task_error", "Task error", e))?
+    .map_err(|e| coded_ctx("peers_failed_load_banned_peers", "Failed to load banned peers", e))
+}
+
+/// Lift a ban from [`get_automatic_bans`], named by what it was listed with.
+/// False when a ban the user placed keeps the peer out all the same.
+#[ember_macros::command]
+pub async fn lift_automatic_ban(
+    state: crate::host::State<'_, AppState>,
+    address: String,
+    user_hash: String,
+) -> Result<bool, String> {
+    let invalid = || coded("peers_invalid_peer_id", "Invalid peer ID (expected 32 hex characters)");
+    let ip = match address.as_str() {
+        "" => None,
+        text => Some(text.parse::<std::net::Ipv4Addr>().map_err(|_| invalid())?),
+    };
+    let user_hash: Option<[u8; 16]> = match user_hash.as_str() {
+        "" => None,
+        text => Some(hex::decode(text).ok().and_then(|bytes| bytes.try_into().ok()).ok_or_else(invalid)?),
+    };
+    if ip.is_none() && user_hash.is_none() {
+        return Err(invalid());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    bounded_send(
+        &state.network_tx,
+        NetworkCommand::LiftAutoBan { ip, user_hash, tx },
+    )
+    .await?;
+    await_reply(rx, "peers_no_response", "No response")
+        .await?
+        .map_err(|e| coded_ctx("peers_failed_lift_ban", "Failed to lift the ban", e))
+}
+
 #[ember_macros::command]
 pub fn kad_connect(state: crate::host::State<'_, AppState>) -> Result<(), String> {
     state

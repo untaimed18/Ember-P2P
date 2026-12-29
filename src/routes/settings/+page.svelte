@@ -3,6 +3,7 @@
     getSettings,
     getLaunchSettings,
     updateSettings,
+    isSettingsRevisionConflict,
     getLogFolderPath,
     openLogFolder,
     pickDownloadFolder as pickDownloadFolderDialog,
@@ -1866,21 +1867,6 @@
     settings.settings_revision = saved.settings_revision;
     baseline.settings_revision = saved.settings_revision;
     originalSettings = JSON.stringify(baseline);
-  }
-
-  function isSettingsRevisionConflict(error: unknown): boolean {
-    const raw = error instanceof Error
-      ? error.message
-      : typeof error === 'string'
-        ? error
-        : '';
-    if (!raw || raw[0] !== '{') return false;
-    try {
-      const parsed = JSON.parse(raw) as { __coded?: unknown; code?: unknown };
-      return parsed.__coded === true && parsed.code === 'settings_stale_revision';
-    } catch {
-      return false;
-    }
   }
 
   /**

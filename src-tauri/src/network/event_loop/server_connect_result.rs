@@ -47,9 +47,7 @@ pub(in crate::network) async fn on_server_connect_result(
                         warn!("Server {ip}:{port} blocked by IP filter, disconnecting");
                         emit_server_log(app_handle, log_line::blocked(&format!("{ip}:{port}")));
                         drop(conn);
-                        state.server_list.record_failure(&ip, port, false);
-                        let met_path = state.data_dir.join("server.met");
-                        spawn_save_server_met(&state.server_list, met_path, &state.server_met_save_generation, &state.server_met_save_lock);
+                        // No failure of the server's: it answered.
                         *shared_server_addr.write().await = None;
                         state.server_reconnect_failures =
                             state.server_reconnect_failures.saturating_add(1);
@@ -539,6 +537,7 @@ async fn follow_moved_server(
     info!("Server {ip}:{port} has moved to {new_ip}:{port}");
     emit_server_log(app_handle, log_line::moved(&format!("{ip}:{port}"), &format!("{new_ip}:{port}")));
     if state.server_list.move_server(ip, port, new_ip) {
+        state.server_list.mark_filtered(&state.ip_filter, settings.filter_servers_by_ip);
         let met_path = state.data_dir.join("server.met");
         spawn_save_server_met(&state.server_list, met_path, &state.server_met_save_generation, &state.server_met_save_lock);
     }

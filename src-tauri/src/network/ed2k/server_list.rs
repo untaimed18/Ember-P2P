@@ -163,6 +163,10 @@ pub struct ServerEntry {
     /// the server can be followed when its address changes (eMule resolves it
     /// before connecting).
     pub dyn_host: String,
+    /// The IP filter blocks its address: listed, and not used for anything
+    /// (`mark_filtered`). Runtime-only; read from the filter each time a list
+    /// or a switch changes.
+    pub filtered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +237,7 @@ impl ServerEntry {
             last_udp_query_at: 0,
             last_udp_ping_at: 0,
             dyn_host: String::new(),
+            filtered: false,
         }
     }
 }
@@ -556,38 +561,40 @@ impl ServerList {
         }
     }
 
-    /// Remove all servers whose IP is blocked by the IP filter.
-    /// Returns the number of servers removed.
-    pub fn remove_filtered(
+    /// Mark the servers the IP filter blocks, and clear the mark on those it
+    /// no longer does. Returns how many are blocked.
+    ///
+    /// eMule removes them (`FilterServerByIP`), and so did this, for good: one
+    /// bad list, or one mistyped range, left the user without their servers
+    /// after the mistake was put right.
+    pub fn mark_filtered(
         &mut self,
-        ip_filter: &mut crate::network::kad::ip_filter::IpFilter,
+        ip_filter: &crate::network::kad::ip_filter::IpFilter,
+        filter_by_ip: bool,
     ) -> usize {
-        // While an enabled filter is still loading ranges, `is_blocked` fail-closes
-        // for every public IP. Running retain in that window would wipe server.met.
-        // Callers re-run after `mark_ranges_ready` (deferred load / enable).
-        if ip_filter.is_enabled() && !ip_filter.ranges_ready() {
-            return 0;
+        // While an enabled filter is still loading ranges it blocks every
+        // public address. Callers run this again once they are in.
+        let judge = filter_by_ip && !(ip_filter.is_enabled() && !ip_filter.ranges_ready());
+        let mut blocked = 0;
+        for server in &mut self.servers {
+            server.filtered = judge
+                && server.ip.parse::<Ipv4Addr>().is_ok_and(|addr| ip_filter.would_block(addr));
+            blocked += usize::from(server.filtered);
         }
-        let before = self.servers.len();
-        self.servers.retain(|s| {
-            if let Ok(addr) = s.ip.parse::<Ipv4Addr>() {
-                if ip_filter.is_blocked(addr) {
-                    info!("Removing server {}:{} — blocked by IP filter", s.ip, s.port);
-                    return false;
-                }
-            }
-            true
-        });
-        before - self.servers.len()
+        blocked
+    }
+
+    /// Whether a listed server at `ip` is one the IP filter blocks.
+    pub fn is_filtered_address(&self, ip: std::net::IpAddr) -> bool {
+        self.servers.iter().any(|s| s.filtered && s.ip.parse() == Ok(ip))
     }
 
     /// Check if a server IP is blocked by the IP filter, matching eMule's FilterServerByIP.
     ///
     /// While the filter is enabled but `ipfilter.dat` has not finished loading,
-    /// peer paths fail-closed. Applying that same gate here would drop every
-    /// public server from `server.met` on first launch and then persist the
-    /// empty list. Admit until ranges are ready; `remove_filtered` runs after
-    /// the deferred load.
+    /// peer paths fail-closed. Applying that same gate here would refuse every
+    /// public server on first launch. Admit until ranges are ready;
+    /// `mark_filtered` runs after the deferred load.
     pub fn is_ip_filtered(
         ip_str: &str,
         ip_filter: &mut crate::network::kad::ip_filter::IpFilter,
@@ -982,7 +989,7 @@ impl ServerList {
         // Only while it is still in the list: one the user removed, or that
         // was pruned, is not somewhere to go back to.
         if let Some(last) = LastEd2kServer::load(&last_path)
-            .filter(|last| list.find_by_addr(&last.ip, last.port).is_some())
+            .filter(|last| list.find_by_addr(&last.ip, last.port).is_some_and(|s| !s.filtered))
         {
             info!(
                 "Auto-connect target from last server: {}:{} ({})",
@@ -1000,7 +1007,7 @@ impl ServerList {
         let high = list
             .servers
             .iter()
-            .filter(|s| s.priority == ServerPriority::High)
+            .filter(|s| s.priority == ServerPriority::High && !s.filtered)
             .min_by_key(|s| (s.fail_count, std::cmp::Reverse(s.user_count)));
         if let Some(server) = high {
             info!(
@@ -1011,7 +1018,7 @@ impl ServerList {
         }
         if let Some(sunrise) = list
             .find_emule_sunrise()
-            .filter(|s| s.priority != ServerPriority::Low)
+            .filter(|s| s.priority != ServerPriority::Low && !s.filtered)
         {
             info!(
                 "Auto-connect target fallback: {} {}:{}",
@@ -1834,6 +1841,30 @@ mod tests {
             0,
             "an explicit Connect clears the cooldown so the High server can be retried"
         );
+    }
+
+    /// A list that covers a server costs it nothing once the list is gone.
+    #[test]
+    fn a_filtered_server_stays_listed_and_comes_back_with_the_range_gone() {
+        let mut list = ServerList::new();
+        list.add(ServerEntry::new("8.8.8.8".into(), 4661));
+        list.add(ServerEntry::new("9.9.9.9".into(), 4661));
+        let mut filter = crate::network::kad::ip_filter::IpFilter::new(true, false);
+        assert_eq!(list.mark_filtered(&filter, true), 0, "nothing is judged before the list is in");
+        filter.add_range("8.0.0.0".parse().unwrap(), "8.255.255.255".parse().unwrap(), "x".into());
+        filter.mark_ranges_ready();
+
+        assert_eq!(list.mark_filtered(&filter, false), 0, "servers are not filtered");
+        assert_eq!(list.mark_filtered(&filter, true), 1);
+        assert_eq!(list.len(), 2);
+        assert!(list.find_by_addr("8.8.8.8", 4661).unwrap().filtered);
+        assert!(list.is_filtered_address("8.8.8.8".parse().unwrap()));
+        assert!(!list.is_filtered_address("9.9.9.9".parse().unwrap()));
+        assert!(!crate::network::sources::is_eligible_udp_server(&list.servers()[0], None));
+
+        assert!(filter.remove_range("8.0.0.0", "8.255.255.255"));
+        assert_eq!(list.mark_filtered(&filter, true), 0);
+        assert!(crate::network::sources::is_eligible_udp_server(&list.servers()[0], None));
     }
 
     #[test]

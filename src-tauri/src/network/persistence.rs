@@ -462,26 +462,94 @@ pub(crate) fn write_ipfilter_dat_superseding(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<()> {
+    install_ipfilter_dat(path, bytes, std::time::Duration::ZERO)
+}
+
+/// [`write_ipfilter_dat_superseding`] for an automatic update. One comes every
+/// day, so the list kept to go back to is replaced only once it is a week old:
+/// a bad list is not always noticed by the next day.
+pub(crate) fn write_ipfilter_dat_updating(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    install_ipfilter_dat(path, bytes, std::time::Duration::from_secs(7 * 24 * 3600))
+}
+
+fn install_ipfilter_dat(
+    path: &std::path::Path,
+    bytes: &[u8],
+    keep_previous_for: std::time::Duration,
+) -> std::io::Result<()> {
     let bytes = kad::ip_filter::fit_for_older_versions(bytes);
     check_ipfilter_size(&bytes)?;
     supersede_queued_ipfilter_saves();
     let _guard = IPFILTER_SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let kept = keep_previous_ipfilter(path, &bytes, keep_previous_for);
     let written = crate::security::atomic_write(path, &bytes, false);
+    if kept && written.is_ok() {
+        date_previous_ipfilter(path);
+    }
     // Again now the file has changed: a load that noted the generation before
     // this and read the old list must not take itself for current.
     supersede_queued_ipfilter_saves();
     written
 }
 
+/// The list the last install replaced, beside the installed one: what to
+/// import to go back to it.
+pub(crate) const PREVIOUS_IPFILTER_NAME: &str = "ipfilter.previous.dat";
+
+/// Set the list at `path` aside before `bytes` replace it, unless the one set
+/// aside before is younger than `keep_for`. Best effort: a new list is not to
+/// be refused for want of room for the old one. Returns whether it was, for
+/// [`date_previous_ipfilter`] once the new one is in.
+fn keep_previous_ipfilter(path: &std::path::Path, bytes: &[u8], keep_for: std::time::Duration) -> bool {
+    crate::security::recover_interrupted_replace(path);
+    let same_length = std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64);
+    if !path.exists() || (same_length && std::fs::read(path).is_ok_and(|old| old == bytes)) {
+        return false;
+    }
+    let previous = path.with_file_name(PREVIOUS_IPFILTER_NAME);
+    let age = std::fs::metadata(&previous).and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok());
+    if age.is_some_and(|age| age < keep_for) {
+        return false;
+    }
+    let staged = path.with_file_name(format!("{PREVIOUS_IPFILTER_NAME}.tmp"));
+    let _ = std::fs::remove_file(&staged);
+    // A second name for the same file where the disk can do that, which spares
+    // copying 50 MB: every write of the list replaces the file, never its text.
+    let kept = std::fs::hard_link(path, &staged)
+        .or_else(|_| std::fs::copy(path, &staged).map(|_| ()))
+        .and_then(|()| std::fs::rename(&staged, &previous));
+    if let Err(e) = &kept {
+        warn!("Could not keep a copy of the IP filter being replaced: {e}");
+    }
+    let _ = std::fs::remove_file(&staged);
+    kept.is_ok()
+}
+
+/// Date the list just set aside from now, not from when it was installed, so
+/// one that was months old is kept its full week too. Only once the new list
+/// is in: until then the two names may be one file.
+fn date_previous_ipfilter(path: &std::path::Path) {
+    let previous = path.with_file_name(PREVIOUS_IPFILTER_NAME);
+    let dated = std::fs::File::options()
+        .write(true)
+        .open(previous)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    if let Err(e) = dated {
+        debug!("Could not date the IP filter kept to go back to: {e}");
+    }
+}
+
 /// Rewrite `ipfilter.dat` with what a load made of the list it read at
 /// `generation`, unless a newer list was installed since, whose own reload
-/// follows. `generation` moves on with the write. Blocks.
+/// follows. `generation` moves on with the write. `new_list` when it is not
+/// the installed one, which is then kept to go back to. Blocks.
 fn write_ipfilter_dat_if_current(
     path: &std::path::Path,
     bytes: &[u8],
     generation: &mut u64,
+    new_list: bool,
 ) -> std::io::Result<()> {
     let bytes = kad::ip_filter::fit_for_older_versions(bytes);
     check_ipfilter_size(&bytes)?;
@@ -492,7 +560,11 @@ fn write_ipfilter_dat_if_current(
         info!("Leaving ipfilter.dat alone: a newer list was installed while this one loaded");
         return Ok(());
     }
+    let kept = new_list && keep_previous_ipfilter(path, &bytes, std::time::Duration::ZERO);
     crate::security::atomic_write(path, &bytes, false)?;
+    if kept {
+        date_previous_ipfilter(path);
+    }
     // An edit save queued before the load would otherwise still count itself
     // the latest and put the old list back.
     let next = *generation + 1;
@@ -950,7 +1022,7 @@ fn read_replacement_list(
         } else {
             bytes
         };
-        write_ipfilter_dat_if_current(installed, &persisted, generation).map_err(|error| {
+        write_ipfilter_dat_if_current(installed, &persisted, generation, true).map_err(|error| {
             warn!("Failed to persist IP filter to {installed:?}: {error}");
             format!("Failed to persist imported IP filter: {error}")
         })?;
@@ -959,7 +1031,7 @@ fn read_replacement_list(
         // rewrite it with the edits in. If that fails the next load re-applies
         // them to the list as it came.
         if let Err(error) =
-            write_ipfilter_dat_if_current(installed, &fresh.canonical_dat_bytes(), generation)
+            write_ipfilter_dat_if_current(installed, &fresh.canonical_dat_bytes(), generation, false)
         {
             warn!("Could not save the IP filter with your edits re-applied: {error}");
         }
@@ -1203,6 +1275,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn the_list_an_install_replaces_is_kept_and_a_daily_update_leaves_it_be() {
+        let _serial = serial().await;
+        let dir = std::env::temp_dir().join(format!(
+            "ember-ipfilter-previous-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ipfilter.dat");
+        let previous = dir.join(PREVIOUS_IPFILTER_NAME);
+        write_ipfilter_dat_superseding(&path, b"first").unwrap();
+        assert!(!previous.exists());
+        let last_month = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(last_month).unwrap();
+
+        write_ipfilter_dat_updating(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"first");
+        write_ipfilter_dat_updating(&path, b"third").unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"first", "too young to go");
+
+        write_ipfilter_dat_superseding(&path, b"mine").unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"third");
+        write_ipfilter_dat_superseding(&path, b"mine").unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"third", "the same list again");
+        let mut generation = IPFILTER_SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        write_ipfilter_dat_if_current(&path, b"imported", &mut generation, true).unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"mine");
+        write_ipfilter_dat_if_current(&path, b"imported, with edits", &mut generation, false).unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing left lying about");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The list on disk may lack the user's edits; loading it puts them back,
     /// but not onto a file that holds no list.
     #[test]
@@ -1397,7 +1503,7 @@ mod tests {
         let mut read_at = current();
         let newer = b"2.0.0.0 - 2.0.0.255 , 000 , New\n";
         write_ipfilter_dat_superseding(&path, newer).unwrap();
-        write_ipfilter_dat_if_current(&path, b"older", &mut read_at).unwrap();
+        write_ipfilter_dat_if_current(&path, b"older", &mut read_at, false).unwrap();
         spawn_save_ipfilter_dat_if_current(&list(&[ONE]), path.clone(), read_at);
         assert_eq!(std::fs::read(&path).unwrap(), newer);
 

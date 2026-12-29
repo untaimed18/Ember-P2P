@@ -9,8 +9,8 @@ use zip::ZipArchive;
 use crate::app_state::AppState;
 use crate::commands::errors::{await_reply, bounded_send, coded, coded_ctx, CMD_REPLY_TIMEOUT};
 use crate::network::kad::ip_filter::{
-    canonicalize_p2b_to_dat, count_valid_entries, sniff_ipfilter_ext, IpFilter, IpFilterStats,
-    MAX_IPFILTER_FILE_BYTES, MAX_STATS_PAGE,
+    canonicalize_p2b_to_dat, count_valid_entries, implausible_list, list_shape, sniff_ipfilter_ext, IpFilter,
+    IpFilterStats, MAX_IPFILTER_FILE_BYTES, MAX_STATS_PAGE,
 };
 use crate::network::NetworkCommand;
 #[cfg(feature = "desktop")]
@@ -778,6 +778,7 @@ pub(crate) async fn install_default_ipfilter(
             e,
         )
     })?;
+    let extracted = check_default_list(extracted, data_dir.clone(), !enable).await?;
 
     let filter_path = data_dir.join("ipfilter.dat");
     // Atomic, so a crash mid-save can't leave a partial ipfilter.dat that
@@ -787,7 +788,11 @@ pub(crate) async fn install_default_ipfilter(
     {
         let path = filter_path.clone();
         tokio::task::spawn_blocking(move || {
-            crate::network::write_ipfilter_dat_superseding(&path, &extracted)
+            if enable {
+                crate::network::write_ipfilter_dat_superseding(&path, &extracted)
+            } else {
+                crate::network::write_ipfilter_dat_updating(&path, &extracted)
+            }
         })
             .await
             .map_err(|e| coded_ctx("security_save_task_failed", "Save task failed", e))?
@@ -810,6 +815,45 @@ pub(crate) async fn install_default_ipfilter(
         outcome,
         entry_count,
     })
+}
+
+/// Refuse a default list that cannot be right, `data` as downloaded, keeping
+/// the one installed (see [`implausible_list`]). `unattended` compares it with
+/// that one as well.
+pub(crate) async fn check_default_list(
+    data: Vec<u8>,
+    data_dir: PathBuf,
+    unattended: bool,
+) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || {
+        let installed = if unattended {
+            match std::fs::read(data_dir.join("ipfilter.dat")) {
+                Ok(bytes) => Some(list_shape(&bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                // There is one, and it cannot be compared with just now.
+                Err(e) => {
+                    return Err(coded_ctx(
+                        "security_failed_to_read_file",
+                        "Failed to read the installed IP filter",
+                        e,
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+        let new = list_shape(&data);
+        if implausible_list(new, installed) {
+            warn!("Refusing the downloaded IP filter: {new:?}, installed {installed:?}");
+            return Err(coded(
+                "security_ipfilter_implausible",
+                "The downloaded list looks wrong — keeping the existing filter",
+            ));
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|e| coded_ctx("security_validation_task_failed", "Validation task failed", e))?
 }
 
 /// Refuse a converted `.p2b` too large to load back, with an error that says
@@ -1033,6 +1077,12 @@ pub async fn update_ipfilter_from_url(
             e,
         )
     })?;
+    // The default list is held to the same whichever way it is asked for.
+    let filter_bytes = if url == DEFAULT_IPFILTER_ARCHIVE_URL {
+        check_default_list(filter_bytes, data_dir.clone(), false).await?
+    } else {
+        filter_bytes
+    };
 
     let filter_path = data_dir.join("ipfilter.dat");
     // Atomic and gated, as in `download_and_load_ipfilter`.

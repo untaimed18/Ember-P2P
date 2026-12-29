@@ -1211,7 +1211,7 @@ pub(super) fn is_eligible_udp_server(
     server: &ed2k::server_list::ServerEntry,
     connected_addr: Option<SocketAddr>,
 ) -> bool {
-    if server.fail_count >= MAX_FAIL_COUNT_FOR_UDP {
+    if server.filtered || server.fail_count >= MAX_FAIL_COUNT_FOR_UDP {
         return false;
     }
     if server.udp_consecutive_failures >= MAX_UDP_CONSECUTIVE_FAILURES {

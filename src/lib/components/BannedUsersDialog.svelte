@@ -1,11 +1,20 @@
 <script lang="ts">
-  // The peers the user banned from Transfers, each with an Unban button.
+  // The peers the user banned from Transfers and the addresses Ember blocked by
+  // itself, each with an Unban button.
   // Loads on mount so the page can show how many there are before it opens.
   import * as m from '$lib/paraglide/messages';
-  import { banPeer, getBannedPeers, unbanPeer, type BannedPeer } from '$lib/api/kad';
+  import {
+    banPeer,
+    getAutomaticBans,
+    getBannedPeers,
+    liftAutomaticBan,
+    unbanPeer,
+    type AutomaticBan,
+    type BannedPeer,
+  } from '$lib/api/kad';
   import { translateError } from '$lib/i18n';
   import { toastsFor } from '$lib/stores/toast';
-  import { formatNumber } from '$lib/utils';
+  import { formatDateTime, formatNumber } from '$lib/utils';
   import IconX from './IconX.svelte';
   import { onMount, tick } from 'svelte';
   import { fade, scale } from 'svelte/transition';
@@ -13,11 +22,13 @@
   import { prefersReducedMotion } from 'svelte/motion';
   import { inertBackground, trapTabKey } from '$lib/a11y';
 
-  const { addActionToast, toastError } = toastsFor('network');
+  const { addActionToast, toastError, toastSuccess, toastWarning } = toastsFor('network');
 
   let { open = $bindable(false), count = $bindable(0) }: { open?: boolean; count?: number } = $props();
 
   let peers = $state<BannedPeer[]>([]);
+  let automatic = $state<AutomaticBan[]>([]);
+  let total = $derived(peers.length + automatic.length);
   let loaded = $state(false);
   /** Why the last load failed, until one succeeds. */
   let loadError = $state<string | null>(null);
@@ -37,25 +48,34 @@
 
   async function load(opts?: { quiet?: boolean }) {
     const seq = ++loadSeq;
-    try {
-      const list = await getBannedPeers();
-      if (unmounted || seq !== loadSeq) return;
+    // Apart: the network task answering late takes only its own half away.
+    // It can take a while, so the user's own bans are shown before it does.
+    const own = getBannedPeers();
+    void own.then((list) => {
+      if (unmounted || seq !== loadSeq || list.length === 0) return;
       peers = list;
-      count = list.length;
+      count = total;
       loaded = true;
+    }, () => {});
+    const [mine, theirs] = await Promise.allSettled([own, getAutomaticBans()]);
+    if (unmounted || seq !== loadSeq) return;
+    if (mine.status === 'fulfilled') peers = mine.value;
+    if (theirs.status === 'fulfilled') automatic = theirs.value;
+    count = total;
+    loaded = true;
+    const failed = mine.status === 'rejected' ? mine : theirs.status === 'rejected' ? theirs : null;
+    if (!failed) {
       listKnown = true;
       loadError = null;
-    } catch (e: unknown) {
-      if (unmounted || seq !== loadSeq) return;
-      loaded = true;
-      // A background refresh failing says nothing new about a list already
-      // shown, such as the one an unban just emptied.
-      if (opts?.quiet && listKnown) return;
-      loadError = translateError(e, m.error_operation_failed());
-      // With no list to show, the body reports the failure in its place. With
-      // one, the failure only means it may be out of date.
-      if (peers.length > 0) error = loadError;
+      return;
     }
+    // A background refresh failing says nothing new about a list already
+    // shown, such as the one an unban just emptied.
+    if (opts?.quiet && listKnown) return;
+    loadError = translateError(failed.reason, m.error_operation_failed());
+    // With no list to show, the body reports the failure in its place. With
+    // one, the failure only means it may be out of date.
+    if (total > 0) error = loadError;
   }
 
   async function retryLoad() {
@@ -122,7 +142,7 @@
       if (unmounted) return;
       const index = peers.findIndex((p) => p.user_hash === peer.user_hash);
       peers = peers.filter((p) => p.user_hash !== peer.user_hash);
-      count = peers.length;
+      count = total;
       const next = index < 0 ? undefined : (peers[index] ?? peers[index - 1]);
       addActionToast(
         'success',
@@ -138,6 +158,53 @@
     } finally {
       if (!unmounted) {
         unbanning = unbanning.filter((h) => h !== peer.user_hash);
+        void load({ quiet: true });
+      }
+    }
+  }
+
+  const REASONS: Record<AutomaticBan['reason'], () => string> = {
+    corrupt: m.security_autoban_reason_corrupt,
+    flood: m.security_autoban_reason_flood,
+    protocol: m.security_autoban_reason_protocol,
+    behavior: m.security_autoban_reason_behavior,
+  };
+
+  function autoKey(ban: AutomaticBan): string {
+    return `auto-${ban.address}-${ban.user_hash}`;
+  }
+
+  function autoName(ban: AutomaticBan): string {
+    return ban.name || ban.address || ban.user_hash;
+  }
+
+  function untilText(ban: AutomaticBan): string {
+    const time = formatDateTime(ban.expires_at, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return m.security_autoban_until({ time });
+  }
+
+  async function lift(ban: AutomaticBan) {
+    const key = autoKey(ban);
+    if (unbanning.includes(key)) return;
+    unbanning = [...unbanning, key];
+    error = null;
+    try {
+      const free = await liftAutomaticBan(ban);
+      if (unmounted) return;
+      const index = automatic.findIndex((b) => autoKey(b) === key);
+      automatic = automatic.filter((b) => autoKey(b) !== key);
+      count = total;
+      const next = index < 0 ? undefined : (automatic[index] ?? automatic[index - 1]);
+      if (free) toastSuccess(m.security_autoban_lifted({ name: autoName(ban) }));
+      else toastWarning(m.security_autoban_still_banned({ name: autoName(ban) }));
+      await tick();
+      focusAfterUnban(key, next && autoKey(next));
+    } catch (e: unknown) {
+      if (unmounted) return;
+      error = translateError(e, m.error_operation_failed());
+    } finally {
+      if (!unmounted) {
+        unbanning = unbanning.filter((k) => k !== key);
         void load({ quiet: true });
       }
     }
@@ -195,7 +262,6 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="banned-users-title"
-      aria-describedby="banned-users-hint"
       tabindex="-1"
       bind:this={panelEl}
       onclick={(e) => e.stopPropagation()}
@@ -212,11 +278,10 @@
           <div>
             <h3 id="banned-users-title">
               {m.security_banned_users()}
-              {#if peers.length > 0}
-                <span class="banned-count">{formatNumber(peers.length)}</span>
+              {#if total > 0}
+                <span class="banned-count">{formatNumber(total)}</span>
               {/if}
             </h3>
-            <p id="banned-users-hint" class="banned-hint">{m.security_banned_users_hint()}</p>
           </div>
         </div>
         <button type="button" class="icon-close" title={m.common_close()} aria-label={m.common_close()} onclick={() => (open = false)}>
@@ -234,7 +299,7 @@
             <span class="spinner"></span>
             <span>{m.common_loading()}</span>
           </div>
-        {:else if loadError && peers.length === 0}
+        {:else if loadError && total === 0}
           <div class="banned-placeholder" role="alert">
             <p class="banned-load-error">{loadError}</p>
             <button type="button" class="secondary retry-btn" onclick={() => void retryLoad()} aria-busy={retrying}>
@@ -244,7 +309,7 @@
               {m.common_retry()}
             </button>
           </div>
-        {:else if peers.length === 0}
+        {:else if total === 0}
           <div class="banned-placeholder">
             <span class="banned-empty-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -255,13 +320,23 @@
             <p class="banned-empty-title">{m.security_banned_users_empty()}</p>
           </div>
         {:else}
+          {#if peers.length > 0}
+          <!-- Its own section, which the column headings stick within. -->
+          <section>
+          <div class="section-heading">
+            <h4 id="banned-manual-title">
+              {m.security_manual_bans_title()}
+              <span class="section-count">{formatNumber(peers.length)}</span>
+            </h4>
+            <p>{m.security_banned_users_hint()}</p>
+          </div>
           <div class="banned-cols" aria-hidden="true">
             <span class="col-user">{m.security_banned_col_user()}</span>
             <span>{m.security_banned_col_client()}</span>
             <span>{m.security_banned_col_address()}</span>
             <span></span>
           </div>
-          <ul class="banned-list">
+          <ul class="banned-list" aria-labelledby="banned-manual-title">
             {#each peers as peer (peer.user_hash)}
               <li
                 class="banned-row"
@@ -293,6 +368,54 @@
               </li>
             {/each}
           </ul>
+          </section>
+          {/if}
+          {#if automatic.length > 0}
+            <div class="section-heading">
+              <h4 id="banned-auto-title">
+                {m.security_autoban_title()}
+                <span class="section-count">{formatNumber(automatic.length)}</span>
+              </h4>
+              <p>{m.security_autoban_hint()}</p>
+            </div>
+            <ul class="banned-list" aria-labelledby="banned-auto-title">
+              {#each automatic as ban (autoKey(ban))}
+                <li
+                  class="banned-row auto-row"
+                  animate:flip={{ duration: 200 * motion }}
+                  out:fade={{ duration: 150 * motion }}
+                >
+                  <span class="avatar unknown" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                      <circle cx="12" cy="12" r="8.5" />
+                      <path d="M12 7.5V12l3 2" />
+                    </svg>
+                  </span>
+                  <div class="who">
+                    <bdi dir="auto" class="name">{autoName(ban)}</bdi>
+                    {#if ban.name && ban.address}
+                      <span class="hash">{ban.address}</span>
+                    {/if}
+                  </div>
+                  <span class="client" title={REASONS[ban.reason]()}>{REASONS[ban.reason]()}</span>
+                  <span class="until" title={untilText(ban)}>{untilText(ban)}</span>
+                  <button
+                    type="button"
+                    class="secondary unban-btn"
+                    data-hash={autoKey(ban)}
+                    onclick={() => void lift(ban)}
+                    disabled={unbanning.includes(autoKey(ban))}
+                    aria-label={m.security_unban_aria({ name: autoName(ban) })}
+                  >
+                    {#if unbanning.includes(autoKey(ban))}
+                      <span class="spinner xs current" aria-hidden="true"></span>
+                    {/if}
+                    {m.security_unban()}
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
         {/if}
       </div>
 
@@ -362,14 +485,6 @@
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
-  .banned-hint {
-    margin: 4px 0 0;
-    max-width: 56ch;
-    font-size: var(--font-size-sm);
-    line-height: 1.45;
-    color: var(--text-muted);
-  }
-
   .banned-message {
     padding: 8px 20px;
     font-size: var(--font-size-sm);
@@ -463,6 +578,35 @@
     background: var(--bg-hover);
   }
 
+  .section-heading {
+    padding: 14px 10px 8px;
+  }
+  .section-heading:first-child {
+    padding-top: 6px;
+  }
+  .section-count {
+    margin-left: 4px;
+    color: var(--text-muted);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+  .section-heading h4 {
+    margin: 0;
+    font-size: var(--font-size-md);
+    font-weight: 600;
+  }
+  .section-heading p {
+    margin: 3px 0 0;
+    max-width: 72ch;
+    font-size: var(--font-size-sm);
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+  .until {
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+  }
+
   .avatar {
     display: inline-flex;
     align-items: center;
@@ -512,6 +656,10 @@
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
   }
+  /* The reason is a few words, and is what the row is there to say. */
+  .auto-row .client {
+    white-space: normal;
+  }
   .addr {
     font-family: var(--font-mono);
     font-size: var(--font-size-sm);
@@ -543,7 +691,8 @@
       row-gap: 4px;
     }
     .client,
-    .addr {
+    .addr,
+    .until {
       grid-column: 2;
     }
     .unban-btn {
