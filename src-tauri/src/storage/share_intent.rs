@@ -14,7 +14,7 @@ const MAX_INTENTS: usize = 1_000_000;
 /// the on-disk store could not be updated.
 static FORCE_UNSHARED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedShareIntent {
     version: u32,
     /// A known.met catalog existed on an earlier successful load. Its later
@@ -655,6 +655,18 @@ impl ShareIntentStore {
         self.state.read().fail_closed
     }
 
+    /// Share new files again as the settings say. What is unshared or restricted
+    /// stays so, and so does `unshared`: files nothing but this held back, which
+    /// known.met may still have as shared.
+    pub fn leave_fail_closed(&self, unshared: &[[u8; 16]]) -> io::Result<()> {
+        let denied: Vec<([u8; 16], bool)> = unshared.iter().map(|hash| (*hash, false)).collect();
+        self.set_explicit_batch_from(&denied, UnshareOrigin::Unknown)?;
+        self.mutate(|state| {
+            state.fail_closed = false;
+            Ok(())
+        })
+    }
+
     pub fn is_friends_only(&self, hash: &[u8; 16]) -> bool {
         self.state.read().friends_only.contains(&normalize_hash(hash))
     }
@@ -746,7 +758,7 @@ impl ShareIntentStore {
 #[cfg(test)]
 pub fn initialize(data_dir: &Path) -> io::Result<Arc<ShareIntentStore>> {
     let path = data_dir.join(STATE_FILE);
-    let mut state = read_persisted(&path)?;
+    let (mut state, _) = read_persisted(&path)?;
     absorb_known_catalog(data_dir, &mut state);
     install(path, state)
 }
@@ -755,8 +767,9 @@ pub fn initialize(data_dir: &Path) -> io::Result<Arc<ShareIntentStore>> {
 /// known.met `is_shared=false` record. If known.met existed previously but is
 /// now absent or corrupt, the durable store enters fail-closed mode.
 ///
-/// share_intent.json is read and rewritten on the calling thread, so an
-/// unreadable or unwritable store stays fatal to startup. The known.met
+/// share_intent.json is read on the calling thread, and rewritten there when it
+/// changed, so an unreadable store, or one that has to change and cannot, stays
+/// fatal to startup. A damaged one is set aside instead. The known.met
 /// migration (a parse of up to 256 MiB) runs on its own thread; until it lands,
 /// [`global`] — and with it every share-state read and write — blocks rather
 /// than answer from a state missing the catalog's unshared records. If the
@@ -764,15 +777,20 @@ pub fn initialize(data_dir: &Path) -> io::Result<Arc<ShareIntentStore>> {
 /// stays fail-closed for the session.
 pub fn initialize_in_background(data_dir: &Path) -> io::Result<()> {
     let path = data_dir.join(STATE_FILE);
-    let mut state = read_persisted(&path)?;
-    write_state(&path, &state)?;
+    let (mut state, mut on_disk) = read_persisted(&path)?;
+    // Only what is not there yet: with the disk full, writing the same again
+    // kept Ember from starting.
+    if on_disk.as_ref() != Some(&state) {
+        write_state(&path, &state)?;
+        on_disk = Some(state.clone());
+    }
     let pending = PendingInit::begin();
     let data_dir = data_dir.to_path_buf();
     std::thread::Builder::new()
         .name("share-intent-init".into())
         .spawn(move || {
             absorb_known_catalog(&data_dir, &mut state);
-            match install_pending(pending.generation, path, state) {
+            match install_pending(pending.generation, path, state, on_disk.as_ref()) {
                 Ok(()) => pending.disarm(),
                 Err(error) => {
                     tracing::error!("Failed to persist migrated share intent: {error}")
@@ -821,16 +839,47 @@ impl Drop for PendingInit {
     }
 }
 
-fn read_persisted(path: &Path) -> io::Result<PersistedShareIntent> {
+/// Read a file another program may hold for a moment, as an antivirus or a
+/// backup does just after a start.
+fn read_patiently(path: &Path) -> io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Set a damaged store aside and go on without it. known.met has the unshares
+/// and restrictions as well, and is absorbed next. For what only this file held,
+/// sharing is held back as after a lost known.met, until the user lifts that.
+fn replace_damaged(path: &Path, error: &serde_json::Error) -> io::Result<PersistedShareIntent> {
+    let aside = path.with_extension(format!("damaged-{}", chrono::Utc::now().timestamp()));
+    tracing::error!("Damaged {} ({error}); set aside as {}", path.display(), aside.display());
+    std::fs::rename(path, &aside)?;
+    let mut state = PersistedShareIntent { catalog_seen: true, ..Default::default() };
+    note_fail_closed_entered(&mut state);
+    Ok(state)
+}
+
+/// The store, and what is on disk of it: `None` for one that is not there, or
+/// that says something else.
+fn read_persisted(path: &Path) -> io::Result<(PersistedShareIntent, Option<PersistedShareIntent>)> {
     // Same interrupt window as identity/cryptkey: a parked backup with nothing
     // at `path` looks like a first run, and the persist that follows would then
     // restore the bak only to overwrite it with empty denied/allow sets.
     crate::security::recover_interrupted_replace(path);
     let state_existed = path.exists();
     let state = if state_existed {
-        let data = std::fs::read(path)?;
-        let parsed: PersistedShareIntent = serde_json::from_slice(&data)
-            .map_err(|error| io_other(format!("parse share intent: {error}")))?;
+        let data = read_patiently(path)?;
+        let parsed: PersistedShareIntent = match serde_json::from_slice(&data) {
+            Ok(parsed) => parsed,
+            Err(error) => return replace_damaged(path, &error).map(|state| (state, None)),
+        };
         if parsed.version != STATE_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -849,11 +898,12 @@ fn read_persisted(path: &Path) -> io::Result<PersistedShareIntent> {
                 "share-intent store exceeds its safety limit",
             ));
         }
+        let on_disk = parsed.clone();
         let mut parsed = parsed;
         parsed.settle_origins();
-        parsed
+        (parsed, Some(on_disk))
     } else {
-        PersistedShareIntent::default()
+        (PersistedShareIntent::default(), None)
     };
     Ok(state)
 }
@@ -941,6 +991,7 @@ pub fn fail_closed_this_session() -> bool {
 fn persisted_store(
     path: std::path::PathBuf,
     state: PersistedShareIntent,
+    on_disk: Option<&PersistedShareIntent>,
 ) -> io::Result<Arc<ShareIntentStore>> {
     let store = Arc::new(ShareIntentStore {
         view: parking_lot::RwLock::new(Arc::new(IntentView::of(&state))),
@@ -949,8 +1000,20 @@ fn persisted_store(
         write_seq: parking_lot::Mutex::new(HashMap::new()),
         scope_seq: parking_lot::Mutex::new(HashMap::new()),
     });
-    store.persist_state(&store.state.read())?;
+    if on_disk != Some(&*store.state.read()) {
+        store.persist_state(&store.state.read())?;
+    }
     Ok(store)
+}
+
+/// Whether files nobody shared by name are held back, since a catalog was lost
+/// in this session or an earlier one.
+pub fn holds_back_new_files() -> bool {
+    global().is_ok_and(|store| store.is_fail_closed())
+}
+
+pub fn leave_fail_closed(unshared: &[[u8; 16]]) -> io::Result<()> {
+    global()?.leave_fail_closed(unshared)
 }
 
 #[cfg(test)]
@@ -958,7 +1021,7 @@ fn install(
     path: std::path::PathBuf,
     state: PersistedShareIntent,
 ) -> io::Result<Arc<ShareIntentStore>> {
-    let store = persisted_store(path, state)?;
+    let store = persisted_store(path, state, None)?;
     global_slot().set(Slot::Ready(store.clone()));
     Ok(store)
 }
@@ -969,11 +1032,12 @@ fn install_pending(
     generation: u64,
     path: std::path::PathBuf,
     state: PersistedShareIntent,
+    on_disk: Option<&PersistedShareIntent>,
 ) -> io::Result<()> {
     if !matches!(*global_slot().slot.read(), Slot::Pending(current) if current == generation) {
         return Ok(());
     }
-    let store = persisted_store(path, state)?;
+    let store = persisted_store(path, state, on_disk)?;
     global_slot().settle_pending(generation, Slot::Ready(store));
     Ok(())
 }
@@ -1294,6 +1358,49 @@ mod tests {
         let _ = std::fs::remove_file(&store.path);
     }
 
+    /// A damaged store once kept Ember from starting at all, every time.
+    #[test]
+    fn a_damaged_store_is_set_aside_and_new_files_are_held_back() {
+        let base = temp_base("damaged");
+        let path = base.join(STATE_FILE);
+        std::fs::write(&path, b"{ not json").unwrap();
+        let (state, on_disk) = read_persisted(&path).unwrap();
+        assert!(state.fail_closed && state.catalog_seen);
+        assert_eq!(on_disk, None);
+        assert!(!path.exists());
+        let kept = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains("damaged-"));
+        assert!(kept, "the damaged file is kept");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// With the disk full, writing again what was there already kept Ember from
+    /// starting.
+    #[test]
+    fn a_store_that_did_not_change_is_not_written_again() {
+        let base = temp_base("unchanged");
+        let path = base.join(STATE_FILE);
+        write_state(&path, &PersistedShareIntent { catalog_seen: true, origins_recorded: true, ..Default::default() })
+            .unwrap();
+        let (state, on_disk) = read_persisted(&path).unwrap();
+        assert_eq!(on_disk.as_ref(), Some(&state));
+        std::fs::remove_file(&path).unwrap();
+        persisted_store(path.clone(), state.clone(), on_disk.as_ref()).unwrap();
+        assert!(!path.exists());
+        let store = persisted_store(path.clone(), PersistedShareIntent { fail_closed: true, ..state }, on_disk.as_ref())
+            .unwrap();
+        assert!(path.exists() && store.is_fail_closed());
+        let listed = [0x5A; 16];
+        assert!(!store.effective_shared(&listed, true));
+        store.leave_fail_closed(&[listed]).unwrap();
+        assert!(!read_persisted(&path).unwrap().0.fail_closed);
+        assert!(!store.effective_shared(&listed, true), "one listed as not shared stays so");
+        assert!(store.effective_shared(&[0x5B; 16], true), "a new one is shared");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A store from before origins were recorded, or rewritten by such a
     /// build after a downgrade, cannot say who unshared anything.
     #[test]
@@ -1308,7 +1415,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let state = read_persisted(&path).unwrap();
+        let (state, on_disk) = read_persisted(&path).unwrap();
+        assert_ne!(on_disk.as_ref(), Some(&state), "to be written with the origins");
         assert!(state.origins_recorded);
         assert_eq!(state.origin_of(&hash), Some(UnshareOrigin::Unknown));
 
@@ -1522,6 +1630,7 @@ mod tests {
             pending.generation,
             base.join(STATE_FILE),
             PersistedShareIntent::default(),
+            None,
         )
         .unwrap();
         pending.disarm();
@@ -1554,6 +1663,7 @@ mod tests {
             current.generation,
             base.join(STATE_FILE),
             PersistedShareIntent::default(),
+            None,
         )
         .unwrap();
         current.disarm();
@@ -1582,6 +1692,7 @@ mod tests {
             pending.generation,
             base.join(STATE_FILE),
             PersistedShareIntent::default(),
+            None,
         )
         .unwrap();
         pending.disarm();

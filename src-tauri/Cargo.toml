@@ -14,6 +14,12 @@ rust-version = "1.94"
 
 [workspace]
 members = ["macros"]
+exclude = ["vendor"]
+
+# The published one says nothing when Windows drops a burst of changes or ends a
+# watch; see the head of the vendored Cargo.toml.
+[patch.crates-io]
+notify = { path = "vendor/notify" }
 
 [lib]
 name = "ember_lib"

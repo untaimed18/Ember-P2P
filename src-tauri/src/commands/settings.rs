@@ -673,8 +673,8 @@ struct DownloadsShare {
     /// It was there already, so what is in it, or saved there by something
     /// else, may be the user's own.
     existed: bool,
-    /// It lies in a shared folder already, or around one, and is not listed
-    /// again. Only what is not offered has to come along.
+    /// It lies in a shared folder already, or around one, or cannot be shared,
+    /// and is not listed. Only what is not offered has to come along.
     covered: bool,
     /// The folders that would stop being shared, files there already included:
     /// `covered`, and there on disk.
@@ -747,25 +747,35 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
         .shared_folders
         .iter()
         .any(|shared| shared_folder_overlaps(shared, &completed) || shared_folder_overlaps(shared, &folder));
-    if !covered
+    // In no shared folder and not to be one. A download that lands there is
+    // offered all the same until the next start, so what was unshared still has
+    // to come along.
+    let refused = !covered
         && (settings.shared_folders.len() >= MAX_SHARED_FOLDERS
             || shared_paths_overlap(&folder, &data_dir)
             || crate::sharing::path_has_sensitive_component(&folder)
-            || crate::sharing::room_library::overlaps_download_folder(&folder))
-    {
+            || crate::sharing::room_library::overlaps_download_folder(&folder));
+    if refused {
         warn!("Finished downloads in {} are not shared: that folder cannot be", folder.display());
-        return None;
     }
     use crate::search::index::normalize_path_key;
     let lists = &settings.pending_folder_allowlists;
-    let mut offered = settings.share_completed_downloads
-        && crate::sharing::indexer::AllowlistOffers::new(lists).offers_folder(&before.to_string_lossy());
-    let new_key = normalize_path_key(&folder.to_string_lossy());
-    let old_keys: Vec<String> = [Some(before.clone()), before.canonicalize().ok()]
-        .into_iter()
-        .flatten()
-        .map(|path| normalize_path_key(&path.to_string_lossy()))
+    // The old folder in every spelling a list can have it in: its own, and that
+    // of a share listed through a link or a mapped drive.
+    let old_spellings: Vec<PathBuf> = std::iter::once(before.clone())
+        .chain(before.canonicalize().ok())
+        .chain(settings.shared_folders.iter().filter_map(|shared| {
+            let real = normalized_path_components(&approved_form(shared));
+            let below = before_parts.strip_prefix(real.as_slice())?;
+            Some(below.iter().fold(PathBuf::from(shared), |path, part| path.join(part)))
+        }))
         .collect();
+    let offers = crate::sharing::indexer::AllowlistOffers::new(lists);
+    let mut offered = settings.share_completed_downloads
+        && old_spellings.iter().all(|path| offers.offers_folder(&path.to_string_lossy()));
+    let new_key = normalize_path_key(&folder.to_string_lossy());
+    let old_keys: Vec<String> =
+        old_spellings.iter().map(|path| normalize_path_key(&path.to_string_lossy())).collect();
     let mut unshared: Vec<String> = lists
         .keys()
         .filter_map(|listed| old_keys.iter().find_map(|old| listed.strip_prefix(old.as_str())))
@@ -775,7 +785,7 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
     unshared.sort();
     unshared.dedup();
     let mut takes_off = Vec::new();
-    if covered {
+    if covered || refused {
         // Only what is offered at the new place now has to be restricted. A
         // list of its own where the one around it already withholds would hide
         // finished downloads from the scan, which reads the shared folder's.
@@ -786,7 +796,9 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
         if offered && unshared.is_empty() {
             return None;
         }
-        takes_off = if !offered {
+        takes_off = if refused {
+            Vec::new()
+        } else if !offered {
             existed.then(|| folder.to_string_lossy().into_owned()).into_iter().collect()
         } else {
             unshared.iter().filter(|key| Path::new(key).is_dir()).cloned().collect()
@@ -818,6 +830,7 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
         .find(|shared| before_is_empty && normalized_path_components(Path::new(shared)) == before_parts)
         .cloned();
     let folder = folder.to_string_lossy().into_owned();
+    let covered = covered || refused;
     Some(DownloadsShare { folder, offered, existed, covered, takes_off, shares_inside, unshared, replaces })
 }
 
@@ -4943,6 +4956,16 @@ mod tests {
         let share = downloads_share_to_follow(&itself, &old).expect("restricted");
         share.answered(false).expect("stops").apply(&mut itself);
         assert!(!offers(&itself, &second.join("Downloads").join("new.bin")));
+        // Not to be listed, with as many shared folders as there can be.
+        let mut full = new.clone();
+        full.shared_folders.extend((1..MAX_SHARED_FOLDERS).map(|n| text(&base.join(format!("many-{n}")))));
+        assert_eq!(downloads_share_to_follow(&full, &old), None, "nothing unshared to keep");
+        full.pending_folder_allowlists.insert(key(&first.join("Downloads")), Vec::new());
+        let share = downloads_share_to_follow(&full, &old).expect("restricted");
+        assert_eq!(share.question(), None);
+        share.apply(&mut full);
+        assert_eq!(full.shared_folders.len(), MAX_SHARED_FOLDERS);
+        assert!(!offers(&full, &second.join("Downloads").join("new.bin")));
         // Around a shared folder, that one goes on being offered.
         let mut around = new.clone();
         around.shared_folders.push(text(&second.join("Downloads").join("Music")));

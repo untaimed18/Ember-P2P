@@ -1732,7 +1732,8 @@ impl KnownFileList {
             all_time_transferred: 0,
             all_time_requested: 0,
             all_time_accepted: 0,
-            upload_priority: 0,
+            // Not known; 0 would say "very low".
+            upload_priority: priority_str_to_u8("normal"),
             last_publish_src: 0,
             last_shared: 0,
             is_shared: crate::storage::share_intent::effective_shared(&entry.hash, true),

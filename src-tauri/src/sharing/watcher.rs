@@ -45,6 +45,10 @@ pub struct SharedFoldersWatcher {
     /// directory. Adding or removing a shared folder tries them again, since
     /// that is when watches may have been freed.
     over_limit: Mutex<HashSet<PathBuf>>,
+    /// Folders whose OS watch ended by itself since the last retry.
+    lost: Arc<Mutex<Vec<PathBuf>>>,
+    /// How many times running each of them ended before the next retry.
+    lost_in_a_row: Mutex<HashMap<PathBuf, u32>>,
     pending: Arc<Mutex<PendingRescan>>,
     reload_tx: mpsc::Sender<()>,
     /// Settings > Library, "Watch shared folders for changes". Off, no folder
@@ -406,15 +410,22 @@ impl SharedFoldersWatcher {
 
         let tx_for_watcher = reload_tx.clone();
         let pending_for_watcher = pending.clone();
+        let lost: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let lost_for_watcher = lost.clone();
         let watcher = match recommended_watcher(move |res: notify::Result<Event>| match res {
             Ok(event) => {
                 if !enabled_for_watcher.load(std::sync::atomic::Ordering::Relaxed)
-                    || !event_should_rescan(event.kind)
+                    || !(event.need_rescan() || event_should_rescan(event.kind))
                 {
                     return;
                 }
-                if event.paths.is_empty() || event.need_rescan() {
+                if event.paths.is_empty() {
                     pending_for_watcher.lock().note_full();
+                } else if event.need_rescan() {
+                    // Changes under these were let go: more than the system's
+                    // buffer held at once.
+                    info!("FS watcher: changes were dropped; rescanning {} folder(s)", event.paths.len());
+                    pending_for_watcher.lock().note_paths(event.paths);
                 } else {
                     // Kind alone is not enough: a download writing its `.part`
                     // file produces a genuine `Modify(Data)` on a path the scan
@@ -442,7 +453,14 @@ impl SharedFoldersWatcher {
             Err(e) if is_watch_limit(&e) => {
                 warn!("FS watcher: a new folder is not watched: {WATCH_LIMIT_HINT}")
             }
-            Err(e) => warn!("FS watcher error: {e:?}"),
+            Err(e) => {
+                warn!("FS watcher error: {e:?}");
+                // On Windows an error with a path ends that folder's watch: its
+                // drive went away, however briefly.
+                if cfg!(windows) {
+                    lost_for_watcher.lock().extend(e.paths);
+                }
+            }
         }) {
             Ok(watcher) => watcher,
             Err(e) => {
@@ -456,6 +474,8 @@ impl SharedFoldersWatcher {
             watcher: Mutex::new(Some(watcher)),
             desired: Mutex::new(initial_paths),
             over_limit: Mutex::new(HashSet::new()),
+            lost,
+            lost_in_a_row: Mutex::new(HashMap::new()),
             pending,
             reload_tx,
             enabled,
@@ -526,12 +546,35 @@ impl SharedFoldersWatcher {
         // an unreachable share, and holding `watched` across that blocks
         // `sync_paths` — which the add/remove folder commands call — for the
         // same stretch.
-        let watched_now: HashSet<PathBuf> = self.watched.lock().iter().cloned().collect();
+        let lost = std::mem::take(&mut *self.lost.lock());
+        let watched_now: HashSet<PathBuf> =
+            self.watched.lock().iter().filter(|path| !lost.contains(path)).cloned().collect();
+        {
+            // Its drive does not report changes at all, then. Set up again each
+            // minute, the folder was also scanned in full each minute.
+            const GIVE_UP_AFTER: u32 = 3;
+            let mut in_a_row = self.lost_in_a_row.lock();
+            in_a_row.retain(|path, _| lost.contains(path));
+            for path in &lost {
+                let times = in_a_row.entry(path.clone()).or_insert(0);
+                *times += 1;
+                if *times >= GIVE_UP_AFTER {
+                    warn!(
+                        "FS watcher: {} keeps ending its watch; changes there are picked up on reload",
+                        path.display()
+                    );
+                    self.over_limit.lock().insert(path.clone());
+                }
+            }
+        }
         let over_limit: HashSet<PathBuf> = self.over_limit.lock().clone();
+        // A lost one is forgotten even where the folder is back by now, and so
+        // watched again below.
         let vanished: Vec<PathBuf> = watched_now
             .iter()
             .filter(|path| !path.exists())
             .cloned()
+            .chain(lost)
             .collect();
         // Test membership against the snapshot, not a fresh `lock()`: the guard
         // temporary lived until the end of the closure body, so the lock was
@@ -724,6 +767,8 @@ impl SharedFoldersWatcher {
             if over_limit.contains(path) {
                 continue;
             }
+            // Of a watch before this one.
+            self.lost.lock().retain(|lost| lost != path);
             match watcher.watch(path, RecursiveMode::Recursive) {
                 Ok(()) => {
                     current.insert(path.clone());
@@ -774,6 +819,40 @@ fn watch_targets(
 
 #[cfg(test)]
 mod tests {
+    /// Windows drops a burst larger than its buffer whole, and ends a watch
+    /// whose folder goes away. Both were reported to nobody.
+    #[cfg(windows)]
+    #[test]
+    fn dropped_changes_and_ended_watches_are_reported() {
+        use notify::Watcher;
+        let dir = std::env::temp_dir().join(format!("ember-watch-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut held = false;
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // Not reading meanwhile is what fills the buffer.
+            if !std::mem::replace(&mut held, true) {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        watcher.watch(&dir, notify::RecursiveMode::Recursive).unwrap();
+        let name = "x".repeat(120);
+        for n in 0..1500 {
+            std::fs::write(dir.join(format!("{name}-{n}")), b"x").unwrap();
+        }
+        let wait = std::time::Duration::from_secs(20);
+        let dropped = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+            .find_map(|event| event.ok().filter(notify::Event::need_rescan))
+            .expect("the drop is reported");
+        assert_eq!(dropped.paths, std::slice::from_ref(&dir));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok()).find_map(Result::err).expect("the end is");
+        assert_eq!(ended.paths, [dir]);
+    }
+
     use super::{
         event_should_rescan, index_has_rows_at_or_under, rescan_paths_for_event, watch_targets,
         PendingRescan, RescanScope, MAX_SCOPED_RESCAN_PATHS,

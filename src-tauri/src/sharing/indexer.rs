@@ -887,6 +887,15 @@ impl FileIndexer {
             return ScopedDiscovery::Removed;
         }
         let key = normalize_path_key(&path.to_string_lossy());
+        // Gone from a folder that is there. With the folder itself gone its
+        // drive is, and its files are offline rather than deleted.
+        let gone = || {
+            if std::fs::metadata(root).is_ok() {
+                ScopedDiscovery::Removed
+            } else {
+                ScopedDiscovery::Skip
+            }
+        };
         let skips = |at: &Path, metadata: &std::fs::Metadata| {
             metadata.is_symlink()
                 || walk_skips_metadata(metadata)
@@ -902,17 +911,13 @@ impl FileIndexer {
                     return ScopedDiscovery::Removed;
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return ScopedDiscovery::Removed;
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return gone(),
                 Err(_) => return ScopedDiscovery::Skip,
             }
         }
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return ScopedDiscovery::Removed;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return gone(),
             Err(_) => return ScopedDiscovery::Skip,
         };
         if skips(path, &metadata) || is_online_only(&metadata) {
@@ -2476,6 +2481,21 @@ mod tests {
         assert!(!offers.offers(&root.join("sub").join("c.mp3").to_string_lossy()));
         assert!(!offers.offers_folder(&root.join("sub").to_string_lossy()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Files on a drive that is gone are offline, not deleted.
+    #[test]
+    fn a_path_is_removed_only_from_a_folder_that_is_there() {
+        let root = scratch_tree("gone");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let whole = DiscoveryScopes::new(&std::collections::HashMap::new());
+        for path in [root.join("a.mp3"), root.join("sub").join("a.mp3")] {
+            assert!(matches!(FileIndexer::discover_scoped_path(&roots, &whole, &path), ScopedDiscovery::Removed));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        for path in [root.join("a.mp3"), root.join("sub").join("a.mp3")] {
+            assert!(matches!(FileIndexer::discover_scoped_path(&roots, &whole, &path), ScopedDiscovery::Skip));
+        }
     }
 
     /// The share picker leaves hidden files and folders out, so sharing the

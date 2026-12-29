@@ -19,10 +19,12 @@ describe('downloadsSubdirOf', () => {
     expect(downloadsSubdirOf('c:/users/ME/ember/downloads/Video/v.mp4', root, true)).toEqual(['Video']);
   });
 
-  it('is null outside Downloads, deeper than a category folder, or case-different on Linux', () => {
+  it('is null outside Downloads, deeper than a download can be, or case-different on Linux', () => {
     expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Temp\\a.part', root, true)).toBeNull();
     expect(downloadsSubdirOf('D:\\Music\\a.mp3', root, true)).toBeNull();
-    expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Downloads\\a\\b\\c\\d\\x.bin', root, true)).toBeNull();
+    expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Downloads\\Video\\Films\\Album\\CD 1\\x.bin', root, true))
+      .toEqual(['Video', 'Films', 'Album', 'CD 1']);
+    expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Downloads\\a\\b\\c\\d\\e\\f\\g\\h\\i\\x.bin', root, true)).toBeNull();
     expect(downloadsSubdirOf('/home/me/Ember/Downloads/Video/v.mp4', '/home/me/Ember', false)).toEqual(['Video']);
     expect(downloadsSubdirOf('/home/me/ember/Downloads/v.mp4', '/home/me/Ember', false)).toBeNull();
     expect(downloadsSubdirOf('/x/Downloads/v.mp4', '', false)).toBeNull();

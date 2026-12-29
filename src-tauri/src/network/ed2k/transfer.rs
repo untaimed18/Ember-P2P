@@ -1298,12 +1298,27 @@ pub(crate) fn move_finished_download(
         match crate::security::filesystem::move_approved_no_replace(
             file, &candidate, &allowed, &identity,
         ) {
-            Ok(moved) => return Ok(Some(moved)),
+            Ok(moved) => {
+                crate::sharing::moved::note(file, &moved);
+                return Ok(Some(moved));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
     }
     anyhow::bail!("no free name for {}", target.display())
+}
+
+/// The folder names below the `Downloads` of one of `roots` that `file` is in,
+/// or `None` when it is in none. Blocking.
+pub(crate) fn folders_below_downloads(file: &std::path::Path, roots: &[String]) -> Option<Vec<String>> {
+    let canonical = std::fs::canonicalize(file).ok()?;
+    let parent = canonical.parent()?;
+    roots.iter().find_map(|root| {
+        let downloads = std::fs::canonicalize(std::path::Path::new(root).join("Downloads")).ok()?;
+        let below = parent.strip_prefix(&downloads).ok()?;
+        Some(below.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect())
+    })
 }
 
 /// Move a verified `.part` into `<download_root>/Downloads/<file_name>`.

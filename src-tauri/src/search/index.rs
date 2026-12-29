@@ -455,11 +455,31 @@ impl LocalIndex {
     ///
     /// Returns the completed row only when the pending row still exists. A
     /// folder removal or cancellation that removed it wins over hash completion.
-    pub fn finalize_pending_hash(
+    ///
+    /// `queued` is the priority the row had when it was queued: another one now
+    /// was set while it was hashing, and stands. Otherwise `completed` may bring
+    /// what its content already had under another name; "normal" says nothing.
+    pub fn finalize_pending_hash_queued_as(
         &mut self,
         pending_id: &str,
         mut completed: FileInfo,
+        queued: &str,
     ) -> Option<FileInfo> {
+        let pending = &self.files[self.position_by_id(pending_id)?].priority;
+        if pending != queued || completed.priority == "normal" {
+            completed.priority = pending.clone();
+        }
+        self.finalize(pending_id, completed)
+    }
+
+    /// [`Self::finalize_pending_hash_queued_as`], with the row's own priority.
+    #[cfg(test)]
+    pub fn finalize_pending_hash(&mut self, pending_id: &str, completed: FileInfo) -> Option<FileInfo> {
+        let priority = self.files[self.position_by_id(pending_id)?].priority.clone();
+        self.finalize(pending_id, FileInfo { priority, ..completed })
+    }
+
+    fn finalize(&mut self, pending_id: &str, mut completed: FileInfo) -> Option<FileInfo> {
         let pos = self.position_by_id(pending_id)?;
         let pending = self.swap_remove_indexed(pos)?;
         // Both sides can restrict, and the stricter wins. `completed` carries
@@ -469,7 +489,6 @@ impl LocalIndex {
         // so taking the pending row's flags alone re-published a file the
         // user had withheld the moment it was renamed, moved or copied.
         completed.shared = pending.shared && completed.shared;
-        completed.priority = pending.priority;
         completed.bytes_transferred = pending.bytes_transferred;
         completed.requests = pending.requests;
         completed.accepted = pending.accepted;
@@ -1966,6 +1985,24 @@ mod local_index_tests {
         for path in ["S/a.bin", "T/copy-of-a.bin", "S/pending.bin"] {
             assert_eq!(index.get_by_path(path).unwrap().priority, "normal", "{path}");
         }
+    }
+
+    /// Set to normal while it hashes, a file must not finish with its folder's
+    /// default; and content with a priority of its own keeps it under a new name.
+    #[test]
+    fn a_finished_hash_keeps_the_priority_that_was_chosen() {
+        let finish = |now: &str, queued: &str, known: &str| {
+            let mut index = LocalIndex::new();
+            let mut pending = file("A/new.bin", "", true, now);
+            pending.id = "pending:A/new.bin".to_string();
+            index.add_file(pending);
+            let done = file("A/new.bin", &format!("{:032x}", 7), true, known);
+            index.finalize_pending_hash_queued_as("pending:A/new.bin", done, queued).unwrap().priority
+        };
+        assert_eq!(finish("high", "high", "normal"), "high", "its folder's default");
+        assert_eq!(finish("normal", "high", "normal"), "normal", "set back meanwhile");
+        assert_eq!(finish("high", "high", "low"), "low", "the content's own");
+        assert_eq!(finish("release", "high", "low"), "release", "set meanwhile");
     }
 
     /// A priority change whose save fails is undone on the rows it changed,

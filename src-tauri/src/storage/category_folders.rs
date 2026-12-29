@@ -278,6 +278,25 @@ pub fn configured_subdirs() -> Vec<Vec<String>> {
     out
 }
 
+/// Where below `Downloads` a file in `below` goes when it is filed under the
+/// category with folder `target`: into it, with the folders it has below the
+/// category folder it is in now, one of `categories`. Those are a collection's
+/// or the user's own, and without them its albums ended up in one heap.
+pub fn moved_place(below: &[String], target: &[String], categories: &[Vec<String>]) -> Vec<String> {
+    let inside = |folder: &[String]| {
+        folder.len() <= below.len() && folder.iter().zip(below).all(|(a, b)| same_name(a, b))
+    };
+    let from = categories
+        .iter()
+        .map(Vec::as_slice)
+        .chain([target])
+        .filter(|folder| inside(folder))
+        .map(<[String]>::len)
+        .max()
+        .unwrap_or(0);
+    target.iter().chain(&below[from..]).take(MAX_DEPTH).cloned().collect()
+}
+
 /// `Downloads` in `root` and every category folder in it, `Downloads` first.
 pub fn finished_download_dirs(root: &Path) -> Vec<PathBuf> {
     let downloads = root.join("Downloads");
@@ -302,6 +321,27 @@ fn same_name(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_keeps_its_own_folders_when_its_category_changes() {
+        let path = |value: &str| -> Vec<String> {
+            value.split('/').filter(|part| !part.is_empty()).map(str::to_string).collect()
+        };
+        let categories = [path("Audio"), path("Audio/Live"), path("Video")];
+        for (below, target, place) in [
+            ("Audio/Album A", "Video", "Video/Album A"),
+            ("Audio/Live/Album A/CD 1", "Video", "Video/Album A/CD 1"),
+            ("Album A", "Audio", "Audio/Album A"),
+            ("Audio/Album A", "", "Album A"),
+            ("", "Audio", "Audio"),
+            // Already there: nothing moves.
+            ("Audio/Album A", "Audio", "Audio/Album A"),
+        ] {
+            assert_eq!(moved_place(&path(below), &path(target), &categories), path(place), "{below} to {target}");
+        }
+        let deep = moved_place(&path("a/b/c/d/e/f/g/h"), &path("Audio"), &categories);
+        assert_eq!(deep.len(), MAX_DEPTH);
+    }
 
     #[test]
     fn a_folder_is_cleaned_the_way_finished_file_names_are() {

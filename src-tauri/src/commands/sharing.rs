@@ -1416,15 +1416,18 @@ pub async fn move_files_to_category(
         ));
     }
     let category = if category == "None" { String::new() } else { category };
-    let (roots, subdir) = {
+    let (roots, subdir, category_folders) = {
         let config = state.config.read().await;
-        let subdir = config
-            .settings
-            .download_category_folders
+        let folders = &config.settings.download_category_folders;
+        let subdir = folders
             .get(&category)
             .map(|folder| crate::storage::category_folders::folder_segments(folder))
             .unwrap_or_default();
-        (config.settings.download_folders().roots(), subdir)
+        let all: Vec<Vec<String>> = folders
+            .values()
+            .map(|folder| crate::storage::category_folders::folder_segments(folder))
+            .collect();
+        (config.settings.download_folders().roots(), subdir, all)
     };
     let mut failed = Vec::new();
     let mut candidates = Vec::new();
@@ -1461,15 +1464,25 @@ pub async fn move_files_to_category(
     // In batches the Library follows one by one; see `RENAME_BATCH_TIME`.
     let mut waiting = std::collections::VecDeque::from(candidates);
     while !waiting.is_empty() {
-        let (roots, subdir) = (roots.clone(), subdir.clone());
+        let (roots, subdir, category_folders) = (roots.clone(), subdir.clone(), category_folders.clone());
         let (outcome, rest) = tokio::task::spawn_blocking(move || {
+            use crate::network::ed2k::transfer::{folders_below_downloads, move_finished_download};
             work_within(waiting, RENAME_BATCH_TIME, |(path, name, hash): (String, String, String)| {
-                let result = crate::network::ed2k::transfer::move_finished_download(
-                    std::path::Path::new(&path),
-                    &roots,
-                    &subdir,
-                    &name,
-                );
+                let file = std::path::Path::new(&path);
+                let canonical = file.canonicalize();
+                let below = folders_below_downloads(file, &roots).unwrap_or_default();
+                let place = crate::storage::category_folders::moved_place(&below, &subdir, &category_folders);
+                let result = move_finished_download(file, &roots, &place, &name).map(|moved| {
+                    moved.map(|to| {
+                        let spelled = canonical.as_ref().map(|canonical| respelled(file, canonical, to.clone()));
+                        // Only where it leads to the file: past a link named as
+                        // its target is, it would not.
+                        match spelled {
+                            Ok(spelled) if spelled.canonicalize().ok() == to.canonicalize().ok() => spelled,
+                            _ => to,
+                        }
+                    })
+                });
                 (path, name, hash, result)
             })
         })
@@ -1767,9 +1780,55 @@ impl From<RenameFailure> for String {
     }
 }
 
+/// `to`, a canonical path the file listed as `indexed` was moved to, spelled the
+/// way `indexed` is. `canonical` is what `indexed` resolved to before the move.
+///
+/// A share can be listed through a link or a mapped drive, and its rows by that
+/// spelling. Given the canonical path, the row no longer lay in the share, and
+/// the next scan listed the same file again beside it.
+fn respelled(
+    indexed: &std::path::Path,
+    canonical: &std::path::Path,
+    to: std::path::PathBuf,
+) -> std::path::PathBuf {
+    let mut spelled = indexed.parent();
+    let mut resolved = canonical.parent();
+    while let (Some(a), Some(b)) = (spelled, resolved) {
+        if let Ok(rest) = to.strip_prefix(b) {
+            return a.join(rest);
+        }
+        // Higher up only while both name the same folders: past the link they
+        // are different places.
+        let same = a.file_name().zip(b.file_name()).is_some_and(|(a, b)| {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        });
+        if !same {
+            break;
+        }
+        spelled = a.parent();
+        resolved = b.parent();
+    }
+    to
+}
+
 /// Rename the file at `indexed_path` to `new_name` inside its own folder, on
-/// the blocking pool. Never replaces another file. Returns the new path.
+/// the blocking pool. Never replaces another file. Returns the new path, in
+/// the spelling of the old one.
 fn rename_in_place(
+    indexed_path: &str,
+    new_name: &str,
+    allowed_dirs: &[String],
+) -> Result<std::path::PathBuf, RenameFailure> {
+    let to = rename_on_disk(indexed_path, new_name, allowed_dirs)?;
+    let to = match (std::path::Path::new(indexed_path).parent(), to.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name),
+        _ => to,
+    };
+    crate::sharing::moved::note(std::path::Path::new(indexed_path), &to);
+    Ok(to)
+}
+
+fn rename_on_disk(
     indexed_path: &str,
     new_name: &str,
     allowed_dirs: &[String],
@@ -3704,12 +3763,14 @@ async fn resolve_from_known_or_live(
 /// that has to be hashed again because it changed (edited while Ember was
 /// closed). Its old record no longer matches, so without this the new content
 /// came up public: unshared and friends-only were the user's choices about
-/// the file there, not about the old bytes. Only ever narrows.
+/// the file there, not about the old bytes. Only ever narrows. Its priority was
+/// a choice about the file too.
 pub(crate) fn carry_scope_at_path(file: &mut FileInfo, known: &KnownFileList) {
     if let Some(record) = known.record_at_path(&file.path) {
         file.shared &=
             crate::storage::share_intent::effective_shared(&record.file_hash, record.is_shared);
         file.friends_only |= record.friends_only;
+        file.priority = priority_u8_to_str(record.upload_priority).to_string();
     }
 }
 
@@ -4271,13 +4332,32 @@ pub(crate) fn restore_known_hash_flags(file: &mut FileInfo, known: &KnownFileLis
     let mut hash = [0u8; 16];
     hash.copy_from_slice(&bytes);
     file.shared = crate::storage::share_intent::effective_shared(&hash, true);
-    file.friends_only = known.find_by_hash(&hash).is_some_and(|record| record.friends_only)
+    let record = known.find_by_hash(&hash);
+    file.friends_only = record.is_some_and(|record| record.friends_only)
         || crate::storage::share_intent::is_friends_only(&hash);
+    // Known content under a new name: known.met goes on with its priority, and
+    // a row that said another one was put right only by the next restart. Not
+    // known, what `file` was queued with is left out, as for the flags above.
+    file.priority = record.map_or("normal", |record| priority_u8_to_str(record.upload_priority)).to_string();
+}
+
+/// The priority `file` was queued for hashing with, to tell one set since from
+/// it. Empty for one the user chose before that, which stands all the same.
+pub(crate) fn queued_priority<'a>(
+    file: &'a FileInfo,
+    chosen: &std::collections::HashMap<String, String>,
+) -> &'a str {
+    if chosen.contains_key(&crate::search::index::normalize_path_key(&file.path)) {
+        ""
+    } else {
+        &file.priority
+    }
 }
 
 /// Apply a folder's configured default priority only to paths that need a new
 /// hash. Known files keep their persisted per-file priority, while pending
-/// files and their later hash-completion replacements inherit this value.
+/// files and their later hash-completion replacements inherit this value. So
+/// does one that changed on disk and had a priority of its own.
 fn apply_folder_defaults_to_new_files(
     discovered: &mut [FileInfo],
     files_to_hash: &mut [FileInfo],
@@ -4300,13 +4380,14 @@ fn apply_folder_defaults_to_new_files(
             .map(|(_, priority)| priority.clone())
     };
     for file in discovered.iter_mut().filter(|file| {
-        pending_paths.contains(&crate::search::index::normalize_path_key(&file.path))
+        file.priority == "normal"
+            && pending_paths.contains(&crate::search::index::normalize_path_key(&file.path))
     }) {
         if let Some(priority) = priority_for_path(&file.path) {
             file.priority = priority;
         }
     }
-    for file in files_to_hash.iter_mut() {
+    for file in files_to_hash.iter_mut().filter(|file| file.priority == "normal") {
         if let Some(priority) = priority_for_path(&file.path) {
             file.priority = priority;
         }
@@ -5615,53 +5696,11 @@ pub(crate) async fn add_shared_folder_approved(
         sync_asset_protocol_scope(&app, &config);
     }
 
-    // FS changes deferred during pause must not be lost when add-folder
-    // clears the latch but only scans the new path. A full reload covers
-    // every share (including the folder just added) and clears the dirty bit.
-    if state.hashing_fs_dirty.load(Ordering::Relaxed) {
-        info!("FS changes deferred during pause; running full shared-folder reload");
-        // The reload resolves known.met the way it would for any established
-        // folder, so the files this add withholds have to be unshared there
-        // before it reads them.
-        if limited {
-            let allowlists = state
-                .config
-                .read()
-                .await
-                .settings
-                .pending_folder_allowlists
-                .clone();
-            let withheld = known_hashes_outside_allowlist(
-                &load_known_files().await?,
-                &canonical_str,
-                &allowlists,
-            );
-            let withheld = not_offered_by_the_library(&*state.local_index.read().await, withheld);
-            if let Err(error) =
-                persist_shared_states(&state.network_tx, &withheld, false, UnshareOrigin::Allowlist)
-                    .await
-            {
-                warn!(
-                    "Files outside the new allowlist on {canonical_str} were not unshared: {error}"
-                );
-            }
-        }
-        // Still an add from the caller's point of view: the folder went into the
-        // shared list above, and the reload is how it gets scanned. A reload
-        // already running was planned without it, so wait that one out with a
-        // scan of this folder rather than report a failed add that was saved.
-        match reload_shared_files(app.clone(), state).await {
-            Err(e) if e.contains("sharing_reload_in_flight") => {
-                tokio::spawn(settle_recheck_without_watcher(
-                    app,
-                    vec![std::path::PathBuf::from(&canonical_str)],
-                    std::time::Duration::ZERO,
-                ));
-            }
-            result => result?,
-        }
-        return Ok(added);
-    }
+    // FS changes deferred during pause, and what a Stop cancelled, must not be
+    // lost when add-folder clears the latch but only scans the new path. A full
+    // reload covers every share and clears the dirty bit. After this folder's own
+    // scan, which knows what its being added means for its files.
+    let reload_after = state.hashing_fs_dirty.load(Ordering::Relaxed);
 
     let local_index = state.local_index.clone();
     let file_cache = state.cached_shared_files.clone();
@@ -5684,7 +5723,20 @@ pub(crate) async fn add_shared_folder_approved(
         // Held for the whole scan and released when this task ends. Deliberately
         // not handed to the hash-timeout drain: that drain can block indefinitely
         // on a stuck read, which would wedge every later scan.
-        let _coordination_guard = scan_coordination.clone().lock_owned().await;
+        // However this ends: adding the folder has lifted the pause, so nothing
+        // else would find what the Stop left out.
+        let _reload_after = reload_after.then(|| ReloadAfter(app.clone()));
+        let mut listed_before = false;
+        let _coordination_guard = match scan_coordination.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            // Another scan can go on hashing for hours, and the folder stood
+            // empty until it was done.
+            Err(_) => {
+                list_before_its_turn(&app, &canonical_str, limited, &cancel_flag).await;
+                listed_before = true;
+                scan_coordination.clone().lock_owned().await
+            }
+        };
         scanning.fetch_add(1, Ordering::Relaxed);
         let scan_guard = ScanGuard(scanning.clone());
 
@@ -5707,6 +5759,7 @@ pub(crate) async fn add_shared_folder_approved(
             Ok(result) => result,
             Err(e) => {
                 tracing::error!("Discovery failed for {path}: {e}");
+                local_index.write().await.remove_pending_files_under(std::slice::from_ref(&canonical_str));
                 remove_cancel_flag_if_current(&cancel_flags, &cancel_key, &cancel_flag).await;
                 report_scan_failure(&app, Some(&path));
                 return;
@@ -5722,6 +5775,7 @@ pub(crate) async fn add_shared_folder_approved(
                 serde_json::json!({ "folder": path, "limit": 100_000 }),
             );
         }
+        let found_all = !discovery.partial && discovery.unreadable.is_empty();
         let discovery_next_cursor = discovery.next_cursor;
         let mut discovered = discovery.files;
 
@@ -5734,6 +5788,8 @@ pub(crate) async fn add_shared_folder_approved(
         };
         if cancel_flag.load(Ordering::Relaxed) || !still_shared {
             info!("Hashing cancelled during discovery for {path}");
+            // Any `list_before_its_turn` has added.
+            local_index.write().await.remove_pending_files_under(std::slice::from_ref(&canonical_str));
             remove_cancel_flag_if_current(&cancel_flags, &cancel_key, &cancel_flag).await;
             let _ = app.emit(
                 "file-hash-progress",
@@ -5746,6 +5802,7 @@ pub(crate) async fn add_shared_folder_approved(
         // What a partial share has to withhold of an earlier full share of
         // the folder is in known.met alone; without it those would be offered.
         if limited && !catalog_read {
+            local_index.write().await.remove_pending_files_under(std::slice::from_ref(&canonical_str));
             remove_cancel_flag_if_current(&cancel_flags, &cancel_key, &cancel_flag).await;
             report_scan_failure(&app, Some(&path));
             return;
@@ -5792,6 +5849,12 @@ pub(crate) async fn add_shared_folder_approved(
             &pending_folder_allowlists,
             &withheld_folder_files,
         );
+        let kept_unshared = if limited {
+            0
+        } else {
+            offer_list_withheld(&network_tx, &mut discovered, &pending_folder_allowlists, &withheld_folder_files)
+                .await
+        };
         withhold_unlisted_known_files(&mut discovered, &pending_folder_allowlists, &withheld_folder_files);
         let withheld = if limited {
             let mut withheld = withhold_known_files_outside_allowlist(
@@ -5839,6 +5902,17 @@ pub(crate) async fn add_shared_folder_approved(
                 );
                 return;
             }
+            if listed_before && found_all {
+                // Gone again since they were listed.
+                let there: HashSet<String> = discovered
+                    .iter()
+                    .map(|file| crate::search::index::normalize_path_key(&file.path))
+                    .collect();
+                index.remove_files_where(|file| {
+                    crate::security::path_within_dir(&file.path, &canonical_str)
+                        && !there.contains(&crate::search::index::normalize_path_key(&file.path))
+                });
+            }
             index.add_files(discovered);
             not_offered_by_the_library(&index, withheld)
         };
@@ -5847,6 +5921,13 @@ pub(crate) async fn add_shared_folder_approved(
             persist_shared_states(&network_tx, &withheld, false, UnshareOrigin::Allowlist).await
         {
             warn!("Files outside the allowlist on {path} were not unshared in known.met: {error}");
+        }
+        if kept_unshared > 0 {
+            info!("{kept_unshared} file(s) in {path} stay unshared, as the user had them");
+            let _ = app.emit(
+                "shared-folder-kept-unshared",
+                serde_json::json!({ "folder": path, "count": kept_unshared }),
+            );
         }
 
         let _ = app.emit(
@@ -5869,6 +5950,7 @@ pub(crate) async fn add_shared_folder_approved(
         // no seek penalty; see `sharing::disk`.
         let mut pipeline = HashLookahead::new(&files_to_hash, cancel_flag.clone());
         pipeline.log_plan("Hashing", total_to_hash);
+        let mut unread = UnreadFiles::default();
         loop {
             let started = match pipeline.next_started() {
                 NextHash::Ready(started) => started,
@@ -5955,7 +6037,11 @@ pub(crate) async fn add_shared_folder_approved(
                             // pending row was hashing. If it was removed by a
                             // concurrent unshare/cancel, do not resurrect it.
                             index
-                                .finalize_pending_hash(&file_temp_id, updated_file.clone())
+                                .finalize_pending_hash_queued_as(
+                                    &file_temp_id,
+                                    updated_file.clone(),
+                                    queued_priority(file, &pending_file_priorities),
+                                )
                                 .is_some()
                         } else if still_shared {
                             // Cancelled. A re-hash row is already servable and
@@ -5997,8 +6083,7 @@ pub(crate) async fn add_shared_folder_approved(
                         break;
                     }
                     warn!("Failed to hash {}: {e}", file.name);
-                    let mut index = local_index.write().await;
-                    index.abandon_hash_placeholder(&file_temp_id);
+                    unread.note(&local_index, file, &file_temp_id).await;
                     release_in_flight_hash(&file.path, hash_claim);
                 }
                 Ok(Err(e)) => {
@@ -6104,6 +6189,7 @@ pub(crate) async fn add_shared_folder_approved(
 
         reconcile_shared_files_best_effort(&network_tx).await;
         if !was_cancelled {
+            unread.report(&app);
             // known.met now owns the state of everything hashed this pass —
             // sweep any pending intents that were handed off (or left stale
             // by an earlier build/crash) so they can't re-apply on a rehash.
@@ -6149,6 +6235,152 @@ pub(crate) async fn add_shared_folder_approved(
     state.register_background_scan(scan_handle).await;
 
     Ok(added)
+}
+
+/// In a folder just shared whole, offer again what only a list ever held back:
+/// an earlier share of a part of it, or a folder in it that was unshared, both
+/// gone with the folder's removal. The denials are by content and outlived them,
+/// so the files stayed unshared for good. Returns how many stay unshared because
+/// the user, or something not recorded, unshared them one by one.
+async fn offer_list_withheld(
+    network_tx: &tokio::sync::mpsc::Sender<NetworkCommand>,
+    discovered: &mut [FileInfo],
+    allowlists: &std::collections::HashMap<String, Vec<String>>,
+    withheld: &std::collections::HashMap<String, Vec<String>>,
+) -> usize {
+    // Everything is held back then, and nobody unshared it.
+    if tokio::task::spawn_blocking(crate::storage::share_intent::holds_back_new_files).await.unwrap_or(true) {
+        return 0;
+    }
+    let offers = crate::sharing::indexer::AllowlistOffers::with_withheld(allowlists, withheld);
+    let is_held = |file: &FileInfo| !file.shared && !file.hash.is_empty() && offers.offers(&file.path);
+    let hashes: Vec<String> = discovered
+        .iter()
+        .filter(|file| is_held(file))
+        .map(|file| file.hash.to_ascii_lowercase())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if hashes.is_empty() {
+        return 0;
+    }
+    let by_list = tokio::task::spawn_blocking(move || {
+        split_by_unshare_origin(hashes, crate::storage::share_intent::unshare_origin).0
+    })
+    .await
+    .unwrap_or_default();
+    let lifted: HashSet<String> = match persist_shared_states(network_tx, &by_list, true, UnshareOrigin::User).await {
+        Ok(()) => by_list.into_iter().collect(),
+        Err(error) => {
+            warn!("Files an earlier list held back stay unshared: {error}");
+            HashSet::new()
+        }
+    };
+    let mut kept = 0;
+    for file in discovered.iter_mut().filter(|file| is_held(file)) {
+        if lifted.contains(&file.hash.to_ascii_lowercase()) {
+            file.shared = true;
+        } else {
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// List what is in a folder just shared while another scan still has the drives:
+/// what known.met knows is there and shared at once, the rest as waiting. The
+/// folder's own scan, once it is its turn, does all of it again and hashes.
+///
+/// Nothing is taken out of the index here, and a scan already running only
+/// settles the folders it set out with, so the two do not get in each other's
+/// way.
+async fn list_before_its_turn(
+    app: &crate::host::AppHandle,
+    folder: &str,
+    limited: bool,
+    cancel_flag: &AtomicBool,
+) {
+    // One at a time: each reads the whole catalog, and a drop can add hundreds
+    // of folders.
+    static LISTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _listing = LISTING.lock().await;
+    let cancelled = || cancel_flag.load(Ordering::Relaxed);
+    if cancelled() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let settings = state.config.read().await.settings.clone();
+    let scope = crate::sharing::indexer::DiscoveryScope::for_root(
+        folder,
+        &crate::sharing::indexer::discovery_lists(&settings.pending_folder_allowlists, &settings.withheld_folder_files),
+    );
+    let root = folder.to_string();
+    let Ok(discovery) =
+        tokio::task::spawn_blocking(move || FileIndexer::discover_root_page_in(&root, None, scope.as_ref())).await
+    else {
+        return;
+    };
+    let mut discovered = discovery.files;
+    if cancelled() {
+        return;
+    }
+    let (known_list, catalog_read) = load_known_files_for_scan().await;
+    // What a list or a restriction holds back is in there: its own scan decides,
+    // and it tells new files by their having no row yet.
+    if !catalog_read || unread_catalog_holds_back(catalog_read, &known_list) || discovered.is_empty() {
+        return;
+    }
+    let mut files_to_hash =
+        resolve_from_known_or_live(&mut discovered, &known_list, &state.local_index).await.needs_hashing;
+    apply_folder_defaults_to_new_files(&mut discovered, &mut files_to_hash, &settings.folder_priorities);
+    apply_folder_allowlists(
+        &mut discovered,
+        &mut files_to_hash,
+        &settings.pending_folder_allowlists,
+        &settings.withheld_folder_files,
+    );
+    if cancelled() {
+        return;
+    }
+    if !limited {
+        // Told of by its own scan, which finds the rest unshared still.
+        offer_list_withheld(
+            &state.network_tx,
+            &mut discovered,
+            &settings.pending_folder_allowlists,
+            &settings.withheld_folder_files,
+        )
+        .await;
+    }
+    withhold_unlisted_known_files(&mut discovered, &settings.pending_folder_allowlists, &settings.withheld_folder_files);
+    if limited {
+        withhold_known_files_outside_allowlist(&mut discovered, folder, &settings.pending_folder_allowlists);
+    }
+    apply_pending_intents(
+        &mut discovered,
+        &mut files_to_hash,
+        &settings.pending_share_states,
+        &settings.pending_file_priorities,
+        &settings.pending_friends_only,
+    );
+    let count = discovered.len();
+    {
+        // Under the config lock: a removal takes the folder off there before it
+        // clears the rows, so either it is seen here or it clears these too.
+        let config = state.config.read().await;
+        let mut index = state.local_index.write().await;
+        if cancelled() || !file_in_shared_folders(folder, &config.settings.shared_folders) {
+            return;
+        }
+        index.add_files(discovered);
+    }
+    info!("Listed {count} file(s) in {folder} while another scan is running");
+    refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
+    let _ = app.emit(
+        "shared-files-changed",
+        serde_json::json!({ "folder": folder, "count": count, "phase": "discovered" }),
+    );
+    reconcile_shared_files_best_effort(&state.network_tx).await;
 }
 
 /// Outcome of one trip through the folder picker.
@@ -7394,6 +7626,61 @@ pub async fn share_downloads_folder(
     }
     let approved = [folder.clone()];
     add_shared_folder_approved(app, state, folder, None, ShareApproval::Confirmed(&approved)).await?;
+    Ok(true)
+}
+
+/// Whether new files are held back because the list of known files was lost
+/// once. Said once when it happened, it otherwise went on for good unexplained.
+#[ember_macros::command]
+pub async fn get_sharing_held_back() -> Result<bool, String> {
+    tokio::task::spawn_blocking(crate::storage::share_intent::holds_back_new_files)
+        .await
+        .map_err(|error| coded_ctx("sharing_task_failed", "Task failed", error))
+}
+
+/// Share new files normally again, once the user has confirmed it in a native
+/// dialog. Returns whether they are.
+#[ember_macros::command]
+pub async fn resume_normal_sharing(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+) -> Result<bool, String> {
+    let prompt = "Ember once lost its list of known files, and with it which ones you had unshared. Since then it shares no new file by itself.\n\nIf you go on as normal, new files in your shared folders and finished downloads are shared again. Files listed as not shared stay that way until you share them.";
+    if !crate::host::confirm(
+        &app,
+        crate::host::Confirm::new("Share new files normally again?", prompt, "Share new files", "Not now"),
+    )
+    .await
+    {
+        return Ok(false);
+    }
+    // Until the first scan has listed them, the files shown as not shared are
+    // not here to be kept so.
+    while startup_library_loading() {
+        if state.bw_shutdown.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let unshared: Vec<[u8; 16]> = {
+        let index = state.local_index.read().await;
+        let hash_of = |file: &FileInfo| hex::decode(&file.hash).ok().and_then(|hash| <[u8; 16]>::try_from(hash).ok());
+        let shared: HashSet<[u8; 16]> =
+            index.all_files().iter().filter(|file| file.shared).filter_map(hash_of).collect();
+        let unshared: HashSet<[u8; 16]> = index
+            .all_files()
+            .iter()
+            .filter(|file| !file.shared)
+            .filter_map(hash_of)
+            .filter(|hash| !shared.contains(hash))
+            .collect();
+        unshared.into_iter().collect()
+    };
+    tokio::task::spawn_blocking(move || crate::storage::share_intent::leave_fail_closed(&unshared))
+        .await
+        .map_err(|error| coded_ctx("sharing_task_failed", "Task failed", error))?
+        .map_err(|error| coded_ctx("sharing_config_save_error", "Config save error", error))?;
+    info!("New files are shared normally again, on the user's confirmation");
     Ok(true)
 }
 
@@ -9004,6 +9291,120 @@ fn settle_recheck_without_watcher(
     })
 }
 
+/// Runs [`reload_when_free`] when it is dropped.
+struct ReloadAfter(crate::host::AppHandle);
+
+impl Drop for ReloadAfter {
+    fn drop(&mut self) {
+        // None while the runtime is being taken down.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            info!("Changes deferred while hashing was stopped; a full shared-folder reload follows");
+            runtime.spawn(reload_when_free(self.0.clone()));
+        }
+    }
+}
+
+/// Reload everything once the reload in the way, if any, is through: it was
+/// planned before what this one is for. Not once hashing is stopped again, which
+/// leaves the changes to the resume, nor when another reload took them along.
+async fn reload_when_free(app: crate::host::AppHandle) {
+    let mut backoff = RELOAD_BUSY_RETRY;
+    loop {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        if state.bw_shutdown.load(Ordering::Acquire)
+            || state.hashing_paused.load(Ordering::Relaxed)
+            || !state.hashing_fs_dirty.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        match reload_shared_files(app.clone(), state).await {
+            Err(error) if error.contains("sharing_reload_in_flight") => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(RELOAD_BUSY_RETRY_MAX);
+            }
+            Err(error) => {
+                warn!("Could not scan for the changes deferred while hashing was stopped: {error}");
+                return;
+            }
+            Ok(()) => return,
+        }
+    }
+}
+
+/// Files a pass could not read, tried once more some time later.
+#[derive(Default)]
+pub(crate) struct UnreadFiles(Vec<std::path::PathBuf>);
+
+/// How long before they are: a copy finished, a program done with the file.
+const UNREAD_RETRY: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl UnreadFiles {
+    /// `file`, listed as `temp_id`, could not be hashed. It stays listed, as one
+    /// that stalled does, unless it is gone: dropped, a drive that went away in
+    /// the middle of a pass took everything still queued on it out of the
+    /// Library without a word.
+    pub(crate) async fn note(
+        &mut self,
+        index: &tokio::sync::RwLock<LocalIndex>,
+        file: &FileInfo,
+        temp_id: &str,
+    ) {
+        let path = std::path::PathBuf::from(&file.path);
+        let looked_at = path.clone();
+        let there = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&looked_at) {
+            Ok(metadata) => !crate::sharing::indexer::is_online_only(&metadata),
+            // Its folder is there and it is not, so it was deleted.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                !looked_at.parent().is_some_and(std::path::Path::is_dir)
+            }
+            Err(_) => true,
+        })
+        .await
+        .unwrap_or(true);
+        if there && temp_id.starts_with(crate::search::index::PENDING_ID_PREFIX) {
+            self.0.push(path);
+        } else {
+            index.write().await.abandon_hash_placeholder(temp_id);
+        }
+    }
+
+    /// Tell the user, and look at those once more that have not had that yet: a
+    /// file that can never be read must not be tried for ever.
+    pub(crate) fn report(self, app: &crate::host::AppHandle) {
+        static RETRIED: std::sync::OnceLock<parking_lot::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+        if self.0.is_empty() {
+            return;
+        }
+        warn!("{} file(s) could not be read; they stay listed without a hash", self.0.len());
+        let mut retried = RETRIED.get_or_init(Default::default).lock();
+        let again: Vec<std::path::PathBuf> = self
+            .0
+            .iter()
+            .filter(|path| retried.insert(crate::search::index::normalize_path_key(&path.to_string_lossy())))
+            .cloned()
+            .collect();
+        drop(retried);
+        let _ = app.emit(
+            "shared-files-unread",
+            serde_json::json!({ "count": self.0.len(), "retry": !again.is_empty() }),
+        );
+        if again.is_empty() {
+            return;
+        }
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        match state.shared_folder_watcher.as_ref() {
+            Some(watcher) => watcher.queue_rescan_after(again, UNREAD_RETRY),
+            None => {
+                tokio::spawn(settle_recheck_without_watcher(app.clone(), again, UNREAD_RETRY));
+            }
+        }
+    }
+}
+
 /// Wait out the gap between chained pages, then run the next one.
 ///
 /// Boxed because the chain is mutually recursive with
@@ -9604,6 +10005,7 @@ async fn reload_shared_files_page(
         // no seek penalty; see `sharing::disk`.
         let mut pipeline = HashLookahead::new(&files_to_hash, cancel_flag.clone());
         pipeline.log_plan("Reload hashing", total_to_hash);
+        let mut unread = UnreadFiles::default();
         loop {
             let started = match pipeline.next_started() {
                 NextHash::Ready(started) => started,
@@ -9683,7 +10085,11 @@ async fn reload_shared_files_page(
                             // The current pending row is authoritative for
                             // user-controlled share state and priority.
                             index
-                                .finalize_pending_hash(&file_temp_id, updated_file.clone())
+                                .finalize_pending_hash_queued_as(
+                                    &file_temp_id,
+                                    updated_file.clone(),
+                                    queued_priority(file, &pending_file_priorities),
+                                )
                                 .is_some()
                         } else if still_shared {
                             // Cancelled. A re-hash row is already servable and
@@ -9725,8 +10131,7 @@ async fn reload_shared_files_page(
                         break;
                     }
                     warn!("Failed to hash {}: {e}", file.name);
-                    let mut index = local_index.write().await;
-                    index.abandon_hash_placeholder(&file_temp_id);
+                    unread.note(&local_index, file, &file_temp_id).await;
                     release_in_flight_hash(&file.path, hash_claim);
                 }
                 Ok(Err(e)) => {
@@ -9861,6 +10266,7 @@ async fn reload_shared_files_page(
 
         reconcile_shared_files_best_effort(&network_tx).await;
         if !was_cancelled {
+            unread.report(&app);
             // Same post-pass intent sweep as the folder-add scan above.
             let app_state = app.state::<AppState>();
             prune_pending_intents_for_hashed(&app_state).await;
@@ -10015,6 +10421,11 @@ pub async fn stop_hashing(state: crate::host::State<'_, AppState>) -> Result<Vec
     // is reading from them too. It is not represented in `hash_cancel_flags`
     // because it deliberately outlives the scan that queued it.
     cancel_hash_top_up().await;
+    if count > 0 {
+        // What was cancelled is only found again by a full scan. Adding a folder
+        // lifts the pause and scans that folder alone unless this says so.
+        state.hashing_fs_dirty.store(true, Ordering::Relaxed);
+    }
     info!("Stop hashing requested, cancelled {count} active tasks");
     Ok(result)
 }
@@ -11067,6 +11478,21 @@ mod tests {
         let current = sep("/share/[Ember-P2P]  Linux  .zip");
         assert_eq!(restored_file_name(&original, &current).as_deref(), Ok(" Linux  .zip"));
         assert!(restored_file_name(&sep("/other/Linux.zip"), &current).is_err(), "another folder");
+        // A path is spelled as its row was, through a link or not.
+        let path = |value: &str| std::path::PathBuf::from(sep(value));
+        assert_eq!(
+            respelled(&path("/home/dl/a/x.zip"), &path("/mnt/disk/a/x.zip"), path("/mnt/disk/a/y.zip")),
+            path("/home/dl/a/y.zip"),
+        );
+        assert_eq!(
+            respelled(&path("/home/dl/a/x.zip"), &path("/mnt/disk/a/x.zip"), path("/mnt/disk/b/c/x.zip")),
+            path("/home/dl/b/c/x.zip"),
+        );
+        assert_eq!(
+            respelled(&path("/home/dl/x.zip"), &path("/mnt/disk/x.zip"), path("/mnt/other/x.zip")),
+            path("/mnt/other/x.zip"),
+            "outside what the link leads to",
+        );
         assert!(restored_file_name(&sep("/share/a?.zip"), &current).is_err(), "an unsafe name");
         assert!(restored_file_name(&sep("/share/Linux.zip "), &current).is_err(), "one Windows would trim");
     }

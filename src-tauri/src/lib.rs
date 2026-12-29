@@ -479,6 +479,23 @@ pub fn run_update_watchdog_if_requested() -> bool {
 #[cfg(feature = "desktop")]
 const FATAL_STARTUP_TITLE: &str = "Ember cannot start";
 
+/// The user has been told, by [`show_fatal_startup_dialog`] or a question
+/// answered with Quit, why Ember is about to exit.
+#[cfg(feature = "desktop")]
+static FATAL_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say why `setup` failed where nothing on the way has: Ember closed without a
+/// window, and only the log said why.
+#[cfg(feature = "desktop")]
+fn tell_why_setup_failed(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    if !FATAL_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+        show_fatal_startup_dialog(&format!(
+            "{error}\n\nThe disk may be full, or another program may be using Ember's data folder. The log has more."
+        ));
+    }
+    error
+}
+
 /// Tell the user why Ember is about to exit when that happens before any
 /// window exists. Blocks until the dialog is dismissed. The text is English:
 /// the translations live in the frontend, which never loaded.
@@ -489,6 +506,7 @@ const FATAL_STARTUP_TITLE: &str = "Ember cannot start";
 /// runs a modal loop of its own on Windows and macOS.
 #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
 fn show_fatal_startup_dialog(message: &str) {
+    FATAL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title(FATAL_STARTUP_TITLE)
@@ -503,6 +521,7 @@ fn show_fatal_startup_dialog(message: &str) {
 /// has a main loop of its own; without one the log is all there is.
 #[cfg(all(feature = "desktop", not(any(windows, target_os = "macos"))))]
 fn show_fatal_startup_dialog(message: &str) {
+    FATAL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     let dialogs: [(&str, Vec<&str>); 3] = [
         (
             "zenity",
@@ -631,6 +650,7 @@ fn replace_unopenable_identity(data_dir: &std::path::Path) -> anyhow::Result<()>
                 show_fatal_startup_dialog(&format!("Ember could not start with a new identity.\n\n{error}"));
             });
         }
+        FATAL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Err(error)
 }
@@ -719,7 +739,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| setup(app.handle()))
+        .setup(|app| setup(app.handle()).map_err(tell_why_setup_failed))
         .invoke_handler({
             // Names the handler's type, which passing it straight to
             // `invoke_handler` used to supply.
@@ -2174,7 +2194,9 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                 // only the missing digests are filled.
             } else {
                 commands::sharing::carry_scope_at_path(file, &known_list);
-                new_paths.insert(crate::search::index::normalize_path_key(&file.path));
+                if file.priority == "normal" {
+                    new_paths.insert(crate::search::index::normalize_path_key(&file.path));
+                }
                 files_to_hash.push(file.clone());
             }
         }
@@ -2481,6 +2503,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                     index.set_file_priority_by_path(path, priority);
                 }
             }
+            // As queued, for telling one set while it hashes from these.
+            for file in &mut files_to_hash {
+                if let Some(row) = index.get_by_path(&file.path) {
+                    file.priority = row.priority.clone();
+                }
+            }
         }
         commands::sharing::refresh_file_cache(&index_clone, &csf).await;
         // Every file known from last session is in the index now, with
@@ -2520,6 +2548,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             cancel_flag.clone(),
         );
         pipeline.log_plan("Startup hashing", total_to_hash);
+        let mut unread = commands::sharing::UnreadFiles::default();
         // Every exit that cancels sets `was_cancelled` and breaks.
         while !was_cancelled {
             let started = match pipeline.next_started() {
@@ -2606,7 +2635,12 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                             // made while this row was pending. A
                             // removed pending row must not return just
                             // because its hash computation finished.
-                            idx.finalize_pending_hash(&file_temp_id, updated.clone()).is_some()
+                            idx.finalize_pending_hash_queued_as(
+                                &file_temp_id,
+                                updated.clone(),
+                                commands::sharing::queued_priority(file, &pending_file_priorities),
+                            )
+                            .is_some()
                         } else if still_shared {
                             // Cancelled. A re-hash row is already
                             // servable and keeps its place; only an
@@ -2671,9 +2705,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                         break;
                     }
                     tracing::warn!("Startup hash failed for {}: {e}", file.name);
-                    let mut idx = index_clone.write().await;
-                    idx.abandon_hash_placeholder(&file_temp_id);
-                    drop(idx);
+                    unread.note(&index_clone, file, &file_temp_id).await;
                     commands::sharing::release_in_flight_hash(&file.path, hash_claim);
                 }
                 Ok(Err(e)) => {
@@ -2808,6 +2840,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             commands::sharing::prune_pending_intents_for_hashed(&app_state).await;
         }
         if !was_cancelled {
+            unread.report(&startup_app);
             // Last, and only once the scan has let go of the drives.
             commands::sharing::queue_hash_top_up(
                 startup_app.clone(),

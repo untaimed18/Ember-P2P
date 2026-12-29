@@ -7822,13 +7822,31 @@ impl UploadHandler {
                 // pool so it never stalls a Tokio worker. Fail closed (reject) on a
                 // join error.
                 let path_for_check = path.clone();
+                let (size, modified_at) = (file.size, file.modified_at);
                 let allowed_for_open = allowed.clone();
                 let opened = tokio::task::spawn_blocking(move || {
-                    crate::security::filesystem::open_existing_approved(
-                        &path_for_check,
-                        &allowed_for_open,
-                        false,
-                    )
+                    let open = |path: &std::path::Path| {
+                        crate::security::filesystem::open_existing_approved(path, &allowed_for_open, false)
+                    };
+                    // Renamed or moved a moment ago, and the row not yet. That
+                    // changes neither size nor time, which another file put
+                    // under the old name since would not share.
+                    open(&path_for_check).or_else(|error| {
+                        let Some(now) = crate::sharing::moved::now_at(&path_for_check) else {
+                            return Err(error);
+                        };
+                        let (verified, moved) = open(&now)?;
+                        let metadata = moved.metadata()?;
+                        let modified = metadata
+                            .modified()?
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |since| since.as_secs() as i64);
+                        if metadata.len() == size && modified == modified_at {
+                            Ok((verified, moved))
+                        } else {
+                            Err(error)
+                        }
+                    })
                 })
                 .await
                 .ok()?;

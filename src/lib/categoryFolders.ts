@@ -80,10 +80,14 @@ function sameSegments(a: string[], b: string[], caseInsensitive: boolean): boole
   );
 }
 
+/** Most folders below Downloads a file can be moved from: its category's, then
+ *  its collection's. `MAX_DEPTH` in `storage/category_folders.rs`. */
+const MOVABLE_MAX_DEPTH = CATEGORY_FOLDER_MAX_DEPTH + 5;
+
 /**
  * The folders below `<downloadFolder>/Downloads` that the file at `filePath`
  * is in, outermost first — `[]` directly in Downloads — or `null` when it is
- * not inside that Downloads at all, or deeper than a category folder can be,
+ * not inside that Downloads at all, or deeper than a finished download can be,
  * which are the files a category cannot move.
  */
 export function downloadsSubdirOf(
@@ -98,7 +102,7 @@ export function downloadsSubdirOf(
   if (dirs.length < downloads.length) return null;
   if (!sameSegments(dirs.slice(0, downloads.length), downloads, caseInsensitive)) return null;
   const below = dirs.slice(downloads.length);
-  return below.length <= CATEGORY_FOLDER_MAX_DEPTH ? below : null;
+  return below.length <= MOVABLE_MAX_DEPTH ? below : null;
 }
 
 /** The folders below Downloads that `category` files its downloads in: `[]`

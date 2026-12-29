@@ -225,6 +225,17 @@ export async function shareDownloadsFolder(): Promise<boolean> {
   return invoke('share_downloads_folder');
 }
 
+/** Whether new files are held back since the list of known files was lost. */
+export async function getSharingHeldBack(): Promise<boolean> {
+  return invoke('get_sharing_held_back');
+}
+
+/** Ask the user, in a native dialog, to share new files normally again. Returns
+ *  whether they are. */
+export async function resumeNormalSharing(): Promise<boolean> {
+  return invoke('resume_normal_sharing');
+}
+
 /** Files the last scans left out because they are only online, as in OneDrive. */
 export async function getOnlineOnlyCount(): Promise<number> {
   return invoke('get_online_only_count');

@@ -267,6 +267,7 @@ pub const CHAT_WINDOW_DENIED_COMMANDS: &[&str] = &[
     "reset_antileech_to_defaults",
     "reset_spam_filter",
     "restore_library_file_names",
+    "resume_normal_sharing",
     "run_finish_action_now",
     "secure_updater_install",
     "secure_updater_run_saved_installer",

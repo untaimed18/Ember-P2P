@@ -10,6 +10,8 @@
     getUnsharedDownloadsFolder,
     shareDownloadsFolder,
     getOnlineOnlyCount,
+    getSharingHeldBack,
+    resumeNormalSharing,
     reloadSharedFiles,
     getScanStatus,
     getHashingPaused,
@@ -191,6 +193,8 @@
   let unsharedDownloads: string | null = $state(null);
   let sharingDownloads = $state(false);
   let onlineOnlyCount = $state(0);
+  let sharingHeldBack = $state(false);
+  let resumingSharing = $state(false);
   let error: string | null = $state(null);
   // Tracks the message last shown by a failed `refresh()` so we can clear
   // the banner on the next successful load without clobbering an unrelated
@@ -1321,6 +1325,11 @@
       getUnsharedDownloadsFolder().catch(() => undefined),
       getOnlineOnlyCount().catch(() => undefined),
     ]);
+    // On its own: at a start it waits for the whole catalog, and must not hold
+    // up the list.
+    void getSharingHeldBack()
+      .then((held) => { if (mounted) sharingHeldBack = held; })
+      .catch(() => {});
     // The watchdog must not discard the in-flight result. A large library can
     // take longer than 5s, and racing Promise.race used to drop that payload
     // while leaving initialLoadDone false — a spinner that never ended.
@@ -4464,6 +4473,15 @@
     onlineOnlyCount = 0;
   }
 
+  async function handleResumeSharing() {
+    if (resumingSharing) return;
+    resumingSharing = true;
+    try {
+      if (await resumeNormalSharing()) sharingHeldBack = false;
+    } catch (e: unknown) { toastError(toErr(e)); }
+    finally { resumingSharing = false; }
+  }
+
   async function handleShareDownloads() {
     if (sharingDownloads) return;
     sharingDownloads = true;
@@ -6361,6 +6379,12 @@
     {#if scanTruncated}
       <div class="scan-banner scan-warning" role="status">
         <span class="scan-text">{m.library_scan_truncated({ limit: formatNumber(100000) })}</span>
+      </div>
+    {/if}
+    {#if sharingHeldBack}
+      <div class="scan-banner scan-warning" role="status">
+        <span class="scan-text">{m.library_sharing_held_back()}</span>
+        <button class="scan-btn resume-btn" onclick={handleResumeSharing} disabled={resumingSharing}>{m.library_sharing_resume()}</button>
       </div>
     {/if}
     {#if unsharedDownloads}

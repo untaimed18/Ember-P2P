@@ -64,7 +64,7 @@
   } from '$lib/api/security';
   import {
     addActionToast, addToast, clearAllToasts, flushToastActions, onPendingUndoChange, reloadAfterToastActions,
-    setToastMessage, toastError, toastSuccess, toastWarning, toasts, toastsFor,
+    setToastMessage, toastError, toastSuccess, toastInfo, toastWarning, toasts, toastsFor,
   } from '$lib/stores/toast';
   const channelToasts = toastsFor('channels');
   const libraryToasts = toastsFor('library');
@@ -462,6 +462,8 @@
     let unlistenFoldersAdded: UnlistenFn | null = null;
     let unlistenFoldersFailed: UnlistenFn | null = null;
     let unlistenScanFailed: UnlistenFn | null = null;
+    let unlistenUnread: UnlistenFn | null = null;
+    let unlistenKeptUnshared: UnlistenFn | null = null;
     let unlistenDropPending: UnlistenFn | null = null;
     let unlistenDropRejected: UnlistenFn | null = null;
     let unlistenDownloadFolder: UnlistenFn | null = null;
@@ -687,6 +689,27 @@
     })
       .then((fn) => { if (mounted) unlistenScanFailed = fn; else fn(); })
       .catch((e) => console.error('Failed to register shared-folder-scan-failed listener:', e));
+
+    // Files on a drive that went away while they were hashed, or that another
+    // program holds. They left the Library without a word before.
+    listen<{ count: number; retry: boolean }>('shared-files-unread', (event) => {
+      if (!mounted || !event.payload?.count) return;
+      const count = formatNumber(event.payload.count);
+      toastWarning(
+        event.payload.retry ? m.library_files_unread_retry({ count }) : m.library_files_unread({ count }),
+      );
+    })
+      .then((fn) => { if (mounted) unlistenUnread = fn; else fn(); })
+      .catch((e) => console.error('Failed to register shared-files-unread listener:', e));
+
+    // A folder shared again keeps the files the user once unshared one by one.
+    listen<{ folder: string; count: number }>('shared-folder-kept-unshared', (event) => {
+      if (!mounted || !event.payload?.count) return;
+      const { folder, count } = event.payload;
+      toastInfo(m.library_kept_unshared({ folder, count: formatNumber(count) }));
+    })
+      .then((fn) => { if (mounted) unlistenKeptUnshared = fn; else fn(); })
+      .catch((e) => console.error('Failed to register shared-folder-kept-unshared listener:', e));
 
     // Automatic update checks run in the backend at every launch and hourly
     // for as long as Ember stays open (release builds only); they have no
@@ -1038,6 +1061,8 @@
       if (unlistenFoldersAdded) unlistenFoldersAdded();
       if (unlistenFoldersFailed) unlistenFoldersFailed();
       if (unlistenScanFailed) unlistenScanFailed();
+      if (unlistenUnread) unlistenUnread();
+      if (unlistenKeptUnshared) unlistenKeptUnshared();
       if (unlistenDropPending) unlistenDropPending();
       if (unlistenDropRejected) unlistenDropRejected();
       if (unlistenDownloadFolder) unlistenDownloadFolder();

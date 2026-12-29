@@ -4,6 +4,7 @@ pub mod feed_files;
 pub mod feed_shares;
 pub mod indexer;
 pub mod manager;
+pub mod moved;
 pub mod name_tag;
 pub mod paged_cycle;
 pub mod room_library;
