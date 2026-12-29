@@ -28,6 +28,8 @@ export interface CollectionDownloadResult {
   failedCount: number;
   /** Left alone because the Library has them. */
   inLibraryCount: number;
+  /** The ones queued were added paused, as the setting asks. */
+  paused: boolean;
 }
 
 /** Opens a native picker; files selected by the user may live outside Library roots. */

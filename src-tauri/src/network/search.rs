@@ -432,6 +432,62 @@ impl<V: Default> PerFile<V> {
     }
 }
 
+/// Names one file is kept being given by, each network or server once.
+const MAX_NAME_VOTES: usize = 32;
+
+/// What a file on screen is called, by whom. The first answer names the row, so
+/// one quick with a misleading name kept it whatever everyone after it said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct NameVotes {
+    /// The name on screen, once the row is.
+    shown: Option<String>,
+    /// Another took the first one's place.
+    renamed: bool,
+    votes: Vec<(String, String)>,
+}
+
+impl NameVotes {
+    fn count(&self, name: &str) -> usize {
+        self.votes.iter().filter(|(_, voted)| voted == name).count()
+    }
+
+    /// `giver` calls the file `name`: its first word on it is the one counted.
+    fn vote(&mut self, giver: &str, name: &str) {
+        if name.is_empty()
+            || self.votes.len() >= MAX_NAME_VOTES
+            || self.votes.iter().any(|(voter, _)| voter == giver)
+        {
+            return;
+        }
+        self.votes.push((giver.to_string(), name.to_string()));
+        let Some(shown) = self.shown.as_deref() else {
+            return;
+        };
+        let given = self.count(name);
+        if name != shown && given >= 2 && given > self.count(shown) {
+            self.shown = Some(name.to_string());
+            self.renamed = true;
+        }
+    }
+
+    /// What a row about to be shown as `name` is called by more: its earlier
+    /// answers can have been held back by the filters.
+    fn better_than(&self, name: &str) -> Option<&str> {
+        let own = self.count(name);
+        self.votes
+            .iter()
+            .map(|(_, voted)| (self.count(voted), voted.as_str()))
+            .filter(|&(given, voted)| voted != name && given >= 2 && given > own)
+            .max_by_key(|&(given, _)| given)
+            .map(|(_, voted)| voted)
+    }
+
+    /// Whether the row on screen should now be called `name`.
+    fn elected(&self, name: &str) -> bool {
+        self.renamed && self.shown.as_deref() == Some(name)
+    }
+}
+
 /// One file's ed2k source count across the servers that reported it.
 ///
 /// The UDP sweep asks each of the other servers once, so their counts add up.
@@ -562,6 +618,11 @@ pub(super) fn mark_streamed_hashes(active: &mut ActiveSearchRequest, results: &[
     for r in results {
         if r.file.hash.is_empty() {
             continue;
+        }
+        if let Some((names, _)) =
+            active.name_votes.tracked_mut(&r.file.hash, r.file.size, MAX_STREAMED_HASHES_SOFT_CAP)
+        {
+            names.shown.get_or_insert_with(|| r.file.name.clone());
         }
         if active.streamed_hashes.len() >= MAX_STREAMED_HASHES_SOFT_CAP
             && !active.streamed_hashes.contains_key(&r.file.hash)
@@ -776,11 +837,32 @@ pub(super) fn emit_search_resight_updates(
         return;
     }
     note_ed2k_resight_availability(active, &mut updates, skip_hashes);
-    let updates = filter_results_by_client_constraints(updates, active);
+    let mut updates = filter_results_by_client_constraints(updates, active);
     if updates.is_empty() {
         return;
     }
-    emit_search_results_event(app_handle, request_id, &updates);
+    let renamed: Vec<usize> = (0..updates.len())
+        .filter(|&i| {
+            let file = &updates[i].file;
+            active.name_votes.get(&file.hash, file.size).is_some_and(|names| names.elected(&file.name))
+        })
+        .collect();
+    for &i in &renamed {
+        let inferred = crate::search::index::infer_file_type(&updates[i].file.extension);
+        if !inferred.is_empty() {
+            updates[i].file_type = inferred;
+        }
+        updates[i].clean_name =
+            crate::search::cleanup::cleanup_filename(&updates[i].file.name, &active.cleanup_strings);
+    }
+    let _ = app_handle.emit(
+        "search-results",
+        SearchResultsEvent {
+            request_id,
+            results: &updates,
+            renamed,
+        },
+    );
 }
 
 pub(super) fn stop_ed2k_udp_search_if_capped(state: &mut NetworkState, app_handle: &crate::host::AppHandle) {
@@ -922,6 +1004,10 @@ pub(super) struct ActiveSearchRequest {
     /// The same running per-file total for the DHT legs; see
     /// [`DhtNotedAvailability`] for why theirs is kept apart from the ed2k one.
     pub(super) dht_noted_availability: PerFile<DhtNotedAvailability>,
+    /// What each network and server calls the files found.
+    pub(super) name_votes: PerFile<NameVotes>,
+    /// The user's filename cleanups, for a row renamed by those.
+    pub(super) cleanup_strings: Vec<String>,
     pub(super) file_type_filter: Option<String>,
     pub(super) min_size: Option<u64>,
     pub(super) max_size: Option<u64>,
@@ -1025,6 +1111,8 @@ impl ActiveSearchRequest {
             udp_found_sources: 0,
             ed2k_noted_sources: PerFile::default(),
             dht_noted_availability: PerFile::default(),
+            name_votes: PerFile::default(),
+            cleanup_strings: Vec::new(),
             file_type_filter: None,
             min_size: None,
             max_size: None,
@@ -1321,6 +1409,10 @@ pub(super) fn store_search_batch_spam(
 pub(super) struct SearchResultsEvent<'a> {
     pub(super) request_id: u64,
     pub(super) results: &'a [SearchResult],
+    /// Which of `results` bring the name their row on screen should have now
+    /// (see [`NameVotes`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) renamed: Vec<usize>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1545,9 +1637,21 @@ pub(super) fn dedup_streamed_batch_from(
     if rows_per_hash.values().any(|&rows| rows > MAX_STREAMED_SIZES_PER_HASH) {
         results.sort_by_key(|r| std::cmp::Reverse(r.availability));
     }
-    for r in results.drain(..) {
+    for mut r in results.drain(..) {
         if active.exclude_hashes.contains(&r.file.hash) {
             continue;
+        }
+        if !r.file.hash.is_empty() {
+            // Servers beside each other are one owner's, with one say.
+            let giver = match server.rsplit_once('.') {
+                Some((block, _)) => block,
+                None => r.result_origin.as_str(),
+            };
+            if let Some((names, _)) =
+                active.name_votes.tracked_mut(&r.file.hash, r.file.size, MAX_STREAMED_HASHES_SOFT_CAP)
+            {
+                names.vote(giver, &r.file.name);
+            }
         }
         if active.already_streamed(&r.file.hash, r.file.size) {
             // The row streamed without a size now has one.
@@ -1586,6 +1690,14 @@ pub(super) fn dedup_streamed_batch_from(
                     }
                 }
                 new_here.push(r.file.size);
+            }
+            let better = active
+                .name_votes
+                .get(&r.file.hash, r.file.size)
+                .and_then(|names| names.better_than(&r.file.name))
+                .map(str::to_string);
+            if let Some(name) = better {
+                crate::search::merge::rename_result(&mut r, name);
             }
             kept.push(r);
         }
@@ -1652,6 +1764,7 @@ pub(super) fn emit_search_results_event(
         SearchResultsEvent {
             request_id,
             results,
+            renamed: Vec::new(),
         },
     );
 }
@@ -2175,9 +2288,10 @@ pub(super) fn finalize_removed_searches_with_keyword_results(
                 let notes = convert_note_search_results(entries, target);
                 let _ = tx.send(Ok(notes));
             } else {
-                let _ = tx.send(Err(
-                    "Notes search busy: KAD search capacity reached".to_string()
-                ));
+                let _ = tx.send(Err(crate::commands::errors::coded(
+                    "search_kad_busy",
+                    "KAD search capacity reached",
+                )));
             }
         }
         // Download-backed FindSource: inject any collected sources before
@@ -2620,6 +2734,35 @@ mod tests {
         ActiveSearchRequest {
             udp_pending: true,
             ..ActiveSearchRequest::new(request_id)
+        }
+    }
+
+    #[test]
+    fn a_row_takes_the_name_most_answers_give_it() {
+        let hash = "1".repeat(32);
+        let mut request = Some(active(5));
+        let mut hear = |server: &str, name: &str| {
+            let mut batch = vec![row(&hash, name)];
+            dedup_streamed_batch_from(&mut request, 5, &mut batch, server);
+            let active = request.as_mut().unwrap();
+            mark_streamed_hashes(active, &batch);
+            active.name_votes.get(&hash, 1000).unwrap().elected(name)
+        };
+        let size = row(&hash, "x").file.size;
+        assert_eq!(size, 1000, "the size asked about above");
+        assert!(!hear("1.1.1.1", "wrong.avi"));
+        assert!(!hear("2.2.2.2", "Film.avi"), "one against one changes nothing");
+        assert!(!hear("2.2.2.2", "Film.avi"), "nor does one repeating itself");
+        assert!(hear("3.3.3.3", "Film.avi"));
+        assert!(!hear("4.4.4.4", "wrong.avi"), "two against two keeps it");
+        assert!(hear("5.5.5.5", "Film.avi"));
+
+        // Not on screen yet, a row comes in under the name most gave it.
+        let mut request = Some(active(5));
+        for (server, name) in [("1.1.1.1", "Film.avi"), ("2.2.2.2", "Film.avi"), ("2.2.2.9", "wrong.exe")] {
+            let mut batch = vec![row(&hash, name)];
+            dedup_streamed_batch_from(&mut request, 5, &mut batch, server);
+            assert_eq!(batch[0].file.name, "Film.avi");
         }
     }
 

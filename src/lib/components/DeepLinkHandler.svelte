@@ -49,7 +49,7 @@
   import { plural } from '$lib/plural';
   import { formatBytes, formatNumber } from '$lib/utils';
   import * as m from '$lib/paraglide/messages';
-  import { alreadyQueuedText } from '$lib/alreadyQueued';
+  import { addedManyText, addedText, alreadyQueuedText } from '$lib/alreadyQueued';
 
   type ConfirmDecision = 'accept' | 'reject' | 'defer';
   type HandleResult = 'done' | 'defer' | 'fail';
@@ -219,6 +219,7 @@
   /** Files queued from the current batch dialog, announced in one toast once
    *  the batch is through rather than one toast each. */
   let batchQueued = 0;
+  let batchPaused = false;
   /** Files queued by this pass over the waiting links, batched or not, for
    *  one move to Transfers once it is through. */
   let passQueued = 0;
@@ -253,25 +254,22 @@
   async function downloadOwnedLinks(owned: OwnedLink[]) {
     let queued = 0;
     let already = 0;
+    let paused = false;
     for (const { name, start } of owned) {
       try {
         const res = await start();
         if (res.already_queued) already += 1;
         else queued += 1;
+        paused ||= !!res.paused;
         if (owned.length === 1) {
-          toastSuccess(res.already_queued ? alreadyQueuedText(res, name) : m.search_queued_name({ name }));
+          toastSuccess(res.already_queued ? alreadyQueuedText(res, name) : addedText(res, name));
         }
       } catch (e: unknown) {
         toastError(`${name}: ${translateError(e)}`);
       }
     }
     if (owned.length > 1 && queued > 0) {
-      const count = formatNumber(queued);
-      toastSuccess(plural(queued, {
-        one: () => m.search_bulk_queued_one({ count }),
-        oneShowsCount: true,
-        other: () => m.search_bulk_queued_other({ count }),
-      }));
+      toastSuccess(addedManyText(queued, paused, formatNumber(queued)));
     } else if (owned.length > 1 && already > 0) {
       toastSuccess(m.search_already_in_queue());
     }
@@ -343,12 +341,14 @@
           // toasts have no bidi isolation.
           const displayName = preview.name ?? info.name;
           if (!res.already_queued) passQueued += 1;
-          if (batched && !res.already_queued) batchQueued += 1;
-          else {
+          if (batched && !res.already_queued) {
+            batchQueued += 1;
+            batchPaused = !!res.paused;
+          } else {
             toastSuccess(
               res.already_queued
                 ? alreadyQueuedText(res, displayName)
-                : m.search_queued_name({ name: displayName }),
+                : addedText(res, displayName),
             );
           }
         }
@@ -598,12 +598,7 @@
           if (!(await acknowledgeCompletedLink(link.id))) break;
         }
         if (batchQueued > 0 && !destroyed) {
-          const count = formatNumber(batchQueued);
-          toastSuccess(plural(batchQueued, {
-            one: () => m.search_bulk_queued_one({ count }),
-            oneShowsCount: true,
-            other: () => m.search_bulk_queued_other({ count }),
-          }));
+          toastSuccess(addedManyText(batchQueued, batchPaused, formatNumber(batchQueued)));
         }
         batchQueued = 0;
         // Even torn down meanwhile: these links are already acknowledged.

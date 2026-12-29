@@ -4,6 +4,7 @@
   // the file it was on, found again by searching for it.
   import * as m from '$lib/paraglide/messages';
   import { listPublishedNotes, removePublishedNote, type OwnNote } from '$lib/api/search';
+  import { libraryCommentStays } from '$lib/api/comments';
   import { ratingName } from '$lib/ratings';
   import { translateError } from '$lib/i18n';
   import { formatRelativeTime, formatSize } from '$lib/utils';
@@ -20,6 +21,8 @@
   let loaded = $state(false);
   let loadError = $state<string | null>(null);
   let error = $state<string | null>(null);
+  /** The note last removed was on a file with a comment in the Library. */
+  let libraryStays = $state(false);
   /** Files whose Remove is on its way. */
   let removing = $state<string[]>([]);
   let loadSeq = 0;
@@ -58,6 +61,7 @@
     if (removing.includes(hash)) return;
     removing = [...removing, hash];
     error = null;
+    libraryStays = false;
     try {
       await removePublishedNote(hash);
       onremoved?.(hash);
@@ -66,6 +70,8 @@
       await tick();
       // The button pressed went with its row.
       if (open && !panelEl?.contains(document.activeElement)) panelEl?.focus();
+      const stays = await libraryCommentStays(hash);
+      if (!unmounted) libraryStays = stays;
     } catch (e: unknown) {
       if (!unmounted) error = translateError(e, m.error_operation_failed());
     } finally {
@@ -77,6 +83,7 @@
     if (!open) return;
     untrack(() => {
       error = null;
+      libraryStays = false;
       void load();
     });
     const active = document.activeElement;
@@ -140,6 +147,7 @@
       {#if error}
         <p class="failed" role="alert">{error}</p>
       {/if}
+      <p class="muted stays" role="status">{libraryStays ? m.search_note_library_stays() : ''}</p>
       <div class="notes-body">
         {#if !loaded}
           <p class="placeholder"><span class="spinner"></span> {m.common_loading()}</p>
@@ -229,6 +237,13 @@
     font-size: var(--font-size-xs);
     line-height: 1.45;
     color: var(--text-muted);
+  }
+
+  .stays {
+    margin: 0;
+  }
+  .stays:not(:empty) {
+    padding: 8px 20px;
   }
 
   .failed {

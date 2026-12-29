@@ -2161,6 +2161,7 @@ pub(crate) async fn start_download_to(
                         transfer_id: failed_id,
                         already_queued: in_feed,
                         in_feed,
+                        paused: add_paused && !in_feed,
                     });
                 }
                 // Not revived: the user's own download stays as it was.
@@ -2227,10 +2228,33 @@ pub(crate) async fn start_download_to(
             });
         }
         let in_feed = crate::sharing::feed_downloads::is_feed_download(&existing_id);
+        // The people a link names are sources of the one there is. Not of one
+        // kept among friends, or a feed's: strangers are not to hear of those.
+        let public = !in_feed
+            && feed.is_none()
+            && state
+                .transfer_manager
+                .read()
+                .await
+                .get_transfer(&existing_id)
+                .is_some_and(|transfer| !transfer.friends_only);
+        let mut addrs = parsed_extras;
+        let first = (peer_ip, peer_port);
+        if has_source && !addrs.contains(&first) {
+            addrs.insert(0, first);
+        }
+        if public && friend_ember_hash.is_none() && !addrs.is_empty() {
+            let _ = state.network_tx.try_send(NetworkCommand::MoreDownloadSources {
+                transfer_id: existing_id.clone(),
+                file_hash: file_hash.clone(),
+                addrs,
+            });
+        }
         return Ok(StartDownloadResponse {
             transfer_id: existing_id,
             already_queued: true,
             in_feed,
+            paused: false,
         });
     }
 
@@ -2318,6 +2342,7 @@ pub(crate) async fn start_download_to(
         transfer_id,
         already_queued: false,
         in_feed: false,
+        paused: add_paused,
     })
 }
 

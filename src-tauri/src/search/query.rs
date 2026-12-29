@@ -87,6 +87,18 @@ impl QueryExpr {
         }
     }
 
+    /// Whether a word typed is too short to be looked up, leaving out the
+    /// phrases, whose words are looked up all the same.
+    pub fn has_unlooked_words(&self) -> bool {
+        match self {
+            QueryExpr::Term(_) => false,
+            QueryExpr::Short(word) => word.phrase.is_empty(),
+            QueryExpr::And(l, r) | QueryExpr::Or(l, r) | QueryExpr::Not(l, r) => {
+                l.has_unlooked_words() || r.has_unlooked_words()
+            }
+        }
+    }
+
     /// Whether any word a network can look up is left in it.
     fn has_terms(&self) -> bool {
         match self {
@@ -499,19 +511,52 @@ pub(crate) fn holds_whole_word(name_lower: &str, word: &str) -> bool {
     name_lower.split(is_kad_keyword_separator).any(|part| part == word)
 }
 
-/// A lowercased word below the keyword minimum, and how names may write it.
+/// What only the names that come back can be checked for: a lowercased word
+/// below the keyword minimum, and how names may write it, or a quoted phrase,
+/// whose words a network finds in any order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortWord {
     word: String,
     /// What it was typed as part of, without the punctuation that split it
     /// (`10000` for the `10` of `10,000`), or empty when it stood alone.
     joined: String,
+    /// The words of a phrase in their order, or empty for a single word.
+    phrase: Vec<String>,
 }
 
 impl ShortWord {
-    /// This with both spellings put through `spell`.
+    /// `quoted` as a phrase, or `None` when it is no more than one word.
+    fn phrase(quoted: &str) -> Option<Self> {
+        let phrase = phrase_words(&kad_keyword_lowercase(quoted));
+        (phrase.len() > 1).then(|| Self { word: String::new(), joined: phrase.concat(), phrase })
+    }
+
+    /// Whether the words of the phrase follow each other in a lowercased name,
+    /// or are run together in it as one.
+    /// `cafe` is met by `café` there, as a server may have it.
+    fn follows_in(&self, name_lower: &str) -> bool {
+        self.runs_in(name_lower)
+            || (!(name_lower.is_ascii() && self.joined.is_ascii())
+                && self.spelled(fold_accents).runs_in(&fold_accents(name_lower)))
+    }
+
+    fn runs_in(&self, name_lower: &str) -> bool {
+        let words = phrase_words(name_lower);
+        // Chinese and Japanese have no spaces to end it at.
+        let unspaced = self.joined.chars().any(|c| {
+            matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+        });
+        words.windows(self.phrase.len()).any(|run| run == self.phrase)
+            || words.iter().any(|word| *word == self.joined || (unspaced && word.contains(&self.joined)))
+    }
+
+    /// This with its spellings put through `spell`.
     pub(crate) fn spelled(&self, spell: impl Fn(&str) -> String) -> Self {
-        Self { word: spell(&self.word), joined: spell(&self.joined) }
+        Self {
+            word: spell(&self.word),
+            joined: spell(&self.joined),
+            phrase: self.phrase.iter().map(|word| spell(word)).collect(),
+        }
     }
 
     /// Whether to insist on it in a search. Only on a number, which is what
@@ -521,7 +566,8 @@ impl ShortWord {
     /// too many listed.
     fn is_worth_requiring(&self) -> bool {
         // The Roman numbers that cannot be anything else; `vi`, `v` and `x` can.
-        self.word.chars().any(char::is_numeric) || matches!(self.word.as_str(), "ii" | "iv" | "ix")
+        !self.phrase.is_empty()
+            || self.word.chars().any(char::is_numeric) || matches!(self.word.as_str(), "ii" | "iv" | "ix")
     }
 
     /// Whether a lowercased name holds it standing on its own: not between more
@@ -531,6 +577,9 @@ impl ShortWord {
     /// A `1` is also taken as met by a name with no such number at all: the
     /// first film of a series is seldom called one.
     pub(crate) fn is_in(&self, name_lower: &str) -> bool {
+        if !self.phrase.is_empty() {
+            return self.follows_in(name_lower);
+        }
         // Unless the extension is what was typed, as in `office 7z`.
         let only_digits = self.word.chars().all(char::is_numeric);
         let name = without_leading_zeros(if only_digits { without_numbered_extension(name_lower) } else { name_lower });
@@ -547,6 +596,9 @@ impl ShortWord {
     /// Whether it is a whole word of a lowercased name, as it was typed: what
     /// an exclusion goes by.
     pub(crate) fn is_whole_word_of(&self, name_lower: &str) -> bool {
+        if !self.phrase.is_empty() {
+            return self.follows_in(name_lower);
+        }
         name_lower
             .split(is_kad_keyword_separator)
             .any(|part| part == self.word || trim_punctuation(part) == self.word)
@@ -598,6 +650,17 @@ fn without_leading_zeros(text: &str) -> String {
     out
 }
 
+/// The words of lowercased text as a phrase compares them: without the marks
+/// around them, and numbers however padded.
+fn phrase_words(lower: &str) -> Vec<String> {
+    lower
+        .split(|c: char| is_kad_keyword_separator(c) || c.is_whitespace())
+        .map(trim_punctuation)
+        .filter(|word| !word.is_empty())
+        .map(without_leading_zeros)
+        .collect()
+}
+
 /// `word` without the marks around it: the `1` of `#1`.
 fn trim_punctuation(word: &str) -> &str {
     word.trim_matches(|c: char| !c.is_alphanumeric())
@@ -642,6 +705,7 @@ fn short_words(raw: &str) -> Vec<QueryExpr> {
             let word = ShortWord {
                 word: kad_keyword_lowercase(word),
                 joined: if parts.len() > 1 { kad_keyword_lowercase(&parts.concat()) } else { String::new() },
+                phrase: Vec::new(),
             };
             if !words.contains(&word) {
                 words.push(word);
@@ -665,8 +729,35 @@ pub fn name_contains_any_term(name: &str, terms: &[String]) -> bool {
     if terms.is_empty() {
         return true;
     }
-    let name = kad_keyword_lowercase(name);
-    terms.iter().any(|term| name.contains(term.as_str()))
+    let plain = kad_keyword_lowercase(name);
+    if terms.iter().any(|term| plain.contains(term.as_str())) {
+        return true;
+    }
+    if name.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
+        return false;
+    }
+    // A server may match `cafe` to `café`, or upper case beyond its table.
+    let name = fold_accents(name);
+    terms.iter().any(|term| name.contains(&fold_accents(term)))
+}
+
+/// `text` in lower case and without its accents.
+fn fold_accents(text: &str) -> String {
+    icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd()
+        .normalize(text)
+        .chars()
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether [`name_contains_any_term`] can tell a server's answer to `term` from
+/// one to something else. Not for a Latin letter that is no plain one with an
+/// accent (`ß`, `ø`), which every server spells out in its own way.
+pub fn term_is_comparable(term: &str) -> bool {
+    fold_accents(term).chars().all(|c| {
+        c.is_ascii() || !matches!(c, '\u{80}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+    })
 }
 
 /// Parse a raw user query into a [`QueryExpr`], or `None` when it yields no
@@ -1074,8 +1165,11 @@ fn lex(query: &str) -> Vec<Tok> {
                 // so the following run becomes the negated primary. A dash
                 // standing alone, as in `Pink Floyd - The Wall (1979)`, is a
                 // separator: `has_operators` already reads it so, and taken as
-                // NOT it excluded the very file being searched for.
-                if chars.get(i + 1).is_some_and(|next| !next.is_whitespace()) {
+                // NOT it excluded the very file being searched for. So is one
+                // right after a bracket or a quote, as in the pasted name
+                // `Movie (2019)-1080p`.
+                let begins = i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(';
+                if begins && chars.get(i + 1).is_some_and(|next| !next.is_whitespace()) {
                     toks.push(Tok::Not);
                 }
                 i += 1;
@@ -1216,12 +1310,16 @@ impl Parser {
                 }
                 inner
             }
-            Some(Tok::Word(raw) | Tok::Phrase(raw)) => {
+            Some(tok @ (Tok::Word(raw) | Tok::Phrase(raw))) => {
+                let phrase = matches!(tok, Tok::Phrase(_)) && !is_server_directive(raw);
                 let raw = raw.clone();
                 self.advance();
                 let mut words: Vec<QueryExpr> =
                     tokenize_term(&raw).into_iter().map(QueryExpr::Term).collect();
                 words.extend(short_words(&raw));
+                if phrase && !words.is_empty() {
+                    words.extend(ShortWord::phrase(&raw).map(QueryExpr::Short));
+                }
                 fold_and(words).map(Clause::of)
             }
             _ => None,
@@ -1483,11 +1581,11 @@ mod tests {
     }
 
     #[test]
-    fn quoted_phrase_becomes_and_of_words() {
+    fn quoted_phrase_is_asked_for_as_an_and_of_words() {
         let expr = parse("\"the matrix\"").unwrap();
         assert_eq!(
-            expr,
-            QueryExpr::And(Box::new(term("the")), Box::new(term("matrix")))
+            expr.without_short_words(),
+            Some(QueryExpr::And(Box::new(term("the")), Box::new(term("matrix"))))
         );
     }
 
@@ -1930,6 +2028,49 @@ mod tests {
         // Excluded, they count as typed.
         assert!(!parse("news -de").unwrap().matches_name("news de.avi"));
         assert!(!parse("chart -#1").unwrap().matches_name("chart #1.avi"));
+    }
+
+    /// `"the wall"` also found "Wall of the…": a network looks up the words, in
+    /// whatever order.
+    #[test]
+    fn a_phrase_is_its_words_in_their_order() {
+        let expr = parse("\"the wall\"").unwrap();
+        assert_eq!(expr.positive_terms(), ["the", "wall"], "looked up word by word");
+        assert!(!expr.has_unlooked_words());
+        for (name, shown) in [
+            ("Pink.Floyd.The.Wall.1979.avi", true),
+            ("Pink Floyd - (The) Wall.avi", true),
+            ("TheWall.avi", true),
+            ("Wall of the Dead.avi", false),
+            ("The Great Wall.avi", false),
+            ("The Wallflowers.avi", false),
+        ] {
+            assert_eq!(expr.matches_name(name), shown, "{name}");
+            assert_eq!(expr.short_words_allow(name), shown, "a server's row: {name}");
+        }
+        assert!(parse("\"season 1\" lost").unwrap().matches_name("Lost Season 01.avi"));
+        assert!(parse("\"guns n' roses\"").unwrap().matches_name("Guns N Roses.mp3"));
+        assert!(parse("\"电影 4k\"").unwrap().short_words_allow("电影4K修复版.mkv"));
+        assert!(parse("\"cafe noir\"").unwrap().short_words_allow("Café Noir 1986.avi"));
+        // One word in quotes is a word.
+        assert_eq!(parse("\"matrix\""), Some(term("matrix")));
+
+        // Leaving one out leaves out the phrase, not every name with its words.
+        let expr = parse("floyd -\"the wall\"").unwrap();
+        assert!(!expr.matches_name("Floyd The Wall.avi"));
+        assert!(expr.matches_name("Floyd Wall of the Dead.avi"));
+        assert_eq!(expr.to_wire_bytes(), term("floyd").to_wire_bytes(), "which no server can be told");
+    }
+
+    /// A pasted file name, whose dash is not a minus.
+    #[test]
+    fn a_dash_after_a_bracket_leaves_nothing_out() {
+        let expr = parse("Movie (2019)-1080p").unwrap();
+        assert_eq!(expr.positive_terms(), ["movie", "2019", "1080p"]);
+        assert!(!expr.contains_not());
+        assert!(parse("movie (bluray -cam)").unwrap().contains_not());
+        assert!(parse("movie (-cam)").unwrap().contains_not());
+        assert!(parse("-cam movie").unwrap().contains_not());
     }
 
     /// However a name writes the number, it is the same one.

@@ -595,12 +595,13 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
   const hasMedia = Object.values(media).some((v) => v != null && v !== '');
   const existingName = existing.file.name || '';
   const incomingName = incoming.file.name || '';
-  // First-seen wins so a padded attacker name cannot rename the row. Exception:
-  // a Local (shared-library) name is the file we actually have — prefer it.
+  // First-seen wins so a padded attacker name cannot rename the row. Exceptions:
+  // the name most networks and servers give (`renames`), and above all a Local
+  // (shared-library) name, which is of the file we actually have.
   const incomingIsLocal = (incoming.result_origin || '').includes('Local');
   const existingIsLocal = (existing.result_origin || '').includes('Local');
   const preferredName =
-    incomingIsLocal && !existingIsLocal && incomingName
+    (incomingIsLocal || incoming.renames) && !existingIsLocal && incomingName
       ? incomingName
       : existingName || incomingName;
   const hash = incoming.file.hash || existing.file.hash || '';
@@ -664,6 +665,9 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
     : is_spam && !hasSpamExplanation(preferredSignals) && hasSpamExplanation(otherSignals)
       ? otherSignals
       : preferredSignals;
+  // "This name under many hashes" was said of the name it had.
+  const ofThisName = (reason: { code: string }) =>
+    !incoming.renames || preferredName === existingName || reason.code !== 'batch_name_many_hashes';
   return {
     ...existing,
     ...incoming,
@@ -699,6 +703,9 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
     // filename already follows, and for the same reason: a later answer for a
     // public hash is not evidence, and letting it overwrite is a free rewrite.
     file_type: existing.file_type || incoming.file_type,
+    // Except that a type goes with the name: renamed `.exe`, it is no video.
+    // With no type, it is one Ember does not know (`.lnk`), and no video either.
+    ...(existingName && preferredName !== existingName && { file_type: incoming.file_type }),
     source_addresses: mergedAddresses,
     rating: existing.rating ?? incoming.rating,
     comment: existing.comment ?? incoming.comment,
@@ -707,7 +714,8 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
     is_spam,
     origin_server_ip: existing.origin_server_ip || incoming.origin_server_ip,
     spam_reasons: spamSignals.spam_reasons,
-    spam_reason_details: spamSignals.spam_reason_details,
+    spam_reason_details: spamSignals.spam_reason_details?.filter(ofThisName),
+    batch_reasons: existing.batch_reasons?.filter(ofThisName),
     // `clean_name` is derived from whichever `file.name` its own row carried, so
     // it has to follow the name we kept above. Taking the incoming one while
     // `file.name` keeps the first meant the row could display one filename and
@@ -715,8 +723,9 @@ function mergeResult(existing: SearchResult, incoming: SearchResult): SearchResu
     // '' is safe: every consumer already falls back to `file.name`.
     clean_name:
       incomingName === preferredName
-        ? incoming.clean_name || existing.clean_name
+        ? incoming.clean_name || (existingName === preferredName ? existing.clean_name : '')
         : existing.clean_name,
+    renames: undefined,
     other_names: mergeOtherNames(preferredName, existing, incoming),
     result_origin: combineOrigin(existing.result_origin || '', incoming.result_origin || ''),
   };
@@ -1137,6 +1146,7 @@ export function patchSpamFlagByHash(
         // localize from; leaving the previous ones would re-render the
         // pre-override explanation.
         spam_reason_details: reasons ? undefined : current.spam_reason_details,
+        batch_reasons: batchReasonsOf(current) ?? current.batch_reasons,
       };
       return { ...tab, results };
     });
@@ -1474,6 +1484,38 @@ let flushTimeout: ReturnType<typeof setTimeout> | null = null;
  * Results / discard cannot be refilled by a late flush (SF9). */
 export function clearPendingSearchResults(requestId: number) {
   pendingByRequest.delete(requestId);
+  renamedRows.delete(requestId);
+}
+
+/** `hash:size` of the rows of each request given another name, to be scored
+ *  again under it once merged: the verdict they have is of the old one. */
+const renamedRows = new Map<number, Set<string>>();
+
+function noteRename(requestId: number, row: SearchResult) {
+  row.renames = true;
+  const tab = get(searchTabs).find((t) => t.requestId === requestId);
+  const shown = tab?.results[
+    tab.resultIndex?.get(`${row.file.hash}:${row.file.size}`) ?? resultIndexOfHash(tab, row.file.hash)
+  ];
+  // It is said again with every further sighting, and never to a Library row.
+  // The rows of an earlier search still shown are not the ones it is about.
+  if (shown && tab?.earlier !== 'shown' && (shown.file.name === row.file.name || shown.result_origin?.includes('Local'))) return;
+  const keys = renamedRows.get(requestId) ?? new Set();
+  renamedRows.set(requestId, keys.add(`${row.file.hash}:${row.file.size}`));
+}
+
+function rescoreRenamed(requestId: number) {
+  const keys = renamedRows.get(requestId);
+  if (!keys) return;
+  const tab = get(searchTabs).find((t) => t.requestId === requestId);
+  // Its rows are waiting behind those of the last search.
+  if (tab?.earlier === 'shown') return;
+  renamedRows.delete(requestId);
+  const rows = tab?.results.filter((r) => keys.has(`${r.file.hash}:${r.file.size}`)) ?? [];
+  if (!tab || rows.length === 0) return;
+  rescoreRowsIntoTab(tab.id, tab.query, rows).catch((e) => {
+    console.error('Failed to rescore renamed search results:', e);
+  });
 }
 
 /** Merge any coalesced `search-results` for this request into its tab now.
@@ -1485,6 +1527,7 @@ export function flushPendingSearchResults(requestId: number) {
   if (!incoming || incoming.length === 0) return;
   const activeId = get(activeSearchTabId);
   updateTabs((tabs) => mergeByRequestId(tabs, requestId, incoming, activeId));
+  rescoreRenamed(requestId);
 }
 
 function validRequestId(raw: unknown): number | null {
@@ -1524,6 +1567,7 @@ function flushSearchResults() {
     // A streaming tab growing is what takes the set past its total.
     return next === tabs ? tabs : settleIdleTabs(next, activeId);
   });
+  for (const requestId of batch.keys()) rescoreRenamed(requestId);
 }
 
 function scheduleFlush() {
@@ -1557,6 +1601,20 @@ function spamSettingsKey(
   return `${s.spam_filter_enabled ? '1' : '0'}:${s.spam_filter_profile}`;
 }
 
+/** The reasons `carry_batch_signals` reads (spam.rs): facts about the search,
+ *  which no later score can work out again. */
+const BATCH_CODES = new Set([
+  'batch_name_many_hashes',
+  'batch_hash_many_names',
+  'batch_source_concentration',
+  'batch_size_flood',
+]);
+
+function batchReasonsOf(row: SearchResult) {
+  const reasons = row.spam_reason_details?.filter((reason) => BATCH_CODES.has(reason.code));
+  return reasons?.length ? reasons : undefined;
+}
+
 /**
  * Fold a re-scored batch back into the tab it came from.
  *
@@ -1588,9 +1646,14 @@ function applyRescoredRows(tabId: string, sent: SearchResult[], scored: SearchRe
     // only the last and every other hashless row in the tab then adopted
     // that one row's spam verdict.
     const byKey = new Map(scored.map((r, j) => [keyOf(r, j), r]));
+    const asSent = new Map(sent.map((r) => [sizedKey(r), r]));
     const results = current[i].results.map((r) => {
       const n = byKey.get(sizedKey(r));
       if (!n) return r;
+      // Renamed or flagged as part of a flood while this score was out: that
+      // is the newer word on it.
+      const before = asSent.get(sizedKey(r));
+      if (before && (before.file.name !== r.file.name || (batchReasonsOf(r) && !batchReasonsOf(before)))) return r;
       const override = r.file.hash && !r.size_variant ? spamUserOverrides.get(r.file.hash) : undefined;
       return {
         ...r,
@@ -1598,6 +1661,7 @@ function applyRescoredRows(tabId: string, sent: SearchResult[], scored: SearchRe
         is_spam: override?.isSpam ?? n.is_spam,
         spam_reasons: override?.reasons ?? n.spam_reasons,
         spam_reason_details: override?.reasons ? undefined : n.spam_reason_details,
+        batch_reasons: batchReasonsOf(n) ?? batchReasonsOf(r) ?? r.batch_reasons,
       };
     });
     const next = [...current];
@@ -1628,7 +1692,10 @@ const RESCORE_IPC_CHUNK = 1_000;
 
 async function rescoreRowsIntoTab(tabId: string, query: string, rows: SearchResult[]) {
   for (let i = 0; i < rows.length; i += RESCORE_IPC_CHUNK) {
-    const sent = rows.slice(i, i + RESCORE_IPC_CHUNK);
+    const sent = rows.slice(i, i + RESCORE_IPC_CHUNK).map((r) =>
+      r.batch_reasons && !batchReasonsOf(r)
+        ? { ...r, spam_reason_details: [...(r.spam_reason_details ?? []), ...r.batch_reasons] }
+        : r);
     applyRescoredRows(tabId, sent, await rescoreSearchResults(sent, query));
   }
 }
@@ -1792,7 +1859,7 @@ export async function initSearchStore() {
     // (see above). A global-phase KAD/server search streams dozens of small
     // batches back-to-back; buffering folds them into one merge per tab per
     // frame instead of an O(N·B) rebuild per event.
-    registered.push(await listen<{ request_id: number; results: SearchResult[] }>('search-results', (event) => {
+    registered.push(await listen<{ request_id: number; results: SearchResult[]; renamed?: number[] }>('search-results', (event) => {
       const requestId = validRequestId(event.payload?.request_id);
       if (requestId === null) return;
       const incoming = event.payload.results;
@@ -1805,6 +1872,9 @@ export async function initSearchStore() {
         if (origins.size > 0) {
           console.debug(`[search-results] req=${requestId} count=${incoming.length} origins=${[...origins].join(', ')}`);
         }
+      }
+      for (const i of event.payload.renamed ?? []) {
+        if (incoming[i]) noteRename(requestId, incoming[i]);
       }
       const existing = pendingByRequest.get(requestId);
       if (existing) {
@@ -1834,6 +1904,7 @@ export async function initSearchStore() {
         const next = updateTabByRequestId(tabs, requestId, (t) => ({ ...t, isSearching: false, progress: null, canSearchMore }));
         return next === tabs ? tabs : settleIdleTabs(next, activeId);
       });
+      rescoreRenamed(requestId);
     }));
     registered.push(await listen<{ request_id: number; nodes_contacted: number; results_so_far: number; phase: string }>(
       'search-progress',

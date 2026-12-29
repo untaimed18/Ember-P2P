@@ -154,6 +154,7 @@
     hasExplicitLocale,
     useSystemLocale,
     systemLocale,
+    codedErrorOf,
     translateError,
     type Locale,
   } from '$lib/i18n';
@@ -2342,13 +2343,19 @@
 
   async function confirmResetSpamData() {
     spamResetting = true;
-    try {
-      await resetSpamFilter();
+    const isCleared = async () => {
       // Re-scoring every open search tab can take a while; the reset is done.
       void notifySpamFilterReset();
       await refreshSpamStats();
+    };
+    try {
+      await resetSpamFilter();
+      await isCleared();
       showSaveMsg(m.settings_spam_reset_success(), false, 3000);
     } catch (e: unknown) {
+      // These two come after the data is cleared for this run.
+      const code = codedErrorOf(e)?.code;
+      if (code === 'search_spam_reset_not_saved' || code === 'search_spam_copies_not_removed') await isCleared();
       showSaveMsg(translateError(e, m.settings_spam_reset_failed()), true, 5000);
     } finally {
       spamResetting = false;

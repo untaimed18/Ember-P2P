@@ -3026,6 +3026,8 @@ pub async fn cancel_feed_download(
 pub struct DownloadsStarted {
     pub started: usize,
     pub failed: usize,
+    /// They were added paused, as the setting asks.
+    pub paused: bool,
     /// Why the first that failed did, as a command's error.
     pub error: Option<String>,
 }
@@ -3054,7 +3056,10 @@ pub async fn download_feed_items(
     let mut result = DownloadsStarted::default();
     for item in items.into_iter().filter(|i| wanted.contains(&i.item.ed2k)) {
         match start_item_download(&app, &feed, &item.item).await {
-            Ok(()) => result.started += 1,
+            Ok(paused) => {
+                result.started += 1;
+                result.paused |= paused;
+            }
             Err(error) => {
                 result.failed += 1;
                 result.error.get_or_insert(error);
@@ -3073,8 +3078,8 @@ pub async fn download_feed_items(
 /// finishes in the feed's folder in `Feeds`, kept private (see
 /// `sharing::feed_downloads`), and is streamed from the publisher first,
 /// friend or not; a friend's last address is tried at once (see
-/// `network::feed_direct`).
-async fn start_item_download(app: &crate::host::AppHandle, feed: &FollowedFeed, item: &FeedItem) -> Result<(), String> {
+/// `network::feed_direct`). Answers whether it was added paused.
+async fn start_item_download(app: &crate::host::AppHandle, feed: &FollowedFeed, item: &FeedItem) -> Result<bool, String> {
     let state = app.state::<AppState>();
     let db = state.db.clone();
     let (publisher, salt, title) = (feed.publisher.clone(), feed.salt.clone(), feed.title.clone());
@@ -3140,7 +3145,7 @@ async fn start_item_download(app: &crate::host::AppHandle, feed: &FollowedFeed, 
     let db = state.db.clone();
     let (publisher, salt, ed2k) = (feed.publisher.clone(), feed.salt.clone(), item.ed2k.clone());
     let _ = tokio::task::spawn_blocking(move || db.feed_mark_downloaded(&publisher, &salt, &ed2k)).await;
-    Ok(())
+    Ok(started.paused)
 }
 
 /// How often the downloads held for their publishers are looked at.

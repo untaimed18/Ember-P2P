@@ -146,6 +146,28 @@ describe('shedWeakestRows', () => {
 
     expect(rows.some((r) => r.file.hash === 'mixed')).toBe(true);
   });
+
+  it('keeps a file of the Library, which has no sources to speak for it', () => {
+    const rows = [
+      ...Array.from({ length: 10 }, (_, i) => row(`kad${i}`, 30 + i, 'KAD')),
+      row('mine', 0, 'Local'),
+    ];
+
+    shedWeakestRows(rows, 3);
+
+    expect(rows.map((r) => r.file.hash)).toContain('mine');
+  });
+
+  it('leaves room for the networks however many files the Library has', () => {
+    const rows = [
+      ...Array.from({ length: 50 }, (_, i) => row(`mine${i}`, 0, 'Local')),
+      ...Array.from({ length: 50 }, (_, i) => row(`kad${i}`, 30 + i, 'KAD')),
+    ];
+
+    shedWeakestRows(rows, 20);
+
+    expect(rows.filter((r) => r.result_origin === 'KAD')).toHaveLength(10);
+  });
 });
 
 describe('rememberShed', () => {

@@ -12,7 +12,7 @@
     type DownloadHistoryStatus,
   } from '$lib/api/search';
   import { startDownload } from '$lib/api/transfers';
-  import { alreadyQueuedText } from '$lib/alreadyQueued';
+  import { addedText, alreadyQueuedText } from '$lib/alreadyQueued';
   import { openTransfersAfterDownload } from '$lib/openTransfers';
   import type { DownloadHistoryStats } from '$lib/types';
   import { translateError } from '$lib/i18n';
@@ -290,7 +290,7 @@
       const res = await startDownload(hash, entry.file_name, entry.file_size, '', 0);
       if (unmounted) return;
       if (res.already_queued) toast(alreadyQueuedText(res, entry.file_name));
-      else toastSuccess(m.search_download_queued());
+      else toastSuccess(addedText(res));
       openTransfersAfterDownload(res.already_queued ? 0 : 1);
     } catch (e: unknown) {
       if (!unmounted) error = translateError(e, m.browse_download_failed());

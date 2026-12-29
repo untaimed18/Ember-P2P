@@ -100,6 +100,7 @@
   /** For downloads started from here, which are Transfers' news too. */
   const { toastSuccess: toastDownloadStarted } = toastsFor('feeds', 'downloads');
   import { menuKeydown } from '$lib/a11y';
+  import { addedManyText } from '$lib/alreadyQueued';
   import { codedErrorOf, getLocale, transferFailureReasonText, translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
   import { friendsList } from '$lib/stores/friends';
@@ -988,7 +989,7 @@
     if (downloadingFor.has(key) || !stillFollowed(feed)) return;
     downloadingFor = new Set([...downloadingFor, key]);
     try {
-      const { started, failed, error } = await downloadFeedItems(feed.publisher, feed.salt, ed2ks);
+      const { started, failed, paused, error } = await downloadFeedItems(feed.publisher, feed.salt, ed2ks);
       if (failed > 0) {
         const reason = translateError(error, m.error_operation_failed());
         toastWarning(
@@ -1004,10 +1005,12 @@
       toastDownloadStarted(
         aboutFeed(
           feed,
-          plural(started, {
-            one: () => m.feeds_download_started_one(),
-            other: () => m.feeds_downloads_started({ count: formatNumber(started) }),
-          }),
+          paused
+            ? addedManyText(started, true, formatNumber(started))
+            : plural(started, {
+                one: () => m.feeds_download_started_one(),
+                other: () => m.feeds_downloads_started({ count: formatNumber(started) }),
+              }),
         ),
       );
       // Not if the user has opened another feed meanwhile.

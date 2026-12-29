@@ -731,6 +731,17 @@ pub async fn search_files(
         return Ok(streamed_local);
     }
 
+    // Kept on a network interface that is not there, usually a VPN's, Ember is
+    // offline and takes no search. It used to fail as "channel closed". What
+    // the Library has is listed all the same.
+    if crate::net_bind::binding() == crate::net_bind::Binding::Unavailable {
+        emit_local_hits(&streamed_local);
+        return Err(coded(
+            "search_waiting_for_interface",
+            "The chosen network interface is not connected",
+        ));
+    }
+
     state
         .network_tx
         .try_send(NetworkCommand::SearchFiles {
@@ -851,7 +862,7 @@ pub async fn find_notes(
     let mut results =
         match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
             Ok(Ok(Ok(results))) => results,
-            Ok(Ok(Err(e))) => return Err(coded("search_notes_busy", e)),
+            Ok(Ok(Err(e))) => return Err(e),
             Ok(Err(e)) => {
                 return Err(coded_ctx(
                     "search_notes_search_failed",
@@ -1017,6 +1028,7 @@ pub async fn remove_published_note(
 ) -> Result<(), String> {
     crate::commands::chat_window::require_main_window(&window)?;
     let file_hash = hex::encode(parse_exact_file_hash(&file_hash)?);
+    note_network_available()?;
     let (tx, rx) = oneshot::channel();
     let busy = || coded("search_network_busy_retry", "Network is busy, please try again");
     state
@@ -1028,6 +1040,18 @@ pub async fn remove_published_note(
         Ok(Ok(Err(e))) => Err(coded_ctx("search_note_remove_failed", "Could not remove the note", e)),
         _ => Err(busy()),
     }
+}
+
+/// An error while Ember waits for the network interface it is kept on, when
+/// the network task answers nothing and trying again at once would not help.
+fn note_network_available() -> Result<(), String> {
+    if crate::net_bind::binding() == crate::net_bind::Binding::Unavailable {
+        return Err(coded(
+            "search_note_waiting_for_interface",
+            "The chosen network interface is not connected",
+        ));
+    }
+    Ok(())
 }
 
 #[ember_macros::command]
@@ -1054,6 +1078,7 @@ pub async fn publish_note(
             "Comment too long (max 4096 bytes)",
         ));
     }
+    note_network_available()?;
     if file_name.as_deref().is_some_and(|name| name.len() > 1024) {
         return Err(coded(
             "search_note_file_name_too_long",
@@ -1089,10 +1114,10 @@ pub async fn publish_note(
 
     match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
         Ok(Ok(Ok(()))) => Ok("search_note_publish_started".to_string()),
-        Ok(Ok(Err(message))) => Err(coded("search_note_publish_unavailable", message)),
+        Ok(Ok(Err(e))) => Err(e),
         Ok(Err(_)) => Err(coded(
-            "search_note_publish_failed",
-            "Network task closed the note publish acknowledgement",
+            "search_network_busy_retry",
+            "Network is busy, please try again",
         )),
         // Oneshot was delivered; the network task may still complete publish
         // after our wait. Soften timeout to a queued ack so the UI does not
@@ -2081,8 +2106,23 @@ pub async fn reset_spam_filter(state: crate::host::State<'_, AppState>) -> Resul
         let mut spam = state.spam_filter.write().await;
         spam.reset();
     }
-    if let Err(e) = SpamFilter::drain_saves(&state.spam_filter).await {
-        tracing::warn!("Failed to save spam filter after reset: {e}");
+    // Said, not only logged: unsaved, everything cleared is back at the next
+    // start, and a copy left behind still holds it.
+    let mut saved = SpamFilter::drain_saves(&state.spam_filter).await;
+    if saved.is_ok() && state.spam_filter.read().await.saving_held() {
+        saved = Err("the file cannot be read or replaced".to_string());
+    }
+    if let Err(e) = saved {
+        tracing::warn!("Failed to save the spam filter reset: {e}");
+        return Err(coded_ctx("search_spam_reset_not_saved", "Cleared for now, but it could not be saved", e));
+    }
+    let spam = state.spam_filter.clone();
+    let removed = tokio::task::spawn_blocking(move || spam.blocking_read().remove_set_aside())
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = removed {
+        tracing::warn!("Failed to delete a set-aside copy of the spam data: {e}");
+        return Err(coded_ctx("search_spam_copies_not_removed", "Cleared, but an old copy could not be deleted", e));
     }
     Ok("Spam filter learning data cleared.".to_string())
 }

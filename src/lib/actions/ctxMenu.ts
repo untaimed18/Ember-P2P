@@ -13,6 +13,10 @@ import type { Action } from 'svelte/action';
 
 const MARGIN = 8;
 
+/** On a menu taller than the window, which scrolls. `app.css` takes the blur
+ *  off it: that would hold its submenus inside it, `position: fixed` or not. */
+const SCROLLS = 'ctx-scrolls';
+
 export interface CtxMenuAnchor {
   /** Pointer position the menu should open from, in client coordinates. */
   x: number;
@@ -112,9 +116,12 @@ export const ctxMenuPosition: Action<HTMLElement, CtxMenuAnchor> = (node, anchor
 
     // Measure at the natural size: a max-height left behind by an earlier
     // placement would otherwise read as the panel's real height and let the
-    // menu keep shrinking each time it reopens near an edge.
+    // menu keep shrinking each time it reopens near an edge. Measuring it
+    // whole loses how far it was scrolled.
+    const scrolled = node.scrollTop;
     node.style.maxHeight = '';
     node.style.overflowY = '';
+    node.classList.remove(SCROLLS);
 
     // offsetWidth/offsetHeight are untransformed layout sizes.
     // getBoundingClientRect() would report the entrance scale animation
@@ -128,6 +135,8 @@ export const ctxMenuPosition: Action<HTMLElement, CtxMenuAnchor> = (node, anchor
     if (placement.maxHeight !== null) {
       node.style.maxHeight = `${placement.maxHeight}px`;
       node.style.overflowY = 'auto';
+      node.classList.add(SCROLLS);
+      node.scrollTop = scrolled;
     }
     node.style.left = `${placement.left}px`;
     node.style.top = `${placement.top}px`;
@@ -143,7 +152,11 @@ export const ctxMenuPosition: Action<HTMLElement, CtxMenuAnchor> = (node, anchor
   items?.observe(node, { childList: true, subtree: true });
 
   return {
-    update: place,
+    update(next) {
+      // Opened again elsewhere without closing: from the top, like any other.
+      if (next.x !== current.x || next.y !== current.y) node.scrollTop = 0;
+      place(next);
+    },
     destroy() {
       window.removeEventListener('resize', reflow);
       items?.disconnect();
@@ -157,10 +170,13 @@ export const ctxMenuPosition: Action<HTMLElement, CtxMenuAnchor> = (node, anchor
  * submenu panel itself; its parent element is the anchor.
  */
 export const ctxSubmenuPlacement: Action<HTMLElement> = (node) => {
+  const menu = node.closest<HTMLElement>('.ctx-menu');
+
   function place() {
     node.classList.remove('ctx-submenu-left', 'ctx-submenu-up');
-    node.style.maxHeight = '';
-    node.style.overflowY = '';
+    for (const property of ['max-height', 'overflow-y', 'position', 'inset', 'margin']) {
+      node.style.removeProperty(property);
+    }
 
     const anchor = node.parentElement?.getBoundingClientRect();
     if (!anchor) return;
@@ -176,14 +192,25 @@ export const ctxSubmenuPlacement: Action<HTMLElement> = (node) => {
       node.style.maxHeight = `${placement.maxHeight}px`;
       node.style.overflowY = 'auto';
     }
+    // A menu that scrolls cuts off what hangs out of it, so there the panel is
+    // placed on the window instead, where the rules above would have put it.
+    if (menu?.classList.contains(SCROLLS)) {
+      const left = placement.flipLeft ? anchor.left - node.offsetWidth - 2 : anchor.right + 2;
+      const top = placement.flipUp ? anchor.bottom + 5 - node.offsetHeight : anchor.top - 5;
+      node.style.position = 'fixed';
+      node.style.inset = `${Math.max(0, top)}px auto auto ${Math.max(0, left)}px`;
+      node.style.margin = '0';
+    }
   }
 
   place();
   window.addEventListener('resize', place);
+  menu?.addEventListener('scroll', place, { passive: true });
 
   return {
     destroy() {
       window.removeEventListener('resize', place);
+      menu?.removeEventListener('scroll', place);
     },
   };
 };

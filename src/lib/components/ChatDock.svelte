@@ -47,7 +47,7 @@
   import { formatBytes } from '$lib/utils';
   import { translateError } from '$lib/i18n';
   import * as m from '$lib/paraglide/messages';
-  import { alreadyQueuedText } from '$lib/alreadyQueued';
+  import { addedText, alreadyQueuedText } from '$lib/alreadyQueued';
   import { openTransfersAfterDownload } from '$lib/openTransfers';
   import { plural } from '$lib/plural';
   import IconX from '$lib/components/IconX.svelte';
@@ -656,7 +656,9 @@
       toastSuccess(
         res.already_queued
           ? alreadyQueuedText(res, offer.file_name)
-          : m.friends_offer_accepted({ name: offer.file_name }),
+          : res.paused
+            ? addedText(res, offer.file_name)
+            : m.friends_offer_accepted({ name: offer.file_name }),
       );
       openTransfersAfterDownload(res.already_queued ? 0 : 1);
     } catch (e) {

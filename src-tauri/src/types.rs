@@ -680,6 +680,9 @@ pub struct StartDownloadResponse {
     /// rather than in Transfers.
     #[serde(default)]
     pub in_feed: bool,
+    /// Added paused, as the setting asks: it does not start by itself.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

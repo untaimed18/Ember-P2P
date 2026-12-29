@@ -1547,6 +1547,13 @@ button.ctx-backdrop:active {
   backdrop-filter: blur(10px) saturate(1.1);
   -webkit-backdrop-filter: blur(10px) saturate(1.1);
 }
+/* Taller than the window, it scrolls, and its submenus are placed on the window
+   (`ctxSubmenuPlacement`): a filter here would keep them inside it. */
+[data-theme="dark"] .ctx-menu.ctx-scrolls {
+  background: var(--ctx-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 
 /*
  * Toolbar button for pane toolbars and selection bars above or below a table:

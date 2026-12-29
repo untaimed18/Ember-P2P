@@ -457,7 +457,8 @@ fn related_search_expression(co_share_term: &str) -> Vec<u8> {
 /// Lenient on purpose, since servers match substrings: any one positive term
 /// is enough. Empty — accept everything — wherever a correct row need not
 /// contain a typed word at all: a related search, a server directive, a
-/// filter-only search, and a non-ASCII term a server may fold differently.
+/// filter-only search, and a letter servers spell in ways of their own
+/// ([`crate::search::query::term_is_comparable`]).
 fn server_reply_match_terms(
     query_expr: Option<&crate::search::query::QueryExpr>,
     related: bool,
@@ -469,7 +470,7 @@ fn server_reply_match_terms(
         return Vec::new();
     }
     let terms = expr.positive_terms();
-    if terms.iter().any(|term| !term.is_ascii()) {
+    if !terms.iter().all(|term| crate::search::query::term_is_comparable(term)) {
         return Vec::new();
     }
     terms
@@ -624,6 +625,7 @@ async fn handle_command_inner(
                 min_availability: search_filters.as_ref().and_then(|f| f.min_availability),
                 server_ip: state.server_addr.map(|a| a.ip().to_string()),
                 exclude_hashes: exclude_hashes.iter().cloned().collect(),
+                cleanup_strings: crate::search::cleanup::parse_cleanup_strings(&settings.filename_cleanups),
                 // Seeded with the library hashes the caller resolved, so every
                 // streamed packet of this search scores them as files we hold
                 // rather than as rows in whatever result set they arrived in.
@@ -733,7 +735,7 @@ async fn handle_command_inner(
                         && expr.has_short_words()
                 })
                 .cloned();
-            if short_words.is_some() {
+            if short_words.as_ref().is_some_and(|expr| expr.has_unlooked_words()) {
                 emit_search_notice(app_handle, request_id, "ShortWords");
             }
             active_request.short_words = short_words;
@@ -754,10 +756,6 @@ async fn handle_command_inner(
                 max_size: search_filters.as_ref().and_then(|f| f.max_size),
                 min_availability: search_filters.as_ref().and_then(|f| f.min_availability),
             };
-            let search_expr = kad::messages::build_search_expression_with_node(
-                query_expr.as_ref().map(|expr| expr.to_wire_bytes()),
-                &search_constraints,
-            );
 
             // Which networks this search is allowed to reach, and why, lives
             // in `search_legs` — including the one rule a related search
@@ -784,6 +782,10 @@ async fn handle_command_inner(
             // it of every server in the list.
             if filter_only {
                 legs.udp = false;
+                // KAD and Ember look up a word, and there is none.
+                if method == SearchMethod::Global && state.server_connected {
+                    emit_search_notice(app_handle, request_id, "FiltersServerOnly");
+                }
             }
             // Only while connected, as eMule's global search. The page says a
             // search with no server and no KAD runs on Ember alone, and this
@@ -791,6 +793,26 @@ async fn handle_command_inner(
             if !state.server_connected {
                 legs.udp = false;
             }
+            // Each server knows only its own sources, so asked for ten of them
+            // two servers with six each would both leave the file out. With
+            // several to ask, the total is judged here as answers add up
+            // (`note_ed2k_batch_availability`), and each is asked for a quarter
+            // of it: for none, a broad search filled their answers, which they
+            // cut short, with files that would be dropped here.
+            let search_constraints = kad::messages::SearchConstraints {
+                min_availability: search_constraints
+                    .min_availability
+                    .map(|min| if legs.udp { min.div_ceil(4) } else { min }),
+                ..search_constraints
+            };
+            let kad_constraints = kad::messages::SearchConstraints {
+                min_availability: search_filters.as_ref().and_then(|f| f.min_availability),
+                ..search_constraints
+            };
+            let search_expr = kad::messages::build_search_expression_with_node(
+                query_expr.as_ref().map(|expr| expr.to_wire_bytes()),
+                &search_constraints,
+            );
 
             // --- TCP server search ---
             let mut server_asked = false;
@@ -1006,7 +1028,7 @@ async fn handle_command_inner(
                 };
                 let kad_search_expr = kad::messages::build_search_expression_with_node(
                     kad_keyword_node,
-                    &search_constraints,
+                    &kad_constraints,
                 );
                 if let Some(search) = state.search_manager.get_mut(&sid) {
                     search.search_terms_data = kad_search_expr.clone();
@@ -2641,13 +2663,14 @@ async fn handle_command_inner(
             // Refused rather than kept for later: the note would name a file
             // the user has taken off the open network.
             if !known_files.is_authoritative() {
-                let _ = tx.send(Err("Your library is still loading; retry shortly".to_string()));
+                let _ = tx.send(Err(coded("feeds_library_loading", "Your library is still loading; retry shortly")));
                 return;
             }
             if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager, &state.comment_manager).await {
-                let _ = tx.send(Err(
-                    "This file is not shared publicly, so its note was not published".to_string()
-                ));
+                let _ = tx.send(Err(coded(
+                    "search_note_not_shared",
+                    "This file is not shared publicly, so its note was not published",
+                )));
                 return;
             }
             let closest = state
@@ -2656,9 +2679,10 @@ async fn handle_command_inner(
 
             if closest.is_empty() {
                 debug!("No contacts to publish note to");
-                let _ = tx.send(Err(
-                    "No live KAD contacts available to publish note".to_string()
-                ));
+                let _ = tx.send(Err(coded(
+                    "search_no_kad_contacts",
+                    "No live KAD contacts available to publish note",
+                )));
                 return;
             }
 
@@ -2671,9 +2695,7 @@ async fn handle_command_inner(
             );
             if sid == SearchId(0) {
                 debug!("Failed to start StoreNotes search: too many active searches");
-                let _ = tx.send(Err(
-                    "KAD publish capacity is busy; retry shortly".to_string()
-                ));
+                let _ = tx.send(Err(coded("search_kad_busy", "KAD publish capacity is busy; retry shortly")));
             } else {
                 let local_note_file = {
                     let index = local_index.read().await;
@@ -4435,9 +4457,7 @@ async fn handle_command_inner(
             );
             if sid == SearchId(0) {
                 warn!("FindNotes rejected: active search cap reached");
-                let _ = tx.send(Err(
-                    "Notes search busy: too many active KAD searches".to_string()
-                ));
+                let _ = tx.send(Err(coded("search_kad_busy", "Too many active KAD searches")));
                 return;
             }
             state.pending_notes_searches.insert(sid, (request_id, tx));
@@ -6231,6 +6251,43 @@ async fn handle_command_inner(
             }
         }
 
+        NetworkCommand::MoreDownloadSources { transfer_id, file_hash, addrs } => {
+            let Some(hash) = parse_ed2k_hash16(&file_hash) else {
+                return;
+            };
+            // Asked again here: it may have ended, or become a file kept among
+            // friends, while this waited its turn.
+            let wanted = {
+                let manager = transfer_manager.read().await;
+                manager.pending_transfer_id_for_hash(&file_hash).as_deref() == Some(transfer_id.as_str())
+                    && manager.get_transfer(&transfer_id).is_some_and(|transfer| !transfer.friends_only)
+            };
+            if !wanted || crate::sharing::feed_downloads::is_feed_download(&transfer_id) {
+                return;
+            }
+            // One without sources looks again now, not at its next retry.
+            if let Some(pending) = state.pending_downloads.get_mut(&transfer_id) {
+                pending.last_search_at = None;
+            }
+            for (peer_ip, peer_port) in addrs {
+                let Ok(ip) = peer_ip.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                if !is_source_admissible(state, ip, peer_port, None) {
+                    continue;
+                }
+                source_manager.write().await.register_source(hash, ip, peer_port, None);
+                let source = ed2k::multi_source::DownloadSource {
+                    peer_ip,
+                    peer_port,
+                    available_parts: Vec::new(),
+                    peer_user_hash: None,
+                    peer_connect_options: None,
+                };
+                inject_source_into_active_transfers(state, hash, std::slice::from_ref(&transfer_id), &source, 0);
+            }
+        }
+
         // UpdateIpFilterFromUrl removed — download now happens directly in the command handler with DNS-pinned client
         NetworkCommand::SendChatMessage {
             ember_hash: friend_eh,
@@ -7536,8 +7593,16 @@ mod search_request_tests {
         assert!(server_reply_match_terms(None, false).is_empty(), "filter-only");
         let directive = parse(&format!("related::{HASH} video")).unwrap();
         assert!(server_reply_match_terms(Some(&directive), false).is_empty());
-        let accented = parse("café").unwrap();
-        assert!(server_reply_match_terms(Some(&accented), false).is_empty());
+        let own_letter = parse("straße").unwrap();
+        assert!(server_reply_match_terms(Some(&own_letter), false).is_empty());
+        // Any other word is one a late answer to another search is told by.
+        use crate::search::query::name_contains_any_term;
+        for (word, answer) in [("café", "CAFE Paris.avi"), ("война", "Война и мир.avi"), ("東京", "東京物語.avi")] {
+            let terms = server_reply_match_terms(Some(&parse(word).unwrap()), false);
+            assert!(!terms.is_empty(), "{word}");
+            assert!(name_contains_any_term(answer, &terms), "{word}");
+            assert!(!name_contains_any_term("ubuntu.iso", &terms), "{word}");
+        }
     }
 }
 

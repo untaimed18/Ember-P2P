@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import * as m from '$lib/paraglide/messages';
+import { getLocale } from '$lib/paraglide/runtime';
 import type { AppSettings, FriendOverrides, FriendStatus, WebService } from '$lib/types';
 import { flushToastActionsBeforeExit } from '$lib/stores/toast';
 import { withTimeout } from '$lib/utils';
@@ -63,6 +64,8 @@ export async function updateSettings(
   const result = await invoke<UpdateSettingsResult>('update_settings', {
     settings,
     reapproveDownloadRoot: options.reapproveDownloadRoot ?? false,
+    // The language of a question the backend may ask; the words are its own.
+    locale: getLocale(),
   });
   // Always use the canonical persisted revision, including the partial-success
   // path where runtime application was deferred because the command queue was

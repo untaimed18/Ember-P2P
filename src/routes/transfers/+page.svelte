@@ -4483,6 +4483,7 @@
     let queued = 0;
     let already = alreadyListed;
     let failed = 0;
+    let paused = false;
     let firstError: unknown;
     for (const info of links) {
       try {
@@ -4503,6 +4504,7 @@
         );
         if (res.already_queued) already += 1;
         else queued += 1;
+        paused ||= !!res.paused;
       } catch (e: unknown) {
         // One rejected link must not abandon the rest of the batch; it is
         // counted alongside the unparseable lines in the summary below. The
@@ -4520,16 +4522,14 @@
       if (firstError !== undefined) throw firstError;
       const only = links[0];
       showInfo(queued > 0
-        ? m.transfers_queued_from_clipboard({ name: only.name })
+        ? paused
+          ? m.search_added_paused_name({ name: only.name })
+          : m.transfers_queued_from_clipboard({ name: only.name })
         : m.transfers_already_in_list({ name: only.name }));
       return;
     }
-    const summary = m.transfers_paste_summary({
-      total: queued + already + ignored,
-      queued,
-      already,
-      ignored,
-    });
+    const counts = { total: queued + already + ignored, queued, already, ignored };
+    const summary = paused ? m.transfers_paste_summary_paused(counts) : m.transfers_paste_summary(counts);
     if (failed === 0) {
       showInfo(summary);
       return;

@@ -331,7 +331,7 @@ export const downloadFeedItems = (
   publisher: string,
   salt: string,
   ed2ks: string[],
-): Promise<{ started: number; failed: number; error: string | null }> =>
+): Promise<{ started: number; failed: number; paused: boolean; error: string | null }> =>
   invoke('download_feed_items', { publisher, salt, ed2ks });
 /** Cancel the feed's download of a file: what has arrived is deleted. */
 export const cancelFeedDownload = (publisher: string, salt: string, ed2k: string): Promise<void> =>

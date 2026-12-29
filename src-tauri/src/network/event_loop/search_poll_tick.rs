@@ -330,8 +330,11 @@ pub(in crate::network) async fn on_search_poll_tick(
         let sids: Vec<SearchId> = state.pending_keyword_searches.keys().cloned().collect();
         for sid in sids {
             let Some(search) = state.search_manager.get(&sid) else { continue; };
-            if search.completed { continue; }
             let Some(pending) = state.pending_keyword_searches.get(&sid) else { continue; };
+            // Its last rows go the way the others did: in the reply below they
+            // would miss the flood checks, which look at the whole search.
+            let ending = search.completed;
+            if ending && pending.last_streamed_count >= search.results.len() { continue; }
             // Of every walk the search still has, or an `OR` would show the
             // counts of its sides in turn.
             let mut unique: std::collections::HashSet<&kad::types::KadId> = std::collections::HashSet::new();
@@ -360,7 +363,7 @@ pub(in crate::network) async fn on_search_poll_tick(
                 .iter()
                 .filter(|(_, other)| other.request_id == pending.request_id)
                 .all(|(walk, _)| walk.0 >= sid.0);
-            if speaks {
+            if speaks && !ending {
                 let _ = app_handle.emit(
                     "search-progress",
                     SearchProgressEvent {
@@ -373,7 +376,7 @@ pub(in crate::network) async fn on_search_poll_tick(
             }
 
             let new_results = search.results.len();
-            if kad_keyword_batch_due(
+            if ending || kad_keyword_batch_due(
                 pending.last_streamed_count,
                 new_results,
                 pending.last_streamed_at.elapsed(),
@@ -805,6 +808,9 @@ pub(in crate::network) async fn on_search_poll_tick(
                     );
                 }
             }
+            // Made-up sizes the streamed batches were refused are not to come in
+            // with the reply. The rows on screen are out of it already.
+            dedup_streamed_batch(&mut state.active_search_request, request_id, &mut network_results);
             local_results.extend(network_results);
             if let Some(active) = state.active_search_request.as_ref() {
                 if active.request_id == request_id {

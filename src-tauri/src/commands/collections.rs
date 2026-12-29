@@ -19,6 +19,8 @@ pub struct CollectionDownloadResult {
     pub failed_count: usize,
     /// Left alone because the Library has them.
     pub in_library_count: usize,
+    /// The ones queued were added paused, as the setting asks.
+    pub paused: bool,
 }
 
 /// Native picker path for Library. Selecting a file is an explicit user
@@ -699,5 +701,6 @@ pub async fn download_collection_files(
         oversize_count,
         failed_count,
         in_library_count,
+        paused: add_paused && queued_count > 0,
     })
 }

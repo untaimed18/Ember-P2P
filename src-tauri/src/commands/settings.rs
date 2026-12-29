@@ -2073,9 +2073,14 @@ enum SaveStep {
     Ask(SaveQuestion),
 }
 
-async fn ask_before_saving(app: &crate::host::AppHandle, state: &AppState, question: &SaveQuestion) -> bool {
+async fn ask_before_saving(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    question: &SaveQuestion,
+    locale: &str,
+) -> bool {
     match question {
-        SaveQuestion::AddWebServices(added) => confirm_web_service_additions(app, added).await,
+        SaveQuestion::AddWebServices(added) => confirm_web_service_additions(app, added, locale).await,
         SaveQuestion::DeletePermanently => confirm_permanent_delete(app).await,
         SaveQuestion::ReapproveDownloadFolder(folder) => {
             download_root_reapproval_authorized(app, state.approved_roots.clone(), folder).await
@@ -2093,6 +2098,8 @@ pub async fn update_settings(
     settings: serde_json::Value,
     // Absent for every background/partial save; see the re-approval block below.
     reapprove_download_root: Option<bool>,
+    // Picks the language of a question asked here, never its words.
+    locale: Option<String>,
 ) -> Result<UpdateSettingsResult, String> {
     // Turns the IP filter, private-address blocking and anti-leech on and off
     // live, which the chat window is refused one by one.
@@ -2116,7 +2123,8 @@ pub async fn update_settings(
         match step {
             SaveStep::Saved(result) => return Ok(*result),
             SaveStep::Ask(question) => {
-                let answer = ask_before_saving(&app, &state, &question).await;
+                let answer =
+                    ask_before_saving(&app, &state, &question, locale.as_deref().unwrap_or_default()).await;
                 answers.0.push((question, answer));
             }
         }
@@ -4213,7 +4221,9 @@ async fn confirm_downloads_kept_shared(app: &crate::host::AppHandle, folders: &[
 async fn confirm_web_service_additions(
     app: &crate::host::AppHandle,
     added: &[crate::webservices::WebService],
+    locale: &str,
 ) -> bool {
+    let question = web_service_question(locale);
     let sites = added
         .iter()
         .map(|service| {
@@ -4225,16 +4235,113 @@ async fn confirm_web_service_additions(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let prompt = format!(
-        "{sites}\n\nOpening a web service for a file tells that site which file you are looking for. Ember asks once, here, and not again each time you use it.\n\nAdd it only if you recognise the site."
-    );
-    let title = if added.len() == 1 {
-        "Add this web service?"
-    } else {
-        "Add these web services?"
-    };
-    crate::host::confirm(app, crate::host::Confirm::new(title, prompt, "Add", "Cancel")).await
+    let prompt = format!("{sites}\n\n{}", question.body);
+    let title = if added.len() == 1 { question.one } else { question.several };
+    crate::host::confirm(app, crate::host::Confirm::new(title, prompt, question.add, question.cancel)).await
 }
+
+/// The question [`confirm_web_service_additions`] asks, in one language.
+struct WebServiceQuestion {
+    locale: &'static str,
+    one: &'static str,
+    several: &'static str,
+    body: &'static str,
+    add: &'static str,
+    cancel: &'static str,
+}
+
+/// In `locale`, or in English for one not listed. Kept here: a page that could
+/// word the question could word it as anything.
+fn web_service_question(locale: &str) -> &'static WebServiceQuestion {
+    WEB_SERVICE_QUESTIONS
+        .iter()
+        .find(|question| question.locale.eq_ignore_ascii_case(locale))
+        .unwrap_or(&WEB_SERVICE_QUESTIONS[0])
+}
+
+/// English first.
+static WEB_SERVICE_QUESTIONS: [WebServiceQuestion; 10] = [
+    WebServiceQuestion {
+        locale: "en",
+        one: "Add this web service?",
+        several: "Add these web services?",
+        body: "Opening a web service for a file tells that site which file you are looking for. Ember asks once, here, and not again each time you use it.\n\nAdd it only if you recognise the site.",
+        add: "Add",
+        cancel: "Cancel",
+    },
+    WebServiceQuestion {
+        locale: "de",
+        one: "Diesen Webdienst hinzufügen?",
+        several: "Diese Webdienste hinzufügen?",
+        body: "Wenn Sie einen Webdienst für eine Datei öffnen, erfährt diese Seite, nach welcher Datei Sie suchen. Ember fragt nur dieses eine Mal und nicht bei jeder Nutzung.\n\nFügen Sie nur Seiten hinzu, die Sie kennen.",
+        add: "Hinzufügen",
+        cancel: "Abbrechen",
+    },
+    WebServiceQuestion {
+        locale: "es",
+        one: "¿Añadir este servicio web?",
+        several: "¿Añadir estos servicios web?",
+        body: "Al abrir un servicio web para un archivo, ese sitio sabrá qué archivo buscas. Ember lo pregunta una sola vez, aquí, y no cada vez que lo uses.\n\nAñade solo sitios que conozcas.",
+        add: "Añadir",
+        cancel: "Cancelar",
+    },
+    WebServiceQuestion {
+        locale: "fr",
+        one: "Ajouter ce service web ?",
+        several: "Ajouter ces services web ?",
+        body: "Ouvrir un service web pour un fichier indique à ce site quel fichier vous cherchez. Ember le demande une seule fois, ici, et non à chaque utilisation.\n\nN'ajoutez que des sites que vous connaissez.",
+        add: "Ajouter",
+        cancel: "Annuler",
+    },
+    WebServiceQuestion {
+        locale: "it",
+        one: "Aggiungere questo servizio web?",
+        several: "Aggiungere questi servizi web?",
+        body: "Aprire un servizio web per un file comunica a quel sito quale file stai cercando. Ember lo chiede una sola volta, qui, e non a ogni utilizzo.\n\nAggiungi solo siti che conosci.",
+        add: "Aggiungi",
+        cancel: "Annulla",
+    },
+    WebServiceQuestion {
+        locale: "pl",
+        one: "Dodać ten serwis WWW?",
+        several: "Dodać te serwisy WWW?",
+        body: "Otwarcie serwisu WWW dla pliku informuje tę stronę, jakiego pliku szukasz. Ember pyta tylko raz, tutaj, a nie przy każdym użyciu.\n\nDodawaj tylko strony, które znasz.",
+        add: "Dodaj",
+        cancel: "Anuluj",
+    },
+    WebServiceQuestion {
+        locale: "pt-BR",
+        one: "Adicionar este serviço web?",
+        several: "Adicionar estes serviços web?",
+        body: "Abrir um serviço web para um arquivo informa ao site qual arquivo você procura. O Ember pergunta uma única vez, aqui, e não a cada uso.\n\nAdicione apenas sites que você conhece.",
+        add: "Adicionar",
+        cancel: "Cancelar",
+    },
+    WebServiceQuestion {
+        locale: "ru",
+        one: "Добавить этот веб-сервис?",
+        several: "Добавить эти веб-сервисы?",
+        body: "Открывая веб-сервис для файла, вы сообщаете этому сайту, какой файл ищете. Ember спрашивает об этом один раз, здесь, а не при каждом использовании.\n\nДобавляйте только те сайты, которые вы знаете.",
+        add: "Добавить",
+        cancel: "Отмена",
+    },
+    WebServiceQuestion {
+        locale: "zh-CN",
+        one: "添加此网络服务？",
+        several: "添加这些网络服务？",
+        body: "为文件打开网络服务会让该网站知道你在找哪个文件。Ember 只在此处询问一次，之后每次使用时不再询问。\n\n请只添加你认识的网站。",
+        add: "添加",
+        cancel: "取消",
+    },
+    WebServiceQuestion {
+        locale: "zh-TW",
+        one: "新增此網路服務？",
+        several: "新增這些網路服務？",
+        body: "為檔案開啟網路服務會讓該網站知道你在找哪個檔案。Ember 只在此處詢問一次，之後每次使用時不再詢問。\n\n請只新增你認識的網站。",
+        add: "新增",
+        cancel: "取消",
+    },
+];
 
 /// Open a link found in a message, in the default browser.
 ///

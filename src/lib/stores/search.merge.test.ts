@@ -189,6 +189,30 @@ describe('merging rows for one hash', () => {
     }
   });
 
+  it('takes the name most answers give, but not over the one on this disk', () => {
+    const named = (name: string, origin: string, renames?: boolean) =>
+      ({ ...row('ii', 700, origin, name), clean_name: `clean ${name}`, renames });
+    const { requestId } = openSearchTab('names', 'global');
+    appendSearchResults(requestId, [named('wrong.avi', 'UDP')]);
+    appendSearchResults(requestId, [named('Film.avi', 'KAD')]);
+    expect(tabRows(requestId)[0].file.name).toBe('wrong.avi');
+    appendSearchResults(requestId, [named('Film.avi', 'Server', true)]);
+    let [shown] = tabRows(requestId);
+    expect([shown.file.name, shown.clean_name, shown.other_names]).toEqual(['Film.avi', 'clean Film.avi', ['wrong.avi']]);
+
+    appendSearchResults(requestId, [named('Mine.avi', 'Local')]);
+    appendSearchResults(requestId, [named('Film.avi', 'UDP', true)]);
+    [shown] = tabRows(requestId);
+    expect([shown.file.name, shown.clean_name]).toEqual(['Mine.avi', 'clean Mine.avi']);
+  });
+
+  it('changes the file type with the name', () => {
+    const { requestId } = openSearchTab('types', 'global');
+    appendSearchResults(requestId, [{ ...row('jj', 700, 'UDP', 'Film.avi'), file_type: 'Video' }]);
+    appendSearchResults(requestId, [{ ...row('jj', 700, 'KAD', 'Film.exe'), file_type: 'Program', renames: true }]);
+    expect(tabRows(requestId)[0].file_type).toBe('Program');
+  });
+
   it('finds no rival for a file listed at one size', () => {
     const { requestId } = openSearchTab('plain', 'global');
     appendSearchResults(requestId, [row('ff', 700, 'KAD'), row('gg', 800, 'UDP')]);

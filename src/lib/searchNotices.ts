@@ -15,6 +15,7 @@ export const SEARCH_NOTICES: ReadonlySet<string> = new Set([
   'ServerNoAnswer',
   'ServerNoLargeFiles',
   'NetworkNoKeyword',
+  'FiltersServerOnly',
   'ShortWords',
   'OrLimit',
   'ServerDropped',

@@ -170,12 +170,30 @@ static RE_SERIES_SE: LazyLock<Regex> =
 static RE_SERIES_X: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s._-])(\d{1,2})x(\d{2,3})(?:$|[\s._-])").unwrap());
 static RE_SERIES_WORDY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bseason[\s._-]*(\d{1,2})[\s._-]*(?:episode|ep)[\s._-]*(\d{1,3})\b").unwrap()
+    let (season, episode) = (SEASON_WORDS.join("|"), EPISODE_WORDS.join("|"));
+    Regex::new(&format!(
+        r"(?i)\b(?:{season})[\s._-]*(\d{{1,2}})[\s.,_-]*(?:{episode}|ep)[\s._-]*(\d{{1,3}})\b"
+    ))
+    .unwrap()
 });
-static RE_SERIES_EP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bep(?:isode)?[\s._-]?(\d{1,3})\b").unwrap());
+/// Russian counts first: `2 сезон 11 серия`.
+static RE_SERIES_COUNTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(\d{1,2})[\s._-]*сезон[\s.,_-]*(\d{1,3})[\s._-]*(?:серия|эпизод|выпуск)\b").unwrap()
+});
+static RE_SERIES_EP: LazyLock<Regex> = LazyLock::new(|| {
+    let episode = EPISODE_WORDS.join("|");
+    Regex::new(&format!(r"(?i)\b(?:{episode}|ep)[\s._-]?(\d{{1,3}})\b")).unwrap()
+});
+/// Chinese writes them around the number, with nothing between them and the
+/// title: `剧名第2季第11集`.
+static RE_SERIES_CJK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:第\s*(\d{1,2})\s*季.*?)?第\s*(\d{1,3})\s*[集话話回]").unwrap());
+static RE_VOLUME_CJK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"第\s*(\d{1,3})\s*[部卷冊册]").unwrap());
+static RE_MARKER_CJK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"第\s*([0-9一二三四五六七八九十百]+)\s*([季集话話回部卷冊册])(度?)").unwrap());
 static RE_VOLUME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:cd|disc|disk|part|pt|vol|volume)[\s._-]*(\d{1,3})\b").unwrap()
+    let volume = VOLUME_WORDS.join("|");
+    Regex::new(&format!(r"(?i)\b(?:{volume})[\s._-]*(\d{{1,3}})\b")).unwrap()
 });
 /// A bracketed segment: `[Group]`, `(2019)`, `{CRC}`. In release names these
 /// are essentially always metadata, so they are dropped wholesale.
@@ -291,7 +309,18 @@ const WEAK_NOISE_TOKENS: &[&str] = &[
 
 /// Words that introduce a numbered volume. Only a boundary when a number
 /// follows, so `Part of Me` keeps its title but `Part 2` does not.
-const VOLUME_WORDS: &[&str] = &["cd", "disc", "disk", "part", "pt", "vol", "volume"];
+const VOLUME_WORDS: &[&str] = &[
+    "cd", "disc", "disk", "part", "pt", "vol", "volume", "teil", "parte", "partie", "część", "czesc",
+    "часть", "том", "tom", "tome", "tomo", "disco", "disque", "płyta", "plyta", "диск",
+];
+
+/// Words for a season and for an episode, in the languages Ember speaks. Also
+/// only a boundary beside a number.
+const SEASON_WORDS: &[&str] = &["season", "staffel", "temporada", "saison", "stagione", "sezon", "сезон"];
+const EPISODE_WORDS: &[&str] = &[
+    "episode", "folge", "capítulo", "capitulo", "episodio", "episódio", "épisode", "puntata", "odcinek",
+    "серия", "эпизод", "выпуск",
+];
 
 /// Split a filename into `(stem, lowercase_extension)`.
 ///
@@ -349,6 +378,12 @@ fn detect_series(stem: &str) -> Option<SeriesMarker> {
     if let Some(c) = RE_SERIES_WORDY.captures(stem) {
         return from(c);
     }
+    if let Some(c) = RE_SERIES_COUNTED.captures(stem) {
+        return from(c);
+    }
+    if let Some(c) = RE_SERIES_CJK.captures(stem) {
+        return from(c);
+    }
     if let Some(c) = RE_SERIES_X.captures(stem) {
         return from(c);
     }
@@ -364,7 +399,7 @@ fn detect_series(stem: &str) -> Option<SeriesMarker> {
 }
 
 fn detect_volume(stem: &str) -> Option<VolumeMarker> {
-    RE_VOLUME.captures(stem).and_then(|c| {
+    RE_VOLUME.captures(stem).or_else(|| RE_VOLUME_CJK.captures(stem)).and_then(|c| {
         c.get(1)
             .and_then(|m| m.as_str().parse().ok())
             .map(|number| VolumeMarker { number })
@@ -380,7 +415,16 @@ fn detect_year(stem: &str) -> Option<u16> {
 fn normalize(stem: &str) -> String {
     let without_brackets = RE_BRACKETED.replace_all(stem, " ");
     let without_audio = RE_DOTTED_AUDIO.replace_all(&without_brackets, " ");
-    without_audio
+    // A word of its own, or it stays glued to the title before it. `第一季度` is
+    // a quarter of a year, not a season.
+    RE_MARKER_CJK
+        .replace_all(&without_audio, |found: &regex::Captures<'_>| {
+            if found[3].is_empty() {
+                format!(" 第{}{} ", &found[1], &found[2])
+            } else {
+                found[0].to_string()
+            }
+        })
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '\'' {
@@ -487,7 +531,14 @@ fn boundary_at(tokens: &[&str], i: usize, release_year_idx: Option<usize>) -> bo
         }
     }
     // `season 2`, `episode 11`
-    if matches!(tok, "season" | "episode") && next.is_some_and(is_all_digits) {
+    if (SEASON_WORDS.contains(&tok) || EPISODE_WORDS.contains(&tok)) && next.is_some_and(is_all_digits) {
+        return true;
+    }
+    // `2 сезон`, `11 серия`
+    if is_index_number(tok) && matches!(next, Some("сезон" | "серия" | "эпизод" | "выпуск")) {
+        return true;
+    }
+    if RE_MARKER_CJK.captures(tok).is_some_and(|found| found[0] == *tok && found[3].is_empty()) {
         return true;
     }
     // `cd1`, and the split form `cd` + `1`. Every word is tried: `vol` is the
@@ -496,10 +547,13 @@ fn boundary_at(tokens: &[&str], i: usize, release_year_idx: Option<usize>) -> bo
         let Some(rest) = tok.strip_prefix(word) else {
             continue;
         };
-        if !rest.is_empty() && is_all_digits(rest) {
+        if is_index_number(rest) {
             return true;
         }
-        if rest.is_empty() && next.is_some_and(is_all_digits) {
+        // Not a year: `Disco 2000` is a title, and so is `Italo Disco 90`.
+        let limit = if matches!(*word, "disco" | "tom") { 20 } else { 999 };
+        let counts = |n: &str| is_index_number(n) && n.parse::<u32>().is_ok_and(|n| n <= limit);
+        if rest.is_empty() && next.is_some_and(counts) {
             return true;
         }
     }
@@ -773,6 +827,40 @@ mod tests {
             assert_eq!(marker.season, season, "season for {name}");
             assert_eq!(marker.episode, episode, "episode for {name}");
         }
+    }
+
+    #[test]
+    fn reads_the_markers_of_every_language_ember_speaks() {
+        for (name, title, season, episode) in [
+            ("Die Serie - Staffel 2, Folge 11.mkv", "die serie", Some(2), 11),
+            ("La Serie Temporada 2 Capítulo 11.avi", "la serie", Some(2), 11),
+            ("La.Serie.Saison.2.Épisode.11.mkv", "la serie", Some(2), 11),
+            ("La Serie Stagione 2 Episodio 11.mkv", "la serie", Some(2), 11),
+            ("Serial Sezon 2 Odcinek 11.avi", "serial", Some(2), 11),
+            ("Сериал 2 сезон 11 серия.avi", "сериал", Some(2), 11),
+            ("Сериал Сезон 2 Серия 11.avi", "сериал", Some(2), 11),
+            ("电视剧名第2季第11集.mkv", "电视剧名", Some(2), 11),
+            ("Die Serie Folge 7.mkv", "die serie", None, 7),
+        ] {
+            let read = analyze(name);
+            assert_eq!(read.title, title, "title of {name}");
+            assert_eq!(read.series, Some(SeriesMarker { season, episode }), "series of {name}");
+        }
+        for (name, title) in [
+            ("Der Film Teil 2.avi", "der film"),
+            ("El Libro Parte 2.mp3", "el libro"),
+            ("Книга Том 2.mp3", "книга"),
+            ("Film Część 2.avi", "film"),
+            ("电影名第2部.mkv", "电影名"),
+        ] {
+            let read = analyze(name);
+            assert_eq!(read.title, title, "title of {name}");
+            assert_eq!(read.volume, Some(VolumeMarker { number: 2 }), "volume of {name}");
+        }
+        assert_eq!(analyze("Disco 2000 1995.mp3").title, "disco 2000");
+        assert_eq!(analyze("Tom Sawyer.mkv").title, "tom sawyer");
+        assert_eq!(analyze("Italo Disco 90.mp3").title, "italo disco");
+        assert_eq!(analyze("公司第一季度报告.pdf").title, "公司第一季度报告");
     }
 
     #[test]

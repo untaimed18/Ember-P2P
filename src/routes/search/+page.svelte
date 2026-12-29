@@ -96,7 +96,8 @@
   import { fade, scale, slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import * as m from '$lib/paraglide/messages';
-  import { alreadyQueuedText } from '$lib/alreadyQueued';
+  import { addedManyText, addedText, alreadyQueuedText } from '$lib/alreadyQueued';
+  import { libraryCommentStays } from '$lib/api/comments';
   import {
     translateError,
     degradedReasonText,
@@ -801,6 +802,7 @@
   );
   function revealSpamInTab() {
     spamRevealedTabId = get(activeSearchTabId);
+    refocusIfLost(() => resultsTableEl);
   }
   let hideOwned = $state<boolean>(false);
 
@@ -1105,7 +1107,13 @@
     const onUp = () => {
       const widths = dragWidths;
       endColumnResize?.();
-      if (widths) keepWidths(widths);
+      if (!widths) return;
+      keepWidths(widths);
+      // Let go over the header, the drag ends in a click on it, which sorted
+      // the table. That click comes before any timer.
+      const swallow = (e: MouseEvent) => e.stopPropagation();
+      window.addEventListener('click', swallow, { capture: true, once: true });
+      setTimeout(() => window.removeEventListener('click', swallow, { capture: true }));
     };
     endColumnResize = () => {
       document.body.style.cursor = cursor;
@@ -1120,6 +1128,23 @@
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     window.addEventListener('blur', onUp);
+  }
+
+  const RESIZE_STEP = 10;
+
+  /** Left and Right move the edge that has focus. */
+  function onResizeKeydown(event: KeyboardEvent, index: number) {
+    // The header it is in would sort on these, and the rows answer to them.
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    event.stopPropagation();
+    const start = measuredWidths();
+    if (start) keepWidths(moveColumnEdge(shownColumns, start, index, event.key === 'ArrowRight' ? RESIZE_STEP : -RESIZE_STEP));
   }
 
   /** What a cell's contents take up, clipped or not. */
@@ -1814,6 +1839,7 @@
       case 'ServerNoAnswer': return m.search_notice_server_no_answer();
       case 'ServerNoLargeFiles': return m.search_notice_server_no_large_files();
       case 'NetworkNoKeyword': return m.search_notice_library_only();
+      case 'FiltersServerOnly': return m.search_notice_filters_server_only();
       case 'ShortWords': return m.search_notice_short_words();
       case 'OrLimit': return m.search_notice_or_limit();
       case 'ServerDropped': return m.search_notice_server_dropped();
@@ -2446,17 +2472,17 @@
           cmp = completeSourcesForSort(a) - completeSourcesForSort(b);
           break;
         case 'codec':
-          cmp = sortCollator.compare(a.media?.codec ?? '', b.media?.codec ?? '');
-          break;
         case 'artist':
-          cmp = sortCollator.compare(a.media?.artist ?? '', b.media?.artist ?? '');
-          break;
         case 'album':
-          cmp = sortCollator.compare(a.media?.album ?? '', b.media?.album ?? '');
+        case 'title': {
+          const mine = a.media?.[sortField] ?? '';
+          const theirs = b.media?.[sortField] ?? '';
+          // Most rows have none: last whichever way the column goes, or the
+          // ones that do were pages down.
+          if (!mine !== !theirs) return mine ? -1 : 1;
+          cmp = sortCollator.compare(mine, theirs);
           break;
-        case 'title':
-          cmp = sortCollator.compare(a.media?.title ?? '', b.media?.title ?? '');
-          break;
+        }
         case 'first_seen':
           // A date not known yet sorts as the oldest, so newest-first leads
           // with what has a date.
@@ -2979,8 +3005,7 @@
   }
 
   /**
-   * Arrow-key navigation across search tabs, matching WAI-ARIA tablist
-   * guidance: Left/Right move, Home/End jump to ends, and focus follows
+   * Arrow-key navigation across search tabs: Left/Right move, Home/End jump to ends, and focus follows
    * selection so the selected tab is always the one activated.
    */
   function onTabKeydown(e: KeyboardEvent, tabId: string) {
@@ -3062,6 +3087,7 @@
       return;
     }
     clearSearchTimeoutForRequest(tab.requestId);
+    refocusIfLost(() => searchTabButton(get(activeSearchTabId)));
   }
 
   function requestCloseSearchTab(tab: SearchTab) {
@@ -3111,7 +3137,7 @@
     for (const tab of [...closing.filter((t) => t.id !== active), ...closing.filter((t) => t.id === active)]) {
       performCloseSearchTab(tab);
     }
-    refocusIfLost(() => document.querySelector<HTMLElement>('.search-area .search-bar input'));
+    refocusIfLost(queryInput);
   }
 
   function performCloseSearchTab(tab: SearchTab) {
@@ -3120,10 +3146,7 @@
     closeSearchTab(tab.id);
     searchPageView.scrollByTab.delete(tab.id);
     // Its × went with it.
-    refocusIfLost(() => {
-      const id = get(activeSearchTabId);
-      return id ? document.querySelector<HTMLElement>(`[data-search-tab-id="${CSS.escape(id)}"]`) : null;
-    });
+    refocusIfLost(() => searchTabButton(get(activeSearchTabId)));
     // The closed tab's result hashes are no longer referenced; drop their
     // history bookkeeping so it doesn't accumulate across the session.
     pruneHistoryToVisible();
@@ -3518,6 +3541,7 @@
     if (!t || t.isSearching || !t.canSearchMore || searchMoreBusy) return;
     const requestId = t.requestId;
     searchMoreBusy = true;
+    refocusIfLost(() => resultsTableEl ?? queryInput());
     // Shown as searching straight away, so a second click has nothing to press.
     patchSearchTabByRequestId(requestId, (tab) => ({
       ...tab,
@@ -3583,6 +3607,8 @@
   async function stopSearch(tabId?: string) {
     const t = tabId != null ? get(searchTabs).find((tab) => tab.id === tabId) ?? null : activeTab;
     if (!t?.isSearching) return;
+    // The Stop pressed goes with the search it stopped.
+    refocusIfLost(() => (tabId != null ? searchTabButton(tabId) : resultsTableEl ?? queryInput()));
     const stoppedId = t.requestId;
     clearSearchTimeoutForRequest(stoppedId);
     // The tab stops now; the cancel, which a busy network can hold for ten
@@ -3645,6 +3671,15 @@
     // search found nothing.
     searchTabs.update((tabs) => tabs.map((tab) =>
       tab.id === id ? { ...tab, error: null, interruption: tab.interruption ?? tab.error ?? undefined } : tab));
+    refocusIfLost(() => resultsTableEl ?? queryInput());
+  }
+
+  function queryInput(): HTMLElement | null {
+    return document.querySelector<HTMLElement>('.search-area .search-bar input');
+  }
+
+  function searchTabButton(id: string | null): HTMLElement | null {
+    return id ? document.querySelector<HTMLElement>(`[data-search-tab-id="${CSS.escape(id)}"]`) : null;
   }
 
   /**
@@ -3947,10 +3982,13 @@
     const requestId = notesRequestId;
     try {
       await removePublishedNote(hash);
+      const removed = (await libraryCommentStays(hash))
+        ? `${m.search_note_removed()} ${m.search_note_library_stays()}`
+        : m.search_note_removed();
       if (requestId === notesRequestId) {
-        showPublishMessage(m.search_note_removed(), true, 6000);
+        showPublishMessage(removed, true, 9000);
       } else {
-        addToast('success', m.search_note_removed());
+        addToast('success', removed);
       }
     } catch (e: unknown) {
       addToast('error', translateError(e, m.search_publish_failed()));
@@ -4257,9 +4295,12 @@
         // feed's perhaps, and it has a category of its own.
         addDownloadToast('success', alreadyQueuedText(res));
       } else if (category && (await setStartedCategory([res.transfer_id], category))) {
-        addDownloadToast('success', m.search_download_queued_in_category({ category: downloadCategoryLabel(category) }));
+        const label = { category: downloadCategoryLabel(category) };
+        addDownloadToast('success', res.paused
+          ? m.search_added_paused_in_category(label)
+          : m.search_download_queued_in_category(label));
       } else {
-        addDownloadToast('success', m.search_download_queued());
+        addDownloadToast('success', addedText(res));
       }
       openTransfersAfterDownload(res.already_queued ? 0 : 1);
     } catch (e: unknown) {
@@ -4316,6 +4357,7 @@
     // `hasActiveFilters` can show for an entirely unrelated filter — into
     // spam hiding being off for every future session.
     clearFilterText();
+    refocusIfLost(() => document.getElementById('filter-text'));
   }
 
   /**
@@ -4374,7 +4416,11 @@
       if (destroyed) return;
       const active = document.activeElement;
       if (active instanceof HTMLElement && active !== document.body && document.contains(active)) return;
-      target()?.focus();
+      const el = target();
+      // Neither with the recent searches dropping open, nor the list moving to
+      // put its own top edge in view.
+      if (el && el === queryInput()) searchBar?.focusInput({ showRecent: false });
+      else el?.focus({ preventScroll: el === resultsTableEl });
     };
     requestAnimationFrame(() => requestAnimationFrame(attempt));
     safeTimeout(attempt, 300);
@@ -4771,6 +4817,7 @@
       few: () => m.search_confirm_clear_message_few({ count: formatNumber(tab.results.length) }),
       other: () => m.search_confirm_clear_message_other({ count: formatNumber(tab.results.length) }),
     });
+    if (tab.isSearching) confirmMessage += ` ${m.search_confirm_clear_stops()}`;
     confirmOpen = true;
   }
 
@@ -4801,6 +4848,7 @@
   function performClearResults(tabId: string) {
     const tab = get(searchTabs).find((t) => t.id === tabId);
     if (!tab) return;
+    refocusIfLost(queryInput);
     const oldRequestId = tab.requestId;
     continuedRequestIds.delete(oldRequestId);
     if (tab.isSearching) {
@@ -5131,6 +5179,12 @@
     lastCheckedKey = null;
   }
 
+  /** Clear selection, whose button goes with the bar it is on. */
+  function dropSelection() {
+    clearChecked();
+    refocusIfLost(() => resultsTableEl);
+  }
+
   // --- eD2K links ---
   // Copying links is how a search result gets shared or handed to another
   // client, so it works on one row, on the ticked rows, and on the whole
@@ -5296,6 +5350,7 @@
     bulkDownloadHasFailures = false;
 
     let queued = 0;
+    let addedPaused = false;
     let failed = 0;
     let skippedLocal = 0;
     /** Those of them that could be downloaded all the same. */
@@ -5362,6 +5417,7 @@
             alreadyQueued++;
           } else {
             queued++;
+            addedPaused ||= !!res.paused;
             started.push(res.transfer_id);
           }
         } catch (e) {
@@ -5396,7 +5452,10 @@
     }
 
     const parts: string[] = [];
-    if (queued > 0) parts.push(m.search_bulk_queued({ count: formatNumber(queued) }));
+    if (queued > 0) {
+      const count = formatNumber(queued);
+      parts.push(addedPaused ? m.search_bulk_paused({ count }) : m.search_bulk_queued({ count }));
+    }
     if (alreadyQueued > 0) parts.push(m.search_bulk_already_queued({ count: formatNumber(alreadyQueued) }));
     if (skippedLocal > 0) parts.push(m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
     if (failed > 0) {
@@ -5418,17 +5477,13 @@
     if (queued > 0 && failed === 0) {
       const count = formatNumber(queued);
       const local = formatNumber(skippedLocal);
-      addDownloadToast('success', skippedLocal > 0
+      addDownloadToast('success', skippedLocal > 0 && !addedPaused
         ? plural(queued, {
             one: () => m.search_bulk_queued_with_local_one({ local, count }),
             oneShowsCount: true,
             other: () => m.search_bulk_queued_with_local_other({ count, local }),
           })
-        : plural(queued, {
-            one: () => m.search_bulk_queued_one({ count }),
-            oneShowsCount: true,
-            other: () => m.search_bulk_queued_other({ count }),
-          }));
+        : addedManyText(queued, addedPaused, count));
     } else if (queued === 0 && alreadyQueued > 0 && failed === 0) {
       addDownloadToast('info', m.search_already_in_queue());
     } else if (failed > 0) {
@@ -5439,13 +5494,14 @@
       const details = shown.join(' · ');
       const queuedText = formatNumber(queued);
       const failedText = formatNumber(failed);
-      addToast('error', queued > 0
+      const added = queued > 0 && addedPaused ? `${addedManyText(queued, true, queuedText)} · ` : '';
+      addToast('error', queued > 0 && !addedPaused
         ? plural(failed, {
             one: () => m.search_bulk_failed_summary_queued_one({ queued: queuedText, details, failed: failedText }),
             oneShowsCount: true,
             other: () => m.search_bulk_failed_summary_queued_other({ failed: failedText, queued: queuedText, details }),
           })
-        : plural(failed, {
+        : added + plural(failed, {
             one: () => m.search_bulk_failed_summary_one({ details, failed: failedText }),
             oneShowsCount: true,
             other: () => m.search_bulk_failed_summary_other({ failed: failedText, details }),
@@ -5633,6 +5689,21 @@
     void copyResultLink(cursorRow);
     return;
   }
+  // Ctrl+A ticks every row listed and Ctrl+D none, as on the Library page.
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (isShortcutLetter(e, 'a') || isShortcutLetter(e, 'd'))) {
+    if (isTextEntry(e.target)) return;
+    if (confirmOpen || networkAlertOpen || selectedResult || contextMenu || showColumnMenu) return;
+    if (isShortcutLetter(e, 'a')) {
+      if (filteredResults.length === 0) return;
+      checkedKeys = new Set([...checkedKeys, ...filteredResults.map((r) => resultKey(r))]);
+      lastCheckedKey = null;
+    } else {
+      if (checkedCount === 0) return;
+      dropSelection();
+    }
+    e.preventDefault();
+    return;
+  }
   // Already answered by the control that has focus (the tab strip, a sort
   // header), or meant for a field, a dialog or a menu.
   if (e.defaultPrevented) return;
@@ -5750,7 +5821,9 @@
 </div>
 
 {#if $searchTabs.length > 0}
-  <div class="search-tabs" role="tablist" aria-label={m.search_sessions_aria()} bind:this={tabStripEl}>
+  <!-- A group of buttons, not a tablist: that may hold nothing but its tabs, and
+       each of these has a Stop or Close beside it. -->
+  <div class="search-tabs" role="group" aria-label={m.search_sessions_aria()} bind:this={tabStripEl}>
     {#each $searchTabs as tab (tab.id)}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -5772,8 +5845,7 @@
           data-search-tab-id={tab.id}
           onclick={() => selectSearchTab(tab.id)}
           onkeydown={(e) => onTabKeydown(e, tab.id)}
-          role="tab"
-          aria-selected={tab.id === $activeSearchTabId}
+          aria-current={tab.id === $activeSearchTabId ? 'true' : undefined}
           tabindex={tab.id === $activeSearchTabId ? 0 : -1}
         >
           <span class="search-tab-label">{searchTabLabel(tab)}</span>
@@ -5798,7 +5870,7 @@
               class="search-tab-action search-tab-stop"
               onclick={() => stopSearch(tab.id)}
               title={m.search_stop_tab()}
-              aria-label={m.search_stop_tab_aria()}
+              aria-label={m.search_stop_tab_aria({ name: searchTabLabel(tab) })}
             >
               <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true">
                 <rect x="4" y="4" width="8" height="8" rx="1.75"/>
@@ -5823,7 +5895,7 @@
             class="search-tab-action search-tab-close"
             onclick={() => requestCloseSearchTab(tab)}
             title={m.search_close_tab()}
-            aria-label={m.search_close_tab_aria()}
+            aria-label={m.search_close_tab_aria({ name: searchTabLabel(tab) })}
           >
             <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/>
@@ -5855,7 +5927,7 @@
           class="filter-text-input"
         />
         {#if filterTextInput}
-          <button type="button" class="filter-text-clear" onclick={clearFilterText} title={m.search_clear_filter_text()} aria-label={m.search_clear_filter_text()}>
+          <button type="button" class="filter-text-clear" onclick={() => { clearFilterText(); document.getElementById('filter-text')?.focus(); }} title={m.search_clear_filter_text()} aria-label={m.search_clear_filter_text()}>
             <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
               <line x1="3.5" y1="3.5" x2="10.5" y2="10.5"/>
               <line x1="10.5" y1="3.5" x2="3.5" y2="10.5"/>
@@ -6300,6 +6372,7 @@
       role="grid"
       tabindex="0"
       aria-label={m.search_results_grid_aria()}
+      aria-multiselectable="true"
       aria-rowcount={filteredResults.length + 1}
       aria-activedescendant={cursorRowId}
       bind:this={resultsTableEl}
@@ -6344,15 +6417,26 @@
             >
               <span class="th-label">{column.label}{sortKey ? sortIndicator(sortKey) : ''}</span>
               {#if index < shownColumns.length - 1}
-                <button
-                  type="button"
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+                <div
                   class="col-resize-handle"
-                  tabindex="-1"
+                  role="separator"
+                  tabindex="0"
+                  aria-orientation="vertical"
+                  aria-valuenow={Math.round(fittedWidths?.[column.key] ?? column.width)}
+                  aria-valuemin={column.minWidth}
+                  aria-valuemax={Math.max(column.minWidth, Math.round(columnRoom))}
+                  onfocus={(e) => {
+                    // Not sized by hand yet, the width is the table's own.
+                    const width = measuredWidths()?.[column.key];
+                    if (width) e.currentTarget.setAttribute('aria-valuenow', String(Math.round(width)));
+                  }}
                   aria-label={m.transfers_resize_column({ name: column.label })}
                   onmousedown={(e) => beginColumnResize(e, index)}
                   ondblclick={(e) => fitColumnToContents(e, index)}
                   onclick={(e) => e.stopPropagation()}
-                ></button>
+                  onkeydown={(e) => onResizeKeydown(e, index)}
+                ></div>
               {/if}
             </th>
           {/each}
@@ -6380,6 +6464,7 @@
             id={resultRowId(rKey)}
             class="result-row {dlRowClass(dlTransfer)}"
             aria-rowindex={idx + 2}
+            aria-selected={checkedKeys.has(rKey)}
             class:row-alt={(idx & 1) === 1}
             class:spam-row={result.is_spam}
             class:row-checked={checkedKeys.has(rKey)}
@@ -7069,7 +7154,7 @@
               <label for="note-comment">{m.search_comment_label()}</label>
               <span class="note-comment-field">
                 <input id="note-comment" type="text" maxlength="128" bind:value={noteComment} placeholder={m.search_comment_placeholder()} />
-                <span class="dlg-count" aria-hidden="true">{[...noteComment].length}/128</span>
+                <span class="dlg-count" aria-hidden="true">{noteComment.length}/128</span>
               </span>
               <p class="note-public">
                 {m.search_note_public_hint()}
@@ -7116,15 +7201,15 @@
   <!-- Under the list, not above it: opening there, it pushed every row down
        under a pointer about to tick the next one. -->
   <div class="bulk-actions" bind:offsetHeight={bulkBarHeight} role="toolbar" aria-label={m.search_bulk_actions_aria()} in:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}>
-    <span class="bulk-count">{m.search_bulk_selected({ count: formatNumber(checkedCount) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
-    <button class="bulk-download-btn" onclick={() => downloadChecked()} disabled={bulkDownloadPending}>
+    <span class="bulk-count">{plural(checkedCount, { one: () => m.search_bulk_selected_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_selected_other({ count: formatNumber(checkedCount) }) })}<span class="bulk-size"> · {formatSize(checkedTotalSize)}</span></span>
+    <button class="bulk-download-btn" onclick={() => void downloadChecked().finally(() => refocusIfLost(() => resultsTableEl))} disabled={bulkDownloadPending}>
       {bulkDownloadPending ? m.search_downloading_ellipsis() : plural(checkedCount, { one: () => m.search_bulk_download_one({ count: formatNumber(checkedCount) }), oneShowsCount: true, other: () => m.search_bulk_download_other({ count: formatNumber(checkedCount) }) })}
     </button>
     <button class="secondary bulk-copy-btn" onclick={copyCheckedLinks} disabled={copyingLinks !== null} aria-busy={copyingLinks === 'checked'} title={m.search_bulk_copy_links_title()}>
       {copyingLinks === 'checked' ? m.library_copying() : plural(checkedCount, { one: m.search_bulk_copy_link_one, other: () => m.search_bulk_copy_links_other({ count: formatNumber(checkedCount) }) })}
     </button>
-    <button class="secondary bulk-spam-btn" onclick={() => void markCheckedSpam()} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
-    <button class="secondary bulk-clear-btn" onclick={clearChecked} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
+    <button class="secondary bulk-spam-btn" onclick={() => void markCheckedSpam().finally(() => refocusIfLost(() => resultsTableEl))} disabled={bulkSpamPending} aria-busy={bulkSpamPending}>{m.search_mark_spam()}</button>
+    <button class="secondary bulk-clear-btn" onclick={dropSelection} title={m.search_clear_selection_title()}>{m.search_clear_selection()}</button>
     {#if bulkDownloadMessage}
       <span class={bulkDownloadHasFailures ? 'error-msg' : 'success-msg'}>{bulkDownloadMessage}</span>
     {/if}
@@ -8263,7 +8348,16 @@
     background: var(--border);
   }
 
+  .col-resize-handle:focus {
+    outline: none;
+  }
+
+  .col-resize-handle:focus-visible::after {
+    width: 2px;
+  }
+
   .col-resize-handle:hover::after,
+  .col-resize-handle:focus-visible::after,
   th.resizing .col-resize-handle::after {
     background: var(--accent);
   }

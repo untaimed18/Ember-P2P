@@ -15,6 +15,9 @@ const SPAM_SIMILARNAME_HIT: u32 = 30;
 const SPAM_SIMILARNAME_NEARHIT: u32 = 20;
 const SPAM_SIMILARNAME_FARHIT: u32 = 10;
 const SPAM_SIMILARSIZE_HIT: u32 = 10;
+/// The same, beside the exact and distinctive name of a marked file: with
+/// [`SPAM_FULLNAME_HIT`] enough on Balanced.
+const SPAM_NAMED_COPY_SIZE_HIT: u32 = SEARCH_SPAM_THRESHOLD - SPAM_FULLNAME_HIT;
 const SPAM_UDPSERVERRES_HIT: u32 = 30;
 const SPAM_UDPSERVERRES_NEARHIT: u32 = 15;
 const SPAM_UDPSERVERRES_FARHIT: u32 = 5;
@@ -520,7 +523,9 @@ impl BatchSpamContext {
     /// whole coordinated flood beside it. What a re-score exists to move is the
     /// learned-data signals; the batch ones are facts about the search, which
     /// the re-score has not seen change, so they are re-applied as they were.
-    /// Read from `spam_reason_details`, the only place a row records them.
+    /// Read from `spam_reason_details`, where the page puts back those a pass
+    /// without the filter or on Relaxed left out (`BATCH_CODES` in
+    /// `stores/search.ts`).
     ///
     /// Still gated like the live signals: a profile without network signals
     /// drops them, and an explicit Mark not spam or an owned file outranks them.
@@ -1099,6 +1104,7 @@ macro_rules! spam_reason_codes {
 
 spam_reason_codes! {
     NotSpamMarked => "not_spam_marked", "Manually marked as not spam";
+    DownloadedFile => "downloaded_file", "You finished downloading this file";
     OwnedFile => "owned_file", "Already in your Library";
     KnownHash => "known_hash", "Known spam hash (+{weight})";
     ExactFilename => "exact_filename", "Exact spam filename match (+{weight})";
@@ -1977,6 +1983,11 @@ impl SpamFilter {
         self.has_unsaved_changes() && !self.persist_blocked
     }
 
+    /// Whether nothing can be saved for now, over an unreadable file.
+    pub fn saving_held(&self) -> bool {
+        self.persist_blocked
+    }
+
     /// Whether this session holds changes not yet on disk, saveable or not.
     /// A periodic flush keyed on this reaches [`Self::retry_blocked_load`]
     /// while saving is held back.
@@ -2166,6 +2177,12 @@ impl SpamFilter {
         }
     }
 
+    /// Delete the unreadable copies of the database set aside over time.
+    /// Blocking.
+    pub fn remove_set_aside(&self) -> std::io::Result<()> {
+        remove_aside_copies(&self.data_path)
+    }
+
     pub fn stats(&self) -> SpamStats {
         SpamStats {
             spam_hashes: self.db.spam_hashes.len(),
@@ -2315,12 +2332,13 @@ impl SpamFilter {
         let network_signals = profile != SpamFilterProfile::Relaxed;
 
         if self.db.is_not_spam(&hash) {
-            return Self::explanation(
-                0,
-                threshold,
-                profile,
-                vec![SpamReason::new(SpamReasonCode::NotSpamMarked, &[])],
-            );
+            let code = if self.db.not_spam_hashes.contains(&hash) {
+                SpamReasonCode::NotSpamMarked
+            } else {
+                // Finished downloads are trusted without being marked.
+                SpamReasonCode::DownloadedFile
+            };
+            return Self::explanation(0, threshold, profile, vec![SpamReason::new(code, &[])]);
         }
 
         // A file this library already holds cannot be fake: the bytes are on
@@ -2429,19 +2447,24 @@ impl SpamFilter {
                 &[(SpamParam::Weight, SPAM_FINGERPRINT_HIT)],
             ));
         } else {
-            for &spam_size in &self.db.spam_sizes {
+            let near = |spam_size: u64| {
                 let diff = size.abs_diff(spam_size);
-                if spam_size > 0
+                spam_size > 0
                     && diff < SIZE_TOLERANCE_BYTES
                     && (diff as f64 / spam_size as f64) < SIZE_TOLERANCE_PERCENT
-                {
-                    score += SPAM_SIMILARSIZE_HIT;
-                    reasons.push(SpamReason::new(
-                        SpamReasonCode::SizeSignature,
-                        &[(SpamParam::Weight, SPAM_SIMILARSIZE_HIT)],
-                    ));
-                    break;
-                }
+            };
+            if self.db.spam_sizes.iter().any(|&spam_size| near(spam_size)) {
+                // With the exact name of that same file too, it is a copy of
+                // it: enough to hide, where two or three copies of a fake
+                // stayed after one was marked.
+                let copy = exact_weight == Some(SPAM_FULLNAME_HIT)
+                    && self.db.spam_marks.iter().any(|mark| near(mark.size) && mark.filename == name_norm);
+                let weight = if copy { SPAM_NAMED_COPY_SIZE_HIT } else { SPAM_SIMILARSIZE_HIT };
+                score += weight;
+                reasons.push(SpamReason::new(
+                    SpamReasonCode::SizeSignature,
+                    &[(SpamParam::Weight, weight)],
+                ));
             }
         }
 
@@ -3612,6 +3635,30 @@ fn aside_path(path: &Path, kind: &str) -> std::path::PathBuf {
     destination
 }
 
+/// Delete every copy [`aside_path`] named beside `path`. What the user cleared
+/// is not to stay on disk under another name.
+fn remove_aside_copies(path: &Path) -> std::io::Result<()> {
+    let Some((dir, base)) = path.parent().zip(path.file_name()) else {
+        return Ok(());
+    };
+    let prefix = format!("{}.", base.to_string_lossy());
+    // One that is held open does not keep the others.
+    let mut outcome = Ok(());
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stamped = name.strip_prefix(&prefix).is_some_and(|rest| {
+            rest.split('.').next().is_some_and(|stamp| {
+                stamp.len() == 14 && stamp.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+        if stamped {
+            outcome = outcome.and(std::fs::remove_file(entry.path()));
+        }
+    }
+    outcome
+}
+
 /// An earlier `<file name>.*.<kind>` copy beside `path` holding exactly `data`.
 fn identical_aside_copy(path: &Path, kind: &str, data: &[u8]) -> Option<std::path::PathBuf> {
     let base = path.file_name()?.to_string_lossy().into_owned();
@@ -4681,6 +4728,26 @@ mod tests {
     }
 
     #[test]
+    fn marking_one_copy_hides_the_others_of_its_name_and_size() {
+        let dir = temp_dir("copies");
+        let mut filter = SpamFilter::load(&dir);
+        let name = "Garden Planner Deluxe Edition.mkv";
+        filter.mark_spam(&sized_result(&"7".repeat(32), name, 700_000_000, &[]), &[], None);
+        let verdict = |hash: &str, name: &str, size: u64| {
+            explain(&filter, &sized_result(&hash.repeat(32), name, size, &[]), &[]).is_spam
+        };
+        assert!(verdict("8", name, 700_000_100));
+        assert!(!verdict("9", name, 1_400_000_000), "the name alone is not enough");
+        filter.mark_spam(&sized_result(&"6".repeat(32), "Jazz Piano Collection.mkv", 1_400_000_000, &[]), &[], None);
+        let verdict = |hash: &str, name: &str, size: u64| {
+            explain(&filter, &sized_result(&hash.repeat(32), name, size, &[]), &[]).is_spam
+        };
+        assert!(!verdict("9", name, 1_400_000_000), "nor with the size of another marked file");
+        assert!(!verdict("a", "Ocean Documentary Series.mkv", 700_000_100), "nor the size");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn origin_server_ip_on_the_row_trains_server_reputation() {
         let dir = temp_dir("origin-sip");
         let mut filter = SpamFilter::load(&dir);
@@ -5409,6 +5476,36 @@ mod tests {
         // Saving goes ahead: the original is safe beside it.
         filter.auto_mark_not_spam(&"c".repeat(32));
         assert!(filter.take_save_data().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reset_leaves_no_set_aside_copy_behind() {
+        let dir = temp_dir("reset-copies");
+        let filter = SpamFilter::load(&dir);
+        let path = filter.data_path.clone();
+        std::fs::write(&path, b"{}").unwrap();
+        let aside = ["corrupt", "unreadable"].map(|kind| aside_path(&path, kind));
+        let other = dir.join("search_spam.json.notes");
+        for file in aside.iter().chain([&other]) {
+            std::fs::write(file, b"x").unwrap();
+        }
+        filter.remove_set_aside().unwrap();
+        assert!(aside.iter().all(|file| !file.exists()));
+        assert!(path.exists() && other.exists(), "nothing else goes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_finished_download_says_so_and_a_marked_file_says_that() {
+        let dir = temp_dir("why-trusted");
+        let mut filter = SpamFilter::load(&dir);
+        let (finished, marked) = ("a7".repeat(16), "a8".repeat(16));
+        filter.auto_mark_not_spam(&finished);
+        filter.mark_not_spam(&marked);
+        let why = |hash: &str| codes(&explain(&filter, &sample_result(hash, "x.bin"), &[])).join(",");
+        assert_eq!(why(&finished), "downloaded_file");
+        assert_eq!(why(&marked), "not_spam_marked");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -567,9 +567,16 @@ fn add(emberd: &impl Ask, links: &[String], as_json: bool) -> Result<(), String>
         );
         match started {
             Ok(reply) => {
-                let already = reply.get("already_queued").and_then(Value::as_bool) == Some(true);
+                let says = |key: &str| reply.get(key).and_then(Value::as_bool) == Some(true);
                 if !as_json {
-                    println!("{} {name}", if already { "Already downloading" } else { "Downloading" });
+                    let done = if says("already_queued") {
+                        "Already downloading"
+                    } else if says("paused") {
+                        "Added, paused:"
+                    } else {
+                        "Downloading"
+                    };
+                    println!("{done} {name}");
                 }
                 results.push(json!({ "name": name, "ok": reply }));
             }

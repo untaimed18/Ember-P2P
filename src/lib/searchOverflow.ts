@@ -37,6 +37,9 @@ import type { SearchResult } from '$lib/types';
  * a flagged Ember row near the top of its class cannot sort ahead of a clean
  * KAD row further down its own.
  *
+ * The files of this Library are a class too: they carry no source count, so
+ * they were the first to go, and with them what says a file is already here.
+ *
  * Mutates `results` in place, because the caller has just built it.
  */
 export function shedWeakestRows(results: SearchResult[], keep: number): void {
@@ -48,15 +51,16 @@ export function shedWeakestRows(results: SearchResult[], keep: number): void {
   const flagged = (r: SearchResult) => (r.is_spam ? 1 : 0);
   const strongerFirst = (a: SearchResult, b: SearchResult) =>
     flagged(a) - flagged(b) || (b.availability || 0) - (a.availability || 0);
-  const isEmber = (r: SearchResult) => (r.result_origin || '').includes('Ember');
+  const classOf = (r: SearchResult) =>
+    ['Local', 'Ember'].find((origin) => (r.result_origin || '').includes(origin)) ?? 'other';
   // Indices rather than sorting the objects twice. `sort` is stable, so equal
   // strength keeps the earlier-seen hit inside each class.
   const rank = new Map<number, number>();
-  for (const wantEmber of [true, false]) {
+  for (const wantClass of ['Local', 'Ember', 'other']) {
     for (const wantFlagged of [0, 1]) {
       const members: number[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (isEmber(results[i]) === wantEmber && flagged(results[i]) === wantFlagged) members.push(i);
+        if (classOf(results[i]) === wantClass && flagged(results[i]) === wantFlagged) members.push(i);
       }
       members.sort((a, b) => strongerFirst(results[a], results[b]));
       members.forEach((idx, position) => rank.set(idx, position));

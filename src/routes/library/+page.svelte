@@ -127,6 +127,7 @@
   } from '$lib/libraryFolderTree';
   import { compareAllTime } from '$lib/libraryStats';
   import * as m from '$lib/paraglide/messages';
+  import { addedManyText } from '$lib/alreadyQueued';
   import { codedErrorOf, getLocale, translateError } from '$lib/i18n';
   import { beforeNavigate, goto } from '$app/navigation';
   import { navigatingForDeepLink } from '$lib/deepLinkNavigation';
@@ -563,6 +564,7 @@
       let oversize = 0;
       let failed = 0;
       let inLibrary = 0;
+      let paused = false;
       let firstError: unknown = null;
       for (let start = 0; start < entries.length; start += batchSize) {
         try {
@@ -575,16 +577,19 @@
           oversize += result.oversizeCount;
           failed += result.failedCount;
           inLibrary += result.inLibraryCount;
+          paused ||= result.paused;
         } catch (e: unknown) {
           firstError ??= e;
         }
       }
       if (queued > 0) {
-        toastSuccess(plural(queued, {
-          one: () => m.library_queued_files_download_one({ count: formatNumber(queued) }),
-          oneShowsCount: true,
-          other: () => m.library_queued_files_download({ count: formatNumber(queued) }),
-        }));
+        toastSuccess(paused
+          ? addedManyText(queued, true, formatNumber(queued))
+          : plural(queued, {
+              one: () => m.library_queued_files_download_one({ count: formatNumber(queued) }),
+              oneShowsCount: true,
+              other: () => m.library_queued_files_download({ count: formatNumber(queued) }),
+            }));
       }
       if (inLibrary > 0) {
         toastInfo(plural(inLibrary, {

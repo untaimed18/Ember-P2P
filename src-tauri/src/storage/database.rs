@@ -20079,7 +20079,9 @@ impl Database {
                file_name = excluded.file_name,
                file_size = excluded.file_size,
                status = excluded.status,
-               timestamp = excluded.timestamp",
+               timestamp = excluded.timestamp
+             -- Cancelling another go at it does not undo having had it.
+             WHERE NOT (download_history.status = 'completed' AND excluded.status = 'cancelled')",
             params![
                 file_hash,
                 file_name,
@@ -33128,6 +33130,8 @@ mod tests {
         db.record_download_history_batch(&[
             (old.clone(), "Old film.mkv".to_string(), 700, "completed"),
             (new.clone(), "New album.flac".to_string(), 300, "cancelled"),
+            // Started again and cancelled: it was still finished once.
+            (old.clone(), "Again.mkv".to_string(), 700, "cancelled"),
         ])
         .unwrap();
         db.conn.lock().execute("UPDATE download_history SET timestamp = 100 WHERE file_hash = ?1", params![old]).unwrap();

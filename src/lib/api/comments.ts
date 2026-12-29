@@ -20,3 +20,14 @@ export async function setFileComment(fileHash: string, rating: number, comment: 
 export async function getFileComments(fileHash: string): Promise<FileCommentInfo | null> {
   return invoke('get_file_comments', { fileHash });
 }
+
+/** Whether the file has a rating or comment set in the Library, which a note
+ *  taken back leaves there. */
+export async function libraryCommentStays(fileHash: string): Promise<boolean> {
+  try {
+    const own = await getFileComments(fileHash);
+    return !!own && (own.our_rating > 0 || !!own.our_comment);
+  } catch {
+    return false;
+  }
+}

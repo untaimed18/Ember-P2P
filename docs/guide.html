@@ -341,7 +341,7 @@
       <li><strong>Source lookup</strong> &mdash; Downloads ask the Ember DHT for sources in addition to KAD and servers, so a file can gain Ember sources even if you found it elsewhere. Find Sources on a transfer asks every network that is connected.</li>
       <li><strong>Publish badge</strong> &mdash; The Library marks a shared file with an <strong>Ember</strong> badge once it has a source record placed on the network, which is the point at which other Ember users can actually fetch it.</li>
       <li><strong>Publishing while firewalled</strong> &mdash; A node that cannot be reached directly publishes through a buddy relay instead, so sharing still works behind a restrictive router.</li>
-      <li><strong>BLAKE3 integrity</strong> &mdash; Ember records carry a BLAKE3 digest, and a download verifies against it whenever one is known (from a search hit, a DHT source record, or your own library). A match shows an Ember badge on the finished row; a mismatch fails the download instead of retrying parts that already matched. Links opened without a digest still download normally and are hashed for future sharing.</li>
+      <li><strong>BLAKE3 integrity</strong> &mdash; Ember records carry a BLAKE3 digest, and a download verifies against it whenever one is known (from a search hit, a DHT source record, or your own library). A match shows an Ember badge on the finished row; a mismatch with a digest from your own library or a feed fails the download instead of retrying parts that already matched. A digest known only from the network is dropped instead, and the file finishes on its eD2K hash. Links opened without a digest still download normally and are hashed for future sharing.</li>
     </ul>
 
     <div class="callout-warn callout">

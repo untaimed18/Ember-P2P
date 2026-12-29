@@ -260,6 +260,12 @@ export interface SearchResult {
    *  other than the one the tab's row for the same hash has, so it is kept
    *  as its own row (keyed by hash and size) rather than merged into it. */
   size_variant?: boolean;
+  /** Set as the row arrives and gone once merged: most answers call the file
+   *  this, so the row takes the name over the first one it was given. */
+  renames?: boolean;
+  /** Set by the search store: what the search itself said against the row, when
+   *  a score without the spam filter or on Relaxed left it out. */
+  batch_reasons?: SpamReason[];
 }
 
 export interface StartDownloadResponse {
@@ -268,6 +274,8 @@ export interface StartDownloadResponse {
   /** The download already queued is a feed's, on the Feeds page rather than
    *  in Transfers. */
   in_feed?: boolean;
+  /** Added paused, as the setting asks: it does not start by itself. */
+  paused?: boolean;
 }
 
 export interface SpamStats {

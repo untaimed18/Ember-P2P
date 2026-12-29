@@ -491,6 +491,12 @@ pub enum NetworkCommand {
         /// Where they were last reached, when that is known.
         addr: Option<(std::net::Ipv4Addr, u16)>,
     },
+    /// People a link or a search result names for a file already in Transfers.
+    MoreDownloadSources {
+        transfer_id: String,
+        file_hash: String,
+        addrs: Vec<(String, u16)>,
+    },
     /// Live composing signal. Never queued: if the friend is not on a fresh
     /// session the packet is dropped and the next keystroke retries.
     SendChatTyping {
