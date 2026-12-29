@@ -2155,7 +2155,7 @@
   "search_complete_ratio_title": "{complete} de {sources} fuentes tienen el archivo completo",
   "search_query_syntax_hint": "Combina palabras con AND / OR / NOT, agrupa con ( ), usa \"comillas\" para frases y -palabra para excluir.",
   "search_query_syntax_hint_ember": "Ember encuentra archivos cuyo nombre contiene todas tus palabras. AND / OR / NOT solo funcionan en KAD y en los servidores eD2K.",
-  "search_query_syntax_min_term": "Las palabras de menos de 3 caracteres se ignoran — la misma regla que usan quienes publican en eD2K al indexar los nombres.",
+  "search_query_syntax_min_term": "Las redes no pueden buscar palabras de menos de 3 letras. Ember comprueba por su cuenta en los resultados los números cortos, como el 2 de «Rocky 2», y las palabras cortas que excluyas con un signo menos. Las demás palabras cortas se ignoran.",
   "search_query_syntax_extensions": "Las extensiones de tres letras (.mp3, .mp4, .mkv) se quitan de los nombres publicados, así que no son palabras de búsqueda. Usa una palabra del nombre del archivo.",
   "search_extension_keyword_hint": "Quienes publican no indexan extensiones de tres letras. Buscar .{ext} en Ember o KAD no encontrará los .{ext} de otras personas: solo nombres que contienen «{ext}», incluidos los que ya están en tu biblioteca.",
   "search_results_shed": "Esta búsqueda encontró más resultados de los que guarda una pestaña, así que se descartaron {count} de los menos disponibles. Afina la búsqueda para verlos.",
@@ -5596,5 +5596,14 @@
   "stats_total_overhead": "Sobrecarga total",
   "stats_stopped_since": "El servicio de red de Ember ha dejado de actualizarse. Se muestran los datos de las {time}. Si no se resuelve, reinicia Ember.",
   "stats_reputation_stale": "No se pudieron actualizar estas cifras. Se muestran los datos de las {time}.",
-  "stats_ratio_help": "Lo que has subido dividido entre lo que has descargado. Verde significa que has devuelto al menos tanto como has tomado; ∞ significa que has subido sin descargar nada."
+  "stats_ratio_help": "Lo que has subido dividido entre lo que has descargado. Verde significa que has devuelto al menos tanto como has tomado; ∞ significa que has subido sin descargar nada.",
+  "search_notice_short_words": "Algunas palabras son demasiado cortas para buscarlas en las redes, así que Ember las comprobó por su cuenta en los resultados",
+  "search_size_doubt_title": "Este tamaño puede ser incorrecto",
+  "search_size_doubt": "Otros resultados dan un tamaño distinto para este archivo: {sizes}. Solo un tamaño puede ser correcto, y una descarga iniciada con el equivocado no puede terminar. ¿Descargarlo como {size}?",
+  "search_size_doubt_many": "Archivos que aparecen con más de un tamaño, sin que esté claro cuál es el correcto: {count}. Una descarga iniciada con el tamaño equivocado no puede terminar.",
+  "rating_name_1": "Falso",
+  "rating_name_2": "Malo",
+  "rating_name_3": "Regular",
+  "rating_name_4": "Bueno",
+  "rating_name_5": "Excelente"
 }

@@ -547,7 +547,10 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                         state
                             .active_search_request
                             .as_ref()
-                            .is_none_or(|a| a.reply_row_matches(&sr.file_name))
+                            .is_none_or(|a| {
+                                a.reply_row_matches(&sr.file_name)
+                                    && a.short_words_allow(&hex::encode(sr.file_hash), &sr.file_name)
+                            })
                     }).map(|sr| {
                         let hash_hex = hex::encode(sr.file_hash);
                         let extension = sr.file_name
@@ -658,10 +661,11 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                             state.server_udp_search_age = 0;
                         }
                         let mut search_results = search_results;
-                        let resights = dedup_streamed_batch(
+                        let resights = dedup_streamed_batch_from(
                             &mut state.active_search_request,
                             request_id,
                             &mut search_results,
+                            &ip_str,
                         );
                         let skip_hashes = {
                             let idx = local_index.read().await;

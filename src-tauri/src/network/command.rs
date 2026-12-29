@@ -698,6 +698,21 @@ async fn handle_command_inner(
                 return;
             }
             active_request.keywords = keywords.clone();
+            // Words no network looks up are checked on what comes back. Not for
+            // a related search or a directive, whose rows need not hold a word
+            // of the query.
+            let short_words = query_expr
+                .as_ref()
+                .filter(|expr| {
+                    related_hashes.is_empty()
+                        && !expr.contains_server_directive()
+                        && expr.has_short_words()
+                })
+                .cloned();
+            if short_words.is_some() {
+                emit_search_notice(app_handle, request_id, "ShortWords");
+            }
+            active_request.short_words = short_words;
 
             // Build the search expression once, reuse for KAD + TCP + UDP.
             // Single keyword → string leaf; multiple → AND tree. Any size /
@@ -744,6 +759,12 @@ async fn handle_command_inner(
             // connected server caps its answer, but the global sweep would ask
             // it of every server in the list.
             if filter_only {
+                legs.udp = false;
+            }
+            // Only while connected, as eMule's global search. The page says a
+            // search with no server and no KAD runs on Ember alone, and this
+            // sent its words to every server in the list all the same.
+            if !state.server_connected {
                 legs.udp = false;
             }
 
@@ -955,12 +976,11 @@ async fn handle_command_inner(
                 // lookup keyword from restrictive terms — the DHT target
                 // already selects that word. Empty terms are valid
                 // (unrestricted startPos). OR/NOT keep the full tree.
-                let kad_keyword_node = if !query_expr.contains_or() && !query_expr.contains_not() {
-                    query_expr
+                let kad_keyword_node = match query_expr.without_short_words() {
+                    Some(sent) if !sent.contains_or() && !sent.contains_not() => sent
                         .without_term(primary_keyword)
-                        .map(|e| e.to_wire_bytes())
-                } else {
-                    Some(query_expr.to_wire_bytes())
+                        .map(|e| e.to_wire_bytes()),
+                    sent => sent.map(|e| e.to_wire_bytes()),
                 };
                 let kad_search_expr = kad::messages::build_search_expression_with_node(
                     kad_keyword_node,

@@ -131,6 +131,7 @@
   import { beforeNavigate, goto } from '$app/navigation';
   import { navigatingForDeepLink } from '$lib/deepLinkNavigation';
   import { plural } from '$lib/plural';
+  import { ratingName } from '$lib/ratings';
   import { openChatFilesFolder } from '$lib/api/friends';
   import { openChannelFilesFolder } from '$lib/api/channels';
   import { openFeedFilesFolder } from '$lib/api/feeds';
@@ -1542,13 +1543,16 @@
     });
   }
 
+  /** "1 star · Fake": the number alone hides that eMule reads 1 as a fake. */
   function starsText(count: number): string {
-    return plural(count, {
+    const stars = plural(count, {
       one: () => m.library_star_one({ count }),
       oneShowsCount: true,
       few: () => m.library_star_few({ count }),
       other: () => m.library_star_other({ count }),
     });
+    const name = ratingName(count);
+    return name ? `${stars} · ${name}` : stars;
   }
 
   function collectionMetaText(collection: Collection): string {
@@ -7217,6 +7221,7 @@
                     </button>
                   {/each}
                   {#if ourRating > 0}
+                    <span class="rating-name" class:fake={ourRating === 1}>{ratingName(ourRating)}</span>
                     <button type="button" class="star-clear" onclick={() => ourRating = 0} title={m.library_clear_rating()} aria-label={m.library_clear_rating()}><IconX size={12} /></button>
                   {/if}
                 </div>
@@ -7281,6 +7286,9 @@
                           <span class="star-display" aria-hidden="true">{s <= pc.rating ? '\u2605' : '\u2606'}</span>
                         {/each}
                       </span>
+                      {#if ratingName(pc.rating)}
+                        <span class="rating-name" class:fake={pc.rating === 1} aria-hidden="true">{ratingName(pc.rating)}</span>
+                      {/if}
                       {#if pc.comment}
                         <span class="comment-peer-text"><bdi dir="auto">{pc.comment}</bdi></span>
                       {/if}
@@ -9462,6 +9470,8 @@
     letter-spacing: 1px;
   }
   .star-display { pointer-events: none; }
+  .rating-name { margin-left: 4px; font-size: var(--font-size-xs); color: var(--text-secondary); }
+  .rating-name.fake { color: var(--danger); }
   .comment-peer-text {
     color: var(--text-secondary);
     flex: 1;

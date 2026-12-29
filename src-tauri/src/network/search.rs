@@ -545,8 +545,16 @@ pub(super) fn note_ed2k_search_results(
 
 /// Distinct sizes `streamed_hashes` keeps for one hash. A hash already shown
 /// under this many sizes is being claimed for files it is not; a row giving it
-/// yet another size is dropped (see [`dedup_streamed_batch`]).
+/// yet another size is held back until someone else gives the same one (see
+/// [`dedup_streamed_batch`]). Four made-up sizes arriving first used to keep the
+/// real one out for good.
 pub(super) const MAX_STREAMED_SIZES_PER_HASH: usize = 4;
+
+/// Sizes one hash can reach that way.
+pub(super) const MAX_CONFIRMED_SIZES_PER_HASH: usize = 8;
+
+/// Sizes held back for one hash, waiting to be given again; the newest stay.
+const MAX_REFUSED_SIZES_PER_HASH: usize = 16;
 
 /// Mark hashes as streamed only after a row was actually accepted/emitted
 /// (so a type-filter miss does not permanently block later Kad sightings).
@@ -561,7 +569,7 @@ pub(super) fn mark_streamed_hashes(active: &mut ActiveSearchRequest, results: &[
             continue;
         }
         let sizes = active.streamed_hashes.entry(r.file.hash.clone()).or_default();
-        if sizes.len() < MAX_STREAMED_SIZES_PER_HASH && !sizes.contains(&r.file.size) {
+        if sizes.len() < MAX_CONFIRMED_SIZES_PER_HASH && !sizes.contains(&r.file.size) {
             sizes.push(r.file.size);
         }
     }
@@ -895,6 +903,10 @@ pub(super) struct ActiveSearchRequest {
     /// slow answer to the previous search from a server this one also asked
     /// would otherwise land in this tab. Empty accepts every row.
     pub(super) reply_match_terms: Vec<String>,
+    /// The query, when it has words too short for a server to be asked for:
+    /// its rows are held to those here (`QueryExpr::short_words_allow`). KAD and
+    /// Ember rows are held to the whole query as they are read.
+    pub(super) short_words: Option<crate::search::query::QueryExpr>,
     /// Source IP of the connected eD2k server at request-start time. Used to
     /// tell whether Search More can still page the same server. The TCP leg
     /// hands it to [`enrich_and_emit_search_results`], which does not score or
@@ -927,6 +939,10 @@ pub(super) struct ActiveSearchRequest {
     /// as a new row rather than passed as a re-sight, and a later row of any
     /// of those sizes is a re-sight of its own row.
     pub(super) streamed_hashes: std::collections::HashMap<String, Vec<u64>>,
+    /// Further sizes given for a hash already at its cap, each once with who
+    /// gave it first (network and server). No more hashes than
+    /// `streamed_hashes` may hold.
+    pub(super) refused_sizes: std::collections::HashMap<String, Vec<(u64, String)>>,
     /// Hashes never to forward to the UI for this request. Set only by a
     /// related search, to the seed files it was started from: a co-share
     /// request and a title probe both return the seed itself, and listing the
@@ -980,9 +996,11 @@ impl ActiveSearchRequest {
             min_availability: None,
             keywords: Vec::new(),
             reply_match_terms: Vec::new(),
+            short_words: None,
             server_ip: None,
             server_result_count: 0,
             streamed_hashes: HashMap::new(),
+            refused_sizes: HashMap::new(),
             exclude_hashes: HashSet::new(),
             batch_spam: crate::search::spam::BatchSpamContext::default(),
             udp_search_expr: Vec::new(),
@@ -1009,6 +1027,15 @@ impl ActiveSearchRequest {
         crate::search::query::name_contains_any_term(name, &self.reply_match_terms)
     }
 
+    /// Whether a server row for `hash` named `name` has the short words of the
+    /// query, and none it leaves out (see `short_words`). A file already on
+    /// screen stays there, and another name for it only adds to its row.
+    pub(super) fn short_words_allow(&self, hash: &str, name: &str) -> bool {
+        self.short_words.as_ref().is_none_or(|query| {
+            self.streamed_hashes.contains_key(hash) || query.short_words_allow(name)
+        })
+    }
+
     /// The file's running ed2k source total, if it has one.
     #[cfg(test)]
     pub(super) fn ed2k_noted_total(&self, hash: &str, size: u64) -> Option<u32> {
@@ -1024,10 +1051,12 @@ impl ActiveSearchRequest {
 
 /// What Search More found to do for a finished search: how many servers it
 /// asked that the search had not reached, and whether it asked the connected
-/// server for further pages. `started` is false when there was nothing left.
+/// server for further pages. `started` is false when there was nothing left,
+/// or, with `not_connected`, when what is left has to wait for a server.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct SearchMoreOutcome {
     pub started: bool,
+    pub not_connected: bool,
     pub servers: u32,
     pub server_pages: bool,
 }
@@ -1046,7 +1075,12 @@ pub(super) fn unasked_udp_search_packets(
     udp_search_packets(state, &request.udp_search_expr, request.udp_search_expr_32.as_deref())
         .into_iter()
         .filter(|(_, addr)| match addr.ip() {
-            std::net::IpAddr::V4(ip) => !request.udp_search_sent_ips.contains(&ip),
+            // Nor the server the search ran on, which is in the list like any
+            // other once it is no longer the connected one.
+            std::net::IpAddr::V4(ip) => {
+                !request.udp_search_sent_ips.contains(&ip)
+                    && request.server_ip.as_deref() != Some(ip.to_string().as_str())
+            }
             std::net::IpAddr::V6(_) => false,
         })
         .take(MAX_UDP_SEARCH_QUEUE)
@@ -1127,9 +1161,12 @@ pub(super) fn start_search_more(
     }
     let packets = unasked_udp_search_packets(state, &request);
     let server_pages = server_can_give_more(state, &request);
-    if packets.is_empty() && !server_pages {
+    // The sweep is for while a server is connected, as in the search itself; a
+    // dropped one leaves the rest to be asked once there is one again.
+    let not_connected = !packets.is_empty() && !state.server_connected;
+    if not_connected || (packets.is_empty() && !server_pages) {
         state.finished_search = Some(request);
-        return SearchMoreOutcome::default();
+        return SearchMoreOutcome { not_connected, ..Default::default() };
     }
 
     let servers = u32::try_from(packets.len()).unwrap_or(u32::MAX);
@@ -1168,7 +1205,7 @@ pub(super) fn start_search_more(
     );
     request.continued = true;
     state.active_search_request = Some(request);
-    SearchMoreOutcome { started: true, servers, server_pages }
+    SearchMoreOutcome { started: true, not_connected: false, servers, server_pages }
 }
 
 /// Ceiling on the sources a single file may be credited with from one DHT leg,
@@ -1430,7 +1467,8 @@ pub(super) fn filter_results_by_type(
 /// - **Already-streamed** hashes are returned as lightweight availability /
 ///   origin updates (no spam re-score) — ed2k and Kad alike.
 /// - A hash already shown under [`MAX_STREAMED_SIZES_PER_HASH`] sizes that
-///   arrives with yet another is dropped.
+///   arrives with yet another is dropped, until another network or server says
+///   the same: one reply repeating itself is still one reply.
 ///
 /// A no-op (passes everything through, returns empty updates) if there's no
 /// matching active search. Must run before spam enrichment so repeats never
@@ -1440,6 +1478,17 @@ pub(super) fn dedup_streamed_batch(
     request_id: u64,
     results: &mut Vec<SearchResult>,
 ) -> Vec<SearchResult> {
+    dedup_streamed_batch_from(active_search_request, request_id, results, "")
+}
+
+/// [`dedup_streamed_batch`] for a reply from `server`, one of the many a sweep
+/// asks. Its rows do not say so themselves until later.
+pub(super) fn dedup_streamed_batch_from(
+    active_search_request: &mut Option<ActiveSearchRequest>,
+    request_id: u64,
+    results: &mut Vec<SearchResult>,
+    server: &str,
+) -> Vec<SearchResult> {
     let Some(active) = active_search_request.as_mut() else {
         return Vec::new();
     };
@@ -1447,7 +1496,19 @@ pub(super) fn dedup_streamed_batch(
         return Vec::new();
     }
     let mut resights = Vec::new();
-    let mut kept = Vec::with_capacity(results.len());
+    let mut kept: Vec<SearchResult> = Vec::with_capacity(results.len());
+    // Sizes this batch adds: nothing is marked until it has been emitted, so
+    // one reply could otherwise bring any number.
+    let mut added: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    let mut rows_per_hash: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for r in results.iter() {
+        *rows_per_hash.entry(r.file.hash.as_str()).or_default() += 1;
+    }
+    // Only so many of a hash's sizes get in, and on Ember the count is of
+    // publishers: the size most of them give goes ahead of single made-up ones.
+    if rows_per_hash.values().any(|&rows| rows > MAX_STREAMED_SIZES_PER_HASH) {
+        results.sort_by_key(|r| std::cmp::Reverse(r.availability));
+    }
     for r in results.drain(..) {
         if active.exclude_hashes.contains(&r.file.hash) {
             continue;
@@ -1460,13 +1521,36 @@ pub(super) fn dedup_streamed_batch(
                 }
             }
             resights.push(r);
-        } else if active
-            .streamed_hashes
-            .get(&r.file.hash)
-            .is_some_and(|sizes| sizes.len() >= MAX_STREAMED_SIZES_PER_HASH)
-        {
-            continue;
         } else {
+            let new_here = added.entry(r.file.hash.clone()).or_default();
+            if !r.file.hash.is_empty() && r.file.size != 0 && !new_here.contains(&r.file.size) {
+                let shown =
+                    active.streamed_hashes.get(&r.file.hash).map_or(0, Vec::len) + new_here.len();
+                if shown >= MAX_STREAMED_SIZES_PER_HASH {
+                    let giver = format!("{} {server}", r.result_origin);
+                    if active.refused_sizes.len() >= MAX_STREAMED_HASHES_SOFT_CAP
+                        && !active.refused_sizes.contains_key(&r.file.hash)
+                    {
+                        continue;
+                    }
+                    let refused = active.refused_sizes.entry(r.file.hash.clone()).or_default();
+                    match refused.iter().find(|(size, _)| *size == r.file.size) {
+                        Some((_, first)) if *first != giver => {}
+                        Some(_) => continue,
+                        None => {
+                            if refused.len() >= MAX_REFUSED_SIZES_PER_HASH {
+                                refused.remove(0);
+                            }
+                            refused.push((r.file.size, giver));
+                            continue;
+                        }
+                    }
+                    if shown >= MAX_CONFIRMED_SIZES_PER_HASH {
+                        continue;
+                    }
+                }
+                new_here.push(r.file.size);
+            }
             kept.push(r);
         }
     }
@@ -2766,10 +2850,7 @@ mod tests {
             .map(|&size| sized(&hash, crate::search::merge::ORIGIN_SERVER_UDP, 1, size))
             .collect();
         mark_streamed_hashes(request.as_mut().unwrap(), &more);
-        assert_eq!(
-            request.as_ref().unwrap().streamed_hashes[&hash].len(),
-            MAX_STREAMED_SIZES_PER_HASH
-        );
+        assert!(request.as_ref().unwrap().streamed_hashes[&hash].len() >= MAX_STREAMED_SIZES_PER_HASH);
         let mut batch = vec![
             sized(&hash, crate::search::merge::ORIGIN_SERVER_UDP, 1, 444),
             sized(&hash, crate::search::merge::ORIGIN_SERVER_UDP, 1, 222),
@@ -2777,7 +2858,51 @@ mod tests {
         let resights = dedup_streamed_batch(&mut request, 3, &mut batch);
         assert_eq!(resights[0].file.size, 444);
         assert_eq!(resights.len(), 1);
-        assert!(batch.is_empty(), "a fifth size is dropped");
+        assert!(batch.is_empty(), "a further size is dropped");
+    }
+
+    /// Made-up sizes arriving first cannot keep the real one out: it is let in
+    /// once someone else gives it too, and only so many are.
+    #[test]
+    fn a_size_past_the_cap_is_let_in_when_another_server_gives_it() {
+        let hash = "c".repeat(32);
+        let row = |size: u64| sized(&hash, crate::search::merge::ORIGIN_SERVER_UDP, 1, size);
+        let mut request = Some(active(6));
+        let mut arrive = |rows: Vec<SearchResult>, server: &str| {
+            let mut batch = rows;
+            let resights = dedup_streamed_batch_from(&mut request, 6, &mut batch, server);
+            mark_streamed_hashes(request.as_mut().unwrap(), &batch);
+            (batch.len(), resights.len(), request.as_ref().unwrap().streamed_hashes[&hash].len())
+        };
+        let flood = || (1..=40).map(row).collect::<Vec<_>>();
+        assert_eq!(arrive(flood(), "9.9.9.9"), (4, 0, 4), "one reply brings no more than the cap");
+        assert_eq!(arrive(flood(), "9.9.9.9"), (0, 4, 4), "nor does it by repeating itself");
+
+        assert_eq!(arrive(vec![row(700)], "1.1.1.1").0, 0, "one server's word is not enough");
+        assert_eq!(arrive(vec![row(700)], "1.1.1.1").0, 0, "however often it is given");
+        assert_eq!(arrive(vec![row(700)], "2.2.2.2"), (1, 0, 5));
+        assert_eq!(arrive(vec![row(700)], "3.3.3.3"), (0, 1, 5), "a re-sight from then on");
+
+        for size in 800..900 {
+            arrive(vec![row(size)], "1.1.1.1");
+            arrive(vec![row(size)], "2.2.2.2");
+        }
+        let request = request.unwrap();
+        assert_eq!(request.streamed_hashes[&hash].len(), MAX_CONFIRMED_SIZES_PER_HASH);
+        assert_eq!(request.refused_sizes[&hash].len(), MAX_REFUSED_SIZES_PER_HASH);
+    }
+
+    /// The size most publishers give gets in, wherever it comes in the batch.
+    #[test]
+    fn a_batch_past_the_cap_keeps_the_size_most_give() {
+        let hash = "d".repeat(32);
+        let row = |size: u64, publishers: u32| {
+            sized(&hash, crate::search::merge::ORIGIN_EMBER, publishers, size)
+        };
+        let mut request = Some(active(8));
+        let mut batch = vec![row(1, 1), row(2, 1), row(3, 1), row(4, 1), row(700, 6)];
+        dedup_streamed_batch(&mut request, 8, &mut batch);
+        assert_eq!(batch.iter().map(|r| r.file.size).collect::<Vec<_>>(), [700, 1, 2, 3]);
     }
 
     /// A UDP reply is matched to a search only by the server it came from, so

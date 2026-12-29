@@ -2155,7 +2155,7 @@
   "search_complete_ratio_title": "Źródła z kompletnym plikiem: {complete} z {sources}",
   "search_query_syntax_hint": "Łącz słowa za pomocą AND / OR / NOT, grupuj je nawiasami ( ), ujmij frazy w \"cudzysłów\" i wpisz -słowo, aby wykluczyć wyraz.",
   "search_query_syntax_hint_ember": "Ember znajduje pliki, których nazwy zawierają wszystkie wpisane słowa. AND / OR / NOT działają tylko w KAD i na serwerach eD2K.",
-  "search_query_syntax_min_term": "Słowa krótsze niż 3 znaki są ignorowane — to ta sama zasada, której publikujący w eD2K używają przy indeksowaniu nazw.",
+  "search_query_syntax_min_term": "Sieci nie potrafią wyszukiwać słów krótszych niż 3 litery. Ember sam sprawdza w wynikach krótkie liczby, jak 2 w „Rocky 2”, oraz krótkie słowa wykluczone znakiem minus. Inne krótkie słowa są ignorowane.",
   "search_query_syntax_extensions": "Trzyliterowe rozszerzenia (.mp3, .mp4, .mkv) są usuwane z publikowanych nazw, więc nie można ich wyszukiwać jako słów kluczowych. Użyj słowa z nazwy pliku.",
   "search_extension_keyword_hint": "Publikujący nie indeksują trzyliterowych rozszerzeń. Wyszukiwanie .{ext} w sieci Ember lub KAD nie znajdzie plików .{ext} innych osób — tylko nazwy zawierające „{ext}”, w tym pliki, które już są w twojej bibliotece.",
   "search_results_shed": "To wyszukiwanie znalazło więcej wyników, niż mieści karta, więc odrzucono najmniej dostępne wyniki (liczba: {count}). Zawęź wyszukiwanie, aby je zobaczyć.",
@@ -5596,5 +5596,14 @@
   "stats_total_overhead": "Łączny narzut",
   "stats_stopped_since": "Usługa sieciowa Ember przestała się aktualizować. Wyświetlane są dane z {time}. Jeśli to nie minie, uruchom Ember ponownie.",
   "stats_reputation_stale": "Nie udało się odświeżyć tych liczb. Wyświetlane są dane z {time}.",
-  "stats_ratio_help": "Ilość wysłanych danych podzielona przez ilość pobranych. Kolor zielony oznacza, że oddajesz co najmniej tyle, ile bierzesz; ∞ oznacza, że wysyłasz, nic nie pobierając."
+  "stats_ratio_help": "Ilość wysłanych danych podzielona przez ilość pobranych. Kolor zielony oznacza, że oddajesz co najmniej tyle, ile bierzesz; ∞ oznacza, że wysyłasz, nic nie pobierając.",
+  "search_notice_short_words": "Niektóre słowa są za krótkie, by szukać ich w sieciach, więc Ember sam sprawdził je w wynikach",
+  "search_size_doubt_title": "Ten rozmiar może być błędny",
+  "search_size_doubt": "Inne wyniki podają dla tego pliku inny rozmiar: {sizes}. Tylko jeden może być prawidłowy, a pobieranie rozpoczęte z błędnym nie może się zakończyć. Pobrać jako {size}?",
+  "search_size_doubt_many": "Pliki podane z więcej niż jednym rozmiarem, gdy nie wiadomo, który jest prawidłowy: {count}. Pobieranie rozpoczęte z błędnym rozmiarem nie może się zakończyć.",
+  "rating_name_1": "Fałszywka",
+  "rating_name_2": "Słaby",
+  "rating_name_3": "Przeciętny",
+  "rating_name_4": "Dobry",
+  "rating_name_5": "Doskonały"
 }

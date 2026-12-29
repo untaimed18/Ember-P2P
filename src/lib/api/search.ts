@@ -114,6 +114,8 @@ export async function cancelSearch(requestId: number): Promise<void> {
  *  `started` is false when there was nothing left to ask. */
 export interface SearchMoreOutcome {
   started: boolean;
+  /** Not started, but there is more to ask once a server is connected. */
+  not_connected: boolean;
   servers: number;
   server_pages: boolean;
 }

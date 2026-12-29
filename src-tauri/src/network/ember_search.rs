@@ -328,13 +328,16 @@ pub(super) fn ember_walk_plan(
         return plan;
     };
     plan.companion = ember_spelling_walk_keys(keywords, query_expr, &own_key);
-    let Some(expr) = query_expr.filter(|expr| expr.required_terms().is_empty()) else {
+    let Some(expr) = query_expr
+        .and_then(|expr| expr.without_short_words())
+        .filter(|expr| expr.required_terms().is_empty())
+    else {
         return plan;
     };
     let mut taken: Vec<[u8; 16]> = std::iter::once(own_key).chain(plan.keys()).collect();
     // The branches each walk serves, by its normalised key.
     let mut groups: Vec<([u8; 16], Vec<String>)> = Vec::new();
-    for branch in ember_or_branches(expr) {
+    for branch in ember_or_branches(&expr) {
         let query = branch.join(" ");
         let hashed = compute_keyword_hashes(&query);
         let Some((key, _)) = hashed.first() else {
@@ -395,11 +398,13 @@ fn common_extra_keys<'a>(
 /// Sets of terms that between them cover a query: every file it matches
 /// contains every term of at least one set. One set per side of each `OR`; an
 /// `AND` takes the side with fewer sets, each joined by what the other side
-/// requires; the excluded side of a `NOT` adds nothing.
+/// requires; the excluded side of a `NOT` adds nothing. For a query without
+/// its short words, which would each be a side no walk can cover.
 fn ember_or_branches(expr: &crate::search::query::QueryExpr) -> Vec<Vec<String>> {
     use crate::search::query::QueryExpr;
     match expr {
         QueryExpr::Term(term) => vec![vec![term.clone()]],
+        QueryExpr::Short(_) => vec![Vec::new()],
         QueryExpr::Or(l, r) => {
             let mut branches = ember_or_branches(l);
             for branch in ember_or_branches(r) {
@@ -1433,6 +1438,7 @@ impl EmberKeywordMatcher {
 /// rebuild rather than per row.
 enum SpelledExpr {
     Term { typed: String, normalised: String },
+    Short { typed: crate::search::query::ShortWord, normalised: crate::search::query::ShortWord },
     And(Box<SpelledExpr>, Box<SpelledExpr>),
     Or(Box<SpelledExpr>, Box<SpelledExpr>),
     Not(Box<SpelledExpr>, Box<SpelledExpr>),
@@ -1446,6 +1452,10 @@ impl SpelledExpr {
             QueryExpr::Term(term) => Self::Term {
                 typed: term.clone(),
                 normalised: ember::dht::search::normalize_keyword_text(term),
+            },
+            QueryExpr::Short(word) => Self::Short {
+                typed: word.clone(),
+                normalised: word.spelled(ember::dht::search::normalize_keyword_text),
             },
             QueryExpr::And(l, r) => {
                 let (l, r) = both(l, r);
@@ -1464,14 +1474,86 @@ impl SpelledExpr {
 
     /// `typed` is the name lowercased as `QueryExpr::matches_name` does it,
     /// `normalised` the same name normalised. A term is present when it is
-    /// present in either, which is also what a `NOT` excludes.
+    /// present in either. What a `NOT` excludes has to be a whole word of
+    /// either, as everywhere else (`QueryExpr::matches`): `-cam` used to leave
+    /// "Camera" out here alone.
     fn matches(&self, typed: &str, normalised: &str) -> bool {
         match self {
+            Self::Short { typed: t, normalised: n } => t.is_in(typed) || n.is_in(normalised),
             Self::Term { typed: t, normalised: n } => typed.contains(t.as_str()) || normalised.contains(n.as_str()),
             Self::And(l, r) => l.matches(typed, normalised) && r.matches(typed, normalised),
             Self::Or(l, r) => l.matches(typed, normalised) || r.matches(typed, normalised),
-            Self::Not(l, r) => l.matches(typed, normalised) && !r.matches(typed, normalised),
+            Self::Not(l, r) => {
+                l.matches(typed, normalised) && !r.matches_whole_words(typed, normalised)
+            }
         }
+    }
+
+    fn matches_whole_words(&self, typed: &str, normalised: &str) -> bool {
+        use crate::search::query::holds_whole_word;
+        let both = |l: &Self, r: &Self| {
+            (l.matches_whole_words(typed, normalised), r.matches_whole_words(typed, normalised))
+        };
+        match self {
+            Self::Term { typed: t, normalised: n } => {
+                holds_whole_word(typed, t) || holds_whole_word(normalised, n)
+            }
+            Self::Short { typed: t, normalised: n } => {
+                t.is_whole_word_of(typed) || n.is_whole_word_of(normalised)
+            }
+            Self::And(l, r) => matches!(both(l, r), (true, true)),
+            Self::Or(l, r) => !matches!(both(l, r), (false, false)),
+            Self::Not(l, r) => matches!(both(l, r), (true, false)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod spelled_expr_tests {
+    use super::*;
+
+    /// A short word beside an `OR` must not cost the walk its other sides.
+    #[test]
+    fn a_short_word_leaves_every_side_of_an_or_walked() {
+        let walks = |query: &str| {
+            let expr = crate::search::query::parse(query).unwrap();
+            ember_walk_plan(&expr.positive_terms(), Some(&expr))
+        };
+        let (with, without) = (walks("(ubuntu OR debian) 24"), walks("ubuntu OR debian"));
+        assert!(!without.branches.is_empty());
+        assert_eq!(with.branches, without.branches);
+    }
+
+    /// Ember's copy of the query rules has to agree with the one the library
+    /// and KAD go by.
+    #[test]
+    fn a_query_means_the_same_on_ember_as_elsewhere() {
+        for (query, name, shown) in [
+            ("movie -cam", "Movie Camera Review.avi", true),
+            ("movie -cam", "Movie.CAM.avi", false),
+            ("linux -arm", "linux-swarm.iso", true),
+            ("movie -(cam rip)", "movie camera ripper.avi", true),
+            ("rocky 2", "Rocky.2.avi", true),
+            ("rocky 2", "Rocky.12.avi", false),
+            ("rocky 4", "Rocky.1976.mp4", false),
+            ("office 7z", "Office.7z", true),
+            ("movie -ts", "Movie.TS.avi", false),
+            ("movie -ts", "Movie.DTS.avi", true),
+            ("ubuntu OR debian", "archdebian.iso", true),
+        ] {
+            let expr = crate::search::query::parse(query).unwrap();
+            let typed = crate::network::kad::publish::kad_keyword_lowercase(name);
+            let normalised = ember::dht::search::normalize_keyword_text(name);
+            assert_eq!(expr.matches_name(name), shown, "{query} / {name}");
+            assert_eq!(SpelledExpr::new(&expr).matches(&typed, &normalised), shown, "Ember: {query} / {name}");
+        }
+        // A word typed one way is left out however the name spells it.
+        let expr = SpelledExpr::new(&crate::search::query::parse("movie -café").unwrap());
+        let name = "movie cafe\u{301}.avi";
+        assert!(!expr.matches(
+            &crate::network::kad::publish::kad_keyword_lowercase(name),
+            &ember::dht::search::normalize_keyword_text(name),
+        ));
     }
 }
 

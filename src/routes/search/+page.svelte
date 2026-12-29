@@ -33,6 +33,7 @@
     forgetSettledRequest,
     newSearchNonce,
     oneResultPerHash,
+    rivalSizes,
     openSearchTab,
     patchSearchTabByRequestId,
     patchSpamFlagByHash,
@@ -103,6 +104,7 @@
     transferFailureReasonText,
   } from '$lib/i18n';
   import { plural } from '$lib/plural';
+  import { ratingName } from '$lib/ratings';
   import { isShortcutLetter } from '$lib/shortcutKey';
 
   let searchMethod = $state<SearchMethod>('global');
@@ -611,7 +613,10 @@
     | { kind: 'clear-results'; tabId: string }
     | { kind: 'close-tab'; tab: SearchTab }
     | { kind: 'close-all-tabs'; ids: string[] }
-    | { kind: 'copy-all-links'; results: SearchResult[] };
+    | { kind: 'copy-all-links'; results: SearchResult[] }
+    /** Listed with another size as likely to be right. The rows as they were
+     *  asked about: what is ticked can change while the question is up. */
+    | { kind: 'download-size'; rows: SearchResult[]; checked: boolean; category?: string };
   // Raw: only ever replaced, and a copy-all holds thousands of rows.
   let pendingConfirm: ConfirmAction | null = $state.raw(null);
   /** What the dialog asks, kept past the answer so its buttons do not change
@@ -1629,8 +1634,11 @@
     return sortDir === 'asc' ? ' \u25B2' : ' \u25BC';
   }
 
+  /** By size as well as hash, unlike the store's key: which of a file's sizes
+   *  is its own row can change as results arrive, and a tick or an open dialog
+   *  has to stay with the size it was put on. */
   function resultKey(result: SearchResult): string {
-    if (result.file.hash) return result.size_variant ? `${result.file.hash}:${result.file.size}` : result.file.hash;
+    if (result.file.hash) return result.file.size ? `${result.file.hash}:${result.file.size}` : result.file.hash;
     if (result.file.id?.startsWith('pending:')) return `nohash-id:${result.file.id}`;
     if (result.file.path) return `nohash-path:${result.file.path}`;
     return `nohash:${result.file.name}:${result.file.size}`;
@@ -1767,6 +1775,7 @@
       case 'ServerNoAnswer': return m.search_notice_server_no_answer();
       case 'ServerNoLargeFiles': return m.search_notice_server_no_large_files();
       case 'NetworkNoKeyword': return m.search_notice_library_only();
+      case 'ShortWords': return m.search_notice_short_words();
       default: return null;
     }
   }
@@ -3455,8 +3464,9 @@
       // settled the tab already.
       if (!outcome.started) {
         if (continuedRequestIds.delete(requestId)) {
-          patchSearchTabByRequestId(requestId, (tab) => ({ ...tab, isSearching: false }));
-          addToast('info', m.search_more_nothing_left());
+          const waiting = outcome.not_connected;
+          patchSearchTabByRequestId(requestId, (tab) => ({ ...tab, isSearching: false, canSearchMore: waiting }));
+          addToast('info', waiting ? m.search_network_need_server_hint() : m.search_more_nothing_left());
         }
         return;
       }
@@ -3971,7 +3981,22 @@
   const justStarted = new Set<string>();
   const JUST_STARTED_MS = 1500;
 
-  async function download(result: SearchResult, category?: string) {
+  /** A size to the byte, since two that differ can read the same rounded. */
+  function exactSize(size: number): string {
+    const bytes = `${formatNumber(size)} ${sizeUnitLabel(0)}`;
+    return size < 1024 ? bytes : `${formatSize(size)} (${bytes})`;
+  }
+
+  /** Ask before a download whose size another result disputes. */
+  function askAboutSize(rows: SearchResult[], checked: boolean, message: string, category?: string) {
+    pendingConfirm = { kind: 'download-size', rows, checked, category };
+    confirmKind = 'download-size';
+    confirmTitle = m.search_size_doubt_title();
+    confirmMessage = message;
+    confirmOpen = true;
+  }
+
+  async function download(result: SearchResult, category?: string, sizeAccepted = false) {
     const key = resultKey(result);
     if (downloadPending[key]) return;
     // The row's download button disables itself once `getDownloadTransfer`
@@ -4002,6 +4027,15 @@
       return;
     }
     if (justStarted.has(result.file.hash)) return;
+
+    const rivals = sizeAccepted ? [] : rivalSizes(activeTab?.results ?? [], result);
+    if (rivals.length > 0) {
+      askAboutSize([result], false, m.search_size_doubt({
+        size: exactSize(result.file.size),
+        sizes: rivals.map(exactSize).join(' · '),
+      }), category);
+      return;
+    }
 
     // Empty `source_addresses` is fine when we have a hash: KAD/server
     // results often report availability without embedding peer IPs. The
@@ -4654,6 +4688,10 @@
       performCloseAllSearchTabs(action.ids);
     } else if (action.kind === 'copy-all-links') {
       void copyLinksFor(action.results, 'all');
+    } else if (action.checked) {
+      void downloadChecked(action.category, action.rows);
+    } else {
+      void download(action.rows[0], action.category, true);
     }
   }
 
@@ -5021,16 +5059,38 @@
     confirmOpen = true;
   }
 
-  async function downloadChecked(category?: string) {
-    if (bulkDownloadPending || checkedKeys.size === 0) return;
+  /** `accepted`: the rows to download as they are, their sizes asked about. */
+  async function downloadChecked(category?: string, accepted?: SearchResult[]) {
+    if (bulkDownloadPending) return;
+    const ticked = accepted ?? filteredResults.filter((r) => checkedKeys.has(resultKey(r)));
+    if (ticked.length === 0) return;
+    // One download per file: ticked beside the file's own row, a size variant
+    // could be the one that started, with a size the file does not have.
+    const toDownload = oneResultPerHash(ticked);
+    if (!accepted) {
+      // Only files listed more than once can be in doubt, so the whole tab is
+      // gone through once rather than once per ticked file.
+      const wanted = new Set(toDownload.map((r) => r.file.hash));
+      const listed = new Map<string, SearchResult[]>();
+      for (const r of activeTab?.results ?? []) {
+        if (!r.file.hash || !wanted.has(r.file.hash)) continue;
+        const rows = listed.get(r.file.hash);
+        if (rows) rows.push(r);
+        else listed.set(r.file.hash, [r]);
+      }
+      const doubtful = toDownload.filter((r) =>
+        !isInLibraryOnly(r)
+        && !getBlockingDownloadTransfer(r)
+        && rivalSizes(listed.get(r.file.hash) ?? [], r).length > 0);
+      if (doubtful.length > 0) {
+        askAboutSize(ticked, true, m.search_size_doubt_many({ count: formatNumber(doubtful.length) }), category);
+        return;
+      }
+    }
     bulkDownloadPending = true;
     bulkDownloadMessage = '';
     bulkMessageToken += 1;
     bulkDownloadHasFailures = false;
-    const ticked = filteredResults.filter((r) => checkedKeys.has(resultKey(r)));
-    // One download per file: ticked beside the file's own row, a size variant
-    // could be the one that started, with a size the file does not have.
-    const toDownload = oneResultPerHash(ticked);
 
     let queued = 0;
     let failed = 0;
@@ -6769,7 +6829,7 @@
                   <span class="note-peer"><bdi dir="auto">{note.peer_name || m.search_note_anonymous()}</bdi></span>
                   {#if note.rating}
                     {@const r = Math.round(Math.max(0, Math.min(5, note.rating ?? 0)))}
-                    <span class="note-rating">{'★'.repeat(r)}{'☆'.repeat(5 - r)}</span>
+                    <span class="note-rating" class:fake={r === 1}><span aria-hidden="true">{'★'.repeat(r)}{'☆'.repeat(5 - r)}</span> {ratingName(r)}</span>
                   {/if}
                   {#if note.comment}
                     <span class="note-comment"><bdi dir="auto">{note.comment}</bdi></span>
@@ -6786,7 +6846,7 @@
               <select id="note-rating" bind:value={noteRating}>
                 <option value={0}>{m.search_rating_none()}</option>
                 {#each [1, 2, 3, 4, 5] as n (n)}
-                  <option value={n}>{m.search_rating_option({ count: formatNumber(n) })}</option>
+                  <option value={n}>{m.search_rating_option({ count: formatNumber(n) })} · {ratingName(n)}</option>
                 {/each}
               </select>
               <label for="note-comment">{m.search_comment_label()}</label>
@@ -6844,9 +6904,12 @@
     ? m.search_close_all_tabs()
     : confirmKind === 'copy-all-links'
       ? m.search_copy_all_confirm_btn()
-      : m.search_confirm_clear_btn()}
-  cancelLabel={confirmKind === 'copy-all-links' ? m.common_cancel() : m.search_confirm_keep()}
-  danger={confirmKind !== 'copy-all-links'}
+      : confirmKind === 'download-size'
+        ? m.transfers_download_anyway()
+        : m.search_confirm_clear_btn()}
+  cancelLabel={confirmKind === 'copy-all-links' || confirmKind === 'download-size' ? m.common_cancel() : m.search_confirm_keep()}
+  danger={confirmKind !== 'copy-all-links' && confirmKind !== 'download-size'}
+  focusCancel={confirmKind === 'download-size'}
   onconfirm={handleConfirm}
   oncancel={handleConfirmCancel}
 />
@@ -6860,6 +6923,8 @@
 />
 
 <style>
+  .note-rating.fake { color: var(--danger); }
+
   .search-area {
     display: flex;
     gap: 12px;

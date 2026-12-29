@@ -273,6 +273,9 @@ pub(in crate::network) async fn on_server_tick(
                                 if !ctx_matches {
                                     search_results.clear();
                                 }
+                                if let Some(active) = state.active_search_request.as_ref() {
+                                    search_results.retain(|r| active.short_words_allow(&r.file.hash, &r.file.name));
+                                }
                                 let resights = dedup_streamed_batch(
                                     &mut state.active_search_request,
                                     request_id,

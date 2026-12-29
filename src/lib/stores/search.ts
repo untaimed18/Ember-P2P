@@ -719,6 +719,60 @@ const MAX_TAB_RESULTS = 15_000;
 const TAB_RESULTS_LOW_WATER = MAX_TAB_RESULTS - 1_500;
 
 /**
+ * How much speaks for the size a row gives: the file on this disk above all,
+ * else how many networks gave it. Not its source count, which one reply can put
+ * at anything.
+ */
+function sizeSupport(row: SearchResult): number {
+  const origins = (row.result_origin || '').split(' · ').filter(Boolean);
+  return origins.includes('Local') ? Number.MAX_SAFE_INTEGER : origins.length;
+}
+
+/**
+ * The other sizes `results` give `row`'s file with at least as much behind them
+ * as its own. Only one size can be right, and a download started with another
+ * never finishes, so any at all is worth asking about first.
+ */
+export function rivalSizes(results: readonly SearchResult[], row: SearchResult): number[] {
+  const { hash, size } = row.file;
+  if (!hash || !size) return [];
+  const support = sizeSupport(row);
+  const sizes = results
+    .filter((r) => r.file.hash === hash && r.file.size && r.file.size !== size && sizeSupport(r) >= support)
+    .map((r) => r.file.size);
+  return [...new Set(sizes)];
+}
+
+/**
+ * Make the variant at `variantAt` its file's own row when more speaks for its
+ * size, and that row the variant. Which size came first used to decide it, so a
+ * reply quick with a made-up one kept the row, and the download, for good.
+ * The two trade places, so the file stays where it was in the list.
+ */
+function electSize(results: SearchResult[], index: Map<string, number>, variantAt: number): void {
+  const variant = results[variantAt];
+  const mainAt = index.get(variant.file.hash);
+  if (mainAt === undefined || mainAt === variantAt) return;
+  const main = results[mainAt];
+  if (sizeSupport(variant) <= sizeSupport(main)) return;
+  index.delete(resultKey(variant));
+  // A mark is on the hash, so it stays with the file's own row.
+  const override = spamUserOverrides.get(variant.file.hash);
+  results[mainAt] = {
+    ...variant,
+    size_variant: undefined,
+    ...(override && {
+      is_spam: override.isSpam,
+      spam_rating: override.spamRating,
+      spam_reasons: override.reasons ?? main.spam_reasons,
+      spam_reason_details: override.reasons ? undefined : main.spam_reason_details,
+    }),
+  };
+  results[variantAt] = { ...main, size_variant: true };
+  index.set(resultKey(results[variantAt]), variantAt);
+}
+
+/**
  * Merge one batch into a tab, preserving `mergeResult`'s dedup semantics
  * (source counts and origins are combined across duplicates) while touching
  * only the incoming rows. Returns a new tab object with a fresh `results`
@@ -777,6 +831,7 @@ function mergeIntoTab(tab: SearchTab, incoming: SearchResult[]): SearchTab {
     } else {
       results[at] = mergeResult(results[at], result);
     }
+    if (result.size_variant) electSize(results, index, at ?? results.length - 1);
   }
   if (results.length > MAX_TAB_RESULTS) {
     shedWeakestRows(results, TAB_RESULTS_LOW_WATER);
@@ -1446,7 +1501,9 @@ function applyRescoredRows(tabId: string, sent: SearchResult[], scored: SearchRe
   // The command scores in place and keeps the order, but drops `size_variant`,
   // which only this store sets: keyed by its own fields, a variant's verdict
   // would land on the file's row. Keyed by the row sent, it lands on itself.
-  const keyOf = (r: SearchResult, j: number) => resultKey(sent.length === scored.length ? sent[j] : r);
+  // With its size: which of a file's sizes is its own row can change meanwhile.
+  const sizedKey = (r: SearchResult) => (r.file.hash ? `${r.file.hash}:${r.file.size}` : resultKey(r));
+  const keyOf = (r: SearchResult, j: number) => sizedKey(sent.length === scored.length ? sent[j] : r);
   // A chunked re-score outlives the tab it started on — closed, cleared, or
   // torn down with the page — so a chunk landing on nothing must not tell the
   // search page its rows changed and cost it a whole-list filter and sort.
@@ -1462,7 +1519,7 @@ function applyRescoredRows(tabId: string, sent: SearchResult[], scored: SearchRe
     // that one row's spam verdict.
     const byKey = new Map(scored.map((r, j) => [keyOf(r, j), r]));
     const results = current[i].results.map((r) => {
-      const n = byKey.get(resultKey(r));
+      const n = byKey.get(sizedKey(r));
       if (!n) return r;
       const override = r.file.hash && !r.size_variant ? spamUserOverrides.get(r.file.hash) : undefined;
       return {

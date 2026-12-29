@@ -2155,7 +2155,7 @@
   "search_complete_ratio_title": "{complete} sources sur {sources} ont le fichier complet",
   "search_query_syntax_hint": "Combinez les mots avec AND / OR / NOT, regroupez avec ( ), utilisez des \"guillemets\" pour les expressions et -mot pour exclure.",
   "search_query_syntax_hint_ember": "Ember trouve les fichiers dont le nom contient tous vos mots. AND / OR / NOT ne fonctionnent que sur KAD et les serveurs eD2K.",
-  "search_query_syntax_min_term": "Les mots de moins de 3 caractères sont ignorés — la même règle que les index eD2K.",
+  "search_query_syntax_min_term": "Les réseaux ne peuvent pas chercher les mots de moins de 3 lettres. Ember vérifie lui-même dans les résultats les nombres courts, comme le 2 de « Rocky 2 », et les mots courts que vous excluez avec un signe moins. Les autres mots courts sont ignorés.",
   "search_query_syntax_extensions": "Les extensions de trois lettres (.mp3, .mp4, .mkv) sont retirées des noms publiés, ce ne sont donc pas des mots-clés. Utilisez un mot du nom de fichier.",
   "search_extension_keyword_hint": "Les éditeurs n’indexent pas les extensions de trois lettres. Chercher .{ext} sur Ember ou KAD ne trouvera pas les .{ext} des autres — seulement les noms qui contiennent « {ext} », y compris les fichiers déjà dans votre bibliothèque.",
   "search_results_shed": "Cette recherche a trouvé plus de résultats qu’un onglet n’en conserve : {count} parmi les moins disponibles ont été écartés. Affinez la recherche pour les voir.",
@@ -5596,5 +5596,14 @@
   "stats_total_overhead": "Surcharge totale",
   "stats_stopped_since": "Le service réseau d’Ember ne se met plus à jour. Affichage des valeurs de {time}. Si cela persiste, redémarrez Ember.",
   "stats_reputation_stale": "Impossible d’actualiser ces nombres. Affichage des valeurs de {time}.",
-  "stats_ratio_help": "Ce que vous avez envoyé divisé par ce que vous avez téléchargé. Vert : vous avez rendu au moins autant que vous avez pris ; ∞ : vous avez envoyé sans rien télécharger."
+  "stats_ratio_help": "Ce que vous avez envoyé divisé par ce que vous avez téléchargé. Vert : vous avez rendu au moins autant que vous avez pris ; ∞ : vous avez envoyé sans rien télécharger.",
+  "search_notice_short_words": "Certains mots sont trop courts pour être cherchés sur les réseaux ; Ember les a donc vérifiés lui-même dans les résultats",
+  "search_size_doubt_title": "Cette taille est peut-être fausse",
+  "search_size_doubt": "D’autres résultats donnent une taille différente pour ce fichier : {sizes}. Une seule taille peut être la bonne, et un téléchargement lancé avec la mauvaise ne peut pas se terminer. Le télécharger avec {size} ?",
+  "search_size_doubt_many": "Fichiers listés avec plusieurs tailles, sans que l’on sache laquelle est la bonne : {count}. Un téléchargement lancé avec la mauvaise taille ne peut pas se terminer.",
+  "rating_name_1": "Faux",
+  "rating_name_2": "Médiocre",
+  "rating_name_3": "Moyen",
+  "rating_name_4": "Bon",
+  "rating_name_5": "Excellent"
 }

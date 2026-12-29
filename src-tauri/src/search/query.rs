@@ -48,6 +48,11 @@ const MAX_WIRE_CHAIN: usize = 8;
 pub enum QueryExpr {
     /// A single lowercased keyword (already eMule-tokenized, >= 3 bytes).
     Term(String),
+    /// A word too short for any network to look up: the `2` of `Rocky 2`, the
+    /// `ts` of `movie -ts`. Never sent and never a lookup key, only checked
+    /// against the names that come back, where dropping it listed every Rocky
+    /// and every TS copy. Always beside a `Term`: see [`parse`].
+    Short(ShortWord),
     And(Box<QueryExpr>, Box<QueryExpr>),
     Or(Box<QueryExpr>, Box<QueryExpr>),
     /// `left AND NOT right` — eMule's binary NOT.
@@ -60,11 +65,140 @@ impl QueryExpr {
     /// `0x02`=NOT) and `0x01 <u16 len> <bytes>` string leaves. A flat AND-tree
     /// of up to `MAX_WIRE_CHAIN` keywords is byte-identical to the output of
     /// [`build_search_expression`](crate::network::kad::messages::build_search_expression);
-    /// a longer chain goes out balanced.
+    /// a longer chain goes out balanced. Short words are left out.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(32);
-        self.write_wire(&mut buf);
+        if !self.has_short_words() {
+            self.write_wire(&mut buf);
+        } else if let Some(sent) = self.without_short_words() {
+            sent.write_wire(&mut buf);
+        }
         buf
+    }
+
+    /// Whether any word is too short to be looked up.
+    pub fn has_short_words(&self) -> bool {
+        match self {
+            QueryExpr::Term(_) => false,
+            QueryExpr::Short(_) => true,
+            QueryExpr::And(l, r) | QueryExpr::Or(l, r) | QueryExpr::Not(l, r) => {
+                l.has_short_words() || r.has_short_words()
+            }
+        }
+    }
+
+    /// Whether any word a network can look up is left in it.
+    fn has_terms(&self) -> bool {
+        match self {
+            QueryExpr::Term(_) => true,
+            QueryExpr::Short(_) => false,
+            QueryExpr::And(l, r) | QueryExpr::Or(l, r) => l.has_terms() || r.has_terms(),
+            QueryExpr::Not(l, _) => l.has_terms(),
+        }
+    }
+
+    /// What a network is asked: this without its short words, never narrower
+    /// than the whole. `rocky (2 OR two)` is asked as `rocky`, and
+    /// `movie -(cam ts)` as `movie`.
+    pub fn without_short_words(&self) -> Option<QueryExpr> {
+        match self {
+            QueryExpr::Term(_) => Some(self.clone()),
+            QueryExpr::Short(_) => None,
+            QueryExpr::And(l, r) => match (l.without_short_words(), r.without_short_words()) {
+                (Some(l), Some(r)) => Some(QueryExpr::And(Box::new(l), Box::new(r))),
+                (one, other) => one.or(other),
+            },
+            QueryExpr::Or(l, r) => {
+                let (l, r) = (l.without_short_words()?, r.without_short_words()?);
+                Some(QueryExpr::Or(Box::new(l), Box::new(r)))
+            }
+            QueryExpr::Not(l, r) => {
+                let left = l.without_short_words()?;
+                Some(match r.excluded_without_short_words() {
+                    Some(right) => QueryExpr::Not(Box::new(left), Box::new(right)),
+                    None => left,
+                })
+            }
+        }
+    }
+
+    /// The same for what a NOT excludes, which must never come out wider: a
+    /// name holding both `cam` and `ts` cannot be asked for as one holding
+    /// `cam`.
+    fn excluded_without_short_words(&self) -> Option<QueryExpr> {
+        match self {
+            QueryExpr::Term(_) => Some(self.clone()),
+            QueryExpr::Short(_) => None,
+            QueryExpr::And(l, r) => {
+                let (l, r) = (l.excluded_without_short_words()?, r.excluded_without_short_words()?);
+                Some(QueryExpr::And(Box::new(l), Box::new(r)))
+            }
+            QueryExpr::Or(l, r) => {
+                match (l.excluded_without_short_words(), r.excluded_without_short_words()) {
+                    (Some(l), Some(r)) => Some(QueryExpr::Or(Box::new(l), Box::new(r))),
+                    (one, other) => one.or(other),
+                }
+            }
+            QueryExpr::Not(l, r) if !r.has_short_words() => {
+                let left = l.excluded_without_short_words()?;
+                Some(QueryExpr::Not(Box::new(left), r.clone()))
+            }
+            QueryExpr::Not(..) => None,
+        }
+    }
+
+    /// Whether the short words of the query let `name` through, taking the
+    /// rest of it as met. For rows a server returned, which has applied the
+    /// rest itself by rules of its own.
+    pub fn short_words_allow(&self, name: &str) -> bool {
+        fn allow(expr: &QueryExpr, name: &str) -> bool {
+            match expr {
+                QueryExpr::Term(_) => true,
+                QueryExpr::Short(word) => word.is_in(name),
+                QueryExpr::And(l, r) => allow(l, name) && allow(r, name),
+                // Sent without its short words, or not at all, so the server
+                // has not told its sides apart.
+                QueryExpr::Or(l, r) if expr.has_short_words() => l.matches(name) || r.matches(name),
+                QueryExpr::Or(..) => true,
+                QueryExpr::Not(l, r) => {
+                    allow(l, name) && !(r.has_short_words() && r.matches_whole_words(name))
+                }
+            }
+        }
+        allow(self, &kad_keyword_lowercase(name))
+    }
+
+    /// This as something to search for, or `None` when nothing is left.
+    ///
+    /// Drops the short words that say too little to insist on
+    /// ([`ShortWord::is_worth_requiring`]), and the side of an OR that no network can look up
+    /// (`tv OR movie` is a search for `movie`) — unless `anchored`: beside a
+    /// word every match has, as in `rocky (2 OR two)`, the names found by that
+    /// word are checked for either. What is excluded is kept as it was typed.
+    fn relaxed(self, anchored: bool) -> Option<QueryExpr> {
+        match self {
+            QueryExpr::Term(_) => Some(self),
+            QueryExpr::Short(ref word) => word.is_worth_requiring().then_some(self),
+            QueryExpr::And(l, r) => {
+                let (left_anchor, right_anchor) =
+                    (!l.required_terms().is_empty(), !r.required_terms().is_empty());
+                match (l.relaxed(anchored || right_anchor), r.relaxed(anchored || left_anchor)) {
+                    (Some(l), Some(r)) => Some(QueryExpr::And(Box::new(l), Box::new(r))),
+                    (one, other) => one.or(other),
+                }
+            }
+            QueryExpr::Or(l, r) => {
+                if !anchored && l.has_terms() != r.has_terms() {
+                    return if l.has_terms() { l.relaxed(false) } else { r.relaxed(false) };
+                }
+                // A side that asks for nothing is met by every name.
+                let (l, r) = (l.relaxed(anchored)?, r.relaxed(anchored)?);
+                Some(QueryExpr::Or(Box::new(l), Box::new(r)))
+            }
+            QueryExpr::Not(l, r) => {
+                Some(QueryExpr::Not(Box::new(l.relaxed(anchored)?), r))
+            }
+        }
     }
 
     fn write_wire(&self, buf: &mut Vec<u8>) {
@@ -108,6 +242,8 @@ impl QueryExpr {
                 buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
                 buf.extend_from_slice(bytes);
             }
+            // `to_wire_bytes` has taken these out.
+            QueryExpr::Short(_) => {}
             QueryExpr::And(l, r) => Self::write_op(buf, 0x00, l, r),
             QueryExpr::Or(l, r) => Self::write_op(buf, 0x01, l, r),
             QueryExpr::Not(l, r) => Self::write_op(buf, 0x02, l, r),
@@ -180,6 +316,7 @@ impl QueryExpr {
     pub fn matches(&self, haystack_lower: &str) -> bool {
         match self {
             QueryExpr::Term(s) => haystack_lower.contains(s.as_str()),
+            QueryExpr::Short(word) => word.is_in(haystack_lower),
             QueryExpr::And(l, r) => l.matches(haystack_lower) && r.matches(haystack_lower),
             QueryExpr::Or(l, r) => l.matches(haystack_lower) || r.matches(haystack_lower),
             QueryExpr::Not(l, r) => {
@@ -192,9 +329,8 @@ impl QueryExpr {
     /// haystack, split where the keyword tokenizer splits a filename.
     fn matches_whole_words(&self, haystack_lower: &str) -> bool {
         match self {
-            QueryExpr::Term(s) => haystack_lower
-                .split(is_kad_keyword_separator)
-                .any(|word| word == s),
+            QueryExpr::Term(s) => holds_whole_word(haystack_lower, s),
+            QueryExpr::Short(word) => word.is_whole_word_of(haystack_lower),
             QueryExpr::And(l, r) => {
                 l.matches_whole_words(haystack_lower) && r.matches_whole_words(haystack_lower)
             }
@@ -232,6 +368,7 @@ impl QueryExpr {
     pub fn required_terms(&self) -> Vec<String> {
         match self {
             QueryExpr::Term(s) => vec![s.clone()],
+            QueryExpr::Short(_) => Vec::new(),
             QueryExpr::And(l, r) => {
                 let mut out = l.required_terms();
                 for term in r.required_terms() {
@@ -255,6 +392,7 @@ impl QueryExpr {
     fn collect_positive(&self, out: &mut Vec<String>) {
         match self {
             QueryExpr::Term(s) => out.push(s.clone()),
+            QueryExpr::Short(_) => {}
             QueryExpr::And(l, r) | QueryExpr::Or(l, r) => {
                 l.collect_positive(out);
                 r.collect_positive(out);
@@ -275,7 +413,7 @@ impl QueryExpr {
         match self {
             QueryExpr::Or(_, _) => true,
             QueryExpr::And(l, r) | QueryExpr::Not(l, r) => l.contains_or() || r.contains_or(),
-            QueryExpr::Term(_) => false,
+            QueryExpr::Term(_) | QueryExpr::Short(_) => false,
         }
     }
 
@@ -284,7 +422,7 @@ impl QueryExpr {
         match self {
             QueryExpr::Not(_, _) => true,
             QueryExpr::And(l, r) | QueryExpr::Or(l, r) => l.contains_not() || r.contains_not(),
-            QueryExpr::Term(_) => false,
+            QueryExpr::Term(_) | QueryExpr::Short(_) => false,
         }
     }
 
@@ -301,6 +439,7 @@ impl QueryExpr {
     pub fn contains_server_directive(&self) -> bool {
         match self {
             QueryExpr::Term(s) => is_server_directive(s),
+            QueryExpr::Short(_) => false,
             QueryExpr::And(l, r) | QueryExpr::Or(l, r) | QueryExpr::Not(l, r) => {
                 l.contains_server_directive() || r.contains_server_directive()
             }
@@ -333,6 +472,7 @@ impl QueryExpr {
                     Some(QueryExpr::Term(s.clone()))
                 }
             }
+            QueryExpr::Short(_) => Some(self.clone()),
             QueryExpr::And(l, r) => match (l.without_term(keyword), r.without_term(keyword)) {
                 (None, None) => None,
                 (Some(x), None) | (None, Some(x)) => Some(x),
@@ -351,6 +491,164 @@ impl QueryExpr {
             )),
         }
     }
+}
+
+/// Whether `word` is a whole word of a lowercased name, split where the keyword
+/// tokenizer splits a filename.
+pub(crate) fn holds_whole_word(name_lower: &str, word: &str) -> bool {
+    name_lower.split(is_kad_keyword_separator).any(|part| part == word)
+}
+
+/// A lowercased word below the keyword minimum, and how names may write it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortWord {
+    word: String,
+    /// What it was typed as part of, without the punctuation that split it
+    /// (`10000` for the `10` of `10,000`), or empty when it stood alone.
+    joined: String,
+}
+
+impl ShortWord {
+    /// This with both spellings put through `spell`.
+    pub(crate) fn spelled(&self, spell: impl Fn(&str) -> String) -> Self {
+        Self { word: spell(&self.word), joined: spell(&self.joined) }
+    }
+
+    /// Whether to insist on it in a search. Only on a number, which is what
+    /// tells one film, season or version from the next. Names write short words
+    /// of letters in every way there is (`AC/DC` and `ACDC`, `feat.` for
+    /// `ft`) or leave them out, and a file hidden over one is worse than one
+    /// too many listed.
+    fn is_worth_requiring(&self) -> bool {
+        // The Roman numbers that cannot be anything else; `vi`, `v` and `x` can.
+        self.word.chars().any(char::is_numeric) || matches!(self.word.as_str(), "ii" | "iv" | "ix")
+    }
+
+    /// Whether a lowercased name holds it standing on its own: not between more
+    /// letters or more digits. `2` is in `rocky2`, `rocky 02` and `rocky ii`
+    /// but not in `1962`, nor in the `mp4` a name ends in.
+    ///
+    /// A `1` is also taken as met by a name with no such number at all: the
+    /// first film of a series is seldom called one.
+    pub(crate) fn is_in(&self, name_lower: &str) -> bool {
+        // Unless the extension is what was typed, as in `office 7z`.
+        let only_digits = self.word.chars().all(char::is_numeric);
+        let name = without_leading_zeros(if only_digits { without_numbered_extension(name_lower) } else { name_lower });
+        let word = without_leading_zeros(&self.word);
+        stands_in(&name, &word)
+            || (word == "1" && !holds_small_number(&name))
+            || stands_in(&name, &without_leading_zeros(&self.joined))
+            || ROMAN_NUMBERS.iter().any(|&(number, roman)| {
+                (word == number && holds_whole_word(&name, roman))
+                    || (word == roman && stands_in(&name, number))
+            })
+    }
+
+    /// Whether it is a whole word of a lowercased name, as it was typed: what
+    /// an exclusion goes by.
+    pub(crate) fn is_whole_word_of(&self, name_lower: &str) -> bool {
+        name_lower
+            .split(is_kad_keyword_separator)
+            .any(|part| part == self.word || trim_punctuation(part) == self.word)
+    }
+}
+
+/// The numbers sequels are as often written in Roman. Not 1: an `i` is a word.
+const ROMAN_NUMBERS: &[(&str, &str)] = &[
+    ("2", "ii"), ("3", "iii"), ("4", "iv"), ("5", "v"), ("6", "vi"),
+    ("7", "vii"), ("8", "viii"), ("9", "ix"), ("10", "x"),
+];
+
+/// Whether a name has a number of one or two digits, or a Roman one that is not
+/// also a letter: what a sequel, a season or a volume is told by. Those after
+/// the year are about the copy (`10bit`, `AAC2.0`).
+fn holds_small_number(name: &str) -> bool {
+    let is_year = |digits: &&str| digits.len() == 4 && (digits.starts_with("19") || digits.starts_with("20"));
+    name.split(|c: char| !c.is_ascii_digit())
+        .take_while(|digits| !is_year(digits))
+        .any(|digits| matches!(digits.len(), 1 | 2))
+        || ROMAN_NUMBERS.iter().any(|&(_, roman)| roman.len() > 1 && holds_whole_word(name, roman))
+}
+
+/// `name` without an extension that has a number in it, which would answer to
+/// that number in every name: `rocky 4` listed every `.mp4`.
+fn without_numbered_extension(name: &str) -> &str {
+    const NUMBERED: &[&str] = &[
+        "3g2", "3gp", "7z", "ac3", "bz2", "f4v", "m1v", "m2ts", "m2v", "m3u", "m3u8", "m4a", "m4b", "m4p", "m4v",
+        "mk3d", "mp2", "mp3", "mp4",
+    ];
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if NUMBERED.contains(&extension) => stem,
+        _ => name,
+    }
+}
+
+/// `text` with `s01e02` as `s1e2`, so a number is itself however padded.
+fn without_leading_zeros(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_number = false;
+    while let Some(c) = chars.next() {
+        let padding = c == '0' && !in_number && chars.peek().is_some_and(char::is_ascii_digit);
+        if !padding {
+            in_number = c.is_ascii_digit();
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `word` without the marks around it: the `1` of `#1`.
+fn trim_punctuation(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// Whether `word` is in `name` without running on into more of the same.
+/// Chinese, Japanese and Korean are written up against Latin words, so a change
+/// between the two is an end as well.
+fn stands_in(name: &str, word: &str) -> bool {
+    let is_cjk = |c: char| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}');
+    let runs_on = |a: Option<char>, b: Option<char>| match (a, b) {
+        (Some(a), Some(b)) => {
+            (a.is_alphabetic() && b.is_alphabetic() && is_cjk(a) == is_cjk(b))
+                || (a.is_numeric() && b.is_numeric())
+        }
+        _ => false,
+    };
+    !word.is_empty()
+        && name.match_indices(word).any(|(at, _)| {
+            let before = name[..at].chars().next_back();
+            let after = name[at + word.len()..].chars().next();
+            !runs_on(before, word.chars().next()) && !runs_on(word.chars().next_back(), after)
+        })
+}
+
+/// The words of `raw` below the keyword minimum, each once. Punctuation on its
+/// own (`&`) is not a word.
+fn short_words(raw: &str) -> Vec<QueryExpr> {
+    if is_server_directive(raw) {
+        return Vec::new();
+    }
+    let mut words: Vec<ShortWord> = Vec::new();
+    for typed in raw.split_whitespace() {
+        let parts: Vec<&str> = typed.split(is_kad_keyword_separator).filter(|p| !p.is_empty()).collect();
+        for part in &parts {
+            if part.len() >= 3 || !part.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            let trimmed = trim_punctuation(part);
+            // `#1` is a 1, but the mark is all that makes `c#` a word.
+            let word = if trimmed.chars().any(char::is_numeric) { trimmed } else { part };
+            let word = ShortWord {
+                word: kad_keyword_lowercase(word),
+                joined: if parts.len() > 1 { kad_keyword_lowercase(&parts.concat()) } else { String::new() },
+            };
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words.into_iter().map(QueryExpr::Short).collect()
 }
 
 /// Positive keyword terms for spam scoring / learning, matching the network
@@ -374,6 +672,8 @@ pub fn name_contains_any_term(name: &str, terms: &[String]) -> bool {
 /// Parse a raw user query into a [`QueryExpr`], or `None` when it yields no
 /// usable keyword (e.g. only sub-3-byte words). Operator-free queries are
 /// tokenized exactly like [`extract_keywords`] for full backward compatibility.
+/// Words below that minimum come along as [`QueryExpr::Short`], but only beside
+/// one that can be looked up.
 pub fn parse(query: &str) -> Option<QueryExpr> {
     let query = clamp_query(query);
     // A whole query that is nothing but a server directive is the common case
@@ -385,12 +685,13 @@ pub fn parse(query: &str) -> Option<QueryExpr> {
         return Some(QueryExpr::Term(term));
     }
     if !has_operators(query) {
-        return fold_and(
-            extract_query_keywords(query)
-                .into_iter()
-                .map(QueryExpr::Term)
-                .collect(),
-        );
+        let mut words: Vec<QueryExpr> =
+            extract_query_keywords(query).into_iter().map(QueryExpr::Term).collect();
+        if words.is_empty() {
+            return None;
+        }
+        words.extend(short_words(query));
+        return fold_and(words)?.relaxed(false);
     }
 
     let toks = lex(query);
@@ -402,10 +703,12 @@ pub fn parse(query: &str) -> Option<QueryExpr> {
     // A `)` with no `(` to close ends `parse_or`; skip it and carry on, or
     // everything after it was dropped (`movie (2019)) 1080p` lost `1080p`).
     let mut parts = Vec::new();
+    let mut shorts = Vec::new();
     let mut exclusions = Vec::new();
     loop {
         match parser.parse_or(0) {
             Some(Clause::Search(expr)) => parts.push(expr),
+            Some(Clause::Short(expr)) => shorts.push(expr),
             Some(Clause::Exclude(excluded)) => exclusions.extend(excluded),
             None => {}
         }
@@ -414,8 +717,9 @@ pub fn parse(query: &str) -> Option<QueryExpr> {
         }
         parser.advance();
     }
-    if let Some(expr) = fold_and(parts) {
-        return Some(apply_exclusions(expr, exclusions));
+    if !parts.is_empty() {
+        parts.extend(shorts);
+        return apply_exclusions(fold_and(parts)?, exclusions).relaxed(false);
     }
     // The plain tokenizer below cannot tell a negated word from any other, so
     // it would search for exactly the term the user asked to exclude.
@@ -424,8 +728,8 @@ pub fn parse(query: &str) -> Option<QueryExpr> {
     }
     // Nothing anywhere in the query to subtract from (e.g. just "-foo"), so
     // search for the negated terms rather than "everything except" them.
-    if let Some(expr) = fold_and(exclusions) {
-        return Some(expr);
+    if let Some(expr) = fold_and(exclusions).filter(QueryExpr::has_terms) {
+        return expr.relaxed(false);
     }
 
     // The boolean parse produced nothing usable (e.g. every term was too
@@ -562,6 +866,8 @@ fn apply_exclusions(expr: QueryExpr, exclusions: Vec<QueryExpr>) -> QueryExpr {
 /// What one parsed operand contributes to the query around it.
 enum Clause {
     Search(QueryExpr),
+    /// Words to look for, all of them too short for a network to look up.
+    Short(QueryExpr),
     /// Only negated terms, as in the group of `movie (-cam -ts)`. Each is
     /// subtracted from whatever the enclosing AND searches for; read as
     /// positives they would search for exactly what the user left out.
@@ -569,16 +875,20 @@ enum Clause {
 }
 
 impl Clause {
+    /// `expr` as what it is: something to look up, or only short words.
+    fn of(expr: QueryExpr) -> Clause {
+        if expr.has_terms() { Clause::Search(expr) } else { Clause::Short(expr) }
+    }
+
     fn or(left: Clause, right: Clause) -> Clause {
         match (left, right) {
-            (Clause::Search(l), Clause::Search(r)) => {
-                Clause::Search(QueryExpr::Or(Box::new(l), Box::new(r)))
+            (Clause::Search(l) | Clause::Short(l), Clause::Search(r) | Clause::Short(r)) => {
+                Clause::of(QueryExpr::Or(Box::new(l), Box::new(r)))
             }
             // `a OR NOT b` has no form in eD2k's binary NOT, and as a filter it
             // matches nearly everything; keep the half that searches.
-            (Clause::Search(s), Clause::Exclude(_)) | (Clause::Exclude(_), Clause::Search(s)) => {
-                Clause::Search(s)
-            }
+            (Clause::Search(s) | Clause::Short(s), Clause::Exclude(_))
+            | (Clause::Exclude(_), Clause::Search(s) | Clause::Short(s)) => Clause::of(s),
             // NOT x OR NOT y is NOT (x AND y).
             (Clause::Exclude(l), Clause::Exclude(r)) => match (fold_or(l), fold_or(r)) {
                 (Some(l), Some(r)) => {
@@ -818,14 +1128,15 @@ impl Parser {
             self.advance();
             let right = self.parse_and(depth);
             left = match (left, right) {
-                (Some(l), Some(r)) => Some(Clause::or(l, r)),
                 // `tv OR -sport`: the side that searches came to nothing, so
                 // the exclusion has nothing to subtract from, and promoted
                 // to a search it would find exactly what was left out.
-                (Some(Clause::Exclude(_)), None) | (None, Some(Clause::Exclude(_))) => {
+                (Some(Clause::Exclude(_)), None | Some(Clause::Short(_)))
+                | (None | Some(Clause::Short(_)), Some(Clause::Exclude(_))) => {
                     self.dropped_exclusion = true;
                     None
                 }
+                (Some(l), Some(r)) => Some(Clause::or(l, r)),
                 (Some(x), None) | (None, Some(x)) => Some(x),
                 (None, None) => None,
             };
@@ -836,6 +1147,7 @@ impl Parser {
     /// `and_expr := ( NOT? primary )+` with implicit AND between primaries.
     fn parse_and(&mut self, depth: usize) -> Option<Clause> {
         let mut positives: Vec<QueryExpr> = Vec::new();
+        let mut shorts: Vec<QueryExpr> = Vec::new();
         let mut negatives: Vec<QueryExpr> = Vec::new();
         let mut wrote_positive = false;
         loop {
@@ -845,9 +1157,13 @@ impl Parser {
                 Some(Tok::Not) => {
                     self.advance();
                     match self.parse_primary(depth) {
-                        Some(Clause::Search(p)) => negatives.push(p),
+                        Some(Clause::Search(p) | Clause::Short(p)) => negatives.push(p),
                         // NOT (NOT a AND NOT b) is a OR b.
-                        Some(Clause::Exclude(excluded)) => positives.extend(fold_or(excluded)),
+                        Some(Clause::Exclude(excluded)) => match fold_or(excluded).map(Clause::of) {
+                            Some(Clause::Search(p)) => positives.push(p),
+                            Some(Clause::Short(p)) => shorts.push(p),
+                            _ => {}
+                        },
                         None => {}
                     }
                 }
@@ -857,6 +1173,10 @@ impl Parser {
                             wrote_positive = true;
                             positives.push(p);
                         }
+                        Some(Clause::Short(p)) => {
+                            wrote_positive = true;
+                            shorts.push(p);
+                        }
                         Some(Clause::Exclude(excluded)) => negatives.extend(excluded),
                         None => wrote_positive = true,
                     }
@@ -864,11 +1184,12 @@ impl Parser {
             }
         }
 
-        if let Some(acc) = fold_and(positives) {
-            return Some(Clause::Search(apply_exclusions(acc, negatives)));
+        if !positives.is_empty() {
+            positives.extend(shorts);
+            return fold_and(positives).map(|acc| Clause::Search(apply_exclusions(acc, negatives)));
         }
         if negatives.is_empty() {
-            return None;
+            return fold_and(shorts).map(Clause::Short);
         }
         if wrote_positive {
             // `tv -sport`: the user did name something to subtract from, it is
@@ -895,27 +1216,13 @@ impl Parser {
                 }
                 inner
             }
-            Some(Tok::Word(w)) => {
-                let raw = w.clone();
+            Some(Tok::Word(raw) | Tok::Phrase(raw)) => {
+                let raw = raw.clone();
                 self.advance();
-                fold_and(
-                    tokenize_term(&raw)
-                        .into_iter()
-                        .map(QueryExpr::Term)
-                        .collect(),
-                )
-                .map(Clause::Search)
-            }
-            Some(Tok::Phrase(p)) => {
-                let raw = p.clone();
-                self.advance();
-                fold_and(
-                    tokenize_term(&raw)
-                        .into_iter()
-                        .map(QueryExpr::Term)
-                        .collect(),
-                )
-                .map(Clause::Search)
+                let mut words: Vec<QueryExpr> =
+                    tokenize_term(&raw).into_iter().map(QueryExpr::Term).collect();
+                words.extend(short_words(&raw));
+                fold_and(words).map(Clause::of)
             }
             _ => None,
         }
@@ -1560,6 +1867,128 @@ mod tests {
         let expr = parse("movie -(cam rip)").unwrap();
         assert!(expr.matches_name("movie camera ripper.avi"));
         assert!(!expr.matches_name("movie cam rip.avi"));
+    }
+
+    /// `Rocky 2` was a search for `rocky`, with nothing left to tell the two
+    /// films apart by.
+    #[test]
+    fn a_short_word_is_checked_on_the_names_and_never_sent() {
+        let expr = parse("Rocky 2").unwrap();
+        assert_eq!(expr.positive_terms(), vec!["rocky".to_string()], "nothing looks up a 2");
+        assert_eq!(expr.required_terms(), vec!["rocky".to_string()]);
+        assert_eq!(expr.to_wire_bytes(), term("rocky").to_wire_bytes());
+        for name in ["Rocky.2.1979.avi", "rocky2.avi", "Rocky (2).avi", "[2] rocky.avi"] {
+            assert!(expr.matches_name(name), "{name}");
+            assert!(expr.short_words_allow(name), "{name}");
+        }
+        for name in ["Rocky.1976.avi", "Rocky 12.avi", "Rocky 20th.avi"] {
+            assert!(!expr.matches_name(name), "{name}");
+            assert!(!expr.short_words_allow(name), "{name}");
+        }
+        assert!(expr.short_words_allow("The Italian Stallion 2.avi"), "the server vouched for the rest");
+        // With an operator in it, too.
+        assert!(!parse("rocky 2 -german").unwrap().matches_name("rocky 1.avi"));
+        assert!(parse("\"rocky 2\"").unwrap().matches_name("rocky 2.avi"));
+        assert!(!parse("\"rocky 2\"").unwrap().matches_name("rocky 3.avi"));
+    }
+
+    #[test]
+    fn a_short_word_can_be_excluded() {
+        for query in ["movie -ts", "movie NOT ts", "movie (-ts)", "movie -\"ts\""] {
+            let expr = parse(query).unwrap();
+            assert!(!expr.matches_name("Movie.TS.x264.avi"), "{query}");
+            assert!(!expr.short_words_allow("Movie.TS.x264.avi"), "{query}");
+            assert!(expr.matches_name("Movie.DTS.avi"), "{query}: whole words only");
+            assert!(expr.short_words_allow("Movie.BluRay.avi"), "{query}");
+            assert_eq!(expr.to_wire_bytes(), term("movie").to_wire_bytes(), "{query}");
+        }
+        // Beside a longer one, which still goes out.
+        let expr = parse("movie -(cam OR ts)").unwrap();
+        assert_eq!(expr.to_wire_bytes(), parse("movie -cam").unwrap().to_wire_bytes());
+        assert!(!expr.matches_name("movie ts.avi") && !expr.matches_name("movie cam.avi"));
+        // Leaving out names with both is not leaving out names with one.
+        let expr = parse("movie -(cam ts)").unwrap();
+        assert_eq!(expr.to_wire_bytes(), term("movie").to_wire_bytes());
+        assert!(expr.matches_name("movie cam.avi") && !expr.matches_name("movie cam ts.avi"));
+    }
+
+    /// Short words of letters are not worth losing a file over.
+    #[test]
+    fn only_short_words_with_a_number_are_insisted_on() {
+        for (query, name) in [
+            ("lord of rings", "Lord.Rings.avi"),
+            ("x-men", "XMen.avi"),
+            ("tom & jerry", "Tom and Jerry.avi"),
+            ("ac/dc thunderstruck", "ACDC - Thunderstruck.mp3"),
+            ("guns n' roses", "Guns N Roses.mp3"),
+            ("eminem ft rihanna", "Eminem feat. Rihanna.mp3"),
+        ] {
+            let expr = parse(query).unwrap();
+            assert!(!expr.has_short_words(), "{query}");
+            assert!(expr.matches_name(name), "{query}");
+        }
+        // Excluded, they count as typed.
+        assert!(!parse("news -de").unwrap().matches_name("news de.avi"));
+        assert!(!parse("chart -#1").unwrap().matches_name("chart #1.avi"));
+    }
+
+    /// However a name writes the number, it is the same one.
+    #[test]
+    fn a_number_is_found_as_names_write_it() {
+        for (query, name, shown) in [
+            ("friends season 1", "Friends Season 01.avi", true),
+            ("friends season 1", "Friends Season 10.avi", false),
+            ("dexter s1 e2", "Dexter.S01E02.avi", true),
+            ("dexter s1 e2", "Dexter.S01E12.avi", false),
+            ("album vol. 4", "Album Vol.04.zip", true),
+            ("beatles #1", "Beatles 1.zip", true),
+            ("10,000 bc", "10000 BC.avi", true),
+            ("10,000 bc", "10.000 BC.avi", true),
+            ("ubuntu 24.04", "ubuntu-24.04.iso", true),
+            ("ubuntu 24.04", "ubuntu-22.04.iso", false),
+            ("电影 4k", "电影4K修复版.mkv", true),
+            ("rocky 2", "Rocky II.avi", true),
+            ("rocky 2", "Rocky III.avi", false),
+            ("rocky ii", "Rocky 2.avi", true),
+            ("rocky ii", "Rocky III.avi", false),
+            ("rocky 5", "Rocky v2.avi", false),
+            ("road 100 0", "Road 100 0.avi", true),
+            ("rocky 4", "Rocky.1976.mp4", false),
+            ("rocky 4", "Rocky.4.mp4", true),
+            ("friends season 3", "Friends Season 2.mp3", false),
+            ("rocky 1", "Rocky (1976).mp4", true),
+            ("rocky 1", "Rocky I.avi", true),
+            ("rocky 1", "Rocky.1976.10bit.AAC2.0.mkv", true),
+            ("rocky 1", "Rocky.2.1979.mkv", false),
+            ("office 7z", "Office.7z", true),
+            ("office 7", "Office.7z", false),
+            ("rocky 1", "Rocky 2.avi", false),
+            ("rocky 1", "Rocky III.avi", false),
+        ] {
+            assert_eq!(parse(query).unwrap().matches_name(name), shown, "{query} / {name}");
+        }
+    }
+
+    #[test]
+    fn a_short_word_in_an_or_counts_where_the_other_words_find_it() {
+        assert_eq!(parse("tv OR movie"), Some(term("movie")), "nothing could look up tv");
+        let expr = parse("rocky (2 OR two)").unwrap();
+        assert_eq!(expr.to_wire_bytes(), term("rocky").to_wire_bytes());
+        assert!(expr.matches_name("rocky 2.avi") && expr.matches_name("rocky two.avi"));
+        assert!(!expr.matches_name("rocky 3.avi"));
+        // A server was asked for neither side, so its rows are held to both.
+        assert!(expr.short_words_allow("rocky two.avi") && !expr.short_words_allow("rocky 3.avi"));
+        let expr = parse("(rocky 2) OR (rambo 3)").unwrap();
+        assert!(expr.short_words_allow("rambo 3.avi") && !expr.short_words_allow("rocky 3.avi"));
+        assert!(!parse("movie (hd OR ts)").unwrap().has_short_words(), "nothing to insist on");
+    }
+
+    /// Short words alone find nothing on a network, as before.
+    #[test]
+    fn short_words_alone_are_no_query() {
+        for query in ["U2", "-ts", "tv 24", "(a2) (b4)", "-(-ts)", "ab OR cd"] {
+            assert_eq!(parse(query), None, "{query}");
+        }
     }
 
     #[test]
