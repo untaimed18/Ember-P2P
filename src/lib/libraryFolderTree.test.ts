@@ -3,11 +3,32 @@ import {
   ancestorFolderPaths,
   buildLibraryFolderTree,
   flattenLibraryFolderTree,
+  sameNameParents,
 } from './libraryFolderTree';
 
 function win(path: string): string {
   return path.replace(/\\/g, '/').toLowerCase();
 }
+
+describe('sameNameParents', () => {
+  it('tells shares of one name apart by the folder or drive they are in', () => {
+    const parents = sameNameParents(['C:\\Movies', 'D:\\Backup\\movies', 'E:\\Music'], win);
+    expect([...parents]).toEqual([['C:\\Movies', 'C:'], ['D:\\Backup\\movies', 'Backup']]);
+  });
+
+  it('gives the whole way there when the parents share a name too', () => {
+    const parents = sameNameParents(['C:\\Media\\Movies', '\\\\?\\D:\\Media\\Movies\\'], win);
+    expect([...parents.values()]).toEqual(['C:\\Media', 'D:\\Media']);
+  });
+
+  it('reaches the rows, and only of the shares that need it', () => {
+    const rows = flattenLibraryFolderTree(
+      buildLibraryFolderTree(['/a/Films', '/b/Films', '/b/Books'], [], (path) => path),
+      new Set(),
+    );
+    expect(rows.map((row) => row.parent)).toEqual(['a', 'b', undefined]);
+  });
+});
 
 describe('buildLibraryFolderTree', () => {
   it('nests subfolders of a share and counts descendants', () => {

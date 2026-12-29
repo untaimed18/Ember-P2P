@@ -441,7 +441,6 @@ pub(in crate::network) async fn on_download_event(
             file_size,
             file_name: file_name.clone(),
             file_type: crate::search::index::infer_file_type(&ext),
-            complete_sources: 0,
             keyword_publishable: false,
             last_source_publish: known_files
                 .find_by_hash(file_hash)
@@ -1152,7 +1151,6 @@ pub(in crate::network) async fn on_download_event(
                             file_name: shared_file.name.clone(),
                             file_size: shared_file.size,
                             file_type: crate::search::index::infer_file_type(&shared_file.extension),
-                            complete_sources: shared_file.complete_sources,
                             keyword_publishable: true,
                             last_source_publish: {
                                 let mut raw = [0u8; 16];

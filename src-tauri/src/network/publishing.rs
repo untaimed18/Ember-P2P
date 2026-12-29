@@ -123,7 +123,8 @@ pub(super) fn transfer_may_advertise_partial(
 /// Complete shares: must be publicly listable on the index *and* not
 /// friends-only in known.met, nor unshared by the share intent, which the row
 /// can disagree with. Until the catalog is absorbed, skip them
-/// the same way as partials — a rematch row looks public.
+/// the same way as partials — a rematch row looks public. Nor one on a drive
+/// that is unplugged: nobody could get it (see `sharing::offline`).
 pub(super) fn kad_may_advertise_complete(
     file: &FileInfo,
     known_files: &KnownFileList,
@@ -132,6 +133,7 @@ pub(super) fn kad_may_advertise_complete(
     file.is_public_listable()
         && !known_files.is_denied_hex(&file.hash)
         && kad_may_advertise_partial(known_files, restricted, &file.hash)
+        && !crate::sharing::offline::is_offline(&file.path)
 }
 
 pub(super) fn hash16_is_friends_only(
@@ -175,11 +177,15 @@ pub(super) fn hash16_has_public_copy(
 /// catalog still knows it, and nothing says it is shared. A note on a file we
 /// never had says nothing of our library and is allowed. Until the catalog and
 /// the share intent are in, we cannot tell which is which, and none is.
+///
+/// `from_library` says the user wrote the note in the Library, so we had the
+/// file whether or not the catalog still knows it.
 pub(super) fn kad_note_may_publish<'a>(
     hash: &[u8; 16],
     local_index: &crate::search::index::LocalIndex,
     known_files: &KnownFileList,
     transfers: impl IntoIterator<Item = &'a Transfer>,
+    from_library: bool,
 ) -> bool {
     if !known_files.is_authoritative()
         || known_files.is_denied(hash)
@@ -188,7 +194,8 @@ pub(super) fn kad_note_may_publish<'a>(
     {
         return false;
     }
-    let mut held = known_files.find_by_hash(hash).is_some()
+    let mut held = from_library
+        || known_files.find_by_hash(hash).is_some()
         || crate::sharing::feed_files::hidden_share(hash).is_some();
     let mut public = false;
     let hex = hex::encode(hash);
@@ -226,9 +233,15 @@ pub(super) async fn kad_note_may_publish_now(
     local_index: &Arc<RwLock<LocalIndex>>,
     known_files: &KnownFileList,
     transfer_manager: &Arc<RwLock<TransferManager>>,
+    comments: &Arc<RwLock<CommentManager>>,
 ) -> bool {
     let hash = kad_id_to_md4_bytes(file_hash);
     let hex = hex::encode(hash);
+    let from_library = {
+        let comments = comments.read().await;
+        let (rating, comment) = comments.get_our_comment(&hex);
+        rating > 0 || !comment.is_empty()
+    };
     let transfers: Vec<Transfer> = {
         let mgr = transfer_manager.read().await;
         mgr.active
@@ -239,7 +252,69 @@ pub(super) async fn kad_note_may_publish_now(
             .collect()
     };
     let index = local_index.read().await;
-    kad_note_may_publish(&hash, &index, known_files, &transfers)
+    kad_note_may_publish(&hash, &index, known_files, &transfers, from_library)
+}
+
+/// Put the rating and comment the user saved in the Library among the notes
+/// published to KAD, as eMule does with its own, or take them off again when
+/// both are empty. The scheduler sends them, and only while
+/// [`kad_note_may_publish`] allows it.
+pub(super) async fn keep_library_note(
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    file_hash: &str,
+    rating: u8,
+    comment: &str,
+) {
+    let Some(raw) = parse_ed2k_hash16(file_hash) else {
+        return;
+    };
+    let kad_id = md4_bytes_to_kad_id(&raw);
+    // One still on its way out carries the old text, and would be put back as
+    // the note once sent.
+    let stores = note_searches_for(&state.pending_note_publishes, &HashSet::from([kad_id]));
+    stop_store_searches(state, stores);
+
+    let earlier = state.published_notes.remove(&kad_id);
+    let note = if rating == 0 && comment.trim().is_empty() {
+        None
+    } else {
+        let row = local_index
+            .read()
+            .await
+            .get_by_hash(&hex::encode(raw))
+            .map(|file| (Some(file.name.clone()), Some(file.size)));
+        row.or_else(|| earlier.map(|note| (note.file_name, note.file_size)))
+            .map(|(file_name, file_size)| PublishedNote {
+                rating,
+                comment: clip_note_comment(comment).to_string(),
+                file_name,
+                file_size,
+                last_publish: 0,
+            })
+    };
+    if let Some(note) = &note {
+        state.published_notes.insert(kad_id, note.clone());
+    }
+    let (db, key) = (db.clone(), kad_id.to_hex());
+    let saved = tokio::task::spawn_blocking(move || match note {
+        Some(note) => db.save_published_note(
+            &key,
+            note.rating,
+            &note.comment,
+            note.last_publish,
+            note.file_name.as_deref(),
+            note.file_size,
+        ),
+        None => db.delete_published_note(&key),
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Failed to keep the KAD note for {file_hash}: {e}"),
+        Err(e) => warn!("Keeping the KAD note for {file_hash} failed: {e}"),
+    }
 }
 
 /// The running store searches for notes on any of `kad_ids`.
@@ -311,7 +386,6 @@ pub(super) async fn publish_kad_partials_from_transfers(
             file_name: transfer.file_name.clone(),
             file_size: transfer.total_size,
             file_type: crate::search::index::infer_file_type(&ext),
-            complete_sources: 0,
             keyword_publishable: false,
             last_source_publish: {
                 let mut raw = [0u8; 16];
@@ -355,7 +429,6 @@ pub(super) async fn publish_kad_completes_from_index(
                     file_name: f.name.clone(),
                     file_size: f.size,
                     file_type: crate::search::index::infer_file_type(&f.extension),
-                    complete_sources: f.complete_sources,
                     keyword_publishable: true,
                     last_source_publish: {
                         let mut raw = [0u8; 16];
@@ -1003,12 +1076,16 @@ mod known_friends_only_snapshot_tests {
     fn a_note_waits_for_the_catalog_and_the_share_intent() {
         let (hash, index) = ([0x61; 16], LocalIndex::new());
         let mut known = KnownFileList::new();
-        assert!(!kad_note_may_publish(&hash, &index, &known, []), "catalog not read yet");
+        assert!(!kad_note_may_publish(&hash, &index, &known, [], false), "catalog not read yet");
         known.mark_authoritative_for_tests();
         known.set_denied_for_tests(crate::storage::share_intent::DeniedHashes::everything());
-        assert!(!kad_note_may_publish(&hash, &index, &known, []), "share intent not settled");
+        assert!(!kad_note_may_publish(&hash, &index, &known, [], false), "share intent not settled");
         known.set_denied_for_tests(Default::default());
-        assert!(kad_note_may_publish(&hash, &index, &known, []), "a file we never had");
+        assert!(kad_note_may_publish(&hash, &index, &known, [], false), "a file we never had");
+        assert!(
+            !kad_note_may_publish(&hash, &index, &known, [], true),
+            "one we had, which the catalog has since forgotten"
+        );
     }
 
     /// The note names the file, so it follows the file off the open network
@@ -1028,27 +1105,27 @@ mod known_friends_only_snapshot_tests {
             index
         };
         let public = index_of(true, false);
-        assert!(kad_note_may_publish(&hash, &public, &known, []));
-        assert!(!kad_note_may_publish(&hash, &index_of(true, true), &known, []), "friends-only row");
-        assert!(!kad_note_may_publish(&hash, &index_of(false, false), &known, []), "unshared row");
+        assert!(kad_note_may_publish(&hash, &public, &known, [], false));
+        assert!(!kad_note_may_publish(&hash, &index_of(true, true), &known, [], false), "friends-only row");
+        assert!(!kad_note_may_publish(&hash, &index_of(false, false), &known, [], false), "unshared row");
         assert!(
-            !kad_note_may_publish(&hash, &LocalIndex::new(), &known, []),
+            !kad_note_may_publish(&hash, &LocalIndex::new(), &known, [], false),
             "its folder left the library"
         );
 
         known.set_denied_for_tests(crate::storage::share_intent::DeniedHashes::of(&[hash]));
-        assert!(!kad_note_may_publish(&hash, &public, &known, []), "denied over a public row");
+        assert!(!kad_note_may_publish(&hash, &public, &known, [], false), "denied over a public row");
         known.set_denied_for_tests(Default::default());
         known.set_unsettled_lifts(crate::storage::known_files::UnsettledLifts {
             shared: HashSet::from([hash]),
             ..Default::default()
         });
-        assert!(!kad_note_may_publish(&hash, &public, &known, []), "withheld until saved");
+        assert!(!kad_note_may_publish(&hash, &public, &known, [], false), "withheld until saved");
         known.set_unsettled_lifts(Default::default());
         known.find_by_hash_mut(&hash).unwrap().friends_only = true;
-        assert!(!kad_note_may_publish(&hash, &public, &known, []), "friends-only record");
+        assert!(!kad_note_may_publish(&hash, &public, &known, [], false), "friends-only record");
         known.find_by_hash_mut(&hash).unwrap().friends_only = false;
-        assert!(kad_note_may_publish(&hash, &public, &known, []), "public again");
+        assert!(kad_note_may_publish(&hash, &public, &known, [], false), "public again");
     }
 
     #[test]
@@ -1057,15 +1134,15 @@ mod known_friends_only_snapshot_tests {
         let index = LocalIndex::new();
         let mut known = KnownFileList::new();
         known.mark_authoritative_for_tests();
-        assert!(kad_note_may_publish(&hash, &index, &known, &[download_of(hash, false)]));
-        assert!(!kad_note_may_publish(&hash, &index, &known, &[download_of(hash, true)]));
+        assert!(kad_note_may_publish(&hash, &index, &known, &[download_of(hash, false)], false));
+        assert!(!kad_note_may_publish(&hash, &index, &known, &[download_of(hash, true)], false));
         assert!(
-            kad_note_may_publish(&hash, &index, &known, &[download_of([0x64; 16], true)]),
+            kad_note_may_publish(&hash, &index, &known, &[download_of([0x64; 16], true)], false),
             "another file's download has no say"
         );
         known.add_or_update(rec(hash, false, "/a.bin"));
         assert!(
-            kad_note_may_publish(&hash, &index, &known, &[download_of(hash, false)]),
+            kad_note_may_publish(&hash, &index, &known, &[download_of(hash, false)], false),
             "a public download shares it"
         );
     }

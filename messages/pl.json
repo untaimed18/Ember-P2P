@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Serwer Ember nie odpowiedział prawidłowo (błąd {status}). Sprawdź, czy emberd działa, a potem odśwież stronę.",
   "web_runtime_unreachable": "Nie udało się połączyć z serwerem Ember. Sprawdź, czy emberd działa i czy to urządzenie ma połączenie z siecią, a potem spróbuj ponownie.",
   "web_runtime_restart_lost": "Serwer Ember nie uruchomił się ponownie. Sprawdź, czy emberd działa, a potem odśwież tę stronę.",
-  "web_runtime_not_web_address": "Ten link nie jest adresem internetowym."
+  "web_runtime_not_web_address": "Ten link nie jest adresem internetowym.",
+  "library_confirm_unshare_folder_note": "Pliki dodane później do tego folderu też nie będą udostępniane, a kopie tych plików w innych folderach również przestaną być udostępniane.",
+  "library_share_whole_folder": "Udostępnij cały folder",
+  "library_share_whole_folder_title": "Udostępnij ponownie wszystkie pliki w tym folderze, także dodane później",
+  "library_folder_shared_whole": "Folder „{name}” jest znów udostępniany w całości",
+  "library_confirm_folder_priority_one": "{count} plik w „{name}” ma teraz inny priorytet. Priorytet folderu go zastąpi.",
+  "library_confirm_folder_priority_other": "Pliki w „{name}” z innym priorytetem: {count}. Priorytet folderu go zastąpi.",
+  "library_confirm_folder_priority_title": "Zastąpić priorytety plików?",
+  "library_confirm_folder_priority_replace": "Zastąp",
+  "library_already_have_one": "{count} plik jest już w twojej bibliotece",
+  "library_already_have_other": "Pliki, które są już w twojej bibliotece: {count}",
+  "transfers_already_in_library": "Już w twojej bibliotece: {name}",
+  "transfers_download_anyway": "Pobierz mimo to",
+  "library_comment_kad_note": "W przypadku plików udostępnianych wszystkim twoja ocena i komentarz są też publikowane w sieci KAD, tak jak w eMule.",
+  "error_sharing_undo_gone": "Tego nie można już cofnąć",
+  "library_undo_left_one": "{count} plik był jeszcze haszowany lub zmienił się od tego czasu, więc pozostaje „Nieudostępniony”",
+  "library_undo_left_other": "Pliki, które były jeszcze haszowane lub zmieniły się od tego czasu i pozostają „Nieudostępnione”: {count}"
 }

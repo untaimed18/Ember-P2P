@@ -1957,17 +1957,10 @@ pub(in crate::network) async fn on_search_poll_tick(
                             let hash_hex = note.file_hash.to_hex();
                             let rating = note.rating;
                             let comment = note.comment.clone();
-                            let file_name = note.file_name.clone();
-                            let file_size = note.file_size;
                             tokio::task::spawn_blocking(move || {
-                                if let Err(e) = db.save_published_note(
-                                    &hash_hex,
-                                    rating,
-                                    &comment,
-                                    now,
-                                    file_name.as_deref(),
-                                    file_size,
-                                ) {
+                                if let Err(e) =
+                                    db.note_was_published(&hash_hex, rating, &comment, now)
+                                {
                                     warn!(
                                         "Failed to persist note republish timestamp: {e}"
                                     );

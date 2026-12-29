@@ -17,6 +17,8 @@ pub struct CollectionDownloadResult {
     pub skipped_count: usize,
     pub oversize_count: usize,
     pub failed_count: usize,
+    /// Left alone because the Library has them.
+    pub in_library_count: usize,
 }
 
 /// Native picker path for Library. Selecting a file is an explicit user
@@ -275,6 +277,24 @@ pub async fn create_collection_with_dialog(
         .map(Some)
 }
 
+/// Whether the Library has a file with this ed2k hash that is really there. A
+/// row outlives a file that went missing, or whose drive is unplugged, and
+/// either is a reason to download it.
+async fn library_has_copy(state: &AppState, hash: &str) -> bool {
+    let copies: Vec<String> = {
+        let index = state.local_index.read().await;
+        index.files_with_hash(&hash.to_ascii_lowercase()).map(|file| file.path.clone()).collect()
+    };
+    for path in copies {
+        if !crate::sharing::offline::is_offline(&path)
+            && tokio::fs::try_exists(&path).await.unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Queue a collection's files for download.
 ///
 /// `collection_name`, when given, keeps the collection's folders: each file
@@ -290,13 +310,21 @@ pub async fn download_collection_files(
     files: Vec<CollectionFile>,
     collection_name: Option<String>,
 ) -> Result<CollectionDownloadResult, String> {
-    let _download_admission = state.download_admission.lock().await;
     if files.len() > 200 {
         return Err(coded(
             "collections_too_many_files",
             "Collection too large (max 200 files)",
         ));
     }
+    // Before the lock: this asks the disk, and a network share that is down
+    // would hold up every other download.
+    let mut in_library = std::collections::HashSet::new();
+    for file in &files {
+        if library_has_copy(&state, &file.hash).await {
+            in_library.insert(file.hash.clone());
+        }
+    }
+    let _download_admission = state.download_admission.lock().await;
     // Mirror `start_download` (D16): reject collection entries that
     // exceed the user's `max_download_file_size_gib` cap up front, so
     // the batch path enforces the same policy as the single-file path.
@@ -317,6 +345,7 @@ pub async fn download_collection_files(
     let mut skipped_count = 0usize;
     let mut oversize_count = 0usize;
     let mut failed_count = 0usize;
+    let mut in_library_count = 0usize;
     for file in files {
         // Deliberately no `file.size == 0` rejection: a zero-byte ed2k file is
         // a legitimate entry and `start_download` takes it, so dropping it here
@@ -346,6 +375,11 @@ pub async fn download_collection_files(
         {
             skipped_count += 1;
             tracing::debug!("Skipping collection entry '{}': invalid AICH", file.name);
+            continue;
+        }
+        // Before the size cap: a file that is here needs no download.
+        if in_library.contains(&file.hash) {
+            in_library_count += 1;
             continue;
         }
         if max_dl_bytes > 0 && file.size > max_dl_bytes {
@@ -641,5 +675,6 @@ pub async fn download_collection_files(
         skipped_count,
         oversize_count,
         failed_count,
+        in_library_count,
     })
 }

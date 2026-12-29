@@ -6,6 +6,7 @@ pub mod indexer;
 pub mod manager;
 pub mod moved;
 pub mod name_tag;
+pub mod offline;
 pub mod paged_cycle;
 pub mod room_library;
 pub mod watcher;

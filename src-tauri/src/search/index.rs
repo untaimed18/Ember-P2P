@@ -425,6 +425,24 @@ impl LocalIndex {
         best
     }
 
+    /// The shared copies of `hash`, in the order to try them: the one
+    /// [`Self::get_by_hash`] picks, then the others, those on a drive that is
+    /// unplugged last.
+    pub fn shared_copies(&self, hash: &str) -> Vec<FileInfo> {
+        let Some(best) = self.get_by_hash(hash) else {
+            return Vec::new();
+        };
+        let mut copies: Vec<FileInfo> = std::iter::once(best)
+            .chain(self.files_with_hash(hash).filter(|file| file.path != best.path))
+            .filter(|file| file.shared)
+            .cloned()
+            .collect();
+        if copies.len() > 1 {
+            copies.sort_by_cached_key(|file| crate::sharing::offline::is_offline(&file.path));
+        }
+        copies
+    }
+
     /// Look a row up by path.
     ///
     /// The stored index is re-checked against `files` for the same reason

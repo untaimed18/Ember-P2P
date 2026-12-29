@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Embers Server hat nicht richtig geantwortet (Fehler {status}). Prüfen Sie, ob emberd läuft, und laden Sie die Seite dann neu.",
   "web_runtime_unreachable": "Embers Server war nicht erreichbar. Prüfen Sie, ob emberd läuft und dieses Gerät online ist, und versuchen Sie es dann erneut.",
   "web_runtime_restart_lost": "Embers Server ist nicht wieder gestartet. Prüfen Sie, ob emberd läuft, und laden Sie diese Seite dann neu.",
-  "web_runtime_not_web_address": "Dieser Link ist keine Webadresse."
+  "web_runtime_not_web_address": "Dieser Link ist keine Webadresse.",
+  "library_confirm_unshare_folder_note": "Auch später zu diesem Ordner hinzugefügte Dateien werden nicht freigegeben, und Kopien dieser Dateien in anderen Ordnern sind ebenfalls nicht mehr freigegeben.",
+  "library_share_whole_folder": "Ganzen Ordner freigeben",
+  "library_share_whole_folder_title": "Jede Datei in diesem Ordner wieder freigeben, auch später hinzugefügte",
+  "library_folder_shared_whole": "„{name}“ wird wieder vollständig freigegeben",
+  "library_confirm_folder_priority_one": "{count} Datei in „{name}“ hat derzeit eine andere Priorität. Die Priorität des Ordners ersetzt sie.",
+  "library_confirm_folder_priority_other": "{count} Dateien in „{name}“ haben derzeit andere Prioritäten. Die Priorität des Ordners ersetzt sie.",
+  "library_confirm_folder_priority_title": "Dateiprioritäten ersetzen?",
+  "library_confirm_folder_priority_replace": "Ersetzen",
+  "library_already_have_one": "{count} Datei ist bereits in Ihrer Bibliothek",
+  "library_already_have_other": "{count} Dateien sind bereits in Ihrer Bibliothek",
+  "transfers_already_in_library": "Bereits in Ihrer Bibliothek: {name}",
+  "transfers_download_anyway": "Trotzdem herunterladen",
+  "library_comment_kad_note": "Bei Dateien, die für alle freigegeben sind, werden Ihre Bewertung und Ihr Kommentar wie bei eMule auch im KAD-Netzwerk veröffentlicht.",
+  "error_sharing_undo_gone": "Das lässt sich nicht mehr rückgängig machen",
+  "library_undo_left_one": "{count} Datei wurde noch gehasht oder hat sich seitdem geändert und bleibt daher „Nicht freigegeben“",
+  "library_undo_left_other": "{count} Dateien wurden noch gehasht oder haben sich seitdem geändert und bleiben daher „Nicht freigegeben“"
 }

@@ -9,6 +9,11 @@ use super::types::*;
 
 const REPUBLISH_KEYWORD_SECS: i64 = 20 * 3600;
 const REPUBLISH_SOURCE_SECS: i64 = 5 * 3600;
+/// How long after its last publish a keyword goes out again when a file has
+/// joined it since. Without this a new file waited up to
+/// [`REPUBLISH_KEYWORD_SECS`] to be found by any word another shared file has.
+/// Not at once: a long hashing pass adds files to the same words for hours.
+const REPUBLISH_KEYWORD_WITH_NEW_FILES_SECS: i64 = 30 * 60;
 const MAX_FILES_PER_KEYWORD_PUBLISH: usize = 150;
 const MAX_FILES_PER_KEYWORD_PACKET: usize = 50;
 /// eMule's 150 files at 50 per packet, and what one node may take per window.
@@ -140,7 +145,6 @@ pub struct PublishableFile {
     pub file_name: String,
     pub file_size: u64,
     pub file_type: String,
-    pub complete_sources: u32,
     /// eMule only publishes complete shared files under keywords. Part files
     /// still source-publish by file hash, but must not appear in keyword
     /// search results.
@@ -167,6 +171,23 @@ struct KeywordRecord {
     /// Where the next batch starts in this keyword's files sorted by hash,
     /// when more back it than one batch holds (eMule `RotateReferences`).
     next_file_offset: usize,
+    /// A batch has been built for this keyword before, so a file joining it
+    /// now may have missed it.
+    batched: bool,
+    /// Files that joined since and have been in no published batch yet.
+    new_files: std::collections::HashSet<KadId>,
+}
+
+impl KeywordRecord {
+    fn is_due(&self, now: i64) -> bool {
+        // A keyword the storing nodes report as full keeps its slower pace.
+        let interval = if !self.new_files.is_empty() && self.backoff_shift == 0 {
+            REPUBLISH_KEYWORD_WITH_NEW_FILES_SECS
+        } else {
+            keyword_republish_interval(self.backoff_shift)
+        };
+        now.saturating_sub(self.last_publish) > interval
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +223,11 @@ pub struct PublishManager {
     pub buddy_id: Option<KadId>,
     records: HashMap<KadId, PublishRecord>,
     keyword_records: HashMap<KadId, KeywordRecord>,
+    /// Keywords no file backs any more, for as long as the network still has
+    /// what was published under them. Files that come back, with their drive
+    /// say, find their timers here; without them every return published all of
+    /// their keywords anew.
+    rested_keywords: HashMap<KadId, KeywordRecord>,
     /// Reverse index (keyword_hash -> file_hashes) kept in sync with
     /// `records`/`keyword_records` by `ensure_keyword_records_for_file` /
     /// `remove_file_from_keyword_index`. Backs [`Self::files_for_keyword`],
@@ -276,6 +302,7 @@ impl PublishManager {
             buddy_id: None,
             records: HashMap::new(),
             keyword_records: HashMap::new(),
+            rested_keywords: HashMap::new(),
             keyword_index: HashMap::new(),
             source_cursor: None,
             keyword_cursor: None,
@@ -290,21 +317,38 @@ impl PublishManager {
         // Drop the stale associations before re-deriving them below so
         // `keyword_index` never accumulates entries for keywords the file
         // no longer matches.
-        if let Some(old) = self.records.get(&file.file_hash) {
-            if old.file.file_name != file.file_name
-                || old.file.keyword_publishable != file.keyword_publishable
+        // An unchanged file is indexed already, and taking every name apart
+        // again on each library change was most of what one cost.
+        let indexed = match self.records.get(&file.file_hash) {
+            Some(old)
+                if old.file.file_name == file.file_name
+                    && old.file.keyword_publishable == file.keyword_publishable =>
             {
-                self.remove_file_from_keyword_index(&old.file.clone());
+                true
             }
+            Some(old) => {
+                let old = old.file.clone();
+                // The words both names have stay, or a rename would count the
+                // file as new under them.
+                let kept = if file.keyword_publishable {
+                    extract_keywords(&file.file_name)
+                } else {
+                    Vec::new()
+                };
+                self.remove_file_from_keyword_index(&old, &kept);
+                false
+            }
+            None => false,
+        };
+        if !indexed {
+            self.ensure_keyword_records_for_file(&file);
         }
-        self.ensure_keyword_records_for_file(&file);
         self.records
             .entry(file.file_hash)
             .and_modify(|record| {
                 record.file.file_name = file.file_name.clone();
                 record.file.file_size = file.file_size;
                 record.file.file_type = file.file_type.clone();
-                record.file.complete_sources = file.complete_sources;
                 record.file.keyword_publishable = file.keyword_publishable;
                 record.file.last_source_publish = file.last_source_publish;
                 if file.last_source_publish > 0 {
@@ -321,20 +365,27 @@ impl PublishManager {
     /// Remove a file from publishing (e.g. when a download is cancelled).
     pub fn remove_file(&mut self, file_hash: &KadId) {
         if let Some(record) = self.records.remove(file_hash) {
-            self.remove_file_from_keyword_index(&record.file);
+            self.remove_file_from_keyword_index(&record.file, &[]);
         }
     }
 
     /// Remove `file`'s entry from every keyword bucket it was indexed
-    /// under in `keyword_index`, pruning any bucket left empty. Must be
+    /// under in `keyword_index`, except those of `kept`, pruning any bucket
+    /// left empty. Must be
     /// called with the file's *old* name/publishability whenever it's
     /// about to be replaced or dropped from `records`, so the index never
     /// holds a `file_hash` that `files_for_keyword` would then return
     /// alongside a `records` lookup miss (or, worse, a stale/renamed
     /// file's now-wrong metadata).
-    fn remove_file_from_keyword_index(&mut self, file: &PublishableFile) {
+    fn remove_file_from_keyword_index(&mut self, file: &PublishableFile, kept: &[String]) {
         for keyword in extract_keywords(&file.file_name) {
+            if kept.contains(&keyword) {
+                continue;
+            }
             let keyword_hash = keyword_to_kad_id(&keyword);
+            if let Some(record) = self.keyword_records.get_mut(&keyword_hash) {
+                record.new_files.remove(&file.file_hash);
+            }
             if let Some(set) = self.keyword_index.get_mut(&keyword_hash) {
                 set.remove(&file.file_hash);
                 if set.is_empty() {
@@ -366,26 +417,32 @@ impl PublishManager {
     /// keeps existing keyword timestamps via `or_insert`), then call this
     /// to evict anything no longer present.
     pub fn retain_files(&mut self, keep: &std::collections::HashSet<KadId>) {
-        self.records.retain(|hash, _| keep.contains(hash));
+        // Only the files that went are taken apart: this runs on every library
+        // change, and the names of the rest say nothing new.
+        let gone: Vec<KadId> =
+            self.records.keys().filter(|hash| !keep.contains(hash)).copied().collect();
+        for hash in &gone {
+            self.remove_file(hash);
+        }
         // Prune keyword targets that no longer back any keyword-publishable
         // file so we stop republishing keywords for files that were removed.
-        let live_keywords: std::collections::HashSet<String> = self
-            .records
-            .values()
-            .filter(|record| record.file.keyword_publishable)
-            .flat_map(|record| extract_keywords(&record.file.file_name))
+        let unbacked: Vec<KadId> = self
+            .keyword_records
+            .keys()
+            .filter(|hash| !self.keyword_index.contains_key(hash))
+            .copied()
             .collect();
-        self.keyword_records
-            .retain(|_, record| live_keywords.contains(&record.keyword));
-        // Keep `keyword_index` in lock-step: drop any indexed file_hash
-        // that `records.retain` above just dropped, and any now-empty
-        // bucket. Cheap full rebuild rather than surgical per-removed-file
-        // cleanup — this only runs on share-list reconciliation, not on
-        // any network-request path.
-        for hashes in self.keyword_index.values_mut() {
-            hashes.retain(|h| keep.contains(h));
+        for hash in unbacked {
+            if let Some(record) = self.keyword_records.remove(&hash) {
+                self.rested_keywords.insert(hash, record);
+            }
         }
-        self.keyword_index.retain(|_, hashes| !hashes.is_empty());
+        let now = chrono::Utc::now().timestamp();
+        self.rested_keywords.retain(|_, record| {
+            record.last_publish > 0
+                && now.saturating_sub(record.last_publish)
+                    <= keyword_republish_interval(record.backoff_shift)
+        });
     }
 
     /// Number of keyword targets that are currently due for publishing.
@@ -394,9 +451,7 @@ impl PublishManager {
         self.keyword_records
             .values()
             .filter(|record| {
-                let interval = keyword_republish_interval(record.backoff_shift);
-                now.saturating_sub(record.last_publish) > interval
-                    && self.keyword_has_publishable_files(&record.keyword)
+                record.is_due(now) && self.keyword_has_publishable_files(&record.keyword)
             })
             .count()
     }
@@ -438,11 +493,16 @@ impl PublishManager {
         let next = round_robin_next(&self.keyword_records, &mut self.keyword_cursor)?;
         let now = chrono::Utc::now().timestamp();
         let record = self.keyword_records.get(&next)?;
-        let interval = keyword_republish_interval(record.backoff_shift);
-        if now.saturating_sub(record.last_publish) <= interval {
+        if !record.is_due(now) {
             return None;
         }
-        self.build_batch_for_keyword(next, record)
+        let batch = self.build_batch_for_keyword(next, record);
+        if batch.is_some() {
+            if let Some(record) = self.keyword_records.get_mut(&next) {
+                record.batched = true;
+            }
+        }
+        batch
     }
 
     /// Gather up to 150 complete, keyword-publishable files backing
@@ -453,7 +513,8 @@ impl PublishManager {
     ///
     /// When more files back the keyword than one batch holds, the batch
     /// starts where the last published one stopped, as eMule's
-    /// `RotateReferences` does, so every file gets its turn.
+    /// `RotateReferences` does, so every file gets its turn. Files that joined
+    /// since the last one lead it: they are why it goes out early.
     fn build_batch_for_keyword(
         &self,
         keyword_hash: KadId,
@@ -485,20 +546,30 @@ impl PublishManager {
             return None;
         }
         let start = keyword_record.next_file_offset % eligible.len();
-        let ordered: Vec<&PublishableFile> = eligible[start..]
+        let is_new = |file: &&&PublishableFile| keyword_record.new_files.contains(&file.file_hash);
+        let ordered: Vec<&PublishableFile> = eligible
             .iter()
-            .chain(&eligible[..start])
+            .filter(is_new)
+            .chain(eligible[start..].iter().chain(&eligible[..start]).filter(|file| !is_new(file)))
             .take(MAX_FILES_PER_KEYWORD_PUBLISH)
             .copied()
             .collect();
         let entries = ordered.iter().map(|file| Self::build_keyword_entry(file)).collect();
         let (chunks, taken) = chunk_keyword_entries(entries);
-        let file_hashes = ordered[..taken].iter().map(|file| file.file_hash).collect();
         let next_file_offset = if taken >= eligible.len() {
             0
         } else {
-            (start + taken) % eligible.len()
+            // After the last file of the rotation itself, which new files do
+            // not move.
+            match ordered[..taken].iter().rfind(|file| !is_new(file)) {
+                Some(last) => {
+                    let at = eligible.partition_point(|file| file.file_hash <= last.file_hash);
+                    at % eligible.len()
+                }
+                None => start,
+            }
         };
+        let file_hashes = ordered[..taken].iter().map(|file| file.file_hash).collect();
 
         let messages = chunks
             .into_iter()
@@ -521,6 +592,7 @@ impl PublishManager {
     pub fn mark_keyword_published(&mut self, keyword_hash: &KadId) {
         if let Some(record) = self.keyword_records.get_mut(keyword_hash) {
             record.last_publish = chrono::Utc::now().timestamp();
+            record.batched = true;
         }
     }
 
@@ -530,6 +602,9 @@ impl PublishManager {
         self.mark_keyword_published(&batch.keyword_hash);
         if let Some(record) = self.keyword_records.get_mut(&batch.keyword_hash) {
             record.next_file_offset = batch.next_file_offset;
+            for file_hash in &batch.file_hashes {
+                record.new_files.remove(file_hash);
+            }
         }
     }
 
@@ -701,7 +776,10 @@ impl PublishManager {
     }
 
     fn build_keyword_entry(file: &PublishableFile) -> PublishEntry {
-        let complete_sources = file.complete_sources.max(1);
+        // Only complete files are published under keywords, and ours is the
+        // one complete copy we can vouch for. The Library's figure is not that:
+        // it also counts the nodes that stored our own source record.
+        let complete_sources = 1;
         let mut tags = vec![
             KadTag {
                 name: TagName::Id(TAG_FILENAME),
@@ -774,18 +852,25 @@ impl PublishManager {
         }
         for keyword in extract_keywords(&file.file_name) {
             let keyword_hash = keyword_to_kad_id(&keyword);
-            self.keyword_records
-                .entry(keyword_hash)
-                .or_insert(KeywordRecord {
+            let rested = &mut self.rested_keywords;
+            let record = self.keyword_records.entry(keyword_hash).or_insert_with(|| {
+                rested.remove(&keyword_hash).unwrap_or(KeywordRecord {
                     keyword,
                     last_publish: 0,
                     backoff_shift: 0,
                     next_file_offset: 0,
-                });
-            self.keyword_index
+                    batched: false,
+                    new_files: Default::default(),
+                })
+            });
+            let joined = self
+                .keyword_index
                 .entry(keyword_hash)
                 .or_default()
                 .insert(file.file_hash);
+            if joined && record.batched {
+                record.new_files.insert(file.file_hash);
+            }
         }
     }
 
@@ -1007,7 +1092,6 @@ mod tests {
             file_name: "ember-test.bin".to_string(),
             file_size: 1024,
             file_type: "Pro".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         }
@@ -1030,7 +1114,6 @@ mod tests {
             file_name: name.to_string(),
             file_size: 1024,
             file_type: "Video".to_string(),
-            complete_sources: 3,
             keyword_publishable: true,
             last_source_publish: 0,
         })
@@ -1044,7 +1127,6 @@ mod tests {
                 file_name: "set.zip".to_string(),
                 file_size: 1024,
                 file_type: file_type.to_string(),
-                complete_sources: 1,
                 keyword_publishable: true,
                 last_source_publish: 0,
             });
@@ -1128,7 +1210,6 @@ mod tests {
                 file_name: format!("sharedword {long} {i:04}.mkv"),
                 file_size: 1024,
                 file_type: "Video".to_string(),
-                complete_sources: 1,
                 keyword_publishable: true,
                 last_source_publish: 0,
             });
@@ -1276,7 +1357,6 @@ mod tests {
             file_name: String::new(),
             file_size: 0,
             file_type: String::new(),
-            complete_sources: 0,
             keyword_publishable: false,
             last_source_publish: 0,
         };
@@ -1603,6 +1683,104 @@ mod tests {
         }
     }
 
+    fn named(id: u8, name: &str) -> PublishableFile {
+        PublishableFile { file_hash: KadId([id; 16]), file_name: name.to_string(), ..sample_file() }
+    }
+
+    /// A file sharing a word with one already published waited out that word's
+    /// 20 hours before a search could find it.
+    #[test]
+    fn a_file_joining_a_published_keyword_brings_it_forward_once() {
+        let mut p = make_publisher(false);
+        let word = keyword_to_kad_id("holiday");
+        p.add_file(named(1, "holiday one"));
+        let first = p.build_batch_for_keyword(word, &p.keyword_records[&word]).unwrap();
+        p.mark_keyword_batch_published(&first);
+        let now = p.keyword_records[&word].last_publish;
+        let soon = now + REPUBLISH_KEYWORD_WITH_NEW_FILES_SECS + 1;
+        assert!(!p.keyword_records[&word].is_due(soon), "nothing new");
+
+        p.add_file(named(2, "holiday two"));
+        assert!(!p.keyword_records[&word].is_due(now + 60), "not at once");
+        assert!(p.keyword_records[&word].is_due(soon));
+        p.record_keyword_publish_load(&word, 95);
+        assert!(!p.keyword_records[&word].is_due(soon), "the nodes said the word is full");
+        p.record_keyword_publish_load(&word, 10);
+
+        let second = p.build_batch_for_keyword(word, &p.keyword_records[&word]).unwrap();
+        // One that joins while the batch is on its way is not in it.
+        p.add_file(named(3, "holiday three"));
+        p.mark_keyword_batch_published(&second);
+        assert_eq!(p.keyword_records[&word].new_files, [KadId([3; 16])].into_iter().collect());
+        let third = p.build_batch_for_keyword(word, &p.keyword_records[&word]).unwrap();
+        assert_eq!(third.file_hashes[0], KadId([3; 16]), "new files lead");
+        p.mark_keyword_batch_published(&third);
+
+        // Neither the same files again nor a rename that keeps the word.
+        p.add_file(named(2, "holiday two"));
+        p.add_file(named(3, "holiday renamed"));
+        assert!(!p.keyword_records[&word].is_due(soon + 60));
+        assert_eq!(p.files_for_keyword(&word).len(), 3);
+        assert!(p.files_for_keyword(&keyword_to_kad_id("three")).is_empty());
+
+        p.add_file(named(4, "holiday four"));
+        p.remove_file(&KadId([4; 16]));
+        assert!(p.keyword_records[&word].new_files.is_empty());
+    }
+
+    /// A drive that drops out and comes back does not publish every keyword of
+    /// its files anew each time.
+    #[test]
+    fn files_that_come_back_find_their_keywords_timers() {
+        let mut p = make_publisher(false);
+        let word = keyword_to_kad_id("holiday");
+        p.add_file(named(1, "holiday"));
+        p.mark_keyword_published(&word);
+        let published = p.keyword_records[&word].last_publish;
+        p.retain_files(&Default::default());
+        assert!(p.keyword_records.is_empty(), "not walked while nothing backs it");
+
+        p.add_file(named(1, "holiday"));
+        assert_eq!(p.keyword_records[&word].last_publish, published);
+        assert!(p.rested_keywords.is_empty());
+        assert!(!p.keyword_records[&word].is_due(published + 60));
+
+        p.keyword_records.get_mut(&word).unwrap().last_publish -= REPUBLISH_KEYWORD_SECS + 60;
+        p.retain_files(&Default::default());
+        assert!(p.rested_keywords.is_empty(), "too old to matter");
+    }
+
+    /// New files go first without the rotation losing its place.
+    #[test]
+    fn new_files_do_not_move_a_keywords_rotation() {
+        let mut p = make_publisher(false);
+        let word = keyword_to_kad_id("common");
+        let held = MAX_FILES_PER_KEYWORD_PUBLISH + 50;
+        let mut ids: Vec<KadId> = (0..=held as u16)
+            .map(|n| {
+                let mut hash = [0u8; 16];
+                hash[..2].copy_from_slice(&n.to_be_bytes());
+                KadId(hash)
+            })
+            .collect();
+        ids.sort();
+        for id in &ids[..held] {
+            p.add_file(PublishableFile { file_hash: *id, ..named(0, "common") });
+        }
+        let first = p.next_keyword_candidate().unwrap();
+        assert_eq!(first.file_hashes[..], ids[..MAX_FILES_PER_KEYWORD_PUBLISH]);
+        p.mark_keyword_batch_published(&first);
+
+        p.add_file(PublishableFile { file_hash: ids[held], ..named(0, "common") });
+        let second = p.build_batch_for_keyword(word, &p.keyword_records[&word]).unwrap();
+        assert_eq!(second.file_hashes[0], ids[held], "the new one leads");
+        assert_eq!(second.file_hashes[1], ids[MAX_FILES_PER_KEYWORD_PUBLISH], "where the first stopped");
+        p.mark_keyword_batch_published(&second);
+        let third = p.build_batch_for_keyword(word, &p.keyword_records[&word]).unwrap();
+        // One new, the 50 left over, then round again.
+        assert_eq!(third.file_hashes[0], ids[MAX_FILES_PER_KEYWORD_PUBLISH - 51]);
+    }
+
     /// Reconciling the shared-file set with `retain_files` must keep the
     /// publish timestamps of files that remain and prune keyword targets
     /// whose only backing file was removed. Regression guard for the bug
@@ -1616,7 +1794,6 @@ mod tests {
             file_name: "alpha bravo.dat".to_string(),
             file_size: 100,
             file_type: "Pro".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         };
@@ -1625,7 +1802,6 @@ mod tests {
             file_name: "delta echo.dat".to_string(),
             file_size: 200,
             file_type: "Pro".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         };
@@ -1683,7 +1859,6 @@ mod tests {
             file_name: "ubuntu server iso".to_string(),
             file_size: 100,
             file_type: "Iso".to_string(),
-            complete_sources: 3,
             keyword_publishable: true,
             last_source_publish: 0,
         };
@@ -1692,7 +1867,6 @@ mod tests {
             file_name: "totally different name".to_string(),
             file_size: 200,
             file_type: "Pro".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         };
@@ -1722,7 +1896,6 @@ mod tests {
             file_name: "partial download movie".to_string(),
             file_size: 500,
             file_type: "Video".to_string(),
-            complete_sources: 0,
             keyword_publishable: false,
             last_source_publish: 0,
         });
@@ -1746,7 +1919,6 @@ mod tests {
             file_name: "original name".to_string(),
             file_size: 10,
             file_type: "Pro".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         });
@@ -1757,7 +1929,6 @@ mod tests {
             file_name: "renamed file".to_string(),
             file_size: 10,
             file_type: "Pro".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         });
@@ -1789,7 +1960,6 @@ mod tests {
             file_name: "removable document".to_string(),
             file_size: 10,
             file_type: "Doc".to_string(),
-            complete_sources: 0,
             keyword_publishable: true,
             last_source_publish: 0,
         });

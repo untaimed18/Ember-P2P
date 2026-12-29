@@ -1402,10 +1402,6 @@ pub(in crate::network) async fn on_upload_event(
         // hash could add us one-sidedly and read our library.
         let is_mutual_friend = mutual_friend_hashes.read().await.contains(&browse_eh);
         if settings.browse_allowed_for(&browse_eh) && is_mutual_friend {
-            let files = {
-                let idx = local_index.read().await;
-                idx.all_files().to_vec()
-            };
             // Cap both entry count and total payload bytes. The
             // receiving side's inbound frame reader
             // (`read_packet_after_protocol` in upload.rs) rejects
@@ -1446,9 +1442,14 @@ pub(in crate::network) async fn on_upload_event(
             // don't spend two of the answer's slots.
             // A filtered request's filter comes before the caps and the total,
             // or a large library would still answer with an arbitrary thousand.
-            let mut visible: Vec<&FileInfo> = files
+            // Files on a drive that is unplugged are left out: none can be had.
+            // Read under the lock, not from a copy of the whole index.
+            let index = local_index.read().await;
+            let mut visible: Vec<&FileInfo> = index
+                .all_files()
                 .iter()
                 .filter(|f| f.is_friend_visible() && !known_files.is_denied_hex(&f.hash))
+                .filter(|f| !crate::sharing::offline::is_offline(&f.path))
                 .filter(|f| filter.as_ref().is_none_or(|filter| filter.admits(&f.name, f.size, &f.hash)))
                 .collect();
             visible.sort_by_key(|f| std::cmp::Reverse(f.modified_at));
@@ -1537,6 +1538,7 @@ pub(in crate::network) async fn on_upload_event(
                     answer_full = true;
                 }
             }
+            drop(index);
             let mut scope_delivered = true;
             // A requester that has not said it understands the scope
             // frame would drop it, file friends-only entries as public

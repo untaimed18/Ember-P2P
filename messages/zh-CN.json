@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Ember 的服务器未正确响应（错误 {status}）。请检查 emberd 是否正在运行，然后刷新页面。",
   "web_runtime_unreachable": "无法连接到 Ember 的服务器。请检查 emberd 是否正在运行，以及此设备是否已联网，然后重试。",
   "web_runtime_restart_lost": "Ember 的服务器未能重新启动。请检查 emberd 是否正在运行，然后刷新此页面。",
-  "web_runtime_not_web_address": "此链接不是网址。"
+  "web_runtime_not_web_address": "此链接不是网址。",
+  "library_confirm_unshare_folder_note": "之后添加到此文件夹的文件也不会共享，这些文件在其他文件夹中的副本也会停止共享。",
+  "library_share_whole_folder": "共享整个文件夹",
+  "library_share_whole_folder_title": "重新共享此文件夹中的所有文件，包括之后添加的文件",
+  "library_folder_shared_whole": "已重新共享整个“{name}”",
+  "library_confirm_folder_priority_one": "“{name}”中有 {count} 个文件目前是其他优先级。文件夹的优先级会将其替换。",
+  "library_confirm_folder_priority_other": "“{name}”中有 {count} 个文件目前是其他优先级。文件夹的优先级会将其替换。",
+  "library_confirm_folder_priority_title": "替换文件优先级？",
+  "library_confirm_folder_priority_replace": "替换",
+  "library_already_have_one": "{count} 个文件已在你的库中",
+  "library_already_have_other": "{count} 个文件已在你的库中",
+  "transfers_already_in_library": "已在你的库中：{name}",
+  "transfers_download_anyway": "仍然下载",
+  "library_comment_kad_note": "对于向所有人共享的文件，你的评分和评论也会像 eMule 那样发布到 KAD 网络。",
+  "error_sharing_undo_gone": "此操作已无法撤销",
+  "library_undo_left_one": "{count} 个文件当时仍在哈希计算中或之后已更改，因此保持“未共享”",
+  "library_undo_left_other": "{count} 个文件当时仍在哈希计算中或之后已更改，因此保持“未共享”"
 }

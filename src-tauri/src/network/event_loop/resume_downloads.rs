@@ -1170,7 +1170,6 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                         file_name: transfer.file_name.clone(),
                         file_size: transfer.total_size,
                         file_type: crate::search::index::infer_file_type(&ext),
-                        complete_sources: 0,
                         keyword_publishable: false,
                         last_source_publish: known_files
                             .find_by_hash(&raw)

@@ -1530,6 +1530,8 @@ impl NewShareRoot {
 pub(crate) enum ShareOrigin {
     Browser,
     Drop,
+    /// "Share whole folder" in the Library's folder list, one folder at a time.
+    FolderMenu,
 }
 
 /// The roots of a [`selection_plan`] the user has to confirm, drives first:
@@ -1652,6 +1654,10 @@ pub(crate) fn share_confirmation_text(
         }
         (ShareOrigin::Browser, false) => {
             "\nShare them only if you just chose them in Ember's folder browser."
+        }
+        (ShareOrigin::FolderMenu, _) => {
+            "\nFiles in it that you unshared one at a time are shared again too. Share it \
+             only if you just chose this in Ember's Library."
         }
         (ShareOrigin::Drop, true) => {
             "\nShare it only if you just dropped it, or a file in it, onto Ember."

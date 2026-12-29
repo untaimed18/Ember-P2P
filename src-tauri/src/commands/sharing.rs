@@ -989,7 +989,7 @@ use crate::storage::known_files::{priority_str_to_u8, priority_u8_to_str, KnownF
 use crate::types::*;
 use tracing::{debug, info, warn};
 
-async fn reconcile_shared_files(
+pub(crate) async fn reconcile_shared_files(
     network_tx: &tokio::sync::mpsc::Sender<NetworkCommand>,
 ) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -7096,6 +7096,7 @@ pub(crate) async fn remove_shared_folder_as(
     path: String,
     by: FolderRemoval,
 ) -> Result<(), String> {
+    forget_folder_undo();
     if path.len() > MAX_PATH_LEN {
         return Err(coded_ctx(
             "sharing_folder_path_too_long",
@@ -8790,7 +8791,12 @@ pub async fn batch_unshare(
         planned
     };
     drop_from_allowlists(&state, &planned).await?;
-    let mutation = state.local_index.write().await.set_shared_by_paths(&file_paths, false);
+    let mutation = {
+        let mut index = state.local_index.write().await;
+        // Once more under the lock: a folder's unshare may have come between.
+        forget_folder_undo();
+        index.set_shared_by_paths(&file_paths, false)
+    };
     let count = mutation.changed_paths as u32;
     if count > 0 {
         refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
@@ -10488,6 +10494,8 @@ pub async fn unshare_file(
                 "File not found in shared index",
             ));
         }
+        // Once more under the lock: a folder's unshare may have come between.
+        forget_folder_undo();
         index.set_file_shared_by_path(&file_path, false)
     };
     if mutation.changed_paths > 0 {
@@ -10530,6 +10538,7 @@ pub(crate) async fn drop_from_allowlists(
     if paths.is_empty() {
         return Ok(());
     }
+    forget_folder_undo();
     let keys = paths
         .iter()
         .map(|path| crate::search::index::normalize_path_key(path))
@@ -10606,11 +10615,321 @@ pub(crate) fn limited_at_or_under(
 /// given an empty list of its own for the same reason. What the lists stop
 /// offering is withheld, so discovery keeps walking it and the Library keeps
 /// it listed as unshared.
-async fn withhold_allowlists_under(state: &AppState, folder: &str) -> Result<(), String> {
+///
+/// Returns the lists as they were and as they are now, for the Undo.
+async fn withhold_allowlists_under(
+    state: &AppState,
+    folder: &str,
+) -> Result<(FolderListsBefore, FolderListsBefore), String> {
+    let mut before = FolderListsBefore::default();
+    let mut after = FolderListsBefore::default();
     edit_folder_lists(state, |allowlists, withheld| {
-        withhold_under(allowlists, withheld, folder)
+        before = FolderListsBefore { allowlists: allowlists.clone(), withheld: withheld.clone() };
+        let changed = withhold_under(allowlists, withheld, folder);
+        after = FolderListsBefore { allowlists: allowlists.clone(), withheld: withheld.clone() };
+        // As the edit is about to tidy them.
+        tidy_withheld(&after.allowlists, &mut after.withheld);
+        changed
     })
-    .await
+    .await?;
+    Ok((before, after))
+}
+
+/// Put the folder lists an unshare changed back from `after` to `before`, and
+/// say whether that changed any. `None`, with nothing changed, when one of them
+/// has changed again since: what the user did after the unshare stands. Files
+/// withheld since are no such change, since each download that finishes in the
+/// folder is one; they stay withheld.
+fn put_lists_back(
+    allowlists: &mut std::collections::HashMap<String, Vec<String>>,
+    withheld: &mut std::collections::HashMap<String, Vec<String>>,
+    before: &FolderListsBefore,
+    after: &FolderListsBefore,
+) -> Option<bool> {
+    fn entries<'a>(
+        lists: &'a std::collections::HashMap<String, Vec<String>>,
+        folder: &str,
+    ) -> &'a [String] {
+        lists.get(folder).map_or(&[], Vec::as_slice)
+    }
+    let differing: HashSet<&String> = [before, after]
+        .into_iter()
+        .flat_map(|lists| lists.allowlists.keys().chain(lists.withheld.keys()))
+        .filter(|folder| {
+            before.allowlists.get(*folder) != after.allowlists.get(*folder)
+                || before.withheld.get(*folder) != after.withheld.get(*folder)
+        })
+        .collect();
+    let untouched = differing.iter().all(|folder| {
+        allowlists.get(*folder) == after.allowlists.get(*folder)
+            && entries(&after.withheld, folder)
+                .iter()
+                .all(|entry| entries(withheld, folder).contains(entry))
+    });
+    if !untouched {
+        return None;
+    }
+    for folder in &differing {
+        match before.allowlists.get(*folder) {
+            Some(list) => allowlists.insert((*folder).clone(), list.clone()),
+            None => allowlists.remove(*folder),
+        };
+        let mut kept = entries(&before.withheld, folder).to_vec();
+        for entry in entries(withheld, folder) {
+            if !entries(&after.withheld, folder).contains(entry) && !kept.contains(entry) {
+                kept.push(entry.clone());
+            }
+        }
+        if kept.is_empty() && !before.withheld.contains_key(*folder) {
+            withheld.remove(*folder);
+        } else {
+            withheld.insert((*folder).clone(), kept);
+        }
+    }
+    Some(!differing.is_empty())
+}
+
+/// What the last [`unshare_folder`] changed. Kept here rather than handed to the
+/// page, which may ask for it to be undone but not say what to share.
+struct FolderUnshare {
+    token: u64,
+    folder: String,
+    before: FolderListsBefore,
+    after: FolderListsBefore,
+    /// The files it stopped sharing, each with its ed2k hash then, empty for
+    /// one still being hashed.
+    files: Vec<(String, String)>,
+}
+
+/// The Undo on offer, and how many unshares there have been: a folder's is
+/// saved for a moment before its Undo is offered, and one made in that moment
+/// must count too.
+struct FolderUndo {
+    unshares: u64,
+    last: Option<FolderUnshare>,
+}
+
+static FOLDER_UNDO: parking_lot::Mutex<FolderUndo> =
+    parking_lot::Mutex::new(FolderUndo { unshares: 0, last: None });
+
+/// Whatever the user stops sharing after a folder was unshared stays so: its
+/// Undo is off, rather than sorting out which of the files it may still share.
+/// Returns the unshares so far, this one included.
+fn forget_folder_undo() -> u64 {
+    let mut undo = FOLDER_UNDO.lock();
+    undo.unshares += 1;
+    undo.last = None;
+    undo.unshares
+}
+
+/// Offer the Undo of an unshare, unless another came after it.
+fn offer_folder_undo(unshares: u64, unshare: FolderUnshare) {
+    let mut undo = FOLDER_UNDO.lock();
+    if undo.unshares == unshares {
+        undo.last = Some(unshare);
+    }
+}
+
+/// What unsharing a folder changed; see [`FolderUnshare`].
+pub(crate) struct FolderUnshared {
+    before: FolderListsBefore,
+    after: FolderListsBefore,
+    files: Vec<(String, String)>,
+    unshares: u64,
+}
+
+/// What an Undo brought back.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderUndone {
+    /// Files shared again.
+    pub shared: usize,
+    /// Files that stay unshared: hashed or replaced since the unshare, so
+    /// nothing says they may be shared.
+    pub left: usize,
+}
+
+/// Undo the [`unshare_folder`] that answered `token`: the folder offers what it
+/// did before, and the files it stopped sharing are shared again. Ones the user
+/// had unshared before that stay so, and so does one that is other content by
+/// now. Refused once anything else was unshared.
+#[ember_macros::command]
+pub async fn undo_unshare_folder(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    token: u64,
+) -> Result<FolderUndone, String> {
+    let (undo, unshares) = {
+        let mut undo = FOLDER_UNDO.lock();
+        (undo.last.take_if(|undo| undo.token == token), undo.unshares)
+    };
+    let undo = undo.ok_or_else(folder_undo_gone)?;
+    let still_shared = {
+        let config = state.config.read().await;
+        unshare_target_is_shared(&config.settings.shared_folders, &undo.folder)
+    };
+    if !still_shared {
+        return Err(coded_ctx(
+            "sharing_folder_not_shared",
+            "Folder is not in a shared folder",
+            &undo.folder,
+        ));
+    }
+    let mut changed_since = false;
+    edit_folder_lists(&state, |allowlists, withheld| {
+        put_lists_back(allowlists, withheld, &undo.before, &undo.after).unwrap_or_else(|| {
+            changed_since = true;
+            false
+        })
+    })
+    .await?;
+    if changed_since {
+        return Err(folder_undo_gone());
+    }
+    match reshare_unshared_files(&state, &undo.files, unshares).await {
+        Ok(undone) => {
+            if undone.shared > 0 {
+                let _ = app.emit(
+                    "shared-files-changed",
+                    serde_json::json!({ "shared": undone.shared, "folder": undo.folder }),
+                );
+            }
+            Ok(undone)
+        }
+        Err(error) => {
+            // Not half undone: with its lists back and its files still
+            // unshared, the folder would share whatever is added to it next.
+            if let Err(e) = edit_folder_lists(&state, |allowlists, withheld| {
+                put_lists_back(allowlists, withheld, &undo.after, &undo.before).unwrap_or(false)
+            })
+            .await
+            {
+                warn!("Could not take back the folder lists of an undo that failed: {e}");
+            }
+            Err(error)
+        }
+    }
+}
+
+fn folder_undo_gone() -> String {
+    coded("sharing_undo_gone", "This can no longer be undone")
+}
+
+/// Share the files of an unshare again, those that are still what they were.
+/// `unshares` is how many there had been when its Undo was taken up: one made
+/// since, while the Undo waited to save the lists, may be of these files.
+async fn reshare_unshared_files(
+    state: &AppState,
+    files: &[(String, String)],
+    unshares: u64,
+) -> Result<FolderUndone, String> {
+    let offers = folder_offers(state).await;
+    let (mutation, waiting, left) = {
+        let mut index = state.local_index.write().await;
+        if FOLDER_UNDO.lock().unshares != unshares {
+            return Err(folder_undo_gone());
+        }
+        let (hashed, waiting, left) = still_as_unshared(&index, files);
+        let mut mutation = index.set_shared_by_paths(&hashed, true);
+        keep_unlisted_copies_unshared(&mut index, &mut mutation, &offers, None);
+        let mut waiting = index.set_shared_by_paths(&waiting, true);
+        keep_unlisted_copies_unshared(&mut index, &mut waiting, &offers, None);
+        (mutation, waiting, left)
+    };
+    let mut undone = FolderUndone { shared: mutation.changed_paths, left };
+    if undone.shared + waiting.changed_paths == 0 {
+        return Ok(undone);
+    }
+    refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
+    if mutation.changed_paths > 0 {
+        if let Err(error) = persist_share_mutation(state, &mutation, true).await {
+            revert_share_mutation(state, &waiting, true).await;
+            return Err(error);
+        }
+    }
+    // Back to nothing recorded, not to a wish to share: once hashed, the file
+    // may turn out to be one the user has unshared elsewhere.
+    match persist_pending_intents(state, &[], &[], &waiting.pending_paths, &[]).await {
+        Ok(()) => undone.shared += waiting.changed_paths,
+        Err(error) => {
+            warn!("Files still being hashed stay unshared after an undo: {error}");
+            revert_share_mutation(state, &waiting, true).await;
+            undone.left += waiting.changed_paths;
+        }
+    }
+    Ok(undone)
+}
+
+/// Of the files an unshare recorded, the paths of those whose row still has the
+/// same content, and of those still being hashed. One hashed in between is in
+/// neither: nothing says whether the user had unshared that content before. How
+/// many of those are listed and unshared comes last.
+fn still_as_unshared(
+    index: &LocalIndex,
+    files: &[(String, String)],
+) -> (Vec<String>, Vec<String>, usize) {
+    let mut hashed = Vec::new();
+    let mut waiting = Vec::new();
+    let mut left = 0;
+    for (path, hash) in files {
+        match index.get_by_path(path) {
+            Some(row) if row.hash != *hash => left += usize::from(!row.shared),
+            Some(_) if hash.is_empty() => waiting.push(path.clone()),
+            Some(_) => hashed.push(path.clone()),
+            None => {}
+        }
+    }
+    (hashed, waiting, left)
+}
+
+/// The shared folders of which only part is offered: limited to some files, or
+/// with a subfolder unshared.
+#[ember_macros::command]
+pub async fn get_partly_shared_folders(
+    state: crate::host::State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let config = state.config.read().await;
+    let settings = &config.settings;
+    Ok(settings
+        .shared_folders
+        .iter()
+        .filter(|folder| limited_at_or_under(&settings.pending_folder_allowlists, folder))
+        .cloned()
+        .collect())
+}
+
+/// Share all of a folder on the shared list, of which only part is offered now.
+/// The user is asked in a native dialog first: this widens what is shared, and
+/// the page asking for it is not the user asking. Returns whether it was
+/// shared.
+#[ember_macros::command]
+pub async fn share_folder_whole(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    path: String,
+) -> Result<bool, String> {
+    use crate::commands::share_browser::{confirm_share_roots, NewShareRoot, ShareOrigin, ShareScope};
+    let folder = {
+        let config = state.config.read().await;
+        config
+            .settings
+            .shared_folders
+            .iter()
+            .find(|shared| paths_equal_ignore_case(shared, &path))
+            .cloned()
+    };
+    let Some(folder) = folder else {
+        return Err(coded_ctx("sharing_folder_not_shared", "Folder is not a shared folder", &path));
+    };
+    let asked = [NewShareRoot::new(&folder, ShareScope::Widened)];
+    if !confirm_share_roots(&app, &asked, ShareOrigin::FolderMenu).await {
+        return Ok(false);
+    }
+    forget_folder_undo();
+    let before = FolderListsBefore::take(&state).await;
+    clear_allowlists_under(&state, &folder).await?;
+    share_all_in_folder(app, &state, &folder, &before).await?;
+    Ok(true)
 }
 
 /// The entries a list drops are withheld as they were listed, a folder entry
@@ -10666,13 +10985,19 @@ fn add_withheld(
     added
 }
 
+/// Stop offering a folder that stays shared. The answer is what
+/// [`undo_unshare_folder`] takes.
 #[ember_macros::command]
 pub async fn unshare_folder(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     path: String,
-) -> Result<(), String> {
-    unshare_folder_as(app, state, path, FolderRemoval::User).await
+) -> Result<u64, String> {
+    let FolderUnshared { before, after, files, unshares } =
+        unshare_folder_as(app, state, path.clone(), FolderRemoval::User).await?;
+    let token = crate::commands::js_safe_token();
+    offer_folder_undo(unshares, FolderUnshare { token, folder: path, before, after, files });
+    Ok(token)
 }
 
 /// [`unshare_folder`], saying who stops offering the folder.
@@ -10681,7 +11006,7 @@ pub(crate) async fn unshare_folder_as(
     state: crate::host::State<'_, AppState>,
     path: String,
     by: FolderRemoval,
-) -> Result<(), String> {
+) -> Result<FolderUnshared, String> {
     // The allowlist and row changes below are drive-aware, so a request naming
     // a drive that is not shared would otherwise lift every allowlist on it.
     {
@@ -10704,8 +11029,19 @@ pub(crate) async fn unshare_folder_as(
     }
     // Before the index write, so a failure here cannot leave an allowlist
     // that re-offers the folder's files on the next scan.
-    withhold_allowlists_under(&state, &path).await?;
-    let mutation = state.local_index.write().await.set_shared_by_path_prefix(&path, false);
+    let (before, after) = withhold_allowlists_under(&state, &path).await?;
+    let (mutation, files, unshares) = {
+        let mut index = state.local_index.write().await;
+        let unshares = forget_folder_undo();
+        let mutation = index.set_shared_by_path_prefix(&path, false);
+        let files: Vec<(String, String)> = mutation
+            .hashed_paths
+            .iter()
+            .chain(&mutation.pending_paths)
+            .filter_map(|path| index.get_by_path(path).map(|row| (path.clone(), row.hash.clone())))
+            .collect();
+        (mutation, files, unshares)
+    };
     if mutation.changed_paths > 0 {
         refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
         persist_share_mutation(&state, &mutation, false).await?;
@@ -10717,7 +11053,7 @@ pub(crate) async fn unshare_folder_as(
             }),
         );
     }
-    Ok(())
+    Ok(FolderUnshared { before, after, files, unshares })
 }
 
 #[ember_macros::command]
@@ -12486,6 +12822,102 @@ mod tests {
 
     /// One folder past the page cap must not keep every other folder's deleted
     /// files in the index: each folder whose own page is complete reconciles.
+    /// The Undo of unsharing a folder puts its lists back as they were, and
+    /// leaves alone one the user has changed since.
+    #[test]
+    fn undoing_a_folder_unshare_restores_its_lists() {
+        let key = crate::search::index::normalize_path_key;
+        let (whole, part, other) = (key("C:/media/whole"), key("C:/media/part"), key("C:/other"));
+        let file = key("C:/media/part/a.bin");
+        let lists = |entries: &[(&String, Vec<String>)]| -> HashMap<String, Vec<String>> {
+            entries.iter().map(|(folder, list)| ((*folder).clone(), list.clone())).collect()
+        };
+        for folder in [&whole, &part] {
+            let before = FolderListsBefore {
+                allowlists: lists(&[(&part, vec![file.clone()]), (&other, vec![])]),
+                withheld: Default::default(),
+            };
+            let (mut allowlists, mut withheld) = (before.allowlists.clone(), before.withheld.clone());
+            // Shared whole counts as offered only within a list, so give it one.
+            if folder == &whole {
+                allowlists.insert(whole.clone(), Vec::new());
+                withheld.insert(whole.clone(), vec![whole.clone()]);
+            } else {
+                assert!(withhold_under(&mut allowlists, &mut withheld, folder));
+            }
+            let after = FolderListsBefore { allowlists: allowlists.clone(), withheld: withheld.clone() };
+            assert_ne!(after.withheld, before.withheld);
+
+            let (mut again, mut again_withheld) = (allowlists.clone(), withheld.clone());
+            assert_eq!(put_lists_back(&mut again, &mut again_withheld, &before, &after), Some(true));
+            assert_eq!((again, again_withheld), (before.allowlists.clone(), before.withheld.clone()));
+
+            // A download that finished in it since is one more withheld file.
+            let finished = key("C:/media/finished.bin");
+            let (mut again, mut again_withheld) = (allowlists.clone(), withheld.clone());
+            again_withheld.get_mut(folder).unwrap().push(finished.clone());
+            assert_eq!(put_lists_back(&mut again, &mut again_withheld, &before, &after), Some(true));
+            assert_eq!(again, before.allowlists);
+            assert_eq!(again_withheld.get(folder), Some(&vec![finished]), "and stays so");
+
+            let chosen = vec![key("C:/media/chosen.bin")];
+            allowlists.insert(folder.clone(), chosen.clone());
+            let kept = (allowlists.clone(), withheld.clone());
+            assert_eq!(put_lists_back(&mut allowlists, &mut withheld, &before, &after), None);
+            assert_eq!((allowlists, withheld), kept, "changed since, so all of it is kept");
+        }
+    }
+
+    /// Unsharing anything after a folder takes the folder's Undo away, also in
+    /// the moment before it is offered.
+    #[test]
+    fn a_later_unshare_takes_the_folder_undo_away() {
+        let unshare = |token| FolderUnshare {
+            token,
+            folder: String::new(),
+            before: Default::default(),
+            after: Default::default(),
+            files: Vec::new(),
+        };
+        let offered = || FOLDER_UNDO.lock().last.as_ref().map(|undo| undo.token);
+        let first = forget_folder_undo();
+        let second = forget_folder_undo();
+        offer_folder_undo(first, unshare(1));
+        assert_eq!(offered(), None, "another came while the first was saved");
+        offer_folder_undo(second, unshare(2));
+        assert_eq!(offered(), Some(2));
+        forget_folder_undo();
+        assert_eq!(offered(), None);
+    }
+
+    /// The Undo shares again only what it unshared, by content: a file that was
+    /// replaced, or hashed since and perhaps unshared elsewhere, stays unshared.
+    #[test]
+    fn undoing_a_folder_unshare_goes_by_content() {
+        let row = |path: &str, hash: &str| {
+            let mut file = indexed_file(path, hash);
+            file.shared = false;
+            file
+        };
+        let mut index = LocalIndex::new();
+        index.add_file(row("C:\\m\\same.bin", "aa"));
+        index.add_file(row("C:\\m\\replaced.bin", "cc"));
+        index.add_file(row("C:\\m\\hashed-since.bin", "dd"));
+        index.add_file(row("C:\\m\\waiting.bin", ""));
+        let was = |name: &str, hash: &str| (format!("C:\\m\\{name}"), hash.to_string());
+        let files = [
+            was("same.bin", "aa"),
+            was("replaced.bin", "bb"),
+            was("hashed-since.bin", ""),
+            was("waiting.bin", ""),
+            was("gone.bin", "ee"),
+        ];
+        let (hashed, waiting, left) = still_as_unshared(&index, &files);
+        assert_eq!(left, 2, "replaced, and hashed since");
+        assert_eq!(hashed, ["C:\\m\\same.bin"]);
+        assert_eq!(waiting, ["C:\\m\\waiting.bin"]);
+    }
+
     #[test]
     fn a_complete_folder_reconciles_while_another_folder_pages() {
         let sep = std::path::MAIN_SEPARATOR;

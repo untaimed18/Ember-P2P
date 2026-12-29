@@ -26,6 +26,8 @@ export interface CollectionDownloadResult {
   skippedCount: number;
   oversizeCount: number;
   failedCount: number;
+  /** Left alone because the Library has them. */
+  inLibraryCount: number;
 }
 
 /** Opens a native picker; files selected by the user may live outside Library roots. */

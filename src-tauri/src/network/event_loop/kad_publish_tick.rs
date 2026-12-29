@@ -23,7 +23,7 @@ pub(in crate::network) async fn on_kad_publish_tick(
         state.pending_note_publishes.values().map(|pending| pending.file_hash).collect();
     let mut withdrawn: HashSet<KadId> = HashSet::new();
     for file_hash in noted {
-        if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager).await {
+        if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager, &state.comment_manager).await {
             withdrawn.insert(file_hash);
         }
     }
@@ -140,7 +140,6 @@ pub(in crate::network) async fn on_kad_publish_tick(
                 file_name: String::new(),
                 file_size: 0,
                 file_type: String::new(),
-                complete_sources: 0,
                 keyword_publishable: false,
                 last_source_publish: 0,
             };
@@ -232,7 +231,7 @@ pub(in crate::network) async fn on_kad_publish_tick(
         // the file being public again.
         let due_note = match due_note {
             Some(note)
-                if kad_note_may_publish_now(&note.0, local_index, known_files, transfer_manager)
+                if kad_note_may_publish_now(&note.0, local_index, known_files, transfer_manager, &state.comment_manager)
                     .await =>
             {
                 Some(note)

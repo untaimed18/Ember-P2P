@@ -293,6 +293,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    # `SetThreadErrorMode`, so looking for a folder on an empty drive raises no
+    # message (see `sharing::offline`).
+    "Win32_System_Diagnostics_Debug",
     # `IOCTL_STORAGE_QUERY_PROPERTY` and the seek-penalty descriptor, used by
     # `sharing::disk` to tell a solid-state library from a spinning one before
     # deciding whether to hash several files at once.

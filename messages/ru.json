@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Сервер Ember ответил некорректно (ошибка {status}). Проверьте, что emberd запущен, затем обновите страницу.",
   "web_runtime_unreachable": "Не удалось связаться с сервером Ember. Проверьте, что emberd запущен и это устройство подключено к сети, затем повторите попытку.",
   "web_runtime_restart_lost": "Сервер Ember не запустился снова. Проверьте, что emberd запущен, затем обновите эту страницу.",
-  "web_runtime_not_web_address": "Эта ссылка не является веб-адресом."
+  "web_runtime_not_web_address": "Эта ссылка не является веб-адресом.",
+  "library_confirm_unshare_folder_note": "Файлы, добавленные в эту папку позже, тоже не получат общего доступа, а доступ к копиям этих файлов в других папках также будет закрыт.",
+  "library_share_whole_folder": "Открыть доступ ко всей папке",
+  "library_share_whole_folder_title": "Снова открыть доступ ко всем файлам в этой папке, включая добавленные позже",
+  "library_folder_shared_whole": "Папка «{name}» снова доступна целиком",
+  "library_confirm_folder_priority_one": "У {count} файла в «{name}» сейчас другой приоритет. Приоритет папки его заменит.",
+  "library_confirm_folder_priority_other": "Файлов с другим приоритетом в «{name}»: {count}. Приоритет папки его заменит.",
+  "library_confirm_folder_priority_title": "Заменить приоритеты файлов?",
+  "library_confirm_folder_priority_replace": "Заменить",
+  "library_already_have_one": "{count} файл уже есть в вашей библиотеке",
+  "library_already_have_other": "Файлов, которые уже есть в вашей библиотеке: {count}",
+  "transfers_already_in_library": "Уже в вашей библиотеке: {name}",
+  "transfers_download_anyway": "Всё равно скачать",
+  "library_comment_kad_note": "Для файлов, открытых для всех, ваши оценка и комментарий также публикуются в сети KAD, как в eMule.",
+  "error_sharing_undo_gone": "Это действие уже нельзя отменить",
+  "library_undo_left_one": "{count} файл ещё хешировался или изменился с тех пор, поэтому остаётся «Без общего доступа»",
+  "library_undo_left_other": "Файлов, которые ещё хешировались или изменились с тех пор и остаются «Без общего доступа»: {count}"
 }

@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Le serveur d'Ember n'a pas répondu correctement (erreur {status}). Vérifiez qu'emberd est en cours d'exécution, puis rechargez la page.",
   "web_runtime_unreachable": "Impossible de joindre le serveur d'Ember. Vérifiez qu'emberd est en cours d'exécution et que cet appareil est en ligne, puis réessayez.",
   "web_runtime_restart_lost": "Le serveur d'Ember n'a pas redémarré. Vérifiez qu'emberd est en cours d'exécution, puis rechargez cette page.",
-  "web_runtime_not_web_address": "Ce lien n'est pas une adresse web."
+  "web_runtime_not_web_address": "Ce lien n'est pas une adresse web.",
+  "library_confirm_unshare_folder_note": "Les fichiers ajoutés plus tard à ce dossier ne seront pas partagés non plus, et les copies de ces fichiers dans d’autres dossiers ne le seront plus.",
+  "library_share_whole_folder": "Partager tout le dossier",
+  "library_share_whole_folder_title": "Partager à nouveau tous les fichiers de ce dossier, y compris ceux ajoutés plus tard",
+  "library_folder_shared_whole": "« {name} » est de nouveau entièrement partagé",
+  "library_confirm_folder_priority_one": "{count} fichier de « {name} » a actuellement une autre priorité. Celle du dossier la remplace.",
+  "library_confirm_folder_priority_other": "{count} fichiers de « {name} » ont actuellement une autre priorité. Celle du dossier la remplace.",
+  "library_confirm_folder_priority_title": "Remplacer les priorités des fichiers ?",
+  "library_confirm_folder_priority_replace": "Remplacer",
+  "library_already_have_one": "{count} fichier est déjà dans votre bibliothèque",
+  "library_already_have_other": "{count} fichiers sont déjà dans votre bibliothèque",
+  "transfers_already_in_library": "Déjà dans votre bibliothèque : {name}",
+  "transfers_download_anyway": "Télécharger quand même",
+  "library_comment_kad_note": "Pour les fichiers partagés avec tout le monde, votre note et votre commentaire sont aussi publiés sur KAD, comme dans eMule.",
+  "error_sharing_undo_gone": "Cela ne peut plus être annulé",
+  "library_undo_left_one": "{count} fichier était encore en cours de hachage ou a changé depuis : il reste « Non partagé »",
+  "library_undo_left_other": "{count} fichiers étaient encore en cours de hachage ou ont changé depuis : ils restent « Non partagés »"
 }

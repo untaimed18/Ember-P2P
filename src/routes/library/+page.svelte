@@ -23,6 +23,9 @@
     setFilePriority,
     unshareFile,
     unshareFolder,
+    undoUnshareFolder,
+    shareFolderWhole,
+    getPartlySharedFolders,
     openSharedFile as openSharedFileCommand,
     openSharedFolder as openSharedFolderCommand,
     batchSetPriority,
@@ -118,6 +121,7 @@
     ancestorFolderPaths,
     buildLibraryFolderTree,
     flattenLibraryFolderTree,
+    shownFolderPath,
   } from '$lib/libraryFolderTree';
   import { compareAllTime } from '$lib/libraryStats';
   import * as m from '$lib/paraglide/messages';
@@ -155,6 +159,9 @@
   let folders: string[] = $state.raw([]);
   /** Shares present on disk that Ember will not upload from until re-approved. */
   let unapprovedFolders: string[] = $state.raw([]);
+  /** Shared folders limited to some of their files, which "Share whole folder"
+   *  is for. One that never offered the rest lists nothing as not shared. */
+  let partlySharedFolders: string[] = $state.raw([]);
   let folderPriorities: Record<string, string> = $state.raw({});
   /** A library row plus the three keys the filter chain would otherwise derive
    *  from it on every pass.
@@ -233,7 +240,7 @@
   // Bound to the virtualized file table; used by arrow-key navigation
   // to scroll the new selection into view (the row may not exist in
   // the DOM yet because the table is virtualized).
-  let libraryTableRef: { scrollRowIntoView: (i: number) => void; openColumnMenu: (e: MouseEvent) => void } | undefined = $state(undefined);
+  let libraryTableRef: { scrollRowIntoView: (i: number) => void; focusGrid: () => void; openColumnMenu: (e: MouseEvent) => void } | undefined = $state(undefined);
   let filterFolder: string | null = $state(null);
   let expandedFolders: Set<string> = $state(new Set());
   /** `upgrading` is how many files in this pass are a one-time index top-up
@@ -550,7 +557,8 @@
       let queued = 0;
       let skipped = 0;
       let oversize = 0;
-    let failed = 0;
+      let failed = 0;
+      let inLibrary = 0;
       let firstError: unknown = null;
       for (let start = 0; start < entries.length; start += batchSize) {
         try {
@@ -562,6 +570,7 @@
           skipped += result.skippedCount;
           oversize += result.oversizeCount;
           failed += result.failedCount;
+          inLibrary += result.inLibraryCount;
         } catch (e: unknown) {
           firstError ??= e;
         }
@@ -571,6 +580,13 @@
           one: () => m.library_queued_files_download_one({ count: formatNumber(queued) }),
           oneShowsCount: true,
           other: () => m.library_queued_files_download({ count: formatNumber(queued) }),
+        }));
+      }
+      if (inLibrary > 0) {
+        toastInfo(plural(inLibrary, {
+          one: () => m.library_already_have_one({ count: formatNumber(inLibrary) }),
+          oneShowsCount: true,
+          other: () => m.library_already_have_other({ count: formatNumber(inLibrary) }),
         }));
       }
       if (skipped > 0 || oversize > 0) {
@@ -1324,6 +1340,7 @@
       getFileCategories().catch(() => undefined),
       getUnsharedDownloadsFolder().catch(() => undefined),
       getOnlineOnlyCount().catch(() => undefined),
+      getPartlySharedFolders().catch(() => undefined),
     ]);
     // On its own: at a start it waits for the whole catalog, and must not hold
     // up the list.
@@ -1344,7 +1361,7 @@
       }
     }, 5000);
     try {
-      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newUnsharedDownloads, newOnlineOnly] = await work;
+      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newUnsharedDownloads, newOnlineOnly, newPartlyShared] = await work;
       if (!mounted || gen !== loadGen) return;
       folders = newFolders;
       if (newFileCategories && !sameFileCategories(fileCategories, newFileCategories)) {
@@ -1352,6 +1369,7 @@
       }
       if (newFileCategories) fileCategoriesKnown = true;
       if (newUnapproved !== undefined) unapprovedFolders = newUnapproved;
+      if (newPartlyShared !== undefined) partlySharedFolders = newPartlyShared;
       if (!stoppedByUser) scanning = isScanning;
       // Unshared files stay listed, as Not shared, so they can be shared again
       // from here.
@@ -1997,6 +2015,31 @@
 
   async function applyFolderPriority(path: string, priority: string, el?: HTMLSelectElement) {
     const previous = folderPriorities[path] ?? '';
+    // One arrow press on the closed list is enough to get here, and what was
+    // set on single files does not come back.
+    const own = priority
+      ? files.filter((f) =>
+          isPathInFolder(f.path, path) && f.priority !== (previous || 'normal') && f.priority !== priority,
+        ).length
+      : 0;
+    if (own > 0) {
+      const name = shownFolderPath(path);
+      const confirmed = await askConfirm(
+        plural(own, {
+          one: () => m.library_confirm_folder_priority_one({ name, count: formatNumber(own) }),
+          oneShowsCount: true,
+          other: () => m.library_confirm_folder_priority_other({ name, count: formatNumber(own) }),
+        }),
+        m.library_confirm_folder_priority_title(),
+        { confirmLabel: m.library_confirm_folder_priority_replace(), danger: false },
+      );
+      if (!mounted) return;
+      if (!confirmed) {
+        folderPriorityNext.delete(path);
+        if (el) el.value = previous;
+        return;
+      }
+    }
     try {
       const count = await setFolderPriority(path, priority);
       if (!mounted) return;
@@ -2031,13 +2074,15 @@
     const stats = shareFileCounts.get(path) ?? 0;
     try {
       const displayName = path.split(/[\\/]/).filter(Boolean).pop() || path;
+      // The whole path: two shared folders can have the same name.
+      const name = shownFolderPath(path);
       const body = stats > 0
         ? plural(stats, {
-            one: () => m.library_confirm_remove_folder_one({ name: displayName, count: formatNumber(stats) }),
+            one: () => m.library_confirm_remove_folder_one({ name, count: formatNumber(stats) }),
             oneShowsCount: true,
-            other: () => m.library_confirm_remove_folder_other({ name: displayName, count: formatNumber(stats) }),
+            other: () => m.library_confirm_remove_folder_other({ name, count: formatNumber(stats) }),
           })
-        : m.library_confirm_remove_folder_empty({ name: displayName });
+        : m.library_confirm_remove_folder_empty({ name });
       const confirmed = await askConfirm(body, m.library_remove_folder_title(), { confirmLabel: m.common_remove() });
       if (!confirmed || !mounted) return;
       await removeSharedFolder(path);
@@ -3657,7 +3702,7 @@
     void tick().then(() => ctxMenuItems(folderCtxEl)[0]?.focus());
   }
 
-  async function folderCtxAction(action: 'open' | 'copy_path' | 'reapprove' | 'unshare' | 'remove') {
+  async function folderCtxAction(action: 'open' | 'copy_path' | 'reapprove' | 'share_whole' | 'unshare' | 'remove') {
     if (!folderCtx) return;
     const { folder } = folderCtx;
     closeCtxAndRefocus();
@@ -3668,6 +3713,7 @@
         else toastError(m.library_copy_failed());
         break;
       case 'reapprove': await handleReapproveFolder(folder); break;
+      case 'share_whole': await handleShareFolderWhole(folder); break;
       case 'unshare': await handleUnshareFolder(folder); break;
       case 'remove': await handleRemoveFolder(folder); break;
     }
@@ -3819,6 +3865,9 @@
     if (!(el instanceof HTMLElement)) return false;
     if (el.isContentEditable) return true;
     const tag = el.tagName;
+    // A checkbox keeps the focus once clicked, and takes no text: counted as
+    // typing, it left Delete, Ctrl+A and the arrows dead after every check.
+    if (el instanceof HTMLInputElement && ['checkbox', 'button', 'submit'].includes(el.type)) return false;
     // The drawer's player takes Space, arrows and Home/End for its own
     // controls; as row shortcuts they toggled a check or tore the player down.
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'VIDEO' || tag === 'AUDIO';
@@ -3836,7 +3885,7 @@
     return (
       el instanceof HTMLElement &&
       !!el.closest(
-        'button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"]',
+        'button, a[href], summary, input[type="checkbox"], [role="button"], [role="menuitem"], [role="tab"], [role="option"]',
       )
     );
   }
@@ -4064,6 +4113,9 @@
       e.key === 'Home' || e.key === 'End' ||
       e.key === 'PageDown' || e.key === 'PageUp'
     )) {
+      // Left on the checkbox of another row, Space would tick that one and not
+      // the row selected.
+      if (e.target instanceof HTMLInputElement) libraryTableRef?.focusGrid();
       const currentIdx = selectedPath
         ? sortedFiles.findIndex(f => f.path === selectedPath)
         : -1;
@@ -4501,19 +4553,68 @@
         toastWarning(m.library_no_shared_files_in({ name: displayName }));
         return;
       }
+      const name = shownFolderPath(path);
       const confirmed = await askConfirm(
-        plural(sharedCount, {
-          one: () => m.library_confirm_unshare_folder_one({ name: displayName, count: formatNumber(sharedCount) }),
-          // Not `oneShowsCount`: the singular speaks of one file, so Russian 21, 31, … take `other`.
-          other: () => m.library_confirm_unshare_folder_other({ count: formatNumber(sharedCount), name: displayName }),
-        }),
+        [
+          plural(sharedCount, {
+            one: () => m.library_confirm_unshare_folder_one({ name, count: formatNumber(sharedCount) }),
+            // Not `oneShowsCount`: the singular speaks of one file, so Russian 21, 31, … take `other`.
+            other: () => m.library_confirm_unshare_folder_other({ count: formatNumber(sharedCount), name }),
+          }),
+          m.library_confirm_unshare_folder_note(),
+        ].join('\n\n'),
         m.library_unshare_folder_title(),
         { confirmLabel: m.library_bulk_unshare() },
       );
       if (!confirmed) return;
-      await unshareFolder(path);
+      const token = await unshareFolder(path);
+      addActionToast(
+        'success',
+        unsharedText(sharedCount),
+        {
+          label: m.common_undo(),
+          undo: true,
+          run: () => void whenBulkIdle().then(() => undoFolderUnshare(token)),
+        },
+        () => {},
+      );
       await refresh();
-      toastSuccess(unsharedText(sharedCount));
+    } catch (e: unknown) { toastError(toErr(e)); }
+  }
+
+  /** Not `reshareCopies`: that would share the files there are, and leave the
+   *  folder no longer sharing the ones to come. */
+  async function undoFolderUnshare(token: number) {
+    if (bulkBusy) return;
+    bulkBusy = true;
+    try {
+      const { shared, left } = await undoUnshareFolder(token);
+      if (shared > 0 || left === 0) {
+        toastSuccess(plural(shared, {
+          one: () => m.library_shared_one({ count: formatNumber(shared) }),
+          oneShowsCount: true,
+          other: () => m.library_shared_other({ count: formatNumber(shared) }),
+        }));
+      }
+      if (left > 0) {
+        toastWarning(plural(left, {
+          one: () => m.library_undo_left_one({ count: formatNumber(left) }),
+          oneShowsCount: true,
+          other: () => m.library_undo_left_other({ count: formatNumber(left) }),
+        }));
+      }
+    } catch (e: unknown) { toastError(toErr(e)); }
+    finally {
+      await refresh();
+      bulkBusy = false;
+    }
+  }
+
+  async function handleShareFolderWhole(path: string) {
+    try {
+      if (!(await shareFolderWhole(path))) return;
+      toastSuccess(m.library_folder_shared_whole({ name: shownFolderPath(path) }));
+      await refresh();
     } catch (e: unknown) { toastError(toErr(e)); }
   }
 
@@ -6102,6 +6203,7 @@
               }}
             >
               <span class="tree-folder-name">{row.name}</span>
+              {#if row.parent}<bdi class="tree-folder-parent" dir="auto">{row.parent}</bdi>{/if}
             </button>
             {#if rowCategories.length > 0}
               <!-- Where finished downloads of these categories go: says what the
@@ -7004,6 +7106,7 @@
                     {m.library_comment_emule_limit({ count: formatNumber(ourComment.length), limit: formatNumber(EMULE_COMMENT_LIMIT) })}
                   </div>
                 {/if}
+                <div class="comment-limit-note">{m.library_comment_kad_note()}</div>
                 <!-- Always in the page, so screen readers hear what is put in it. -->
                 <div class="comment-save-state" class:error={commentSaveState === 'error'} role="status">
                   {#if commentSaveState !== 'idle'}
@@ -7406,6 +7509,9 @@
         <button class="ctx-item" role="menuitem" title={m.library_folder_unapproved_title()} onclick={() => folderCtxAction('reapprove')}>{m.library_folder_reapprove()}</button>
       {/if}
       <div class="ctx-sep" role="separator"></div>
+      {#if partlySharedFolders.includes(fc.folder) || folderRows.some((row) => row.path === fc.folder && row.unshared > 0)}
+        <button class="ctx-item" role="menuitem" title={m.library_share_whole_folder_title()} onclick={() => folderCtxAction('share_whole')}>{m.library_share_whole_folder()}</button>
+      {/if}
       <button class="ctx-item" role="menuitem" title={m.library_unshare_folder_title()} onclick={() => folderCtxAction('unshare')}>{m.library_bulk_unshare()}</button>
       {#if !sharedByConfig(fc.folder)}
         <button class="ctx-item ctx-danger" role="menuitem" onclick={() => folderCtxAction('remove')}>{m.library_remove_folder_btn_title()}</button>
@@ -8029,6 +8135,18 @@
     font-size: var(--font-size-md);
     font-weight: 600;
     color: var(--text-primary);
+  }
+  /* Tells two shared folders of one name apart. */
+  .tree-folder-parent {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 50%;
+    margin-left: 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
   }
   .tree-count {
     font-size: var(--font-size-xs);

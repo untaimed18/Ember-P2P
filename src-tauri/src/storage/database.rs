@@ -7034,6 +7034,31 @@ impl Database {
         Ok(rows)
     }
 
+    /// Record that a note went out. Only the note that did: the user may have
+    /// changed or cleared it since, and this write must not bring it back.
+    pub fn note_was_published(
+        &self,
+        file_hash: &str,
+        rating: u8,
+        comment: &str,
+        last_publish: i64,
+    ) -> anyhow::Result<()> {
+        self.conn.lock().execute(
+            "UPDATE published_notes SET last_publish = ?4 \
+             WHERE file_hash = ?1 AND rating = ?2 AND comment = ?3",
+            params![file_hash, rating as i32, comment, last_publish],
+        )?;
+        Ok(())
+    }
+
+    /// Stop republishing our note on a file.
+    pub fn delete_published_note(&self, file_hash: &str) -> anyhow::Result<()> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM published_notes WHERE file_hash = ?1", params![file_hash])?;
+        Ok(())
+    }
+
     /// Record (or refresh) a note we have published to the DHT. `last_publish`
     /// is the Unix timestamp of this publish so the republish loop can tell
     /// when the entry is due to be pushed again.
@@ -7071,7 +7096,8 @@ impl Database {
         const MAX_PUBLISHED_NOTES: i64 = 5_000;
         conn.execute(
             "DELETE FROM published_notes WHERE file_hash IN (
-                 SELECT file_hash FROM published_notes ORDER BY last_publish DESC LIMIT -1 OFFSET ?1
+                 SELECT file_hash FROM published_notes
+                 ORDER BY (last_publish = 0) DESC, last_publish DESC LIMIT -1 OFFSET ?1
              )",
             params![MAX_PUBLISHED_NOTES],
         )?;

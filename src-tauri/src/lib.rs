@@ -1722,6 +1722,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         background::apply_effective_limits(&app_handle, &state, &settings);
     }
     background::spawn(app_handle.clone());
+    sharing::offline::spawn(app_handle.clone());
     #[cfg(feature = "desktop")]
     auto_update::scheduler::spawn(app_handle.clone());
     ipfilter_update::spawn(app_handle.clone());

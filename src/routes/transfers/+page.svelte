@@ -27,7 +27,7 @@
     getUploadQueue, getKnownClients, getKnownClientCounts, getDownloadFileDetails,
     type BrowseSourceTarget,
   } from '$lib/api/transfers';
-  import { applyCategorySharing, batchUnshare, libraryShareStates, shareLibraryFiles } from '$lib/api/sharing';
+  import { applyCategorySharing, batchUnshare, libraryHasHashes, libraryShareStates, shareLibraryFiles } from '$lib/api/sharing';
   import { distinctLinks, findSources, parseEd2kLinks, formatEd2kLink, formatEd2kLinks } from '$lib/api/search';
   import { startRelatedSearch } from '$lib/relatedSearch';
   import { previewFile } from '$lib/api/preview';
@@ -4434,9 +4434,54 @@
     }
 
     // A file pasted twice is one download; its copies count as already listed.
-    const links = distinctLinks(batch.links);
+    const distinct = distinctLinks(batch.links);
+    const have = await libraryHasHashes(distinct.map((link) => link.hash))
+      .then((hashes) => new Set(hashes))
+      // Only a courtesy: without an answer they are downloaded, as before.
+      .catch(() => new Set<string>());
+    const owned = distinct.filter((link) => have.has(link.hash.toLowerCase()));
+    const links = distinct.filter((link) => !have.has(link.hash.toLowerCase()));
+    if (owned.length > 0) offerOwnedLinks(owned);
+    // Copies of a file the Library has are not in the download list.
+    const already = batch.links.filter((link) => !have.has(link.hash.toLowerCase())).length - links.length;
+    if (links.length === 0 && already + batch.invalid + batch.skipped === 0) return;
+    await startPastedLinks(links, already, batch.invalid + batch.skipped);
+  }
+
+  /** Say which pasted links the Library has the file of already. They are not
+   *  downloaded again unless asked for. */
+  function offerOwnedLinks(owned: ReturnType<typeof distinctLinks>) {
+    const count = owned.length;
+    addActionToast(
+      'info',
+      count === 1
+        ? m.transfers_already_in_library({ name: owned[0].name })
+        : plural(count, {
+            one: () => m.library_already_have_one({ count: formatNumber(count) }),
+            oneShowsCount: true,
+            other: () => m.library_already_have_other({ count: formatNumber(count) }),
+          }),
+      {
+        label: m.transfers_download_anyway(),
+        run: () => {
+          startPastedLinks(owned, 0, 0).catch((e: unknown) => {
+            transferError = toErrorMsg(e);
+          });
+        },
+      },
+      () => {},
+    );
+  }
+
+  /** Download `links` and say how it went, with the links already counted as
+   *  listed and the lines that were not links. */
+  async function startPastedLinks(
+    links: ReturnType<typeof distinctLinks>,
+    alreadyListed: number,
+    notLinks: number,
+  ) {
     let queued = 0;
-    let already = batch.links.length - links.length;
+    let already = alreadyListed;
     let failed = 0;
     let firstError: unknown;
     for (const info of links) {
@@ -4470,8 +4515,8 @@
 
     // One link on its own keeps the by-name messaging it has always had,
     // including the real error, whether or not it succeeded.
-    const ignored = batch.invalid + batch.skipped + failed;
-    if (links.length === 1 && batch.invalid === 0 && batch.skipped === 0) {
+    const ignored = notLinks + failed;
+    if (links.length === 1 && notLinks === 0) {
       if (firstError !== undefined) throw firstError;
       const only = links[0];
       showInfo(queued > 0

@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Ember's server did not answer properly (error {status}). Check that emberd is running, then reload the page.",
   "web_runtime_unreachable": "Ember's server could not be reached. Check that emberd is running and that this device is online, then try again.",
   "web_runtime_restart_lost": "Ember's server did not start again. Check that emberd is running, then reload this page.",
-  "web_runtime_not_web_address": "This link is not a web address."
+  "web_runtime_not_web_address": "This link is not a web address.",
+  "library_confirm_unshare_folder_note": "Files added to this folder later won't be shared either, and copies of these files in other folders stop being shared too.",
+  "library_share_whole_folder": "Share whole folder",
+  "library_share_whole_folder_title": "Share every file in this folder again, and those added later",
+  "library_folder_shared_whole": "Sharing all of “{name}” again",
+  "library_confirm_folder_priority_one": "{count} file in \"{name}\" has a different priority now. Setting one for the folder replaces it.",
+  "library_confirm_folder_priority_other": "{count} files in \"{name}\" have different priorities now. Setting one for the folder replaces them.",
+  "library_confirm_folder_priority_title": "Replace file priorities?",
+  "library_confirm_folder_priority_replace": "Replace",
+  "library_already_have_one": "{count} file is already in your Library",
+  "library_already_have_other": "{count} files are already in your Library",
+  "transfers_already_in_library": "Already in your Library: {name}",
+  "transfers_download_anyway": "Download anyway",
+  "library_comment_kad_note": "For files shared with everyone, your rating and comment are also published on KAD, as in eMule.",
+  "error_sharing_undo_gone": "This can no longer be undone",
+  "library_undo_left_one": "{count} file was still being hashed or has changed since, so it stays Not shared",
+  "library_undo_left_other": "{count} files were still being hashed or have changed since, so they stay Not shared"
 }

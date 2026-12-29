@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Il server di Ember non ha risposto correttamente (errore {status}). Controlla che emberd sia in esecuzione, poi ricarica la pagina.",
   "web_runtime_unreachable": "Impossibile raggiungere il server di Ember. Controlla che emberd sia in esecuzione e che questo dispositivo sia online, poi riprova.",
   "web_runtime_restart_lost": "Il server di Ember non si è riavviato. Controlla che emberd sia in esecuzione, poi ricarica questa pagina.",
-  "web_runtime_not_web_address": "Questo link non è un indirizzo web."
+  "web_runtime_not_web_address": "Questo link non è un indirizzo web.",
+  "library_confirm_unshare_folder_note": "Nemmeno i file aggiunti in seguito a questa cartella saranno condivisi, e anche le copie di questi file in altre cartelle non saranno più condivise.",
+  "library_share_whole_folder": "Condividi tutta la cartella",
+  "library_share_whole_folder_title": "Condividi di nuovo ogni file di questa cartella, compresi quelli aggiunti in seguito",
+  "library_folder_shared_whole": "«{name}» è di nuovo condivisa per intero",
+  "library_confirm_folder_priority_one": "{count} file in «{name}» ha ora un’altra priorità. Quella della cartella la sostituisce.",
+  "library_confirm_folder_priority_other": "{count} file in «{name}» hanno ora un’altra priorità. Quella della cartella la sostituisce.",
+  "library_confirm_folder_priority_title": "Sostituire le priorità dei file?",
+  "library_confirm_folder_priority_replace": "Sostituisci",
+  "library_already_have_one": "{count} file è già nella tua libreria",
+  "library_already_have_other": "{count} file sono già nella tua libreria",
+  "transfers_already_in_library": "Già nella tua libreria: {name}",
+  "transfers_download_anyway": "Scarica comunque",
+  "library_comment_kad_note": "Per i file condivisi con tutti, la tua valutazione e il tuo commento vengono pubblicati anche su KAD, come in eMule.",
+  "error_sharing_undo_gone": "Non è più possibile annullare questa operazione",
+  "library_undo_left_one": "{count} file era ancora in fase di hashing o è cambiato nel frattempo, quindi resta «Non condiviso»",
+  "library_undo_left_other": "{count} file erano ancora in fase di hashing o sono cambiati nel frattempo, quindi restano «Non condivisi»"
 }

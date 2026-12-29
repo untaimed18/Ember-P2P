@@ -7705,6 +7705,10 @@ impl UploadHandler {
     /// absent. A friend identity merely claimed in cleartext buys nothing:
     /// anyone can name a friend's user hash, and that made the counter, and
     /// the ban behind it, optional for a prober.
+    ///
+    /// Nor for a file we list to everyone and cannot read just now, on a drive
+    /// that is unplugged say: the asker was told we have it. A restricted one
+    /// is charged like an absent one, or the difference would give it away.
     async fn note_unservable_file_request(
         &self,
         peer_ip: std::net::IpAddr,
@@ -7724,6 +7728,9 @@ impl UploadHandler {
         {
             return;
         }
+        if self.lists_to_everyone(&file_hash).await {
+            return;
+        }
         let banned = self
             .record_abuse(peer_ip, |tracker, ip| tracker.record_file_not_found(ip, file_hash))
             .await;
@@ -7731,6 +7738,19 @@ impl UploadHandler {
             self.emit_auto_ban(peer_ip, "excessive file-not-found requests (hash probing)")
                 .await;
         }
+    }
+
+    /// Whether the Library offers `file_hash` to anyone who asks.
+    async fn lists_to_everyone(&self, file_hash: &[u8; 16]) -> bool {
+        let listed = {
+            let index = self.local_index.read().await;
+            let hex = hex::encode(file_hash);
+            let listed = index.files_with_hash(&hex).any(|file| {
+                file.is_public_listable() && row_is_offered(file, file_hash, &self.friends_only_hashes)
+            });
+            listed
+        };
+        listed && !self.hash_is_friends_only(file_hash).await
     }
 
     /// Resolve a requested hash to a servable file.
@@ -7746,77 +7766,77 @@ impl UploadHandler {
         peer: PeerFileAccess,
     ) -> Option<ResolvedUploadFile> {
         let hash_hex = hex::encode(file_hash);
-        if let Some(file) = {
-            let index = self.local_index.read().await;
-            index.get_by_hash(&hash_hex).cloned()
-        } {
-            'shared: {
-                // Respect the user's "shared" toggle: unsharing a completed file
-                // stops it from being offered/published (see
-                // `build_shared_files_answer`'s `is_public_listable` filter),
-                // but a peer that already learned the hash before the toggle (KAD
-                // publish, source exchange, a friend's known-sources cache, …)
-                // could otherwise still pull it straight from the index forever.
-                // Break out (instead of returning) so an in-progress download of
-                // the same hash can still fall through to the transfer-manager
-                // branch below — `shared` only governs completed, indexed files.
-                if !row_is_offered(&file, file_hash, &self.friends_only_hashes) {
-                    tracing::debug!("Rejecting resolve for unshared file: {}", hash_hex);
-                    break 'shared;
-                }
-                // A friends-only file is served only to an authenticated mutual
-                // friend. Unlike the `shared` check above this returns outright
-                // instead of breaking: `shared` governs whether the library
-                // offers a completed file, so falling through to an in-progress
-                // download of the same hash is reasonable, but friends-only is a
-                // restriction on the *content*. Breaking here handed the bytes
-                // to the transfer-manager branch below, which has no membership
-                // check, so any anonymous peer holding the hash could pull a
-                // restricted file for as long as a download of it was live.
-                //
-                // The membership lookup is deliberately inside this branch so
-                // the overwhelmingly common public-file path never pays for
-                // the lock.
-                if self.hash_is_friends_only(file_hash).await
-                    && !mutual_friend_access(
-                        &self.friend_hashes,
-                        &self.mutual_friend_hashes,
-                        peer.ember_hash,
-                        peer.secure_v2_authenticated,
-                    )
-                    .await
-                {
-                    tracing::debug!(
-                        "Rejecting resolve for friends-only file from non-friend: {}",
-                        hash_hex
-                    );
-                    return None;
-                }
+        let copies = self.local_index.read().await.shared_copies(&hash_hex);
+        'shared: {
+            // Respect the user's "shared" toggle: unsharing a completed file
+            // stops it from being offered/published (see
+            // `build_shared_files_answer`'s `is_public_listable` filter),
+            // but a peer that already learned the hash before the toggle (KAD
+            // publish, source exchange, a friend's known-sources cache, …)
+            // could otherwise still pull it straight from the index forever.
+            // Break out (instead of returning) so an in-progress download of
+            // the same hash can still fall through to the transfer-manager
+            // branch below — `shared` only governs completed, indexed files.
+            if !copies.iter().any(|file| row_is_offered(file, file_hash, &self.friends_only_hashes)) {
+                tracing::debug!("No shared Library file to serve for {}", hash_hex);
+                break 'shared;
+            }
+            // A friends-only file is served only to an authenticated mutual
+            // friend. Unlike the `shared` check above this returns outright
+            // instead of breaking: `shared` governs whether the library
+            // offers a completed file, so falling through to an in-progress
+            // download of the same hash is reasonable, but friends-only is a
+            // restriction on the *content*. Breaking here handed the bytes
+            // to the transfer-manager branch below, which has no membership
+            // check, so any anonymous peer holding the hash could pull a
+            // restricted file for as long as a download of it was live.
+            //
+            // The membership lookup is deliberately inside this branch so
+            // the overwhelmingly common public-file path never pays for
+            // the lock.
+            if self.hash_is_friends_only(file_hash).await
+                && !mutual_friend_access(
+                    &self.friend_hashes,
+                    &self.mutual_friend_hashes,
+                    peer.ember_hash,
+                    peer.secure_v2_authenticated,
+                )
+                .await
+            {
+                tracing::debug!(
+                    "Rejecting resolve for friends-only file from non-friend: {}",
+                    hash_hex
+                );
+                return None;
+            }
+            // Always enforce containment, including for `.part` entries: the
+            // served file must canonicalize to a location inside a shared
+            // folder or a download root. Previously this check was skipped
+            // when `shared_folders` was empty, which meant a stale index entry
+            // could still be served after the user cleared all shares; it was
+            // also skipped entirely for `.part` index entries, so a stale or
+            // tampered index row pointing at an out-of-root partial could be
+            // served. The indexer never indexes `*.part`, so a legitimate
+            // partial inside a shared/download root still passes this check —
+            // enforcing it for partials is pure hardening with no impact on
+            // serving real in-root partials. Download partials served from the
+            // transfer manager use the `Temp/{id}.part` path below.
+            // Build the allowed-roots snapshot under the lock, then drop the
+            // read guard *before* the blocking canonicalize below so the
+            // `shared_folders` lock is never held across an `.await`.
+            let allowed: Vec<String> = {
+                let folders = self.shared_folders.read().await;
+                let mut allowed: Vec<String> = folders.clone();
+                let download_folder = self.download_folders.read().current.clone();
+                allowed.push(download_folder.to_string_lossy().to_string());
+                allowed.push(download_folder.join("Downloads").to_string_lossy().to_string());
+                allowed
+            };
+            // One copy that cannot be read, on an unplugged drive say, does not
+            // speak for the others.
+            for file in copies {
                 let path = PathBuf::from(&file.path);
                 let is_partial = path.extension().map(|e| e == "part").unwrap_or(false);
-                // Always enforce containment, including for `.part` entries: the
-                // served file must canonicalize to a location inside a shared
-                // folder or a download root. Previously this check was skipped
-                // when `shared_folders` was empty, which meant a stale index entry
-                // could still be served after the user cleared all shares; it was
-                // also skipped entirely for `.part` index entries, so a stale or
-                // tampered index row pointing at an out-of-root partial could be
-                // served. The indexer never indexes `*.part`, so a legitimate
-                // partial inside a shared/download root still passes this check —
-                // enforcing it for partials is pure hardening with no impact on
-                // serving real in-root partials. Download partials served from the
-                // transfer manager use the `Temp/{id}.part` path below.
-                // Build the allowed-roots snapshot under the lock, then drop the
-                // read guard *before* the blocking canonicalize below so the
-                // `shared_folders` lock is never held across an `.await`.
-                let allowed: Vec<String> = {
-                    let folders = self.shared_folders.read().await;
-                    let mut allowed: Vec<String> = folders.clone();
-                    let download_folder = self.download_folders.read().current.clone();
-                    allowed.push(download_folder.to_string_lossy().to_string());
-                    allowed.push(download_folder.join("Downloads").to_string_lossy().to_string());
-                    allowed
-                };
                 // `canonicalize` is a blocking filesystem syscall; run it (and the
                 // pure containment check that consumes its result) on the blocking
                 // pool so it never stalls a Tokio worker. Fail closed (reject) on a
@@ -7862,7 +7882,7 @@ impl UploadHandler {
                     Ok(opened) => opened,
                     Err(error) => {
                         note_upload_refusal(&path, &allowed, &error);
-                        return None;
+                        continue;
                     }
                 };
                 return Some(ResolvedUploadFile {
@@ -7875,6 +7895,7 @@ impl UploadHandler {
                     is_partial,
                 });
             }
+            return None;
         }
 
         // A feed's list: one of ours, or of a followed feed that shares its
@@ -8126,7 +8147,7 @@ impl UploadHandler {
                 .all_files()
                 .iter()
                 .filter(|f| {
-                    if !f.is_friend_visible() {
+                    if !f.is_friend_visible() || crate::sharing::offline::is_offline(&f.path) {
                         return false;
                     }
                     let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash).is_some_and(|h| {
@@ -8160,7 +8181,7 @@ impl UploadHandler {
             .all_files()
             .iter()
             .filter(|f| {
-                if !f.is_friend_visible() {
+                if !f.is_friend_visible() || crate::sharing::offline::is_offline(&f.path) {
                     return false;
                 }
                 let snapshot_hit = crate::network::parse_ed2k_hash16(&f.hash).is_some_and(|h| {

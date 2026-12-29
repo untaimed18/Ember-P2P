@@ -3,6 +3,8 @@
 export type LibraryFolderNode = {
   path: string;
   name: string;
+  /** Where a share is, when another one has the same name. */
+  parent?: string;
   count: number;
   size: number;
   /** Of `count`, the files that are listed but not shared. */
@@ -14,6 +16,7 @@ export type LibraryFolderNode = {
 export type LibraryFolderRow = {
   path: string;
   name: string;
+  parent?: string;
   count: number;
   size: number;
   unshared: number;
@@ -32,6 +35,36 @@ function withoutVerbatimPrefix(path: string): string {
 
 function lastSegment(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+/** `path` as it is shown: whole, without Windows' extended-length prefix. */
+export function shownFolderPath(path: string): string {
+  return withoutVerbatimPrefix(path);
+}
+
+/** For each path whose last folder name another one shares, what tells it
+ *  apart: the folder or drive it is in, or all of the way there when that is
+ *  the same name too. */
+export function sameNameParents(
+  paths: string[],
+  normalize: (path: string) => string,
+): Map<string, string> {
+  const byName = new Map<string, string[]>();
+  for (const path of paths) {
+    const name = normalize(lastSegment(path));
+    byName.set(name, [...(byName.get(name) ?? []), path]);
+  }
+  const parents = new Map<string, string>();
+  for (const group of byName.values()) {
+    if (group.length < 2) continue;
+    const full = group.map((path) =>
+      withoutVerbatimPrefix(path).replace(/[\\/]+$/, '').replace(/[\\/]?[^\\/]*$/, '') || withoutVerbatimPrefix(path),
+    );
+    const short = full.map(lastSegment);
+    const distinct = new Set(short.map(normalize)).size === short.length;
+    group.forEach((path, i) => parents.set(path, distinct ? short[i] : full[i]));
+  }
+  return parents;
 }
 
 function joinUnder(base: string, segment: string): string {
@@ -158,7 +191,11 @@ export function buildLibraryFolderTree(
     }
   }
 
-  return shareNodes.map(freeze);
+  const parents = sameNameParents(shares, normalize);
+  return shareNodes.map((node) => {
+    const parent = parents.get(node.path);
+    return parent === undefined ? freeze(node) : { ...freeze(node), parent };
+  });
 }
 
 export function flattenLibraryFolderTree(
@@ -173,6 +210,7 @@ export function flattenLibraryFolderTree(
     rows.push({
       path: node.path,
       name: node.name,
+      ...(node.parent === undefined ? {} : { parent: node.parent }),
       count: node.count,
       size: node.size,
       unshared: node.unshared,

@@ -1849,7 +1849,6 @@ async fn handle_command_inner(
                                     file_name: publish_file_name,
                                     file_size,
                                     file_type: crate::search::index::infer_file_type(&publish_ext),
-                                    complete_sources: 0,
                                     keyword_publishable: false,
                                     last_source_publish: known_files
                                         .find_by_hash(&raw)
@@ -2468,7 +2467,6 @@ async fn handle_command_inner(
                             file_name: publish_file_name,
                             file_size,
                             file_type: crate::search::index::infer_file_type(&publish_ext),
-                            complete_sources: 0,
                             keyword_publishable: false,
                             last_source_publish: known_files
                                 .find_by_hash(&raw)
@@ -2504,7 +2502,6 @@ async fn handle_command_inner(
                         file_name: file.name.clone(),
                         file_size: file.size,
                         file_type: crate::search::index::infer_file_type(&file.extension),
-                        complete_sources: file.complete_sources,
                         keyword_publishable: true,
                         last_source_publish: {
                             let mut raw = [0u8; 16];
@@ -2559,7 +2556,7 @@ async fn handle_command_inner(
                 let _ = tx.send(Err("Your library is still loading; retry shortly".to_string()));
                 return;
             }
-            if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager).await {
+            if !kad_note_may_publish_now(&file_hash, local_index, known_files, transfer_manager, &state.comment_manager).await {
                 let _ = tx.send(Err(
                     "This file is not shared publicly, so its note was not published".to_string()
                 ));
@@ -5731,7 +5728,6 @@ async fn handle_command_inner(
                                 file_name: f.name.clone(),
                                 file_size: f.size,
                                 file_type: crate::search::index::infer_file_type(&f.extension),
-                                complete_sources: f.complete_sources,
                                 keyword_publishable: true,
                                 last_source_publish: known_files
                                     .find_by_hash(&raw)
@@ -5805,7 +5801,6 @@ async fn handle_command_inner(
                                 file_name: transfer.file_name.clone(),
                                 file_size: transfer.total_size,
                                 file_type: crate::search::index::infer_file_type(&ext),
-                                complete_sources: 0,
                                 keyword_publishable: false,
                                 last_source_publish: known_files
                                     .find_by_hash(&raw)
@@ -5939,6 +5934,7 @@ async fn handle_command_inner(
             // app shows and shares is what a restart will have.
             let result = match saved {
                 Ok(Ok(())) => {
+                    keep_library_note(state, db, local_index, &file_hash, rating, &comment).await;
                     state
                         .comment_manager
                         .write()

@@ -180,6 +180,11 @@
     }
   });
 
+  /** Give the grid the keyboard, without scrolling it. */
+  export function focusGrid() {
+    scrollContainer?.focus({ preventScroll: true });
+  }
+
   // Public: nudge a row into view if it isn't already visible. Used by
   // the parent page when the user moves keyboard selection with the
   // arrow keys — without this, the new selection can scroll out of

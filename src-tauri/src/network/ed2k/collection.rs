@@ -582,14 +582,10 @@ fn read_tag(cursor: &mut Cursor<&Vec<u8>>) -> anyhow::Result<(u8, TagValue)> {
             }
             TagValue::Blob(bbuf)
         }
-        0x08 => {
-            let _ = cursor.read_u16::<LittleEndian>();
-            TagValue::Unknown
-        }
-        0x09 => {
-            let _ = cursor.read_u8();
-            TagValue::Unknown
-        }
+        // eMule writes a number in the smallest type that holds it, so the size
+        // of a file under 64 KiB comes as one of these.
+        0x08 => TagValue::Uint32(u32::from(cursor.read_u16::<LittleEndian>()?)),
+        0x09 => TagValue::Uint32(u32::from(cursor.read_u8()?)),
         0x04 => {
             let _ = cursor.read_f32::<LittleEndian>();
             TagValue::Unknown
@@ -775,6 +771,31 @@ mod tests {
 
     /// A text collection carries folders as directive lines a link reader
     /// skips, one per change, and an older text collection has none.
+    /// eMule writes a size in the smallest number type that holds it. Read as
+    /// nothing, a small file came out as 0 bytes and its download never ended.
+    #[test]
+    fn a_number_in_any_width_is_read() {
+        let numbers: [(&[u8], u64); 4] = [
+            (&[0x89, FT_FILESIZE, 200], 200),
+            (&[0x88, FT_FILESIZE, 0x34, 0x12], 0x1234),
+            (&[0x83, FT_FILESIZE, 0x78, 0x56, 0x34, 0x12], 0x1234_5678),
+            (&[0x8B, FT_FILESIZE, 1, 0, 0, 0, 1, 0, 0, 0], 0x1_0000_0001),
+        ];
+        for (bytes, expected) in numbers {
+            let bytes = bytes.to_vec();
+            let (id, value) = read_tag(&mut Cursor::new(&bytes)).unwrap();
+            assert_eq!(id, FT_FILESIZE);
+            let read = match value {
+                TagValue::Uint32(v) => u64::from(v),
+                TagValue::Uint64(v) => v,
+                _ => panic!("not read as a number: {bytes:02x?}"),
+            };
+            assert_eq!(read, expected);
+        }
+        let cut = vec![0x88, FT_FILESIZE, 0x34];
+        assert!(read_tag(&mut Cursor::new(&cut)).is_err(), "cut short");
+    }
+
     #[test]
     fn text_collection_round_trips_folders() {
         let file = |name: &str, folder: &str| CollectionFile {

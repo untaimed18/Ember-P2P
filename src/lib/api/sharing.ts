@@ -370,8 +370,27 @@ export async function setFilesFriendsOnly(
   return invoke('set_files_friends_only', { filePaths, friendsOnly });
 }
 
-export async function unshareFolder(path: string): Promise<void> {
+/** Stop offering a folder that stays shared, with what is added to it later.
+ *  The answer is what `undoUnshareFolder` takes. */
+export async function unshareFolder(path: string): Promise<number> {
   return invoke('unshare_folder', { path });
+}
+
+/** Undo the last `unshareFolder`. `shared` files are shared again; `left` ones
+ *  were hashed or replaced since, and stay unshared. */
+export async function undoUnshareFolder(token: number): Promise<{ shared: number; left: number }> {
+  return invoke('undo_unshare_folder', { token });
+}
+
+/** Shared folders of which only part is offered. */
+export async function getPartlySharedFolders(): Promise<string[]> {
+  return invoke('get_partly_shared_folders');
+}
+
+/** Share all of a shared folder again. Asks in a native dialog first; false
+ *  when the user said no. */
+export async function shareFolderWhole(path: string): Promise<boolean> {
+  return invoke('share_folder_whole', { path });
 }
 
 export async function openSharedFile(filePath: string): Promise<void> {

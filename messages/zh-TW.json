@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "Ember 的伺服器未正確回應（錯誤 {status}）。請檢查 emberd 是否正在執行，然後重新整理頁面。",
   "web_runtime_unreachable": "無法連線到 Ember 的伺服器。請檢查 emberd 是否正在執行，以及此裝置是否已連上網路，然後再試一次。",
   "web_runtime_restart_lost": "Ember 的伺服器未能重新啟動。請檢查 emberd 是否正在執行，然後重新整理此頁面。",
-  "web_runtime_not_web_address": "此連結不是網址。"
+  "web_runtime_not_web_address": "此連結不是網址。",
+  "library_confirm_unshare_folder_note": "之後新增到此資料夾的檔案也不會共享，這些檔案在其他資料夾中的副本也會停止共享。",
+  "library_share_whole_folder": "共享整個資料夾",
+  "library_share_whole_folder_title": "重新共享此資料夾中的所有檔案，包括之後新增的檔案",
+  "library_folder_shared_whole": "已重新共享整個「{name}」",
+  "library_confirm_folder_priority_one": "「{name}」中有 {count} 個檔案目前是其他優先順序。資料夾的優先順序會將其取代。",
+  "library_confirm_folder_priority_other": "「{name}」中有 {count} 個檔案目前是其他優先順序。資料夾的優先順序會將其取代。",
+  "library_confirm_folder_priority_title": "取代檔案優先順序？",
+  "library_confirm_folder_priority_replace": "取代",
+  "library_already_have_one": "{count} 個檔案已在你的媒體庫中",
+  "library_already_have_other": "{count} 個檔案已在你的媒體庫中",
+  "transfers_already_in_library": "已在你的媒體庫中：{name}",
+  "transfers_download_anyway": "仍要下載",
+  "library_comment_kad_note": "對於向所有人共享的檔案，你的評分和評論也會像 eMule 那樣發佈到 KAD 網路。",
+  "error_sharing_undo_gone": "此操作已無法復原",
+  "library_undo_left_one": "{count} 個檔案當時仍在雜湊計算中或之後已變更，因此保持「未共享」",
+  "library_undo_left_other": "{count} 個檔案當時仍在雜湊計算中或之後已變更，因此保持「未共享」"
 }

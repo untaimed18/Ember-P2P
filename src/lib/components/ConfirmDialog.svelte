@@ -214,5 +214,6 @@
   /* A message of several paragraphs keeps its line breaks. */
   .confirm-dialog p {
     white-space: pre-line;
+    overflow-wrap: anywhere;
   }
 </style>

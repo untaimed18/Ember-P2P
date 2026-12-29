@@ -5556,5 +5556,21 @@
   "web_runtime_bad_status": "O servidor do Ember não respondeu corretamente (erro {status}). Verifique se o emberd está em execução e recarregue a página.",
   "web_runtime_unreachable": "Não foi possível acessar o servidor do Ember. Verifique se o emberd está em execução e se este dispositivo está conectado, depois tente de novo.",
   "web_runtime_restart_lost": "O servidor do Ember não voltou a iniciar. Verifique se o emberd está em execução e recarregue esta página.",
-  "web_runtime_not_web_address": "Este link não é um endereço da web."
+  "web_runtime_not_web_address": "Este link não é um endereço da web.",
+  "library_confirm_unshare_folder_note": "Os arquivos adicionados depois a esta pasta também não serão compartilhados, e as cópias destes arquivos em outras pastas também deixam de ser compartilhadas.",
+  "library_share_whole_folder": "Compartilhar a pasta inteira",
+  "library_share_whole_folder_title": "Compartilhar de novo todos os arquivos desta pasta, inclusive os adicionados depois",
+  "library_folder_shared_whole": "“{name}” voltou a ser compartilhada por inteiro",
+  "library_confirm_folder_priority_one": "{count} arquivo em “{name}” tem agora outra prioridade. A da pasta a substitui.",
+  "library_confirm_folder_priority_other": "{count} arquivos em “{name}” têm agora outra prioridade. A da pasta a substitui.",
+  "library_confirm_folder_priority_title": "Substituir as prioridades dos arquivos?",
+  "library_confirm_folder_priority_replace": "Substituir",
+  "library_already_have_one": "{count} arquivo já está na sua biblioteca",
+  "library_already_have_other": "{count} arquivos já estão na sua biblioteca",
+  "transfers_already_in_library": "Já está na sua biblioteca: {name}",
+  "transfers_download_anyway": "Baixar mesmo assim",
+  "library_comment_kad_note": "Nos arquivos compartilhados com todos, sua avaliação e seu comentário também são publicados no KAD, como no eMule.",
+  "error_sharing_undo_gone": "Isto não pode mais ser desfeito",
+  "library_undo_left_one": "{count} arquivo ainda estava sendo processado ou mudou desde então, por isso continua como “Não compartilhado”",
+  "library_undo_left_other": "{count} arquivos ainda estavam sendo processados ou mudaram desde então, por isso continuam como “Não compartilhado”"
 }

@@ -267,6 +267,7 @@ pub(crate) async fn reconcile(app: &crate::host::AppHandle, rescan: &[String]) {
                 crate::commands::sharing::FolderRemoval::FeedShare,
             )
             .await
+            .map(|_| ())
         };
         match removed {
             Ok(()) => tracing::info!("Feed sharing: no longer sharing the feed folder {folder}"),
