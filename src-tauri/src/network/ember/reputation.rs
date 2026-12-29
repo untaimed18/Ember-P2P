@@ -489,6 +489,15 @@ impl ReputationManager {
         bans
     }
 
+    /// The addresses banned along with `node_id`.
+    pub fn addresses_banned_with(&self, node_id: &[u8; 16]) -> Vec<std::net::Ipv4Addr> {
+        self.ips
+            .values()
+            .filter(|entry| entry.banned_until.is_some() && entry.banned_with.as_ref() == Some(node_id))
+            .map(|entry| std::net::Ipv4Addr::from(entry.ip))
+            .collect()
+    }
+
     /// IPv4 addresses whose IP-reputation ban has not yet expired.
     pub fn currently_banned_ips(&self) -> Vec<std::net::Ipv4Addr> {
         let now = now_secs();

@@ -184,6 +184,13 @@ pub enum NetworkCommand {
         end_ip: String,
         tx: oneshot::Sender<bool>,
     },
+    /// Put back a range the user removed, or take back one they added.
+    UndoIpRangeEdit {
+        edit: RangeEdit,
+        /// The edits that stay.
+        rest: crate::storage::ipfilter_edits::IpFilterEdits,
+        tx: oneshot::Sender<()>,
+    },
     SetIpFilterEnabled {
         enabled: bool,
     },

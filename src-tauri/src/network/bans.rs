@@ -109,6 +109,31 @@ pub(super) fn apply_persistent_ip_ban(
     });
 }
 
+/// How long an address stays shut for a user banned by hand, from when they
+/// were last connected from it. The ban on the user has no end, but sooner or
+/// later the address is someone else's.
+pub(super) const MANUAL_BAN_ADDRESS_SECS: u64 = 24 * 3600;
+
+/// Record `ip` as an address of `peer_id_hex`, banned by hand: on the peer,
+/// for the Security page to show, and shut for [`MANUAL_BAN_ADDRESS_SECS`].
+/// Blocking; for the ban writer.
+pub(super) fn save_address_of_banned_user(db: &Database, peer_id_hex: &str, ip: Ipv4Addr) {
+    let expires_at = chrono::Utc::now().timestamp().max(0) as u64 + MANUAL_BAN_ADDRESS_SECS;
+    if let Err(e) = db
+        .add_banned_peer_address(peer_id_hex, ip)
+        .and_then(|()| db.ban_address_of(peer_id_hex, ip, expires_at))
+    {
+        warn!("Failed to persist banned IP {ip} for peer {peer_id_hex}: {e}");
+    }
+}
+
+/// Whether the user behind `user_hash` is banned, by hand or for behaviour.
+/// Reputation knows of a ban by hand for a day only, after which someone the
+/// user banned could be a download source again.
+pub(super) fn is_user_banned(state: &NetworkState, user_hash: &[u8; 16]) -> bool {
+    state.reputation.is_banned(user_hash) || ed2k::upload::udp_hash_is_banned(user_hash)
+}
+
 /// Lifetime for a ban earned by *behaviour we inferred from timing* — asking too
 /// often, or too many connections in a window.
 ///
@@ -151,14 +176,15 @@ const _: () = assert!(AUTO_BAN_TTL_CONTENT_SECS > AUTO_BAN_TTL_BEHAVIOUR_SECS);
 /// sources rather than allowed to grow.
 pub(super) const MAX_BANNED_IPS: usize = 10_000;
 
-/// The durable half of the ban-set rebuild: `(peers, auto-banned IPs)`.
+/// The durable half of the ban-set rebuild: the addresses banned for now,
+/// automatically or for a user banned by hand.
 ///
 /// Read on the blocking pool and delivered back to the loop, because
-/// `get_peers` and `get_banned_ips` are synchronous SQLite calls behind one
+/// `get_banned_ips` is a synchronous SQLite call behind one
 /// process-wide connection mutex. Running them inline on the 60s reputation
 /// tick blocked the tokio worker driving the whole `select!` — UDP receive,
 /// KAD timers and IPC included — and every other `Database` user with it.
-pub(super) type BannedIpsSyncInputs = (Vec<crate::types::PeerInfo>, Vec<Ipv4Addr>);
+pub(super) type BannedIpsSyncInputs = Vec<Ipv4Addr>;
 
 /// Bans and unbans made this session, so that a rebuild whose rows were read
 /// before the latest of them can be told from one that knows of it.
@@ -201,12 +227,12 @@ pub(super) fn request_banned_ips_sync(
             let _ = landed_tx.send(());
         });
         let _ = landed_rx.recv();
-        match (db.get_peers(), db.get_banned_ips()) {
-            (Ok(peers), Ok(auto_bans)) => {
-                let _ = tx.send((asked_at, Some((peers, auto_bans))));
+        match db.get_banned_ips() {
+            Ok(banned) => {
+                let _ = tx.send((asked_at, Some(banned)));
             }
-            _ => {
-                warn!("banned_ips sync skipped: DB read failed; keeping in-memory set");
+            Err(e) => {
+                warn!("banned_ips sync skipped: DB read failed ({e}); keeping in-memory set");
                 let _ = tx.send((asked_at, None));
             }
         }
@@ -223,16 +249,9 @@ pub(super) fn request_banned_ips_sync(
 pub(super) fn apply_enforced_banned_ips(
     state: &mut NetworkState,
     shared_banned_ips: &ed2k::upload::SharedBannedIps,
-    peers: Vec<crate::types::PeerInfo>,
-    auto_bans: Vec<Ipv4Addr>,
+    banned: Vec<Ipv4Addr>,
 ) {
-    let mut rebuilt: HashSet<Ipv4Addr> = peers
-        .iter()
-        .filter(|p| p.banned)
-        .flat_map(|p| p.addresses.iter())
-        .filter_map(|a| a.rsplit_once(':').and_then(|(ip, _)| ip.parse().ok()))
-        .collect();
-    rebuilt.extend(auto_bans);
+    let mut rebuilt: HashSet<Ipv4Addr> = banned.into_iter().collect();
 
     // The addresses a node ban was observed on are mirrored into IP reputation
     // when the ban is applied (`apply_reputation_ban_ips`), and the banned

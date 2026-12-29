@@ -224,7 +224,9 @@ pub(in crate::network) async fn on_source_retry_tick(
                 continue;
             }
             for src in &pfs.sources {
-                if !src.kad_callback_reask_due() {
+                if !src.kad_callback_reask_due()
+                    || is_callback_refused(state, src.ip, src.source_user_hash.as_ref())
+                {
                     continue;
                 }
                 // Nothing to call it back for yet: it is connected, asked
@@ -361,7 +363,9 @@ pub(in crate::network) async fn on_source_retry_tick(
                 continue;
             }
             for src in &pfs.sources {
-                if !src.ember_callback_reask_due(reask_now_ts) {
+                if !src.ember_callback_reask_due(reask_now_ts)
+                    || is_callback_refused(state, src.ip, src.source_user_hash.as_ref())
+                {
                     continue;
                 }
                 if !src.browse_callback_requested
@@ -959,7 +963,9 @@ pub(in crate::network) async fn on_source_retry_tick(
                     |ip, port| {
                         sm_guard
                             .find_user_hash_by_addr(ip, port)
-                            .is_some_and(|uh| state.reputation.is_banned(&uh))
+                            .is_some_and(|uh| {
+                                state.reputation.is_banned(&uh) || upload_server::udp_hash_is_banned(&uh)
+                            })
                     },
                     |ip, port| {
                         sm_guard

@@ -186,7 +186,8 @@ use self::kad_io::*;
 use self::kad_search::*;
 use self::nat_mapping::*;
 use self::persistence::*;
-pub(crate) use self::persistence::{write_ipfilter_dat_superseding, write_ipfilter_dat_updating};
+pub(crate) use self::persistence::{range_edits_now, write_ipfilter_dat_superseding, write_ipfilter_dat_updating};
+pub use self::persistence::RangeEdit;
 use self::publishing::*;
 use self::search::*;
 use self::server::*;
@@ -897,17 +898,10 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // same in-memory set so every enforcement path sees one combined
     // ban list, and so the periodic cap-reset (which rebuilds from these
     // same two sources) doesn't silently drop auto-bans.
-    // Union ALL addresses of each banned peer row — not just the first.
-    // `BanPeer` and the periodic over-cap rebuild both enforce every
-    // address of a banned peer, so loading only `addresses.first()` here
-    // silently un-banned the 2nd+ IPs of a multi-homed banned peer across
-    // a restart. Mirror the other two paths (flat_map over all addresses).
-    let mut banned_ips: HashSet<Ipv4Addr> = saved_db_peers
-        .iter()
-        .filter(|p| p.banned)
-        .flat_map(|p| p.addresses.iter())
-        .filter_map(|addr| addr.rsplit_once(':').and_then(|(ip, _)| ip.parse().ok()))
-        .collect();
+    // Not the addresses on a banned peer's row, which are only for show:
+    // older versions put there what a KAD record claimed, and enforced it for
+    // good. Those shut for a user are in the table too, until they expire.
+    let mut banned_ips: HashSet<Ipv4Addr> = HashSet::new();
     // A ban an older version placed for a week ends when one placed now would.
     if let Err(error) = db.cap_auto_bans(AUTO_BAN_TTL_CONTENT_SECS) {
         warn!("Could not shorten old automatic bans: {error}");

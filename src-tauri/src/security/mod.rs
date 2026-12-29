@@ -922,7 +922,26 @@ pub fn build_pinned_client(
     host: &str,
     addrs: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client, String> {
-    let mut builder = crate::net_bind::http_client()
+    // Hard per-request ceiling. Bootstrap downloads should be small
+    // and fast; anything over a minute is already failing.
+    build_pinned_client_with(host, addrs, |builder| builder.timeout(std::time::Duration::from_secs(60)))
+}
+
+/// [`build_pinned_client`] for a file of some megabytes, which can take longer
+/// than a minute on a slow line: it ends when nothing arrives for a while.
+fn build_pinned_download_client(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    build_pinned_client_with(host, addrs, |builder| builder.read_timeout(std::time::Duration::from_secs(30)))
+}
+
+fn build_pinned_client_with(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+    limit: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, String> {
+    let builder = crate::net_bind::http_client()
         .map_err(|e| e.to_string())?
         // Keep these guarantees on the client itself, not just in
         // `validate_fetch_url`: callers can reuse this client for more than
@@ -931,12 +950,9 @@ pub fn build_pinned_client(
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        // Hard per-request ceiling. Bootstrap downloads should be small
-        // and fast; anything over a minute is already failing.
-        .timeout(std::time::Duration::from_secs(60))
-        .connect_timeout(std::time::Duration::from_secs(15));
-    builder = builder.resolve_to_addrs(host, &ipv4_first(addrs));
-    builder
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .resolve_to_addrs(host, &ipv4_first(addrs));
+    limit(builder)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
@@ -995,10 +1011,23 @@ const MAX_FETCH_REDIRECTS: usize = 5;
 /// Returns the final non-redirect [`reqwest::Response`]; the caller is
 /// responsible for status checks (`error_for_status`) and body/size limits.
 pub async fn fetch_pinned_get(initial_url: &str) -> Result<reqwest::Response, String> {
+    fetch_pinned_with(initial_url, build_pinned_client).await
+}
+
+/// [`fetch_pinned_get`] for a file that may take longer than a minute. Nothing
+/// limits the whole of it, only a stall, so the caller must.
+pub async fn fetch_pinned_download(initial_url: &str) -> Result<reqwest::Response, String> {
+    fetch_pinned_with(initial_url, build_pinned_download_client).await
+}
+
+async fn fetch_pinned_with(
+    initial_url: &str,
+    build_client: fn(&str, &[std::net::SocketAddr]) -> Result<reqwest::Client, String>,
+) -> Result<reqwest::Response, String> {
     let mut current = initial_url.to_string();
     for _ in 0..=MAX_FETCH_REDIRECTS {
         let (validated_url, host, resolved_addrs) = validate_fetch_url(&current).await?;
-        let client = build_pinned_client(&host, &resolved_addrs)?;
+        let client = build_client(&host, &resolved_addrs)?;
         let resp = client
             .get(&validated_url)
             .send()

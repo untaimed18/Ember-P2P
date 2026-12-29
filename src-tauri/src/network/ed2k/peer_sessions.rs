@@ -50,6 +50,11 @@ struct SessionEntry {
     user_hash: Option<[u8; 16]>,
     ip: Ipv4Addr,
     listen_port: u16,
+    /// `user_hash` is from the peer's own Hello on this connection, not what
+    /// some source record said of the address.
+    identified: bool,
+    /// See [`register_relayed`].
+    relayed: bool,
     /// Cleared once the peer turns out to be Ember, which keeps parallel
     /// sockets to one peer apart instead of closing the older one.
     exclusive: bool,
@@ -102,6 +107,7 @@ impl PeerSession {
         };
         if let Some(entry) = sessions().live.get_mut(&self.id) {
             entry.user_hash = Some(hash);
+            entry.identified = true;
         }
     }
 
@@ -150,9 +156,35 @@ pub fn try_reserve(
         user_hash,
         ip,
         listen_port,
+        identified: false,
+        relayed: false,
         exclusive: true,
     };
     Some(PeerSession::insert(entry, &mut sessions))
+}
+
+/// The addresses `user_hash` has a connection with us from, by its own word on
+/// that connection.
+pub fn addresses_of(user_hash: &[u8; 16]) -> Vec<Ipv4Addr> {
+    let mut ips: Vec<Ipv4Addr> = sessions()
+        .live
+        .values()
+        .filter(|entry| entry.identified && !entry.relayed && entry.user_hash.as_ref() == Some(user_hash))
+        .map(|entry| entry.ip)
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips
+}
+
+/// [`register`] for a connection through another peer: `ip` is only what a
+/// source record says.
+pub fn register_relayed(user_hash: Option<[u8; 16]>, ip: Ipv4Addr, listen_port: u16) -> PeerSession {
+    let session = register(user_hash, ip, listen_port);
+    if let Some(entry) = sessions().live.get_mut(&session.id) {
+        entry.relayed = true;
+    }
+    session
 }
 
 /// Records a connection that already exists, such as one the peer opened.
@@ -161,6 +193,8 @@ pub fn register(user_hash: Option<[u8; 16]>, ip: Ipv4Addr, listen_port: u16) -> 
         user_hash: known_hash(user_hash),
         ip,
         listen_port,
+        identified: true,
+        relayed: false,
         exclusive: true,
     };
     PeerSession::insert(entry, &mut sessions())
@@ -1069,6 +1103,22 @@ mod tests {
         assert!(!is_busy(Some(hash), peer(3), 5000));
         dial.identify(hash);
         assert!(is_busy(Some(hash), peer(3), 5000));
+    }
+
+    /// A source record can put any user at any address; only a connection
+    /// says where one really is.
+    #[test]
+    fn a_user_is_at_an_address_only_once_it_says_so_there() {
+        let hash = [0x5Au8; 16];
+        let dial = try_reserve(Some(hash), peer(31), 4662).expect("dial");
+        assert!(addresses_of(&hash).is_empty());
+        dial.identify(hash);
+        assert_eq!(addresses_of(&hash), [peer(31)]);
+        let relayed = register_relayed(Some(hash), peer(32), 0);
+        relayed.identify(hash);
+        assert_eq!(addresses_of(&hash), [peer(31)], "nor is a relayed one's address its own word");
+        drop(dial);
+        assert!(addresses_of(&hash).is_empty());
     }
 
     #[test]

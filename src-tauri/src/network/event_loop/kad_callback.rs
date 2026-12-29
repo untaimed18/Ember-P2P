@@ -128,18 +128,16 @@ pub(in crate::network) async fn on_kad_callback_conn(
     let cb_emule_info_done = parts.emule_info_done;
     let cb_peer_caps = parts.peer_caps.clone();
     let cb_friend_ember_hash = parts.friend_ember_hash;
+    let cb_relayed = parts.relayed;
 
-    // Apply the same reputation gate that
-    // `inject_source_into_active_transfers` uses for metadata-only injection.
-    // Without this, a peer banned by user-hash reputation could bypass the ban
-    // via a LowID callback — the metadata path checked, the established-stream
-    // fast path didn't. All-zero hash means "unknown identity" and is exempt
-    // from reputation checks (treated as "no identity to ban yet"); only
-    // verified hashes carry reputation entries. Returning drops
+    // A peer could otherwise get round a ban via a LowID callback: the path
+    // for sources known by address only checked, this one didn't. All-zero
+    // hash means "unknown identity" and is exempt. Returning drops
     // `parts.reader` / `parts.writer`, which closes the TCP socket.
-    if cb_peer_user_hash != [0u8; 16] && state.reputation.is_banned(&cb_peer_user_hash) {
+    let known_hash = Some(cb_peer_user_hash).filter(|hash| *hash != [0u8; 16]);
+    if is_callback_refused(state, cb_peer_ip, known_hash.as_ref()) {
         debug!(
-            "Dropping LowID callback from {cb_peer_ip}:{cb_peer_port} for {hash_hex}: peer is reputation-banned",
+            "Dropping LowID callback from {cb_peer_ip}:{cb_peer_port} for {hash_hex}: filtered or banned",
         );
         return;
     }
@@ -301,6 +299,7 @@ pub(in crate::network) async fn on_kad_callback_conn(
         emule_info_done: cb_emule_info_done,
         peer_caps: cb_peer_caps,
         friend_connect_back: cb_friend_ember_hash,
+        relayed: cb_relayed,
     });
     let mut closed_senders: Vec<String> = Vec::new();
     // The download that took the stream, however it took it.

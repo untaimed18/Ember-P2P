@@ -1800,7 +1800,7 @@ pub(super) fn is_source_admissible(
         }
     }
     if let Some(uh) = user_hash {
-        if state.reputation.is_banned(uh) {
+        if is_user_banned(state, uh) {
             return false;
         }
         if *uh != [0u8; 16] && *uh == state.user_hash {
@@ -1808,6 +1808,24 @@ pub(super) fn is_source_admissible(
         }
     }
     true
+}
+
+/// Whether nothing is to be asked of a peer that would connect to us, nor
+/// taken from it once it does: it is banned, or the filter covers its address
+/// and "Filter incoming connections" is on. Off, as it is by default, such a
+/// peer may connect to us like any other. A source only another peer can reach
+/// is never dialled, so [`is_source_admissible`] never saw it.
+pub(super) fn is_callback_refused(state: &NetworkState, ip: Ipv4Addr, user_hash: Option<&[u8; 16]>) -> bool {
+    let filtered = state.filter_incoming_shared.load(std::sync::atomic::Ordering::Relaxed);
+    is_public_address_refused(state, ip, filtered) || user_hash.is_some_and(|hash| is_user_banned(state, hash))
+}
+
+/// Whether `ip` is banned or, where `filtered`, on the list. An address that is
+/// not a public one says nothing here: a relayed peer is known by a stand-in.
+/// Not counted as a hit: what asks this asks again every few seconds.
+pub(super) fn is_public_address_refused(state: &NetworkState, ip: Ipv4Addr, filtered: bool) -> bool {
+    !crate::security::is_special_use_v4(ip)
+        && (state.banned_ips.contains(&ip) || (filtered && state.ip_filter.would_block(ip)))
 }
 
 /// Search-result IP gate: filter + banlist only (no port / hash yet).

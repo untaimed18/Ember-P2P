@@ -78,6 +78,7 @@ pub mod emule_import;
 pub mod errors;
 pub mod feed_discover;
 pub mod feeds;
+pub(crate) mod ip_filter_list;
 pub mod peers;
 pub mod preview;
 pub mod room_deletion;

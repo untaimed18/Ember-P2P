@@ -1102,6 +1102,10 @@ pub(super) async fn send_kad_callback_req(
     file_hash: [u8; 16],
     attempt: u32,
 ) -> bool {
+    if is_public_address_refused(state, buddy_ip, true) {
+        debug!("KAD CallbackReq not sent: buddy {buddy_ip} is filtered or banned");
+        return false;
+    }
     let callback_req = KadMessage::CallbackReq {
         buddy_id: buddy_hash,
         // eMule writes `CUInt128(reqfile->GetFileHash())` here, i.e. the
@@ -1426,7 +1430,7 @@ pub(super) fn inject_source_on_word(
         return stats;
     } else if let Some(ref uh) = source.peer_user_hash {
         // Non-IPv4 address: still honor reputation / self-hash bans.
-        if state.reputation.is_banned(uh) || (*uh != [0u8; 16] && *uh == state.user_hash) {
+        if is_user_banned(state, uh) || (*uh != [0u8; 16] && *uh == state.user_hash) {
             stats.dropped_full += transfer_ids.len();
             return stats;
         }

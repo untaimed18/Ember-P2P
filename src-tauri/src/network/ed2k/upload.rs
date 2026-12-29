@@ -1698,6 +1698,8 @@ pub type BuddyConnectionParts = (
 /// Callback connection from a firewalled source connecting back to us
 /// (KAD buddy relay or server LowID callback).
 pub struct KadCallbackParts {
+    /// See [`super::multi_source::EstablishedStream::relayed`].
+    pub relayed: bool,
     pub peer_ip: std::net::Ipv4Addr,
     pub peer_port: u16,
     /// The peer's *advertised listening* TCP port, parsed from its Hello
@@ -6299,7 +6301,8 @@ pub async fn forgive_address(ip: std::net::Ipv4Addr) {
     }
 }
 
-pub(super) fn udp_hash_is_banned(user_hash: &[u8; 16]) -> bool {
+/// Whether the user banned `user_hash` by hand.
+pub(in crate::network) fn udp_hash_is_banned(user_hash: &[u8; 16]) -> bool {
     *user_hash != [0u8; 16]
         && UDP_BANNED_HASHES
             .read()
@@ -8748,6 +8751,16 @@ impl UploadHandler {
         false
     }
 
+    /// Whether the IP filter has come to cover the peer in this session, where
+    /// incoming peers are filtered at all.
+    fn peer_is_filtered(&self, peer_addr: &SocketAddr) -> bool {
+        let std::net::IpAddr::V4(ip) = peer_addr.ip().to_canonical() else {
+            return false;
+        };
+        self.filter_incoming_connections.load(std::sync::atomic::Ordering::Relaxed)
+            && self.shared_ip_filter.read().unwrap_or_else(|e| e.into_inner()).covers(ip)
+    }
+
     async fn handle_connection(
         &self,
         stream: TcpStream,
@@ -10307,6 +10320,7 @@ impl UploadHandler {
                     let _ = self
                         .kad_callback_tx
                         .send(KadCallbackParts {
+                            relayed: false,
                             peer_ip: peer_v4,
                             peer_port: peer_addr.port(),
                             peer_hello_port: hello_caps.tcp_port,
@@ -10390,6 +10404,7 @@ impl UploadHandler {
                     let _ = self
                         .kad_callback_tx
                         .send(KadCallbackParts {
+                            relayed: false,
                             peer_ip: peer_v4,
                             peer_port: peer_addr.port(),
                             peer_hello_port,
@@ -10497,6 +10512,7 @@ impl UploadHandler {
                     }
                 };
                 let parts = KadCallbackParts {
+                    relayed: false,
                     peer_ip: peer_v4,
                     peer_port: peer_addr.port(),
                     peer_hello_port,
@@ -10577,6 +10593,7 @@ impl UploadHandler {
                         look_for_slot_grant(&mut dyn_reader, &others, preauth_deadline).await
                     };
                     let parts = KadCallbackParts {
+                        relayed: false,
                         peer_ip: peer_v4,
                         peer_port: peer_addr.port(),
                         peer_hello_port,
@@ -10655,6 +10672,7 @@ impl UploadHandler {
                     0
                 };
                 let parts = KadCallbackParts {
+                    relayed: false,
                     peer_ip: peer_v4,
                     peer_port: peer_addr.port(),
                     peer_hello_port,
@@ -11633,6 +11651,12 @@ impl UploadHandler {
             // we also leave the outer packet loop so the connection closes
             // and all shared cleanup at function exit runs.
             if user_cancelled {
+                break;
+            }
+
+            // The list, or a range added to it, covers the peer since.
+            if self.peer_is_filtered(&peer_addr) {
+                info!("Terminating upload session with {peer_addr}: address filtered");
                 break;
             }
 
@@ -14052,6 +14076,10 @@ impl UploadHandler {
                         // the session (and runs the normal cleanup).
                         if self.peer_is_banned(&peer_user_hash, &peer_addr) {
                             info!("Upload to {peer_addr} aborted: peer banned mid-transfer");
+                            break;
+                        }
+                        if self.peer_is_filtered(&peer_addr) {
+                            info!("Upload to {peer_addr} aborted: address filtered mid-transfer");
                             break;
                         }
 

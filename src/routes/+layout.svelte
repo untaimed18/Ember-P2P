@@ -156,7 +156,9 @@
       other: () => m.library_drop_parent_confirm_other({ count: folders.length, summary }),
     });
   });
-  let policyResetReason = $state<string | null>(null);
+  /** What the reset takes away, a sentence each; null while none is needed. */
+  let policyResetLoses = $state<string[] | null>(null);
+  let policyResetBody = $state('');
   let policyResetPending = $state(false);
   let policyResetError = $state('');
   let policyResetOverlayEl: HTMLDivElement | undefined = $state(undefined);
@@ -169,7 +171,7 @@
     policyResetError = '';
     try {
       await acknowledgeSecurityPolicyReset();
-      policyResetReason = null;
+      policyResetLoses = null;
     } catch (error) {
       policyResetError = translateError(error, m.layout_policy_reset_failed());
     } finally {
@@ -188,12 +190,12 @@
   }
 
   $effect(() => {
-    if (!policyResetReason || !policyResetOverlayEl) return;
+    if (!policyResetLoses || !policyResetOverlayEl) return;
     return inertBackground(policyResetOverlayEl);
   });
 
   $effect(() => {
-    if (!policyResetReason) return;
+    if (!policyResetLoses) return;
     // Cancelled on cleanup: without it, a reason that clears before the frame
     // runs still focuses a button that is on its way out of the tree.
     const frame = requestAnimationFrame(() => {
@@ -632,7 +634,15 @@
       void getSecurityPolicyState()
         .then((status) => {
           if (mounted && status.resetRequired) {
-            policyResetReason = m.layout_policy_reset_unknown_reason();
+            policyResetBody = status.scope.databaseReplaced
+              ? m.layout_policy_reset_body_replaced()
+              : m.layout_policy_reset_body();
+            policyResetLoses = [
+              ...(status.scope.resetBans && !status.scope.databaseReplaced
+                ? [m.layout_policy_reset_loses_bans()]
+                : []),
+              ...(status.scope.resetReputation ? [m.layout_policy_reset_loses_ratings()] : []),
+            ];
           }
         })
         .catch((e) => console.error('Failed to read security-policy state:', e));
@@ -1243,7 +1253,7 @@
   ondismiss={() => { void dismissDroppedFolders(dropPrompt.token).catch(() => {}); }}
 />
 
-{#if policyResetReason}
+{#if policyResetLoses}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="policy-reset-backdrop"
@@ -1265,8 +1275,12 @@
       onkeydown={handlePolicyResetKeydown}
     >
       <h2 id="policy-reset-title">{m.layout_policy_reset_title()}</h2>
-      <p id="policy-reset-description">{m.layout_policy_reset_body()}</p>
-      <p class="policy-reset-reason">{policyResetReason}</p>
+      <div id="policy-reset-description">
+        <p>{policyResetBody}</p>
+        {#each policyResetLoses as sentence (sentence)}
+          <p class="policy-reset-reason">{sentence}</p>
+        {/each}
+      </div>
       {#if policyResetError}<p class="policy-reset-error">{policyResetError}</p>{/if}
       <button
         bind:this={policyResetAckBtn}

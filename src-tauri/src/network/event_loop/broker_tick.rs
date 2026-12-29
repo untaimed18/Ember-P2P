@@ -262,6 +262,7 @@ pub(in crate::network) async fn on_broker_tick(
                             return;
                         };
                         let parts = upload_server::KadCallbackParts {
+                            relayed: true,
                             peer_ip: greet_peer_ip,
                             peer_port: greet_peer_port,
                             peer_hello_port: 0,

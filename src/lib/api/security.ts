@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import * as m from '$lib/paraglide/messages';
+import { getLocale } from '$lib/paraglide/runtime';
 import type { AntiLeechSnapshot, AntiLeechReplaceResult } from '$lib/types';
 import { isServer } from '$lib/runtime';
 import { pickAndUpload } from '$lib/runtime/web/files';
@@ -41,7 +42,8 @@ export interface IpFilterApplyResult {
 export interface SecurityPolicyState {
   loaded: boolean;
   resetRequired: boolean;
-  scope: { resetBans: boolean; resetReputation: boolean };
+  /** `databaseReplaced`: the bans are gone already, with a damaged database. */
+  scope: { resetBans: boolean; resetReputation: boolean; databaseReplaced: boolean };
 }
 
 export async function getSecurityPolicyState(): Promise<SecurityPolicyState> {
@@ -118,7 +120,30 @@ export async function setIpFilterAutoUpdate(enabled: boolean): Promise<void> {
  * validation, and persistence failures.
  */
 export async function updateIpfilterFromUrl(url: string): Promise<IpFilterApplyResult> {
-  return invoke('update_ipfilter_from_url', { url });
+  // The language of the question the backend asks; the words are its own.
+  return invoke('update_ipfilter_from_url', { url, locale: getLocale() });
+}
+
+/** A range the user added or removed by hand. */
+export interface IpFilterEdit {
+  startIp: string;
+  endIp: string;
+  description: string;
+}
+
+export async function getIpFilterEdits(): Promise<{ added: IpFilterEdit[]; removed: IpFilterEdit[] }> {
+  return invoke('get_ip_filter_edits');
+}
+
+/** Put back a range the user `removed`, or take back one they added. */
+export async function undoIpFilterEdit(startIp: string, endIp: string, removed: boolean): Promise<void> {
+  return invoke('undo_ip_filter_edit', { startIp, endIp, removed });
+}
+
+/** Make a new Secure Identification key in place of one that cannot be read.
+ *  It is used from the next start. */
+export async function replaceUnreadableIdentityKey(): Promise<void> {
+  return invoke('replace_unreadable_identity_key');
 }
 
 /**

@@ -3354,19 +3354,6 @@ impl SourceManager {
         found
     }
 
-    /// Look up all known IPs for a given user_hash across all tracked files.
-    pub fn find_ips_by_user_hash(&self, user_hash: &[u8; 16]) -> Vec<Ipv4Addr> {
-        let mut ips = Vec::new();
-        for entries in self.sources.values() {
-            for e in entries {
-                if &e.user_hash == user_hash && !ips.contains(&e.ip) {
-                    ips.push(e.ip);
-                }
-            }
-        }
-        ips
-    }
-
     /// Move every reconnectable source row for `user_hash` to `new_ip:new_port`.
     ///
     /// Returns `(file_hash, old_ip, old_port)` for each relocated row so callers

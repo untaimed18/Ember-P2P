@@ -1479,6 +1479,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     let mut policy_scope = security::policy::PolicyResetScope::default();
     if db_corrupt_backup.is_some() {
         policy_scope.reset_bans = true;
+        policy_scope.database_replaced = true;
         policy_failures.push(
             "The policy database was corrupt and was replaced; prior bans cannot be trusted"
                 .to_string(),

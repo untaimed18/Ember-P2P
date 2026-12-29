@@ -81,9 +81,9 @@ pub(in crate::network) async fn on_stats_tick(
     // latest ban or unban would undo it, so those are left for the next one.
     while let Ok((asked_at, inputs)) = banned_ips_sync_rx.try_recv() {
         *banned_ips_sync_in_flight = false;
-        if let Some((peers, auto_bans)) = inputs.filter(|_| asked_at == ban_changes()) {
+        if let Some(banned) = inputs.filter(|_| asked_at == ban_changes()) {
             let before = state.banned_ips.len();
-            apply_enforced_banned_ips(state, shared_banned_ips, peers, auto_bans);
+            apply_enforced_banned_ips(state, shared_banned_ips, banned);
             if state.banned_ips.len() > MAX_BANNED_IPS {
                 warn!(
                     "banned_ips still over cap after sync ({} → {}); durable sources exceed MAX_BANNED_IPS",

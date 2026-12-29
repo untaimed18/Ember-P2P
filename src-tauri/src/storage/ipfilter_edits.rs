@@ -24,6 +24,11 @@ pub struct EditedRange {
     pub end: u32,
     #[serde(default)]
     pub description: String,
+    /// What was there before it. On a removal, the ranges of the user's own it
+    /// took with it, for when it is put back; on an addition, the ranges the
+    /// list had there, for when it is taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub took: Vec<EditedRange>,
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -45,27 +50,58 @@ impl IpFilterEdits {
         range.start == start && range.end == end
     }
 
-    /// The user added `start..=end`: a removal of the same range is undone.
+    #[cfg(test)]
     pub fn record_add(&mut self, start: u32, end: u32, description: String) {
+        self.record_add_over(start, end, description, Vec::new());
+    }
+
+    /// The user added `start..=end`, where the list had the ranges `under`
+    /// already: a removal of the same range is undone.
+    pub fn record_add_over(&mut self, start: u32, end: u32, description: String, under: Vec<(u32, u32, String)>) {
         self.removed.retain(|r| !Self::same(r, start, end));
         if !self.added.iter().any(|r| Self::same(r, start, end)) && self.added.len() < MAX_EDITS {
-            self.added.push(EditedRange { start, end, description });
+            let took = under
+                .into_iter()
+                .map(|(start, end, description)| EditedRange { start, end, description, took: Vec::new() })
+                .collect();
+            self.added.push(EditedRange { start, end, description, took });
         }
     }
 
     /// The user removed the row `start..=end`. The Security page shows ranges
     /// merged, so the row may hold several: every range they added inside it
-    /// is forgotten, and unless the row was exactly one of those, whatever the
-    /// list had inside it is taken out of every new list too.
-    pub fn record_remove(&mut self, start: u32, end: u32) {
-        let exactly_added = self.added.iter().any(|r| Self::same(r, start, end));
-        self.added.retain(|r| r.start < start || r.end > end);
-        if exactly_added {
-            return;
+    /// is forgotten, and whatever a list has inside it is taken out of every
+    /// new one too. Also when the row was exactly one they added, as the list
+    /// may have had the same.
+    pub fn record_remove(&mut self, start: u32, end: u32, description: String) {
+        let (took, added): (Vec<_>, Vec<_>) = std::mem::take(&mut self.added)
+            .into_iter()
+            .partition(|r| r.start >= start && r.end <= end);
+        self.added = added;
+        if let Some(removed) = self.removed.iter_mut().find(|r| Self::same(r, start, end)) {
+            removed.took.extend(took);
+        } else if self.removed.len() < MAX_EDITS {
+            self.removed.push(EditedRange { start, end, description, took });
         }
-        if !self.removed.iter().any(|r| Self::same(r, start, end)) && self.removed.len() < MAX_EDITS {
-            self.removed.push(EditedRange { start, end, description: String::new() });
+    }
+
+    /// The user put back the row they had removed at `start..=end`: a list
+    /// that has it may block it again, and so do their own ranges inside it.
+    pub fn record_restore(&mut self, start: u32, end: u32) {
+        let (restored, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.removed)
+            .into_iter()
+            .partition(|r| Self::same(r, start, end));
+        self.removed = removed;
+        for range in restored.into_iter().flat_map(|r| r.took) {
+            if !self.added.iter().any(|r| Self::same(r, range.start, range.end)) {
+                self.added.push(range);
+            }
         }
+    }
+
+    /// The user took back `start..=end`, which they had added.
+    pub fn record_take_back(&mut self, start: u32, end: u32) {
+        self.added.retain(|r| !Self::same(r, start, end));
     }
 
     /// Re-apply the edits to a freshly loaded list. Changes nothing in one
@@ -200,7 +236,7 @@ mod tests {
     #[test]
     fn applying_the_edits_twice_changes_nothing_more() {
         let mut edits = IpFilterEdits::default();
-        edits.record_remove(100, 200);
+        edits.record_remove(100, 200, String::new());
         edits.record_add(150, 160, "mine".into());
         let mut list = IpFilter::new(true, false);
         list.add_ranges([(50, 250, "list".to_string())]);
@@ -212,17 +248,34 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_added_range_forgets_it_instead_of_recording_a_removal() {
+    fn a_range_removed_added_back_and_removed_again_stays_out_of_the_next_list() {
+        let mut edits = IpFilterEdits::default();
+        edits.record_remove(10, 20, "list".into());
+        edits.record_add(10, 20, "mine".into());
+        edits.record_remove(10, 20, "mine".into());
+        let mut next = IpFilter::new(true, false);
+        next.add_ranges([(10, 20, "list".to_string())]);
+        edits.apply(&mut next);
+        assert_eq!(next.range_count(), 0);
+    }
+
+    #[test]
+    fn putting_a_removed_row_back_brings_back_the_ranges_added_inside_it() {
         let mut edits = IpFilterEdits::default();
         edits.record_add(10, 20, "mine".into());
-        edits.record_remove(10, 20);
+        edits.record_remove(5, 30, "row".into());
+        assert!(edits.added.is_empty());
+        edits.record_restore(5, 30);
+        assert!(edits.removed.is_empty());
+        assert_eq!((edits.added[0].start, edits.added[0].end), (10, 20));
+        edits.record_take_back(10, 20);
         assert!(edits.is_empty());
     }
 
     #[test]
     fn adding_back_a_removed_range_undoes_the_removal() {
         let mut edits = IpFilterEdits::default();
-        edits.record_remove(10, 20);
+        edits.record_remove(10, 20, String::new());
         assert_eq!(edits.removed.len(), 1);
         edits.record_add(10, 20, String::new());
         assert!(edits.removed.is_empty());
@@ -234,7 +287,8 @@ mod tests {
         let mut list = IpFilter::new(true, false);
         list.add_range(Ipv4Addr::new(1, 0, 0, 0), Ipv4Addr::new(1, 0, 0, 255), "list".into());
         let mut edits = IpFilterEdits::default();
-        edits.record_remove(u32::from(Ipv4Addr::new(1, 0, 0, 0)), u32::from(Ipv4Addr::new(1, 0, 0, 255)));
+        let removed = [Ipv4Addr::new(1, 0, 0, 0), Ipv4Addr::new(1, 0, 0, 255)].map(u32::from);
+        edits.record_remove(removed[0], removed[1], String::new());
         edits.record_add(
             u32::from(Ipv4Addr::new(9, 9, 9, 0)),
             u32::from(Ipv4Addr::new(9, 9, 9, 255)),
@@ -260,7 +314,7 @@ mod tests {
         let mut edits = IpFilterEdits::default();
         edits.record_add(ip(5, 6, 8, 0), ip(5, 6, 8, 255), "mine".into());
         // The merged row 5.6.7.0 - 5.6.8.255 is what the page offers to remove.
-        edits.record_remove(ip(5, 6, 7, 0), ip(5, 6, 8, 255));
+        edits.record_remove(ip(5, 6, 7, 0), ip(5, 6, 8, 255), String::new());
         assert!(edits.added.is_empty(), "the added range inside the row is forgotten");
 
         let mut next = IpFilter::new(true, false);

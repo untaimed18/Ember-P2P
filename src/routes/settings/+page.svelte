@@ -73,6 +73,7 @@
   import { page } from '$app/stores';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { relaunch } from '@tauri-apps/plugin-process';
+  import IdentityKeyNotice from '$lib/components/IdentityKeyNotice.svelte';
   import { flushToastActionsBeforeExit, reloadAfterToastActions } from '$lib/stores/toast';
   import BuyCoffeeButton from '$lib/components/BuyCoffeeButton.svelte';
   import EmberLinks from '$lib/components/EmberLinks.svelte';
@@ -186,7 +187,6 @@
   import { toastError, toastSuccess } from '$lib/stores/toast';
   import { mutedNotices, noticeLabel } from '$lib/mutedNotices';
   import { getEmberDiagnostics } from '$lib/api/ember';
-  import { networkStats } from '$lib/stores/network';
   import { isShortcutLetter } from '$lib/shortcutKey';
   import { isServer } from '$lib/runtime';
   import { binIsRecycleBin } from '$lib/platform';
@@ -2745,7 +2745,11 @@
     }
   }
 
+  /** Between the switch moving and the list saying whether it runs. */
+  let antileechToggling = $state(false);
+
   async function handleAntileechToggle(checked: boolean, gen: number) {
+    antileechToggling = true;
     try {
       await setAntileechEnabled(checked);
       // A newer toggle superseded this one while the IPC was in flight, or the
@@ -2794,6 +2798,8 @@
       // backend with alternating enable/disable calls.
       if (settings) settings.antileech_enabled = !checked;
       lastAppliedAntileechToggle = !checked;
+    } finally {
+      if (gen === antileechToggleGen) antileechToggling = false;
     }
   }
 
@@ -5405,11 +5411,7 @@
           </div>
         </div>
         <div class="card-body">
-          {#if $networkStats.secident_status === 'broken'}
-            <div class="field">
-              <span class="feedback error" role="alert">{m.secident_key_unreadable()}</span>
-            </div>
-          {/if}
+          <IdentityKeyNotice />
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_traffic()}</h4>
             <div class="field toggle-row">
@@ -5461,8 +5463,9 @@
                 ariaDescribedby="antileech-hint"
               />
             </div>
-            {#if settings.antileech_enabled}
-              <div class="field nested antileech-block" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
+            <!-- Off as well: an empty list keeps it from being switched on, and
+                 what fills the list is in here. -->
+            <div class="field nested antileech-block">
                 {#if !antileechLoaded}
                   {#if antileechMessage && antileechMessage.kind === 'err'}
                     <span class="feedback error">{antileechMessage.text}</span>
@@ -5471,6 +5474,9 @@
                     <div class="hint">{m.settings_antileech_loading()}</div>
                   {/if}
                 {:else}
+                  {#if settings.antileech_enabled && !antileechToggling && antileechSnapshot && !antileechSnapshot.enabled}
+                    <span class="feedback warning" role="status">{m.settings_antileech_idle()}</span>
+                  {/if}
                   <!-- Named by the switch above it; the format note is its
                        description, under the box like every other hint. -->
                   <textarea
@@ -5509,14 +5515,15 @@
                       <div class="antileech-errors-title">{m.settings_antileech_errors_title()}</div>
                       <ul>
                         {#each antileechCompileErrors as [pattern, error]}
-                          <li><code>{pattern}</code> - {error}</li>
+                          <li>
+                            <code>{pattern}</code> - {error === 'matches_everyone' ? m.settings_antileech_matches_everyone() : error}
+                          </li>
                         {/each}
                       </ul>
                     </div>
                   {/if}
                 {/if}
               </div>
-            {/if}
           </div>
         </div>
       </section>

@@ -2258,9 +2258,8 @@ pub(in crate::network) async fn on_upload_event(
         }
         UploadEventKind::PeerAutoBanned { ip, reason, user_hash } => {
             // Manual live-session capture (hash-banned peer caught
-            // mid-upload): persist against the peer row only — not
-            // the auto-ban table, whose rows end by themselves — so
-            // unban_peer remains the sole lifetime authority.
+            // mid-upload): the address is shut for that user, and
+            // opened with them.
             let is_manual_capture = user_hash.is_some()
                 && reason.starts_with("manual peer ban");
             if is_manual_capture {
@@ -2274,11 +2273,7 @@ pub(in crate::network) async fn on_upload_event(
                 if let Some(uh) = user_hash {
                     let peer_id_hex = hex::encode(uh);
                     let (db, ip) = (db.clone(), *ip);
-                    queue_ban_write(move || {
-                        if let Err(e) = db.add_banned_peer_address(&peer_id_hex, ip) {
-                            warn!("Failed to record captured ban IP {ip} for peer {peer_id_hex}: {e}");
-                        }
-                    });
+                    queue_ban_write(move || save_address_of_banned_user(&db, &peer_id_hex, ip));
                 }
             } else {
                 // Abuse / AddRequestCount: a timing heuristic, so it

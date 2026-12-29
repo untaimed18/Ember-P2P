@@ -38,6 +38,8 @@ pub(in crate::network) async fn on_ip_filter_loaded(
     };
     let (result, mut replayed) = match loaded.outcome {
         Ok(fresh) => {
+            // The hits the new list takes over, up to now.
+            state.ip_filter.collect_shared_hits(&state.shared_ip_filter);
             let (old, replayed) =
                 state
                     .ip_filter_loads
@@ -90,6 +92,8 @@ pub(in crate::network) async fn on_ip_filter_loaded(
         spawn_save_ipfilter_dat_if_current(&state.ip_filter, path, generation);
     }
     start_next_ipfilter_load(state);
+    // For a page that is showing the list, however long this took.
+    let _ = app_handle.emit("ipfilter-loaded", serde_json::json!({ "ok": result.is_ok() }));
     request.answer(result);
     for (tx, removed) in answers {
         let _ = tx.send(removed);

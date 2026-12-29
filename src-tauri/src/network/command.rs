@@ -2769,45 +2769,16 @@ async fn handle_command_inner(
 
         NetworkCommand::BanPeer { peer_id_hex } => {
             if let Some(kad_id) = KadId::from_hex(&peer_id_hex) {
-                // Collect every IP we can associate with this peer so the
-                // ban also covers the IP-keyed paths (accept loop, UDP,
-                // download/source connect), not just the user-hash upload
-                // gate. Sources:
-                //   1. The KAD routing-table contact (only matches when the
-                //      ban id happens to be the peer's *node* id).
-                //   2. Peer DB rows whose id equals the ban id.
-                //   3. Known download sources for this user hash — the UI
-                //      bans by eD2K user hash, which (1) and (2) are keyed
-                //      differently from, so without this a non-active peer's
-                //      IP was never blocked. Mirrors the reputation-ban path.
-                let mut ips_to_ban: Vec<Ipv4Addr> = Vec::new();
-                let contact_ip = state.routing_table.get_contact(&kad_id).map(|c| c.ip);
+                // The addresses this user is connected from, or waits in our
+                // queue from, so the ban also covers what goes by address
+                // (accept loop, UDP). Not those in KAD records, source
+                // exchanges or the routing table: anyone can file any address
+                // under any user there, which got other people banned.
+                // Elsewhere the user is known by hash (`is_user_banned`).
+                let mut ips_to_ban = ed2k::peer_sessions::addresses_of(&kad_id.0);
                 if state.routing_table.remove(&kad_id) {
                     info!("Removed banned peer {} from routing table", peer_id_hex);
                     state.stats.connected_peers = state.routing_table.len() as u32;
-                }
-                if let Some(ip) = contact_ip {
-                    ips_to_ban.push(ip);
-                }
-                match db.get_peer_addresses(&peer_id_hex) {
-                    Ok(addresses) => {
-                        for addr_str in &addresses {
-                            if let Some((ip_str, _)) = addr_str.rsplit_once(':') {
-                                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                                    ips_to_ban.push(ip);
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Could not read stored addresses for peer {peer_id_hex}: {e}")
-                    }
-                }
-                {
-                    let sm = source_manager.read().await;
-                    for ip in sm.find_ips_by_user_hash(&kad_id.0) {
-                        ips_to_ban.push(ip);
-                    }
                 }
                 // eMule drops a banned client from the waiting list
                 // (`CUpDownClient::Ban` → `RemoveFromWaitingQueue`). Left in
@@ -2877,9 +2848,7 @@ async fn handle_command_inner(
                 // immediately (UnbanPeer already cleared this side).
                 state.reputation.apply_manual_ban(&kad_id.0);
                 // Persist each IP against this peer so the ban survives a
-                // restart (boot rebuilds banned_ips from banned peers'
-                // addresses) and so unban_peer — which walks the peer's
-                // addresses — clears it again. Keeps ban/unban symmetric.
+                // restart and so unban_peer clears it again.
                 //
                 // One blocking hop for the whole address set, rather than a
                 // synchronous `rusqlite` write per IP on this thread: a peer
@@ -2908,9 +2877,7 @@ async fn handle_command_inner(
                     // On the ban writer, behind any automatic ban still queued.
                     let persisted = run_ban_write(move || {
                         for ip in ban_ips {
-                            if let Err(e) = ban_db.add_banned_peer_address(&ban_peer, ip) {
-                                warn!("Failed to persist banned IP {ip} for peer {ban_peer}: {e}");
-                            }
+                            save_address_of_banned_user(&ban_db, &ban_peer, ip);
                         }
                     })
                     .await;
@@ -2944,52 +2911,21 @@ async fn handle_command_inner(
                 let unban_peer = peer_id_hex.clone();
                 // On the ban writer, so a ban address captured from a live
                 // session and still queued lands before this, not after.
-                let cleared = run_ban_write(move || unban_db.unban_peer(&unban_peer)).await;
+                let cleared = run_ban_write(move || {
+                    unban_db.unban_peer(&unban_peer)?;
+                    unban_db.unban_addresses_of(&unban_peer)
+                })
+                .await;
                 match cleared {
                     Ok(Err(e)) => {
                         warn!("Failed to clear the persisted ban for {peer_id_hex}: {e}")
                     }
                     Err(e) => warn!("Unban persistence task for {peer_id_hex} failed: {e}"),
-                    Ok(Ok(())) => {}
-                }
-            }
-            if let Some(kad_id) = KadId::from_hex(&peer_id_hex) {
-                if let Some(contact) = state.routing_table.get_contact(&kad_id) {
-                    state.banned_ips.remove(&contact.ip);
-                    let (db, ip, peer_id_hex) = (db.clone(), contact.ip, peer_id_hex.clone());
-                    queue_ban_write(move || {
-                        if let Err(e) = db.unban_ip(ip) {
-                            warn!(
-                                "Failed to clear persisted IP ban for {ip} (peer {peer_id_hex}): {e}"
-                            );
-                        }
-                    });
-                }
-            }
-            match db.get_peer_addresses(&peer_id_hex) {
-                Ok(addresses) => {
-                    for addr_str in &addresses {
-                        if let Some((ip_str, _)) = addr_str.rsplit_once(':') {
-                            if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                                state.banned_ips.remove(&ip);
-                                // Also clear any persistent auto-ban for this IP.
-                                let (db, peer_id_hex) = (db.clone(), peer_id_hex.clone());
-                                queue_ban_write(move || {
-                                    if let Err(e) = db.unban_ip(ip) {
-                                        warn!(
-                                            "Failed to clear persisted IP ban for {ip} (peer {peer_id_hex}): {e}"
-                                        );
-                                    }
-                                });
-                                // Soften IP-reputation so the next scored
-                                // event cannot immediately re-arm an IP ban.
-                                let _ = state.reputation.clear_ip_ban(ip);
-                            }
+                    Ok(Ok(ips)) => {
+                        for ip in ips {
+                            state.banned_ips.remove(&ip);
                         }
                     }
-                }
-                Err(e) => {
-                    warn!("Could not read stored addresses for peer {peer_id_hex}: {e}")
                 }
             }
             if let Ok(mut shared) = shared_banned_ips.write() {
@@ -3006,20 +2942,12 @@ async fn handle_command_inner(
                 if state.reputation.clear_ban(&kad_id.0) {
                     debug!("Cleared reputation ban for {peer_id_hex}");
                 }
-                // Routing-table contact IP may not be on the peer row.
-                if let Some(contact) = state.routing_table.get_contact(&kad_id) {
-                    let _ = state.reputation.clear_ip_ban(contact.ip);
-                    state.banned_ips.remove(&contact.ip);
-                }
-                // Reputation bans mirror onto every SourceManager IP for the
-                // user hash; clear those too or the next sync_enforced_banned_ips
-                // tick would re-inject them from currently_banned_ips().
-                {
-                    let sm = source_manager.read().await;
-                    for ip in sm.find_ips_by_user_hash(&kad_id.0) {
-                        let _ = state.reputation.clear_ip_ban(ip);
-                        state.banned_ips.remove(&ip);
-                    }
+                // A reputation ban takes in the address it was earned at;
+                // clear that too or the next rebuild would bring it back from
+                // `currently_banned_ips`.
+                for ip in state.reputation.addresses_banned_with(&kad_id.0) {
+                    let _ = state.reputation.clear_ip_ban(ip);
+                    state.banned_ips.remove(&ip);
                 }
                 if let Ok(mut shared) = shared_banned_ips.write() {
                     *shared = state.banned_ips.clone();
@@ -3029,6 +2957,9 @@ async fn handle_command_inner(
                 for pfs in state.per_file_sources.values_mut() {
                     pfs.release_banned(*ip);
                 }
+                // The counts that would shut it again at once.
+                state.corruption_blackbox.forgive(*ip);
+                ed2k::upload::forgive_address(*ip).await;
             }
             info!("Unbanned peer {peer_id_hex}");
         }
@@ -4600,11 +4531,10 @@ async fn handle_command_inner(
             tx,
         } => {
             state.ip_filter.collect_shared_hits(&state.shared_ip_filter);
-            let _ = tx.send(
-                state
-                    .ip_filter
-                    .query_stats(&query, &sort, sort_asc, offset, limit),
-            );
+            let view = state.ip_filter.stats_view();
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(view.query(&query, &sort, sort_asc, offset, limit));
+            });
         }
 
         NetworkCommand::AddIpRange {
@@ -4650,6 +4580,16 @@ async fn handle_command_inner(
             } else {
                 debug!("RemoveIpRange: no matching range {start_ip} - {end_ip}, or the list is still loading");
             }
+        }
+
+        NetworkCommand::UndoIpRangeEdit { edit, rest, tx } => {
+            undo_range_edit(state, edit, &rest);
+            state
+                .ip_filter
+                .update_shared_snapshot(&state.shared_ip_filter);
+            state.routing_table.evict_filtered_contacts();
+            apply_server_ip_filter(state, shared_server_addr, app_handle, settings.filter_servers_by_ip).await;
+            let _ = tx.send(());
         }
 
         NetworkCommand::SetIpFilterEnabled { enabled } => {
@@ -7482,11 +7422,7 @@ async fn handle_command_inner(
             };
             note_ban_change();
             let write_db = db.clone();
-            let written = run_ban_write(move || {
-                write_db.unban_ip(ip)?;
-                write_db.banned_peer_has_address(ip)
-            })
-            .await;
+            let written = run_ban_write(move || write_db.lift_auto_ban(ip)).await;
             let outcome = match written {
                 Ok(Ok(held)) => {
                     state.reputation.clear_ip_ban(ip);

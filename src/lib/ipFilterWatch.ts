@@ -1,10 +1,17 @@
-import { get } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import * as m from '$lib/paraglide/messages';
-import { downloadAndLoadIpfilter, getIpFilterStats, type IpFilterApplyResult } from '$lib/api/security';
+import { goto } from '$app/navigation';
+import {
+  downloadAndLoadIpfilter,
+  getIpFilterStats,
+  getIpFilterUpdateInfo,
+  type IpFilterApplyResult,
+} from '$lib/api/security';
 import { getSettings } from '$lib/api/settings';
 import { translateError } from '$lib/i18n';
 import { appSettings, setAppSettings } from '$lib/stores/settings';
-import { addActionToast, removeToast, toast, toastError } from '$lib/stores/toast';
+import { addActionToast, removeToast, toast, toastError, toastWarning } from '$lib/stores/toast';
+import { formatNumber } from '$lib/utils';
 
 /** How often the filter is looked at, and how many looks in a row must find it
  *  on with no list before that is a failed load rather than one under way: a
@@ -15,14 +22,78 @@ const LOOKS_TO_WARN = 3;
 
 /** What loading a list did, in words. */
 export function ipFilterApplyMessage(result: IpFilterApplyResult): string {
+  const entries = formatNumber(result.entryCount);
   switch (result.outcome) {
     case 'applied':
-      return m.security_ipfilter_applied({ entries: result.entryCount });
+      return m.security_ipfilter_applied({ entries });
     case 'failed':
-      return m.security_ipfilter_live_reload_failed({ entries: result.entryCount });
+      return m.security_ipfilter_live_reload_failed({ entries });
     default:
-      return m.security_ipfilter_live_reload_deferred({ entries: result.entryCount });
+      return m.security_ipfilter_live_reload_deferred({ entries });
   }
+}
+
+export type IpFilterInstallKind = 'default' | 'file' | 'url';
+
+/** The install under way, wherever it was started. There is one list, so one
+ *  at a time. */
+export const ipFilterInstalling = writable<IpFilterInstallKind | null>(null);
+
+export type IpFilterInstallEnd = { result: IpFilterApplyResult } | { error: string };
+
+let showOnPage: ((end: IpFilterInstallEnd) => void) | null = null;
+
+/** Have the end of every install shown by the Security page while it is open,
+ *  rather than as a toast. Returns the undo. */
+export function showIpFilterInstallsWith(show: (end: IpFilterInstallEnd) => void): () => void {
+  showOnPage = show;
+  return () => {
+    if (showOnPage === show) showOnPage = null;
+  };
+}
+
+/** The user answered No to the question before the install. */
+function wasDeclined(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.includes('security_ipfilter_update_declined');
+}
+
+/** Run `install` and say how it ended, wherever the user is by then: a slow
+ *  download used to end unheard once they had left the page. `install`
+ *  resolves to null when they changed their mind. Resolves to whether a list
+ *  was installed. */
+export async function installIpFilter(
+  kind: IpFilterInstallKind,
+  install: () => Promise<IpFilterApplyResult | null>,
+): Promise<boolean> {
+  if (get(ipFilterInstalling)) return false;
+  ipFilterInstalling.set(kind);
+  let end: IpFilterInstallEnd;
+  try {
+    const result = await install();
+    if (!result) return false;
+    end = { result };
+  } catch (e) {
+    if (wasDeclined(e)) return false;
+    end = { error: translateError(e, m.error_operation_failed()) };
+  } finally {
+    ipFilterInstalling.set(null);
+  }
+  if (showOnPage) {
+    showOnPage(end);
+  } else if ('error' in end) {
+    toastError(end.error);
+  } else {
+    const say = { applied: toast, deferred: toastWarning, failed: toastError }[end.result.outcome];
+    say(ipFilterApplyMessage(end.result));
+  }
+  if ('error' in end) return false;
+  try {
+    setAppSettings(await getSettings());
+  } catch {
+    // The Settings page reads them again when it opens.
+  }
+  return true;
 }
 
 /** Download the default list and load it, then say how that went: the fix for
@@ -30,17 +101,16 @@ export function ipFilterApplyMessage(result: IpFilterApplyResult): string {
  *  it is over, failed or not. */
 export async function downloadDefaultIpFilter(): Promise<void> {
   try {
-    const result = await downloadAndLoadIpfilter();
-    (result.outcome === 'failed' ? toastError : toast)(ipFilterApplyMessage(result));
-  } catch (e) {
-    toastError(translateError(e, m.error_operation_failed()));
-    return;
-  }
-  try {
-    setAppSettings(await getSettings());
+    if (!(await getIpFilterUpdateInfo()).fromDefault) {
+      // It would take the place of a list the user chose, which the Security
+      // page asks about first.
+      await goto('/security');
+      return;
+    }
   } catch {
-    // The Settings page reads them again when it opens.
+    // Not known: the list it replaces is kept in the data folder all the same.
   }
+  await installIpFilter('default', downloadAndLoadIpfilter);
 }
 
 /** While the IP filter is on with no list in place, say so wherever the user

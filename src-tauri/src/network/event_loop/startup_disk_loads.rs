@@ -202,6 +202,11 @@ pub(in crate::network) async fn apply_deferred_disk_loads(
                             .ip_filter
                             .update_shared_snapshot(&state.shared_ip_filter);
                         state.routing_table.evict_filtered_contacts();
+                        // As `on_ip_filter_loaded` says of every later load.
+                        let _ = app_handle.emit(
+                            "ipfilter-loaded",
+                            serde_json::json!({ "ok": state.ip_filter.ranges_ready() }),
+                        );
                     }
                     known_files.absorb_missing_from(loads.known_files);
                     sync_shared_friends_only_hashes(shared_friends_only_hashes, known_files);

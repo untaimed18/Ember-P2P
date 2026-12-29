@@ -10,6 +10,8 @@
     pickAndImportIpfilterFile,
     getIpFilterUpdateInfo,
     setIpFilterAutoUpdate,
+    undoIpFilterEdit,
+    type IpFilterApplyResult,
     type IpFilterUpdateInfo,
     type IpFilterStats,
     type IpFilterEntry,
@@ -18,7 +20,7 @@
   import ToggleSwitch from '$lib/components/ToggleSwitch.svelte';
   import { passiveScroll } from '$lib/actions/passiveScroll';
   import { formatNumber, formatRelativeTime } from '$lib/utils';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { prefersReducedMotion } from 'svelte/motion';
   import { listen } from '@tauri-apps/api/event';
@@ -28,25 +30,36 @@
   import { getSettings, patchSettings } from '$lib/api/settings';
   import { appSettings, setAppSettings } from '$lib/stores/settings';
   import { get } from 'svelte/store';
-  import { networkStats } from '$lib/stores/network';
   import BannedUsersDialog from '$lib/components/BannedUsersDialog.svelte';
+  import IdentityKeyNotice from '$lib/components/IdentityKeyNotice.svelte';
+  import IpFilterChangesDialog from '$lib/components/IpFilterChangesDialog.svelte';
   import IconX from '$lib/components/IconX.svelte';
-  import { ipFilterApplyMessage } from '$lib/ipFilterWatch';
+  import { toastsFor } from '$lib/stores/toast';
+  import {
+    installIpFilter,
+    ipFilterApplyMessage,
+    ipFilterInstalling,
+    showIpFilterInstallsWith,
+    type IpFilterInstallEnd,
+  } from '$lib/ipFilterWatch';
+
+  const { addActionToast, toastError } = toastsFor('network');
 
   let stats = $state<IpFilterStats | null>(null);
   let loading = $state(true);
+  /** What an action failed with. Stays until dismissed or the next action:
+   *  scrolling, searching and sorting reload the list all the time. */
   let error: string | null = $state(null);
+  /** Why the list could not be loaded, until it is. */
+  let loadError: string | null = $state(null);
+  /** An install that did not take effect at once. Also stays. */
+  let notice: string | null = $state(null);
   let successMsg: string | null = $state(null);
 
-  let downloading = $state(false);
-  let importing = $state(false);
-  // Custom-URL ipfilter state. Separate from `downloading` so the
-  // "Download default" and "Fetch from URL" buttons can surface
-  // independent spinners, and the inline URL input stays visible
-  // while the fetch is in flight.
   let customUrl = $state('');
-  let urlFetching = $state(false);
   let showUrlForm = $state(false);
+  let showChanges = $state(false);
+  let confirmReplaceOpen = $state(false);
 
   let showBanned = $state(false);
   // Kept current by the dialog, which loads the list on mount, so the header
@@ -69,48 +82,98 @@
   // (the default nipfilter.dat is ~60k rows). The backend pages at
   // 256 rows; virtualized scrolling maps that window onto the full
   // matched height so we never serialize the whole list over IPC.
-  const IP_ROW_HEIGHT = 28;
-  const IP_OVERSCAN = 15;
+  //
+  // The height of a row as drawn, which the text size and the screen's
+  // scaling have a say in: counting on 28 where it was 28.8 made the rows
+  // jump as each window came in.
+  let rowHeight = $state(28);
+  /** Rows a window holds behind the view as it moves, the rest being ahead of
+   *  it, and how near its ends the view may get before the next is fetched. */
+  const IP_BEHIND = 60;
+  const IP_MARGIN = 45;
+  let scrollingUp = false;
   const IP_STATS_PAGE = 256;
+  let ipBodyEl: HTMLTableSectionElement | undefined = $state();
   let ipScrollContainer: HTMLDivElement | undefined = $state();
   let ipScrollTop = $state(0);
   let ipViewportHeight = $state(400);
   let listOffset = $state(0);
 
   let matchedCount = $derived(stats?.matched_count ?? 0);
+  // A browser draws nothing past some 33 million device pixels, which today's
+  // default list exceeds on a screen scaled to 150%: its end was out of reach
+  // without a word.
+  let listCap = $derived(Math.floor(30_000_000 / (rowHeight * (window.devicePixelRatio || 1))));
+  /** Rows the table can scroll to. */
+  let shownCount = $derived(Math.min(matchedCount, listCap));
 
   let virtualIps = $derived.by(() => {
-    const total = matchedCount;
+    const total = shownCount;
     if (!stats || total === 0) return { visible: [], startIdx: 0, topPad: 0, bottomPad: 0 };
     const startIdx = listOffset;
     const endIdx = startIdx + stats.entries.length;
     return {
       visible: stats.entries,
       startIdx,
-      topPad: startIdx * IP_ROW_HEIGHT,
-      bottomPad: Math.max(0, total - endIdx) * IP_ROW_HEIGHT,
+      topPad: startIdx * rowHeight,
+      bottomPad: Math.max(0, total - endIdx) * rowHeight,
     };
   });
 
+  $effect(() => {
+    void stats;
+    // Not far down, where the browser rounds what it draws.
+    if (untrack(() => listOffset) > 1000) return;
+    const row = ipBodyEl?.querySelector('tr:not(.spacer-row)');
+    const height = row?.getBoundingClientRect().height ?? 0;
+    if (height > 0 && Math.abs(height - untrack(() => rowHeight)) > 0.05) rowHeight = height;
+  });
+
   function desiredListOffset(): number {
-    const firstVisible = Math.floor(ipScrollTop / IP_ROW_HEIGHT);
-    const raw = Math.max(0, firstVisible - IP_OVERSCAN);
-    const total = stats?.matched_count ?? 0;
-    if (total <= 0) return 0;
-    return Math.min(raw, Math.max(0, total - 1));
+    const firstVisible = Math.floor(ipScrollTop / rowHeight);
+    const total = shownCount;
+    const visibleCount = Math.ceil(ipViewportHeight / rowHeight);
+    const before = scrollingUp ? Math.max(IP_BEHIND, IP_STATS_PAGE - visibleCount - IP_BEHIND) : IP_BEHIND;
+    // A full window as long as the list has one, its end included.
+    return Math.max(0, Math.min(firstVisible - before, total - IP_STATS_PAGE));
   }
 
   function windowCoversViewport(): boolean {
     if (!stats) return false;
-    const total = stats.matched_count ?? 0;
+    const total = shownCount;
     if (total === 0) return true;
     if (stats.entries.length === 0) return false;
-    const firstVisible = Math.floor(ipScrollTop / IP_ROW_HEIGHT);
-    const visibleCount = Math.max(1, Math.ceil(ipViewportHeight / IP_ROW_HEIGHT));
-    // A viewport taller than what is left of the list is covered by its end.
-    const lastVisible = Math.min(total, firstVisible + visibleCount);
+    const firstVisible = Math.floor(ipScrollTop / rowHeight);
+    const visibleCount = Math.max(1, Math.ceil(ipViewportHeight / rowHeight));
     const winEnd = listOffset + stats.entries.length;
-    return firstVisible >= listOffset && lastVisible <= winEnd;
+    return (listOffset === 0 || firstVisible - IP_MARGIN >= listOffset)
+      && (winEnd >= total || firstVisible + visibleCount + IP_MARGIN <= winEnd);
+  }
+
+  let windowFetchRunning = false;
+  /** Bring in the rows around the view, one fetch after another until they
+   *  are: waiting for the scrolling to stop left the list blank meanwhile. */
+  async function followScroll() {
+    if (windowFetchRunning) return;
+    windowFetchRunning = true;
+    try {
+      let failed = false;
+      while (!unmounted && stats && !windowCoversViewport()) {
+        const offset = desiredListOffset();
+        // Fetching the window already held would bring back the same rows.
+        if (offset === listOffset) return;
+        if (await loadStats({ quiet: true, offset })) {
+          failed = false;
+        } else if (failed) {
+          return;
+        } else {
+          failed = true;
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+    } finally {
+      windowFetchRunning = false;
+    }
   }
 
   $effect(() => {
@@ -147,14 +210,7 @@
     void ipScrollTop;
     void ipViewportHeight;
     void stats;
-    untrack(() => {
-      if (!stats) return;
-      if (windowCoversViewport()) return;
-      const offset = desiredListOffset();
-      // Fetching the window already held would bring back the same rows.
-      if (offset === listOffset) return;
-      scheduleStatsFetch({ quiet: true, offset, debounceMs: 50 });
-    });
+    untrack(() => void followScroll());
   });
 
   let unmounted = false;
@@ -170,35 +226,41 @@
   onMount(() => {
     void loadUpdateInfo();
     const clock = setInterval(() => { nowSecs = Math.floor(Date.now() / 1000); }, 60_000);
+    const stopShowing = showIpFilterInstallsWith(showInstallEnd);
+    const unlisten: (() => void)[] = [];
+    const on = <T,>(event: string, handle: (payload: T) => void) => {
+      void listen<T>(event, ({ payload }) => {
+        if (!unmounted) handle(payload);
+      }).then((stop) => {
+        if (unmounted) stop();
+        else unlisten.push(stop);
+      });
+    };
     // An automatic update that lands while the page is open: show it.
-    let unlistenAutoUpdate: (() => void) | null = null;
-    void listen<number>('ipfilter-auto-updated', (event) => {
-      if (unmounted) return;
-      flash(m.security_ipfilter_auto_updated({ entries: formatNumber(event.payload ?? 0) }));
-      void loadStats();
-      void loadUpdateInfo();
-    }).then((unlisten) => {
-      if (unmounted) unlisten();
-      else unlistenAutoUpdate = unlisten;
-    });
-    void (async () => {
-      await loadStats();
-      // Startup deferred ipfilter load may still be in flight — re-poll
-      // briefly while enabled && !ranges_ready so we don't stick on empty.
-      for (const delay of [500, 1000, 2000, 3000]) {
-        if (unmounted) return;
-        if (!stats?.enabled || stats.ranges_ready) return;
-        await new Promise((r) => setTimeout(r, delay));
-        if (unmounted) return;
-        await loadStats();
+    on<IpFilterApplyResult>('ipfilter-auto-updated', (result) => {
+      if (result?.outcome === 'applied') {
+        flash(m.security_ipfilter_auto_updated({ entries: formatNumber(result.entryCount) }));
+      } else {
+        notice = m.security_ipfilter_auto_update_not_applied();
       }
-    })();
+      void loadStats({ quiet: true });
+      void loadUpdateInfo();
+    });
+    // A list has been read, however long that took: the page may be saying
+    // that there is none, or that it is yet to be switched to.
+    on<{ ok: boolean }>('ipfilter-loaded', (load) => {
+      if (load?.ok) notice = null;
+      void loadStats({ quiet: true });
+      void loadUpdateInfo();
+    });
+    void loadStats();
     return () => {
       unmounted = true;
+      stopShowing();
       clearInterval(clock);
       clearTimeout(flashTimer);
       clearTimeout(fetchTimer);
-      unlistenAutoUpdate?.();
+      for (const stop of unlisten) stop();
     };
   });
 
@@ -225,6 +287,7 @@
 
   async function persistAutoUpdate(next: boolean) {
     autoUpdateSaving = true;
+    error = null;
     try {
       await setIpFilterAutoUpdate(next);
       await syncIpFilterSettingsCache();
@@ -248,6 +311,7 @@
 
   async function persistFilterIncoming(next: boolean) {
     filterIncomingSaving = true;
+    error = null;
     try {
       const { settings, outcome } = await patchSettings({ filter_incoming_connections: next });
       setAppSettings(settings);
@@ -285,8 +349,9 @@
    *  Whichever request supersedes a visible one inherits the obligation to
    *  clear the spinner and report a failure. */
   let visibleLoadOutstanding = false;
-  async function loadStats(opts?: { quiet?: boolean; offset?: number }) {
-    if (unmounted) return;
+  /** Resolves to whether this, or a later request, brought the list in. */
+  async function loadStats(opts?: { quiet?: boolean; offset?: number }): Promise<boolean> {
+    if (unmounted) return false;
     // Only the latest invocation commits, so overlapping refreshes (mount plus
     // the several post-action reloads) can't clobber newer stats out of order.
     const seq = ++loadStatsSeq;
@@ -298,7 +363,6 @@
     if (total > 0) offset = Math.min(offset, Math.max(0, total - 1));
     if (!quiet) {
       loading = true;
-      error = null;
       visibleLoadOutstanding = true;
     }
 
@@ -325,7 +389,7 @@
           offset,
           limit: IP_STATS_PAGE,
         });
-        if (unmounted || seq !== loadStatsSeq) return;
+        if (unmounted || seq !== loadStatsSeq) return true;
         const matched = result.matched_count ?? 0;
         if (result.entries.length === 0 && offset > 0 && matched > 0 && !askedForTail) {
           // The list shrank past the window (a smaller list replaced it): ask
@@ -340,28 +404,29 @@
         } else {
           stats = result;
         }
-        error = null;
+        loadError = null;
         loading = false;
         // Fresh data is on screen, which satisfies any Refresh this request
         // superseded as well as its own.
         visibleLoadOutstanding = false;
-        return;
+        return true;
       } catch (e: unknown) {
-        if (unmounted || seq !== loadStatsSeq) return;
+        if (unmounted || seq !== loadStatsSeq) return true;
         lastErr = e;
         if (attempt >= retryDelaysMs.length) break;
         await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
-        if (unmounted || seq !== loadStatsSeq) return;
+        if (unmounted || seq !== loadStatsSeq) return true;
       }
     }
     // Report when this request was itself user-visible, or when it took over
     // from one that was. Staying silent in the latter case is what left an
     // explicit Refresh looking like it had simply done nothing.
     if (!quiet || visibleLoadOutstanding) {
-      error = toErrorMsg(lastErr);
+      loadError = toErrorMsg(lastErr);
       visibleLoadOutstanding = false;
     }
     loading = false;
+    return false;
   }
 
   function toErrorMsg(e: unknown): string {
@@ -388,7 +453,6 @@
 
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   function flash(msg: string) {
-    error = null;
     clearTimeout(flashTimer);
     successMsg = msg;
     flashTimer = setTimeout(() => (successMsg = null), 4000);
@@ -409,25 +473,12 @@
     if (!stats) return;
     const prev = !next;
     togglesInFlight++;
+    error = null;
     try {
       await setIpFilterEnabled(next);
       await syncIpFilterSettingsCache();
-      // Enable may lazily load ipfilter.dat — refresh so range_count /
-      // ranges_ready / entries match the live filter (SEC-01).
+      // Enabling may read the list first; `ipfilter-loaded` says when it is in.
       await loadStats();
-      // While deferred/lazy load is still in flight, keep polling briefly
-      // so the empty list does not stick (SEC-02).
-      if (next) {
-        for (const delay of [400, 800, 1600]) {
-          if (unmounted) return;
-          if (stats?.ranges_ready && (stats.range_count > 0 || !stats.enabled)) break;
-          if (stats && !stats.enabled) break;
-          await new Promise((r) => setTimeout(r, delay));
-          if (unmounted) return;
-          await loadStats();
-          if (stats?.ranges_ready) break;
-        }
-      }
     } catch (e: unknown) {
       stats.enabled = prev;
       error = toErrorMsg(e);
@@ -440,6 +491,7 @@
     if (!stats) return;
     const prev = !next;
     togglesInFlight++;
+    error = null;
     try {
       await setBlockPrivateIps(next);
       await syncIpFilterSettingsCache();
@@ -451,45 +503,34 @@
     }
   }
 
-  async function handleDownload() {
-    downloading = true;
+  /** How an install ended, wherever it was started. */
+  function showInstallEnd(end: IpFilterInstallEnd) {
     error = null;
-    try {
-      const result = await downloadAndLoadIpfilter();
-      if (unmounted) return;
-      flash(ipFilterApplyMessage(result));
-      await syncIpFilterSettingsCache();
-      await loadStats();
-      void loadUpdateInfo();
-    } catch (e: unknown) {
-      if (unmounted) return;
-      error = toErrorMsg(e);
-    } finally {
-      if (!unmounted) downloading = false;
+    notice = null;
+    if ('error' in end) {
+      error = end.error;
+      return;
     }
+    const text = ipFilterApplyMessage(end.result);
+    if (end.result.outcome === 'applied') flash(text);
+    else if (end.result.outcome === 'failed') error = text;
+    else notice = text;
+    void loadStats({ quiet: true });
+    void loadUpdateInfo();
   }
 
-  async function handleImport() {
-    importing = true;
-    error = null;
-    try {
-      // The picker runs in the Rust core rather than here, so the chosen path
-      // never travels over IPC — selecting a file in the OS dialog is what
-      // authorizes the read. `null` means the user dismissed it.
-      const result = await pickAndImportIpfilterFile();
-      if (unmounted) return;
-      if (result) {
-        flash(ipFilterApplyMessage(result));
-        await syncIpFilterSettingsCache();
-        await loadStats();
-        void loadUpdateInfo();
-      }
-    } catch (e: unknown) {
-      if (unmounted) return;
-      error = toErrorMsg(e);
-    } finally {
-      if (!unmounted) importing = false;
-    }
+  /** The default list would take the place of one the user chose. */
+  function handleDownload() {
+    if ($ipFilterInstalling) return;
+    if (updateInfo && !updateInfo.fromDefault) confirmReplaceOpen = true;
+    else void installIpFilter('default', downloadAndLoadIpfilter);
+  }
+
+  function handleImport() {
+    // The picker runs in the Rust core rather than here, so the chosen path
+    // never travels over IPC — selecting a file in the OS dialog is what
+    // authorizes the read. `null` means the user dismissed it.
+    void installIpFilter('file', pickAndImportIpfilterFile);
   }
 
   /** Fetch an ipfilter from a user-supplied URL. Validation (scheme,
@@ -507,26 +548,28 @@
       error = m.security_url_must_be_https();
       return;
     }
-    urlFetching = true;
     error = null;
-    try {
-      const result = await updateIpfilterFromUrl(trimmed);
-      if (unmounted) return;
-      flash(ipFilterApplyMessage(result));
-      await syncIpFilterSettingsCache();
-      await loadStats();
-      void loadUpdateInfo();
-      // Collapse the form on success — saves a click and signals
-      // completion. The URL is preserved so users who want to refetch
-      // the same list (e.g. after an upstream update) can reopen and
-      // re-submit without retyping.
-      showUrlForm = false;
-    } catch (e: unknown) {
-      if (unmounted) return;
-      error = toErrorMsg(e);
-    } finally {
-      if (!unmounted) urlFetching = false;
-    }
+    const installed = await installIpFilter('url', () => updateIpfilterFromUrl(trimmed));
+    // Collapse the form on success — saves a click and signals
+    // completion. The URL is preserved so users who want to refetch
+    // the same list (e.g. after an upstream update) can reopen and
+    // re-submit without retyping.
+    if (installed && !unmounted && showUrlForm) closeUrlForm();
+  }
+
+  let urlFormBtn: HTMLButtonElement | undefined = $state();
+  let addRangeBtn: HTMLButtonElement | undefined = $state();
+
+  /** Close a form, handing the focus in it back to the button that opens it. */
+  function closeUrlForm() {
+    const focusWithin = document.getElementById('ipfilter-url-form')?.contains(document.activeElement);
+    showUrlForm = false;
+    if (focusWithin) urlFormBtn?.focus();
+  }
+  function closeAddForm() {
+    const focusWithin = document.getElementById('ipfilter-add-form')?.contains(document.activeElement);
+    showAddForm = false;
+    if (focusWithin) addRangeBtn?.focus();
   }
 
   function isValidIpv4(ip: string): boolean {
@@ -559,7 +602,7 @@
       newStartIp = '';
       newEndIp = '';
       newDescription = '';
-      showAddForm = false;
+      closeAddForm();
       await loadStats();
     } catch (e: unknown) {
       if (unmounted) return;
@@ -579,19 +622,45 @@
   async function confirmRemoveRange() {
     if (!pendingRemoveEntry) return;
     const entry = pendingRemoveEntry;
+    const held = stats?.entries.indexOf(entry) ?? -1;
+    const row = held < 0 ? -1 : listOffset + held;
     error = null;
-    let failure: string | null = null;
     try {
       await removeIpFilterRange(entry.start_ip, entry.end_ip);
       if (unmounted) return;
-      flash(m.security_removed_range({ start: entry.start_ip, end: entry.end_ip }));
+      addActionToast(
+        'success',
+        m.security_removed_range({ start: entry.start_ip, end: entry.end_ip }),
+        { label: m.common_undo(), undo: true, run: () => void putBack(entry) },
+        () => {},
+      );
     } catch (e: unknown) {
       if (unmounted) return;
-      failure = toErrorMsg(e);
+      error = toErrorMsg(e);
     }
     await loadStats();
-    // After the reload, which clears `error` as it starts and as it lands.
-    if (failure && !unmounted) error = failure;
+    await tick();
+    if (unmounted || !ipBodyEl) return;
+    // The button that was pressed went with its row, and the focus with it.
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const buttons = ipBodyEl.querySelectorAll<HTMLButtonElement>('.btn-remove');
+    const next = row < 0 ? undefined : buttons[Math.min(Math.max(row - listOffset, 0), buttons.length - 1)];
+    (next ?? ipScrollContainer)?.focus({ preventScroll: true });
+  }
+
+  async function putBack(entry: IpFilterEntry) {
+    error = null;
+    try {
+      await undoIpFilterEdit(entry.start_ip, entry.end_ip, true);
+      if (unmounted) return;
+      flash(m.security_range_put_back({ start: entry.start_ip, end: entry.end_ip }));
+    } catch (e: unknown) {
+      // The toast that offers it outlives the page.
+      if (unmounted) toastError(toErrorMsg(e));
+      else error = toErrorMsg(e);
+    }
+    await loadStats();
   }
 
   function toggleSort(col: 'range' | 'hits' | 'description') {
@@ -629,11 +698,12 @@
     <p class="page-subtitle">{m.security_page_subtitle()}</p>
   </div>
   <div class="header-actions">
-    <button onclick={handleDownload} disabled={downloading}>
-      {downloading ? m.security_downloading() : m.security_download_ipfilter()}
+    <!-- Not `disabled`, which would drop the focus on the button pressed. -->
+    <button onclick={handleDownload} aria-disabled={$ipFilterInstalling !== null}>
+      {$ipFilterInstalling === 'default' ? m.security_downloading() : m.security_download_ipfilter()}
     </button>
-    <button class="ghost" onclick={handleImport} disabled={importing}>
-      {importing ? m.security_importing() : m.security_import_file()}
+    <button class="ghost" onclick={handleImport} aria-disabled={$ipFilterInstalling !== null}>
+      {$ipFilterInstalling === 'file' ? m.security_importing() : m.security_import_file()}
     </button>
     <!--
       Toggle the custom-URL form. Kept as a collapsible row so the
@@ -643,11 +713,13 @@
     -->
     <button
       class="ghost"
-      onclick={() => { showUrlForm = !showUrlForm; if (!showUrlForm) error = null; }}
+      bind:this={urlFormBtn}
+      onclick={() => (showUrlForm = !showUrlForm)}
       aria-expanded={showUrlForm}
       aria-controls="ipfilter-url-form"
     >
-      {showUrlForm ? m.common_cancel() : m.security_from_url()}
+      <!-- Not Cancel: a download under way goes on. -->
+      {showUrlForm ? m.common_close() : m.security_from_url()}
     </button>
     <button class="ghost" onclick={() => (showBanned = true)} aria-haspopup="dialog">
       {m.security_banned_users()}
@@ -655,11 +727,12 @@
         <span class="count-pill">{formatNumber(bannedCount)}</span>
       {/if}
     </button>
-    <button class="ghost" onclick={() => void loadStats({ offset: listOffset })} disabled={loading}>{m.common_refresh()}</button>
+    <button class="ghost" onclick={() => { if (!loading) void loadStats({ offset: listOffset }); }} aria-disabled={loading}>{m.common_refresh()}</button>
   </div>
 </div>
 
 <BannedUsersDialog bind:open={showBanned} bind:count={bannedCount} />
+<IpFilterChangesDialog bind:open={showChanges} onchange={() => void loadStats({ quiet: true })} />
 
 {#if showUrlForm}
   <div id="ipfilter-url-form" class="ipfilter-url-form" role="group" aria-label={m.security_fetch_url_aria()}>
@@ -669,27 +742,39 @@
       type="url"
       placeholder="https://example.com/ipfilter.zip"
       bind:value={customUrl}
-      disabled={urlFetching}
-      onkeydown={(e) => { if (e.key === 'Enter' && !urlFetching) handleUrlFetch(); }}
+      readonly={$ipFilterInstalling === 'url'}
+      onkeydown={(e) => { if (e.key === 'Enter' && !$ipFilterInstalling) void handleUrlFetch(); }}
     />
-    <button onclick={handleUrlFetch} disabled={urlFetching || !customUrl.trim()}>
-      {urlFetching ? m.security_fetching() : m.security_fetch()}
+    <button
+      onclick={() => { if (!$ipFilterInstalling && customUrl.trim()) void handleUrlFetch(); }}
+      aria-disabled={$ipFilterInstalling !== null || !customUrl.trim()}
+    >
+      {$ipFilterInstalling === 'url' ? m.security_fetching() : m.security_fetch()}
     </button>
   </div>
 {/if}
 
 <div class="security-content">
-  {#if $networkStats.secident_status === 'broken'}
-    <div class="error-banner" role="alert">
-      <span>{m.secident_key_unreadable()}</span>
-    </div>
-  {/if}
+  <IdentityKeyNotice />
   {#if error}
     <div class="error-banner" role="alert">
       <span>{error}</span>
       <button class="ghost" onclick={() => (error = null)}>{m.common_dismiss()}</button>
     </div>
-  {:else if successMsg}
+  {/if}
+  {#if loadError && loadError !== error}
+    <div class="error-banner" role="alert">
+      <span>{loadError}</span>
+      <button class="ghost" onclick={() => (loadError = null)}>{m.common_dismiss()}</button>
+    </div>
+  {/if}
+  {#if notice}
+    <div class="warning-banner" role="status">
+      <span>{notice}</span>
+      <button class="ghost" onclick={() => (notice = null)}>{m.common_dismiss()}</button>
+    </div>
+  {/if}
+  {#if successMsg}
     <div class="success-banner" role="status">
       <span>{successMsg}</span>
     </div>
@@ -733,8 +818,17 @@
             onchange={(v) => { void persistAutoUpdate(v); }}
           />
         </span>
-        <button class="secondary add-range-btn" onclick={() => (showAddForm = !showAddForm)}>
+        <button
+          class="secondary add-range-btn"
+          bind:this={addRangeBtn}
+          onclick={() => (showAddForm = !showAddForm)}
+          aria-expanded={showAddForm}
+          aria-controls="ipfilter-add-form"
+        >
           {showAddForm ? m.common_cancel() : m.security_add_range()}
+        </button>
+        <button class="secondary add-range-btn" onclick={() => (showChanges = true)} aria-haspopup="dialog">
+          {m.security_changes()}
         </button>
       </div>
       <div class="controls-right">
@@ -771,14 +865,14 @@
     {#if stats.enabled && !stats.ranges_ready}
       <div class="error-banner" role="alert">
         <span>{m.security_filter_fail_closed_banner()}</span>
-        <button type="button" onclick={handleDownload} disabled={downloading}>
-          {downloading ? m.security_downloading() : m.security_download_ipfilter()}
+        <button type="button" onclick={handleDownload} aria-disabled={$ipFilterInstalling !== null}>
+          {$ipFilterInstalling === 'default' ? m.security_downloading() : m.security_download_ipfilter()}
         </button>
       </div>
     {/if}
 
     {#if showAddForm}
-      <div class="add-form" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
+      <div class="add-form" id="ipfilter-add-form" transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}>
         <form
           class="add-form-inner"
           onsubmit={(e) => { e.preventDefault(); void handleAddRange(); }}
@@ -796,7 +890,7 @@
             <span class="add-field-label">{m.security_description_optional()}</span>
             <input bind:value={newDescription} placeholder={m.security_description_placeholder()} class="desc-input" aria-label={m.security_description_optional()} />
           </label>
-          <button type="submit" class="add-form-submit" disabled={addingRange || !newStartIp.trim() || !newEndIp.trim()}>{m.common_add()}</button>
+          <button type="submit" class="add-form-submit" aria-disabled={addingRange || !newStartIp.trim() || !newEndIp.trim()}>{m.common_add()}</button>
         </form>
       </div>
     {/if}
@@ -833,6 +927,9 @@
           few: () => m.security_range_count_few({ count: formatNumber(matchedCount) }),
           other: () => m.security_range_count_other({ count: formatNumber(matchedCount) }),
         })}
+        {#if shownCount < matchedCount}
+          <br />{m.security_list_capped({ count: formatNumber(shownCount) })}
+        {/if}
       </span>
     </div>
 
@@ -841,8 +938,14 @@
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="56" height="56" aria-hidden="true">
           <path d="M12 2l7 4v6c0 4.4-3 8.5-7 10-4-1.5-7-5.6-7-10V6l7-4z"></path>
         </svg>
-        <p class="empty-title">{m.security_empty_no_ranges()}</p>
-        <p class="empty-sub">{m.security_empty_no_ranges_sub()}</p>
+        {#if !stats.enabled && (updateInfo?.updatedAt ?? 0) > 0}
+          <!-- A list is installed; it is only read once it is used. -->
+          <p class="empty-title">{m.security_empty_filter_off()}</p>
+          <p class="empty-sub">{m.security_empty_filter_off_sub()}</p>
+        {:else}
+          <p class="empty-title">{m.security_empty_no_ranges()}</p>
+          <p class="empty-sub">{m.security_empty_no_ranges_sub()}</p>
+        {/if}
       </div>
     {:else if matchedCount === 0}
       <div class="empty-state">
@@ -857,10 +960,16 @@
     {:else}
       <div
         class="table-area"
+        tabindex="-1"
         bind:this={ipScrollContainer}
-        use:passiveScroll={(e) => { ipScrollTop = (e.target as HTMLDivElement).scrollTop; }}
+        use:passiveScroll={(e) => {
+          const top = (e.target as HTMLDivElement).scrollTop;
+          scrollingUp = top < ipScrollTop;
+          ipScrollTop = top;
+        }}
       >
-        <table class="ip-table">
+        <!-- Only some rows are in the page: how many there are is said here. -->
+        <table class="ip-table" aria-rowcount={matchedCount + 1}>
           <thead>
             <tr>
               <th
@@ -896,12 +1005,12 @@
               <th class="col-actions"></th>
             </tr>
           </thead>
-          <tbody>
+          <tbody bind:this={ipBodyEl}>
             {#if virtualIps.topPad > 0}
-              <tr class="spacer-row" style="height: {virtualIps.topPad}px;"><td colspan="4"></td></tr>
+              <tr class="spacer-row" aria-hidden="true" style="height: {virtualIps.topPad}px;"><td colspan="4"></td></tr>
             {/if}
             {#each virtualIps.visible as entry, i (`${entry.start_ip}-${entry.end_ip}`)}
-              <tr class:row-alt={((virtualIps.startIdx + i) & 1) === 1}>
+              <tr aria-rowindex={virtualIps.startIdx + i + 2} class:row-alt={((virtualIps.startIdx + i) & 1) === 1}>
                 <td class="ip-cell">
                   <span class="ip-range">{entry.start_ip}</span>
                   <span class="range-arrow">&rarr;</span>
@@ -934,7 +1043,7 @@
               </tr>
             {/each}
             {#if virtualIps.bottomPad > 0}
-              <tr class="spacer-row" style="height: {virtualIps.bottomPad}px;"><td colspan="4"></td></tr>
+              <tr class="spacer-row" aria-hidden="true" style="height: {virtualIps.bottomPad}px;"><td colspan="4"></td></tr>
             {/if}
           </tbody>
         </table>
@@ -961,14 +1070,37 @@
     : m.security_confirm_remove_message_generic()}
   confirmLabel={m.common_remove()}
   danger={true}
-  onconfirm={confirmRemoveRange}
+  onconfirm={() => void confirmRemoveRange()}
+/>
+
+<ConfirmDialog
+  bind:open={confirmReplaceOpen}
+  title={m.security_replace_own_title()}
+  message={m.security_replace_own_message()}
+  confirmLabel={m.security_download_ipfilter()}
+  focusCancel={true}
+  onconfirm={() => void installIpFilter('default', downloadAndLoadIpfilter)}
 />
 
 <style>
+  /* Wraps rather than running off the page: five buttons, and longer ones in
+     most languages. */
+  .page-header {
+    flex-wrap: wrap;
+    gap: 12px 16px;
+  }
   .header-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
+  }
+  .table-area:focus-visible {
+    outline: none;
+  }
+  button[aria-disabled='true'] {
+    opacity: 0.6;
+    cursor: default;
   }
 
   /* Collapsible "Fetch from URL" row. Sits directly under the

@@ -8,17 +8,17 @@ use zip::ZipArchive;
 
 use crate::app_state::AppState;
 use crate::commands::errors::{await_reply, bounded_send, coded, coded_ctx, CMD_REPLY_TIMEOUT};
+use crate::commands::ip_filter_list;
 use crate::network::kad::ip_filter::{
-    canonicalize_p2b_to_dat, count_valid_entries, implausible_list, list_shape, sniff_ipfilter_ext, IpFilter,
-    IpFilterStats, MAX_IPFILTER_FILE_BYTES, MAX_STATS_PAGE,
+    count_valid_entries, implausible_list, list_shape, IpFilterStats, MAX_IPFILTER_FILE_BYTES, MAX_STATS_PAGE,
 };
 use crate::network::NetworkCommand;
 #[cfg(feature = "desktop")]
 use tauri_plugin_dialog::DialogExt;
 
 const CMD_TIMEOUT: std::time::Duration = CMD_REPLY_TIMEOUT;
-const DEFAULT_IPFILTER_ARCHIVE_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
-const MAX_RESPONSE_BYTES: usize = MAX_IPFILTER_FILE_BYTES;
+pub(super) const DEFAULT_IPFILTER_ARCHIVE_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
+pub(super) const MAX_RESPONSE_BYTES: usize = MAX_IPFILTER_FILE_BYTES;
 
 #[ember_macros::command]
 pub fn get_security_policy_state(
@@ -57,7 +57,50 @@ pub async fn acknowledge_security_policy_reset(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+/// Make a new Secure Identification key, for one that cannot be read and has no
+/// backup to come back from. The old file is kept. Used from the next start.
+#[ember_macros::command]
+pub async fn replace_unreadable_identity_key(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
+    bounded_send(&state.network_tx, NetworkCommand::GetNetworkStatsSnapshot { tx }).await?;
+    let stats = await_reply(rx, "peers_failed_get_network_stats", "Failed to get network stats").await?;
+    if stats.secident_status != "broken" {
+        return Err(coded("security_key_not_broken", "The identification key is in use"));
+    }
+    let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
+    tokio::task::spawn_blocking(move || {
+        use crate::network::ed2k::credits::CreditManager;
+        let status_of_key = || {
+            let mut keys = CreditManager::new();
+            keys.load_or_create_keypair(&data_dir);
+            keys.secident_status()
+        };
+        // It may only have been busy when Ember started.
+        if status_of_key() == "available" {
+            return Err(coded(
+                "security_key_readable_again",
+                "The key can be read again; restart Ember to use it",
+            ));
+        }
+        let failed = |e: std::io::Error| coded_ctx("security_key_replace_failed", "Could not create a new key", e);
+        let kept = CreditManager::set_key_aside(&data_dir).map_err(failed)?;
+        if status_of_key() != "available" {
+            for (from, to) in &kept {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(failed(std::io::Error::other("the new key could not be saved")));
+        }
+        warn!("Made a new Secure Identification key; the unreadable one is kept beside it");
+        Ok(())
+    })
+    .await
+    .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))?
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IpFilterApplyOutcome {
     Applied,
@@ -65,7 +108,7 @@ pub enum IpFilterApplyOutcome {
     Failed,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpFilterApplyResult {
     pub outcome: IpFilterApplyOutcome,
@@ -128,50 +171,38 @@ async fn restore_settings_after_send_failure(
 /// Reload the installed list into the running filter. `enable` also switches
 /// the filter on, as an install the user asked for does; an automatic update
 /// leaves the switch as the user set it.
-async fn apply_ipfilter_reload(
+pub(super) async fn apply_ipfilter_reload(
     state: &crate::host::State<'_, AppState>,
     path: PathBuf,
     enable: bool,
 ) -> IpFilterApplyOutcome {
     let (tx, rx) = oneshot::channel();
-    if let Err(error) = state
-        .network_tx
-        .try_send(NetworkCommand::ReloadIpFilter { path, tx: Some(tx) })
-    {
-        warn!("IP filter reload was not queued: {error}");
-        return IpFilterApplyOutcome::Deferred;
-    }
-
-    let ack = match tokio::time::timeout(CMD_TIMEOUT, rx).await {
-        Ok(Ok(ack)) => ack,
-        Ok(Err(_)) | Err(_) => {
-            warn!("IP filter reload outcome was not confirmed before timeout");
-            return ipfilter_outcome_from_ack(None);
-        }
+    let ack = match bounded_send(&state.network_tx, NetworkCommand::ReloadIpFilter { path, tx: Some(tx) }).await {
+        Ok(()) => tokio::time::timeout(CMD_TIMEOUT, rx).await.ok().and_then(Result::ok),
+        Err(_) => None,
     };
-    match ipfilter_outcome_from_ack(Some(ack)) {
-        IpFilterApplyOutcome::Applied if !enable => IpFilterApplyOutcome::Applied,
-        IpFilterApplyOutcome::Applied => {
-            // The settings write above made this sticky; this queue send is
-            // intentionally best-effort because a saturated network task can
-            // still apply the enabled flag on restart.
-            if let Err(error) = bounded_send(
-                &state.network_tx,
-                NetworkCommand::SetIpFilterEnabled { enabled: true },
-            )
-            .await
-            {
-                warn!("IP filter reloaded, but enabling it live was deferred: {error}");
-                IpFilterApplyOutcome::Deferred
-            } else {
-                IpFilterApplyOutcome::Applied
-            }
+    match &ack {
+        Some(Ok(())) => {}
+        Some(Err(error)) => warn!("IP filter reload failed: {error}"),
+        None => warn!("IP filter reload not confirmed in time"),
+    }
+    let outcome = ipfilter_outcome_from_ack(ack);
+    if !enable {
+        return outcome;
+    }
+    // However the reload went: the switch is saved as on, and a filter that
+    // was off would otherwise stay off until the next start. Unless the user
+    // has switched it off since.
+    let _settings_save_guard = state.settings_save_lock.lock().await;
+    if !state.config.read().await.settings.ip_filter_enabled {
+        return outcome;
+    }
+    match bounded_send(&state.network_tx, NetworkCommand::SetIpFilterEnabled { enabled: true }).await {
+        Err(error) if outcome == IpFilterApplyOutcome::Applied => {
+            warn!("IP filter reloaded, but enabling it live was deferred: {error}");
+            IpFilterApplyOutcome::Deferred
         }
-        IpFilterApplyOutcome::Failed => {
-            warn!("IP filter reload failed");
-            IpFilterApplyOutcome::Failed
-        }
-        IpFilterApplyOutcome::Deferred => unreachable!("ack is always present"),
+        _ => outcome,
     }
 }
 
@@ -300,6 +331,16 @@ fn extract_ipfilter_from_zip_with_limit(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_question_before_a_list_is_whole_in_every_language() {
+        for question in &LIST_QUESTIONS {
+            assert!(question.replaces.contains("{count}"), "{}", question.locale);
+            assert!(std::ptr::eq(list_question(question.locale), question));
+        }
+        assert_eq!(list_question("xx").locale, "en");
+        assert_eq!([7, 1_000, 789_229].map(|n| grouped(n, ",")), ["7", "1,000", "789,229"]);
+    }
 
     #[test]
     fn structured_ipfilter_outcome_requires_confirmed_reload() {
@@ -520,6 +561,81 @@ pub async fn remove_ip_filter_range(
     Ok(())
 }
 
+/// One of the user's own changes to the list.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpFilterEdit {
+    pub start_ip: String,
+    pub end_ip: String,
+    pub description: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct IpFilterEditList {
+    pub added: Vec<IpFilterEdit>,
+    pub removed: Vec<IpFilterEdit>,
+}
+
+/// The ranges the user added and removed by hand, which every new list gets.
+#[ember_macros::command]
+pub async fn get_ip_filter_edits(app: crate::host::AppHandle) -> Result<IpFilterEditList, String> {
+    let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
+    let edits = tokio::task::spawn_blocking(move || crate::network::range_edits_now(&data_dir))
+        .await
+        .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))?;
+    let listed = |ranges: Vec<crate::storage::ipfilter_edits::EditedRange>| {
+        ranges
+            .into_iter()
+            .map(|range| IpFilterEdit {
+                start_ip: Ipv4Addr::from(range.start).to_string(),
+                end_ip: Ipv4Addr::from(range.end).to_string(),
+                description: range.description,
+            })
+            .collect()
+    };
+    Ok(IpFilterEditList { added: listed(edits.added), removed: listed(edits.removed) })
+}
+
+/// Undo one of the changes [`get_ip_filter_edits`] lists: put back a range the
+/// user removed, or take back one they added.
+#[ember_macros::command]
+pub async fn undo_ip_filter_edit(
+    app: crate::host::AppHandle,
+    state: crate::host::State<'_, AppState>,
+    start_ip: String,
+    end_ip: String,
+    removed: bool,
+) -> Result<(), String> {
+    let start: Ipv4Addr = start_ip
+        .parse()
+        .map_err(|_| coded("security_invalid_start_ip", "Invalid start IP address"))?;
+    let end: Ipv4Addr = end_ip
+        .parse()
+        .map_err(|_| coded("security_invalid_end_ip", "Invalid end IP address"))?;
+    let (start, end) = (u32::from(start), u32::from(end));
+    let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
+    let mut rest = tokio::task::spawn_blocking(move || crate::network::range_edits_now(&data_dir))
+        .await
+        .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))?;
+    // Only a change that is on record, so this cannot be used to add or remove
+    // any range at all.
+    let known = if removed { &rest.removed } else { &rest.added };
+    let Some(edit) = known.iter().find(|range| range.start == start && range.end == end).cloned() else {
+        return Err(coded("security_range_not_found", "No matching IP filter range found to remove"));
+    };
+    let edit = if removed {
+        rest.record_restore(start, end);
+        crate::network::RangeEdit::Restore { start, end, description: edit.description }
+    } else {
+        rest.record_take_back(start, end);
+        let under = edit.took.into_iter().map(|range| (range.start, range.end, range.description)).collect();
+        crate::network::RangeEdit::TakeBack { start, end, under }
+    };
+    let (tx, rx) = oneshot::channel();
+    bounded_send(&state.network_tx, NetworkCommand::UndoIpRangeEdit { edit, rest, tx }).await?;
+    await_reply(rx, "security_failed_to_remove_range", "Failed to change the range").await
+}
+
 #[ember_macros::command]
 pub async fn set_ip_filter_enabled(
     state: crate::host::State<'_, AppState>,
@@ -687,134 +803,8 @@ pub async fn download_and_load_ipfilter(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
 ) -> Result<IpFilterApplyResult, String> {
-    install_default_ipfilter(&app, &state, true).await
-}
-
-/// Download the bundled default list and install it. `enable` switches the
-/// filter on as well, which an install the user asked for does and an
-/// automatic update (`ipfilter_update`) does not.
-pub(crate) async fn install_default_ipfilter(
-    app: &crate::host::AppHandle,
-    state: &crate::host::State<'_, AppState>,
-    enable: bool,
-) -> Result<IpFilterApplyResult, String> {
-    info!("Downloading ipfilter.zip from {DEFAULT_IPFILTER_ARCHIVE_URL}");
-
-    let response = crate::security::fetch_pinned_get(DEFAULT_IPFILTER_ARCHIVE_URL)
-        .await
-        .map_err(|e| coded_ctx("security_http_request_failed", "HTTP request failed", e))?
-        .error_for_status()
-        .map_err(|e| coded_ctx("security_http_error", "HTTP error", e))?;
-    if let Some(cl) = response.content_length() {
-        if cl > MAX_RESPONSE_BYTES as u64 {
-            return Err(coded(
-                "security_response_too_large_content_length",
-                "Response too large (Content-Length exceeds limit)",
-            ));
-        }
-    }
-    let bytes = {
-        use futures::StreamExt;
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                coded_ctx(
-                    "security_failed_to_read_response",
-                    "Failed to read response",
-                    e,
-                )
-            })?;
-            body.extend_from_slice(&chunk);
-            if body.len() > MAX_RESPONSE_BYTES {
-                return Err(coded("security_response_too_large", "Response too large"));
-            }
-        }
-        body
-    };
-
-    let extracted = tokio::task::spawn_blocking(move || extract_ipfilter_from_zip(&bytes))
-        .await
-        .map_err(|e| {
-            coded_ctx(
-                "security_extraction_task_failed",
-                "Extraction task failed",
-                e,
-            )
-        })??;
-
-    // Validate *before* anything on disk or in memory is touched. Without
-    // this, a dead mirror serving an HTML error page (still a 200, so
-    // `error_for_status` doesn't catch it) or a truncated/corrupted archive
-    // would sail through straight to `atomic_write` + `ReloadIpFilter`,
-    // which faithfully replaces the working filter with an empty one —
-    // silently wiping out the user's protection while this command still
-    // reports success. Counting real entries first means a bad response
-    // can never overwrite a working ipfilter.dat.
-    let (extracted, entry_count) = tokio::task::spawn_blocking(move || {
-        let entry_count = count_valid_entries(&extracted, "dat");
-        (extracted, entry_count)
-    })
-    .await
-    .map_err(|e| {
-        coded_ctx(
-            "security_validation_task_failed",
-            "Validation task failed",
-            e,
-        )
-    })?;
-    if entry_count == 0 {
-        return Err(coded(
-            "security_ipfilter_no_valid_entries",
-            "Downloaded file does not contain any valid IP filter entries — keeping the existing filter",
-        ));
-    }
-
-    let data_dir = crate::storage::paths::resolve_data_dir_with_app(app);
-    tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
-        coded_ctx(
-            "security_failed_to_create_data_dir",
-            "Failed to create data dir",
-            e,
-        )
-    })?;
-    let extracted = check_default_list(extracted, data_dir.clone(), !enable).await?;
-
-    let filter_path = data_dir.join("ipfilter.dat");
-    // Atomic, so a crash mid-save can't leave a partial ipfilter.dat that
-    // would silently disable filtering on next start, and gated, so a manual
-    // range edit still queued on the network task can't land the old list
-    // over this one. Mirrors `commands/settings.rs::download_ipfilter`.
-    {
-        let path = filter_path.clone();
-        tokio::task::spawn_blocking(move || {
-            if enable {
-                crate::network::write_ipfilter_dat_superseding(&path, &extracted)
-            } else {
-                crate::network::write_ipfilter_dat_updating(&path, &extracted)
-            }
-        })
-            .await
-            .map_err(|e| coded_ctx("security_save_task_failed", "Save task failed", e))?
-            .map_err(|e| {
-                coded_ctx(
-                    "security_failed_to_write_ipfilter",
-                    "Failed to write ipfilter.dat",
-                    e,
-                )
-            })?;
-    }
-    note_ipfilter_installed(&data_dir, true).await;
-
-    if enable {
-        persist_ip_filter_enabled(state).await?;
-    }
-    let outcome = apply_ipfilter_reload(state, filter_path, enable).await;
-    info!("Downloaded ipfilter.dat with {entry_count} entries ({outcome:?})");
-    Ok(IpFilterApplyResult {
-        outcome,
-        entry_count,
-    })
+    let (text, entry_count) = ip_filter_list::fetch_default_list(ip_filter_list::DOWNLOAD_LIMIT).await?;
+    ip_filter_list::install(&app, &state, text, entry_count, true).await
 }
 
 /// Refuse a default list that cannot be right, `data` as downloaded, keeping
@@ -860,7 +850,7 @@ pub(crate) async fn check_default_list(
 /// so (`write_ipfilter_dat_superseding` refuses it either way). A record is 8
 /// bytes plus a NUL-terminated name, but each range expands to a ~50-byte text
 /// line, so an input within the limit can convert to several times over it.
-fn check_converted_ipfilter_size(canonical: &[u8]) -> Result<(), String> {
+pub(super) fn check_converted_ipfilter_size(canonical: &[u8]) -> Result<(), String> {
     if canonical.len() > MAX_IPFILTER_FILE_BYTES {
         return Err(coded_ctx(
             "security_ipfilter_too_large",
@@ -869,16 +859,6 @@ fn check_converted_ipfilter_size(canonical: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Record where the list just installed came from, for the automatic updates:
-/// they only ever replace a list that came from the default URL.
-pub(crate) async fn note_ipfilter_installed(data_dir: &std::path::Path, from_default: bool) {
-    let dir = data_dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::ipfilter_update::note_installed(&dir, from_default)
-    })
-    .await;
 }
 
 /// Ask the user, natively, before a list from a renderer-supplied URL
@@ -899,7 +879,7 @@ pub(crate) async fn note_ipfilter_installed(data_dir: &std::path::Path, from_def
 ///
 /// Returns false for a dismissed or closed dialog, so the working filter
 /// survives anything short of an explicit yes.
-async fn confirm_ipfilter_override(app: &crate::host::AppHandle, url: &str) -> bool {
+async fn confirm_ipfilter_override(app: &crate::host::AppHandle, url: &str, locale: &str) -> bool {
     let filter_path = crate::storage::paths::resolve_data_dir_with_app(app).join("ipfilter.dat");
     let shown_url = crate::commands::settings::elide_for_dialog(url);
     // Best effort. An unreadable or absent ipfilter.dat means there is no
@@ -914,23 +894,168 @@ async fn confirm_ipfilter_override(app: &crate::host::AppHandle, url: &str) -> b
     .await
     .ok()
     .flatten();
+    let question = list_question(locale);
     let standing = match installed {
-        Some(count) => format!("This replaces the {count} blocked ranges you have now."),
-        None => "You have no working IP filter installed at the moment.".to_string(),
+        Some(count) => question.replaces.replace("{count}", &grouped(count, question.separator)),
+        None => question.none_installed.to_string(),
     };
+    let prompt = format!("{}\n\n{shown_url}\n\n{standing}\n\n{}", question.from, question.after);
     crate::host::confirm(
         app,
-        crate::host::Confirm::new(
-            "Replace your IP filter?",
-            format!(
-                "Ember will download an IP filter from:\n\n{shown_url}\n\n{standing}\n\nContinue only if you asked for this update. A list that is empty, or that quietly omits the ranges you rely on, removes the protection you have."
-            ),
-            "Download and replace",
-            "Cancel",
-        ),
+        crate::host::Confirm::new(question.title, prompt, question.download, question.cancel),
     )
     .await
 }
+
+/// `count` in groups of three digits.
+fn grouped(count: usize, separator: &str) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push_str(separator);
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The question [`confirm_ipfilter_override`] asks, in one language.
+struct ListQuestion {
+    locale: &'static str,
+    title: &'static str,
+    from: &'static str,
+    /// With `{count}`.
+    replaces: &'static str,
+    none_installed: &'static str,
+    after: &'static str,
+    download: &'static str,
+    cancel: &'static str,
+    separator: &'static str,
+}
+
+/// In `locale`, or in English for one not listed. Kept here: a page that could
+/// word the question could word it as anything.
+fn list_question(locale: &str) -> &'static ListQuestion {
+    LIST_QUESTIONS
+        .iter()
+        .find(|question| question.locale.eq_ignore_ascii_case(locale))
+        .unwrap_or(&LIST_QUESTIONS[0])
+}
+
+/// English first.
+static LIST_QUESTIONS: [ListQuestion; 10] = [
+    ListQuestion {
+        locale: "en",
+        title: "Replace your IP filter?",
+        from: "Ember will download an IP filter from:",
+        replaces: "It replaces the list you have now, which has {count} blocked ranges.",
+        none_installed: "No list is installed at the moment.",
+        after: "The filter is then switched on. Automatic updates pause, because they only replace the default list.\n\nContinue only if you asked for this and trust the address: the list decides whom Ember connects to.",
+        download: "Download",
+        cancel: "Cancel",
+        separator: ",",
+    },
+    ListQuestion {
+        locale: "de",
+        title: "Ihren IP-Filter ersetzen?",
+        from: "Ember lädt einen IP-Filter herunter von:",
+        replaces: "Er ersetzt Ihre jetzige Liste, die {count} blockierte Bereiche enthält.",
+        none_installed: "Derzeit ist keine Liste installiert.",
+        after: "Der Filter wird danach eingeschaltet. Automatische Aktualisierungen pausieren, weil sie nur die Standardliste ersetzen.\n\nFahren Sie nur fort, wenn Sie das veranlasst haben und der Adresse vertrauen: Die Liste bestimmt, mit wem Ember sich verbindet.",
+        download: "Herunterladen",
+        cancel: "Abbrechen",
+        separator: ".",
+    },
+    ListQuestion {
+        locale: "es",
+        title: "¿Reemplazar tu filtro IP?",
+        from: "Ember descargará un filtro IP de:",
+        replaces: "Reemplaza la lista que tienes ahora, que contiene {count} rangos bloqueados.",
+        none_installed: "Ahora mismo no hay ninguna lista instalada.",
+        after: "Después se activa el filtro. Las actualizaciones automáticas se pausan, porque solo reemplazan la lista predeterminada.\n\nContinúa solo si lo has pedido tú y confías en la dirección: la lista decide con quién se conecta Ember.",
+        download: "Descargar",
+        cancel: "Cancelar",
+        separator: ".",
+    },
+    ListQuestion {
+        locale: "fr",
+        title: "Remplacer votre filtre IP ?",
+        from: "Ember va télécharger un filtre IP depuis :",
+        replaces: "Il remplace votre liste actuelle, qui compte {count} plages bloquées.",
+        none_installed: "Aucune liste n'est installée pour le moment.",
+        after: "Le filtre est ensuite activé. Les mises à jour automatiques sont suspendues, car elles ne remplacent que la liste par défaut.\n\nNe continuez que si vous l'avez demandé et faites confiance à l'adresse : la liste décide à qui Ember se connecte.",
+        download: "Télécharger",
+        cancel: "Annuler",
+        separator: "\u{202f}",
+    },
+    ListQuestion {
+        locale: "it",
+        title: "Sostituire il tuo filtro IP?",
+        from: "Ember scaricherà un filtro IP da:",
+        replaces: "Sostituisce l'elenco che hai ora, che contiene {count} intervalli bloccati.",
+        none_installed: "Al momento non è installato alcun elenco.",
+        after: "Il filtro viene poi attivato. Gli aggiornamenti automatici vengono sospesi, perché sostituiscono solo l'elenco predefinito.\n\nContinua solo se l'hai chiesto tu e ti fidi dell'indirizzo: l'elenco decide a chi si connette Ember.",
+        download: "Scarica",
+        cancel: "Annulla",
+        separator: ".",
+    },
+    ListQuestion {
+        locale: "pl",
+        title: "Zastąpić twój filtr IP?",
+        from: "Ember pobierze filtr IP z adresu:",
+        replaces: "Zastąpi on obecną listę (zablokowane zakresy: {count}).",
+        none_installed: "Obecnie nie ma zainstalowanej listy.",
+        after: "Filtr zostanie potem włączony. Automatyczne aktualizacje zostaną wstrzymane, bo zastępują tylko listę domyślną.\n\nKontynuuj tylko, jeśli to twoja decyzja i ufasz temu adresowi: lista decyduje, z kim Ember się łączy.",
+        download: "Pobierz",
+        cancel: "Anuluj",
+        separator: "\u{a0}",
+    },
+    ListQuestion {
+        locale: "pt-BR",
+        title: "Substituir seu filtro de IP?",
+        from: "O Ember vai baixar um filtro de IP de:",
+        replaces: "Ele substitui a lista que você tem agora, que contém {count} faixas bloqueadas.",
+        none_installed: "Nenhuma lista está instalada no momento.",
+        after: "Depois disso, o filtro é ativado. As atualizações automáticas ficam pausadas, porque só substituem a lista padrão.\n\nContinue apenas se você pediu isso e confia no endereço: a lista decide com quem o Ember se conecta.",
+        download: "Baixar",
+        cancel: "Cancelar",
+        separator: ".",
+    },
+    ListQuestion {
+        locale: "ru",
+        title: "Заменить ваш IP-фильтр?",
+        from: "Ember скачает IP-фильтр с адреса:",
+        replaces: "Он заменит нынешний список (заблокированных диапазонов: {count}).",
+        none_installed: "Сейчас список не установлен.",
+        after: "После этого фильтр будет включён. Автоматические обновления приостановятся, так как заменяют только список по умолчанию.\n\nПродолжайте, только если вы сами это запросили и доверяете адресу: список определяет, к кому подключается Ember.",
+        download: "Скачать",
+        cancel: "Отмена",
+        separator: "\u{a0}",
+    },
+    ListQuestion {
+        locale: "zh-CN",
+        title: "替换你的 IP 过滤器？",
+        from: "Ember 将从以下地址下载 IP 过滤器：",
+        replaces: "它会替换你现有的列表（{count} 个已屏蔽范围）。",
+        none_installed: "目前没有安装列表。",
+        after: "随后会启用过滤器。自动更新会暂停，因为它只替换默认列表。\n\n仅当这是你自己的操作且信任该地址时才继续：列表决定 Ember 会连接谁。",
+        download: "下载",
+        cancel: "取消",
+        separator: ",",
+    },
+    ListQuestion {
+        locale: "zh-TW",
+        title: "取代你的 IP 過濾器？",
+        from: "Ember 將從以下位址下載 IP 過濾器：",
+        replaces: "它會取代你現有的清單（{count} 個已封鎖範圍）。",
+        none_installed: "目前沒有安裝清單。",
+        after: "隨後會啟用過濾器。自動更新會暫停，因為它只取代預設清單。\n\n僅當這是你自己的操作且信任該位址時才繼續：清單決定 Ember 會連線到誰。",
+        download: "下載",
+        cancel: "取消",
+        separator: ",",
+    },
+];
 
 /// Download and load an ipfilter from a user-supplied URL.
 ///
@@ -950,6 +1075,8 @@ pub async fn update_ipfilter_from_url(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     url: String,
+    // Of the question asked below, whose words are ours.
+    locale: Option<String>,
 ) -> Result<IpFilterApplyResult, String> {
     info!("Updating IP filter from a user-supplied URL");
 
@@ -960,7 +1087,8 @@ pub async fn update_ipfilter_from_url(
     // any HTTPS URL it likes. The comparison is byte-exact on purpose — a
     // percent-escaped, case-shifted or trailing-slash spelling of the default
     // prompts rather than being waved through as "close enough".
-    if url != DEFAULT_IPFILTER_ARCHIVE_URL && !confirm_ipfilter_override(&app, &url).await {
+    let locale = locale.unwrap_or_default();
+    if url != DEFAULT_IPFILTER_ARCHIVE_URL && !confirm_ipfilter_override(&app, &url, &locale).await {
         warn!("Declining IP filter update: the native confirmation was not accepted");
         return Err(coded(
             "security_ipfilter_update_declined",
@@ -968,151 +1096,11 @@ pub async fn update_ipfilter_from_url(
         ));
     }
 
-    let response = crate::security::fetch_pinned_get(&url)
-        .await
-        .map_err(|e| coded_ctx("security_http_request_failed", "HTTP request failed", e))?
-        .error_for_status()
-        .map_err(|e| coded_ctx("security_http_error", "HTTP error", e))?;
-    if let Some(cl) = response.content_length() {
-        if cl > MAX_RESPONSE_BYTES as u64 {
-            return Err(coded(
-                "security_response_too_large_content_length",
-                "Response too large (Content-Length exceeds limit)",
-            ));
-        }
-    }
-    let bytes = {
-        use futures::StreamExt;
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                coded_ctx(
-                    "security_failed_to_read_response",
-                    "Failed to read response",
-                    e,
-                )
-            })?;
-            body.extend_from_slice(&chunk);
-            if body.len() > MAX_RESPONSE_BYTES {
-                return Err(coded("security_response_too_large", "Response too large"));
-            }
-        }
-        body
-    };
-
-    let is_zip = bytes.len() >= 4
-        && bytes[0] == 0x50
-        && bytes[1] == 0x4B
-        && bytes[2] == 0x03
-        && bytes[3] == 0x04;
-    let filter_bytes = if is_zip {
-        info!("Detected zip archive, extracting ipfilter…");
-        let zb = bytes;
-        tokio::task::spawn_blocking(move || extract_ipfilter_from_zip(&zb))
-            .await
-            .map_err(|e| {
-                coded_ctx(
-                    "security_extraction_task_failed",
-                    "Extraction task failed",
-                    e,
-                )
-            })??
-    } else {
-        bytes
-    };
-
-    // Sniff P2B magic / URL suffix. Always counting as "dat" dropped
-    // PeerGuardian binary downloads (zero text entries) and writing a
-    // raw `.p2b` over `ipfilter.dat` would be lost on the next launch.
-    let source = url.clone();
-    let (filter_bytes, entry_count) = tokio::task::spawn_blocking(move || {
-        let ext = sniff_ipfilter_ext(&filter_bytes, &source);
-        let entry_count = count_valid_entries(&filter_bytes, ext);
-        if entry_count == 0 {
-            return Ok((filter_bytes, 0usize));
-        }
-        let filter_bytes = if ext == "p2b" {
-            let canonical = canonicalize_p2b_to_dat(&filter_bytes).ok_or_else(|| {
-                coded(
-                    "security_ipfilter_no_valid_entries",
-                    "Downloaded file does not contain any valid IP filter entries — keeping the existing filter",
-                )
-            })?;
-            check_converted_ipfilter_size(&canonical)?;
-            canonical
-        } else {
-            filter_bytes
-        };
-        Ok::<_, String>((filter_bytes, entry_count))
-    })
-    .await
-    .map_err(|e| {
-        coded_ctx(
-            "security_validation_task_failed",
-            "Validation task failed",
-            e,
-        )
-    })??;
-    // Counted before anything on disk or in memory is touched, so a response
-    // that is not an IP filter can never be what replaces one. A dead mirror
-    // serving an HTML error page still answers 200, and a truncated transfer
-    // still writes cleanly — `atomic_write` plus `ReloadIpFilter` would
-    // faithfully install either as an empty filter and report success, which
-    // is indistinguishable from an attacker asking for the filter to be
-    // switched off. Refusing here means the worst a bad payload achieves is
-    // an error message over an untouched filter.
-    if entry_count == 0 {
-        return Err(coded(
-            "security_ipfilter_no_valid_entries",
-            "Downloaded file does not contain any valid IP filter entries — keeping the existing filter",
-        ));
-    }
-
-    let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
-    tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
-        coded_ctx(
-            "security_failed_to_create_data_dir",
-            "Failed to create data dir",
-            e,
-        )
-    })?;
-    // The default list is held to the same whichever way it is asked for.
-    let filter_bytes = if url == DEFAULT_IPFILTER_ARCHIVE_URL {
-        check_default_list(filter_bytes, data_dir.clone(), false).await?
-    } else {
-        filter_bytes
-    };
-
-    let filter_path = data_dir.join("ipfilter.dat");
-    // Atomic and gated, as in `download_and_load_ipfilter`.
-    {
-        let path = filter_path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::network::write_ipfilter_dat_superseding(&path, &filter_bytes)
-        })
-            .await
-            .map_err(|e| coded_ctx("security_save_task_failed", "Save task failed", e))?
-            .map_err(|e| {
-                coded_ctx(
-                    "security_failed_to_write_ipfilter",
-                    "Failed to write ipfilter.dat",
-                    e,
-                )
-            })?;
-    }
     // The default URL typed in counts as the default list.
-    note_ipfilter_installed(&data_dir, url == DEFAULT_IPFILTER_ARCHIVE_URL).await;
-
-    persist_ip_filter_enabled(&state).await?;
-    let outcome = apply_ipfilter_reload(&state, filter_path, true).await;
-    info!(
-        "Downloaded IP filter from custom URL (zip={is_zip}, entries={entry_count}, outcome={outcome:?})"
-    );
-    Ok(IpFilterApplyResult {
-        outcome,
-        entry_count,
-    })
+    let from_default = url == DEFAULT_IPFILTER_ARCHIVE_URL;
+    let raw = ip_filter_list::fetch(&url, ip_filter_list::DOWNLOAD_LIMIT).await?;
+    let (text, entry_count) = ip_filter_list::decode(raw, url).await?;
+    ip_filter_list::install(&app, &state, text, entry_count, from_default).await
 }
 
 /// Native picker path for the IP filter, mirroring `pick_and_load_collection`.
@@ -1152,75 +1140,10 @@ pub async fn pick_and_import_ipfilter_file(
     let Some(path) = selected.transpose()? else {
         return Ok(None);
     };
-    import_ipfilter_at_path(app, state, path).await.map(Some)
+    import_ipfilter_from(app, state, path).await.map(Some)
 }
 
-/// The shared import body. Deliberately not a `#[tauri::command]`: the picker
-/// above owns authorization, and the extension/system-directory checks below
-/// are a sanity pass on what the dialog returned, not a substitute for it.
-#[cfg(feature = "desktop")]
-async fn import_ipfilter_at_path(
-    app: crate::host::AppHandle,
-    state: crate::host::State<'_, AppState>,
-    file_path: std::path::PathBuf,
-) -> Result<IpFilterApplyResult, String> {
-    let path = tokio::task::spawn_blocking(move || {
-        let path = file_path;
-        if !path.exists() {
-            return Err(coded("security_file_does_not_exist", "File does not exist"));
-        }
-        let canonical = path
-            .canonicalize()
-            .map_err(|e| coded_ctx("security_invalid_path", "Invalid path", e))?;
-        let blocked_segments: &[&str] = &[
-            "windows",
-            "program files",
-            "program files (x86)",
-            "programdata",
-            ".ssh",
-            ".gnupg",
-            "etc",
-            "usr",
-            "bin",
-            "sbin",
-            "var",
-            "root",
-        ];
-        for component in canonical.components() {
-            if let std::path::Component::Normal(seg) = component {
-                let seg_lower = seg.to_string_lossy().to_lowercase();
-                if blocked_segments.contains(&seg_lower.as_str()) {
-                    return Err(coded_ctx(
-                        "security_cannot_import_system_dir",
-                        "Cannot import from system directory",
-                        canonical.display(),
-                    ));
-                }
-            }
-        }
-        let extension = canonical
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(|extension| extension.to_ascii_lowercase());
-        if !matches!(
-            extension.as_deref(),
-            Some("dat" | "txt" | "gz" | "zip" | "p2p" | "p2b")
-        ) {
-            return Err(coded(
-                "security_invalid_ipfilter_file_type",
-                "IP filter file must be a .dat, .txt, .gz, .zip, .p2p, or .p2b file",
-            ));
-        }
-        Ok(canonical)
-    })
-    .await
-    .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))??;
-    import_ipfilter_from(app, state, path).await
-}
-
-/// emberd: import an IP filter sent from the browser's computer. The upload
-/// stays where it is until the next start, as a reload the network defers
-/// still reads it from there.
+/// emberd: import an IP filter sent from the browser's computer.
 #[ember_macros::command(server)]
 pub async fn import_ipfilter_upload(
     app: crate::host::AppHandle,
@@ -1228,19 +1151,6 @@ pub async fn import_ipfilter_upload(
     upload: String,
 ) -> Result<IpFilterApplyResult, String> {
     let path = crate::server::uploads::uploaded(&upload)?;
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase());
-    if !matches!(
-        extension.as_deref(),
-        Some("dat" | "txt" | "gz" | "zip" | "p2p" | "p2b")
-    ) {
-        return Err(coded(
-            "security_invalid_ipfilter_file_type",
-            "IP filter file must be a .dat, .txt, .gz, .zip, .p2p, or .p2b file",
-        ));
-    }
     import_ipfilter_from(app, state, path).await
 }
 
@@ -1251,209 +1161,12 @@ async fn import_ipfilter_from(
     state: crate::host::State<'_, AppState>,
     path: std::path::PathBuf,
 ) -> Result<IpFilterApplyResult, String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_default();
-
-    let (load_path, entry_count) = if ext == "gz" || ext == "zip" {
-        let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
-        tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
-            coded_ctx(
-                "security_failed_to_create_data_dir",
-                "Failed to create data dir",
-                e,
-            )
-        })?;
-        let dest = data_dir.join("ipfilter.dat");
-
-        let src = path.clone();
-        tokio::task::spawn_blocking(move || {
-            let raw = std::fs::read(&src)
-                .map_err(|e| coded_ctx("security_failed_to_read_file", "Failed to read file", e))?;
-            let decompressed = if ext == "gz" {
-                // Bound the decompressed output to MAX_RESPONSE_BYTES to
-                // prevent a "zip bomb" — a small .gz that expands into
-                // many GB. Without this cap a crafted file could exhaust
-                // memory. We `take(MAX + 1)` and check against the cap so
-                // we can distinguish "exactly the limit" from "overflowed".
-                use flate2::read::GzDecoder;
-                let decoder = GzDecoder::new(std::io::Cursor::new(&raw));
-                let mut limited = decoder.take(MAX_RESPONSE_BYTES as u64 + 1);
-                let mut out = Vec::new();
-                limited.read_to_end(&mut out).map_err(|e| {
-                    coded_ctx(
-                        "security_failed_to_decompress_gz",
-                        "Failed to decompress .gz file",
-                        e,
-                    )
-                })?;
-                if out.len() > MAX_RESPONSE_BYTES {
-                    return Err(coded_ctx(
-                        "security_decompressed_gz_too_large",
-                        "Decompressed .gz file is too large",
-                        format!(
-                            "over {} MiB — refusing to load",
-                            MAX_RESPONSE_BYTES / (1024 * 1024)
-                        ),
-                    ));
-                }
-                out
-            } else {
-                extract_ipfilter_from_zip(&raw)?
-            };
-            drop(raw);
-            // Validate before this is ever written to ipfilter.dat — see
-            // `download_and_load_ipfilter` for why a bad payload must never
-            // reach `atomic_write` (which would otherwise faithfully
-            // replace a working filter with an empty one).
-            let entry_count = count_valid_entries(&decompressed, "dat");
-            if entry_count == 0 {
-                return Err(coded(
-                    "security_ipfilter_no_valid_entries",
-                    "Selected file does not contain any valid IP filter entries — keeping the existing filter",
-                ));
-            }
-            // Atomic and gated, as in `download_and_load_ipfilter`. Already
-            // inside spawn_blocking, so the blocking writer is fine here.
-            crate::network::write_ipfilter_dat_superseding(&dest, &decompressed).map_err(|e| {
-                coded_ctx(
-                    "security_failed_to_write_ipfilter",
-                    "Failed to write ipfilter.dat",
-                    e,
-                )
-            })?;
-            Ok::<(std::path::PathBuf, usize), String>((dest, entry_count))
-        })
+    let (text, entry_count) = tokio::task::spawn_blocking(move || ip_filter_list::read_file(&path))
         .await
-        .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))??
-    } else if ext == "p2b" {
-        // The runtime loader dispatches by extension, but its durable startup
-        // path is always `ipfilter.dat`. Convert binary PeerGuardian data here
-        // so a deferred live reload still leaves restart-safe text on disk.
-        let metadata = tokio::fs::metadata(&path).await.map_err(|e| {
-            coded_ctx(
-                "security_failed_to_stat_file",
-                "Failed to read file metadata",
-                e,
-            )
-        })?;
-        if metadata.len() > MAX_RESPONSE_BYTES as u64 {
-            return Err(coded_ctx(
-                "security_ipfilter_file_too_large",
-                "IP filter file is too large",
-                format!(
-                    "{} bytes exceeds the {} MiB limit",
-                    metadata.len(),
-                    MAX_RESPONSE_BYTES / (1024 * 1024)
-                ),
-            ));
-        }
-        let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
-        tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
-            coded_ctx(
-                "security_failed_to_create_data_dir",
-                "Failed to create data dir",
-                e,
-            )
-        })?;
-        let dest = data_dir.join("ipfilter.dat");
-        let src = path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut filter = IpFilter::new(true, false);
-            let entry_count = match filter.load_from_file(&src) {
-                Some(n @ 1..) => n,
-                Some(0) => {
-                    return Err(coded(
-                        "security_ipfilter_no_valid_entries",
-                        "Selected file does not contain any valid IP filter entries — keeping the existing filter",
-                    ));
-                }
-                None => {
-                    return Err(coded(
-                        "security_ipfilter_no_valid_entries",
-                        "Selected file does not contain any valid IP filter entries — keeping the existing filter",
-                    ));
-                }
-            };
-            let canonical = filter.canonical_dat_bytes();
-            drop(filter);
-            check_converted_ipfilter_size(&canonical)?;
-            crate::network::write_ipfilter_dat_superseding(&dest, &canonical).map_err(|e| {
-                coded_ctx(
-                    "security_failed_to_write_ipfilter",
-                    "Failed to write ipfilter.dat",
-                    e,
-                )
-            })?;
-            Ok::<(std::path::PathBuf, usize), String>((dest, entry_count))
-        })
-        .await
-        .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))??
-    } else {
-        // Unlike the .gz/.zip branch above (which decompresses into a
-        // bounded buffer) and every other ipfilter-loading path in this
-        // file (URL download, zip-from-URL), a plain .dat/.txt/.p2p local
-        // file was passed straight through to `ReloadIpFilter` with no
-        // size check at all — a user picking (or a compromised frontend
-        // supplying) an arbitrarily large file would have it copied
-        // wholesale into ipfilter.dat by the network-loop handler.
-        // Enforce the same MAX_RESPONSE_BYTES cap here for consistency.
-        let metadata = tokio::fs::metadata(&path).await.map_err(|e| {
-            coded_ctx(
-                "security_failed_to_stat_file",
-                "Failed to read file metadata",
-                e,
-            )
-        })?;
-        if metadata.len() > MAX_RESPONSE_BYTES as u64 {
-            return Err(coded_ctx(
-                "security_ipfilter_file_too_large",
-                "IP filter file is too large",
-                format!(
-                    "{} bytes exceeds the {} MiB limit",
-                    metadata.len(),
-                    MAX_RESPONSE_BYTES / (1024 * 1024)
-                ),
-            ));
-        }
-        // Validate before handing off to `ReloadIpFilter` — a file the user
-        // picked by mistake (wrong content, empty, corrupted) must not be
-        // allowed to clear the working filter. Bounded by the size check
-        // above.
-        let raw = tokio::fs::read(&path)
-            .await
-            .map_err(|e| coded_ctx("security_failed_to_read_file", "Failed to read file", e))?;
-        let entry_count = tokio::task::spawn_blocking(move || count_valid_entries(&raw, &ext))
-            .await
-            .map_err(|e| {
-                coded_ctx(
-                    "security_validation_task_failed",
-                    "Validation task failed",
-                    e,
-                )
-            })?;
-        if entry_count == 0 {
-            return Err(coded(
-                "security_ipfilter_no_valid_entries",
-                "Selected file does not contain any valid IP filter entries — keeping the existing filter",
-            ));
-        }
-        (path, entry_count)
-    };
-    persist_ip_filter_enabled(&state).await?;
-    let outcome = apply_ipfilter_reload(&state, load_path, true).await;
-    // A list the user picked is theirs: the automatic updates leave it alone
-    // until the default list is installed again.
-    if !matches!(outcome, IpFilterApplyOutcome::Failed) {
-        note_ipfilter_installed(&crate::storage::paths::resolve_data_dir_with_app(&app), false).await;
-    }
-    info!("Imported IP filter with {entry_count} entries ({outcome:?})");
-    Ok(IpFilterApplyResult {
-        outcome,
-        entry_count,
-    })
+        .map_err(|e| coded_ctx("security_task_failed", "Task failed", e))??;
+    // Theirs: the automatic updates leave it alone until the default list is
+    // installed again.
+    ip_filter_list::install(&app, &state, text, entry_count, false).await
 }
 
 // ----- Anti-leech client filter commands -----------------------------

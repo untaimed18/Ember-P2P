@@ -1862,7 +1862,7 @@ mod tests {
         assert!(!list.is_filtered_address("9.9.9.9".parse().unwrap()));
         assert!(!crate::network::sources::is_eligible_udp_server(&list.servers()[0], None));
 
-        assert!(filter.remove_range("8.0.0.0", "8.255.255.255"));
+        assert!(filter.remove_range("8.0.0.0".parse().unwrap(), "8.255.255.255".parse().unwrap()).is_some());
         assert_eq!(list.mark_filtered(&filter, true), 0);
         assert!(crate::network::sources::is_eligible_udp_server(&list.servers()[0], None));
     }

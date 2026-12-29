@@ -1027,6 +1027,12 @@ pub(in crate::network) async fn on_search_poll_tick(
                             debug!("Skipping callback source: buddy IP {} is private/unroutable", buddy_ip);
                             continue;
                         }
+                        // Its buddy is looked at when it is asked
+                        // (`send_kad_callback_req`): a relay needs none.
+                        if is_callback_refused(state, cb_src.ip, cb_src.source_user_hash.as_ref()) {
+                            debug!("Skipping callback source {}: filtered or banned", cb_src.ip);
+                            continue;
+                        }
                         // Per eMule `Search.cpp:669`,
                         // `TAG_SERVERPORT` is declared as
                         // `theApp.clientlist->GetBuddy()->GetUDPPort()` —

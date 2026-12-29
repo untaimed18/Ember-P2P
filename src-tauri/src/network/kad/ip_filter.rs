@@ -166,6 +166,20 @@ impl IpFilterSnapshot {
         false
     }
 
+    /// Whether a range of the list covers `ip`, for a connection that is
+    /// already open: not while the list is loading, which says nothing about
+    /// anyone, nor for the `0.0.0.0/8` a relayed peer is known by. Not a hit.
+    pub fn covers(&self, ip: Ipv4Addr) -> bool {
+        let ip_u32 = u32::from(ip);
+        self.enabled
+            && self.ranges_ready
+            && ip.octets()[0] != 0
+            && self
+                .ranges
+                .get(self.ranges.partition_point(|&(_, end)| end < ip_u32))
+                .is_some_and(|&(start, _)| start <= ip_u32)
+    }
+
     /// KAD UDP / routing-table admission while `ipfilter.dat` may still be
     /// loading. TCP [`Self::is_blocked`] fail-closes in that window. Failing
     /// KAD the same way would drop every non-seed Hello and blackhole cold
@@ -257,6 +271,122 @@ impl IpFilterRows {
             bytes.extend_from_slice(&dat_line(range));
         }
         bytes
+    }
+}
+
+/// An [`IpFilter`] as it stood when this was taken, for the Security page's
+/// list. Searching and sorting half a million rows takes a good part of a
+/// second, which the network task has no time for.
+pub struct IpFilterView {
+    rows: Arc<Vec<IpRange>>,
+    enabled: bool,
+    block_private: bool,
+    ranges_ready: bool,
+    range_hits: u64,
+    special_hits: u64,
+}
+
+/// The rows a query matched, in its order.
+struct StatsOrder {
+    /// Which list it is of. Weak, so an edit of the list need not copy it.
+    rows: std::sync::Weak<Vec<IpRange>>,
+    query: String,
+    sort: String,
+    sort_asc: bool,
+    at: std::time::Instant,
+    order: Arc<Vec<u32>>,
+}
+
+/// The last query's rows, so that scrolling through them does not search and
+/// sort again for each page.
+static LAST_STATS_ORDER: std::sync::Mutex<Option<StatsOrder>> = std::sync::Mutex::new(None);
+
+/// How long it serves for pages further down. Hits change the order, but not so
+/// that rows may jump about while scrolling.
+const STATS_ORDER_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl IpFilterView {
+    /// Page of blocked ranges for the Security UI. `limit` is clamped to
+    /// [`MAX_STATS_PAGE`] except when `usize::MAX` is passed (tests / full
+    /// dump). Blocking for a long list.
+    pub fn query(&self, query: &str, sort: &str, sort_asc: bool, offset: usize, limit: usize) -> IpFilterStats {
+        let per_range_hits: u64 = self.rows.iter().map(|r| r.hit_count()).sum();
+        let order = self.order(query, sort, sort_asc, offset);
+        let page_limit = if limit == usize::MAX { order.len() } else { limit.clamp(1, MAX_STATS_PAGE) };
+        let entries = order
+            .iter()
+            .skip(offset)
+            .take(page_limit)
+            .map(|&i| {
+                let r = &self.rows[i as usize];
+                IpFilterEntry {
+                    start_ip: Ipv4Addr::from(r.start).to_string(),
+                    end_ip: Ipv4Addr::from(r.end).to_string(),
+                    description: r.description.clone(),
+                    hits: r.hit_count(),
+                }
+            })
+            .collect();
+        IpFilterStats {
+            enabled: self.enabled,
+            block_private: self.block_private,
+            ranges_ready: self.ranges_ready,
+            range_count: self.rows.len(),
+            matched_count: order.len(),
+            total_hits: self.range_hits.max(per_range_hits) + self.special_hits,
+            entries,
+        }
+    }
+
+    fn order(&self, query: &str, sort: &str, sort_asc: bool, offset: usize) -> Arc<Vec<u32>> {
+        let query = query.trim().to_ascii_lowercase();
+        // Held while working one out: a second request for it then finds it.
+        let mut last = LAST_STATS_ORDER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rows = Arc::downgrade(&self.rows);
+        if let Some(known) = last.as_ref().filter(|known| {
+            offset > 0
+                && known.rows.ptr_eq(&rows)
+                && (known.query.as_str(), known.sort.as_str(), known.sort_asc) == (&query, sort, sort_asc)
+                && known.at.elapsed() < STATS_ORDER_FOR
+        }) {
+            return known.order.clone();
+        }
+        let order = Arc::new(self.work_out_order(&query, sort, sort_asc));
+        *last = Some(StatsOrder {
+            rows,
+            query,
+            sort: sort.to_string(),
+            sort_asc,
+            at: std::time::Instant::now(),
+            order: order.clone(),
+        });
+        order
+    }
+
+    fn work_out_order(&self, query: &str, sort: &str, sort_asc: bool) -> Vec<u32> {
+        // A whole address finds the range that holds it, which need not show
+        // it: "is this one blocked?" got a wrong no.
+        // Of a range as the list shows it, by its first.
+        let address = parse_ip_lenient(query.split(['-', '\u{2192}']).next().unwrap_or(query)).map(u32::from);
+        let matches = |r: &IpRange| {
+            query.is_empty()
+                || address.is_some_and(|ip| r.start <= ip && ip <= r.end)
+                || Ipv4Addr::from(r.start).to_string().contains(query)
+                || Ipv4Addr::from(r.end).to_string().contains(query)
+                || r.description.to_ascii_lowercase().contains(query)
+        };
+        // In the order of their addresses, as the list is kept.
+        let mut order: Vec<u32> = (0u32..).zip(self.rows.iter()).filter(|(_, r)| matches(r)).map(|(i, _)| i).collect();
+        match sort {
+            // Read once, as they may be counted up meanwhile.
+            "hits" => order.sort_by_cached_key(|&i| self.rows[i as usize].hit_count()),
+            "description" => order.sort_by(|&a, &b| self.rows[a as usize].description.cmp(&self.rows[b as usize].description)),
+            _ => {}
+        }
+        if !sort_asc {
+            order.reverse();
+        }
+        order
     }
 }
 
@@ -679,6 +809,19 @@ impl IpFilter {
             .fetch_add(other.total_special_hits.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
+    /// Give each range here the hits of `other`'s ranges inside it, for a new
+    /// list taking over from the one before.
+    pub fn carry_range_hits_from(&self, other: &IpFilter) {
+        for old in other.blocked_ranges.iter().filter(|range| range.hit_count() > 0) {
+            let at = self.blocked_ranges.partition_point(|range| range.end < old.start);
+            if let Some(range) = self.blocked_ranges.get(at) {
+                if range.start <= old.start && range.end >= old.end {
+                    range.add_hits(old.hit_count());
+                }
+            }
+        }
+    }
+
     /// Create a shared snapshot for use by the upload handler.
     pub fn create_shared_snapshot(&self) -> SharedIpFilter {
         let ranges: Vec<(u32, u32)> = self
@@ -767,8 +910,7 @@ impl IpFilter {
         self.query_stats("", "range", true, 0, usize::MAX)
     }
 
-    /// Page of blocked ranges for the Security UI. `limit` is clamped to
-    /// [`MAX_STATS_PAGE`] except when `usize::MAX` is passed (tests / full dump).
+    #[cfg(test)]
     pub fn query_stats(
         &self,
         query: &str,
@@ -777,72 +919,18 @@ impl IpFilter {
         offset: usize,
         limit: usize,
     ) -> IpFilterStats {
-        let per_range_hits: u64 = self.blocked_ranges.iter().map(|r| r.hit_count()).sum();
-        let atomic_range_hits = self.total_range_hits.load(Ordering::Relaxed);
-        let special_hits = self.total_special_hits.load(Ordering::Relaxed);
-        let total_hits = atomic_range_hits.max(per_range_hits) + special_hits;
+        self.stats_view().query(query, sort, sort_asc, offset, limit)
+    }
 
-        let q = query.trim().to_ascii_lowercase();
-        let mut idxs: Vec<usize> = (0..self.blocked_ranges.len())
-            .filter(|&i| {
-                if q.is_empty() {
-                    return true;
-                }
-                let r = &self.blocked_ranges[i];
-                let start = Ipv4Addr::from(r.start).to_string();
-                let end = Ipv4Addr::from(r.end).to_string();
-                start.contains(&q)
-                    || end.contains(&q)
-                    || r.description.to_ascii_lowercase().contains(&q)
-            })
-            .collect();
-
-        match sort {
-            "hits" => idxs.sort_by(|&a, &b| {
-                self.blocked_ranges[a]
-                    .hit_count()
-                    .cmp(&self.blocked_ranges[b].hit_count())
-            }),
-            "description" => idxs.sort_by(|&a, &b| {
-                self.blocked_ranges[a]
-                    .description
-                    .cmp(&self.blocked_ranges[b].description)
-            }),
-            _ => idxs.sort_by(|&a, &b| self.blocked_ranges[a].start.cmp(&self.blocked_ranges[b].start)),
-        }
-        if !sort_asc {
-            idxs.reverse();
-        }
-
-        let matched_count = idxs.len();
-        let page_limit = if limit == usize::MAX {
-            matched_count
-        } else {
-            limit.clamp(1, MAX_STATS_PAGE)
-        };
-        let entries = idxs
-            .into_iter()
-            .skip(offset)
-            .take(page_limit)
-            .map(|i| {
-                let r = &self.blocked_ranges[i];
-                IpFilterEntry {
-                    start_ip: Ipv4Addr::from(r.start).to_string(),
-                    end_ip: Ipv4Addr::from(r.end).to_string(),
-                    description: r.description.clone(),
-                    hits: r.hit_count(),
-                }
-            })
-            .collect();
-
-        IpFilterStats {
+    /// The filter as it stands, for [`IpFilterView::query`] on another thread.
+    pub fn stats_view(&self) -> IpFilterView {
+        IpFilterView {
+            rows: self.blocked_ranges.clone(),
             enabled: self.enabled,
             block_private: self.block_private,
             ranges_ready: self.ranges_ready,
-            range_count: self.blocked_ranges.len(),
-            matched_count,
-            total_hits,
-            entries,
+            range_hits: self.total_range_hits.load(Ordering::Relaxed),
+            special_hits: self.total_special_hits.load(Ordering::Relaxed),
         }
     }
 
@@ -857,6 +945,17 @@ impl IpFilter {
         blocked.sort_by_key(|r| r.start);
         self.merge_overlapping();
         true
+    }
+
+    /// The rows covering any of `start..=end`, cut to it, `limit` at most.
+    pub fn rows_within(&self, start: u32, end: u32, limit: usize) -> Vec<(u32, u32, String)> {
+        let from = self.blocked_ranges.partition_point(|range| range.end < start);
+        self.blocked_ranges[from..]
+            .iter()
+            .take_while(|range| range.start <= end)
+            .take(limit)
+            .map(|range| (range.start.max(start), range.end.min(end), range.description.clone()))
+            .collect()
     }
 
     /// [`Self::add_range`] for many ranges, sorting and merging once.
@@ -875,22 +974,14 @@ impl IpFilter {
         }
     }
 
-    pub fn remove_range(&mut self, start_ip: &str, end_ip: &str) -> bool {
-        let start: Ipv4Addr = match start_ip.parse() {
-            Ok(ip) => ip,
-            Err(_) => return false,
-        };
-        let end: Ipv4Addr = match end_ip.parse() {
-            Ok(ip) => ip,
-            Err(_) => return false,
-        };
-        let s = u32::from(start);
-        let e = u32::from(end);
-        if !self.blocked_ranges.iter().any(|r| r.start == s && r.end == e) {
-            return false;
-        }
-        Arc::make_mut(&mut self.blocked_ranges).retain(|r| r.start != s || r.end != e);
-        true
+    /// Remove the row `start..=end`, returning its description; `None` when
+    /// there is no such row.
+    pub fn remove_range(&mut self, start: Ipv4Addr, end: Ipv4Addr) -> Option<String> {
+        let at = self
+            .blocked_ranges
+            .iter()
+            .position(|r| r.start == u32::from(start) && r.end == u32::from(end))?;
+        Some(Arc::make_mut(&mut self.blocked_ranges).remove(at).description)
     }
 
     /// Stop blocking each `start..=end`, which is what unblocking a merged row
@@ -1691,7 +1782,7 @@ mod tests {
             String::new(),
         );
         assert_eq!(filter.range_count(), 1);
-        assert!(filter.remove_range("1.0.0.0", "1.0.0.255"));
+        assert!(filter.remove_range(Ipv4Addr::new(1, 0, 0, 0), Ipv4Addr::new(1, 0, 0, 255)).is_some());
         assert_eq!(filter.range_count(), 0);
     }
 
@@ -2201,7 +2292,8 @@ mod tests {
             let count = filter.load_from_file(&path);
             let _ = std::fs::remove_file(&path);
             let mut edits = crate::storage::ipfilter_edits::IpFilterEdits::default();
-            edits.record_remove(u32::from(Ipv4Addr::new(3, 0, 0, 0)), u32::from(Ipv4Addr::new(3, 0, 0, 255)));
+            let row = [Ipv4Addr::new(3, 0, 0, 0), Ipv4Addr::new(3, 0, 0, 255)].map(u32::from);
+            edits.record_remove(row[0], row[1], String::new());
             edits.record_add(
                 u32::from(Ipv4Addr::new(9, 0, 0, 0)),
                 u32::from(Ipv4Addr::new(9, 0, 0, 255)),
@@ -2299,6 +2391,45 @@ mod tests {
         let search = filter.query_stats("beta", "range", true, 0, 256);
         assert_eq!(search.matched_count, 1);
         assert_eq!(search.entries[0].description, "beta");
+
+        // An address inside a range, which shows it nowhere, and one in none.
+        for query in ["2.0.0.77", "002.000.000.077", "2.0.0.0 - 2.0.0.255", "2.0.0.0 \u{2192} 2.0.0.255"] {
+            let search = filter.query_stats(query, "range", true, 0, 256);
+            assert_eq!(search.entries.iter().map(|e| e.description.as_str()).collect::<Vec<_>>(), ["beta"]);
+        }
+        assert_eq!(filter.query_stats("2.0.1.77", "range", true, 0, 256).matched_count, 0);
+
+        // Further pages of a query keep to its first page's order until the
+        // list changes.
+        let second = |filter: &IpFilter| filter.query_stats("", "hits", false, 1, 1).entries[0].description.clone();
+        filter.query_stats("", "hits", false, 0, 1);
+        assert_eq!(second(&filter), "beta");
+        for _ in 0..5 {
+            filter.is_blocked(Ipv4Addr::new(1, 0, 0, 1));
+        }
+        assert_eq!(second(&filter), "beta", "no jumping about while scrolling");
+        filter.add_range(Ipv4Addr::new(4, 0, 0, 0), Ipv4Addr::new(4, 0, 0, 1), "delta".into());
+        assert_eq!(second(&filter), "gamma");
+    }
+
+    #[test]
+    fn a_new_list_takes_over_the_hits_of_the_ranges_that_stay() {
+        let ip = |a, d| Ipv4Addr::new(a, 0, 0, d);
+        let mut old = IpFilter::new(true, false);
+        for a in [1, 2, 3] {
+            old.add_range(ip(a, 0), ip(a, 99), String::new());
+        }
+        old.mark_ranges_ready();
+        for a in [1, 2, 2, 3, 3, 3] {
+            assert!(old.is_blocked(ip(a, 5)));
+        }
+        let mut new = IpFilter::new(true, false);
+        new.add_range(ip(1, 0), ip(1, 99), "same".into());
+        new.add_range(ip(2, 0), ip(2, 200), "wider".into());
+        new.add_range(ip(3, 0), ip(3, 50), "narrower".into());
+        new.carry_range_hits_from(&old);
+        let hits: Vec<u64> = new.get_stats().entries.iter().map(|e| e.hits).collect();
+        assert_eq!(hits, [1, 2, 0]);
     }
 
     #[test]

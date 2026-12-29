@@ -9,6 +9,9 @@ pub struct PolicyResetScope {
     pub reset_bans: bool,
     /// Quarantine/recreate reputation.json when it fails validation.
     pub reset_reputation: bool,
+    /// The database was damaged and is already a new one: its bans are gone,
+    /// whatever the user answers, and restarting would not bring them back.
+    pub database_replaced: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,7 +194,7 @@ mod tests {
     /// hold a path.
     #[test]
     fn the_status_the_page_reads_carries_no_reason() {
-        let scope = PolicyResetScope { reset_bans: true, reset_reputation: false };
+        let scope = PolicyResetScope { reset_bans: true, ..Default::default() };
         let dir = test_dir("no-reason");
         let gate = SecurityPolicyGate::blocked(dir.clone(), "could not read C:\\Users\\someone\\x.db", scope);
         let sent = serde_json::to_value(gate.status()).unwrap();
@@ -210,7 +213,7 @@ mod tests {
             "corrupt bans",
             PolicyResetScope {
                 reset_bans: true,
-                reset_reputation: false,
+                ..Default::default()
             },
         );
         let bans = AtomicUsize::new(3);
@@ -236,8 +239,8 @@ mod tests {
             dir.clone(),
             "corrupt reputation",
             PolicyResetScope {
-                reset_bans: false,
                 reset_reputation: true,
+                ..Default::default()
             },
         );
         let bans = AtomicUsize::new(3);

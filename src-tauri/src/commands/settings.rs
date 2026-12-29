@@ -6,16 +6,11 @@ use tracing::{info, warn};
 use crate::app_state::{AppState, LaunchSettings};
 use crate::commands::errors::{coded, coded_ctx};
 use crate::network::kad::bootstrap;
-use crate::network::kad::ip_filter::count_valid_entries;
+use crate::commands::security::IpFilterApplyOutcome;
 use crate::network::NetworkCommand;
 use crate::types::AppSettings;
 
 const NODES_DAT_URL: &str = "https://upd.emule-security.org/nodes.dat";
-/// Official mirror only ships the zip nowadays; the bare `.dat` URL 404s
-/// (which made the first-run wizard IP-filter step always fail).
-const IPFILTER_ARCHIVE_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
-const IPFILTER_MAX_RESPONSE_BYTES: usize =
-    crate::network::kad::ip_filter::MAX_IPFILTER_FILE_BYTES;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,14 +33,6 @@ pub enum LiveApplyOutcome {
     Applied,
     Deferred,
     Failed,
-}
-
-fn ip_filter_outcome_from_ack(ack: Option<Result<(), String>>) -> LiveApplyOutcome {
-    match ack {
-        Some(Ok(())) => LiveApplyOutcome::Applied,
-        Some(Err(_)) => LiveApplyOutcome::Failed,
-        None => LiveApplyOutcome::Deferred,
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -3052,164 +3039,19 @@ pub async fn download_ipfilter(
     state: crate::host::State<'_, AppState>,
 ) -> Result<IpFilterDownloadResult, String> {
     crate::commands::chat_window::require_main_window(&window)?;
-    info!("Downloading ipfilter.zip from {IPFILTER_ARCHIVE_URL}");
-
-    let response = crate::security::fetch_pinned_get(IPFILTER_ARCHIVE_URL)
-        .await
-        .map_err(|e| coded_ctx("settings_http_request_failed", "HTTP request failed", e))?
-        .error_for_status()
-        .map_err(|e| coded_ctx("settings_http_error", "HTTP error", e))?;
-    if let Some(cl) = response.content_length() {
-        if cl > IPFILTER_MAX_RESPONSE_BYTES as u64 {
-            return Err(coded(
-                "settings_response_too_large",
-                "Response too large (Content-Length exceeds limit)",
-            ));
-        }
-    }
-    let bytes = {
-        use futures::StreamExt;
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                coded_ctx(
-                    "settings_response_read_failed",
-                    "Failed to read response body",
-                    e,
-                )
-            })?;
-            body.extend_from_slice(&chunk);
-            if body.len() > IPFILTER_MAX_RESPONSE_BYTES {
-                return Err(coded("settings_response_too_large", "Response too large"));
-            }
-        }
-        body
-    };
-
-    let extracted = tokio::task::spawn_blocking(move || {
-        crate::commands::security::extract_ipfilter_from_zip(&bytes)
-    })
-    .await
-    .map_err(|e| {
-        coded_ctx(
-            "settings_extraction_task_failed",
-            "Extraction task failed",
-            e,
-        )
-    })??;
-
-    // Validate before anything on disk or in memory is touched. Without
-    // this, a dead mirror serving an HTML error page (still a 200, so
-    // `error_for_status` doesn't catch it) would sail straight through to
-    // `atomic_write` + `ReloadIpFilter`, which faithfully replaces the
-    // working filter with an empty one — silently wiping out the user's
-    // protection while this command still reports success. See
-    // `commands::security::download_and_load_ipfilter` for the same fix.
-    let (extracted, entry_count) = tokio::task::spawn_blocking(move || {
-        let entry_count = count_valid_entries(&extracted, "dat");
-        (extracted, entry_count)
-    })
-    .await
-    .map_err(|e| {
-        coded_ctx(
-            "settings_validation_task_failed",
-            "Validation task failed",
-            e,
-        )
-    })?;
-    if entry_count == 0 {
-        return Err(coded(
-            "settings_ipfilter_no_valid_entries",
-            "Downloaded file does not contain any valid IP filter entries — keeping the existing filter",
-        ));
-    }
-
-    let data_dir = crate::storage::paths::resolve_data_dir_with_app(&app);
-    tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
-        coded_ctx(
-            "settings_create_data_dir_failed",
-            "Failed to create data dir",
-            e,
-        )
-    })?;
-    let extracted =
-        crate::commands::security::check_default_list(extracted, data_dir.clone(), false).await?;
-
-    let filter_path = data_dir.join("ipfilter.dat");
-    {
-        let filter_path_w = filter_path.clone();
-        let write_bytes = extracted.clone();
-        // Gated so a manual range edit still queued on the network task can't
-        // land the old list over this one.
-        tokio::task::spawn_blocking(move || {
-            crate::network::write_ipfilter_dat_superseding(&filter_path_w, &write_bytes)
-        })
-        .await
-        .map_err(|e| coded_ctx("settings_save_task_failed", "Save task failed", e))?
-        .map_err(|e| {
-            coded_ctx(
-                "settings_finalize_ipfilter_failed",
-                "Failed to finalize ipfilter.dat",
-                e,
-            )
-        })?;
-    }
-
-    let byte_count = extracted.len();
-    crate::commands::security::note_ipfilter_installed(&data_dir, true).await;
-
-    // Match the Security-page download: first-run wizard should leave the
-    // filter enabled, not just drop a dormant file on disk.
-    crate::commands::security::persist_ip_filter_enabled(&state).await?;
-
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let outcome = match state.network_tx.try_send(NetworkCommand::ReloadIpFilter {
-        path: filter_path,
-        tx: Some(tx),
-    }) {
-        Ok(()) => match tokio::time::timeout(std::time::Duration::from_secs(5), &mut rx).await {
-            Ok(Ok(ack)) => {
-                if let Err(error) = &ack {
-                    tracing::warn!("ipfilter.dat was saved, but live reload failed: {error}");
-                }
-                ip_filter_outcome_from_ack(Some(ack))
-            }
-            Ok(Err(_)) => {
-                tracing::warn!(
-                    "ipfilter.dat was saved, but the network task did not confirm live reload"
-                );
-                ip_filter_outcome_from_ack(None)
-            }
-            Err(_) => {
-                tracing::warn!("ipfilter.dat was saved, but live reload is still pending");
-                let app = app.clone();
-                crate::host::async_runtime::spawn(async move {
-                    let outcome = match rx.await {
-                        Ok(Ok(())) => "applied",
-                        Ok(Err(_)) => "failed",
-                        Err(_) => return,
-                    };
-                    let _ = app.emit(
-                        "ipfilter-reload-result",
-                        serde_json::json!({
-                            "outcome": outcome,
-                            "entry_count": entry_count,
-                            "byte_count": byte_count,
-                        }),
-                    );
-                });
-                ip_filter_outcome_from_ack(None)
-            }
-        },
-        Err(error) => {
-            tracing::warn!("ipfilter.dat was saved, but live reload was not queued: {error}");
-            ip_filter_outcome_from_ack(None)
-        }
-    };
-    info!("Downloaded ipfilter.dat ({byte_count} bytes, {entry_count} entries)");
+    // The wizard waits for this before it can finish, so not for long: with the
+    // filter on, the daily update fetches a list that is not there yet.
+    let limit = std::time::Duration::from_secs(120);
+    let (text, entry_count) = crate::commands::ip_filter_list::fetch_default_list(limit).await?;
+    let byte_count = text.len();
+    let result =
+        crate::commands::ip_filter_list::install(&app, &state, text, entry_count, true).await?;
     Ok(IpFilterDownloadResult {
-        outcome,
+        outcome: match result.outcome {
+            IpFilterApplyOutcome::Applied => LiveApplyOutcome::Applied,
+            IpFilterApplyOutcome::Deferred => LiveApplyOutcome::Deferred,
+            IpFilterApplyOutcome::Failed => LiveApplyOutcome::Failed,
+        },
         entry_count,
         byte_count,
     })
@@ -5813,19 +5655,6 @@ mod tests {
                 "default shared folder must be absolute, got {folder:?}"
             );
         }
-    }
-
-    #[test]
-    fn ipfilter_outcome_requires_successful_reload_ack() {
-        assert_eq!(
-            ip_filter_outcome_from_ack(Some(Ok(()))),
-            LiveApplyOutcome::Applied
-        );
-        assert_eq!(
-            ip_filter_outcome_from_ack(Some(Err("parse failed".into()))),
-            LiveApplyOutcome::Failed
-        );
-        assert_eq!(ip_filter_outcome_from_ack(None), LiveApplyOutcome::Deferred);
     }
 
     #[test]

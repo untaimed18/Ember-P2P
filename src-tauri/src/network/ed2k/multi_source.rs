@@ -1776,6 +1776,9 @@ pub struct EstablishedStream {
     /// callback (server, KAD buddy, Ember DHT), which is held to the same
     /// friends-only rule as a stream we dialed.
     pub friend_connect_back: Option<[u8; 16]>,
+    /// It comes through another peer, and its address is what the source's
+    /// record says.
+    pub relayed: bool,
 }
 
 /// Pairing of an established peer stream with the synthesised
@@ -7073,6 +7076,23 @@ async fn download_parts_from_source(
         }
         false
     };
+    // For the session once it is open. Narrower than the above, which turns
+    // everyone away while the list is loading. The list says whom we connect
+    // to: one who connected to us was let in by the listener's own rules.
+    let we_dialled = pre_established.is_none();
+    let refused_since = |user_hash: &[u8; 16]| -> bool {
+        let std::net::IpAddr::V4(ip) = addr.ip() else {
+            return false;
+        };
+        super::upload::udp_hash_is_banned(user_hash)
+            || sx_banned_ips
+                .as_ref()
+                .is_some_and(|banned| banned.read().unwrap_or_else(|e| e.into_inner()).contains(&ip))
+            || (we_dialled
+                && sx_ip_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.read().unwrap_or_else(|e| e.into_inner()).covers(ip)))
+    };
 
     let mut src_client_software = String::new();
     let mut src_peer_name = String::new();
@@ -7166,7 +7186,8 @@ async fn download_parts_from_source(
         _source_permit = conn_budget.sem.try_acquire().ok();
         emit_source!("connecting", None, 0u64);
         if let std::net::IpAddr::V4(v4) = addr.ip() {
-            peer_session = Some(peer_sessions::register(
+            let register = if es.relayed { peer_sessions::register_relayed } else { peer_sessions::register };
+            peer_session = Some(register(
                 Some(es.peer_user_hash),
                 v4,
                 es.peer_caps.tcp_port,
@@ -7268,6 +7289,11 @@ async fn download_parts_from_source(
                 "Source {} ({}) skip dial: already connected to this peer via another route",
                 _src_idx, addr,
             );
+            emit_source!("parts_busy", None, 0u64);
+            return Ok(SessionEnd::Finished);
+        }
+        if source.peer_user_hash.is_some_and(|hash| super::upload::udp_hash_is_banned(&hash)) {
+            debug!("Source {} ({}) skip dial: the user is banned", _src_idx, addr);
             emit_source!("parts_busy", None, 0u64);
             return Ok(SessionEnd::Finished);
         }
@@ -7828,6 +7854,14 @@ async fn download_parts_from_source(
         if hello_caps.is_ember {
             session.mark_ember();
         }
+    }
+    // Who it is may only be known now.
+    if refused_since(&peer_user_hash) {
+        info!("Source {} ({}) turned out to be banned; ending the session", _src_idx, addr);
+        // Clears the Connecting row without counting against the peer, and
+        // keeps the usual wait before another try.
+        emit_source!("duplicate", None, 0u64);
+        return Ok(SessionEnd::Finished);
     }
     let mut peer_conn = PeerConnection::new(
         reader,
@@ -10248,6 +10282,12 @@ async fn download_parts_from_source(
     'session_loop: loop {
         while queue_idx < part_queue.len() {
             check_control(&control).await?;
+            // A ban or a new range since this connection was made ends it
+            // here, between two parts.
+            if refused_since(&peer_user_hash) {
+                info!("Source {} ({}) banned or filtered since it connected; ending the session", _src_idx, addr);
+                break 'session_loop;
+            }
             if stream_maybe_desynced {
                 if tracker.read().await.all_complete() {
                     break;

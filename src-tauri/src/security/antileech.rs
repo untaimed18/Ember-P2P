@@ -119,16 +119,23 @@ fn stands_alone(pattern: &str) -> bool {
         && !blocks_everyone(pattern)
 }
 
-/// Whether `pattern` matches any client there is, going by a few that have
-/// little in common.
+/// Clients that have little in common.
+const UNRELATED_CLIENTS: &[&str] =
+    &["eMule 0.50", "aMule 2.3.3", "MLDonkey 3.1.6", "Shareaza 2.7.10.2", "Hydranode 0.3.1"];
+
+/// Whether `pattern` matches any client there is, going by a few.
 fn blocks_everyone(pattern: &str) -> bool {
-    const UNRELATED_CLIENTS: &[&str] =
-        &["eMule 0.50", "aMule 2.3.3", "MLDonkey 3.1.6", "Shareaza 2.7.10.2", "Hydranode 0.3.1"];
     pattern.len() <= MAX_PATTERN_LEN
-        && compile_pattern(pattern).is_ok_and(|pattern| {
-            pattern.is_match("") || UNRELATED_CLIENTS.iter().all(|client| pattern.is_match(client))
-        })
+        && compile_pattern(pattern)
+            .is_ok_and(|pattern| pattern.is_match("") || matches_every_client(&pattern))
 }
+
+fn matches_every_client(pattern: &regex::Regex) -> bool {
+    UNRELATED_CLIENTS.iter().all(|client| pattern.is_match(client))
+}
+
+/// Why such a pattern is not taken, for the page to put in words.
+pub const MATCHES_EVERYONE: &str = "matches_everyone";
 
 fn compile_pattern(pattern: &str) -> Result<regex::Regex, regex::Error> {
     regex::RegexBuilder::new(pattern)
@@ -316,6 +323,11 @@ impl AntiLeechFilter {
             // regex that would compile to a multi-MB DFA is rejected
             // here instead of slowing the upload hot path.
             match compile_pattern(pat) {
+                // A slip such as `BadMod|`, whose empty half is in every name,
+                // turned everyone away, friends included, without a word.
+                Ok(compiled) if matches_every_client(&compiled) => {
+                    errors.push((pat.clone(), regex::Error::Syntax(MATCHES_EVERYONE.into())))
+                }
                 Ok(_) => accepted.push(pat.clone()),
                 Err(e) => errors.push((pat.clone(), e)),
             }
@@ -808,6 +820,17 @@ MagicMule
                 assert_eq!(pattern_on_line(line, true), line, "a marked file is read as it is");
             }
         }
+    }
+
+    #[test]
+    fn a_pattern_that_would_turn_everyone_away_is_not_taken() {
+        let slips = ["BadMod|", "|BadMod", ".*", "e", "BadMod||Other"];
+        let patterns = slips.iter().chain(&["BadMod", "^$", "eMule"]).map(|p| p.to_string());
+        let (filter, errors) = AntiLeechFilter::from_patterns(patterns, true);
+        assert_eq!(filter.patterns(), ["BadMod", "^$", "eMule"]);
+        assert_eq!(errors.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), slips);
+        assert!(errors.iter().all(|(_, e)| e.to_string() == MATCHES_EVERYONE));
+        assert!(filter.check("aMule 2.3.3").is_none());
     }
 
     /// A list that cannot run leaves the filter turned on for the next one.

@@ -1140,6 +1140,28 @@ impl CreditManager {
         self.crypto_unreadable
     }
 
+    /// Move an unreadable `cryptkey.dat`, and any copy an interrupted replace
+    /// parked, out of the way of a new one: `(from, to)` for each. The names
+    /// begin as the file's own, which keeps them from ever being shared.
+    pub fn set_key_aside(data_dir: &std::path::Path) -> std::io::Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+        let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S%3f");
+        let mut moved = Vec::new();
+        for name in ["cryptkey.dat", "cryptkey.dat.ember-replace-bak"] {
+            let (from, to) = (data_dir.join(name), data_dir.join(format!("{name}.{stamp}.old")));
+            match std::fs::rename(&from, &to) {
+                Ok(()) => moved.push((from, to)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    for (from, to) in &moved {
+                        let _ = std::fs::rename(to, from);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(moved)
+    }
+
     /// `"available"` | `"unavailable"` | `"broken"` for `NetworkStats`.
     pub fn secident_status(&self) -> &'static str {
         if self.crypto_unreadable {
@@ -4693,6 +4715,28 @@ mod tests {
             restored, original,
             "interrupted replace must not mint a replacement SecIdent key"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_key_set_aside_makes_way_for_a_new_one_and_is_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-cryptkey-aside-{}-{}",
+            std::process::id(),
+            unique_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cryptkey.dat"), b"no key at all").unwrap();
+        let mut keys = CreditManager::new();
+        keys.load_or_create_keypair(&dir);
+        assert_eq!(keys.secident_status(), "broken");
+
+        let moved = CreditManager::set_key_aside(&dir).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(std::fs::read(&moved[0].1).unwrap(), b"no key at all");
+        let mut keys = CreditManager::new();
+        keys.load_or_create_keypair(&dir);
+        assert_eq!(keys.secident_status(), "available");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

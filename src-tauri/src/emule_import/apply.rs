@@ -477,9 +477,10 @@ fn apply_ipfilter(data_dir: &Path, pending: &Path, backup: &Path) -> anyhow::Res
     back_up(&path, backup)?;
     let list = std::fs::read(&staged)?;
     let list = crate::network::kad::ip_filter::fit_for_older_versions(&list);
+    // The user's own list, which the automatic updates must not replace. First,
+    // so there is no such list without the note.
+    crate::ipfilter_update::note_installed(data_dir, false)?;
     crate::security::atomic_write(&path, &list, false)?;
-    // The user's own list, which the automatic updates must not replace.
-    crate::ipfilter_update::note_installed(data_dir, false);
     Ok(ranges as u64)
 }
 

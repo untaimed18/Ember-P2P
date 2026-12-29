@@ -5161,25 +5161,6 @@ impl Database {
         Ok(())
     }
 
-    /// Every address recorded for one peer id.
-    ///
-    /// The ban and unban paths used to reach this through `get_peers`, which
-    /// reads the whole table *and* deserializes every row's address list to
-    /// answer a question about a single id — synchronously on the network task.
-    /// It is also `LIMIT MAX_PEERS_ROWS`, so a peer whose row had fallen outside
-    /// that window contributed no IPs at all and the ban silently covered only
-    /// the user-hash paths.
-    pub fn get_peer_addresses(&self, peer_id: &str) -> anyhow::Result<Vec<String>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT addresses FROM peers WHERE id = ?1")?;
-        let mut rows = stmt.query(params![peer_id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(Vec::new());
-        };
-        let addresses_str: String = row.get(0)?;
-        Ok(serde_json::from_str(&addresses_str)?)
-    }
-
     pub fn get_peers(&self) -> anyhow::Result<Vec<PeerInfo>> {
         let conn = self.conn.lock();
         // Banned rows first, then by recency. Exempting them from eviction
@@ -5355,7 +5336,10 @@ impl Database {
             "INSERT INTO banned_ips (ip, reason, banned_at, expires_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(ip) DO UPDATE SET
-               reason = excluded.reason,
+               reason = CASE
+                 WHEN banned_ips.reason LIKE 'manual:%' AND banned_ips.expires_at > ?3
+                 THEN banned_ips.reason ELSE excluded.reason
+               END,
                expires_at = CASE
                  WHEN banned_ips.expires_at = 0 OR excluded.expires_at = 0 THEN 0
                  ELSE MAX(banned_ips.expires_at, excluded.expires_at)
@@ -5370,7 +5354,8 @@ impl Database {
         Ok(())
     }
 
-    /// Remove an automatic IP ban.
+    /// Remove any ban on an address.
+    #[cfg(test)]
     pub fn unban_ip(&self, ip: std::net::Ipv4Addr) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -5380,11 +5365,45 @@ impl Database {
         Ok(())
     }
 
+    /// Shut `ip` until `expires_at` for `peer_id`, banned by hand. The ban on
+    /// the user has no end; one on an address, which others come to use, has.
+    /// It is kept with the automatic ones, told apart by its reason.
+    pub fn ban_address_of(&self, peer_id: &str, ip: std::net::Ipv4Addr, expires_at: u64) -> anyhow::Result<()> {
+        self.ban_ip(ip, &format!("manual:{peer_id}"), expires_at)
+    }
+
+    /// Open every address shut for `peer_id` by hand, and say which.
+    pub fn unban_addresses_of(&self, peer_id: &str) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
+        let conn = self.conn.lock();
+        let ips: Vec<String> = conn
+            .prepare("DELETE FROM banned_ips WHERE reason = ?1 RETURNING ip")?
+            .query_map(params![format!("manual:{peer_id}")], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ips.iter().filter_map(|ip| ip.parse().ok()).collect())
+    }
+
+    /// Remove the automatic ban on `ip`. Returns whether it stays shut, for a
+    /// user banned by hand.
+    pub fn lift_auto_ban(&self, ip: std::net::Ipv4Addr) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let ip = ip.to_string();
+        conn.execute("DELETE FROM banned_ips WHERE ip = ?1 AND reason NOT LIKE 'manual:%'", params![ip])?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM banned_ips WHERE ip = ?1 AND (expires_at = 0 OR expires_at > ?2)",
+                params![ip, chrono::Utc::now().timestamp()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Let no automatic ban run longer than `max_secs` from now.
     pub fn cap_auto_bans(&self, max_secs: u64) -> anyhow::Result<()> {
         let latest = chrono::Utc::now().timestamp().saturating_add(max_secs as i64);
         self.conn.lock().execute(
-            "UPDATE banned_ips SET expires_at = ?1 WHERE expires_at = 0 OR expires_at > ?1",
+            "UPDATE banned_ips SET expires_at = ?1
+             WHERE (expires_at = 0 OR expires_at > ?1) AND reason NOT LIKE 'manual:%'",
             params![latest],
         )?;
         Ok(())
@@ -5396,7 +5415,7 @@ impl Database {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT ip, reason, expires_at FROM banned_ips
-             WHERE expires_at = 0 OR expires_at > ?1
+             WHERE (expires_at = 0 OR expires_at > ?1) AND reason NOT LIKE 'manual:%'
              ORDER BY banned_at DESC, ip",
         )?;
         let rows = stmt
@@ -5420,16 +5439,6 @@ impl Database {
             )
             .optional()?
             .unwrap_or_default())
-    }
-
-    /// Whether a peer banned by hand is on record at `ip`.
-    pub fn banned_peer_has_address(&self, ip: std::net::Ipv4Addr) -> anyhow::Result<bool> {
-        let ip = ip.to_string();
-        Ok(self.get_banned_peers()?.iter().any(|(_, addresses, _, _)| {
-            addresses
-                .iter()
-                .any(|address| address.rsplit_once(':').map_or(address.as_str(), |(host, _)| host) == ip)
-        }))
     }
 
     /// Load all auto-banned IPs that have not yet expired. Expired rows
@@ -22468,6 +22477,27 @@ mod tests {
         assert_eq!(ends.len(), 2, "one that ran out is not listed");
         assert!(matches!(ends[0], ("203.0.113.1", "corruption blackbox", 14_400..=14_405)));
         assert_eq!(ends[1], ("203.0.113.2", "flood", 600));
+    }
+
+    /// The address of a user banned by hand is shut for a while, apart from
+    /// the automatic bans, and opened with the user.
+    #[test]
+    fn an_address_shut_for_a_banned_user_is_neither_listed_nor_lifted_as_an_automatic_ban() {
+        let db = banned_ips_db();
+        let until = (chrono::Utc::now().timestamp() + 24 * 3600) as u64;
+        let ip = |last| std::net::Ipv4Addr::new(203, 0, 113, last);
+        db.ban_address_of("aa", ip(1), until).unwrap();
+        db.ban_ip(ip(1), "flood", until - 3600).unwrap();
+        db.ban_ip(ip(2), "flood", until).unwrap();
+        db.cap_auto_bans(3600).unwrap();
+        let listed: Vec<_> = db.list_auto_bans().unwrap().into_iter().map(|(ip, ..)| ip).collect();
+        assert_eq!(listed, ["203.0.113.2"]);
+        assert!(db.lift_auto_ban(ip(1)).unwrap(), "still shut for the user");
+        assert!(!db.lift_auto_ban(ip(2)).unwrap());
+        assert_eq!(db.get_banned_ips().unwrap(), [ip(1)]);
+        assert!(db.unban_addresses_of("bb").unwrap().is_empty());
+        assert_eq!(db.unban_addresses_of("aa").unwrap(), [ip(1)]);
+        assert!(db.get_banned_ips().unwrap().is_empty());
     }
 
     /// The banned list names a peer from its credit record, since the ban

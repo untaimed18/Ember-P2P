@@ -604,25 +604,38 @@ pub(super) fn load_ipfilter_with_edits(
 
 /// A change the user made to the range list by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum RangeEdit {
-    Add { start: u32, end: u32, description: String },
-    Remove { start: u32, end: u32 },
+pub enum RangeEdit {
+    /// `under` is what the list had there already.
+    Add { start: u32, end: u32, description: String, under: Vec<(u32, u32, String)> },
+    Remove { start: u32, end: u32, description: String },
+    /// Put back a row that was removed.
+    Restore { start: u32, end: u32, description: String },
+    /// Take back a range that was added, leaving what the list had there.
+    TakeBack { start: u32, end: u32, under: Vec<(u32, u32, String)> },
 }
 
 impl RangeEdit {
     fn apply(&self, filter: &mut IpFilter) {
         match self {
-            Self::Add { start, end, description } => {
+            Self::Add { start, end, description, .. } | Self::Restore { start, end, description } => {
                 filter.add_ranges([(*start, *end, description.clone())]);
             }
-            Self::Remove { start, end } => filter.remove_all_within([(*start, *end)]),
+            Self::Remove { start, end, .. } => filter.remove_all_within([(*start, *end)]),
+            Self::TakeBack { start, end, under } => {
+                filter.remove_all_within([(*start, *end)]);
+                filter.add_ranges(under.iter().cloned());
+            }
         }
     }
 
     fn record(self, edits: &mut crate::storage::ipfilter_edits::IpFilterEdits) {
         match self {
-            Self::Add { start, end, description } => edits.record_add(start, end, description),
-            Self::Remove { start, end } => edits.record_remove(start, end),
+            Self::Add { start, end, description, under } => {
+                edits.record_add_over(start, end, description, under)
+            }
+            Self::Remove { start, end, description } => edits.record_remove(start, end, description),
+            Self::Restore { start, end, .. } => edits.record_restore(start, end),
+            Self::TakeBack { start, end, .. } => edits.record_take_back(start, end),
         }
     }
 }
@@ -645,6 +658,12 @@ pub(super) fn record_range_edit(data_dir: &Path, edit: RangeEdit) {
     let data_dir = data_dir.to_path_buf();
     unsaved_range_edits().push((data_dir.clone(), edit));
     tokio::task::spawn_blocking(move || save_range_edits(&data_dir));
+}
+
+/// The user's own edits, those still to be saved included. Blocking.
+pub(crate) fn range_edits_now(data_dir: &Path) -> crate::storage::ipfilter_edits::IpFilterEdits {
+    save_range_edits(data_dir);
+    crate::storage::ipfilter_edits::load(data_dir)
 }
 
 /// Blocking.
@@ -804,13 +823,13 @@ impl IpFilterLoads {
                     edit
                 }
                 LoggedEdit::AwaitingRemove { start, end, tx } => {
-                    let removed = filter.remove_range(&start.to_string(), &end.to_string());
-                    replayed.answers.push((tx, removed));
-                    if !removed {
+                    let removed = filter.remove_range(start, end);
+                    replayed.answers.push((tx, removed.is_some()));
+                    let Some(description) = removed else {
                         continue;
-                    }
+                    };
                     settled = true;
-                    RangeEdit::Remove { start: u32::from(start), end: u32::from(end) }
+                    RangeEdit::Remove { start: u32::from(start), end: u32::from(end), description }
                 }
             };
             // This removal is recorded only now, so what came after it is
@@ -839,8 +858,10 @@ impl IpFilterLoads {
             }
             // Ranges added before the list was read are the user's.
             fresh.merge_ranges_from(live);
-            fresh.carry_total_hits_from(live);
+        } else {
+            fresh.carry_range_hits_from(live);
         }
+        fresh.carry_total_hits_from(live);
         let replayed = self.replay(&mut fresh);
         fresh.set_enabled(live.is_enabled());
         fresh.set_block_private(live.blocks_private());
@@ -1115,14 +1136,15 @@ pub(super) fn add_ipfilter_range(
     end: Ipv4Addr,
     description: String,
 ) {
-    if ensure_ipfilter_loading(state) {
-        // With nothing on disk to preserve, the live list is authoritative.
-        state.ip_filter.mark_loaded_from_disk();
-    }
+    own_the_live_list_if_loaded(state);
+    /// Kept in the edits file with the range, so within reason.
+    const MAX_ROWS_UNDER: usize = 20_000;
+    let (first, last) = (u32::from(start), u32::from(end));
     let edit = RangeEdit::Add {
-        start: u32::from(start),
-        end: u32::from(end),
+        start: first,
+        end: last,
         description: description.clone(),
+        under: state.ip_filter.rows_within(first, last, MAX_ROWS_UNDER),
     };
     state.ip_filter.add_range(start, end, description);
     keep_range_edit(state, edit);
@@ -1141,20 +1163,50 @@ pub(super) fn remove_ipfilter_range(
         let _ = tx.send(false);
         return false;
     };
-    if !ensure_ipfilter_loading(state) {
+    if !own_the_live_list_if_loaded(state) {
         state.ip_filter_loads.await_remove(start, end, tx);
         return false;
     }
-    state.ip_filter.mark_loaded_from_disk();
-    let removed = state.ip_filter.remove_range(start_ip, end_ip);
-    if removed {
+    let removed = state.ip_filter.remove_range(start, end);
+    let found = removed.is_some();
+    if let Some(description) = removed {
         keep_range_edit(
             state,
-            RangeEdit::Remove { start: u32::from(start), end: u32::from(end) },
+            RangeEdit::Remove { start: u32::from(start), end: u32::from(end), description },
         );
     }
-    let _ = tx.send(removed);
-    removed
+    let _ = tx.send(found);
+    found
+}
+
+/// Undo an edit the user made by hand: put back a row they removed, or take
+/// back a range they added. `rest` are the edits that stay, made again after
+/// it: one of them may overlap it.
+pub(super) fn undo_range_edit(
+    state: &mut NetworkState,
+    edit: RangeEdit,
+    rest: &crate::storage::ipfilter_edits::IpFilterEdits,
+) {
+    own_the_live_list_if_loaded(state);
+    edit.apply(&mut state.ip_filter);
+    rest.apply(&mut state.ip_filter);
+    keep_range_edit(state, edit);
+}
+
+/// Before an edit by hand: whether the installed list is in, or there is none,
+/// so that the live list is what there is to edit and save. If not, it is being
+/// read.
+///
+/// The filter is ready then as well. With no list installed, an edit in the
+/// first seconds used to leave it waiting for the startup load, which passes
+/// over a list already edited, and so everyone blocked until a restart.
+fn own_the_live_list_if_loaded(state: &mut NetworkState) -> bool {
+    let loaded = ensure_ipfilter_loading(state);
+    if loaded {
+        state.ip_filter.mark_loaded_from_disk();
+        state.ip_filter.mark_ranges_ready();
+    }
+    loaded
 }
 
 /// Record an edit just made to the live list, and save the list; or, while
@@ -1322,7 +1374,7 @@ mod tests {
         let path = dir.join("ipfilter.dat");
         let ip = |a, b, c, d| std::net::Ipv4Addr::new(a, b, c, d);
         crate::storage::ipfilter_edits::update(&dir, |edits| {
-            edits.record_remove(u32::from(ip(1, 0, 0, 0)), u32::from(ip(1, 0, 0, 255)));
+            edits.record_remove(u32::from(ip(1, 0, 0, 0)), u32::from(ip(1, 0, 0, 255)), "List".into());
             edits.record_add(u32::from(ip(9, 9, 9, 0)), u32::from(ip(9, 9, 9, 255)), "mine".into());
         });
         std::fs::write(
@@ -1410,10 +1462,13 @@ mod tests {
             start: added.0,
             end: added.1,
             description: "mine".into(),
+            under: Vec::new(),
         }));
-        loads
-            .log
-            .push(LoggedEdit::Applied(RangeEdit::Remove { start: removed.0, end: removed.1 }));
+        loads.log.push(LoggedEdit::Applied(RangeEdit::Remove {
+            start: removed.0,
+            end: removed.1,
+            description: String::new(),
+        }));
         live.set_block_private(true);
 
         let request = loads.finish_running().unwrap();
@@ -1448,6 +1503,7 @@ mod tests {
             start: range(ONE).0,
             end: range(ONE).1,
             description: "again".into(),
+            under: Vec::new(),
         };
         loads.log.push(LoggedEdit::Applied(again.clone()));
         assert!(rx.try_recv().is_err() && loads.awaits_remove());
@@ -1456,10 +1512,10 @@ mod tests {
         let (_, replayed) = loads.install(&mut live, list(&[ONE]), &request.kind);
         assert!(!live.is_blocked(TWO));
         assert!(live.is_blocked(ONE));
-        assert_eq!(
-            replayed.record,
-            [RangeEdit::Remove { start: range(ONE).0, end: range(ONE).1 }, again]
-        );
+        let [RangeEdit::Remove { start, end, .. }, then] = &replayed.record[..] else {
+            panic!("not a removal and what came after it: {:?}", replayed.record);
+        };
+        assert_eq!(((*start, *end), then), (range(ONE), &again));
         for (tx, removed) in replayed.answers {
             let _ = tx.send(removed);
         }
@@ -1471,7 +1527,7 @@ mod tests {
     fn edits_made_during_a_failed_load_do_not_save_the_old_list() {
         let edit = || {
             let (start, end) = range(NINE);
-            LoggedEdit::Applied(RangeEdit::Remove { start, end })
+            LoggedEdit::Applied(RangeEdit::TakeBack { start, end, under: Vec::new() })
         };
         let mut loads = loads();
         loads.log.push(edit());
@@ -1555,6 +1611,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A range added over some the list had takes only itself away again, and
+    /// not another of the user's that overlaps it.
+    #[test]
+    fn taking_an_added_range_back_leaves_what_the_list_had_there() {
+        let mut edits = crate::storage::ipfilter_edits::IpFilterEdits::default();
+        let mut live = IpFilter::new(true, false);
+        live.add_ranges([(5, 12, "list".to_string()), (90, 95, "list".to_string())]);
+        live.mark_ranges_ready();
+        for (start, end) in [(10, 50), (40, 60)] {
+            let under = live.rows_within(start, end, 100);
+            let edit = RangeEdit::Add { start, end, description: "mine".into(), under };
+            edit.apply(&mut live);
+            edit.record(&mut edits);
+        }
+        let under = edits.added[0].took.iter().map(|r| (r.start, r.end, r.description.clone())).collect();
+        let back = RangeEdit::TakeBack { start: 10, end: 50, under };
+        back.apply(&mut live);
+        back.record(&mut edits);
+        edits.apply(&mut live);
+        let left: Vec<_> = live.rows_within(0, 100, 100).into_iter().map(|(start, end, _)| (start, end)).collect();
+        assert_eq!(left, [(5, 12), (40, 60), (90, 95)]);
+    }
+
     #[test]
     fn edits_are_recorded_in_the_order_they_were_made() {
         let dir = std::env::temp_dir().join(format!(
@@ -1565,8 +1644,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (start, end) = range(ONE);
         unsaved_range_edits().extend([
-            (dir.clone(), RangeEdit::Remove { start, end }),
-            (dir.clone(), RangeEdit::Add { start, end, description: "mine".into() }),
+            (dir.clone(), RangeEdit::Remove { start, end, description: String::new() }),
+            (dir.clone(), RangeEdit::Add { start, end, description: "mine".into(), under: Vec::new() }),
         ]);
         save_range_edits(&dir);
         let edits = crate::storage::ipfilter_edits::load(&dir);
@@ -1598,7 +1677,8 @@ mod tests {
             .unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > 0);
 
-        assert!(filter.remove_range("5.6.7.0", "5.6.7.255"));
+        let row = ["5.6.7.0", "5.6.7.255"].map(|ip| ip.parse().unwrap());
+        assert_eq!(filter.remove_range(row[0], row[1]).as_deref(), Some("leecher"));
         spawn_ordered_ipfilter_write(path.clone(), filter.canonical_dat_bytes())
             .await
             .unwrap();
