@@ -260,7 +260,7 @@ libc = "0.2"
 # Linux, where its GTK dialog would wait on the main context the event loop
 # already holds.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"], optional = true }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["apple-native"] }
