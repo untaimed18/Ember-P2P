@@ -3965,6 +3965,55 @@ fn ember_publish_instant_keeps_a_stamp_still_inside_the_interval() {
     );
 }
 
+#[test]
+fn a_sleep_or_a_clock_change_is_one_step_and_short_ones_add_up() {
+    let secs = std::time::Duration::from_secs;
+    let start = std::time::Instant::now();
+    let mut clock = EmberPublishClock::default();
+    assert_eq!(clock.step(1_000_000, start), None, "the first reading only anchors");
+    assert_eq!(clock.step(1_000_060, start + secs(60)), None);
+    assert_eq!(clock.step(1_028_860, start + secs(60)), Some(28_800), "slept eight hours");
+    assert_eq!(clock.step(1_028_920, start + secs(120)), None, "reported once");
+    assert_eq!(clock.step(1_029_120, start + secs(120)), None, "200 s is short");
+    assert_eq!(clock.step(1_029_320, start + secs(120)), Some(400), "but two add up");
+    assert_eq!(clock.step(1_022_120, start + secs(120)), Some(-7_200), "set back");
+}
+
+#[test]
+fn due_times_follow_the_wall_clock_after_a_sleep() {
+    let hours = |h: u64| std::time::Duration::from_secs(h * 3600);
+    // Well past boot, so an overdue time can be expressed.
+    let now = std::time::Instant::now() + hours(48);
+    let now_unix = 1_800_000_000i64;
+    let placed = |h: u64| (now_unix - (h * 3600) as i64) as u32;
+    let (overdue, later, put_off) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+    // Placed 13 and 9 hours ago, eight of those asleep.
+    let stamps = HashMap::from([(overdue, placed(13)), (later, placed(9))]);
+    let before = HashMap::from([
+        (overdue, now + hours(7)),
+        (later, now + hours(11)),
+        (put_off, now + hours(9)),
+    ]);
+
+    let mut due = before.clone();
+    resync_ember_due_times(&mut due, &stamps, EMBER_KEYWORD_REPUBLISH, 8 * 3600, now_unix, now);
+    assert_eq!(due[&overdue], now - hours(1));
+    assert_eq!(due[&later], now + hours(3));
+    assert_eq!(due[&put_off], now + hours(1), "never placed: the sleep counts towards its wait");
+
+    // Set back: what a wrong clock put off is due, what was placed never moves later.
+    let mut due = before.clone();
+    let fresh = HashMap::from([(overdue, placed(0)), (later, placed(0))]);
+    resync_ember_due_times(&mut due, &fresh, EMBER_KEYWORD_REPUBLISH, -7_200, now_unix, now);
+    assert!(!due.contains_key(&put_off));
+    assert_eq!(due[&overdue], before[&overdue]);
+
+    // A file with no due time is due already, and must not gain one.
+    let mut none = HashMap::new();
+    resync_ember_due_times(&mut none, &stamps, EMBER_KEYWORD_REPUBLISH, 8 * 3600, now_unix, now);
+    assert!(none.is_empty());
+}
+
 /// `Instant` counts from boot on Windows, so a stamp from before the boot has
 /// no `Instant` of its own. Representing the schedule as a deadline is what
 /// keeps an app started at login from treating the whole library as never

@@ -393,6 +393,105 @@ pub(super) fn ember_publish_instant(
     (!remaining.is_zero()).then(|| now_inst + remaining)
 }
 
+/// How far the wall clock may drift from the monotonic one before the publish
+/// schedule is moved after it.
+const EMBER_CLOCK_STEP_SECS: i64 = 300;
+
+/// The wall clock and the monotonic one, read together. Records age by the
+/// first and republishes are timed by the second, which stops while Linux
+/// sleeps and does not follow a corrected clock.
+#[derive(Debug, Default)]
+pub(super) struct EmberPublishClock {
+    anchor: Option<(i64, std::time::Instant)>,
+}
+
+impl EmberPublishClock {
+    /// Seconds the wall clock has moved beyond the monotonic one since the last
+    /// step, once that is enough to matter; negative when set back. Short sleeps
+    /// add up, as the anchor moves only when a step is reported.
+    pub(super) fn step(&mut self, now_unix: i64, now: std::time::Instant) -> Option<i64> {
+        let Some((unix, at)) = self.anchor else {
+            self.anchor = Some((now_unix, now));
+            return None;
+        };
+        let elapsed = i64::try_from(now.saturating_duration_since(at).as_secs()).unwrap_or(i64::MAX);
+        let step = now_unix.saturating_sub(unix).saturating_sub(elapsed);
+        if step.unsigned_abs() < EMBER_CLOCK_STEP_SECS.unsigned_abs() {
+            return None;
+        }
+        self.anchor = Some((now_unix, now));
+        Some(step)
+    }
+}
+
+/// When a file placed at `last_unix` falls due, in the past if it is overdue,
+/// so the longest overdue still goes first. `None` when no `Instant` is that old.
+fn ember_due_since(
+    last_unix: u32,
+    now_unix: i64,
+    now: std::time::Instant,
+    interval: std::time::Duration,
+) -> Option<std::time::Instant> {
+    let elapsed = std::time::Duration::from_secs((now_unix.max(0) as u64).saturating_sub(u64::from(last_unix)));
+    match interval.checked_sub(elapsed) {
+        Some(left) => now.checked_add(left),
+        None => now.checked_sub(elapsed.saturating_sub(interval)),
+    }
+}
+
+/// Bring due times forward after the wall clock moved `step` seconds. Never
+/// later, and never for a file without one, which is due already. A file never
+/// placed was only put off: a sleep counts towards its wait, and a clock set
+/// back ends it, since storers refused what the wrong clock dated.
+pub(super) fn resync_ember_due_times(
+    due_at: &mut HashMap<[u8; 16], std::time::Instant>,
+    placed_unix: &HashMap<[u8; 16], u32>,
+    interval: std::time::Duration,
+    step: i64,
+    now_unix: i64,
+    now: std::time::Instant,
+) {
+    due_at.retain(|file, due| {
+        let moved = match placed_unix.get(file) {
+            Some(last) => ember_due_since(*last, now_unix, now, interval),
+            None => u64::try_from(step)
+                .ok()
+                .and_then(|secs| due.checked_sub(std::time::Duration::from_secs(secs))),
+        };
+        let Some(moved) = moved else {
+            return false;
+        };
+        *due = (*due).min(moved);
+        true
+    });
+}
+
+/// [`resync_ember_due_times`] for both schedules, when the clocks have parted.
+/// The per-tick budgets spread a large library out, as after a restart.
+pub(super) fn resync_ember_publish_schedule(state: &mut NetworkState) {
+    let (now_unix, now) = (chrono::Utc::now().timestamp(), std::time::Instant::now());
+    let Some(step) = state.ember_publish_clock.step(now_unix, now) else {
+        return;
+    };
+    info!("Ember: the clock moved {step}s against the publish schedule (sleep or a clock change); bringing it up to date");
+    resync_ember_due_times(
+        &mut state.ember_source_publish_at,
+        &state.ember_source_publish_unix,
+        EMBER_SOURCE_REPUBLISH,
+        step,
+        now_unix,
+        now,
+    );
+    resync_ember_due_times(
+        &mut state.ember_keyword_publish_at,
+        &state.ember_keyword_publish_unix,
+        EMBER_KEYWORD_REPUBLISH,
+        step,
+        now_unix,
+        now,
+    );
+}
+
 /// Load the persisted publish stamps into the in-session schedule.
 ///
 /// `source_valid_since` is when our source records' address last changed (see
@@ -605,11 +704,46 @@ mod ember_publish_hydration_tests {
         let b = Ipv4Addr::new(198, 51, 100, 9);
         let mut address = EmberSourceAddress::default();
         assert!(address.adopt(a, 1_000));
-        assert_eq!(address, EmberSourceAddress { ip: Some(a), since: 1_000 });
+        assert_eq!(address, EmberSourceAddress { ip: Some(a), since: 1_000, ..Default::default() });
         assert!(!address.adopt(a, 2_000), "the same address is not a move");
         assert_eq!(address.since, 1_000, "and keeps its original date");
         assert!(address.adopt(b, 3_000));
-        assert_eq!(address, EmberSourceAddress { ip: Some(b), since: 3_000 });
+        assert_eq!(address, EmberSourceAddress { ip: Some(b), since: 3_000, ..Default::default() });
+    }
+
+    #[test]
+    fn a_changed_port_or_verdict_republishes_once_and_an_unknown_one_does_not() {
+        let mut a = EmberSourceAddress::default();
+        assert!(!a.adopt_reach(4662, None, 10_000), "never saved: noted, not a move");
+        assert_eq!((a.tcp_port, a.since), (Some(4662), 0));
+        assert!(a.adopt_reach(5000, None, 20_000));
+        assert!(!a.adopt_reach(6000, None, 20_300), "inside the floor");
+        assert_eq!(a.tcp_port, Some(5000), "and not taken up, so it is asked again");
+        assert!(a.adopt_reach(6000, None, 20_600));
+
+        let mut relayed = EmberSourceAddress { firewalled: Some(true), ..Default::default() };
+        assert!(!relayed.adopt_reach(7000, None, 30_000), "untested is not open");
+        assert!(!relayed.adopt_reach(7001, Some(true), 30_000), "nobody dials the port");
+        assert!(relayed.adopt_reach(7001, Some(false), 30_000));
+        assert_eq!(relayed.tcp_port, Some(7001));
+    }
+
+    #[test]
+    fn the_configured_port_is_not_taken_for_the_outside_one_too_soon() {
+        let minute = std::time::Duration::from_secs(60);
+        assert!(!ember_port_settled(None, None, true, minute));
+        assert!(ember_port_settled(Some(4662), None, true, minute));
+        assert!(ember_port_settled(None, Some(40_123), true, minute));
+        assert!(ember_port_settled(None, None, false, minute), "nothing will report one");
+        assert!(ember_port_settled(None, None, true, EMBER_PORT_SETTLE));
+    }
+
+    #[test]
+    fn an_address_file_without_a_port_still_loads() {
+        let old: EmberSourceAddress =
+            serde_json::from_slice(br#"{"ip":"203.0.113.7","since":1700000000}"#).expect("old file");
+        assert_eq!(old.ip, Some(Ipv4Addr::new(203, 0, 113, 7)));
+        assert_eq!((old.since, old.tcp_port, old.firewalled), (1_700_000_000, None, None));
     }
 
     #[test]
@@ -626,6 +760,8 @@ mod ember_publish_hydration_tests {
         let saved = EmberSourceAddress {
             ip: Some(Ipv4Addr::new(203, 0, 113, 7)),
             since: 1_700_000_000,
+            tcp_port: Some(4662),
+            firewalled: Some(false),
         };
         save_ember_source_address(&path, &saved);
         assert_eq!(load_ember_source_address(&path), saved);
@@ -667,6 +803,10 @@ pub(super) fn sync_ember_publish_to_known(
     sync_ember_keyword_publish_to_known(keyword_unix, known_files);
 }
 
+/// Least time between two republishes of the library over a changed port or
+/// verdict, so one that keeps changing cannot republish it every few minutes.
+const EMBER_REACH_REPUBLISH_FLOOR_SECS: i64 = 600;
+
 impl EmberSourceAddress {
     /// Take `ip` as the address source records are published under from
     /// `now_unix` on. Returns whether that is a change, including from no
@@ -676,11 +816,39 @@ impl EmberSourceAddress {
         if self.ip == Some(ip) {
             return false;
         }
-        *self = Self {
-            ip: Some(ip),
-            since: now_unix,
-        };
+        self.ip = Some(ip);
+        self.since = now_unix;
         true
+    }
+
+    /// Whether the records out say something else than `tcp_port` and
+    /// `firewalled` (`None`: not tested). What was never saved has not moved.
+    fn reach_moved(&self, tcp_port: u16, firewalled: Option<bool>) -> bool {
+        let verdict_moved = self.firewalled.is_some() && firewalled.is_some() && self.firewalled != firewalled;
+        let relayed = firewalled.or(self.firewalled) == Some(true);
+        verdict_moved || (!relayed && self.tcp_port.is_some_and(|port| port != tcp_port))
+    }
+
+    fn set_reach(&mut self, tcp_port: u16, firewalled: Option<bool>) {
+        self.firewalled = firewalled.or(self.firewalled);
+        if self.firewalled != Some(true) {
+            self.tcp_port = Some(tcp_port);
+        }
+    }
+
+    /// Take up `tcp_port` and `firewalled`. Returns whether the records out are
+    /// wrong now. Within the floor nothing is taken up, so a later pass asks
+    /// again.
+    pub(super) fn adopt_reach(&mut self, tcp_port: u16, firewalled: Option<bool>, now_unix: i64) -> bool {
+        let moved = self.reach_moved(tcp_port, firewalled);
+        if moved {
+            if (0..EMBER_REACH_REPUBLISH_FLOOR_SECS).contains(&now_unix.saturating_sub(self.since)) {
+                return false;
+            }
+            self.since = now_unix;
+        }
+        self.set_reach(tcp_port, firewalled);
+        moved
     }
 }
 
@@ -725,6 +893,12 @@ pub(super) fn note_ember_source_address(state: &mut NetworkState, ip: Ipv4Addr) 
         return;
     }
     state.ember_source_address_dirty = true;
+    void_ember_source_publishes(state);
+}
+
+/// Make every source record due again and let go of those not yet settled. See
+/// [`note_ember_source_address`].
+fn void_ember_source_publishes(state: &mut NetworkState) {
     state.ember_source_publish_at.clear();
     state
         .ember_batch_publish
@@ -742,6 +916,58 @@ pub(super) fn note_ember_source_address(state: &mut NetworkState, ip: Ipv4Addr) 
     state
         .ember_publish_partial
         .retain(|(_, kind), _| *kind != EmberPublishKind::Source);
+}
+
+/// How long after the start the port seen from outside may still be unknown:
+/// STUN reports a remapped one only once something is connected, and then twice.
+const EMBER_PORT_SETTLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether the TCP port we advertise can be held against the saved one. Until
+/// UPnP or STUN has reported it is only the configured port, and a node behind a
+/// router that remaps it would replace right records with wrong ones at every
+/// start.
+fn ember_port_settled(
+    upnp: Option<u16>,
+    stun: Option<u16>,
+    stun_enabled: bool,
+    since_start: std::time::Duration,
+) -> bool {
+    upnp.is_some() || stun.is_some() || !stun_enabled || since_start >= EMBER_PORT_SETTLE
+}
+
+/// Publish the library again when our TCP port or its verdict is no longer what
+/// the records out say, whether it changed in this session or between two.
+fn note_ember_source_reach(state: &mut NetworkState, tcp_port: u16, firewalled: Option<bool>) {
+    if !ember_port_settled(
+        state.upnp_tcp_port,
+        state.external_tcp_port,
+        state.stun_keepalive_enabled,
+        state.session_started.elapsed(),
+    ) {
+        return;
+    }
+    let seen = (tcp_port, firewalled);
+    let settled = state.ember_source_reach_seen.replace(seen) == Some(seen);
+    if !settled || tcp_port == 0 {
+        return;
+    }
+    let before = state.ember_source_address;
+    let moved = state
+        .ember_source_address
+        .adopt_reach(tcp_port, firewalled, chrono::Utc::now().timestamp());
+    state.ember_source_address_dirty |= state.ember_source_address != before;
+    if moved {
+        info!("Ember: our TCP port or its firewall state changed; publishing source records again");
+        void_ember_source_publishes(state);
+    }
+}
+
+/// Take up what source records say from now on where the caller has already made
+/// the library due, so that [`note_ember_source_reach`] does not do it again.
+fn record_ember_source_reach(state: &mut NetworkState, tcp_port: u16, firewalled: bool) {
+    state.ember_source_address.set_reach(tcp_port, Some(firewalled));
+    state.ember_source_address.since = chrono::Utc::now().timestamp();
+    state.ember_source_address_dirty = true;
 }
 
 /// How often we re-announce an Ember DHT *source* record for each shared
@@ -3916,7 +4142,9 @@ pub(super) fn ember_reachability_recheck_due(state: &NetworkState) -> bool {
         diag.ember_dht_udp_unreachable,
         shown_relayed,
         ember_known_ipv4(state).is_some(),
-        ember_tcp_firewalled(state),
+        // As the publisher has it: a lapsed verdict does not end a relay, and
+        // calling for a tick over one would call for the next as well.
+        ember_tcp_verdict(state) != Some(false),
         state.udp_firewalled,
         state.firewall_checker.udp_status() != crate::network::kad::firewall::FirewallStatus::Unknown,
         ember_udp_reachable(state),
@@ -4113,7 +4341,9 @@ pub(super) async fn maybe_publish_ember_sources(
     // Refresh firewall-awareness gauges every tick (slice 15), even when
     // we skip publishing (empty table / no IP yet).
     let tcp_verdict = ember_tcp_verdict(state);
-    let firewalled_like = tcp_verdict == Some(true);
+    // A verdict that lapsed, as the outside probe's does when our address moves,
+    // is not an open port: a relay in use is kept until something finds it open.
+    let firewalled_like = tcp_verdict == Some(true) || (tcp_verdict.is_none() && state.ember_relaying);
     // SOURCE_FLAG_FIREWALLED tells downloaders not to TCP-dial. That is a TCP
     // fact: LowID, or KAD/server concluding Firewalled. The pessimistic
     // startup `state.firewalled` (`!upnp_success`) is not — Ember-only never
@@ -4153,6 +4383,7 @@ pub(super) async fn maybe_publish_ember_sources(
     state.ember_storer_refusals.prune(std::time::Instant::now());
     // Before either publisher reads the sets; the keyword pass follows this one.
     refresh_ember_publish_targets(state);
+    note_ember_source_reach(state, tcp_port, tcp_verdict);
 
     let known_ipv4 = ember_known_ipv4(state);
     // The HighIDs named in the trailers — and the only contacts we PROXY_STORE.
@@ -4184,7 +4415,7 @@ pub(super) async fn maybe_publish_ember_sources(
         state.ember_diagnostics.ember_dht_waiting_buddy,
         state.ember_diagnostics.ember_dht_firewalled_publishing,
     ) = ember_reachability_flags(known_ipv4.is_some(), firewalled_like, !named_buddies.is_empty());
-    state.ember_diagnostics.ember_dht_reachability_known = tcp_verdict.is_some();
+    state.ember_diagnostics.ember_dht_reachability_known = tcp_verdict.is_some() || firewalled_like;
     // Nobody is our buddy while we wait for one, so nobody is kept reachable
     // for. The records already out still name the last ones, so the next
     // buddies named make them due again only where they are others, or moved.
@@ -4283,9 +4514,10 @@ pub(super) async fn maybe_publish_ember_sources(
                 .map(|(contact, buddy)| EmberRecordBuddy::named(contact, buddy))
                 .collect();
             if !state.ember_relaying {
-                state.ember_source_publish_at.clear();
+                void_ember_source_publishes(state);
                 state.ember_record_buddies.clear();
                 state.ember_relaying = true;
+                record_ember_source_reach(state, tcp_port, true);
             } else {
                 let gone: Vec<[u8; 16]> = state
                     .ember_record_buddies
@@ -4339,8 +4571,9 @@ pub(super) async fn maybe_publish_ember_sources(
             // firewalled would keep searchers on the relay until their
             // republish.
             state.ember_record_buddies.clear();
-            state.ember_source_publish_at.clear();
+            void_ember_source_publishes(state);
             drop_ember_proxy_asks(state, |_| true);
+            record_ember_source_reach(state, tcp_port, false);
         }
     }
 

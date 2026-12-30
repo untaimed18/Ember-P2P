@@ -620,6 +620,9 @@ pub(super) fn fault_ember_search_contact(
     {
         return;
     }
+    if !ember_silence_counts(state, &queried.node_id, sent_unix) {
+        return;
+    }
     let now = chrono::Utc::now().timestamp();
     if !state.ember_contact_silence.take_strike(&queried.node_id, sent_unix, now) {
         return;
@@ -679,6 +682,43 @@ pub(super) fn ember_ping_timeout_is_a_fault(last_seen: Option<i64>, sent_unix: i
         Some(seen) => seen < sent_unix,
         None => false,
     }
+}
+
+/// Whether silence since `sent_unix` may be held against a contact, given when
+/// anything at all was last heard (`heard_unix`).
+///
+/// While nobody is heard the silence is our own connection's: a drop of a few
+/// minutes used to cost good contacts, and thirteen all of them. Only for a
+/// contact that has answered us: leads must go on failing, or a cold node never
+/// gets past its dead seeds. Past [`EMBER_DISCONNECT_SECS`] it counts again, so
+/// a table whose contacts are all gone still empties and bootstraps afresh, but
+/// not before `slept_until`, as silence we slept through says nothing.
+pub(super) fn ember_silence_is_theirs(
+    verified: bool,
+    heard_unix: i64,
+    sent_unix: i64,
+    now_unix: i64,
+    slept_until: i64,
+) -> bool {
+    !verified
+        || heard_unix >= sent_unix
+        || (now_unix >= slept_until && now_unix.saturating_sub(heard_unix) > EMBER_DISCONNECT_SECS)
+}
+
+/// [`ember_silence_is_theirs`] for the running state. KAD shares our socket, so
+/// a KAD packet shows our connection is up as well as an Ember one does.
+pub(super) fn ember_silence_counts(
+    state: &NetworkState,
+    node_id: &ember::dht::EmberNodeId,
+    sent_unix: i64,
+) -> bool {
+    let verified = state.ember_dht.contact_for(node_id).is_some_and(|c| c.is_verified());
+    let heard = state
+        .ember_last_inbound
+        .max(state.last_kad_contact)
+        .unwrap_or(state.ember_started_at);
+    let now = chrono::Utc::now().timestamp();
+    ember_silence_is_theirs(verified, heard, sent_unix, now, state.ember_stale_purge_held_until)
 }
 
 /// Build the pending-ping record, choosing the deadline from whether the frame
@@ -1812,16 +1852,15 @@ pub(super) async fn probe_bucket_oldest(
                 .ember_diagnostics
                 .ember_dht_liveness_pings_sent
                 .saturating_add(1);
-        } else if !sent {
+        } else if !sent && ember_silence_counts(state, oldest_id, now - EMBER_MAINT_INTERVAL.as_secs() as i64) {
             // A probe that never left the machine records no pending entry, so
             // the timeout sweep cannot fault this contact either — and this is
             // the path that services bucket pressure, so the newcomer waiting
             // in the replacement cache is waiting on a promotion that can only
-            // come from the incumbent being faulted. An address family the
-            // socket cannot dial (an IPv6 contact learned by gossip on an IPv4
-            // socket) fails here every time, and the liveness sweep will not
-            // cover it while it is still recent enough not to be due a ping.
-            // Same reasoning as the unreachable arm in `ping_ember_contact`.
+            // come from the incumbent being faulted, and the liveness sweep
+            // will not cover it while it is still recent enough not to be due a
+            // ping. But with our own connection down every send fails, so only
+            // while somebody was heard in the last minute.
             fault_ember_contact(state, oldest_id, "unreachable");
         }
     }
@@ -2531,16 +2570,17 @@ pub(super) async fn run_ember_maintenance(
                 .ember_diagnostics
                 .ember_dht_liveness_pings_sent
                 .saturating_add(1);
-        } else if !send_ok {
+        } else if !send_ok
+            && ember_silence_counts(state, &contact.node_id, now - EMBER_MAINT_INTERVAL.as_secs() as i64)
+        {
             // A contact we cannot even transmit to is as dead as one that
             // never answers, and it is the only case the timeout sweep can't
             // see: with no pending entry recorded, nothing would ever fault
             // it. It would then hold its bucket slot forever, and because a
             // full bucket makes every newcomer wait on a probe to the oldest
             // contact, one unreachable entry can keep real peers out
-            // permanently. An address family the socket cannot dial (an IPv6
-            // contact learned by gossip on an IPv4 socket) fails here every
-            // single time.
+            // permanently. Only while somebody was heard in the last minute:
+            // with our own connection down every send fails.
             fault_ember_contact(state, &contact.node_id, "unreachable");
         }
     }
@@ -3892,6 +3932,32 @@ mod contact_silence_tests {
     use std::time::{Duration, Instant};
 
     const NODE: ember::dht::EmberNodeId = ember::dht::EmberNodeId([0x42; 16]);
+
+    /// Losing our own connection for a while strikes nobody, and one stray
+    /// packet lets only what was asked before it count.
+    #[test]
+    fn our_own_outage_strikes_nobody() {
+        let mut silence = ContactSilence::default();
+        let heard = 1_000;
+        for sent in [1_005, 1_015, 1_025] {
+            let counts = ember_silence_is_theirs(true, heard, sent, sent + 5, 0);
+            assert!(!(counts && silence.take_strike(&NODE, sent, sent + 5)));
+        }
+        assert!(ember_silence_is_theirs(true, 1_030, 1_028, 1_033, 0));
+        assert!(!ember_silence_is_theirs(true, 1_030, 1_035, 1_040, 0));
+        assert!(ember_silence_is_theirs(false, heard, heard + 5, heard + 10, 0), "a lead");
+    }
+
+    /// A node whose contacts really are all gone still lets go of them, though
+    /// not for silence it slept through.
+    #[test]
+    fn a_table_of_dead_contacts_still_empties() {
+        let heard = 1_000;
+        let late = heard + EMBER_DISCONNECT_SECS + 1;
+        assert!(!ember_silence_is_theirs(true, heard, late - 21, late - 1, 0));
+        assert!(ember_silence_is_theirs(true, heard, late - 20, late, 0));
+        assert!(!ember_silence_is_theirs(true, heard, late - 20, late, late + 60), "just woken");
+    }
 
     /// Lookups that were waiting on one contact at once strike it once between
     /// them. One that stays silent is struck again by whatever is sent next, so

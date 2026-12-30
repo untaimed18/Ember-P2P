@@ -10,6 +10,8 @@ pub(in crate::network) async fn on_publish_tick(
     settings: &AppSettings,
     known_files: &mut KnownFileList,
 ) {
+    resync_ember_publish_schedule(state);
+
     // Ember DHT source publishing (slice 9) runs independently of
     // KAD connectivity, so it must come before the KAD-status gate
     // and the KAD-routing-table check below: it works on a

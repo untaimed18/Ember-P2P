@@ -104,6 +104,30 @@ impl FirewallChecker {
         self.checking
     }
 
+    /// Forget that our ports were proven open under an address we no longer
+    /// have, and make the next check due at once. `keep_tcp` when an eD2K
+    /// server's HighID proves TCP at the new address.
+    ///
+    /// `Firewalled` stays: any later proof lifts it, and dropping it would cost
+    /// a firewalled node its buddy.
+    pub fn forget_open_verdicts(&mut self, keep_tcp: bool) {
+        if !keep_tcp {
+            if self.tcp_status == FirewallStatus::Open {
+                self.tcp_status = FirewallStatus::Unknown;
+            }
+            self.tcp_responses_received = 0;
+        }
+        if self.udp_status == FirewallStatus::Open {
+            self.udp_status = FirewallStatus::Unknown;
+        }
+        self.udp_firewall_succeeded = false;
+        // The old NAT's port, which the next probes would be sent to.
+        self.external_udp_port = None;
+        self.udp_port_votes.clear();
+        self.silent_udp_cycles = 0;
+        self.last_check_start = 0;
+    }
+
     pub fn start_check(&mut self) {
         let now = chrono::Utc::now().timestamp();
         self.checking = true;
@@ -510,6 +534,32 @@ pub fn can_advertise_direct_udp_callback(tcp: FirewallStatus, udp: FirewallStatu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_move_forgets_open_ports_and_tests_them_again() {
+        let mut fw = FirewallChecker::new();
+        fw.start_check();
+        fw.handle_tcp_connect_back();
+        fw.handle_udp_firewall_result(true);
+        fw.record_tcp_request_sent(Ipv4Addr::new(8, 8, 8, 8));
+        fw.last_check_start -= RESPONSE_WINDOW_SECS;
+        assert!(fw.evaluate());
+
+        fw.forget_open_verdicts(true);
+        assert_eq!(fw.tcp_status(), FirewallStatus::Open, "HighID proves it");
+        assert_eq!(fw.udp_status(), FirewallStatus::Unknown);
+        fw.forget_open_verdicts(false);
+        assert_eq!(fw.tcp_status(), FirewallStatus::Unknown);
+        assert!(fw.should_recheck());
+
+        fw.start_check();
+        fw.record_tcp_request_sent(Ipv4Addr::new(8, 8, 8, 8));
+        fw.last_check_start -= RESPONSE_WINDOW_SECS;
+        assert!(fw.evaluate());
+        assert!(fw.tcp_firewalled(), "closed on the new network");
+        fw.forget_open_verdicts(false);
+        assert!(fw.tcp_firewalled(), "a closed verdict keeps its buddy");
+    }
 
     #[test]
     fn note_tcp_firewalled_does_not_wipe_connect_back_open() {

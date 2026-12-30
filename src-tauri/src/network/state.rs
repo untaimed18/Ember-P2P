@@ -107,8 +107,8 @@ pub(super) struct EmberVerifiedHighwater {
     pub(super) alltime: u32,
 }
 
-/// The external address our Ember source records are published under, and the
-/// unix time it became that address.
+/// The external address our Ember source records are published under, what
+/// they say of our TCP port, and the unix time either last changed.
 ///
 /// Persisted because the publish stamps in known.met outlive the session: on
 /// the next launch this says which of them still vouch for records naming the
@@ -119,6 +119,13 @@ pub(super) struct EmberSourceAddress {
     pub(super) ip: Option<Ipv4Addr>,
     #[serde(default)]
     pub(super) since: i64,
+    /// The TCP port those records name. `None` when not known, as in a file
+    /// from before 1.9.5; not kept up while firewalled, when nobody dials it.
+    #[serde(default)]
+    pub(super) tcp_port: Option<u16>,
+    /// Whether they say we are firewalled. `None` until there is a verdict.
+    #[serde(default)]
+    pub(super) firewalled: Option<bool>,
 }
 
 /// Returned by the network task when an iterative `FIND_VALUE` lookup has
@@ -1165,6 +1172,13 @@ pub(super) struct NetworkState {
     /// disconnect clears the address until STUN reports the same one again.
     /// See [`reach_evidence_survives`].
     pub(super) ember_reach_external_ip: Option<Ipv4Addr>,
+    /// When `external_ip` last changed.
+    pub(super) external_ip_since: std::time::Instant,
+    /// The address the firewall checker's verdicts are about, and when a move
+    /// away from it last had them forgotten. See
+    /// [`forget_port_verdicts_after_move`].
+    pub(super) port_verdicts_ip: Option<Ipv4Addr>,
+    pub(super) port_verdicts_forgotten_at: Option<std::time::Instant>,
     /// The address our source records carry. Unlike `external_ip` this is
     /// never cleared: an address that is unknown for a while has not moved.
     pub(super) ember_source_address: EmberSourceAddress,
@@ -1574,6 +1588,9 @@ pub(super) struct NetworkState {
     /// Whether a buddy has been named since the session began or we were last
     /// reachable: until then the records out name none we relay through.
     pub(super) ember_relaying: bool,
+    /// Our TCP port and its verdict as the last publish pass saw them. A change
+    /// counts once two passes in a row agree on it.
+    pub(super) ember_source_reach_seen: Option<(u16, Option<bool>)>,
     /// Files the last firewalled publish pass could have kept on, for how
     /// many buddies the next one names.
     pub(super) ember_relayed_publishable: usize,
@@ -1587,6 +1604,9 @@ pub(super) struct NetworkState {
     /// Unix-second copy of the keyword-publish stamps, written to known.met
     /// so a restart does not republish every keyword on launch.
     pub(super) ember_keyword_publish_unix: HashMap<[u8; 16], u32>,
+    /// Tells when the wall clock has parted from the one the two schedules
+    /// above run on. See [`resync_ember_publish_schedule`].
+    pub(super) ember_publish_clock: super::ember_publishing::EmberPublishClock,
     /// Shared files whose Ember DHT source record has been acknowledged by
     /// at least one storer, keyed by 16-byte eD2K hash. Drives the Library
     /// "Ember" badge, the same way `PublishManager`'s source timestamps

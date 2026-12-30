@@ -192,6 +192,8 @@ pub(in crate::network) async fn on_bootstrap_tick(
 
     tokio::task::yield_now().await;
 
+    forget_port_verdicts_after_move(state, app_handle);
+
     // Firewall detection using FirewallChecker. Requests go only to verified
     // contacts, so a check waits until there are enough of them: one started
     // with none sends nothing yet stamps its start, and the next would wait an

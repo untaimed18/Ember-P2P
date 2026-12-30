@@ -685,6 +685,83 @@ pub(super) fn reach_evidence_survives(
     }
 }
 
+/// How long a new external address must hold before it counts as a move.
+const PORT_VERDICT_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The least time between two resets, for an address that keeps changing.
+const PORT_VERDICT_FLOOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What becomes of the port verdicts, given the address they were earned under
+/// and the one we have now.
+#[derive(Debug, PartialEq, Eq)]
+enum PortVerdicts {
+    Keep,
+    /// The first address we learn is the one they are about.
+    Adopt,
+    Forget,
+}
+
+fn port_verdicts_after(
+    earned_under: Option<Ipv4Addr>,
+    external_ip: Option<Ipv4Addr>,
+    steady_for: std::time::Duration,
+    since_last: Option<std::time::Duration>,
+) -> PortVerdicts {
+    if external_ip.is_none() || external_ip == earned_under || steady_for < PORT_VERDICT_SETTLE {
+        return PortVerdicts::Keep;
+    }
+    if earned_under.is_none() {
+        return PortVerdicts::Adopt;
+    }
+    if since_last.is_some_and(|since| since < PORT_VERDICT_FLOOR) {
+        return PortVerdicts::Keep;
+    }
+    PortVerdicts::Forget
+}
+
+/// Test our ports again once our external address has moved: a port open on one
+/// network says nothing about the next, and taken for open it kept a node nobody
+/// could reach from looking for a relay until a restart. Not from
+/// [`set_external_ip`], as a HighID records its proof just before setting it.
+pub(super) fn forget_port_verdicts_after_move(state: &mut NetworkState, app_handle: &crate::host::AppHandle) {
+    if state.firewall_checker.is_checking() {
+        return;
+    }
+    // A LAN server's HighID is no move of our public address.
+    let ip = state.external_ip.filter(|ip| !crate::security::is_lan_or_cgnat_v4(*ip));
+    match port_verdicts_after(
+        state.port_verdicts_ip,
+        ip,
+        state.external_ip_since.elapsed(),
+        state.port_verdicts_forgotten_at.map(|at| at.elapsed()),
+    ) {
+        PortVerdicts::Keep => return,
+        PortVerdicts::Adopt => {
+            state.port_verdicts_ip = ip;
+            return;
+        }
+        PortVerdicts::Forget => {}
+    }
+    state.port_verdicts_ip = ip;
+    state.port_verdicts_forgotten_at = Some(std::time::Instant::now());
+    let highid = live_highid_external_ip(state) == ip;
+    info!("Our external address moved; testing our ports again (TCP kept: {highid})");
+    state.firewall_checker.forget_open_verdicts(highid);
+    state.udp_fw_verified = false;
+    clear_external_udp_for_firewall_recheck(state);
+    update_publish_manager_state(state);
+    state.stats.tcp_status = format!("{:?}", state.firewall_checker.tcp_status());
+    state.stats.udp_status = format!("{:?}", state.firewall_checker.udp_status());
+    let _ = app_handle.emit(
+        "firewall-status",
+        serde_json::json!({
+            "firewalled": state.firewalled,
+            "external_ip": state.stats.external_ip,
+            "tcp_status": state.stats.tcp_status,
+            "udp_status": state.stats.udp_status,
+        }),
+    );
+}
+
 /// Mutate `state.external_ip` AND publish the change to the shared atomic
 /// that long-lived subsystems (e.g. the upload listener's SecIdent path)
 /// read without holding a lock. Always use this instead of assigning to
@@ -699,6 +776,18 @@ pub(super) fn reach_evidence_survives(
 /// against the wrong one.
 pub(super) fn set_external_ip(state: &mut NetworkState, ip: Option<Ipv4Addr>) {
     if state.external_ip != ip {
+        state.external_ip_since = std::time::Instant::now();
+        // Peers know us at the old address, and a session may be gone with it.
+        if state.external_ip.is_some() && ip.is_some() {
+            state.ember_transport.suspect_all_sessions(std::time::Instant::now());
+            // Dialling them again must not say our port is open here too.
+            state.ember_dht.set_advertised_reach(None);
+        }
+        // A move in the first minute, such as a VPN coming up after us, is one
+        // too: what was proven by then was proven at the address we had.
+        if state.port_verdicts_ip.is_none() {
+            state.port_verdicts_ip = state.external_ip.filter(|ip| !crate::security::is_lan_or_cgnat_v4(*ip));
+        }
         state.server_list.invalidate_udp_keys_for_public_ip(ip);
         // An Ember source record embeds the address peers should dial, and is
         // only re-announced once `EMBER_SOURCE_REPUBLISH` has elapsed, so after
@@ -1266,6 +1355,19 @@ mod reach_evidence_tests {
 
     const A: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
     const B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+
+    #[test]
+    fn port_verdicts_go_only_when_a_new_address_has_held() {
+        let (brief, held) = (PORT_VERDICT_SETTLE / 2, PORT_VERDICT_SETTLE);
+        assert_eq!(port_verdicts_after(None, Some(A), brief, None), PortVerdicts::Keep);
+        assert_eq!(port_verdicts_after(None, Some(A), held, None), PortVerdicts::Adopt);
+        assert_eq!(port_verdicts_after(Some(A), None, held, None), PortVerdicts::Keep);
+        assert_eq!(port_verdicts_after(Some(A), Some(A), held, None), PortVerdicts::Keep);
+        assert_eq!(port_verdicts_after(Some(A), Some(B), brief, None), PortVerdicts::Keep, "flapping");
+        assert_eq!(port_verdicts_after(Some(A), Some(B), held, None), PortVerdicts::Forget);
+        assert_eq!(port_verdicts_after(Some(A), Some(B), held, Some(held)), PortVerdicts::Keep);
+        assert_eq!(port_verdicts_after(Some(A), Some(B), held, Some(PORT_VERDICT_FLOOR)), PortVerdicts::Forget);
+    }
 
     #[test]
     fn evidence_is_dropped_only_when_the_address_moves() {

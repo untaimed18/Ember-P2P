@@ -80,6 +80,23 @@ const _: () = assert!(
 /// about the session. See [`NoiseSession::given_up`].
 const UNANSWERED_SPAN: Duration = Duration::from_secs(1);
 
+/// How long a session must have been silent before a request for that one
+/// unanswered ask to be enough to dial again. Under it a lost datagram or a slow
+/// answer is likelier, and a needless dial makes a buddy look restarted (see
+/// `BuddySessions`).
+const SILENT_BEFORE_REDIAL: Duration = Duration::from_secs(30);
+
+/// Least time between two rounds of doubting every session. It doubles to
+/// [`SUSPECT_GAP_MAX`] while moves keep coming, so two sources that disagree
+/// about our address cannot keep us dialling everybody, and is back to this
+/// after [`SUSPECT_CALM`] without a round.
+const SUSPECT_ALL_GAP: Duration = Duration::from_secs(60);
+const SUSPECT_GAP_MAX: Duration = Duration::from_secs(10 * 60);
+const SUSPECT_CALM: Duration = Duration::from_secs(20 * 60);
+
+/// Most sessions one such round dials again.
+const MAX_SUSPECTS: usize = 256;
+
 /// Maximum concurrent sessions before we start evicting oldest.
 const MAX_SESSIONS: usize = 4096;
 /// Ceiling on handshakes held aside pending proof they can decrypt.
@@ -603,6 +620,12 @@ impl NoiseSession {
             Some((first, latest)) if first > self.last_inbound => (first.min(sent_at), latest.max(sent_at)),
             _ => (sent_at, sent_at),
         });
+    }
+
+    /// Give up on the session now, unless the peer was heard from since `since`.
+    fn give_up(&mut self, since: Instant) {
+        self.note_unanswered(since);
+        self.note_unanswered(since + UNANSWERED_SPAN);
     }
 
     /// Whether nothing more should be sent on this session: two requests a
@@ -1250,6 +1273,14 @@ pub struct EmberTransport {
     /// What initiations that failed to read are charged instead of
     /// `handshake_budget`. See [`MALFORMED_HANDSHAKE_PER_SEC`].
     malformed_budget: TokenBucket,
+    /// When every session was last put in doubt, and those of them still to be
+    /// dialled again. See [`EmberTransport::suspect_all_sessions`].
+    suspected_at: Option<Instant>,
+    suspects: VecDeque<(SocketAddr, [u8; 32])>,
+    /// The present gap between rounds, and a move that came inside it and waits
+    /// for its end.
+    suspect_gap: Duration,
+    suspect_owed: Option<Instant>,
 }
 
 /// An application payload that arrived inside a Noise_IK message 1 from an
@@ -1364,6 +1395,10 @@ impl EmberTransport {
             proven_prefix_budgets: HashMap::new(),
             proven_prefix_budget_order: VecDeque::new(),
             malformed_budget: TokenBucket::full(MALFORMED_HANDSHAKE_BURST, Instant::now()),
+            suspected_at: None,
+            suspects: VecDeque::new(),
+            suspect_gap: SUSPECT_ALL_GAP,
+            suspect_owed: None,
         }
     }
 
@@ -1802,6 +1837,73 @@ impl EmberTransport {
         if let Some(session) = self.sessions.get_mut(&(*addr, *remote_noise_pub)) {
             session.note_unanswered(sent_at);
         }
+    }
+
+    /// Before a request goes out a second time: have it dial the peer afresh if
+    /// the session was already quiet when the first went, at `sent_at`, and
+    /// nothing has been heard since. On the same session the second would go
+    /// where the first did.
+    pub fn redial_if_silent(&mut self, addr: &SocketAddr, remote_noise_pub: &[u8; 32], sent_at: Instant) {
+        if let Some(session) = self.sessions.get_mut(&(*addr, *remote_noise_pub)) {
+            if sent_at.saturating_duration_since(session.last_inbound) >= SILENT_BEFORE_REDIAL {
+                session.give_up(sent_at);
+            }
+        }
+    }
+
+    /// Our public address moved, so peers no longer know us where these
+    /// sessions were made, and may have dropped them. They are kept and still
+    /// read: a peer's next frame clears the doubt. The ones heard from last are
+    /// dialled again first (see [`Self::take_suspects`]), as some peers only
+    /// ever wait for us, a room's members among them.
+    pub fn suspect_all_sessions(&mut self, now: Instant) {
+        self.suspect_owed = Some(now);
+        self.begin_suspect_round(now);
+    }
+
+    /// Put every session not heard from since the last move in doubt, unless the
+    /// round before is too recent.
+    fn begin_suspect_round(&mut self, now: Instant) {
+        let Some(moved) = self.suspect_owed else {
+            return;
+        };
+        if let Some(at) = self.suspected_at {
+            let since = now.saturating_duration_since(at);
+            if since < self.suspect_gap {
+                return;
+            }
+            self.suspect_gap = if since < SUSPECT_CALM {
+                (self.suspect_gap * 2).min(SUSPECT_GAP_MAX)
+            } else {
+                SUSPECT_ALL_GAP
+            };
+        }
+        self.suspect_owed = None;
+        self.suspected_at = Some(now);
+        let mut slots = Vec::new();
+        for (slot, session) in self.sessions.iter_mut().filter(|(_, s)| s.addr_validated) {
+            session.give_up(moved);
+            if session.given_up() {
+                slots.push((session.last_inbound, *slot));
+            }
+        }
+        slots.sort_by_key(|(heard, _)| std::cmp::Reverse(*heard));
+        self.suspects = slots.into_iter().take(MAX_SUSPECTS).map(|(_, slot)| slot).collect();
+    }
+
+    /// Up to `max` doubted sessions that nobody has dialled or heard from since.
+    pub fn take_suspects(&mut self, now: Instant, max: usize) -> Vec<(SocketAddr, [u8; 32])> {
+        self.begin_suspect_round(now);
+        let mut due = Vec::new();
+        while due.len() < max {
+            let Some(slot) = self.suspects.pop_front() else {
+                break;
+            };
+            if self.sessions.get(&slot).is_some_and(|s| s.addr_validated && s.given_up()) {
+                due.push(slot);
+            }
+        }
+        due
     }
 
     /// Process an incoming Ember-encrypted UDP packet.
@@ -6287,6 +6389,56 @@ mod tests {
         let frame = seal_ready(&mut alice, bob_addr, b"hello");
         assert_eq!(bob.dispatch_incoming(&frame, alice_addr).app_payloads.len(), 2);
         (alice, bob, alice_addr, bob_addr)
+    }
+
+    /// A second ask dials afresh when the session was quiet before the first,
+    /// and goes out on it as before when the peer was just heard from.
+    #[test]
+    fn a_second_ask_dials_afresh_only_when_the_session_was_already_quiet() {
+        let (mut alice, bob, _, bob_addr) = proven_pair();
+        let bob_pub = bob.local_noise_pub;
+        let heard = alice.sessions[&(bob_addr, bob_pub)].last_inbound;
+
+        alice.redial_if_silent(&bob_addr, &bob_pub, heard + SILENT_BEFORE_REDIAL - Duration::from_millis(1));
+        assert!(alice.has_live_session(&bob_addr, &bob_pub), "heard a moment before");
+
+        alice.redial_if_silent(&bob_addr, &bob_pub, heard + SILENT_BEFORE_REDIAL);
+        assert!(matches!(
+            alice.prepare_outgoing(bob_addr, Some(&bob_pub), b"again"),
+            OutgoingResult::HandshakeStarted { .. }
+        ));
+    }
+
+    /// After our address moved each session is dialled again once, unless the
+    /// peer speaks first. A second move soon after waits its turn.
+    #[test]
+    fn doubted_sessions_are_dialled_once_and_cleared_when_the_peer_speaks() {
+        let (mut alice, mut bob, alice_addr, bob_addr) = proven_pair();
+        let bob_pub = bob.local_noise_pub;
+        let slot = (bob_addr, bob_pub);
+        let moved = alice.sessions[&slot].last_inbound + Duration::from_nanos(1);
+        alice.suspect_all_sessions(moved);
+        assert!(!alice.has_live_session(&bob_addr, &bob_pub));
+        assert_eq!(alice.take_suspects(moved, 8), vec![slot]);
+        assert!(alice.take_suspects(moved, 8).is_empty());
+
+        std::thread::sleep(Duration::from_millis(2));
+        let frame = seal_ready(&mut bob, alice_addr, b"here");
+        assert_eq!(alice.dispatch_incoming(&frame, bob_addr).app_payloads, vec![b"here".to_vec()]);
+        assert!(alice.has_live_session(&bob_addr, &bob_pub), "still read, so taken back");
+
+        alice.suspect_all_sessions(moved + SUSPECT_ALL_GAP / 2);
+        assert!(alice.has_live_session(&bob_addr, &bob_pub), "not twice inside the gap");
+        assert!(alice.take_suspects(moved + SUSPECT_ALL_GAP / 2, 8).is_empty());
+        assert_eq!(alice.take_suspects(moved + SUSPECT_ALL_GAP, 8), vec![slot], "but not forgotten");
+
+        let (mut alice, mut bob, alice_addr, bob_addr) = proven_pair();
+        let moved = alice.sessions[&(bob_addr, bob.local_noise_pub)].last_inbound + Duration::from_nanos(1);
+        alice.suspect_all_sessions(moved);
+        std::thread::sleep(Duration::from_millis(2));
+        let frame = seal_ready(&mut bob, alice_addr, b"here");
+        let _ = alice.dispatch_incoming(&frame, bob_addr);
+        assert!(alice.take_suspects(moved, 8).is_empty(), "it spoke first");
     }
 
     /// A peer that restarted drops what we send on the old session unread. Two

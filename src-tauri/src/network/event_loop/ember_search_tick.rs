@@ -119,6 +119,15 @@ pub(in crate::network) async fn on_ember_search_tick(
         }
     }
 
+    // Sessions in doubt since our address changed, a few a second. Not booked
+    // as liveness pings: silence here may be ours and must not strike a contact.
+    const SUSPECT_REDIALS_PER_TICK: usize = 8;
+    for (addr, key) in state.ember_transport.take_suspects(std::time::Instant::now(), SUSPECT_REDIALS_PER_TICK) {
+        if !ember_addr_ip_verdict(state, addr).refuses() {
+            ping_ember_udp_peer(udp_socket, state, addr, Some(&key)).await;
+        }
+    }
+
     // Ahead of the idle guard: a queued lookup is not one of the maps it reads.
     top_up_awaited_target_lookups(udp_socket, state).await;
 
@@ -201,7 +210,8 @@ pub(in crate::network) async fn on_ember_search_tick(
         };
         req.stalled = true;
         let frame = std::mem::take(&mut req.frame);
-        let (search_id, per_search_req_id, addr) = (req.search_id, req.per_search_req_id, req.sent_to);
+        let (search_id, per_search_req_id, addr, sent_at) =
+            (req.search_id, req.per_search_req_id, req.sent_to, req.sent_at);
         let noise_pub = req.noise_pub;
         state.ember_lookup_rtt.note_cut_short(addr);
         let Some(search) = state.ember_search.get_mut(search_id) else {
@@ -217,6 +227,7 @@ pub(in crate::network) async fn on_ember_search_tick(
         if let Some(req) = state.ember_dht_search_requests.get_mut(&wire_id) {
             req.resent = true;
         }
+        state.ember_transport.redial_if_silent(&addr, &noise_pub, sent_at);
         match state.ember_transport.prepare_outgoing(addr, Some(&noise_pub), &frame) {
             ember::transport::OutgoingResult::Ready { packet }
             | ember::transport::OutgoingResult::HandshakeStarted { packet } => {
@@ -413,9 +424,11 @@ pub(in crate::network) async fn on_ember_search_tick(
         }
         // Silence a lookup has already been held against it for is not a
         // second strike, but the session is no better for that.
-        if state
-            .ember_contact_silence
-            .take_strike(&node_id, sent_unix, chrono::Utc::now().timestamp())
+        // Nor is silence while nobody at all is heard.
+        if ember_silence_counts(state, &node_id, sent_unix)
+            && state
+                .ember_contact_silence
+                .take_strike(&node_id, sent_unix, chrono::Utc::now().timestamp())
         {
             fault_ember_contact(state, &node_id, "unresponsive");
         } else {
