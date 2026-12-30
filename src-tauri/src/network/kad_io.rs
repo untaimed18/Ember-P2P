@@ -747,6 +747,9 @@ pub(super) fn forget_port_verdicts_after_move(state: &mut NetworkState, app_hand
     info!("Our external address moved; testing our ports again (TCP kept: {highid})");
     state.firewall_checker.forget_open_verdicts(highid);
     state.udp_fw_verified = false;
+    // Newcomers are still sent to the old address. Listed again as soon as our
+    // UDP port is proven open at this one.
+    state.ember_rendezvous_published_at = 0;
     clear_external_udp_for_firewall_recheck(state);
     update_publish_manager_state(state);
     state.stats.tcp_status = format!("{:?}", state.firewall_checker.tcp_status());

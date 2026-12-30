@@ -11,6 +11,8 @@ pub(in crate::network) async fn on_ember_maintenance_tick(
     app_handle: &crate::host::AppHandle,
     identity: &Arc<crate::storage::identity::NodeIdentity>,
 ) {
+    settle_future_ember_times(state, chrono::Utc::now().timestamp());
+
     // Background health loop. `force = false`: honour the
     // staleness gates so steady-state churn stays low.
     //

@@ -1214,7 +1214,7 @@ pub struct EmberTransport {
     /// address must not be able to drop the request a real peer embedded in its
     /// own. `take_deferred_ik` already refused an entry whose static key did not
     /// match, so this only stops one claimant evicting another's.
-    deferred_ik: HashMap<(SocketAddr, [u8; 32]), DeferredIkPayload>,
+    deferred_ik: BTreeMap<(SocketAddr, [u8; 32]), DeferredIkPayload>,
     /// What we had for a peer whose crossed dial won the tie: the first
     /// message and queue of the dial we gave up for its handshake, and
     /// anything sent to it since.
@@ -1391,7 +1391,7 @@ impl EmberTransport {
             pending: HashMap::new(),
             recent_handshakes: HashMap::new(),
             recent_handshake_order: VecDeque::new(),
-            deferred_ik: HashMap::new(),
+            deferred_ik: BTreeMap::new(),
             crossing_holds: BTreeMap::new(),
             trim_salt: fresh_cookie_secret(),
             dialled,
@@ -3173,10 +3173,8 @@ impl EmberTransport {
     /// request. The global cap sheds from whichever address holds the most, for the
     /// same reason [`Self::trim_sessions_at`] does: shedding the map-wide oldest
     /// picks the peer that has been waiting longest for its probe answer, which is
-    /// the one worth keeping. Exploiting that here would take roughly twenty
-    /// thousand forged initiations a second against this map's larger bound, so it
-    /// was a backstop in practice — but there is no reason to leave the wrong rule
-    /// in place next to the right one.
+    /// the one worth keeping. About 140 forged initiations a second fill the map
+    /// within the TTL, so this runs per packet in a flood and must stay cheap.
     ///
     /// `arriving` is the entry this call was made to admit, and it is never a
     /// candidate. Without that the rule inverted itself deterministically: the
@@ -3185,47 +3183,57 @@ impl EmberTransport {
     /// the instant it was stored — for exactly the one-shot requests
     /// (`STORE_RECORD`, `ExchangeRequest`) that have no retry to survive it.
     fn trim_deferred_ik(&mut self, addr: SocketAddr, arriving: [u8; 32]) {
-        while self
-            .deferred_ik
-            .keys()
-            .filter(|(deferred_addr, _)| *deferred_addr == addr)
-            .count()
-            > MAX_DEFERRED_IK_PAYLOADS_PER_ADDR
-        {
+        let slots = |addr: SocketAddr| (addr, [0u8; 32])..=(addr, [0xFFu8; 32]);
+        while self.deferred_ik.range(slots(addr)).count() > MAX_DEFERRED_IK_PAYLOADS_PER_ADDR {
             let Some(newest) = self
                 .deferred_ik
-                .iter()
-                .filter(|((deferred_addr, key), _)| *deferred_addr == addr && *key != arriving)
+                .range(slots(addr))
+                .filter(|((_, key), _)| *key != arriving)
                 .max_by_key(|(_, payload)| payload.stored)
-                .map(|(key, _)| *key)
+                .map(|(slot, _)| *slot)
             else {
                 break;
             };
             self.deferred_ik.remove(&newest);
         }
         while self.deferred_ik.len() > MAX_DEFERRED_IK_PAYLOADS {
-            let mut held: HashMap<SocketAddr, usize> = HashMap::new();
-            for (deferred_addr, _) in self.deferred_ik.keys() {
-                *held.entry(*deferred_addr).or_insert(0) += 1;
-            }
-            let Some(heaviest) = held
-                .into_iter()
-                .max_by_key(|(deferred_addr, count)| (*count, self.salted_addr_rank(deferred_addr)))
-                .map(|(deferred_addr, _)| deferred_addr)
-            else {
+            let (most, tied) = self.deferred_per_addr().fold((0usize, 0usize), |(most, tied), (_, held)| {
+                match held.cmp(&most) {
+                    std::cmp::Ordering::Greater => (held, 1),
+                    std::cmp::Ordering::Equal => (most, tied + 1),
+                    std::cmp::Ordering::Less => (most, tied),
+                }
+            });
+            // In a flood from many addresses they all tie. At random, so that
+            // nobody can aim it.
+            let pick = rand::random::<u32>() as usize % tied.max(1);
+            let Some((heaviest, _)) = self.deferred_per_addr().filter(|(_, held)| *held == most).nth(pick) else {
                 break;
             };
             let Some(newest) = self
                 .deferred_ik
-                .iter()
-                .filter(|((deferred_addr, _), _)| *deferred_addr == heaviest)
+                .range(slots(heaviest))
                 .max_by_key(|(_, payload)| payload.stored)
-                .map(|(key, _)| *key)
+                .map(|(slot, _)| *slot)
             else {
                 break;
             };
             self.deferred_ik.remove(&newest);
         }
+    }
+
+    /// How many payloads each address has in [`Self::deferred_ik`], which is
+    /// ordered by address.
+    fn deferred_per_addr(&self) -> impl Iterator<Item = (SocketAddr, usize)> + '_ {
+        let mut addrs = self.deferred_ik.keys().map(|(addr, _)| *addr).peekable();
+        std::iter::from_fn(move || {
+            let addr = addrs.next()?;
+            let mut held = 1;
+            while addrs.next_if_eq(&addr).is_some() {
+                held += 1;
+            }
+            Some((addr, held))
+        })
     }
 
     fn handle_ik_resp(&mut self, from: SocketAddr, data: &[u8]) -> IncomingResult {
@@ -7011,6 +7019,45 @@ mod tests {
             alice_outcome.controls,
             vec![EmberControlMessage::ExchangeData { payload }]
         );
+    }
+
+    /// A full store of held payloads gives up one from the address holding the
+    /// most, and stays at its limit when every address holds one.
+    #[test]
+    fn a_full_store_of_held_payloads_sheds_from_the_heaviest_address() {
+        let (bob_priv, bob_pub) = make_keypair();
+        let mut bob = EmberTransport::new(bob_priv, bob_pub);
+        let hold = |bob: &mut EmberTransport, addr: SocketAddr, key: [u8; 32]| {
+            bob.deferred_ik.insert(
+                (addr, key),
+                DeferredIkPayload {
+                    payload: vec![1],
+                    remote_noise_pub: key,
+                    stored: Instant::now(),
+                    generation: 0,
+                },
+            );
+            bob.trim_deferred_ik(addr, key);
+        };
+        let host = |i: u32| SocketAddr::from(([10, (i >> 16) as u8, (i >> 8) as u8, i as u8], 4000));
+        let greedy: SocketAddr = "9.9.9.9:4000".parse().unwrap();
+        hold(&mut bob, greedy, [1; 32]);
+        std::thread::sleep(Duration::from_millis(2));
+        hold(&mut bob, greedy, [2; 32]);
+        let filled = MAX_DEFERRED_IK_PAYLOADS as u32 - 2;
+        for i in 0..filled {
+            hold(&mut bob, host(i), [3; 32]);
+        }
+        assert_eq!(bob.deferred_ik.len(), MAX_DEFERRED_IK_PAYLOADS);
+
+        hold(&mut bob, host(filled), [3; 32]);
+        assert_eq!(bob.deferred_ik.len(), MAX_DEFERRED_IK_PAYLOADS);
+        assert!(bob.deferred_ik.contains_key(&(host(filled), [3; 32])));
+        assert!(bob.deferred_ik.contains_key(&(greedy, [1; 32])));
+        assert!(!bob.deferred_ik.contains_key(&(greedy, [2; 32])), "its newest went");
+
+        hold(&mut bob, host(filled + 1), [3; 32]);
+        assert_eq!(bob.deferred_ik.len(), MAX_DEFERRED_IK_PAYLOADS, "all hold one: one of them went");
     }
 
     /// Two XX dials that crossed, the one with the lower ephemeral key first:

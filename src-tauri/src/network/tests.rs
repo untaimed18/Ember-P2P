@@ -969,6 +969,26 @@ fn advertised_tcp_port_falls_back_to_the_configured_port() {
 }
 
 #[test]
+fn a_time_in_the_future_does_not_hold_anything_up() {
+    assert_eq!(ember_past_time(900, 1_000, 0), 900);
+    assert_eq!(ember_past_time(1_060, 1_000, 0), 1_060, "jitter");
+    assert_eq!(ember_past_time(1_061, 1_000, 0), 0);
+    assert_eq!(ember_past_time(90_000, 1_000, 1_000), 1_000);
+}
+
+/// A router that maps us anew once is followed; one that does so again before
+/// that is confirmed, or never settled at all, is no stable mapping.
+#[test]
+fn one_changed_udp_port_is_followed_and_a_second_is_unstable() {
+    assert_eq!(udp_remap_hits(None, 0, 5000), Some(1));
+    assert_eq!(udp_remap_hits(Some(5000), 1, 5000), Some(2));
+    assert_eq!(udp_remap_hits(Some(5000), 2, 6000), Some(1), "mapped anew");
+    assert_eq!(udp_remap_hits(Some(6000), 1, 7000), None, "changed again");
+    assert_eq!(udp_remap_hits(Some(5000), 1, 6000), None, "never confirmed: symmetric");
+    assert_eq!(udp_remap_hits(Some(5000), u8::MAX, 5000), Some(u8::MAX));
+}
+
+#[test]
 fn tcp_port_confirmation_accepts_1to1_immediately() {
     let result = tcp_port_confirmation(4662, None, 0, 4662);
     assert_eq!(result.confirmed_port, Some(4662));
@@ -6900,6 +6920,10 @@ fn a_suspend_holds_the_stale_purge_for_one_liveness_window() {
         "an ordinary tick holds nothing"
     );
     assert_eq!(ember_stale_purge_hold(None, 0, before, table), 0, "nor does the first");
+    assert!(!ember_was_away(None, before), "the first tick");
+    assert!(!ember_was_away(Some(before), before + interval));
+    assert!(ember_was_away(Some(before), resumed));
+    assert!(!ember_was_away(Some(resumed), before), "a clock set back");
 
     let held_until = ember_stale_purge_hold(Some(before), 0, resumed, table);
     assert_eq!(held_until, resumed + EMBER_CONTACT_PING_SECS);

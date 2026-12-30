@@ -264,6 +264,14 @@ it.
   storers drop out. Not while stores fail as often as on December 26 (15.2%):
   read it again once most nodes run 1.9.2, and check the change in
   `ember_sim_growth` at 200 nodes and more as well as in `ember_sim`.
+- **A cookie for refused IK dials.** A host that can forge addresses and send
+  about a hundred packets a second can use up a node's handshake budget for one
+  /24, and keep newcomers there from dialling that node; sessions that exist and
+  dials the other way are untouched. If it is ever seen: answer the refused dial
+  with the XX cookie packet, let the dialler send the same message 1 again in a
+  new packet type with the cookie in front, at most twice, and admit it from the
+  proven budget. Never a fall-back to XX, which anyone could force with a forged
+  cookie. *When:* users report nodes they can never reach while others can.
 - **Source records without an address,** a separate release. Each file's
   record names only the publisher's identity and lasts a day, beside one
   short-lived address record per publisher: about a twelfth of today's source

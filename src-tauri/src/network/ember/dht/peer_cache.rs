@@ -81,6 +81,9 @@ pub struct BootstrapCache {
     /// out by [`Self::rearm_stale_offers`]. Keyed to when each was offered, in
     /// unix seconds.
     offered: HashMap<EmberNodeId, i64>,
+    /// How often each entry was offered this session, so the rest of the book
+    /// gets its turn. See [`Self::rearm_offers`].
+    passes: HashMap<EmberNodeId, u32>,
     /// Entries the table actually accepted this session.
     ///
     /// Deliberately separate from `offered`, which carries a different meaning
@@ -112,6 +115,7 @@ impl BootstrapCache {
             entries: HashMap::new(),
             loaded: HashSet::new(),
             offered: HashMap::new(),
+            passes: HashMap::new(),
             dialled: HashSet::new(),
             session_started_at: chrono::Utc::now().timestamp(),
         }
@@ -284,8 +288,15 @@ impl BootstrapCache {
     /// change, an `ipfilter.dat` reload or a `block_private_ips` toggle can
     /// empty it outright, and without this the node cannot re-dial a single
     /// remembered peer until it is restarted, however reachable they all are.
-    pub fn rearm_offers(&mut self) {
+    ///
+    /// The `best` of them go first again and the batch after those is whoever
+    /// was offered least. A node that reached nobody used to be handed the same
+    /// best batch each time its table emptied, and never the rest of the book.
+    pub fn rearm_offers(&mut self, local_id: &EmberNodeId, best: usize) {
         self.offered.clear();
+        for entry in self.snapshot(local_id, best) {
+            self.passes.remove(&entry.contact.node_id);
+        }
     }
 
     /// Let entries offered at least `after_secs` ago be offered again, so a
@@ -297,10 +308,22 @@ impl BootstrapCache {
     /// the rest of the session, however many of them had come back online.
     /// Anything the table still holds is excluded by `seed_batch` anyway, and
     /// the ranking puts addresses that keep missing at the back.
-    pub fn rearm_stale_offers(&mut self, now: i64, after_secs: i64) -> usize {
+    ///
+    /// The `best` of the book go first again here too: a table that never quite
+    /// empties does not reach [`Self::rearm_offers`].
+    pub fn rearm_stale_offers(&mut self, local_id: &EmberNodeId, best: usize, now: i64, after_secs: i64) -> usize {
         let before = self.offered.len();
-        self.offered.retain(|_, at| now.saturating_sub(*at) < after_secs);
-        before - self.offered.len()
+        // One stamped ahead of a clock since set back is not held to it.
+        self.offered.retain(|_, at| (-60..after_secs).contains(&now.saturating_sub(*at)));
+        let aged = before - self.offered.len();
+        if aged > 0 {
+            for entry in self.snapshot(local_id, best) {
+                if !self.offered.contains_key(&entry.contact.node_id) {
+                    self.passes.remove(&entry.contact.node_id);
+                }
+            }
+        }
+        aged
     }
 
     /// Whether the remembered entry for `held`'s node should be offered to the
@@ -357,6 +380,7 @@ impl BootstrapCache {
         // them or they accumulate ids for entries that no longer exist — which
         // over a long session is exactly the unbounded growth this bounds.
         self.offered.retain(|id, _| keep.contains(id));
+        self.passes.retain(|id, _| keep.contains(id));
         self.dialled.retain(|id| keep.contains(id));
         self.loaded.retain(|id| keep.contains(id));
         before - self.entries.len()
@@ -458,7 +482,10 @@ impl BootstrapCache {
                     && !held.holds(self, &entry.contact.node_id)
             })
             .collect();
-        ranked.sort_by_key(|entry| self.rank(local_id, entry));
+        ranked.sort_by_key(|entry| {
+            let passes = self.passes.get(&entry.contact.node_id).copied().unwrap_or(0);
+            (passes, self.rank(local_id, entry))
+        });
 
         let batch: Vec<EmberContact> = ranked
             .into_iter()
@@ -472,6 +499,8 @@ impl BootstrapCache {
         let now = chrono::Utc::now().timestamp();
         for contact in &batch {
             self.offered.insert(contact.node_id, now);
+            let passes = self.passes.entry(contact.node_id).or_insert(0);
+            *passes = passes.saturating_add(1);
         }
         batch
     }
@@ -743,8 +772,39 @@ mod tests {
 
         // Which is what makes the re-arm reachable at all: the cycle that calls
         // it only runs because the gate above stayed open.
-        cache.rearm_offers();
+        cache.rearm_offers(&local, 4);
         assert_eq!(cache.seed_batch(&local, &HashSet::new(), 3).len(), 3);
+    }
+
+    /// A node nobody answers works through its whole book, and not only the best
+    /// of it over and over.
+    #[test]
+    fn the_best_and_the_rest_of_the_book_take_turns() {
+        let local = EmberNodeId([0; 16]);
+        let mut cache = cache_started_at(1_000);
+        cache.load((1..=6).map(|i| CachedContact::new(contact(i, 900))).collect());
+        let order: Vec<_> = cache.snapshot(&local, 6).iter().map(|e| e.contact.node_id).collect();
+        let next = |cache: &mut BootstrapCache| -> Vec<_> {
+            cache.seed_batch(&local, &HashSet::new(), 2).iter().map(|c| c.node_id).collect()
+        };
+        assert_eq!(next(&mut cache), order[..2]);
+        cache.rearm_offers(&local, 2);
+        assert_eq!(next(&mut cache), order[..2], "the best again");
+        assert_eq!(next(&mut cache), order[2..4]);
+        cache.rearm_offers(&local, 2);
+        assert_eq!(next(&mut cache), order[..2]);
+        assert_eq!(next(&mut cache), order[4..], "not the second batch over again");
+
+        // A table that never empties: the best come first again once their
+        // offers age, ahead of what was never offered.
+        let mut cache = cache_started_at(1_000);
+        cache.load((1..=6).map(|i| CachedContact::new(contact(i, 900))).collect());
+        assert_eq!(next(&mut cache), order[..2]);
+        assert_eq!(next(&mut cache), order[2..4]);
+        let later = chrono::Utc::now().timestamp() + 1_800;
+        assert_eq!(cache.rearm_stale_offers(&local, 2, later, 1_800), 4);
+        assert_eq!(next(&mut cache), order[..2]);
+        assert_eq!(next(&mut cache), order[4..]);
     }
 
     /// Re-arming must not throw away the record of what we tried. It fires when
@@ -763,7 +823,7 @@ mod tests {
             "the book is spent until re-armed"
         );
 
-        cache.rearm_offers();
+        cache.rearm_offers(&local, 4);
         assert_eq!(
             cache.seed_batch(&local, &HashSet::new(), 3).len(),
             3,
@@ -985,8 +1045,8 @@ mod tests {
         assert!(cache.seed_batch(&local, &HashSet::new(), 3).is_empty());
 
         let now = chrono::Utc::now().timestamp();
-        assert_eq!(cache.rearm_stale_offers(now, 1800), 0, "too recent to retry");
-        assert_eq!(cache.rearm_stale_offers(now + 1800, 1800), 3);
+        assert_eq!(cache.rearm_stale_offers(&local, 3, now, 1800), 0, "too recent to retry");
+        assert_eq!(cache.rearm_stale_offers(&local, 3, now + 1800, 1800), 3);
         let still_held: HashSet<EmberNodeId> = std::iter::once(first[0].node_id).collect();
         let again = cache.seed_batch(&local, &still_held, 3);
         assert_eq!(again.len(), 2);
@@ -1111,14 +1171,14 @@ mod tests {
         assert!(cache.supersedes_held(&struck));
         let held: HashMap<EmberNodeId, EmberContact> =
             HashMap::from([(struck.node_id, struck.clone())]);
-        cache.rearm_offers();
+        cache.rearm_offers(&local, 4);
         let batch = cache.seed_batch(&local, &held, 4);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].addr, known.addr, "the address we reached it at");
         assert_eq!(batch[0].noise_pub, known.noise_pub);
 
         let by_id: HashSet<EmberNodeId> = held.keys().copied().collect();
-        cache.rearm_offers();
+        cache.rearm_offers(&local, 4);
         assert!(
             cache.seed_batch(&local, &by_id, 4).is_empty(),
             "a caller passing only ids keeps the old rule"

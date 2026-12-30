@@ -1272,6 +1272,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_session_dht_contacts: HostPortMap::new(),
         ember_rendezvous_published_at: 0,
         ember_rendezvous_search: None,
+        ember_rendezvous_early: (0, 0),
         ember_rendezvous_listed: HashSet::new(),
         ember_rendezvous_looked_up_at: 0,
         ember_rendezvous_empty_streak: 0,
@@ -1715,11 +1716,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         // `std::fs` read inside an async fn that shares its runtime with the UI.
         let load_path = nodes_ember_path.clone();
         let loaded = tokio::task::spawn_blocking(move || {
-            ember::dht::bootstrap::load_nodes_with_state(&load_path)
+            ember::dht::bootstrap::load_nodes_or_copy(&load_path)
         })
         .await;
         match loaded {
-            Ok(Ok((entries, file_state))) => {
+            Ok((entries, file_state)) => {
                 let n = entries.len();
                 state.ember_nodes_file = file_state;
                 state.ember_bootstrap_cache.load(entries);
@@ -1754,15 +1755,6 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                     "Loaded {n} remembered Ember peers from nodes_ember.dat ({} seeded into routing table)",
                     state.ember_dht.contact_count()
                 );
-            }
-            Ok(Err(e)) => {
-                // A corrupt file would otherwise wedge saving forever:
-                // `ember_nodes_file` stays `Unread` on every launch, so the
-                // save guard refuses every write and the node can never
-                // persist a contact again. A newer build's file or a failed
-                // read is left alone and stays guarded instead.
-                state.ember_nodes_file =
-                    ember::dht::bootstrap::settle_unloadable_nodes(&nodes_ember_path, &e);
             }
             // A panicked or cancelled task says nothing about the file, so the
             // guard stays armed and the next launch tries again.

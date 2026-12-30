@@ -957,6 +957,9 @@ pub(super) struct NetworkState {
     /// download and UI source searches so its results can be harvested for
     /// Noise keys and then discarded — nobody is waiting on them.
     pub(super) ember_rendezvous_search: Option<SearchId>,
+    /// Of that lookup: the answers already read, and the Noise keys they taught
+    /// us.
+    pub(super) ember_rendezvous_early: (usize, usize),
     /// The addresses the last rendezvous lookup listed, so the bridge's debug
     /// lines can follow each advert to a contact or to silence. An address
     /// leaves when it first answers.

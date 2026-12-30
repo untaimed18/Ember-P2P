@@ -1525,6 +1525,7 @@ pub(super) fn maybe_start_ember_rendezvous_lookup(
         return false;
     }
     state.ember_rendezvous_search = Some(sid);
+    state.ember_rendezvous_early = (0, 0);
     state.ember_rendezvous_looked_up_at = now;
     let verified = state.ember_dht.routing().verified_len();
     if verified == 0 {
@@ -1745,11 +1746,54 @@ pub(super) fn ember_stale_purge_hold(
     verified: usize,
 ) -> i64 {
     let window_end = now.saturating_add(ember_suspend_hold_secs(verified));
-    let held_until = match last_run {
-        Some(prev) if now.saturating_sub(prev) > EMBER_MAINT_GAP_SECS => window_end,
-        _ => held_until,
-    };
+    let held_until = if ember_was_away(last_run, now) { window_end } else { held_until };
     held_until.min(window_end)
+}
+
+/// Whether the maintenance ticks stopped for long enough that we were asleep or
+/// stalled, given when the last one ran.
+pub(super) fn ember_was_away(last_run: Option<i64>, now: i64) -> bool {
+    last_run.is_some_and(|prev| now.saturating_sub(prev) > EMBER_MAINT_GAP_SECS)
+}
+
+/// How far ahead of the clock a time may lie before the clock was set back.
+const EMBER_CLOCK_SLACK_SECS: i64 = 60;
+
+/// `at`, or `instead` when it lies in the future: the clock has been set back
+/// since, and waiting on it would last as long as the clock was ahead.
+pub(super) fn ember_past_time(at: i64, now: i64, instead: i64) -> i64 {
+    if at > now.saturating_add(EMBER_CLOCK_SLACK_SECS) {
+        instead
+    } else {
+        at
+    }
+}
+
+/// [`ember_past_time`] for the times joining waits on. What is merely spaced out
+/// is due at once; what measures a silence starts again from now.
+pub(super) fn settle_future_ember_times(state: &mut NetworkState, now: i64) {
+    for at in [
+        &mut state.ember_rendezvous_looked_up_at,
+        &mut state.ember_rendezvous_published_at,
+        &mut state.ember_last_self_lookup,
+        &mut state.ember_empty_rearmed_at,
+    ] {
+        *at = ember_past_time(*at, now, 0);
+    }
+    state.ember_started_at = ember_past_time(state.ember_started_at, now, now);
+    for at in [
+        &mut state.ember_last_inbound,
+        &mut state.ember_rearmed_at,
+        &mut state.ember_udp_reachable_at,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *at = ember_past_time(*at, now, now);
+    }
+    for at in state.ember_announced_at.values_mut() {
+        *at = ember_past_time(*at, now, now);
+    }
 }
 
 // ── Bucket pressure and the KAD bridge ──
@@ -2099,7 +2143,8 @@ pub(super) async fn run_ember_maintenance(
             // holds them and wrong the moment it does not — a suspend/resume,
             // an interface change or an `ipfilter.dat` reload can empty it, and
             // without this the address book is unusable until a restart.
-            state.ember_bootstrap_cache.rearm_offers();
+            let local_id = state.ember_dht.local_id();
+            state.ember_bootstrap_cache.rearm_offers(&local_id, EMBER_SEED_BATCH);
             state.ember_empty_rearmed_at = now_secs;
         }
         // Hold the edge open while it is still pending, so a suppressed
@@ -2113,9 +2158,13 @@ pub(super) async fn run_ember_maintenance(
         // dead entries every half hour for good, and each was pinged three
         // times and evicted again.
         if ember_dht_starved(state) {
-            let reoffered = state
-                .ember_bootstrap_cache
-                .rearm_stale_offers(now_secs, EMBER_REOFFER_AFTER_SECS);
+            let local_id = state.ember_dht.local_id();
+            let reoffered = state.ember_bootstrap_cache.rearm_stale_offers(
+                &local_id,
+                EMBER_SEED_BATCH,
+                now_secs,
+                EMBER_REOFFER_AFTER_SECS,
+            );
             if reoffered > 0 {
                 debug!("Ember DHT: {reoffered} remembered peer(s) may be offered to the table again");
             }
@@ -2154,6 +2203,11 @@ pub(super) async fn run_ember_maintenance(
         now_secs,
         state.ember_dht.routing().verified_len(),
     );
+    // Peers dropped their half of our sessions while we slept, and on Linux ours
+    // do not age meanwhile: a room line sent on one read as delivered.
+    if ember_was_away(state.ember_maint_last_run, now_secs) {
+        state.ember_transport.suspect_all_sessions(std::time::Instant::now());
+    }
     state.ember_maint_last_run = Some(now_secs);
     let stale_after = if now_secs < state.ember_stale_purge_held_until {
         i64::MAX

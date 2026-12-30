@@ -334,6 +334,17 @@ pub(super) fn maybe_suspend_stun_from_nat_type(state: &mut NetworkState) {
     }
 }
 
+/// How many readings in a row have now named `port`, or `None` when the port
+/// keeps changing. One change from a confirmed port is a NAT that mapped us
+/// anew; another before that is confirmed is no stable mapping.
+pub(super) fn udp_remap_hits(candidate: Option<u16>, hits: u8, port: u16) -> Option<u8> {
+    match candidate {
+        Some(prev) if prev == port => Some(hits.saturating_add(1)),
+        Some(_) if hits < 2 => None,
+        _ => Some(1),
+    }
+}
+
 /// Apply a UDP STUN keep-alive observation. Returns `true` when the mapping
 /// is confirmed (1:1 hold or stable remapped advertise).
 pub(super) fn apply_udp_mapping_keepalive(
@@ -388,25 +399,16 @@ pub(super) fn apply_udp_mapping_keepalive(
     // Remapped public port: only advertise after two consecutive identical
     // observations (stable full-cone / CGNAT). Flapping ⇒ auto-suspend
     // (VPN / symmetric behavior).
-    match state.stun_ka_candidate_port {
-        Some(prev) if prev == port => {
-            state.stun_ka_stable_hits = state.stun_ka_stable_hits.saturating_add(1);
-        }
-        Some(prev) => {
-            info!("STUN keepalive: public UDP port changed {prev} → {port}; treating as unstable");
-            suspend_stun_keepalive(state, "unstable public UDP port (not full-cone)");
-            state.stats.public_udp_port = port; // still show last observation
-            return false;
-        }
-        None => {
-            state.stun_ka_candidate_port = Some(port);
-            state.stun_ka_stable_hits = 1;
-            info!("STUN keepalive: candidate public UDP mapping {mapped} (awaiting confirm)");
-            return false;
-        }
-    }
-
-    if state.stun_ka_stable_hits < 2 {
+    let Some(hits) = udp_remap_hits(state.stun_ka_candidate_port, state.stun_ka_stable_hits, port) else {
+        info!("STUN keepalive: public UDP port keeps changing (now {port}); treating as unstable");
+        suspend_stun_keepalive(state, "unstable public UDP port (not full-cone)");
+        state.stats.public_udp_port = port; // still show last observation
+        return false;
+    };
+    state.stun_ka_candidate_port = Some(port);
+    state.stun_ka_stable_hits = hits;
+    if hits < 2 {
+        info!("STUN keepalive: candidate public UDP mapping {mapped} (awaiting confirm)");
         return false;
     }
 

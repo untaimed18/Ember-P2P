@@ -745,6 +745,36 @@ pub(in crate::network) async fn on_search_poll_tick(
         }
     }
 
+    // A joining node dials what the rendezvous lookup has found so far, rather
+    // than waiting up to 45 seconds for its end. The completion below reads the
+    // whole answer again and settles the lookup.
+    if let Some(sid) = state.ember_rendezvous_search.filter(|sid| !completed_ids.contains(sid)) {
+        let (read, learned) = state.ember_rendezvous_early;
+        let fresh = state
+            .search_manager
+            .get(&sid)
+            .filter(|s| s.target == kad::publish::ember_rendezvous_key())
+            .and_then(|s| s.results.get(read..))
+            .map(|new| new.to_vec())
+            .unwrap_or_default();
+        if !fresh.is_empty() && ember_dht_starved(state) {
+            let peers: Vec<KadSource> = extract_kad_sources(&fresh)
+                .into_iter()
+                .filter(|s| !is_self_source(s, state))
+                .collect();
+            let established = ember_established_addrs(state);
+            let before = state.ember_noise_keys.len();
+            harvest_ember_noise_keys(
+                &mut state.ember_noise_keys,
+                &peers,
+                &established,
+                state.ember_transport.local_noise_public_key(),
+            );
+            let new_keys = state.ember_noise_keys.len().saturating_sub(before);
+            state.ember_rendezvous_early = (read + fresh.len(), learned + new_keys);
+        }
+    }
+
     for sid in completed_ids {
         if ember_rendezvous_id_reused(
             state.ember_rendezvous_search,
@@ -889,7 +919,8 @@ pub(in crate::network) async fn on_search_poll_tick(
                 &established,
                 state.ember_transport.local_noise_public_key(),
             );
-            let keys_learned = state.ember_noise_keys.len().saturating_sub(keys_before);
+            let keys_learned = std::mem::take(&mut state.ember_rendezvous_early).1
+                + state.ember_noise_keys.len().saturating_sub(keys_before);
             let converted = ember_rendezvous_converted_contacts(state, &peers);
             note_ember_rendezvous_lookup(state, peers.len(), converted);
             note_rendezvous_adverts(state, &peers, &established);

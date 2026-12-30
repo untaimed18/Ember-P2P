@@ -1262,7 +1262,7 @@ impl RoutingTable {
     /// The replacement-cache entry `bucket_idx` should promote next, or `None`
     /// if nothing there is currently eligible.
     ///
-    /// Preference is verified-first, then newest — the same rule
+    /// Preference is verified-first, then last heard — the same rule
     /// [`Self::find_closest_prefer_verified`] applies everywhere else a contact
     /// is chosen. Promotion used to take the newest eligible entry outright,
     /// which quietly made this the one selection point in the table that
@@ -1284,42 +1284,26 @@ impl RoutingTable {
         let max_subnet_global = scale.max_contacts_per_subnet_global();
         let max_subnet_bucket = scale.max_contacts_per_subnet_per_bucket();
         let bucket = &self.buckets[bucket_idx];
-        let mut lead: Option<usize> = None;
-        // Newest first, so the first hit at either rank is also the freshest.
-        for i in (0..bucket.replacement_cache.len()).rev() {
-            let candidate = &bucket.replacement_cache[i];
-            // Never promote a peer that already holds a slot in this bucket:
-            // that would give one contact two.
-            if Some(&candidate.node_id) == exclude || bucket.find(&candidate.node_id).is_some() {
-                continue;
-            }
-            // A cache entry can be stale: the policy may have tightened since
-            // it was cached.
-            if !self.admits_addr(&candidate.addr) {
-                continue;
-            }
-            let subnet = candidate.subnet_key();
-            let eligible = bucket.subnet_count(subnet) < max_subnet_bucket
-                && self.global_subnet_count.get(&subnet).copied().unwrap_or(0) < max_subnet_global
-                && self
-                    .global_ip_count
-                    .get(&candidate.addr.ip())
-                    .copied()
-                    .unwrap_or(0)
-                    < max_per_ip;
-            if !eligible {
-                continue;
-            }
-            if candidate.is_verified() {
-                return Some(i);
-            }
-            if lead.is_none() {
-                lead = Some(i);
-            }
-        }
-        // No proven contact is promotable, so a lead is still better than
-        // leaving the slot empty — it is how a cold table grows at all.
-        lead
+        // Last heard from first, wherever in the cache it stands: an entry
+        // refreshed there keeps its old place. Leads (`last_seen` 0) come after
+        // every proven contact, the newest of them first; one is still better
+        // than leaving the slot empty, as it is how a cold table grows at all.
+        (0..bucket.replacement_cache.len())
+            .filter(|&i| {
+                let candidate = &bucket.replacement_cache[i];
+                // Never promote a peer that already holds a slot in this bucket:
+                // that would give one contact two.
+                if Some(&candidate.node_id) == exclude || bucket.find(&candidate.node_id).is_some() {
+                    return false;
+                }
+                let subnet = candidate.subnet_key();
+                // The policy may have tightened since it was cached.
+                self.admits_addr(&candidate.addr)
+                    && bucket.subnet_count(subnet) < max_subnet_bucket
+                    && self.global_subnet_count.get(&subnet).copied().unwrap_or(0) < max_subnet_global
+                    && self.global_ip_count.get(&candidate.addr.ip()).copied().unwrap_or(0) < max_per_ip
+            })
+            .max_by_key(|&i| (bucket.replacement_cache[i].last_seen, i))
     }
 
     /// Called when a liveness ping to the oldest contact in a bucket fails.
@@ -2120,7 +2104,12 @@ impl RoutingTable {
                         // construction — must not displace one they would not.
                         None if newcomer_unpromotable => return,
                         None => {
-                            bucket.replacement_cache.pop_front();
+                            // The one unheard longest, wherever it stands.
+                            let quietest = (0..bucket.replacement_cache.len())
+                                .min_by_key(|&i| bucket.replacement_cache[i].last_seen);
+                            if let Some(pos) = quietest {
+                                bucket.replacement_cache.remove(pos);
+                            }
                         }
                     }
                 }
@@ -2793,6 +2782,39 @@ mod tests {
         }
         assert_eq!(rt.total_contacts(), K_BUCKET_SIZE);
         rt
+    }
+
+    #[test]
+    fn a_freed_slot_goes_to_the_cached_peer_heard_last() {
+        let mut rt = table_with_one_full_bucket();
+        let now = chrono::Utc::now().timestamp();
+        let parked = |id: u8, ago: i64| EmberContact {
+            last_seen: now - ago,
+            ..contact_at(id, 80, id, 1, 1)
+        };
+        rt.add_contact(parked(0xA0, 7_000));
+        rt.add_contact(parked(0xA1, 5_000));
+        rt.add_contact(parked(0xA0, 0));
+        assert!(rt.evict_and_replace(&make_id(0x80)));
+        let resident = |id: u8| rt.all_contacts().iter().any(|c| c.node_id == make_id(id));
+        assert!(resident(0xA0) && !resident(0xA1));
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_peer_unheard_longest() {
+        let mut rt = table_with_one_full_bucket();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..K_BUCKET_SIZE as u8 {
+            let last_seen = now - 1_000 + i64::from(i);
+            rt.add_contact(EmberContact {
+                last_seen,
+                ..contact_at(0x94 + i, 81, i, 1, 1)
+            });
+        }
+        rt.add_contact(contact_at(0x94, 81, 0, 1, 1));
+        rt.add_contact(contact_at(0xE8, 82, 1, 1, 1));
+        assert!(rt.get_contact(&make_id(0x94)).is_some(), "parked first, heard last");
+        assert!(rt.get_contact(&make_id(0x95)).is_none());
     }
 
     /// The bulk loader must report only the seeds that took a slot.

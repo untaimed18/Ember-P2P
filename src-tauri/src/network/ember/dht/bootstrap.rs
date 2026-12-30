@@ -148,6 +148,38 @@ impl std::fmt::Display for NodesLoadError {
 
 impl std::error::Error for NodesLoadError {}
 
+/// [`load_nodes_with_state`] at launch, with the copy the last save kept
+/// (`<name>.bak`) standing in for what a damaged file lost; the next save would
+/// put the damage in its place. Settles a file that did not load, see
+/// [`settle_unloadable_nodes`]. An entry in both comes last from the file
+/// itself, which is the one the cache keeps.
+pub fn load_nodes_or_copy(path: &Path) -> (Vec<CachedContact>, NodesFileState) {
+    let loaded = load_nodes_with_state(path);
+    let damaged = matches!(
+        &loaded,
+        Err(NodesLoadError::Corrupt(_)) | Ok((_, NodesFileState::Truncated { .. }))
+    );
+    let mut contacts = Vec::new();
+    if damaged {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".bak");
+        match load_nodes_with_state(&path.with_file_name(name)) {
+            Ok((copy, _)) => {
+                info!("Took {} Ember contact(s) from the last good copy", copy.len());
+                contacts = copy;
+            }
+            Err(e) => warn!("No usable copy of {} either: {e}", path.display()),
+        }
+    }
+    match loaded {
+        Ok((entries, file_state)) => {
+            contacts.extend(entries);
+            (contacts, file_state)
+        }
+        Err(e) => (contacts, settle_unloadable_nodes(path, &e)),
+    }
+}
+
 /// Deal with a nodes file that failed to load, and return the state the save
 /// path should run under for the rest of the session.
 ///
@@ -724,6 +756,32 @@ mod tests {
                 .as_nanos()
         );
         std::env::temp_dir().join(unique)
+    }
+
+    /// Cut short or unreadable, a damaged file costs no contact while the copy
+    /// beside it is whole.
+    #[test]
+    fn a_damaged_file_is_made_good_from_its_copy() {
+        let dir = temp_nodes_dir("copy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nodes_ember.dat");
+        let book: Vec<CachedContact> = (1..=8).map(make_contact).collect();
+        let ids = |c: &[CachedContact]| c.iter().map(|e| e.contact.node_id).collect::<std::collections::HashSet<_>>();
+        for _ in 0..2 {
+            save_nodes(&path, &book, NodesFileState::Loaded).unwrap();
+        }
+        let whole = std::fs::read(&path).unwrap();
+
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let (contacts, state) = load_nodes_or_copy(&path);
+        assert_eq!(ids(&contacts), ids(&book));
+        assert!(matches!(state, NodesFileState::Truncated { .. }));
+
+        std::fs::write(&path, b"definitely not a nodes file").unwrap();
+        let (contacts, state) = load_nodes_or_copy(&path);
+        assert_eq!((ids(&contacts), state), (ids(&book), NodesFileState::Loaded));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn make_contact(id: u8) -> CachedContact {
