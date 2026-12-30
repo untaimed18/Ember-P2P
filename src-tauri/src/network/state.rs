@@ -1864,6 +1864,9 @@ pub(super) struct NetworkState {
         Option<(Arc<Vec<crate::storage::database::StoredChannel>>, std::time::Instant, u64)>,
     /// Last rendezvous lookup attempt per neighbor Ed25519 pubkey.
     pub(super) channel_neighbor_lookup_at: HashMap<[u8; 32], std::time::Instant>,
+    /// When a neighbor we hold no contact for was last walked for, and how many
+    /// walks in a row have not found it.
+    pub(super) channel_neighbor_walks: HashMap<[u8; 32], (std::time::Instant, u32)>,
     pub(super) channel_neighbor_lookup_inflight: HashSet<[u8; 32]>,
     /// When a lookup last handed us a neighbor's address and we pinged it. A
     /// later lookup for the same neighbor means the ping never became a

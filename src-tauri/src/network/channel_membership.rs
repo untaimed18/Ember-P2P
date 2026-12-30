@@ -4841,6 +4841,14 @@ pub(super) const CHANNEL_NEIGHBOR_LOOKUPS_PER_TICK: usize = 4;
 pub(super) const CHANNEL_NEIGHBOR_PINGED_MEMORY: std::time::Duration =
     std::time::Duration::from_secs(ember::channel::CHANNEL_NEIGHBOR_LOOKUP_RETRY_SECS * 4);
 pub(super) const CHANNEL_NEIGHBOR_FIND_NODE_PER_TICK: usize = 2;
+pub(super) const CHANNEL_NEIGHBOR_WALK_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The wait after `walks` walks in a row that did not find a neighbor on the
+/// overlay. One behind a firewall is in nobody's answer, and is reached through
+/// the rendezvous lookup and a relay, which go on at their own pace.
+pub(super) fn channel_neighbor_walk_wait(walks: u32) -> std::time::Duration {
+    (CHANNEL_NEIGHBOR_LOOKUP_INTERVAL * (1u32 << walks.saturating_sub(1).min(5))).min(CHANNEL_NEIGHBOR_WALK_MAX)
+}
 pub(super) const CHANNEL_PUNCH_POLL_ATTEMPTS: usize = 12;
 pub(super) const CHANNEL_PUNCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 pub(super) const CHANNEL_PRESENCE_FETCH_PER_TICK: usize = 2;

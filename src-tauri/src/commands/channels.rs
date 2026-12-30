@@ -6925,8 +6925,7 @@ pub(crate) struct RawFind {
 /// answers a cancel as soon as it reads it.
 const CANCELLED_FIND_WAIT: Duration = Duration::from_secs(2);
 
-/// Look up the records under `key`, only `publisher`'s when one is named, for
-/// at most `timeout_ms`: then what was found so far is the answer.
+/// [`find_raw_key_as`] for work nobody is waiting on.
 pub(crate) async fn find_raw_key(
     state: &AppState,
     key: [u8; 16],
@@ -6934,10 +6933,25 @@ pub(crate) async fn find_raw_key(
     lookup: RawLookup,
     timeout_ms: u64,
 ) -> Result<RawFind, String> {
+    find_raw_key_as(state, key, publisher, lookup, timeout_ms, false).await
+}
+
+/// Look up the records under `key`, only `publisher`'s when one is named, for
+/// at most `timeout_ms`: then what was found so far is the answer. `for_user`
+/// when the user is waiting on it, so that automatic lookups cannot crowd it
+/// out.
+pub(crate) async fn find_raw_key_as(
+    state: &AppState,
+    key: [u8; 16],
+    publisher: Option<[u8; 32]>,
+    lookup: RawLookup,
+    timeout_ms: u64,
+    for_user: bool,
+) -> Result<RawFind, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     state
         .network_tx
-        .try_send(NetworkCommand::FindEmberKeys { keys: vec![key], publisher, lookup, tx })
+        .try_send(NetworkCommand::FindEmberKeys { keys: vec![key], publisher, lookup, for_user, tx })
         .map_err(|e| coded_ctx("network_busy", "Network busy", e))?;
     let mut pending = await_reply(rx, "channels_gather_failed", "No response from network").await??;
     let answer = match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut pending.answer_rx).await {

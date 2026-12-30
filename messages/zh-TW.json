@@ -4724,7 +4724,7 @@
   "error_channels_ember_disabled": "頻道需要開啟 Ember 網路",
   "error_channels_owner_key_pending": "此頻道的金鑰仍在還原到此裝置上。請稍後再試。",
   "error_channels_recover_failed": "Ember 無法還原你擁有的一個頻道。",
-  "error_channels_recover_unavailable": "Ember 無法連線 Rendezvous 來尋找你擁有的頻道。請稍後再試。",
+  "error_channels_recover_unavailable": "Ember 無法連線到足夠多的 Ember 網路節點來尋找你擁有的頻道。請幾分鐘後再試。",
   "error_channels_chat_locked": "聊天記錄已鎖定。請從備份恢復 chat-history.key 以使用頻道。",
   "error_channels_message_size_invalid": "這則訊息為空或太長。請縮短後重試。",
   "error_channels_message_too_long_to_send": "此訊息太長，無法傳送到頻道。請縮短後再試一次。",

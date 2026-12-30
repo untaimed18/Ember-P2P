@@ -268,7 +268,9 @@ impl Probe {
 /// One DHT lookup, told apart into "here", "not here" and "cannot say".
 async fn probe(state: &AppState, key: [u8; 16], publisher: Option<[u8; 32]>) -> Probe {
     let lookup = crate::network::ember::dht::search::RawLookup::Exhaustive;
-    crate::commands::channels::find_raw_key(state, key, publisher, lookup, PROBE_TIMEOUT_MS)
+    // As the user's: most looks follow a restore or a click, and the others
+    // are few and far between.
+    crate::commands::channels::find_raw_key_as(state, key, publisher, lookup, PROBE_TIMEOUT_MS, true)
         .await
         .map_or(Probe::Unknown, probe_of)
 }

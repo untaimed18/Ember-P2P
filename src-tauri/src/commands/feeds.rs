@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::host::{Emitter, Manager};
 
 use crate::app_state::AppState;
-use crate::commands::channels::find_raw_key;
+use crate::commands::channels::{find_raw_key, find_raw_key_as};
 use crate::commands::errors::{bounded_send, coded, coded_ctx};
 use crate::network::ed2k::collection::{Collection, CollectionFile};
 use crate::network::ember::dht::publish::SignedRecord;
@@ -413,9 +413,9 @@ fn followers_in(
 
 /// Count `feed`'s followers across the lists it serves and the last few it
 /// served, one lookup each: a lookup's further keys narrow it to records
-/// naming all of them, which a list's sources never do. `None` when no node
-/// answered any of them.
-async fn count_followers(state: &AppState, dir: &Path, feed: &OwnFeed) -> Option<u32> {
+/// naming all of them, which a list's sources never do. With it, whether every
+/// lookup ran to its end. `None` when no node answered any of them.
+async fn count_followers(state: &AppState, dir: &Path, feed: &OwnFeed) -> Option<(u32, bool)> {
     let mut lists: Vec<[u8; 16]> = own_lists(dir, feed).iter().map(|list| list.hash).collect();
     let earlier = follower_counts().lock().get(&feed.salt).map(|held| held.lists.clone()).unwrap_or_default();
     for hash in earlier {
@@ -425,31 +425,44 @@ async fn count_followers(state: &AppState, dir: &Path, feed: &OwnFeed) -> Option
     }
     lists.truncate(FOLLOWER_LISTS);
     if lists.is_empty() {
-        return Some(0);
+        return Some((0, true));
     }
     let own = state.identity.ed25519_public_key;
     let mut followers = std::collections::HashSet::new();
     let mut answered = false;
+    let mut whole = true;
     let lookups = futures::future::join_all(lists.iter().map(|list| {
         let key = crate::network::ember::dht::publish::source_key(list);
         find_raw_key(state, key, None, RawLookup::Settling, LOOKUP_TIMEOUT_MS)
     }))
     .await;
     for (list, lookup) in lists.iter().zip(lookups) {
-        // One out of time would put the count lower than it is.
-        let Some(found) = lookup.ok().filter(|found| found.finished && found.responded > 0) else {
+        let Ok(found) = lookup else {
+            whole = false;
             continue;
         };
-        answered = true;
+        // One out of time still names followers, but not all of them.
+        let ended = found.finished && found.responded > 0;
+        whole &= ended;
+        answered |= ended;
         followers_in(&found.blobs, list, &own, &mut followers);
     }
-    if !answered {
+    if !answered && followers.is_empty() {
         return None;
     }
     if let Some(held) = follower_counts().lock().get_mut(&feed.salt) {
         held.lists = lists;
     }
-    Some(u32::try_from(followers.len()).unwrap_or(u32::MAX))
+    Some((u32::try_from(followers.len()).unwrap_or(u32::MAX), whole))
+}
+
+/// The count to show: one from lookups cut short never lowers the last.
+fn followers_shown(counted: u32, whole: bool, last: Option<u32>) -> u32 {
+    if whole {
+        counted
+    } else {
+        counted.max(last.unwrap_or(0))
+    }
 }
 
 /// Count the followers of the published feed of ours counted longest ago, if
@@ -466,10 +479,11 @@ async fn count_due_followers(app: &crate::host::AppHandle, state: &AppState, own
     };
     let Some(feed) = due else { return };
     follower_counts().lock().entry(feed.salt.clone()).or_default().tried_at = now;
-    let Some(count) = count_followers(state, &feeds_dir(app), &feed).await else { return };
+    let Some((counted, whole)) = count_followers(state, &feeds_dir(app), &feed).await else { return };
     let changed = {
         let mut counts = follower_counts().lock();
         let held = counts.entry(feed.salt.clone()).or_default();
+        let count = followers_shown(counted, whole, held.count.map(|old| old.count));
         let changed = held.count.map(|old| old.count) != Some(count);
         held.count = Some(FollowerCount { count, at_least: true, checked_at: now });
         changed
@@ -1333,9 +1347,11 @@ fn head_check_stands(salt: &str) -> bool {
 /// answered: when not, there may be a newer one all the same. A walk that ran
 /// out of time has not, whatever it found, as a storer still to be heard may
 /// hold a newer; nor has one that found nothing with few nodes answering.
-async fn find_own_head(state: &AppState, salt: &FeedSalt) -> (Option<FeedHead>, bool) {
+/// `asked` when the user is waiting on it.
+async fn find_own_head(state: &AppState, salt: &FeedSalt, asked: bool) -> (Option<FeedHead>, bool) {
     let publisher = state.identity.ed25519_public_key;
-    let found = find_raw_key(state, feed_key(&publisher, salt), Some(publisher), RawLookup::Settling, LOOKUP_TIMEOUT_MS)
+    let key = feed_key(&publisher, salt);
+    let found = find_raw_key_as(state, key, Some(publisher), RawLookup::Settling, LOOKUP_TIMEOUT_MS, asked)
         .await
         .unwrap_or_default();
     let head = best_head(&found.blobs, &publisher, salt);
@@ -1397,7 +1413,7 @@ pub async fn check_feed_publish(
     let (unshared, missing) = left_out_now(&state, &items).await?;
     let mut unverified = false;
     if feed.newer_waiting().is_none() && !head_check_stands(&salt) {
-        let (found, answered) = find_own_head(&state, &salt_bytes).await;
+        let (found, answered) = find_own_head(&state, &salt_bytes, true).await;
         unverified = !answered;
         if let Some(found) = found {
             let _publishing = publish_lock().lock().await;
@@ -2107,7 +2123,7 @@ pub async fn follow_feed(app: crate::host::AppHandle, state: crate::host::State<
         let looked = app.clone();
         crate::host::async_runtime::spawn(async move {
             if let Some(state) = looked.try_state::<AppState>() {
-                look_up_head(&looked, &state, &publisher, &salt).await;
+                look_up_head(&looked, &state, &publisher, &salt, true).await;
             }
         });
         let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "publisher": feed.publisher, "salt": feed.salt }));
@@ -2225,7 +2241,7 @@ pub async fn refresh_feed(
     if !still_followed(&state, &publisher, &salt).await {
         return Err(coded("feeds_not_found", "That feed could not be found"));
     }
-    let outcome = look_up_head(&app, &state, &publisher, &salt).await;
+    let outcome = look_up_head(&app, &state, &publisher, &salt, true).await;
     let key = (publisher.clone(), salt.clone());
     // Nobody had its list last time: reach its publisher at once, beside
     // the fetch Retry starts.
@@ -3889,8 +3905,14 @@ pub enum LookupOutcome {
 }
 
 /// Look up a followed feed's head and take up a newer one, starting the
-/// fetch of its list.
-async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher: &str, salt: &str) -> LookupOutcome {
+/// fetch of its list. `asked` when the user is waiting on it.
+async fn look_up_head(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    publisher: &str,
+    salt: &str,
+    asked: bool,
+) -> LookupOutcome {
     let (Ok(publisher_key), Ok(salt_bytes)) = (hex_to32(publisher), hex_to16(salt)) else {
         return LookupOutcome::NotFound;
     };
@@ -3902,7 +3924,9 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
     let key = feed_key(&publisher_key, &salt_bytes);
     let looked = LookedAt(looking_at.clone());
     let (deleted, held_sequence) = held_head(state, publisher, salt).await;
-    let found = find_raw_key(state, key, Some(publisher_key), RawLookup::Settling, LOOKUP_TIMEOUT_MS).await.unwrap_or_default();
+    let found = find_raw_key_as(state, key, Some(publisher_key), RawLookup::Settling, LOOKUP_TIMEOUT_MS, asked)
+        .await
+        .unwrap_or_default();
     let mut responded = found.responded;
     let mut best = newest_head(&found.blobs, &publisher_key, &salt_bytes);
     let later = newest_later_version_head(&found.blobs, &publisher_key, &salt_bytes);
@@ -3928,7 +3952,7 @@ async fn look_up_head(app: &crate::host::AppHandle, state: &AppState, publisher:
     // tombstone, and once that lapses its key gives nothing on every lookup.
     if best.is_none() && !deleted && listing_fallback_due(&looking_at, now) {
         let shard = feed_index_key(feed_index_shard(&publisher_key, &salt_bytes));
-        let listed = find_raw_key(state, shard, Some(publisher_key), RawLookup::Index, LOOKUP_TIMEOUT_MS).await;
+        let listed = find_raw_key_as(state, shard, Some(publisher_key), RawLookup::Index, LOOKUP_TIMEOUT_MS, asked).await;
         if let Ok(listed) = listed {
             responded = responded.max(listed.responded);
             best = newest_listed_head(&listed.blobs, &publisher_key, &salt_bytes);
@@ -5965,7 +5989,7 @@ async fn republish(app: &crate::host::AppHandle, state: &AppState, salt: &str, n
         republish_retry().lock().insert(salt.to_string(), now + REPUBLISH_SECS);
         return;
     }
-    let (found, _) = find_own_head(state, &salt_bytes).await;
+    let (found, _) = find_own_head(state, &salt_bytes, false).await;
     let (record, blob, sent_pending, feed) = {
         let _publishing = publish_lock().lock().await;
         let Some(mut feed) = read_own(state, salt).await.filter(|feed| republish_due(feed, now)) else {
@@ -6210,7 +6234,7 @@ async fn on_tick(app: &crate::host::AppHandle, state: &AppState) {
     let at_once = lookups_at_once(due.len());
     futures::stream::iter(due)
         .map(|(publisher, salt)| async move {
-            look_up_head(app, state, &publisher, &salt).await;
+            look_up_head(app, state, &publisher, &salt, false).await;
         })
         .buffer_unordered(at_once)
         .for_each(|()| async {})
@@ -6327,6 +6351,14 @@ pub fn spawn_feeds(app: crate::host::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_cut_short_never_lowers_the_last() {
+        assert_eq!(followers_shown(2, false, Some(5)), 5);
+        assert_eq!(followers_shown(6, false, Some(5)), 6);
+        assert_eq!(followers_shown(2, true, Some(5)), 2);
+        assert_eq!(followers_shown(2, false, None), 2);
+    }
 
     /// With the network not started, or known.met unreadable, an edit goes by
     /// the Library and the files known to be unshared.

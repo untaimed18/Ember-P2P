@@ -7408,6 +7408,19 @@ mod tests {
         assert!(sm.start_find_value(make_id(0xF1), vec![], &rt).is_some());
     }
 
+    /// Automatic lookups filling their share do not crowd out one the user
+    /// waits on.
+    #[test]
+    fn a_full_background_share_leaves_room_for_what_the_user_asked() {
+        let rt = RoutingTable::new(make_id(0x00), false);
+        let mut sm = SearchManager::new();
+        for i in 0..MAX_BACKGROUND_SEARCHES {
+            assert!(sm.start_background_find_value(make_id(i as u8), vec![], &rt).is_some());
+        }
+        assert!(sm.start_background_find_value(make_id(0xF0), vec![], &rt).is_none());
+        assert!(sm.start_feeding_find_value(make_id(0xF1), vec![], &rt).is_some());
+    }
+
     /// A walk whose driver gave up on a run of undialable contacts has nothing
     /// outstanding, so nothing would drive it again; one still waiting on an
     /// answer, or finished, is not stalled.

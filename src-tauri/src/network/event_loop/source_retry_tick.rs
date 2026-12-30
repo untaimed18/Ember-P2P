@@ -16,8 +16,10 @@ fn tick_due(at: std::time::Instant, now: std::time::Instant, interval: std::time
     now.saturating_duration_since(at) + TICK_SLACK >= interval
 }
 
-/// The downloads due a source lookup on the Ember DHT, each once, in the order
-/// given.
+/// The downloads due a source lookup on the Ember DHT, each once: those asked
+/// about least first, then those waiting longest. In the order the maps give
+/// them, the early rows of a very long list came due again before the last had
+/// had a turn.
 fn ember_lookups_due(
     candidates: impl Iterator<Item = (String, String)>,
     asked: &HashMap<String, (std::time::Instant, u32)>,
@@ -25,7 +27,7 @@ fn ember_lookups_due(
     now: std::time::Instant,
 ) -> Vec<(String, [u8; 16])> {
     let mut seen = HashSet::new();
-    candidates
+    let mut due: Vec<(String, [u8; 16])> = candidates
         .filter(|(tid, _)| seen.insert(tid.clone()))
         .filter(|(tid, _)| {
             asked
@@ -34,7 +36,9 @@ fn ember_lookups_due(
         })
         .filter_map(|(tid, hash)| Some((tid, parse_ed2k_hash16(&hash)?)))
         .filter(|(_, hash)| wants_more(hash))
-        .collect()
+        .collect();
+    due.sort_by_key(|(tid, _)| asked.get(tid).map_or((0, None), |&(at, count)| (count, Some(at))));
+    due
 }
 
 /// Look sources up on the Ember DHT, for running downloads and for those still
@@ -69,7 +73,12 @@ async fn sweep_ember_sources(
             .active_source_senders
             .keys()
             .filter_map(|tid| mgr.get_transfer(tid).map(|t| (tid.clone(), t.file_hash.clone())));
-        let waiting = state.pending_downloads.iter().map(|(tid, pd)| (tid.clone(), pd.file_hash.clone()));
+        // Not a paused one: resuming it asks at once.
+        let waiting = state
+            .pending_downloads
+            .iter()
+            .filter(|(_, pd)| !pd.control.is_paused() && !pd.control.is_cancelled())
+            .map(|(tid, pd)| (tid.clone(), pd.file_hash.clone()));
         ember_lookups_due(
             running.chain(waiting),
             &state.ember_source_search_state,
@@ -78,19 +87,16 @@ async fn sweep_ember_sources(
         )
     };
 
-    let mut started = 0usize;
-    for (tid, hash) in due {
-        if started >= MAX_EMBER_SOURCE_SEARCHES_PER_TICK {
+    for (tid, hash) in due.into_iter().take(MAX_EMBER_SOURCE_SEARCHES_PER_TICK) {
+        // Refused only for want of a free slot, which the rest would be too.
+        if !start_ember_source_search(udp_socket, state, &tid, hash).await {
             break;
         }
-        if start_ember_source_search(udp_socket, state, &tid, hash).await {
-            state
-                .ember_source_search_state
-                .entry(tid)
-                .and_modify(|e| *e = (tick_now, e.1 + 1))
-                .or_insert((tick_now, 1));
-            started += 1;
-        }
+        state
+            .ember_source_search_state
+            .entry(tid)
+            .and_modify(|e| *e = (tick_now, e.1 + 1))
+            .or_insert((tick_now, 1));
     }
 }
 
@@ -837,6 +843,12 @@ pub(in crate::network) async fn on_source_retry_tick(
                     debug!("{} ({}) waits for disk space running downloads still need", tid, pd.file_name);
                     state.waits_for_disk_room.insert(tid.clone());
                 }
+                // Held, not marked, until a network is up: a drive that is only
+                // slow to appear after a start must not turn every download on
+                // it into one to resume by hand.
+                DiskRoom::Full if !network_ready => {
+                    state.waits_for_disk_room.insert(tid.clone());
+                }
                 DiskRoom::Full => {
                     debug!("Skipping source retry for {} ({}): insufficient disk space", tid, pd.file_name);
                     insufficient_downloads.push((tid.clone(), pd.file_name.clone()));
@@ -890,9 +902,6 @@ pub(in crate::network) async fn on_source_retry_tick(
             let needed = part_volumes.needed(&t.id, t.total_size, t.completed_size);
             if !part_volumes.suffices(&t.id, needed) {
                 state.waits_for_disk_room.insert(t.id.clone());
-                continue;
-            }
-            if !network_ready {
                 continue;
             }
             let started = try_start_pending_download_from_known_sources(
@@ -2514,6 +2523,21 @@ mod tests {
         };
         assert_eq!(due(20), ["new"]);
         assert_eq!(due(30), ["new", "asked"]);
+    }
+
+    /// However long the list, those asked about least and longest ago go first.
+    #[test]
+    fn ember_lookups_take_turns() {
+        let t0 = Instant::now();
+        let of = |id: &str| (id.to_string(), hex::encode([1u8; 16]));
+        let asked = HashMap::from([
+            ("often".to_string(), (t0, 3)),
+            ("late".to_string(), (t0 + Duration::from_secs(10), 1)),
+            ("early".to_string(), (t0, 1)),
+        ]);
+        let candidates = ["often", "late", "early", "new"].map(of).into_iter();
+        let due = ember_lookups_due(candidates, &asked, |_| true, t0 + Duration::from_secs(4 * 3600));
+        assert_eq!(due.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["new", "early", "late", "often"]);
     }
 
     #[test]

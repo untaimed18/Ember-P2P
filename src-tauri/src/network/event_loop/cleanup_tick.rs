@@ -153,6 +153,9 @@ pub(in crate::network) async fn on_cleanup_tick(
         state.channel_neighbor_pinged_at.retain(|_, at| {
             now.saturating_duration_since(*at) < CHANNEL_NEIGHBOR_PINGED_MEMORY
         });
+        state.channel_neighbor_walks.retain(|_, (at, _)| {
+            now.saturating_duration_since(*at) < CHANNEL_NEIGHBOR_WALK_MAX * 2
+        });
     }
 
     // Drop publish-ack counters for files no longer being

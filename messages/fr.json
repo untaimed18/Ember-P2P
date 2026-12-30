@@ -4724,7 +4724,7 @@
   "error_channels_ember_disabled": "Les salons nécessitent que le réseau Ember soit activé",
   "error_channels_owner_key_pending": "La clé de ce salon est encore en cours de restauration sur cet appareil. Réessayez dans un instant.",
   "error_channels_recover_failed": "Ember n’a pas pu restaurer l’un de vos salons.",
-  "error_channels_recover_unavailable": "Ember n’a pas pu joindre Rendezvous pour chercher vos salons. Réessayez plus tard.",
+  "error_channels_recover_unavailable": "Ember n’a pas pu joindre une partie suffisante du réseau Ember pour chercher vos salons. Réessayez dans quelques minutes.",
   "error_channels_chat_locked": "L’historique de discussion est verrouillé. Restaurez chat-history.key depuis une sauvegarde pour utiliser les Salons.",
   "error_channels_message_size_invalid": "Ce message est vide ou trop long. Raccourcissez-le et réessayez.",
   "error_channels_message_too_long_to_send": "Ce message est trop long pour être envoyé dans un salon. Raccourcissez-le et réessayez.",

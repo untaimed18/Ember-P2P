@@ -193,6 +193,7 @@ pub(super) async fn maybe_dial_channel_neighbors(
         let tunnel = state.channel_relay_outboxes.contains_key(&peer_pubkey)
             || state.channel_relay_pending.contains(&peer_pubkey);
         if direct.is_some_and(|contact| tunnel || !channel_address_refused(state, contact)) {
+            state.channel_neighbor_walks.remove(&peer_pubkey);
             continue;
         }
         state.channel_neighbor_lookup_at.insert(peer_pubkey, now);
@@ -208,13 +209,19 @@ pub(super) async fn maybe_dial_channel_neighbors(
             result_tx.clone(),
         );
         started += 1;
-        if find_nodes < CHANNEL_NEIGHBOR_FIND_NODE_PER_TICK {
+        let walk_due = state
+            .channel_neighbor_walks
+            .get(&peer_pubkey)
+            .is_none_or(|&(at, walks)| now.saturating_duration_since(at) >= channel_neighbor_walk_wait(walks));
+        if walk_due && find_nodes < CHANNEL_NEIGHBOR_FIND_NODE_PER_TICK {
             if let Some(search_id) = state
                 .ember_search
                 .start_background_find_node(node_id, state.ember_dht.routing())
             {
                 find_nodes += 1;
                 pending_find.push(search_id);
+                let walked = state.channel_neighbor_walks.entry(peer_pubkey).or_insert((now, 0));
+                *walked = (now, walked.1.saturating_add(1));
             }
         }
     }

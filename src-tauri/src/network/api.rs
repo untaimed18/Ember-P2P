@@ -760,6 +760,8 @@ pub enum NetworkCommand {
         publisher: Option<[u8; 32]>,
         /// When the walk may end.
         lookup: crate::network::ember::dht::search::RawLookup,
+        /// The user is waiting on it, so it may use the slots kept for them.
+        for_user: bool,
         tx: oneshot::Sender<Result<EmberValueLookupPending, String>>,
     },
     /// Fan a sealed channel gossip frame to XOR-closest members we already

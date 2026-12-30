@@ -3697,7 +3697,7 @@ async fn handle_command_inner(
             drive_ember_publish(socket, state, publish_id).await;
         }
 
-        NetworkCommand::FindEmberKeys { keys, publisher, lookup, tx } => {
+        NetworkCommand::FindEmberKeys { keys, publisher, lookup, for_user, tx } => {
             if !settings.ember_native_enabled {
                 let _ = tx.send(Err("Ember-native transport is disabled".to_string()));
                 return;
@@ -3711,16 +3711,20 @@ async fn handle_command_inner(
             let primary_hash = keys[0];
             let extras: Vec<[u8; 16]> = keys.iter().skip(1).copied().collect();
             let primary = ember::dht::EmberNodeId(primary_hash);
-            // Background pool, not the user reserve. Channel Discover and the
-            // other raw-key gathers behind this command retry on their own
-            // ticks, so a refusal costs them a few seconds; a keyword search
-            // has no second chance. Taking the reserve here is what made the
-            // user's Ember leg disappear while automatic work filled the pool.
-            let search_id = match state.ember_search.start_background_find_value(
-                primary,
-                extras.clone(),
-                state.ember_dht.routing(),
-            ) {
+            // Background pool, not the user reserve, unless the user is waiting
+            // on it. Channel Discover and the other raw-key gathers behind this
+            // command retry on their own ticks, so a refusal costs them a few
+            // seconds; a keyword search has no second chance, and nor has a
+            // feed's "Check now". Taking the reserve here is what made the
+            // user's Ember leg disappear while automatic work filled the pool,
+            // so the last few slots stay a keyword search's either way.
+            let routing = state.ember_dht.routing();
+            let started = if for_user {
+                state.ember_search.start_feeding_find_value(primary, extras.clone(), routing)
+            } else {
+                state.ember_search.start_background_find_value(primary, extras.clone(), routing)
+            };
+            let search_id = match started {
                 Some(id) => id,
                 None => {
                     let _ = tx.send(Err(format!(

@@ -4407,6 +4407,13 @@ fn an_empty_room_asks_for_its_roster_far_sooner_than_a_settled_one() {
     );
 }
 
+/// A neighbor the overlay does not find is walked for less and less.
+#[test]
+fn a_neighbor_not_found_is_walked_for_less_and_less() {
+    let waits = [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|walks| channel_neighbor_walk_wait(walks).as_secs());
+    assert_eq!(waits, [30, 30, 60, 120, 240, 480, 600, 600]);
+}
+
 /// A room that stays empty is asked about less and less, down to the settled
 /// interval, unless it is on screen.
 #[test]

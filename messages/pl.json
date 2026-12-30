@@ -4758,7 +4758,7 @@
   "error_channels_ember_disabled": "Kanały wymagają włączonej sieci Ember",
   "error_channels_owner_key_pending": "Klucz tego kanału jest wciąż przywracany na tym urządzeniu. Spróbuj ponownie za chwilę.",
   "error_channels_recover_failed": "Nie udało się przywrócić jednego z twoich kanałów.",
-  "error_channels_recover_unavailable": "Nie udało się połączyć z serwerem rendezvous, aby sprawdzić, czy masz własne kanały. Spróbuj ponownie później.",
+  "error_channels_recover_unavailable": "Nie udało się dotrzeć do wystarczającej części sieci Ember, aby poszukać twoich kanałów. Spróbuj ponownie za kilka minut.",
   "error_channels_chat_locked": "Historia czatu jest zablokowana. Przywróć plik chat-history.key z kopii zapasowej, aby korzystać z kanałów.",
   "error_channels_message_size_invalid": "Ta wiadomość jest pusta lub za długa. Skróć ją i spróbuj ponownie.",
   "error_channels_message_too_long_to_send": "Ta wiadomość jest za długa, aby wysłać ją do kanału. Skróć ją i spróbuj ponownie.",

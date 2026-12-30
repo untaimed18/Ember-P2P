@@ -982,8 +982,11 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
                 state.ember_channel_claim_searches.remove(&search_id)
             {
                 // A look an owner back from a claimable silence can sign after
-                // (`owner_return_waits_for_claims`), once someone answered it.
-                if search.as_ref().is_some_and(|s| s.responded_count() > 0) {
+                // (`owner_return_waits_for_claims`), once enough answered it, or
+                // one with a claim: the walk keeps only the nominee's.
+                let needed = answers_for_absence(ember_dht_starved(state), state.ember_dht.routing().verified_len());
+                let found = held.iter().any(|record| !record.from_local_store);
+                if found || search.as_ref().is_some_and(|s| s.responded_count() >= needed) {
                     super::channel_membership::note_channel_claim_answered(
                         channel_id,
                         chrono::Utc::now().timestamp(),
@@ -1036,12 +1039,13 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
             } else if let Some(channel_id) =
                 state.ember_channel_handoff_searches.remove(&search_id)
             {
-                // Same as moderation: finding nothing because nobody answered
+                // Same as moderation: finding nothing because too few answered
                 // must not read, for a room we own, as our record being stored
                 // nowhere, which is what lets a banned nominee's commitment go.
+                let needed = answers_for_absence(ember_dht_starved(state), state.ember_dht.routing().verified_len());
                 let answered = search.as_ref().map_or(0, |s| s.responded_count());
                 let blobs = into_blobs(held);
-                if answered > 0 || !blobs.is_empty() {
+                if answered >= needed || !blobs.is_empty() {
                     state.ember_pending_channel_handoff.push((channel_id, blobs));
                 }
             }
@@ -1052,6 +1056,18 @@ pub(super) fn maybe_finish_ember_search(state: &mut NetworkState, search_id: u32
     state
         .ember_dht_search_requests
         .retain(|_, r| r.search_id != search_id);
+}
+
+/// Answers a lookup needs before finding nothing means nothing is there: as many
+/// as recovery asks for, or, on a network too small for that, every peer we
+/// know, once joining has settled.
+pub(super) fn answers_for_absence(joining: bool, known: usize) -> usize {
+    let enough = crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE;
+    if joining {
+        enough
+    } else {
+        enough.min(known).max(1)
+    }
 }
 
 /// Parse the blobs returned by an Ember DHT source `FIND_VALUE` into
@@ -1764,7 +1780,8 @@ impl EmberRecordReader {
 /// and its corroboration, are taken across every size, since one file has one
 /// content digest; each size's row then counts the counted publishers giving
 /// that size. Rows are kept apart by size as every other leg keeps them, and
-/// one publisher gives one size, its first record's.
+/// one publisher gives one size, its newest record's: a node that missed the
+/// last still serves the one before, with the name a file had then.
 pub(super) fn fold_ember_keyword_rows<'a>(
     readings: impl IntoIterator<
         Item = (
@@ -1774,18 +1791,26 @@ pub(super) fn fold_ember_keyword_rows<'a>(
     >,
 ) -> EmberKeywordBuilt {
     // file_hash -> (publisher_key -> ember digest votes, each publisher's
-    // description of the file in arrival order)
-    let mut dedup: HashMap<[u8; 16], (EmberDigestVotes, Vec<EmberRowClaim>)> = HashMap::new();
+    // description of the file in arrival order, publisher_key -> its place there)
+    type Described = (EmberDigestVotes, Vec<EmberRowClaim>, HashMap<[u8; 32], usize>);
+    let mut dedup: HashMap<[u8; 16], Described> = HashMap::new();
     for (held_record, reading) in readings {
         let rec = &reading.record;
-        let (votes, claims) = dedup.entry(rec.file_hash).or_default();
-        if !votes.contains_key(&rec.publisher_key) {
-            claims.push(EmberRowClaim {
-                publisher: rec.publisher_key,
-                name: reading.name.clone(),
-                size: rec.file_size,
-                media: rec.media.clone(),
-            });
+        let (votes, claims, places) = dedup.entry(rec.file_hash).or_default();
+        let claim = || EmberRowClaim {
+            publisher: rec.publisher_key,
+            name: reading.name.clone(),
+            size: rec.file_size,
+            media: rec.media.clone(),
+            signed_at: rec.timestamp,
+        };
+        match places.get(&rec.publisher_key) {
+            None => {
+                places.insert(rec.publisher_key, claims.len());
+                claims.push(claim());
+            }
+            Some(&at) if rec.timestamp > claims[at].signed_at => claims[at] = claim(),
+            Some(_) => {}
         }
         note_ember_digest_vote(votes, rec.publisher_key, rec.ember_file_hash, held_record);
     }
@@ -1796,7 +1821,7 @@ pub(super) fn fold_ember_keyword_rows<'a>(
     let mut corroborated = Vec::new();
     let mut counted_rows = Vec::new();
     let mut results = Vec::new();
-    for (hash, (votes, claims)) in &dedup {
+    for (hash, (votes, claims, _)) in &dedup {
         let plurality = majority_ember_digest(votes);
         // A click pins whatever the row carries, so a contested row carries
         // nothing: showing the plurality would let whoever planted more
@@ -1861,13 +1886,14 @@ pub(super) fn fold_ember_keyword_rows<'a>(
     }
 }
 
-/// What one publisher's record says about the file a row shows: its first
-/// record's, if it published several.
+/// What one publisher's record says about the file a row shows: its newest
+/// record's, if several were found.
 struct EmberRowClaim {
     publisher: [u8; 32],
     name: String,
     size: u64,
     media: Option<crate::types::MediaMetadata>,
+    signed_at: i64,
 }
 
 /// The name and media of one size's row, from the claims of the publishers it
@@ -3031,6 +3057,33 @@ mod ember_keyword_match_tests {
         let mut names: Vec<String> = built.results.iter().map(|r| r.file.name.clone()).collect();
         names.sort();
         names
+    }
+
+    /// A renamed file shows its new name, whichever record arrives first, and
+    /// its publisher counts once.
+    #[test]
+    fn a_publishers_newest_record_names_the_file() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let reading = |name: &str, at: i64| {
+            let mut record = ember::dht::publish::SignedRecord::keyword("ubuntu", [1; 16], [0u8; 32], 1, name, &sk);
+            record.timestamp = at;
+            ember::dht::search::KeywordReading { record, name: name.to_string() }
+        };
+        let held = record_under("ubuntu", 1, "ubuntu.iso");
+        let (old, new) = (reading("ubuntu old.iso", 1_000), reading("ubuntu new.iso", 2_000));
+        for order in [[&old, &new], [&new, &old]] {
+            let built = fold_ember_keyword_rows(order.map(|reading| (&held, reading)));
+            assert_eq!(names(&built), vec!["ubuntu new.iso"]);
+            assert_eq!(built.counted_publishers.len(), 1);
+        }
+    }
+
+    #[test]
+    fn nothing_found_counts_once_enough_answered() {
+        assert_eq!(answers_for_absence(true, 1), 4, "still joining");
+        assert_eq!(answers_for_absence(false, 2), 2, "everybody there is");
+        assert_eq!(answers_for_absence(false, 0), 1);
+        assert_eq!(answers_for_absence(false, 50), 4);
     }
 
     /// Anyone may store a signed record under any key, so a one-word search

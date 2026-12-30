@@ -1521,6 +1521,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         channel_member_touch_flushed_at: None,
         channel_roster_cache: None,
         channel_neighbor_lookup_at: HashMap::new(),
+        channel_neighbor_walks: HashMap::new(),
         channel_neighbor_lookup_inflight: HashSet::new(),
         channel_neighbor_pinged_at: HashMap::new(),
         channel_neighbor_scan_after: None,

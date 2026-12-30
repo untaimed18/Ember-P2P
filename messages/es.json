@@ -4724,7 +4724,7 @@
   "error_channels_ember_disabled": "Los canales requieren que la red Ember esté activada",
   "error_channels_owner_key_pending": "La clave de este canal aún se está restaurando en este dispositivo. Inténtalo de nuevo en un momento.",
   "error_channels_recover_failed": "Ember no pudo restaurar un canal tuyo.",
-  "error_channels_recover_unavailable": "Ember no pudo conectar con Rendezvous para buscar tus canales. Inténtalo más tarde.",
+  "error_channels_recover_unavailable": "Ember no pudo contactar con suficientes nodos de la red Ember para buscar tus canales. Vuelve a intentarlo en unos minutos.",
   "error_channels_chat_locked": "El historial de chat está bloqueado. Restaura chat-history.key desde una copia de seguridad para usar Canales.",
   "error_channels_message_size_invalid": "Este mensaje está vacío o es demasiado largo. Acórtalo e inténtalo de nuevo.",
   "error_channels_message_too_long_to_send": "Este mensaje es demasiado largo para enviarlo a un canal. Acórtalo e inténtalo de nuevo.",

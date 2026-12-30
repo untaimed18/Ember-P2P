@@ -4758,7 +4758,7 @@
   "error_channels_ember_disabled": "Channels require the Ember Network to be on",
   "error_channels_owner_key_pending": "This channel's key is still being restored to this device. Try again in a moment.",
   "error_channels_recover_failed": "Ember could not restore a channel you own.",
-  "error_channels_recover_unavailable": "Ember couldn't reach Rendezvous to check for channels you own. Try again later.",
+  "error_channels_recover_unavailable": "Ember couldn't reach enough of the Ember Network to look for channels you own. Try again in a few minutes.",
   "error_channels_chat_locked": "Chat history is locked. Restore chat-history.key from a backup to use Channels.",
   "error_channels_message_size_invalid": "This message is empty or too long. Shorten it and try again.",
   "error_channels_message_too_long_to_send": "This message is too long to send to a channel. Shorten it and try again.",
