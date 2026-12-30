@@ -1081,15 +1081,27 @@ pub(super) fn release_ember_queued_records(
 /// so it leaves out cached peers that have gone quiet; see
 /// [`ember::dht::routing::RoutingTable::verified_connected`]. Session extras
 /// only count when they have answered us — LAN PEER_LIST copies arrive with
-/// `last_seen == 0` and must not inflate the high-water mark.
+/// `last_seen == 0` and must not inflate the high-water mark. None counts while
+/// nothing at all has been heard lately ([`ember_heard_lately`]).
 pub(super) fn ember_dht_ui_contact_counts(state: &NetworkState) -> (u32, u32) {
-    let extra = ember_session_overlay_extras(state, false);
-    let verified_extra = ember_session_overlay_extras(state, true);
     let now = chrono::Utc::now().timestamp();
-    (
-        (state.ember_dht.routing().held_len() + extra) as u32,
-        (state.ember_dht.routing().verified_connected(now) + verified_extra) as u32,
-    )
+    let held = state.ember_dht.routing().held_len() + ember_session_overlay_extras(state, false);
+    let connected = if ember_heard_lately(state.ember_last_inbound, now) {
+        state.ember_dht.routing().verified_connected(now) + ember_session_overlay_extras(state, true)
+    } else {
+        0
+    };
+    (held as u32, connected as u32)
+}
+
+/// How recently some Ember node must have been heard for contacts to count as
+/// connected. Maintenance greets two contacts a minute and each answers, so a
+/// node that is only idle hears something every minute; without this, losing
+/// the internet went on reading as connected until each contact had aged out.
+const EMBER_HEARD_WITHIN_SECS: i64 = 5 * 60;
+
+pub(super) fn ember_heard_lately(last_inbound: Option<i64>, now: i64) -> bool {
+    last_inbound.is_some_and(|at| now.saturating_sub(at) < EMBER_HEARD_WITHIN_SECS)
 }
 
 /// Routing-table contacts (including the replacement cache) plus firsthand
@@ -2974,6 +2986,14 @@ pub(super) async fn probe_ember_gossip_leads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contacts_count_as_connected_only_while_something_is_heard() {
+        assert!(!ember_heard_lately(None, 1_000));
+        assert!(ember_heard_lately(Some(1_000), 1_000 + EMBER_HEARD_WITHIN_SECS - 1));
+        assert!(!ember_heard_lately(Some(1_000), 1_000 + EMBER_HEARD_WITHIN_SECS));
+        assert!(ember_heard_lately(Some(1_000), 900), "the clock went back");
+    }
 
     fn peer_at(seed: u8, addr: SocketAddr, last_seen: i64) -> ember::dht::EmberContact {
         ember::dht::EmberContact {

@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "No hay ningún patrón que usar. Añade uno o restaura primero los predeterminados.",
   "error_security_antileech_save_failed": "No se pudo guardar la lista: {detail}",
   "error_security_list_loading": "Ember todavía está leyendo la lista del filtro IP. Vuelve a intentarlo en un momento.",
-  "shortcuts_security_copy_range": "Copiar el rango de la fila enfocada"
+  "shortcuts_security_copy_range": "Copiar el rango de la fila enfocada",
+  "ember_stat_replica_stores_acked": "Copias para otros confirmadas",
+  "ember_stat_replica_stores_failed": "Copias para otros fallidas",
+  "ember_stat_store_reject_no_room": "Almacenamiento rechazado: almacén lleno"
 }

@@ -238,8 +238,9 @@ page does not show.
 
 *Live, December 26, 2026* (one node over a week): verified contacts went from 40
 to 68, an overlay of a little over a hundred nodes, which is more than one
-routing table holds. Store failures rose from 8.8% to 15.2%, and a publish waited
-up to 540 seconds on its target lookup. 1.9.2 fixes what the audit of that found,
+routing table holds. Store failures rose from 8.8% to 15.2% (own files and copies
+passed on for others together; since 1.9.5 the page shows them separately), and a
+publish waited up to 540 seconds on its target lookup. 1.9.2 fixes what the audit of that found,
 without a wire change (`ember-dht.md`, "Growing past one table"). For the next
 reading: whether failures fall back and waits stay in seconds once most nodes run
 it.

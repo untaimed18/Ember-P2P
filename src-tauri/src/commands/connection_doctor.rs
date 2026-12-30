@@ -28,6 +28,10 @@ const SETTLING_SECS: u64 = 15 * 60;
 /// checking. Kad's check answers within minutes when it can; past this it has
 /// nothing more to say, and "checking" would otherwise last all session.
 const KAD_TCP_CHECK_SECS: u64 = 30 * 60;
+
+/// How recently KAD must have been heard to show we are online. Its own status
+/// says connected for 20 minutes after the last packet.
+const KAD_HEARD_WITHIN_SECS: u32 = 5 * 60;
 /// How long into a session an enabled IP filter with no list in place may
 /// still be loading one. Past this the load failed, and the filter, failing
 /// closed, blocks every peer until a list loads.
@@ -496,6 +500,11 @@ async fn ip_filter_state(state: &AppState) -> Option<(bool, bool)> {
     Some((stats.enabled, stats.ranges_ready))
 }
 
+fn kad_live(stats: &NetworkStats) -> bool {
+    stats.status == crate::types::NetworkStatus::Connected
+        && stats.kad_heard_secs_ago.is_none_or(|secs| secs < KAD_HEARD_WITHIN_SECS)
+}
+
 /// Read every signal, running the outside-in probe when `probe` is set.
 async fn gather(state: &AppState, probe: bool) -> Result<Gathered, String> {
     let stats = network_stats(state).await?;
@@ -512,7 +521,7 @@ async fn gather(state: &AppState, probe: bool) -> Result<Gathered, String> {
     };
 
     let mut signals = Signals {
-        kad_connected: stats.status == crate::types::NetworkStatus::Connected,
+        kad_connected: kad_live(&stats),
         server_connected: stats.server_status == "connected",
         dht_contacts: stats.ember_dht_verified_contacts,
         tcp_listen_failed: stats.tcp_listen_failed,
@@ -718,6 +727,19 @@ async fn log_in_again(state: &AppState, force: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kad_shows_we_are_online_only_while_it_is_heard() {
+        let heard = |kad_heard_secs_ago| NetworkStats {
+            status: crate::types::NetworkStatus::Connected,
+            kad_heard_secs_ago,
+            ..NetworkStats::default()
+        };
+        assert!(kad_live(&heard(Some(KAD_HEARD_WITHIN_SECS - 1))));
+        assert!(!kad_live(&heard(Some(KAD_HEARD_WITHIN_SECS))));
+        assert!(kad_live(&heard(None)));
+        assert!(!kad_live(&NetworkStats { status: crate::types::NetworkStatus::Disconnected, ..heard(Some(1)) }));
+    }
 
     /// A LowID a fresh login did not clear stays on screen as a finding: the
     /// next check inside the pause does not log in again and hide it.

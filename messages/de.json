@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "Es gibt kein verwendbares Muster. Fügen Sie zuerst eines hinzu oder stellen Sie die Standards wieder her.",
   "error_security_antileech_save_failed": "Die Liste konnte nicht gespeichert werden: {detail}",
   "error_security_list_loading": "Ember liest die IP-Filterliste noch ein. Versuchen Sie es gleich noch einmal.",
-  "shortcuts_security_copy_range": "Den Bereich der fokussierten Zeile kopieren"
+  "shortcuts_security_copy_range": "Den Bereich der fokussierten Zeile kopieren",
+  "ember_stat_replica_stores_acked": "Kopien für andere bestätigt",
+  "ember_stat_replica_stores_failed": "Kopien für andere fehlgeschlagen",
+  "ember_stat_store_reject_no_room": "STORE abgelehnt: Speicher voll"
 }

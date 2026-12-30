@@ -2980,6 +2980,9 @@ async fn handle_command_inner(
             state.stats.advertised_udp_port = advertised_udp_port(state);
             state.stats.quic_udp_port = state.quic_port.unwrap_or(0);
             state.stats.session_age_secs = state.session_started.elapsed().as_secs();
+            state.stats.kad_heard_secs_ago = state
+                .last_kad_contact
+                .map(|at| chrono::Utc::now().timestamp().saturating_sub(at).clamp(0, u32::MAX as i64) as u32);
             let _ = tx.send(state.stats.clone());
         }
 
@@ -3051,7 +3054,7 @@ async fn handle_command_inner(
                 // By Ember's own rule rather than KAD's publish list, which
                 // also holds files still waiting for their BLAKE3 digest:
                 // those can never get an Ember record, so counting them left
-                // "X of Y" short for good.
+                // "X of Y" short for good. So did files on an unplugged drive.
                 let idx = local_index.read().await;
                 let restricted = collect_friends_only_hashes(&idx, known_files);
                 let mut seen: HashSet<String> = HashSet::new();
@@ -3059,7 +3062,7 @@ async fn handle_command_inner(
                     .iter()
                     .filter(|f| {
                         is_ember_publishable(f)
-                            && kad_may_advertise_partial(known_files, &restricted, &f.hash)
+                            && kad_may_advertise_complete(f, known_files, &restricted)
                             && seen.insert(f.hash.to_ascii_lowercase())
                     })
                     .count()

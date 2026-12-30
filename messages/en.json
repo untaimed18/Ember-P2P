@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "There is no pattern to use. Add one or restore the defaults first.",
   "error_security_antileech_save_failed": "The list could not be saved: {detail}",
   "error_security_list_loading": "Ember is still reading the IP filter list. Try again in a moment.",
-  "shortcuts_security_copy_range": "Copy the range in the focused row"
+  "shortcuts_security_copy_range": "Copy the range in the focused row",
+  "ember_stat_replica_stores_acked": "Copies for others acked",
+  "ember_stat_replica_stores_failed": "Copies for others failed",
+  "ember_stat_store_reject_no_room": "Store refused: store full"
 }

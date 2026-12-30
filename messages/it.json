@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "Non c'è nessun modello da usare. Aggiungine uno o ripristina prima i predefiniti.",
   "error_security_antileech_save_failed": "Impossibile salvare l'elenco: {detail}",
   "error_security_list_loading": "Ember sta ancora leggendo l'elenco del filtro IP. Riprova tra un momento.",
-  "shortcuts_security_copy_range": "Copia l'intervallo della riga attiva"
+  "shortcuts_security_copy_range": "Copia l'intervallo della riga attiva",
+  "ember_stat_replica_stores_acked": "Copie per altri confermate",
+  "ember_stat_replica_stores_failed": "Copie per altri fallite",
+  "ember_stat_store_reject_no_room": "STORE rifiutato: archivio pieno"
 }

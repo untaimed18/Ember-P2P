@@ -344,7 +344,7 @@ Ember is a first-class citizen of the eMule network:
 - **Protocol obfuscation** — RC4-based TCP and UDP obfuscation (header encryption) to help with ISP throttling, matching eMule's implementation.
 - **AICH** — Advanced Intelligent Corruption Handling for part-level hash verification and recovery.
 
-Ember's own additions — the [Ember Network](#ember-network) overlay and the [EPX](#epx--ember-peer-exchange) source-exchange extension — only involve other Ember clients. Neither is visible to other eMule-family clients, and neither affects the compatibility above.
+Ember's own additions — the [Ember Network](#ember-network) overlay and the [EPX](#epx--ember-peer-exchange) source-exchange extension — only involve other Ember clients. Other eMule programs ignore them, and neither affects the compatibility above. They are not hidden, though: Ember marks the records it publishes on KAD, and a node that others can reach is listed with its address under one public KAD key, so anyone who looks can tell that your address runs Ember.
 
 eMule users and eD2K servers see your nickname followed by `[https://emberp2p.org]`, the way eMule's own default name carries its site. It is on by default and can be turned off beside the nickname under Settings > General; friends and other Ember users always see the name alone.
 

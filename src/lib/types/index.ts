@@ -370,6 +370,8 @@ export interface NetworkStats {
   tcp_listen_failed?: boolean;
   /** The UDP port actually bound. */
   bound_udp_port?: number;
+  /** The TCP port this session listens on; a saved change waits for a restart. */
+  session_tcp_port?: number;
   /** The ports peers are told to dial: a live UPnP forward outranks a STUN
    *  remap, and an unconfirmed STUN reading does not count, unlike
    *  `public_tcp_port` / `public_udp_port`. */
@@ -571,7 +573,7 @@ export interface EmberDiagnostics {
   ember_dht_relaying_for?: number;
   /** Slice 15: Ember on but no external IPv4 available for source records. */
   ember_dht_udp_unreachable: boolean;
-  /** Whether the three reachability flags above have been evaluated since diagnostics were last reset. */
+  /** Whether anything has tested our TCP port. Until then the three flags above say nothing. */
   ember_dht_reachability_known: boolean;
   /** PROXY_STORE requests sent (firewalled publisher → HighID buddies). */
   ember_dht_buddy_publishes: number;
@@ -618,6 +620,9 @@ export interface EmberDiagnostics {
   ember_dht_stores_acked: number;
   /** Outbound STORE targets that failed/timed out. */
   ember_dht_stores_failed: number;
+  /** Of those two, copies passed on for other publishers. */
+  ember_dht_replica_stores_acked?: number;
+  ember_dht_replica_stores_failed?: number;
   /** Sum of acked counts across finished publishes. */
   ember_dht_replication_sum: number;
   /** Finished publish operations this session. */
@@ -689,6 +694,8 @@ export interface EmberDiagnostics {
   ember_dht_store_reject_source_ip?: number;
   /** STORE records for keys this node is not close enough to hold. */
   ember_dht_store_reject_proximity?: number;
+  /** STORE records for new keys refused because our store is full. */
+  ember_dht_store_reject_no_room?: number;
   /** Verified inbound keyword records whose key no word in their own signed name hashes to. */
   ember_dht_keyword_key_off_name?: number;
   /** Inbound records of a type this build does not know that were stored (not replicated onward). */

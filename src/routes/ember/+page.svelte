@@ -353,22 +353,22 @@
   let activeSearches = $derived(diag?.ember_dht_active_searches ?? 0);
   let storedKeys = $derived(diag?.ember_dht_stored_keys ?? 0);
   let publishedInProgress = $derived(publishedTotal > 0 && publishedCount < publishedTotal);
-  let joining = $derived(isActive && verifiedCount === 0 && !$emberJoinTimedOut);
-  let isConnected = $derived(isActive && verifiedCount > 0);
+  let joining = $derived(isActive && !diagStale && verifiedCount === 0 && !$emberJoinTimedOut);
+  let isConnected = $derived(isActive && !diagStale && verifiedCount > 0);
 
   // No "off" state: the backend forces the overlay on at load and on every
   // settings save, so a diagnostics reply never reports it disabled.
   type HeroState = 'loading' | 'unavailable' | 'connecting' | 'connected' | 'no_peers';
   let heroState: HeroState = $derived(
-    diag === null
-      ? diagStale
-        ? 'unavailable'
-        : 'loading'
-      : isConnected
-        ? 'connected'
-        : joining
-          ? 'connecting'
-          : 'no_peers',
+    diagStale
+      ? 'unavailable'
+      : diag === null
+        ? 'loading'
+        : isConnected
+          ? 'connected'
+          : joining
+            ? 'connecting'
+            : 'no_peers',
   );
 
   // Until the first diagnostics land we genuinely don't know the state.
@@ -396,7 +396,7 @@
 
   // "Checking" outranks "relayed": without a known external address the
   // firewall verdict isn't settled yet, so claiming a relay is in use
-  // would be guessing. Before the flags have been evaluated at all they
+  // would be guessing. Before anything has tested our TCP port the flags can
   // all read false, which must not be taken for "direct".
   type Reachability = 'direct' | 'relayed' | 'checking' | 'waiting_buddy';
   let reachability: Reachability = $derived(
@@ -426,7 +426,9 @@
         ? m.ember_dht_firewalled_publishing_hint()
         : reachability === 'waiting_buddy'
           ? m.ember_dht_waiting_buddy_hint()
-          : m.ember_dht_udp_unreachable_hint(),
+          : diag?.ember_dht_udp_unreachable
+            ? m.ember_dht_udp_unreachable_hint()
+            : m.doctor_verdict_checking_body(),
   );
 
   // The Network Status card's relay tile, in place of KAD's buddy. Reachable:
@@ -436,7 +438,7 @@
   let emberRelayValue = $derived(
     !diag
       ? m.common_unknown()
-      : reachability === 'checking'
+      : reachability === 'checking' && relayingFor === 0
         ? m.kad_checking()
         : reachability === 'waiting_buddy'
           ? m.ember_relay_looking()
@@ -457,14 +459,20 @@
       : m.ember_relay_open_title(),
   );
 
-  // What a relayed user can do about it. Forwarding on the router does nothing
+  // What a user relayed, or waiting for a relay, can do about it. Forwarding
+  // on the router does nothing
   // while traffic leaves through a VPN (the backend has stood UPnP down for
   // exactly that), and is no advice at all once UPnP has already forwarded
   // the ports, so those cases point elsewhere. On a chosen interface UPnP
   // does not run at all, so turning it on is no advice either.
   let relayedFix = $derived.by(() => {
-    if (reachability !== 'relayed' || !$appSettings) return '';
-    const ports = { tcp: $appSettings.tcp_port, udp: $appSettings.udp_port };
+    if ((reachability !== 'relayed' && reachability !== 'waiting_buddy') || !$appSettings) return '';
+    // The ports this session listens on: a saved change waits for a restart,
+    // and a UDP port another program held was replaced at the start.
+    const ports = {
+      tcp: $networkStats.session_tcp_port || $appSettings.tcp_port,
+      udp: $networkStats.bound_udp_port || $appSettings.udp_port,
+    };
     if ($networkStats.interface_bound) return m.ember_health_relayed_fix_interface(ports);
     if (!$appSettings.upnp_enabled) return m.ember_health_relayed_fix_upnp_off(ports);
     if ($networkStats.upnp_stood_down) return m.ember_health_relayed_fix_vpn(ports);
@@ -481,8 +489,10 @@
 
   type PillTone = 'ok' | 'warn' | 'muted';
 
+  // No green "Direct" beside "Connecting…": the port's last test stands, but
+  // nobody is reaching us now.
   let reachabilityTone: PillTone = $derived(
-    reachability === 'direct' ? 'ok' : reachability === 'relayed' || reachability === 'waiting_buddy' ? 'warn' : 'muted',
+    reachability === 'direct' ? (isConnected ? 'ok' : 'muted') : reachability === 'relayed' || reachability === 'waiting_buddy' ? 'warn' : 'muted',
   );
 
   let sharingPillLabel = $derived(
@@ -506,19 +516,24 @@
   // Waiting for a relay outranks "published": nobody passes connection
   // requests on to this node and no record can be refreshed until a relay is
   // found, so "other users can find your files" would contradict the
-  // Reachability card beside it.
+  // Reachability card beside it. Nor does anything say "published recently"
+  // while nothing has been.
   let sharingHint = $derived(
-    publishedTotal === 0 && !sharingPublished
+    publishedTotal === 0
       ? m.ember_health_sharing_waiting_hint()
       : reachability === 'waiting_buddy'
-        ? m.ember_health_sharing_waiting_relay_hint()
-      : publishedInProgress && isConnected
-        ? m.ember_health_sharing_publishing_hint({
-            remaining: formatNumber(publishedTotal - publishedCount),
-          })
+        ? sharingPublished
+          ? m.ember_health_sharing_waiting_relay_hint()
+          : m.ember_dht_waiting_buddy_hint()
         : isConnected
-          ? m.ember_health_sharing_published_hint()
-          : m.ember_health_sharing_published_rejoining_hint(),
+          ? publishedInProgress
+            ? m.ember_health_sharing_publishing_hint({
+                remaining: formatNumber(publishedTotal - publishedCount),
+              })
+            : m.ember_health_sharing_published_hint()
+          : sharingPublished
+            ? m.ember_health_sharing_published_rejoining_hint()
+            : m.ember_health_sharing_waiting_hint(),
   );
 
   // The estimate is a density measurement, so it is shown as approximate and
@@ -634,8 +649,10 @@
     { id: 'search-avg-ms', k: m.ember_stat_search_avg_ms(), v: outcomes <= 0 ? '\u2014' : msFormat.format(Math.round((diag?.ember_dht_search_elapsed_ms_sum ?? 0) / outcomes)) },
     { id: 'keyword-search-avg-ms', k: m.ember_stat_keyword_search_avg_ms(), v: keywordOutcomes <= 0 ? '\u2014' : msFormat.format(Math.round((diag?.ember_dht_keyword_search_elapsed_ms_sum ?? 0) / keywordOutcomes)) },
     { id: 'search-avg-records', k: m.ember_stat_search_avg_records(), v: searchAvg(diag?.ember_dht_search_records_sum, outcomes) },
-    { id: 'store-acks', k: m.ember_stat_stores_acked(), v: formatNumber(diag?.ember_dht_stores_acked ?? 0) },
-    { id: 'store-fails', k: m.ember_stat_stores_failed(), v: formatNumber(diag?.ember_dht_stores_failed ?? 0) },
+    { id: 'store-acks', k: m.ember_stat_stores_acked(), v: formatNumber((diag?.ember_dht_stores_acked ?? 0) - (diag?.ember_dht_replica_stores_acked ?? 0)) },
+    { id: 'store-fails', k: m.ember_stat_stores_failed(), v: formatNumber((diag?.ember_dht_stores_failed ?? 0) - (diag?.ember_dht_replica_stores_failed ?? 0)) },
+    { id: 'replica-acks', k: m.ember_stat_replica_stores_acked(), v: formatNumber(diag?.ember_dht_replica_stores_acked ?? 0) },
+    { id: 'replica-fails', k: m.ember_stat_replica_stores_failed(), v: formatNumber(diag?.ember_dht_replica_stores_failed ?? 0) },
     { id: 'replication', k: m.ember_stat_avg_replication(), v: formatNumber(diag?.ember_dht_avg_replication ?? 0) },
     { id: 'search-rounds', k: m.ember_stat_search_rounds(), v: formatNumber(diag?.ember_dht_search_rounds ?? 0) },
     { id: 'find-values', k: m.ember_stat_find_values_sent(), v: formatNumber(diag?.ember_dht_find_values_sent ?? 0) },
@@ -667,6 +684,7 @@
     { id: 'epx-used', k: m.ember_stat_epx_sources_used(), v: formatNumber($networkStats.epx_sources_received ?? 0) },
     { id: 'epx-filtered', k: m.ember_stat_epx_sources_filtered(), v: formatNumber(diag?.epx_sources_filtered ?? 0) },
     { id: 'store-key-cap', k: m.ember_stat_store_key_cap(), v: formatNumber(diag?.ember_dht_store_key_cap_rejections ?? 0) },
+    { id: 'store-no-room', k: m.ember_stat_store_reject_no_room(), v: formatNumber(diag?.ember_dht_store_reject_no_room ?? 0) },
     { id: 'reject-verify', k: m.ember_stat_store_reject_verify(), v: formatNumber(diag?.ember_dht_store_reject_verify ?? 0) },
     { id: 'reject-sig', k: m.ember_stat_store_reject_signature(), v: formatNumber(diag?.ember_dht_store_reject_signature ?? 0) },
     { id: 'reject-time', k: m.ember_stat_store_reject_timestamp(), v: formatNumber(diag?.ember_dht_store_reject_timestamp ?? 0) },
@@ -851,7 +869,7 @@
       </div>
     </div>
 
-    {#if isActive}
+    {#if isActive && !diagStale}
       <!-- `dt` before `dd` for the reading order; the column is reversed so
            the number sits above its label. -->
       <dl class="hero-stats">
@@ -878,7 +896,7 @@
     {/if}
   </section>
 
-  {#if isActive}
+  {#if isActive && !diagStale}
     <div class="health-cards">
       <section class="health-card" aria-labelledby="ember-reachability-label">
         <!-- Only the reachability verdict is announced. The sharing count moves

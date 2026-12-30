@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "沒有可用的規則。請先新增規則或恢復預設規則。",
   "error_security_antileech_save_failed": "無法儲存列表：{detail}",
   "error_security_list_loading": "Ember 仍在讀取 IP 過濾器列表。請稍後再試。",
-  "shortcuts_security_copy_range": "複製焦點所在列的範圍"
+  "shortcuts_security_copy_range": "複製焦點所在列的範圍",
+  "ember_stat_replica_stores_acked": "為他人轉發的副本已確認",
+  "ember_stat_replica_stores_failed": "為他人轉發的副本失敗",
+  "ember_stat_store_reject_no_room": "STORE 拒絕：儲存已滿"
 }

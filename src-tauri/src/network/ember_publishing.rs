@@ -3197,10 +3197,25 @@ pub(super) fn ember_tcp_firewalled_with(
     tcp_status: crate::network::kad::firewall::FirewallStatus,
     outside_tcp_open: Option<bool>,
 ) -> bool {
+    ember_tcp_verdict_with(low_id, tcp_status, outside_tcp_open) == Some(true)
+}
+
+/// Whether our TCP port is known to be firewalled, as
+/// [`ember_tcp_firewalled_with`] weighs it: `None` while nothing has tested it.
+pub(super) fn ember_tcp_verdict_with(
+    low_id: bool,
+    tcp_status: crate::network::kad::firewall::FirewallStatus,
+    outside_tcp_open: Option<bool>,
+) -> Option<bool> {
     use crate::network::kad::firewall::FirewallStatus;
-    low_id
-        || tcp_status == FirewallStatus::Firewalled
-        || (tcp_status == FirewallStatus::Unknown && outside_tcp_open == Some(false))
+    if low_id {
+        return Some(true);
+    }
+    match tcp_status {
+        FirewallStatus::Firewalled => Some(true),
+        FirewallStatus::Open => Some(false),
+        FirewallStatus::Unknown => outside_tcp_open.map(|open| !open),
+    }
 }
 
 /// How long an outside-in verdict stands without a fresh probe.
@@ -3435,12 +3450,17 @@ fn apply_outside_udp_proof(state: &mut NetworkState) {
     state.ember_reach_external_ip = state.external_ip;
 }
 
-pub(super) fn ember_tcp_firewalled(state: &NetworkState) -> bool {
-    ember_tcp_firewalled_with(
+/// [`ember_tcp_verdict_with`] for the running state.
+pub(super) fn ember_tcp_verdict(state: &NetworkState) -> Option<bool> {
+    ember_tcp_verdict_with(
         state.low_id,
         state.firewall_checker.tcp_status(),
         ember_outside_tcp_open(state),
     )
+}
+
+pub(super) fn ember_tcp_firewalled(state: &NetworkState) -> bool {
+    ember_tcp_verdict(state) == Some(true)
 }
 
 /// [`ember_tcp_firewalled`] for deciding whether a firewalled peer can call
@@ -3881,9 +3901,13 @@ pub(super) fn ember_reachability_flags(
 
 /// [`ember_reachability_recheck_due_from`] for the running state. Mirrors the
 /// verdict [`maybe_publish_ember_sources`] settles, so a tick it brings
-/// forward clears what brought it.
+/// forward clears what brought it. Due too when the page still says nothing has
+/// tested our TCP port and by now something has.
 pub(super) fn ember_reachability_recheck_due(state: &NetworkState) -> bool {
     let diag = &state.ember_diagnostics;
+    if !diag.ember_dht_reachability_known && ember_tcp_verdict(state).is_some() {
+        return true;
+    }
     let shown_relayed = diag.ember_dht_firewalled_publishing || diag.ember_dht_waiting_buddy;
     if !diag.ember_dht_udp_unreachable && !shown_relayed {
         return false;
@@ -4088,7 +4112,8 @@ pub(super) async fn maybe_publish_ember_sources(
     let udp_port = advertised_udp_port(state);
     // Refresh firewall-awareness gauges every tick (slice 15), even when
     // we skip publishing (empty table / no IP yet).
-    let firewalled_like = ember_tcp_firewalled(state);
+    let tcp_verdict = ember_tcp_verdict(state);
+    let firewalled_like = tcp_verdict == Some(true);
     // SOURCE_FLAG_FIREWALLED tells downloaders not to TCP-dial. That is a TCP
     // fact: LowID, or KAD/server concluding Firewalled. The pessimistic
     // startup `state.firewalled` (`!upnp_success`) is not — Ember-only never
@@ -4153,13 +4178,13 @@ pub(super) async fn maybe_publish_ember_sources(
     // still being worked out. A firewalled node with no buddy is not reported as
     // "relayed / sharing still works" while its source STORE is skipped, and
     // one whose TCP port is open publishes its own address, however closed its
-    // UDP port, so it reads "Direct".
+    // UDP port, so it reads "Direct" — once something has tested the TCP port.
     (
         state.ember_diagnostics.ember_dht_udp_unreachable,
         state.ember_diagnostics.ember_dht_waiting_buddy,
         state.ember_diagnostics.ember_dht_firewalled_publishing,
     ) = ember_reachability_flags(known_ipv4.is_some(), firewalled_like, !named_buddies.is_empty());
-    state.ember_diagnostics.ember_dht_reachability_known = true;
+    state.ember_diagnostics.ember_dht_reachability_known = tcp_verdict.is_some();
     // Nobody is our buddy while we wait for one, so nobody is kept reachable
     // for. The records already out still name the last ones, so the next
     // buddies named make them due again only where they are others, or moved.

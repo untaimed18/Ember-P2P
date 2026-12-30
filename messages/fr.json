@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "Il n’y a aucun motif à utiliser. Ajoutez-en un ou restaurez d’abord les valeurs par défaut.",
   "error_security_antileech_save_failed": "La liste n’a pas pu être enregistrée : {detail}",
   "error_security_list_loading": "Ember lit encore la liste du filtre IP. Réessayez dans un instant.",
-  "shortcuts_security_copy_range": "Copier la plage de la ligne active"
+  "shortcuts_security_copy_range": "Copier la plage de la ligne active",
+  "ember_stat_replica_stores_acked": "Copies pour autrui confirmées",
+  "ember_stat_replica_stores_failed": "Copies pour autrui échouées",
+  "ember_stat_store_reject_no_room": "STORE refusé : stockage plein"
 }

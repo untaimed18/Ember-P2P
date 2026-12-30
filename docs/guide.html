@@ -133,7 +133,7 @@
     <h2>About Ember</h2>
     <p>Ember is not a fork or reskin of eMule. It is a complete reimplementation of the eMule protocol stack in safe Rust, paired with a lightweight Tauri + Svelte shell. It speaks the same KAD wire protocol as eMule 0.50a and compatible clients (aMule, eMule Xtreme, etc.), participates in the same network, finds the same sources, and respects the same credit system. KAD is joined automatically at startup; ED2K servers are yours to choose, and on first launch Ember can seed a community <code>server.met</code> from emule-security.org.</p>
     <p>Ember also runs a network of its own. The <a href="#ember">Ember Network</a> is an encrypted overlay with no servers and no central directory: Ember nodes find each other directly, publish the files they share, and look up sources for a download over their own DHT. It is on by default and runs <em>alongside</em> KAD and eD2K, so you keep the whole eMule network as well.</p>
-    <p>On top of that, <a href="#epx">EPX (Ember Peer Exchange)</a> speeds up source discovery between Ember peers on the ordinary eMule wire, and an Ember-exclusive <a href="#friends">Friends</a> system adds <strong>end-to-end encrypted</strong> chat, Noise-secured sessions, and privacy-preserving Friend Codes &mdash; all invisible to non-Ember clients.</p>
+    <p>On top of that, <a href="#epx">EPX (Ember Peer Exchange)</a> speeds up source discovery between Ember peers on the ordinary eMule wire, and an Ember-exclusive <a href="#friends">Friends</a> system adds <strong>end-to-end encrypted</strong> chat, Noise-secured sessions, and privacy-preserving Friend Codes. Other eMule programs ignore all of this.</p>
   </section>
 
   <hr>
@@ -332,7 +332,7 @@
     </div>
 
     <h3 id="ember-search">Search and publishing</h3>
-    <p>The files you share are published to the Ember DHT as keyword records (so people can find them by name) and source records (so people can fetch them). Publishing happens automatically once the node has peers, and republishes on a cycle to stay alive.</p>
+    <p>The files you share are published to the Ember DHT as keyword records (so people can find them by name) and source records (so people can fetch them). Publishing happens automatically once the node has peers, and republishes on a cycle to stay alive. These records are public. Each is signed with your Ember identity, and the source records also carry your address, so anyone who looks up one of your files can see both. Your Friend ID comes from that same identity, so your shared files can be linked to it and to each other. Files shared with friends only are not published.</p>
     <ul>
       <li><strong>Searching</strong> &mdash; The Search page has an <strong>Ember only</strong> method, and <strong>All networks</strong> queries Ember alongside KAD and servers, merging everything into one de-duplicated result list. If KAD and eD2K are both offline, All networks quietly falls back to Ember alone.</li>
       <li><strong>What a result carries</strong> &mdash; A keyword record holds the file&rsquo;s media details (duration, bitrate, codec, artist, album, title) alongside its name and size, so an Ember hit fills the same columns an eD2K server hit fills. Your library is probed once and the answer is persisted &mdash; including &ldquo;nothing to find&rdquo;, which is the answer for most of a library and has to be as durable as a positive one.</li>
@@ -385,7 +385,7 @@
     <p>The page leads with the questions a user actually has &mdash; is it on, am I connected, can people reach me, are my shared files findable &mdash; and keeps the protocol detail behind a disclosure. <em>Copy diagnostics</em> and <em>Restart Ember</em> sit in its header. What <em>Copy diagnostics</em> copies is meant for a public bug report: your address is masked, and your node ID, which is also your Friend ID, is left out.</p>
     <ul>
       <li><strong>Status</strong> &mdash; Connected, Connecting&hellip; or No peers found, in large type with what it means underneath, beside four counts: <em>Contacts Connected</em>, <em>Network size (est.)</em>, <em>Files Published</em> (as &ldquo;120 of 150&rdquo; of the shared files Ember will publish) and <em>Active searches</em>. There is nothing to switch: the overlay reports what it is doing, it does not ask you to start it.</li>
-      <li><strong>Reachability</strong> &mdash; Whether other Ember users reach you <strong>Direct</strong>, through a relay (<strong>Relayed</strong>), or you are still <strong>Waiting for a relay</strong>, with what to change when you are relayed (including a VPN&rsquo;s own port forwarding) and a <em>Test my ports</em> button.</li>
+      <li><strong>Reachability</strong> &mdash; Whether other Ember users reach you <strong>Direct</strong>, through a relay (<strong>Relayed</strong>), or you are still <strong>Waiting for a relay</strong>, with what to change when you are relayed or waiting (including a VPN&rsquo;s own port forwarding) and a <em>Test my ports</em> button. It says <strong>Checking&hellip;</strong> until something has tested your port.</li>
       <li><strong>Your shared files</strong> &mdash; How many of your shared files are published, with a bar for how much of the library is advertised.</li>
       <li><strong>Network Status</strong> &mdash; External IP, KAD firewall, TCP, UDP, UPnP, STUN keep-alive and public ports, plus the Ember relay: whether someone relays for you, or how many firewalled users you relay for. These readings come from KAD, which checks your connection separately, so they can differ from Ember&rsquo;s reachability above.</li>
       <li><strong>Technical details</strong> &mdash; Collapsed by default: the routing contacts table (full node IDs with a copy button, whether each answered, last seen and distance, sortable and filterable), with tabs for in-flight searches, the local store (the keys this node answers other users&rsquo; lookups for), DHT status (the protocol counters &mdash; search hits and misses, store acks and failures, truncated and withheld answers, average replication, buddy publishes and forwards, malformed frames, version mismatches, observed address votes, EPX exchange stats, storage rejections &mdash; with a filter) and this node&rsquo;s identity (DHT node ID, Noise and Ed25519 public keys).</li>
@@ -486,7 +486,7 @@ peer_count    (u16 LE)
     <p>Once a friend is found, Ember opens a direct TCP connection and establishes a <strong>Noise IK</strong> secure stream with Ed25519 proof-of-possession. After both sides accept the friend request, chat, file browsing, file offers, friends-only shares, and priority uploads unlock on that secured session. Files from a friend need no High ID either: when you cannot connect to them, Ember asks them over that session to connect to you, or the two of you open a direct connection at the same moment (hole punching). Files asked for this way never go through a relay, so when neither works, as behind some strict routers, one of you has to open a port.</p>
 
     <div class="callout-info callout">
-      <p><strong>Ember-only:</strong> The friend system is completely invisible to non-Ember clients. It uses a separate identity hash, a dedicated rendezvous server, and dedicated protocol tags that other eMule clients silently ignore.</p>
+      <p><strong>Ember-only:</strong> The friend system works only between Ember users. It uses a separate identity hash, a dedicated rendezvous server, and dedicated protocol tags that other eMule clients silently ignore.</p>
     </div>
 
     <h3 id="friends-features">Features</h3>
@@ -701,7 +701,7 @@ peer_count    (u16 LE)
     </table>
 
     <div class="callout">
-      <p><strong>Beyond eMule:</strong> Ember additionally runs its own <a href="#ember">Ember Network</a> overlay and the <a href="#epx">EPX</a> source-exchange extension between Ember peers. Neither is visible to other eMule-family clients, and neither affects the compatibility above.</p>
+      <p><strong>Beyond eMule:</strong> Ember additionally runs its own <a href="#ember">Ember Network</a> overlay and the <a href="#epx">EPX</a> source-exchange extension between Ember peers. Other eMule programs ignore both, and neither affects the compatibility above. They are not hidden, though: Ember marks the records it publishes on KAD, and a node others can reach is listed there with its address, so anyone who looks can tell that your address runs Ember.</p>
     </div>
   </section>
 

@@ -759,6 +759,10 @@ pub struct NetworkStats {
     /// The TCP listen port could not be opened: another program holds it.
     #[serde(default)]
     pub tcp_listen_failed: bool,
+    /// Seconds since a KAD packet last arrived, as of this snapshot. `None`
+    /// when none has, or not for so long that KAD counts as disconnected.
+    #[serde(default)]
+    pub kad_heard_secs_ago: Option<u32>,
     /// The UDP port actually bound, which is the configured one unless it
     /// was taken.
     #[serde(default)]
@@ -1189,8 +1193,8 @@ pub struct EmberDiagnostics {
     /// in source records (STUN / HighID / KAD have not produced one yet).
     #[serde(default)]
     pub ember_dht_udp_unreachable: bool,
-    /// Whether the source publisher has evaluated the three reachability
-    /// flags above since diagnostics were last reset. Until then all three read
+    /// Whether anything has tested our TCP port, as of the source publisher's
+    /// last pass. Until then the three reachability flags above can all read
     /// false, which says nothing about reachability.
     #[serde(default)]
     pub ember_dht_reachability_known: bool,
@@ -1285,6 +1289,12 @@ pub struct EmberDiagnostics {
     /// Outbound STORE targets that failed or timed out this session.
     #[serde(default)]
     pub ember_dht_stores_failed: u32,
+    /// Of `ember_dht_stores_acked`, copies passed on for other publishers.
+    #[serde(default)]
+    pub ember_dht_replica_stores_acked: u32,
+    /// Of `ember_dht_stores_failed`, copies passed on for other publishers.
+    #[serde(default)]
+    pub ember_dht_replica_stores_failed: u32,
     /// Sum of `acked` counts across finished publishes (for avg replication).
     #[serde(default)]
     pub ember_dht_replication_sum: u64,
@@ -1404,6 +1414,9 @@ pub struct EmberDiagnostics {
     /// STORE records for keys this node is not close enough to hold.
     #[serde(default)]
     pub ember_dht_store_reject_proximity: u32,
+    /// STORE records for new keys refused because our store is full.
+    #[serde(default)]
+    pub ember_dht_store_reject_no_room: u32,
     /// Searches where both keyword DHT legs ran, so the three counts below have
     /// a denominator.
     #[serde(default)]
@@ -1545,6 +1558,7 @@ impl Default for NetworkStats {
             secident_status: String::from("unavailable"),
             upnp_wan_ip: String::new(),
             tcp_listen_failed: false,
+            kad_heard_secs_ago: None,
             bound_udp_port: 0,
             quic_udp_port: 0,
             session_tcp_port: 0,

@@ -10,6 +10,7 @@
   import { addActionToast, addToast } from '$lib/stores/toast';
   import { initialDoctorOffer, runDoctorOffer } from '$lib/connectionDoctorOffer';
   import { showMutableNotice } from '$lib/mutedNotices';
+  import { emberDhtStatus } from '$lib/emberJoin';
   import { emberJoinTimedOut } from '$lib/stores/emberJoin';
   import { isUploadCounterPhase } from '$lib/sharedFileStats';
   import { plural } from '$lib/plural';
@@ -178,16 +179,6 @@
   // offline" while Ember itself was connected.
   function epxStatus(stats: typeof $networkStats): 'active' | 'idle' {
     return stats.ember_peers > 0 ? 'active' : 'idle';
-  }
-
-  // A join that timed out is the Ember page's amber "No peers found", not a
-  // red disconnect: the overlay is running and still looking.
-  function emberDhtStatus(
-    stats: typeof $networkStats,
-    timedOut: boolean,
-  ): 'connected' | 'connecting' | 'no_peers' {
-    if ((stats.ember_dht_verified_contacts ?? 0) > 0) return 'connected';
-    return timedOut ? 'no_peers' : 'connecting';
   }
 
   function emberDhtTitle(stats: typeof $networkStats, timedOut: boolean): string {

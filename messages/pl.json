@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "Nie ma wzorca, którego można użyć. Najpierw dodaj wzorzec lub przywróć domyślne.",
   "error_security_antileech_save_failed": "Nie udało się zapisać listy: {detail}",
   "error_security_list_loading": "Ember wciąż wczytuje listę filtra IP. Spróbuj ponownie za chwilę.",
-  "shortcuts_security_copy_range": "Kopiuj zakres z aktywnego wiersza"
+  "shortcuts_security_copy_range": "Kopiuj zakres z aktywnego wiersza",
+  "ember_stat_replica_stores_acked": "Kopie dla innych potwierdzone",
+  "ember_stat_replica_stores_failed": "Kopie dla innych nieudane",
+  "ember_stat_store_reject_no_room": "Zapis odrzucony: magazyn pełny"
 }

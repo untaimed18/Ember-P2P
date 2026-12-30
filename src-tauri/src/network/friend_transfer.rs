@@ -2127,6 +2127,10 @@ mod friend_transfer_tests {
         assert!(!ember_tcp_firewalled_with(false, FirewallStatus::Open, Some(false)), "KAD's open stands");
         assert!(ember_tcp_firewalled_with(false, FirewallStatus::Firewalled, Some(true)), "and its firewalled");
         assert!(ember_tcp_firewalled_with(true, FirewallStatus::Unknown, Some(true)), "LowID stands");
+        // "Not firewalled" is not "tested and open".
+        assert_eq!(ember_tcp_verdict_with(false, FirewallStatus::Unknown, None), None);
+        assert_eq!(ember_tcp_verdict_with(false, FirewallStatus::Unknown, Some(true)), Some(false));
+        assert_eq!(ember_tcp_verdict_with(false, FirewallStatus::Open, None), Some(false));
     }
 
     /// Asking a firewalled peer to call us back needs a reachable port, so

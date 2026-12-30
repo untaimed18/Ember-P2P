@@ -469,6 +469,10 @@ pub(in crate::network) async fn on_ember_search_tick(
             .ember_diagnostics
             .ember_dht_stores_failed
             .saturating_add(abandoned.len() as u32);
+        state.ember_diagnostics.ember_dht_replica_stores_failed = state
+            .ember_diagnostics
+            .ember_dht_replica_stores_failed
+            .saturating_add(ember_replicated_count(&abandoned));
         for reference in abandoned {
             note_ember_store_attempt_failed(state, reference, None, now);
         }

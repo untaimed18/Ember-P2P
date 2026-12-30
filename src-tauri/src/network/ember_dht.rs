@@ -437,6 +437,11 @@ pub(super) fn ember_store_beat(state: &NetworkState) -> EmberStoreBeat {
     }
 }
 
+/// How many of `records` are copies passed on for another publisher.
+pub(super) fn ember_replicated_count(records: &[EmberRecordRef]) -> u32 {
+    records.iter().filter(|r| r.kind == EmberPublishKind::Replication).count() as u32
+}
+
 /// Copy the counters the DHT store, engine and frame limiter keep themselves
 /// into `diag`. Done when diagnostics are read, not per frame: several of them
 /// only move on frames that are refused, so a copy taken on the accept path
@@ -452,6 +457,7 @@ pub(super) fn mirror_ember_dht_counters(state: &NetworkState, diag: &mut EmberDi
     diag.ember_dht_store_reject_verify = saturating_u32(state.ember_dht.store_reject_verify());
     diag.ember_dht_store_reject_source_ip = saturating_u32(state.ember_dht.store_reject_source_ip());
     diag.ember_dht_store_reject_proximity = saturating_u32(state.ember_dht.store_reject_proximity());
+    diag.ember_dht_store_reject_no_room = saturating_u32(store_rejects.no_room);
     diag.ember_dht_keyword_key_off_name = saturating_u32(state.ember_dht.keyword_key_off_name());
     diag.ember_dht_unknown_record_types =
         saturating_u32(state.ember_dht.unknown_record_types_stored());
@@ -3607,6 +3613,11 @@ pub(super) async fn handle_ember_dht_message(
                 &inbound.store_batch_ack_reasons,
                 from_id,
             );
+            let diag = &mut state.ember_diagnostics;
+            diag.ember_dht_replica_stores_acked =
+                diag.ember_dht_replica_stores_acked.saturating_add(ember_replicated_count(&outcome.placed));
+            diag.ember_dht_replica_stores_failed =
+                diag.ember_dht_replica_stores_failed.saturating_add(ember_replicated_count(&outcome.refused));
             state.ember_diagnostics.ember_dht_stores_acked = state
                 .ember_diagnostics
                 .ember_dht_stores_acked
@@ -3854,6 +3865,24 @@ mod lookup_rtt_tests {
         assert_eq!(table.by_addr.len(), LOOKUP_RTT_MAX_NODES);
         assert!(!table.by_addr.contains_key(&oldest));
         assert!(table.by_addr.contains_key(&addr()));
+    }
+}
+
+#[cfg(test)]
+mod store_counter_tests {
+    use super::*;
+
+    #[test]
+    fn copies_for_others_are_told_from_our_own() {
+        let of = |kind| EmberRecordRef { file_hash: [1; 16], kind, key: [2; 16] };
+        let batch = [
+            of(EmberPublishKind::Keyword),
+            of(EmberPublishKind::Replication),
+            of(EmberPublishKind::Source),
+            of(EmberPublishKind::Replication),
+        ];
+        assert_eq!(ember_replicated_count(&batch), 2);
+        assert_eq!(ember_replicated_count(&[]), 0);
     }
 }
 

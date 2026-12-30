@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "Não há nenhum padrão para usar. Adicione um ou restaure primeiro os predefinidos.",
   "error_security_antileech_save_failed": "Não foi possível salvar a lista: {detail}",
   "error_security_list_loading": "O Ember ainda está lendo a lista do filtro de IP. Tente novamente em instantes.",
-  "shortcuts_security_copy_range": "Copiar a faixa da linha em foco"
+  "shortcuts_security_copy_range": "Copiar a faixa da linha em foco",
+  "ember_stat_replica_stores_acked": "Cópias para terceiros confirmadas",
+  "ember_stat_replica_stores_failed": "Cópias para terceiros que falharam",
+  "ember_stat_store_reject_no_room": "STORE recusado: armazenamento cheio"
 }

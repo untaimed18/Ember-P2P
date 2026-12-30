@@ -2243,7 +2243,7 @@ footer.doc-end {
   <tbody>
     <tr><td>Source republish</td><td>2 h</td><td>Persisted in known.met as FT_EMBER_SOURCE_PUBLISH (0xE4)</td></tr>
     <tr><td>Keyword republish</td><td>12 h</td><td>Persisted in known.met as FT_EMBER_KEYWORD_PUBLISH (0xE5)</td></tr>
-    <tr><td>Rendezvous advertise</td><td>5 h</td><td>Only while reachable and already publishing something</td></tr>
+    <tr><td>Rendezvous advertise</td><td>5 h</td><td>Only while its UDP port takes unsolicited datagrams, whether or not it shares anything</td></tr>
     <tr><td>Publish timeout</td><td>30 s</td><td>Wait for STORE_ACK</td></tr>
     <tr><td>MIN_STORE_NODES</td><td>5</td><td>Minimum replicas the publisher aims for</td></tr>
     <tr><td>MAX_ACTIVE_PUBLISHES</td><td>128</td><td>In-flight publish operations</td></tr>
@@ -2331,8 +2331,8 @@ footer.doc-end {
 </p>
 
 <ul class="flow">
-  <li><strong>The KAD rendezvous key.</strong> Ember nodes advertise themselves under one fixed KAD key as an ordinary source record carrying their Noise pubkey tag. A node with a near-empty table runs a plain source lookup there. Re-advertised every 5 hours (matching KAD’s source TTL) and only while the node is reachable and already publishing something — a leecher never generates publish traffic purely to list itself. Lookups are spaced 10 minutes apart and stop once the table reaches one k-bucket of verified contacts. Seed string: <code>ember-dht-rendezvous-v1</code>, hashed with MD4 into a KAD ID. The derivation is versioned so the key space can be sharded later without a flag day. Health is surfaced on the Ember page as <code>ember_dht_rendezvous_*</code> (listed / lookups / empty).</li>
-  <li><strong>The KAD bridge.</strong> Ember peers noticed in ordinary KAD traffic are DHT-pinged so their signed PONG folds them into the routing table. Capped per maintenance cycle; quiet above 20 verified contacts.</li>
+  <li><strong>The KAD rendezvous key.</strong> Ember nodes advertise themselves under one fixed KAD key as an ordinary source record carrying their Noise pubkey tag. A node with a near-empty table runs a plain source lookup there. Re-advertised every 5 hours (matching KAD’s source TTL) and only while the node’s UDP port takes unsolicited datagrams, whether or not it shares anything. The key is public: anyone on KAD can read the address, ports and Noise key of the nodes listed there. While no listed peer has become a contact, lookups repeat after 60 seconds, doubling to 10 minutes; past one k-bucket of verified contacts they slow to one an hour. Seed string: <code>ember-dht-rendezvous-v1</code>, hashed with MD4 into a KAD ID. The derivation is versioned so the key space can be sharded later without a flag day. Health is surfaced on the Ember page as <code>ember_dht_rendezvous_*</code> (listed / lookups / empty).</li>
+  <li><strong>The KAD bridge.</strong> Ember peers noticed in ordinary KAD traffic are DHT-pinged so their signed PONG folds them into the routing table. Capped per maintenance cycle, and at 4 pings a cycle above 20 verified contacts.</li>
   <li><strong>eD2K client-to-client sessions.</strong> Peers that advertise the Ember capability bit over a normal eD2K transfer are cached with their UDP port and bridged via Noise_XX when no static key is known. This is the path for a client running with no KAD at all.</li>
   <li><strong>DHT gossip and <code>nodes_ember.dat</code>.</strong> FOUND_NODE / PEER_LIST / ANNOUNCE_PEER, plus up to 1,000 persisted contacts, once the node has been online before. Persisted contacts load as unverified leads.</li>
 </ul>
@@ -2693,8 +2693,8 @@ footer.doc-end {
     <tr><td>Lead ping reserve</td><td>1 in 4 of the budget</td><td>When verified contacts could spend the whole budget, keep promoting gossip</td></tr>
     <tr><td>ANNOUNCE_PEER</td><td>2/tick; 16/tick while starved</td><td>Highest-yield cold frame; self-limits above 20 verified</td></tr>
     <tr><td>Storer republish</td><td>2 h, 200 records/tick</td><td>STORE_BATCH to current closest</td></tr>
-    <tr><td>KAD bridge</td><td>while verified &lt; 20</td><td>Same ping budget as starved liveness</td></tr>
-    <tr><td>Rendezvous lookup</td><td>every 10 min while verified &lt; 20</td><td>Stops at one k-bucket</td></tr>
+    <tr><td>KAD bridge</td><td>every tick</td><td>While verified &lt; 20 the same ping budget as starved liveness, then 4/tick</td></tr>
+    <tr><td>Rendezvous lookup</td><td>every 10 min while verified &lt; 20, then hourly</td><td>Starts at 60 s, doubling, while no listed peer has become a contact</td></tr>
   </tbody>
 </table>
 <p>

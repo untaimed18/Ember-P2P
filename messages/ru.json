@@ -5691,5 +5691,8 @@
   "error_security_antileech_no_patterns": "Нет шаблона, который можно использовать. Сначала добавьте шаблон или восстановите шаблоны по умолчанию.",
   "error_security_antileech_save_failed": "Не удалось сохранить список: {detail}",
   "error_security_list_loading": "Ember ещё читает список IP-фильтра. Попробуйте ещё раз чуть позже.",
-  "shortcuts_security_copy_range": "Копировать диапазон из строки в фокусе"
+  "shortcuts_security_copy_range": "Копировать диапазон из строки в фокусе",
+  "ember_stat_replica_stores_acked": "Копии для других подтверждены",
+  "ember_stat_replica_stores_failed": "Копии для других не удались",
+  "ember_stat_store_reject_no_room": "STORE отклонён: хранилище заполнено"
 }

@@ -18,6 +18,19 @@ export const EMBER_DIAG_FAILURE_THRESHOLD = 3;
  *  the user was never told the overlay had failed to join. */
 export const EMBER_JOIN_DWELL_MS = 10_000;
 
+/** The status bar's Ember light. A join that timed out is the Ember page's
+ *  amber "No peers found", not a red disconnect: the overlay is running and
+ *  still looking. Red is for a network service that has stopped answering, whose
+ *  last count means nothing. */
+export function emberDhtStatus(
+  stats: { ember_dht_verified_contacts?: number; stale?: boolean },
+  timedOut: boolean,
+): 'connected' | 'connecting' | 'no_peers' | 'disconnected' {
+  if (stats.stale) return 'disconnected';
+  if ((stats.ember_dht_verified_contacts ?? 0) > 0) return 'connected';
+  return timedOut ? 'no_peers' : 'connecting';
+}
+
 export interface EmberJoinTracker {
   /** Feed one readiness sample. */
   update(verified: number, now?: number): void;
