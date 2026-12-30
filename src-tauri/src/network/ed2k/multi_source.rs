@@ -3153,12 +3153,12 @@ impl MultiSourceDownload {
                     .seal_pending_rename()
                     .unwrap_or_else(|| self.file_name.clone()),
             );
-            let download_dir = self.download_folders.read().current.clone();
+            let folders = self.download_folders.read().clone();
             let zero_final = super::transfer::finalize_zero_ed2k_file(
                 &self.transfer_id,
                 &zero_name,
                 self.file_hash,
-                &download_dir,
+                &folders,
             )
             .await?;
             let _ = event_tx
@@ -6027,9 +6027,10 @@ impl MultiSourceDownload {
             // Checked before the whole-file read: a folder error from the move
             // after it re-queues the download, and every restart read the file
             // again only to fail the same way.
-            let download_root = self.download_folders.read().current.clone();
+            let folders = self.download_folders.read().clone();
+            let (id, part) = (self.transfer_id.clone(), part_path.clone());
             tokio::task::spawn_blocking(move || {
-                super::transfer::prepare_completed_dir(&download_root)
+                super::transfer::check_completion_target(&id, &part, &folders)
             })
             .await
             .map_err(|e| anyhow::anyhow!("download folder task failed: {e}"))??;
@@ -6241,7 +6242,7 @@ impl MultiSourceDownload {
                 }
                 let pp = part_path.clone();
                 let pp_root = part_root.clone();
-                let download_root = self.download_folders.read().current.clone();
+                let folders = self.download_folders.read().clone();
                 let met_roots = allowed_roots.clone();
                 let finish_tracker = tracker.clone();
                 let finish_part_hashes = part_hashes.clone();
@@ -6283,12 +6284,12 @@ impl MultiSourceDownload {
                             )
                         }
                         // The category it has now, not when it started, as
-                        // with the download folder above.
+                        // with the folders above.
                         None => super::transfer::move_part_to_its_folder(
                             &finish_id_for_move,
                             &pp,
                             &pp_root,
-                            &download_root,
+                            &folders,
                             &safe_name,
                             &verified_identity,
                         ),

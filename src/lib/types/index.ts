@@ -1015,6 +1015,13 @@ export interface AppSettings {
   /** Earlier download folders that still hold unfinished downloads, which
    *  finish where they started. Backend-owned, like `shared_folders`. */
   readonly previous_download_folders?: string[];
+  /** Where finished downloads land, directly; empty for the download folder's
+   *  own `Downloads`. Changed only to a folder the native picker returned. */
+  completed_folder: string;
+  /** Holds the `Temp` new downloads start in; empty for the download folder. */
+  temp_folder: string;
+  /** Earlier folders for finished files. Backend-owned, like `shared_folders`. */
+  readonly previous_completed_folders?: string[];
   max_upload_speed: number;
   max_download_speed: number;
   max_concurrent_downloads: number;

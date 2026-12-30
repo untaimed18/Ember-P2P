@@ -84,25 +84,52 @@ function sameSegments(a: string[], b: string[], caseInsensitive: boolean): boole
  *  its collection's. `MAX_DEPTH` in `storage/category_folders.rs`. */
 const MOVABLE_MAX_DEPTH = CATEGORY_FOLDER_MAX_DEPTH + 5;
 
+/** `name` inside `folder`, joined with the folder's own separator so a Windows
+ *  path does not end in a forward slash. */
+export function insideFolder(folder: string, name: string): string {
+  const sep = folder.includes('\\') && !folder.includes('/') ? '\\' : '/';
+  return `${folder.replace(/[\\/]+$/, '')}${sep}${name}`;
+}
+
+/** The folders finished downloads go to and went to, the one in use first:
+ *  those chosen for them, and the download folder's own Downloads.
+ *  `DownloadFolders::current_finished_places` on the backend. */
+export function finishedFolders(settings: {
+  download_folder: string;
+  completed_folder?: string;
+  previous_completed_folders?: readonly string[];
+} | null | undefined): string[] {
+  if (!settings?.download_folder) return [];
+  return [
+    settings.completed_folder ?? '',
+    ...(settings.completed_folder ? [] : [insideFolder(settings.download_folder, 'Downloads')]),
+    ...(settings.previous_completed_folders ?? []),
+    ...(settings.completed_folder ? [insideFolder(settings.download_folder, 'Downloads')] : []),
+  ].filter(Boolean);
+}
+
 /**
- * The folders below `<downloadFolder>/Downloads` that the file at `filePath`
- * is in, outermost first — `[]` directly in Downloads — or `null` when it is
- * not inside that Downloads at all, or deeper than a finished download can be,
- * which are the files a category cannot move.
+ * The folders between the file at `filePath` and the one of `finishedIn` it is
+ * in, outermost first — `[]` directly in it — or `null` when it is in none, or
+ * deeper than a finished download can be, which are the files a category cannot
+ * move. The innermost counts: a chosen folder can hold the download folder.
  */
 export function downloadsSubdirOf(
   filePath: string,
-  downloadFolder: string,
+  finishedIn: readonly string[],
   caseInsensitive: boolean,
 ): string[] | null {
-  if (!downloadFolder) return null;
-  const downloads = [...pathSegments(downloadFolder), 'Downloads'];
   const dirs = pathSegments(filePath);
   dirs.pop();
-  if (dirs.length < downloads.length) return null;
-  if (!sameSegments(dirs.slice(0, downloads.length), downloads, caseInsensitive)) return null;
-  const below = dirs.slice(downloads.length);
-  return below.length <= MOVABLE_MAX_DEPTH ? below : null;
+  let below: string[] | null = null;
+  for (const folder of finishedIn) {
+    const base = pathSegments(folder);
+    if (base.length === 0 || dirs.length < base.length) continue;
+    if (!sameSegments(dirs.slice(0, base.length), base, caseInsensitive)) continue;
+    const rest = dirs.slice(base.length);
+    if (!below || rest.length < below.length) below = rest;
+  }
+  return below && below.length <= MOVABLE_MAX_DEPTH ? below : null;
 }
 
 /** The folders below Downloads that `category` files its downloads in: `[]`
@@ -130,7 +157,8 @@ export function sameCategorySubdir(a: string[], b: string[], caseInsensitive: bo
   return sameSegments(a, b, caseInsensitive);
 }
 
-/** Where a category files its downloads, as shown: `Downloads/<folder>`. */
-export function categoryDestinationLabel(subdir: string[]): string {
-  return ['Downloads', ...subdir].join('/');
+/** Where a category files its downloads, as shown: `Downloads/<folder>`, or
+ *  under the name of `finishedIn`, the folder finished downloads go to. */
+export function categoryDestinationLabel(subdir: string[], finishedIn = ''): string {
+  return [pathSegments(finishedIn).pop() ?? 'Downloads', ...subdir].join('/');
 }

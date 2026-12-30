@@ -102,6 +102,7 @@ const BACKEND_OWNED_SETTINGS_FIELDS: &[&str] = &[
     "ember_releases_folder",
     "feed_share_folders",
     "previous_download_folders",
+    "previous_completed_folders",
     "default_shared_folder_seeded",
     "folder_priorities",
     "pending_share_states",
@@ -218,13 +219,17 @@ pub(crate) fn remember_picked_download_root(path: &std::path::Path) {
 /// mount), and nothing else checks until a download starts, where the failure
 /// used to surface only as a retry loop with no mention of the folder.
 pub(crate) fn probe_download_folder_writable(folder: &std::path::Path) -> std::io::Result<()> {
-    use std::io::Write;
     for sub in ["Temp", "Downloads"] {
         std::fs::create_dir_all(folder.join(sub))?;
     }
-    let probe = folder
-        .join("Temp")
-        .join(format!(".ember-write-probe-{:016x}", rand::random::<u64>()));
+    probe_writable(&folder.join("Temp"))
+}
+
+/// Write, sync and remove a probe file in `dir`. Named so that no walk of a
+/// shared folder ever lists it. Blocking.
+fn probe_writable(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let probe = dir.join(format!(".ember-write-probe-{:016x}.tmp", rand::random::<u64>()));
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -649,10 +654,161 @@ fn approved_by_save(settings: &AppSettings, added_shared_folders: &[String]) -> 
         .collect()
 }
 
+/// Whether two folder settings name different folders.
+fn folder_changed(new: &str, old: &str) -> bool {
+    normalized_path_components(std::path::Path::new(new)) != normalized_path_components(std::path::Path::new(old))
+}
+
+/// Check the folders chosen for finished and for unfinished files where they or
+/// the download folder changed from `old`, and make one that is the default
+/// place the default. Blocking: it resolves the folders.
+fn settle_own_folders(settings: &mut AppSettings, old: &AppSettings) -> Result<(), String> {
+    use std::path::{Path, PathBuf};
+    let base_changed = folder_changed(&settings.download_folder, &old.download_folder);
+    let completed_changed = folder_changed(&settings.completed_folder, &old.completed_folder);
+    let temp_changed = folder_changed(&settings.temp_folder, &old.temp_folder);
+    if !base_changed && !completed_changed && !temp_changed {
+        return Ok(());
+    }
+    let real = |path: &Path| {
+        normalized_path_components(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    };
+    let base = PathBuf::from(&settings.download_folder);
+    if !settings.temp_folder.is_empty() {
+        let temp = PathBuf::from(&settings.temp_folder);
+        if real(&temp) == real(&base) {
+            settings.temp_folder.clear();
+        } else if temp_changed {
+            // Refused as a system folder otherwise, which says nothing to
+            // someone who made one of that name for just this.
+            if temp.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Temp")) {
+                return Err(coded(
+                    "settings_temp_folder_named_temp",
+                    "Ember makes its own Temp folder inside the one you choose. Choose the folder that holds it",
+                ));
+            }
+            check_chosen_folder(&settings.temp_folder)?;
+        }
+    }
+    if settings.completed_folder.is_empty() {
+        return Ok(());
+    }
+    let completed = PathBuf::from(&settings.completed_folder);
+    let place = real(&completed);
+    if place == real(&base.join("Downloads")) {
+        settings.completed_folder.clear();
+        return Ok(());
+    }
+    if place == real(&base) {
+        return Err(coded(
+            "settings_finished_folder_is_download_folder",
+            "Finished files need a folder other than the download folder itself",
+        ));
+    }
+    // What is in these is kept out of the Library, or swept, or private.
+    let kept_apart = settings.download_roots().into_iter().any(|root| {
+        [
+            "Temp",
+            crate::sharing::feed_downloads::FEEDS_DIR,
+            crate::network::chat_attach::CHAT_FILES_DIR,
+            crate::network::ember::xfer::CHANNEL_FILES_DIR,
+            crate::release_share::FOLDER_NAME,
+        ]
+        .iter()
+        .any(|name| place.starts_with(&real(&Path::new(&root).join(name))))
+    });
+    if kept_apart {
+        return Err(coded(
+            "settings_finished_folder_private",
+            "Ember keeps other files in that folder. Choose another one for finished files",
+        ));
+    }
+    if completed_changed {
+        check_chosen_folder(&settings.completed_folder)?;
+    }
+    Ok(())
+}
+
+/// The download folder's own checks, for a folder just chosen for finished or
+/// for unfinished files. Blocking.
+fn check_chosen_folder(folder: &str) -> Result<(), String> {
+    validate_download_folder(folder)?;
+    if crate::sharing::room_library::overlaps_download_folder(std::path::Path::new(folder)) {
+        return Err(coded(
+            "settings_download_folder_room_library",
+            "That folder is in a room library, or is inside or around one, so the room could see \
+             what is downloaded",
+        ));
+    }
+    Ok(())
+}
+
+/// The shared folders that wait to be approved again and that this save would
+/// approve with a folder for downloads: one just chosen, or approved again, by
+/// `reapprove`. Approvals are kept by path, so the share would be offered with
+/// nobody asked. Each with whether it is the one for finished files, which is
+/// the only one worth asking about. Blocking.
+fn waiting_shares_to_be_approved(
+    settings: &AppSettings,
+    old: &AppSettings,
+    reapprove: &[String],
+    approved: &dyn Fn(&str) -> bool,
+) -> Vec<(String, bool)> {
+    let approving: Vec<(std::path::PathBuf, bool)> = [
+        (&settings.download_folder, &old.download_folder, false),
+        (&settings.completed_folder, &old.completed_folder, true),
+        (&settings.temp_folder, &old.temp_folder, false),
+    ]
+    .into_iter()
+    .filter(|(new, old, _)| !new.is_empty() && (folder_changed(new, old) || reapprove.contains(new)))
+    .map(|(new, _, finished)| (std::path::PathBuf::from(new), finished))
+    .collect();
+    settings
+        .shared_folders
+        .iter()
+        .filter_map(|shared| {
+            let same: Vec<bool> = approving
+                .iter()
+                .filter(|(folder, _)| {
+                    !folder_changed(shared, &folder.to_string_lossy())
+                        || folder.canonicalize().is_ok_and(|real| shared_folder_is(shared, &real))
+                })
+                .map(|(_, finished)| *finished)
+                .collect();
+            // One that is not there cannot be approved, and keeps its record.
+            (!same.is_empty() && std::fs::symlink_metadata(shared).is_ok() && !approved(shared))
+                .then(|| (shared.clone(), same.contains(&true)))
+        })
+        .collect()
+}
+
+/// Keep `shared` on the list with nothing in it offered, whatever its own list
+/// and those of folders in it said. What they named stays in the Library, as
+/// not shared.
+fn withhold_share(settings: &mut AppSettings, shared: &str) {
+    let mut named: Vec<String> = Vec::new();
+    for lists in [&mut settings.pending_folder_allowlists, &mut settings.withheld_folder_files] {
+        lists.retain(|listed, entries| {
+            let inside = crate::security::path_within_dir(listed, shared);
+            if inside {
+                named.append(entries);
+            }
+            !inside
+        });
+    }
+    named.sort();
+    named.dedup();
+    let key = crate::search::index::normalize_path_key(shared);
+    if !named.is_empty() {
+        settings.withheld_folder_files.insert(key.clone(), named);
+    }
+    settings.pending_folder_allowlists.insert(key, Vec::new());
+}
+
 /// What sharing the finished downloads of a changed download folder takes.
 #[derive(Debug, PartialEq, Eq)]
 struct DownloadsShare {
-    /// The new `Downloads`, canonical.
+    /// The new folder for finished files, canonical.
     folder: String,
     /// It is offered whole. Otherwise it is listed with nothing offered, so
     /// finished downloads stay in the Library as files not shared.
@@ -674,37 +830,55 @@ struct DownloadsShare {
     unshared: Vec<String>,
     /// The share this one takes the place of: the old `Downloads`, empty.
     replaces: Option<String>,
+    /// Shared folders inside a folder chosen for finished files, as listed,
+    /// which it takes in: shared folders may not overlap. Each goes on being
+    /// offered as it was, by its own list or by this one's.
+    absorbs: Vec<String>,
+    /// Those of them that wait to be approved again, and are not offered.
+    lapsed: Vec<String>,
 }
 
-/// The share of finished downloads that is to follow a changed download folder,
+/// The share of finished downloads that is to follow a changed folder for them,
 /// with what the user unshared in it. `None` when the folder did not change,
 /// when the old one was in no shared folder, and when the new one cannot be in
 /// one, or is and nothing was unshared. Creates nothing. Blocking.
 ///
 /// Ember shares that folder itself on a new install, and says so where the
 /// download folder is chosen. Left on the old one, finished downloads were in
-/// the Library until a restart and then in no shared folder.
-fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Option<DownloadsShare> {
+/// the Library until a restart and then in no shared folder. `approved` says
+/// whether a shared folder's approval holds.
+fn downloads_share_to_follow(
+    settings: &AppSettings,
+    old: &AppSettings,
+    approved: &dyn Fn(&str) -> bool,
+) -> Option<DownloadsShare> {
     use std::path::{Path, PathBuf};
+    let (finished, finished_before) = (settings.download_folders().finished(), old.download_folders().finished());
     let changed = !settings.download_folder.is_empty()
         && !old.download_folder.is_empty()
-        && normalized_path_components(Path::new(&settings.download_folder))
-            != normalized_path_components(Path::new(&old.download_folder));
+        && normalized_path_components(&finished.dir) != normalized_path_components(&finished_before.dir);
     if !changed {
         return None;
     }
-    let before = Path::new(&old.download_folder).join("Downloads");
+    let finished_before_direct = finished_before.is_direct();
+    let before = finished_before.dir;
     let before_parts = normalized_path_components(&before);
     let was_listed = settings.shared_folders.iter().any(|shared| {
         [PathBuf::from(shared), approved_form(shared)]
             .iter()
             .any(|folder| before_parts.starts_with(&normalized_path_components(folder)))
     });
-    let completed = Path::new(&settings.download_folder).join("Downloads");
+    let completed = finished.dir.clone();
     if !was_listed {
         return None;
     }
-    let resolved = Path::new(&settings.download_folder).canonicalize().and_then(|root| {
+    let resolved = finished.root.canonicalize().and_then(|root| {
+        if finished.is_direct() {
+            // Picked by name, so where it leads is what was picked. Asked
+            // about even when empty: it is the user's, for more than Ember.
+            std::fs::read_dir(&root)?;
+            return Ok((root, true));
+        }
         match std::fs::symlink_metadata(&completed) {
             // The save makes it, before it approves it.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((root.join("Downloads"), false)),
@@ -728,17 +902,46 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
             return None;
         }
     };
+    // Back from a folder the user chose, not offered, to one inside it: shared,
+    // or not, as it was all along. Offered, what was unshared in it since has
+    // to come along, as below.
+    let was_offered = settings.share_completed_downloads
+        && crate::sharing::indexer::AllowlistOffers::new(&settings.pending_folder_allowlists)
+            .offers_folder(&before.to_string_lossy());
+    if finished_before_direct
+        && !was_offered
+        && normalized_path_components(&folder)
+            .starts_with(&normalized_path_components(&before.canonicalize().unwrap_or_else(|_| before.clone())))
+    {
+        return None;
+    }
     let data_dir = crate::storage::paths::resolve_data_dir();
     let data_dir = data_dir.canonicalize().unwrap_or(data_dir);
-    let covered = settings
+    let overlapping: Vec<&String> = settings
         .shared_folders
         .iter()
-        .any(|shared| shared_folder_overlaps(shared, &completed) || shared_folder_overlaps(shared, &folder));
+        .filter(|shared| shared_folder_overlaps(shared, &completed) || shared_folder_overlaps(shared, &folder))
+        .collect();
+    // The usual case for a chosen folder: the system's Downloads, with Ember's
+    // own folder and what is shared of it inside. One waiting to be approved
+    // again is taken in with nothing offered, as that approves it.
+    let folder_parts = normalized_path_components(&folder);
+    let absorbs: Vec<String> = if finished.is_direct()
+        && overlapping.iter().all(|shared| {
+            let real = normalized_path_components(&approved_form(shared));
+            real.len() > folder_parts.len() && real.starts_with(&folder_parts)
+        }) {
+        overlapping.iter().map(|shared| shared.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let lapsed: Vec<String> = absorbs.iter().filter(|shared| !approved(shared)).cloned().collect();
+    let covered = !overlapping.is_empty() && absorbs.is_empty();
     // In no shared folder and not to be one. A download that lands there is
     // offered all the same until the next start, so what was unshared still has
     // to come along.
     let refused = !covered
-        && (settings.shared_folders.len() >= MAX_SHARED_FOLDERS
+        && (settings.shared_folders.len() - absorbs.len() >= MAX_SHARED_FOLDERS
             || shared_paths_overlap(&folder, &data_dir)
             || crate::sharing::path_has_sensitive_component(&folder)
             || crate::sharing::room_library::overlaps_download_folder(&folder));
@@ -765,6 +968,8 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
         old_spellings.iter().map(|path| normalize_path_key(&path.to_string_lossy())).collect();
     let mut unshared: Vec<String> = lists
         .keys()
+        // One in the new place already, inside the one left, stands as it is.
+        .filter(|listed| !(finished_before_direct && crate::security::path_within_dir(listed, &new_key)))
         .filter_map(|listed| old_keys.iter().find_map(|old| listed.strip_prefix(old.as_str())))
         .filter(|below| below.starts_with(std::path::MAIN_SEPARATOR))
         .map(|below| format!("{new_key}{below}"))
@@ -806,11 +1011,16 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
     // back to `Ember` inside it.
     let before_is_empty = offered
         && unshared.is_empty()
-        && !before_parts.starts_with(&normalized_path_components(Path::new(&settings.download_folder)))
+        && !before_parts.starts_with(&normalized_path_components(&finished.root))
         && match std::fs::read_dir(&before) {
             Ok(mut entries) => entries.next().is_none(),
             Err(error) => error.kind() == std::io::ErrorKind::NotFound && Path::new(&old.download_folder).is_dir(),
-        };
+        }
+        // A folder the user chose is theirs to take off the list, and the
+        // download folder's own `Downloads` is where finished files go again
+        // once the choice is taken back.
+        && !finished_before_direct
+        && !finished.is_direct();
     let replaces = settings
         .shared_folders
         .iter()
@@ -818,7 +1028,18 @@ fn downloads_share_to_follow(settings: &AppSettings, old: &AppSettings) -> Optio
         .cloned();
     let folder = folder.to_string_lossy().into_owned();
     let covered = covered || refused;
-    Some(DownloadsShare { folder, offered, existed, covered, takes_off, shares_inside, unshared, replaces })
+    Some(DownloadsShare {
+        folder,
+        offered,
+        existed,
+        covered,
+        takes_off,
+        shares_inside,
+        unshared,
+        replaces,
+        absorbs,
+        lapsed,
+    })
 }
 
 impl DownloadsShare {
@@ -845,6 +1066,7 @@ impl DownloadsShare {
             if let Some(empty) = &self.replaces {
                 settings.shared_folders.retain(|folder| folder != empty);
             }
+            settings.shared_folders.retain(|folder| !self.absorbs.contains(folder));
             settings.shared_folders.push(self.folder.clone());
         }
         // An empty list offers nothing of its folder; one the user unshares in
@@ -858,14 +1080,17 @@ impl DownloadsShare {
         for folder in self.unshared.iter().filter(|_| self.offered) {
             settings.pending_folder_allowlists.insert(folder.clone(), Vec::new());
         }
+        for shared in self.lapsed.iter().filter(|_| !self.covered) {
+            withhold_share(settings, shared);
+        }
     }
 }
 
-/// The `Downloads` of the download folder, and the key of its list, when it has
+/// The folder finished downloads go to, and the key of its list, when it has
 /// a list of its own that does not offer the folder: from when sharing finished
 /// downloads was off or declined, or unshared in the Library. Blocking.
 fn downloads_listed_unshared(settings: &AppSettings) -> Option<(String, String)> {
-    let completed = std::path::Path::new(&settings.download_folder).join("Downloads");
+    let completed = settings.download_folders().finished().dir;
     let resolved = completed.canonicalize().unwrap_or_else(|_| completed.clone());
     let lists = &settings.pending_folder_allowlists;
     let key = [&resolved, &completed]
@@ -884,6 +1109,11 @@ fn downloads_listed_unshared(settings: &AppSettings) -> Option<(String, String)>
 pub(crate) fn unshared_downloads_folder(settings: &AppSettings) -> Option<String> {
     use std::path::Path;
     if cfg!(feature = "server") || !settings.share_completed_downloads || settings.download_folder.is_empty() {
+        return None;
+    }
+    // A folder chosen for finished files took the share along or was asked
+    // about when it was chosen.
+    if !settings.completed_folder.is_empty() {
         return None;
     }
     let seeded = Path::new(&crate::types::default_download_folder()).join("Downloads");
@@ -987,10 +1217,31 @@ async fn sync_release_share_folder(settings: &mut AppSettings) -> Result<Option<
         if !covered {
             // Canonical, as the sharing commands store every other folder.
             settings.shared_folders.push(folder.to_string_lossy().into_owned());
+        } else if listed.is_empty() || change.is_some() {
+            // Shared through the one around it, which can be shared in part,
+            // as the system's Downloads with finished files in it often is.
+            offer_in_listed_folder(settings, &folder);
         }
         settings.ember_releases_folder = crate::commands::share_browser::display_fs_path(&folder);
     }
     Ok(change)
+}
+
+/// Put `folder` on the list of the shared folder around it when that one is
+/// shared in part and does not offer it.
+fn offer_in_listed_folder(settings: &mut AppSettings, folder: &std::path::Path) {
+    let folder = folder.to_string_lossy();
+    let lists = &mut settings.pending_folder_allowlists;
+    if crate::sharing::indexer::AllowlistOffers::new(lists).offers_folder(&folder) {
+        return;
+    }
+    let around = lists
+        .iter_mut()
+        .filter(|(listed, _)| crate::security::path_within_dir(&folder, listed))
+        .max_by_key(|(listed, _)| listed.len());
+    if let Some((_, entries)) = around {
+        entries.push(crate::search::index::normalize_path_key(&folder));
+    }
 }
 
 /// Whether `path` is the release folder the settings keep shared, which only
@@ -1439,6 +1690,7 @@ pub(crate) fn soft_repair_settings(settings: &mut AppSettings) -> bool {
     }
 
     changed |= repair_previous_download_folders(settings);
+    changed |= repair_own_folders(settings);
 
     changed
 }
@@ -1578,6 +1830,34 @@ fn repair_previous_download_folders(settings: &mut AppSettings) -> bool {
     }
     settings.previous_download_folders = kept;
     true
+}
+
+/// Clear a folder for finished or unfinished files that could not have been
+/// chosen, and the earlier ones like it: not worth resetting every setting
+/// over, as [`validate_settings`] failing at a load does. By its text alone,
+/// as [`repair_previous_download_folders`] judges the earlier ones.
+fn repair_own_folders(settings: &mut AppSettings) -> bool {
+    let mut changed = false;
+    let base = settings.download_folder.clone();
+    for folder in [&mut settings.completed_folder, &mut settings.temp_folder] {
+        if !folder.is_empty() && (!download_folder_text_acceptable(folder) || !folder_changed(folder, &base)) {
+            tracing::warn!("Clearing a folder for finished or unfinished files that cannot be one: {folder}");
+            folder.clear();
+            changed = true;
+        }
+    }
+    let kept: Vec<String> = settings
+        .previous_completed_folders
+        .iter()
+        .filter(|folder| download_folder_text_acceptable(folder))
+        .take(crate::storage::part_folders::MAX_PREVIOUS_COMPLETED_FOLDERS)
+        .cloned()
+        .collect();
+    if kept != settings.previous_completed_folders {
+        settings.previous_completed_folders = kept;
+        changed = true;
+    }
+    changed
 }
 
 pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
@@ -2216,6 +2496,17 @@ async fn save_settings_pass(
             "Choose the download folder with Browse before saving",
         ));
     }
+    for (new, old) in [
+        (&settings.completed_folder, &old_settings.completed_folder),
+        (&settings.temp_folder, &old_settings.temp_folder),
+    ] {
+        if !new.is_empty() && folder_changed(new, old) && !download_root_was_picked(std::path::Path::new(new)) {
+            return Err(coded(
+                "settings_download_folder_not_picked",
+                "Choose the download folder with Browse before saving",
+            ));
+        }
+    }
     // Before the release folder follows it there. Only a change: the walk of a
     // library leaves out downloads where the two already overlap, and refusing
     // every save until that is sorted out would help nobody.
@@ -2236,6 +2527,12 @@ async fn save_settings_pass(
             ));
         }
     }
+    settings = {
+        let (mut settings, old) = (settings, old_settings.clone());
+        tokio::task::spawn_blocking(move || settle_own_folders(&mut settings, &old).map(|()| settings))
+            .await
+            .map_err(|e| coded_ctx("settings_validation_task_failed", "Validation failed", e))??
+    };
     let release_folder_change = sync_release_share_folder(&mut settings).await?;
     refuse_unoffered_choices(&settings, &old_settings)?;
     {
@@ -2383,18 +2680,58 @@ async fn save_settings_pass(
     // that is merely offline (unplugged drive, disconnected share) must keep
     // its record, which `build_next` retains on `NotFound`, rather than be
     // re-captured and lost.
-    let reapprove_download_root = if reapprove_download_root && !settings.download_folder.is_empty() {
-        let question = SaveQuestion::ReapproveDownloadFolder(settings.download_folder.clone());
-        match answers.to(&question) {
-            Some(answer) => answer,
-            None => return Ok(SaveStep::Ask(question)),
+    //
+    // The folders chosen for finished and for unfinished files come back the
+    // same way, each on its own answer. One that is intact asks nothing.
+    let mut reapprove: Vec<String> = Vec::new();
+    if reapprove_download_root {
+        for folder in [&settings.download_folder, &settings.completed_folder, &settings.temp_folder] {
+            if folder.is_empty() {
+                continue;
+            }
+            let question = SaveQuestion::ReapproveDownloadFolder(folder.clone());
+            match answers.to(&question) {
+                Some(true) => reapprove.push(folder.clone()),
+                Some(false) => {}
+                None => return Ok(SaveStep::Ask(question)),
+            }
         }
-    } else {
-        false
+    }
+    let waiting_shares = {
+        let (new, old, registry) = (settings.clone(), old_settings.clone(), state.approved_roots.clone());
+        let reapproved = reapprove.clone();
+        tokio::task::spawn_blocking(move || {
+            waiting_shares_to_be_approved(&new, &old, &reapproved, &|folder| {
+                registry.verify_root(std::path::Path::new(folder)).is_ok()
+            })
+        })
+        .await
+        .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?
     };
+    for (shared, finished) in waiting_shares {
+        let question = SaveQuestion::ShareDownloads(shared.clone());
+        let agreed = match (finished, answers.to(&question)) {
+            (false, _) => false,
+            (true, Some(answer)) => answer,
+            (true, None) => return Ok(SaveStep::Ask(question)),
+        };
+        if agreed {
+            // All of it, as was asked, whatever its own list named.
+            let key = crate::search::index::normalize_path_key(&shared);
+            settings.pending_folder_allowlists.remove(&key);
+            settings.withheld_folder_files.remove(&key);
+            reapprove.push(shared);
+        } else {
+            withhold_share(&mut settings, &shared);
+        }
+    }
     let followed_downloads = {
-        let (new, old) = (settings.clone(), old_settings.clone());
-        tokio::task::spawn_blocking(move || downloads_share_to_follow(&new, &old))
+        let (new, old, registry) = (settings.clone(), old_settings.clone(), state.approved_roots.clone());
+        tokio::task::spawn_blocking(move || {
+            downloads_share_to_follow(&new, &old, &|folder| {
+                registry.verify_root(std::path::Path::new(folder)).is_ok()
+            })
+        })
             .await
             .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?
     };
@@ -2495,30 +2832,47 @@ async fn save_settings_pass(
             .await
             .unwrap_or(false)
     };
-    if download_folder_changed {
+    let completed_changed = folder_changed(&settings.completed_folder, &old_settings.completed_folder);
+    let temp_changed = folder_changed(&settings.temp_folder, &old_settings.temp_folder);
+    if completed_changed {
+        settings.previous_completed_folders = crate::storage::part_folders::previous_completed_after_change(
+            &old_settings.completed_folder,
+            &old_settings.previous_completed_folders,
+            &settings.completed_folder,
+        );
+    }
+    if download_folder_changed || temp_changed {
         // Unfinished downloads stay where they are, so the folder they are in
         // has to stay listed, and approved, until they are done. So does one
         // holding a finished download the transfer list still shows, or its
         // Open, Reveal and Cancel would lose the folder under it.
-        let old_current = old_settings.download_folder.clone();
-        let old_previous = old_settings.previous_download_folders.clone();
+        let old_folders = old_settings.download_folders();
         let new_current = settings.download_folder.clone();
         let finished_files: Vec<String> = {
+            use crate::types::{TransferDirection, TransferStatus};
             let manager = state.transfer_manager.read().await;
+            // One finishing now may be being copied there from another drive,
+            // and a folder that lost its approval would keep the copy.
+            let finishing = manager.active.values().any(|t| {
+                t.direction == TransferDirection::Download
+                    && matches!(t.status, TransferStatus::Verifying | TransferStatus::Completing)
+            });
             manager
                 .completed
                 .iter()
                 .filter(|t| {
-                    t.direction == crate::types::TransferDirection::Download
-                        && t.status == crate::types::TransferStatus::Completed
+                    t.direction == TransferDirection::Download && t.status == TransferStatus::Completed
                 })
                 .filter_map(|t| t.completed_path.clone())
+                .chain(finishing.then(|| {
+                    let finishing_in = std::path::Path::new(&old_settings.download_folder).join("Downloads");
+                    finishing_in.join("finishing").to_string_lossy().into_owned()
+                }))
                 .collect()
         };
         settings.previous_download_folders = tokio::task::spawn_blocking(move || {
-            crate::storage::part_folders::previous_after_change_keeping(
-                &old_current,
-                &old_previous,
+            crate::storage::part_folders::previous_after_settings_change(
+                &old_folders,
                 &new_current,
                 &finished_files,
             )
@@ -2574,6 +2928,35 @@ async fn save_settings_pass(
                 })?;
             explicit_additions.push(settings.download_folder.clone());
         }
+        // Picked, as checked above, and now proven writable. The one for
+        // finished files is never made: what was picked is there.
+        for (changed, folder, sub) in [
+            (completed_changed, &settings.completed_folder, None),
+            (temp_changed, &settings.temp_folder, Some("Temp")),
+        ] {
+            if !changed || folder.is_empty() {
+                continue;
+            }
+            let dir = std::path::PathBuf::from(folder);
+            tokio::task::spawn_blocking(move || match sub {
+                Some(sub) => {
+                    let dir = dir.join(sub);
+                    std::fs::create_dir_all(&dir)?;
+                    probe_writable(&dir)
+                }
+                None => probe_writable(&dir),
+            })
+            .await
+            .map_err(|e| coded_ctx("settings_transaction_task_failed", "Save failed", e))?
+            .map_err(|e| {
+                coded_ctx(
+                    "settings_download_folder_not_writable",
+                    "Ember cannot write to this download folder",
+                    e,
+                )
+            })?;
+            explicit_additions.push(folder.clone());
+        }
         let registry = state.approved_roots.clone();
         // Last, immediately before the commit and still under
         // `settings_save_lock`: any refusal after the claim would leave the
@@ -2586,7 +2969,6 @@ async fn save_settings_pass(
             )
             .await?;
         }
-        let download_folder = settings.download_folder.clone();
         let (data, tmp, final_path) = save_data;
         let shared_folders = settings.shared_folders.clone();
         let registry_after = registry.clone();
@@ -2599,16 +2981,15 @@ async fn save_settings_pass(
                     Err(error) => error.kind() == std::io::ErrorKind::NotFound,
                 }
             }));
-            let mut reapprovals = Vec::new();
-            if reapprove_download_root
-                && !download_folder.is_empty()
-                && std::fs::symlink_metadata(&download_folder).is_ok()
-                && registry
-                    .verify_root(std::path::Path::new(&download_folder))
-                    .is_err()
-            {
+            let reapprovals: Vec<String> = reapprove
+                .into_iter()
+                .filter(|folder| {
+                    std::fs::symlink_metadata(folder).is_ok()
+                        && registry.verify_root(std::path::Path::new(folder)).is_err()
+                })
+                .collect();
+            if !reapprovals.is_empty() {
                 tracing::info!("Re-approving download folder on an explicit settings save");
-                reapprovals.push(download_folder);
             }
             persist_with_root_transaction(
                 registry,
@@ -2707,7 +3088,8 @@ async fn save_settings_pass(
         remember_picked_download_root(std::path::Path::new(&old_settings.download_folder));
     }
     // The folders of feeds that share their files follow the download folder.
-    if settings.download_folder != old_settings.download_folder
+    // So do they a folder for finished files that is shared around them.
+    if (settings.download_folder != old_settings.download_folder || completed_changed)
         && !crate::sharing::feed_downloads::sharing_folders().is_empty()
     {
         let app = app.clone();
@@ -3271,6 +3653,15 @@ pub fn take_pending_restore_download_folder_notice(
     state: crate::host::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     Ok(state.pending_restore_download_folder_notice.lock().take())
+}
+
+/// Consume the folder for finished files an applied restore left out, if it
+/// did. One-shot like the latches above.
+#[ember_macros::command]
+pub fn take_pending_restore_completed_folder_notice(
+    state: crate::host::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    Ok(state.pending_restore_completed_folder_notice.lock().take())
 }
 
 const KNOWN_MET_NOTICE_NONE: u8 = 0;
@@ -4819,6 +5210,8 @@ mod tests {
     /// were; files already in the new one are asked about first.
     #[test]
     fn the_share_of_finished_downloads_follows_the_download_folder() {
+        let downloads_share_to_follow =
+            |new: &AppSettings, old: &AppSettings| super::downloads_share_to_follow(new, old, &|_| true);
         // Not the temp folder: on Windows that is in AppData, which is never shared.
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
             "ember-downloads-share-{}-{}",
@@ -4941,6 +5334,191 @@ mod tests {
         let mut covered = new.clone();
         covered.shared_folders.push(text(&second));
         assert_eq!(downloads_share_to_follow(&covered, &old), None, "shared already");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Folders for a test of the ones chosen for finished and unfinished
+    /// files, not in the temp folder: on Windows that is in AppData, which is
+    /// never shared.
+    fn own_folders_base(name: &str) -> std::path::PathBuf {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "ember-own-folders-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        base.canonicalize().unwrap()
+    }
+
+    /// The system's Downloads is around Ember's own folder and what is shared
+    /// of it, and full of files of the user's: none is offered without a yes,
+    /// and what was shared before stays so whatever the answer.
+    #[test]
+    fn a_folder_chosen_for_finished_files_shares_nothing_unasked() {
+        let base = own_folders_base("share");
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let system = base.join("Downloads");
+        let ember = system.join("Ember");
+        let releases = ember.join("Ember releases");
+        std::fs::create_dir_all(ember.join("Downloads")).unwrap();
+        std::fs::create_dir_all(&releases).unwrap();
+        std::fs::write(system.join("bank.pdf"), b"private").unwrap();
+        let old = AppSettings {
+            download_folder: text(&ember),
+            shared_folders: vec![text(&ember.join("Downloads")), text(&releases)],
+            ..Default::default()
+        };
+        let new = AppSettings { completed_folder: text(&system), ..old.clone() };
+        let offers = |settings: &AppSettings, path: &std::path::Path| {
+            crate::sharing::indexer::AllowlistOffers::new(&settings.pending_folder_allowlists).offers(&text(path))
+        };
+
+        let share = downloads_share_to_follow(&new, &old, &|_| true).expect("follows");
+        assert_eq!(share.question(), Some(SaveQuestion::ShareDownloads(share.folder.clone())));
+        assert_eq!(share.absorbs.len(), 2);
+        let mut declined = new.clone();
+        share.answered(false).unwrap().apply(&mut declined);
+        assert_eq!(declined.shared_folders, [text(&system)], "shared folders never overlap");
+        assert!(!offers(&declined, &system.join("bank.pdf")));
+        assert!(!offers(&declined, &system.join("new.mkv")));
+        assert!(offers(&declined, &ember.join("Downloads").join("old.mkv")));
+        assert!(offers(&declined, &releases.join("ember.exe")));
+
+        let share = downloads_share_to_follow(&new, &old, &|_| true).unwrap();
+        let mut agreed = new.clone();
+        share.answered(true).unwrap().apply(&mut agreed);
+        assert_eq!(agreed.shared_folders, [text(&system)]);
+        assert!(offers(&agreed, &system.join("new.mkv")));
+        // Back to the default, which that share holds: nothing to do or ask,
+        // but what was unshared in it since comes along.
+        let back = AppSettings { completed_folder: String::new(), ..agreed.clone() };
+        assert_eq!(downloads_share_to_follow(&back, &agreed, &|_| true), None);
+        let key = |path: &std::path::Path| crate::search::index::normalize_path_key(&text(path));
+        let mut private = agreed.clone();
+        private.pending_folder_allowlists.insert(key(&system.join("Private")), Vec::new());
+        let mut back = AppSettings { completed_folder: String::new(), ..private.clone() };
+        downloads_share_to_follow(&back, &private, &|_| true).expect("restricted").apply(&mut back);
+        assert!(!offers(&back, &ember.join("Downloads").join("Private").join("new.bin")));
+        assert!(offers(&back, &ember.join("Downloads").join("new.bin")));
+        let back = AppSettings { completed_folder: String::new(), ..declined.clone() };
+        assert_eq!(downloads_share_to_follow(&back, &declined, &|_| true), None, "offered there as before");
+
+        // One inside waits to be approved again, which being taken in does:
+        // it is offered by neither answer, and holds nothing else up.
+        for yes in [true, false] {
+            let mut lapsed = new.clone();
+            let share = downloads_share_to_follow(&new, &old, &|folder| folder != text(&releases)).unwrap();
+            share.answered(yes).unwrap().apply(&mut lapsed);
+            assert!(!offers(&lapsed, &releases.join("ember.exe")));
+            assert!(offers(&lapsed, &ember.join("Downloads").join("old.mkv")));
+            assert_eq!(offers(&lapsed, &system.join("new.mkv")), yes);
+        }
+
+        // Asked about when empty as well: what is put there later is offered.
+        let empty = base.join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let chosen = AppSettings { completed_folder: text(&empty), ..old.clone() };
+        let share = downloads_share_to_follow(&chosen, &old, &|_| true).expect("follows");
+        assert!(share.offered && share.question().is_some());
+        assert_eq!(share.replaces, None, "the download folder's own stays on the list");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Choosing a folder approves it, which must not bring back a share of the
+    /// same folder that waits in the Library.
+    #[test]
+    fn choosing_a_folder_does_not_revive_a_share_waiting_for_approval() {
+        let base = own_folders_base("revive");
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let films = base.join("films");
+        std::fs::create_dir_all(&films).unwrap();
+        let old = AppSettings {
+            download_folder: text(&base.join("dl")),
+            shared_folders: vec![text(&films), text(&base.join("music"))],
+            ..Default::default()
+        };
+        let waiting = |new: &AppSettings, old: &AppSettings, reapprove: &[String], approved: bool| {
+            waiting_shares_to_be_approved(new, old, reapprove, &|_| approved)
+        };
+        let finished = AppSettings { completed_folder: text(&films), ..old.clone() };
+        assert_eq!(waiting(&finished, &old, &[], false), [(text(&films), true)], "asked about");
+        assert!(waiting(&finished, &old, &[], true).is_empty(), "its approval stands");
+        assert!(waiting(&finished, &finished, &[], false).is_empty(), "nothing is approved by this save");
+        assert_eq!(
+            waiting(&finished, &finished, &[text(&films)], false),
+            [(text(&films), true)],
+            "the same folder picked again, with something else in its place"
+        );
+        let unfinished = AppSettings { temp_folder: text(&films), ..old.clone() };
+        assert_eq!(waiting(&unfinished, &old, &[], false), [(text(&films), false)], "kept back unasked");
+
+        let away = AppSettings { completed_folder: text(&base.join("music")), ..old.clone() };
+        assert!(waiting(&away, &old, &[], false).is_empty(), "one that is not there keeps its approval");
+
+        let mut withheld = finished.clone();
+        let key = crate::search::index::normalize_path_key(&text(&films.join("Private")));
+        withheld.pending_folder_allowlists.insert(key.clone(), vec![key.clone()]);
+        withhold_share(&mut withheld, &text(&films));
+        let films_key = crate::search::index::normalize_path_key(&text(&films));
+        assert_eq!(withheld.withheld_folder_files[&films_key], [key], "still in the Library, not shared");
+        assert_eq!(withheld.shared_folders, old.shared_folders, "still on the list");
+        let offers = crate::sharing::indexer::AllowlistOffers::new(&withheld.pending_folder_allowlists);
+        assert!(!offers.offers(&text(&films.join("a.mkv"))));
+        assert!(!offers.offers(&text(&films.join("Private").join("b.mkv"))));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn where_the_folders_for_finished_and_unfinished_files_may_be() {
+        let base = own_folders_base("places");
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let dl = base.join("around").join("dl");
+        for folder in ["Downloads", "Temp", "Feeds", "Chat Files", "other"] {
+            std::fs::create_dir_all(dl.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(base.join("Temp")).unwrap();
+        let old = AppSettings { download_folder: text(&dl), ..Default::default() };
+        let settled = |completed: &std::path::Path, temp: &std::path::Path| {
+            let mut settings =
+                AppSettings { completed_folder: text(completed), temp_folder: text(temp), ..old.clone() };
+            settle_own_folders(&mut settings, &old).map(|()| (settings.completed_folder, settings.temp_folder))
+        };
+        let none = std::path::Path::new("");
+        let (around, other) = (base.join("around"), dl.join("other"));
+        assert_eq!(settled(&around, none), Ok((text(&around), String::new())), "around the download folder");
+        assert_eq!(settled(&other, &other), Ok((text(&other), text(&other))), "one folder for both");
+        assert_eq!(settled(none, &around), Ok((String::new(), text(&around))));
+        assert_eq!(
+            settled(&dl.join("Downloads"), &dl),
+            Ok((String::new(), String::new())),
+            "the default places are the default"
+        );
+        let refused = |completed: &std::path::Path, temp: &std::path::Path, code: &str| {
+            let error = settled(completed, temp).expect_err(code);
+            assert!(error.contains(code), "{error}");
+        };
+        refused(&dl, none, "settings_finished_folder_is_download_folder");
+        for kept in ["Temp", "Feeds", "Chat Files"] {
+            refused(&dl.join(kept), none, "settings_finished_folder_private");
+        }
+        refused(none, &base.join("Temp"), "settings_temp_folder_named_temp");
+
+        // The download folder moved onto the one for finished files.
+        let had = AppSettings { completed_folder: text(&other), ..old.clone() };
+        let mut moved = AppSettings { download_folder: text(&other), ..had.clone() };
+        assert!(settle_own_folders(&mut moved, &had).is_err());
+
+        // At a load a folder that cannot be one is cleared, and nothing else.
+        let mut loaded = AppSettings {
+            completed_folder: text(&dl),
+            temp_folder: "/parts/../up".into(),
+            previous_completed_folders: vec![text(&around), String::new()],
+            ..old.clone()
+        };
+        assert!(repair_own_folders(&mut loaded));
+        assert!(loaded.completed_folder.is_empty() && loaded.temp_folder.is_empty());
+        assert_eq!(loaded.previous_completed_folders, [text(&around)]);
+        assert!(!repair_own_folders(&mut loaded));
         let _ = std::fs::remove_dir_all(&base);
     }
 

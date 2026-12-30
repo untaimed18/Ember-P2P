@@ -485,6 +485,15 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
         return OperatorRoots::default();
     };
     let mut settings = config.settings.clone();
+    // A data folder brought over from the desktop app can name folders of its
+    // own for finished and unfinished files, which nothing here can change.
+    let own_folders_dropped = !settings.completed_folder.is_empty() || !settings.temp_folder.is_empty();
+    let unfinished_in = std::mem::take(&mut settings.temp_folder);
+    if !unfinished_in.is_empty() && !settings.previous_download_folders.contains(&unfinished_in) {
+        settings.previous_download_folders.insert(0, unfinished_in);
+    }
+    settings.completed_folder.clear();
+    settings.previous_completed_folders.clear();
     let mut approve = Vec::new();
     if let Some(download) = &folders.download {
         // A mounted folder that is there but belongs to someone else passes
@@ -505,10 +514,10 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
             && crate::commands::settings::normalized_path_components(Path::new(&settings.download_folder))
                 != crate::commands::settings::normalized_path_components(Path::new(&key))
         {
-            settings.previous_download_folders = crate::storage::part_folders::previous_after_change(
-                &settings.download_folder,
-                &settings.previous_download_folders,
+            settings.previous_download_folders = crate::storage::part_folders::previous_after_settings_change(
+                &settings.download_folders(),
                 &key,
+                &[],
             );
         }
         // The share Ember seeds, the Downloads folder finished downloads land
@@ -582,6 +591,7 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
     }
     if settings.download_folder != config.settings.download_folder
         || settings.shared_folders != config.settings.shared_folders
+        || own_folders_dropped
     {
         match config.prepare_save_settings(&settings) {
             Ok((text, tmp, path)) => {

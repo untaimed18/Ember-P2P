@@ -90,7 +90,8 @@ fn retry_at(db: &Database, folders: &DownloadFolders, now: i64) {
         }
         return;
     }
-    let roots = folders.roots();
+    // Those for finished files too: a completion's copy is left in one.
+    let roots = folders.file_roots();
     let unreachable: Vec<String> = roots
         .iter()
         .filter(|root| pending.iter().any(|(_, folder)| same_folder(root, folder)))

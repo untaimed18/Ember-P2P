@@ -24,10 +24,54 @@ pub const MAX_PREVIOUS_DOWNLOAD_FOLDERS: usize = 16;
 /// unknown, never empty.
 pub(crate) const STARTUP_LISTING_BUDGET: Duration = Duration::from_secs(2);
 
+/// The most earlier folders for finished files remembered at once, newest
+/// first. Each is an approved root.
+pub const MAX_PREVIOUS_COMPLETED_FOLDERS: usize = 8;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadFolders {
+    /// The download folder. Feeds, chat and channel files are always in it,
+    /// and so are the `Temp` and `Downloads` of a user who chose no other
+    /// folder for them.
     pub current: PathBuf,
+    /// Earlier folders whose `Temp` still holds something.
     pub previous: Vec<PathBuf>,
+    /// The folder whose `Temp` new `.part` files go to, when not `current`.
+    pub temp: Option<PathBuf>,
+    /// The folder finished downloads land in, directly, when not the
+    /// `Downloads` of `current`. The user's own files may be in it too.
+    pub completed: Option<PathBuf>,
+    /// Earlier `completed` folders, newest first.
+    pub previous_completed: Vec<PathBuf>,
+}
+
+/// A folder finished downloads are in, and the approved root it is reached
+/// through: `<root>/Downloads`, or `root` itself for one the user chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedIn {
+    pub root: PathBuf,
+    pub dir: PathBuf,
+}
+
+impl FinishedIn {
+    /// The `Downloads` of a download folder.
+    pub fn under(root: &Path) -> Self {
+        Self { root: root.to_path_buf(), dir: root.join("Downloads") }
+    }
+
+    /// A folder chosen for finished files.
+    pub fn direct(folder: &Path) -> Self {
+        Self { root: folder.to_path_buf(), dir: folder.to_path_buf() }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.root == self.dir
+    }
+
+    /// The root as an approved-root string.
+    pub fn root_text(&self) -> String {
+        self.root.to_string_lossy().into_owned()
+    }
 }
 
 /// Held by the workers and the upload listener, which outlive a settings
@@ -372,6 +416,7 @@ impl DownloadFolders {
                 .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from)
                 .collect(),
+            ..Self::default()
         }
     }
 
@@ -379,20 +424,86 @@ impl DownloadFolders {
         Arc::new(parking_lot::RwLock::new(self))
     }
 
+    /// Every folder whose `Temp` may hold part files, [`Self::part_root`]
+    /// first. Never one for finished files: a `Temp` in there is the user's.
     fn all(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.current.as_path())
-            .chain(self.previous.iter().map(PathBuf::as_path))
+        let temp = self.temp.as_deref();
+        temp.into_iter()
+            .chain(
+                std::iter::once(self.current.as_path())
+                    .chain(self.previous.iter().map(PathBuf::as_path))
+                    .filter(move |folder| !temp.is_some_and(|temp| same_path(temp, folder))),
+            )
             .filter(|folder| !folder.as_os_str().is_empty())
     }
 
-    /// Every folder as an approved-root string, current first.
+    /// The folder whose `Temp` a new download's `.part` goes to.
+    pub fn part_root(&self) -> &Path {
+        self.temp.as_deref().unwrap_or(&self.current)
+    }
+
+    /// Whether a part file can be in no folder but [`Self::part_root`].
+    fn only_one(&self) -> bool {
+        self.previous.is_empty() && self.temp.is_none()
+    }
+
+    /// Where a download that finishes now lands.
+    pub fn finished(&self) -> FinishedIn {
+        self.completed
+            .as_deref()
+            .map_or_else(|| FinishedIn::under(&self.current), FinishedIn::direct)
+    }
+
+    /// Every folder finished downloads may be in, [`Self::finished`] first.
+    /// One can be inside another: a file is in the innermost that holds it.
+    pub fn finished_places(&self) -> Vec<FinishedIn> {
+        let mut places = vec![self.finished()];
+        let direct = self.previous_completed.iter().map(|folder| FinishedIn::direct(folder));
+        let under = std::iter::once(&self.current)
+            .chain(&self.previous)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(|folder| FinishedIn::under(folder));
+        for place in direct.chain(under) {
+            if !places.iter().any(|known| same_path(&known.dir, &place.dir)) {
+                places.push(place);
+            }
+        }
+        places
+    }
+
+    /// [`Self::finished_places`] without the `Downloads` of earlier download
+    /// folders: the folders ever chosen for finished files, and the `Downloads`
+    /// of the current one.
+    pub fn current_finished_places(&self) -> Vec<FinishedIn> {
+        let mut places = self.finished_places();
+        places.retain(|place| place.is_direct() || place.root == self.current);
+        places
+    }
+
+    /// Every folder a download's files, finished or not, may be in, as
+    /// approved-root strings: [`Self::roots`], then those for finished files.
+    /// For opening, deleting and recovering a file Ember has on record, never
+    /// for a sweep that looks for part files.
+    pub fn file_roots(&self) -> Vec<String> {
+        let mut roots = self.roots();
+        for folder in self.completed.iter().chain(&self.previous_completed) {
+            let folder = folder.to_string_lossy().into_owned();
+            if !roots.iter().any(|known| same_folder(known, &folder)) {
+                roots.push(folder);
+            }
+        }
+        roots
+    }
+
+    /// Every folder that may hold part files as an approved-root string, the
+    /// one new ones go to first.
     pub fn roots(&self) -> Vec<String> {
         self.all()
             .map(|folder| folder.to_string_lossy().into_owned())
             .collect()
     }
 
-    /// Where `<transfer_id>.part` would be in each folder, current first.
+    /// Where `<transfer_id>.part` would be in each folder, in that order.
     pub fn part_paths(&self, transfer_id: &str) -> Vec<PathBuf> {
         self.all()
             .map(|folder| folder.join("Temp").join(format!("{transfer_id}.part")))
@@ -435,7 +546,7 @@ impl DownloadFolders {
     pub fn locate_own_part(&self, transfer_id: &str) -> PartLocation {
         let home = located_folder(transfer_id)
             .filter(|last_seen| self.all().any(|folder| same_path(folder, last_seen)))
-            .unwrap_or_else(|| self.current.clone());
+            .unwrap_or_else(|| self.part_root().to_path_buf());
         match self.locate_part(transfer_id) {
             PartLocation::Absent { unreachable } => PartLocation::Absent {
                 unreachable: unreachable
@@ -448,16 +559,16 @@ impl DownloadFolders {
     }
 
     /// The folder whose `Temp` holds this download's `.part` or `.part.met`,
-    /// or the current one for a download that has neither yet.
+    /// or [`Self::part_root`] for a download that has neither yet.
     ///
-    /// Blocking, but it only touches the disk when there are previous folders.
+    /// Blocking, but it only touches the disk when there is another folder.
     pub fn part_folder_for(&self, transfer_id: &str) -> PathBuf {
-        if self.previous.is_empty() {
-            return self.current.clone();
+        if self.only_one() {
+            return self.part_root().to_path_buf();
         }
         match self.locate_part(transfer_id) {
             PartLocation::Found(folder) => folder,
-            PartLocation::Absent { .. } => self.current.clone(),
+            PartLocation::Absent { .. } => self.part_root().to_path_buf(),
         }
     }
 
@@ -480,8 +591,8 @@ impl DownloadFolders {
     /// its part files, when it has no such folder, or when the user resumes
     /// it while it waits ([`start_over_if_held`]). Blocking.
     pub fn folder_to_resume_in(&self, transfer_id: &str) -> Result<PathBuf, PathBuf> {
-        if self.previous.is_empty() {
-            return Ok(self.current.clone());
+        if self.only_one() {
+            return Ok(self.part_root().to_path_buf());
         }
         let resume_in = self.resume_folder(transfer_id);
         let mut located = located().lock();
@@ -505,7 +616,7 @@ impl DownloadFolders {
                 .find(|folder| same_path(folder, &last_seen))
         }) {
             Some(folder) => Err(folder),
-            None => Ok(self.current.clone()),
+            None => Ok(self.part_root().to_path_buf()),
         }
     }
 }
@@ -642,15 +753,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
         == crate::commands::settings::normalized_path_components(b)
 }
 
-/// The previous download folders once the download folder moves from
-/// `old_current` to `new_current`.
-///
-/// Any part file at all keeps a folder: something may still be writing it — a
-/// running download, a chat attachment, a room transfer — and each of those
-/// needs the folder approved until it finishes. Startup narrows this down to
-/// the downloads that survive a restart ([`retain_needed`]). So does a file of
-/// a feed still followed, which its page finds nowhere else. Blocking.
-pub fn previous_after_change(
+#[cfg(test)]
+fn previous_after_change(
     old_current: &str,
     old_previous: &[String],
     new_current: &str,
@@ -658,12 +762,20 @@ pub fn previous_after_change(
     previous_after_change_keeping(old_current, old_previous, new_current, &[])
 }
 
-/// [`previous_after_change`], also keeping a folder that holds one of
-/// `finished_files`: the files of finished downloads the transfer list still
-/// shows. Open, Reveal and Cancel on such a row need the folder approved, so
-/// it stays until the list forgets them — at the next start, where
-/// [`retain_needed`] no longer counts them. Blocking.
-pub fn previous_after_change_keeping(
+/// The previous download folders once the download folder moves from
+/// `old_current` to `new_current`.
+///
+/// Any part file at all keeps a folder: something may still be writing it — a
+/// running download, a chat attachment, a room transfer — and each of those
+/// needs the folder approved until it finishes. Startup narrows this down to
+/// the downloads that survive a restart ([`retain_needed`]). So does a file of
+/// a feed still followed, which its page finds nowhere else.
+///
+/// And one of `finished_files`: the files of finished downloads the transfer
+/// list still shows. Open, Reveal and Cancel on such a row need the folder
+/// approved, so it stays until the list forgets them — at the next start,
+/// where [`retain_needed`] no longer counts them. Blocking.
+fn previous_after_change_keeping(
     old_current: &str,
     old_previous: &[String],
     new_current: &str,
@@ -696,6 +808,41 @@ pub fn previous_after_change_keeping(
     }
     previous.truncate(MAX_PREVIOUS_DOWNLOAD_FOLDERS);
     previous
+}
+
+/// The previous folders once the settings leave the folders `old` with
+/// `new_current` as the download folder: [`previous_after_change_keeping`]
+/// decides for each folder part files could be in, the one for unfinished
+/// files among them. That one may be listed while it still is the one, which
+/// [`DownloadFolders::roots`] counts once. Blocking.
+pub fn previous_after_settings_change(
+    old: &DownloadFolders,
+    new_current: &str,
+    finished_files: &[String],
+) -> Vec<String> {
+    match old.roots().split_first() {
+        Some((first, rest)) => {
+            previous_after_change_keeping(first, rest, new_current, finished_files)
+        }
+        None => Vec::new(),
+    }
+}
+
+/// The earlier folders for finished files once `old` is no longer the one,
+/// newest first. Kept without looking at the disk: a copy still running into
+/// `old`, one a crash left there, and Open on what finished there all need it.
+pub fn previous_completed_after_change(old: &str, earlier: &[String], new: &str) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for folder in std::iter::once(old).chain(earlier.iter().map(String::as_str)) {
+        if !folder.is_empty()
+            && !same_folder(folder, new)
+            && !kept.iter().any(|known| same_folder(known, folder))
+        {
+            kept.push(folder.to_string());
+        }
+    }
+    kept.truncate(MAX_PREVIOUS_COMPLETED_FOLDERS);
+    kept
 }
 
 /// What the database says about the unfinished downloads.
@@ -815,9 +962,11 @@ pub fn forget_finished_previous_folders(
     }
     let previous = &config.settings.previous_download_folders;
     // First, since the listings below ask whether each folder can be reached.
-    let known: Vec<PathBuf> = std::iter::once(&config.settings.download_folder)
-        .chain(previous)
-        .filter(|folder| !folder.is_empty())
+    let known: Vec<PathBuf> = config
+        .settings
+        .download_folders()
+        .file_roots()
+        .into_iter()
         .map(PathBuf::from)
         .collect();
     remember_volumes(db, &known);
@@ -1269,6 +1418,103 @@ mod tests {
             settings.configured_roots(),
             ["/share", "/dl/new", "/dl/old"]
         );
+    }
+
+    fn settings_with(temp: &str, completed: &str) -> crate::types::AppSettings {
+        crate::types::AppSettings {
+            shared_folders: Vec::new(),
+            download_folder: "/dl/new".into(),
+            previous_download_folders: vec!["/dl/old".into()],
+            temp_folder: temp.into(),
+            completed_folder: completed.into(),
+            ..crate::types::AppSettings::default()
+        }
+    }
+
+    /// Nobody who chose no folder of their own is to notice there is a choice.
+    #[test]
+    fn with_no_folder_chosen_nothing_is_different() {
+        let folders = settings_with("", "").download_folders();
+        assert_eq!(folders, DownloadFolders::new("/dl/new", &["/dl/old".to_string()]));
+        assert_eq!(folders.part_root(), Path::new("/dl/new"));
+        assert_eq!(folders.finished(), FinishedIn::under(Path::new("/dl/new")));
+        assert_eq!(folders.file_roots(), folders.roots());
+        assert_eq!(folders.finished_places().len(), 2, "the old folder's Downloads as well");
+        assert_eq!(folders.current_finished_places(), [folders.finished()]);
+    }
+
+    #[test]
+    fn the_folders_for_finished_and_unfinished_files_are_told_apart() {
+        let mut settings = settings_with("/parts", "/films");
+        settings.previous_completed_folders = vec!["/films-before".into()];
+        let folders = settings.download_folders();
+        assert_eq!(folders.part_root(), Path::new("/parts"));
+        assert_eq!(folders.finished(), FinishedIn::direct(Path::new("/films")));
+        assert_eq!(
+            folders.roots(),
+            ["/parts", "/dl/new", "/dl/old"],
+            "never one for finished files: the sweep would clear a Temp of the user's in it"
+        );
+        assert_eq!(folders.file_roots(), ["/parts", "/dl/new", "/dl/old", "/films", "/films-before"]);
+        assert_eq!(settings.configured_roots(), folders.file_roots());
+        let dirs: Vec<PathBuf> = folders.finished_places().into_iter().map(|place| place.dir).collect();
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/films"),
+                PathBuf::from("/films-before"),
+                Path::new("/dl/new").join("Downloads"),
+                Path::new("/dl/old").join("Downloads"),
+            ]
+        );
+        assert_eq!(folders.current_finished_places().len(), 3);
+
+        // One earlier download folder chosen for unfinished files is one folder.
+        assert_eq!(settings_with("/dl/old", "").download_folders().roots(), ["/dl/old", "/dl/new"]);
+    }
+
+    /// Choosing a folder for unfinished files leaves the ones under way where
+    /// they are, and taking the choice back finds those it gathered.
+    #[test]
+    fn a_download_stays_where_it_started_when_the_folder_for_unfinished_files_changes() {
+        let scratch = Scratch::new();
+        let (base, parts, other) = (scratch.folder("base"), scratch.folder("parts"), scratch.folder("other"));
+        touch(&base, "before.part");
+        touch(&parts, "after.part");
+        let with_temp = |temp: &str, previous: Vec<String>| DownloadFolders {
+            temp: (!temp.is_empty()).then(|| PathBuf::from(temp)),
+            ..DownloadFolders::new(&base, &previous)
+        };
+        let chosen = with_temp(&parts, Vec::new());
+        assert_eq!(chosen.part_folder_for("before"), PathBuf::from(&base));
+        assert_eq!(chosen.part_folder_for("after"), PathBuf::from(&parts));
+        assert_eq!(chosen.part_folder_for("brand-new"), PathBuf::from(&parts));
+
+        for next in ["", other.as_str()] {
+            let previous = previous_after_settings_change(&chosen, &base, &[]);
+            assert_eq!(previous, std::slice::from_ref(&parts));
+            let changed = with_temp(next, previous);
+            assert_eq!(changed.part_folder_for("after"), PathBuf::from(&parts));
+            assert_eq!(changed.part_folder_for("before"), PathBuf::from(&base));
+        }
+
+        // Its drive away, one with progress there waits for it.
+        let offline = scratch.offline("parts");
+        let away = with_temp(&offline, Vec::new());
+        let id = uuid();
+        note_located(&id, Path::new(&offline));
+        assert_eq!(away.folder_to_resume_in(&id), Err(PathBuf::from(&offline)));
+    }
+
+    #[test]
+    fn earlier_folders_for_finished_files_are_remembered_newest_first() {
+        let change = previous_completed_after_change;
+        assert!(change("", &[], "/films").is_empty(), "the default is not one");
+        assert_eq!(change("/films", &["/older".into()], ""), ["/films", "/older"]);
+        assert_eq!(change("/films", &["/older".into()], "/older"), ["/films"], "back to an earlier one");
+        let many: Vec<String> = (0..20).map(|n| format!("/films-{n}")).collect();
+        let kept = change("/films", &many, "");
+        assert_eq!((kept.len(), kept[0].as_str()), (MAX_PREVIOUS_COMPLETED_FOLDERS, "/films"));
     }
 
     #[test]

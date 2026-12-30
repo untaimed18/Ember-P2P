@@ -1235,7 +1235,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     let mut restore_failed_notice = false;
     let mut restore_expired_notice = false;
     let mut restore_applied = false;
-    let mut restore_download_folder_notice = None;
+    let mut restored_folders = commands::backup::RestoredFolders::default();
     match storage::paths::ensure_data_dir_with_app(&app_handle) {
         Ok(dir) => {
             use commands::backup::StartupRestore;
@@ -1254,11 +1254,9 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
                         restore_failed_notice = true;
                     }
                 }
-                Ok(StartupRestore::Applied {
-                    download_folder_replaced,
-                }) => {
+                Ok(StartupRestore::Applied { folders }) => {
                     restore_applied = true;
-                    restore_download_folder_notice = download_folder_replaced;
+                    restored_folders = folders;
                 }
                 Ok(StartupRestore::Expired) => restore_expired_notice = true,
                 // The restored profile is the one in use; only the
@@ -1359,7 +1357,7 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     }
     // Before the library is scanned or a download restored: both must
     // know which downloads, and which folders, are feeds' and private.
-    sharing::feed_downloads::set_roots(&settings.download_roots());
+    sharing::feed_downloads::set_roots(&settings.feed_roots());
     sharing::room_library::set_download_roots(&settings.download_roots());
     match db.transfer_feed_folders() {
         Ok(rows) => sharing::feed_downloads::load(rows),
@@ -1394,9 +1392,16 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // reachability), so it would repeat on every launch. Start anyway;
     // `PartFileWriter::open` retries the creation when a download actually
     // needs the directory, so a drive reconnected mid-session self-heals.
+    //
+    // Not in a folder the user chose for finished or for unfinished files:
+    // made below the empty mount point of a drive that is not there, it would
+    // take them instead, or read as the drive being there with nothing on it.
+    // The first is never made, and a worker makes the other's `Temp`.
     if !settings.download_folder.is_empty() {
-        for sub in ["Downloads", "Temp"] {
-            let dir = std::path::PathBuf::from(&settings.download_folder).join(sub);
+        let download_folder = std::path::Path::new(&settings.download_folder);
+        let wanted = [("Downloads", &settings.completed_folder), ("Temp", &settings.temp_folder)];
+        for (sub, _) in wanted.into_iter().filter(|(_, chosen)| chosen.is_empty()) {
+            let dir = download_folder.join(sub);
             if let Err(error) = std::fs::create_dir_all(&dir) {
                 tracing::error!(
                     "Could not create {}: {error}. Downloads will fail until the \
@@ -1425,7 +1430,11 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // in the Library for the user to re-approve them.
     if restore_applied {
         for root in settings.download_roots() {
-            if !import_roots.contains(&root) {
+            // Approving a folder approves a share of it, which the one for
+            // unfinished files is not to do for one the archive names.
+            let shared_too = storage::part_folders::same_folder(&root, &settings.temp_folder)
+                && settings.shared_folders.iter().any(|shared| storage::part_folders::same_folder(shared, &root));
+            if !import_roots.contains(&root) && !shared_too {
                 import_roots.push(root);
             }
         }
@@ -1701,7 +1710,10 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             restore_expired_notice,
         )),
         pending_restore_download_folder_notice: Arc::new(parking_lot::Mutex::new(
-            restore_download_folder_notice,
+            restored_folders.download_folder_replaced,
+        )),
+        pending_restore_completed_folder_notice: Arc::new(parking_lot::Mutex::new(
+            restored_folders.completed_folder_cleared,
         )),
         network_fatal_errors: Default::default(),
         close_behavior: Arc::new(parking_lot::RwLock::new(

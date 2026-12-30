@@ -1680,11 +1680,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                 None
             }
         };
-        let roots = settings.download_roots();
-        for root in roots.clone() {
-            let (roots, db, unfinished) = (roots.clone(), db.clone(), unfinished.clone());
+        let folders = settings.download_folders();
+        for root in folders.file_roots() {
+            let (folders, db, unfinished) = (folders.clone(), db.clone(), unfinished.clone());
             tokio::task::spawn_blocking(move || {
-                ed2k::transfer::settle_stale_completion_copies(&root, &roots, cutoff, &|stem| {
+                ed2k::transfer::settle_stale_completion_copies(&root, &folders, cutoff, &|stem| {
                     completion_copy_owner(&db, unfinished.as_deref(), stem)
                 })
             });

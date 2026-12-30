@@ -159,7 +159,7 @@ pub(crate) async fn reconcile(app: &crate::host::AppHandle, rescan: &[String]) {
         let config = state.config.read().await;
         let settings = &config.settings;
         (
-            settings.download_roots(),
+            settings.feed_roots(),
             settings.download_folder.clone(),
             settings.shared_folders.clone(),
             settings.pending_folder_allowlists.clone(),

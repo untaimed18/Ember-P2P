@@ -1636,6 +1636,19 @@ pub struct AppSettings {
     /// `BACKEND_OWNED_SETTINGS_FIELDS`): an entry here grants file access.
     #[serde(default)]
     pub previous_download_folders: Vec<String>,
+    /// The folder finished downloads land in, directly; empty for the
+    /// `Downloads` of [`Self::download_folder`]. Like that one it changes only
+    /// to a folder the native picker returned.
+    #[serde(default)]
+    pub completed_folder: String,
+    /// The folder whose `Temp` new `.part` files go to; empty for
+    /// [`Self::download_folder`].
+    #[serde(default)]
+    pub temp_folder: String,
+    /// Earlier [`Self::completed_folder`]s, newest first, still approved for
+    /// what finished in them. Backend-owned, as an entry grants file access.
+    #[serde(default)]
+    pub previous_completed_folders: Vec<String>,
     pub max_upload_speed: u64,
     pub max_download_speed: u64,
     /// How many downloads hold a slot at once, 1 to [`MAX_DOWNLOADS_CEILING`].
@@ -2486,22 +2499,40 @@ impl AppSettings {
     }
 
     pub fn download_folders(&self) -> crate::storage::part_folders::DownloadFolders {
-        crate::storage::part_folders::DownloadFolders::new(
-            &self.download_folder,
-            &self.previous_download_folders,
-        )
+        let chosen = |folder: &String| {
+            (!folder.trim().is_empty()).then(|| std::path::PathBuf::from(folder))
+        };
+        crate::storage::part_folders::DownloadFolders {
+            temp: chosen(&self.temp_folder),
+            completed: chosen(&self.completed_folder),
+            previous_completed: self.previous_completed_folders.iter().filter_map(chosen).collect(),
+            ..crate::storage::part_folders::DownloadFolders::new(
+                &self.download_folder,
+                &self.previous_download_folders,
+            )
+        }
     }
 
-    /// Every download folder a `.part` may be in, current first.
+    /// Every folder a `.part` may be in, the one new ones go to first.
     pub fn download_roots(&self) -> Vec<String> {
         self.download_folders().roots()
     }
 
+    /// The download folder and the earlier ones, in which `Feeds` is Ember's.
+    /// Not the folder for unfinished files, where it is the user's own.
+    pub fn feed_roots(&self) -> Vec<String> {
+        std::iter::once(&self.download_folder)
+            .chain(&self.previous_download_folders)
+            .filter(|folder| !folder.is_empty())
+            .cloned()
+            .collect()
+    }
+
     /// The roots the approved-root registry has to keep: the shared folders
-    /// and every download folder that still holds downloads.
+    /// and every folder that holds downloads, unfinished or finished.
     pub fn configured_roots(&self) -> Vec<String> {
         let mut roots = self.shared_folders.clone();
-        roots.extend(self.download_roots());
+        roots.extend(self.download_folders().file_roots());
         roots
     }
 }
@@ -3318,6 +3349,9 @@ impl Default for AppSettings {
             shared_folders: vec![completed_dir],
             download_folder: download_dir,
             previous_download_folders: Vec::new(),
+            completed_folder: String::new(),
+            temp_folder: String::new(),
+            previous_completed_folders: Vec::new(),
             max_upload_speed: 0,
             max_download_speed: 0,
             max_concurrent_downloads: DEFAULT_MAX_DOWNLOADS,

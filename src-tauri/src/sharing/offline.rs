@@ -131,6 +131,7 @@ pub fn spawn(app: crate::host::AppHandle) {
                 let settings = &config.read().await.settings;
                 let mut roots = settings.shared_folders.clone();
                 roots.push(settings.download_folder.clone());
+                roots.extend(Some(&settings.completed_folder).filter(|folder| !folder.is_empty()).cloned());
                 roots
             };
             // Off the runtime: a network share that is down can take a minute

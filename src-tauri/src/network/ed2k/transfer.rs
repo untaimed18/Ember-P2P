@@ -9,6 +9,7 @@ use tracing::debug;
 
 use super::credits::{CreditManager, IdentState};
 use super::messages::*;
+use crate::storage::part_folders::{DownloadFolders, FinishedIn};
 
 /// Returns `true` if the IP should be rejected as a source exchange result.
 ///
@@ -1167,55 +1168,100 @@ fn part_folder_offline_error(folder: &std::path::Path) -> anyhow::Error {
 
 /// The download folder holding this download's `.part` — the one it started
 /// in — and that folder's `Temp`, prepared. Only the current folder gets a
-/// `Downloads`: finished files never go to an earlier one.
+/// `Downloads`, and only when finished files go there.
 pub(crate) async fn prepare_part_dir(
     folders: &crate::storage::part_folders::SharedDownloadFolders,
     transfer_id: &str,
 ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
     let folders = folders.read().clone();
-    let current = folders.current.clone();
+    let finishes_in = folders.completed.is_none().then(|| folders.current.clone());
     let id = transfer_id.to_string();
     let root = tokio::task::spawn_blocking(move || folders.folder_to_resume_in(&id))
         .await
         .map_err(|e| anyhow::anyhow!("download folder task failed: {e}"))?
         .map_err(|offline| part_folder_offline_error(&offline))?;
-    let temp = if root == current {
+    let temp = if finishes_in.as_ref() == Some(&root) {
         prepare_download_dirs(&root).await?.0
     } else {
-        let part_root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            let allowed = vec![part_root.to_string_lossy().into_owned()];
-            crate::security::filesystem::prepare_approved_subdir(&part_root, "Temp", &allowed)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("download folder task failed: {e}"))?
-        .map_err(|e| download_folder_error("preparing Temp", &root, e))?
+        prepare_temp_dir(&root).await?
     };
     crate::storage::part_folders::note_located(transfer_id, &root);
     Ok((root, temp))
 }
 
-/// Create `<download_root>/Downloads` inside the approved root. Blocking.
-pub(crate) fn prepare_completed_dir(
-    download_root: &std::path::Path,
-) -> anyhow::Result<std::path::PathBuf> {
-    let allowed = vec![download_root.to_string_lossy().into_owned()];
-    crate::security::filesystem::prepare_approved_subdir(download_root, "Downloads", &allowed)
-        .map_err(|e| download_folder_error("preparing Downloads", download_root, e))
+/// Create `<root>/Temp` inside the approved root.
+async fn prepare_temp_dir(root: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    let part_root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let allowed = vec![part_root.to_string_lossy().into_owned()];
+        crate::security::filesystem::prepare_approved_subdir(&part_root, "Temp", &allowed)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("download folder task failed: {e}"))?
+    .map_err(|e| download_folder_error("preparing Temp", root, e))
 }
 
-/// The folder a finished download lands in: `<download_root>/Downloads`, then
-/// `subdir`'s folders inside it, each made inside the approved root the way
+/// The folder finished files go to: `Downloads`, made inside the approved
+/// root, or the folder the user chose for them. That one is never made: when
+/// its drive is not there the finish waits for it, the `.part` kept, rather
+/// than land in a folder of that name somewhere else. Blocking.
+pub(crate) fn prepare_completed_dir(finished: &FinishedIn) -> anyhow::Result<std::path::PathBuf> {
+    let allowed = vec![finished.root_text()];
+    if finished.is_direct() {
+        return crate::security::filesystem::verify_existing_path(&finished.root, &allowed)
+            .and_then(|dir| {
+                if dir.is_dir() {
+                    Ok(dir)
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a folder"))
+                }
+            })
+            .map_err(|e| {
+                download_folder_error("opening the folder for finished files", &finished.root, e)
+            });
+    }
+    crate::security::filesystem::prepare_approved_subdir(&finished.root, "Downloads", &allowed)
+        .map_err(|e| download_folder_error("preparing Downloads", &finished.root, e))
+}
+
+/// Whether the finished file of `transfer_id` can be put where it goes: the
+/// folder is there and, when that is on another drive than `part`, has room
+/// for the copy. Asked before the whole `.part` is read to verify it, which
+/// would otherwise be done again for every attempt. Blocking.
+pub(crate) fn check_completion_target(
+    transfer_id: &str,
+    part: &std::path::Path,
+    folders: &DownloadFolders,
+) -> anyhow::Result<()> {
+    if crate::sharing::feed_files::internal_fetch_dest(transfer_id).is_some() {
+        return Ok(());
+    }
+    let dir = match crate::sharing::feed_downloads::folder_of(transfer_id) {
+        Some(folder) => prepare_feed_completed_dir(&folders.current, &folder)?,
+        None => prepare_completed_dir(&folders.finished())?,
+    };
+    match (
+        crate::security::filesystem::volume_serial(part),
+        crate::security::filesystem::volume_serial(&dir),
+    ) {
+        (Ok(from), Ok(to)) if from != to => ensure_room_for_completion_copy(part, &dir),
+        // The copy itself asks again.
+        _ => Ok(()),
+    }
+}
+
+/// The folder a finished download lands in: `finished`, then `subdir`'s
+/// folders inside it, each made inside the approved root the way
 /// `Downloads` is. When a category folder cannot be made — a file in its
-/// place, a junction, no permission — the download lands in `Downloads`
+/// place, a junction, no permission — the download lands in `finished`
 /// itself: the user asked for a place to file it, not for it to fail. Only
-/// `Downloads` failing is an error. Blocking.
+/// `finished` failing is an error. Blocking.
 pub(crate) fn prepare_completed_subdir(
-    download_root: &std::path::Path,
+    finished: &FinishedIn,
     subdir: &[String],
 ) -> anyhow::Result<std::path::PathBuf> {
-    let downloads = prepare_completed_dir(download_root)?;
-    let allowed = vec![download_root.to_string_lossy().into_owned()];
+    let downloads = prepare_completed_dir(finished)?;
+    let allowed = vec![finished.root_text()];
     let mut dir = downloads.clone();
     for segment in subdir {
         match crate::security::filesystem::prepare_approved_subdir_like_parent(
@@ -1235,19 +1281,42 @@ pub(crate) fn prepare_completed_subdir(
     Ok(dir)
 }
 
+/// The innermost of `places` that holds the folder `parent`, as deep as a
+/// category and a collection go, with the folder names in between. Innermost,
+/// since a chosen folder can hold a whole download folder: a file in that
+/// one's `Downloads` belongs there. `parent` is canonical. Blocking.
+fn finished_place_of<'a>(
+    parent: &std::path::Path,
+    places: &'a [FinishedIn],
+) -> Option<(&'a FinishedIn, Vec<String>)> {
+    places
+        .iter()
+        .filter_map(|place| {
+            let dir = std::fs::canonicalize(&place.dir).ok()?;
+            let below: Vec<String> = parent
+                .strip_prefix(&dir)
+                .ok()?
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            (below.len() <= crate::storage::category_folders::MAX_DEPTH).then_some((place, below))
+        })
+        .min_by_key(|(_, below)| below.len())
+}
+
 /// Move a finished download's `file` into the category folder `subdir` of the
-/// `Downloads` it is in, under the first free name from `file_name`: for a
-/// download whose category was changed after it finished, which is often the
-/// only chance a fast one gives. `roots` are the download folders, the
-/// current one and those still holding something; the file stays inside the
-/// one it landed in, so the move is a rename and never a copy, and anything
-/// not in a `Downloads` of one of them is left where it is. `None` when the
-/// file is in that folder already. Unlike a completion, a category folder
-/// that cannot be made is an error: the file is in place already, and moving
-/// it to `Downloads` instead is not what the user asked for. Blocking.
+/// folder for finished files it is in, under the first free name from
+/// `file_name`: for a download whose category was changed after it finished,
+/// which is often the only chance a fast one gives. `places` are the folders
+/// finished files go to and went to; the file stays inside the one it landed
+/// in, so the move is a rename and never a copy, and anything in none of them
+/// is left where it is. `None` when the file is in that folder already.
+/// Unlike a completion, a category folder that cannot be made is an error:
+/// the file is in place already, and moving it to the top instead is not what
+/// the user asked for. Blocking.
 pub(crate) fn move_finished_download(
     file: &std::path::Path,
-    roots: &[String],
+    places: &[FinishedIn],
     subdir: &[String],
     file_name: &str,
 ) -> anyhow::Result<Option<std::path::PathBuf>> {
@@ -1256,21 +1325,10 @@ pub(crate) fn move_finished_download(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("finished file has no folder"))?
         .to_path_buf();
-    let root = roots
-        .iter()
-        .find(|root| {
-            std::fs::canonicalize(std::path::Path::new(root).join("Downloads")).is_ok_and(
-                |downloads| {
-                    canonical_parent.starts_with(&downloads)
-                        && canonical_parent.components().count()
-                            <= downloads.components().count()
-                                + crate::storage::category_folders::MAX_DEPTH
-                },
-            )
-        })
+    let (place, _) = finished_place_of(&canonical_parent, places)
         .ok_or_else(|| anyhow::anyhow!("{} is not in a Downloads folder", file.display()))?;
-    let allowed = vec![root.clone()];
-    let mut dir = prepare_completed_dir(std::path::Path::new(root))?;
+    let allowed = vec![place.root_text()];
+    let mut dir = prepare_completed_dir(place)?;
     for segment in subdir {
         dir = crate::security::filesystem::prepare_approved_subdir_like_parent(
             &dir, segment, &allowed,
@@ -1309,32 +1367,30 @@ pub(crate) fn move_finished_download(
     anyhow::bail!("no free name for {}", target.display())
 }
 
-/// The folder names below the `Downloads` of one of `roots` that `file` is in,
-/// or `None` when it is in none. Blocking.
-pub(crate) fn folders_below_downloads(file: &std::path::Path, roots: &[String]) -> Option<Vec<String>> {
+/// The folder names between the one of `places` that `file` is in and the
+/// file, or `None` when it is in none. Blocking.
+pub(crate) fn folders_below_downloads(
+    file: &std::path::Path,
+    places: &[FinishedIn],
+) -> Option<Vec<String>> {
     let canonical = std::fs::canonicalize(file).ok()?;
-    let parent = canonical.parent()?;
-    roots.iter().find_map(|root| {
-        let downloads = std::fs::canonicalize(std::path::Path::new(root).join("Downloads")).ok()?;
-        let below = parent.strip_prefix(&downloads).ok()?;
-        Some(below.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect())
-    })
+    finished_place_of(canonical.parent()?, places).map(|(_, below)| below)
 }
 
-/// Move a verified `.part` into `<download_root>/Downloads/<file_name>`.
-/// `download_root` is the download folder current at completion, which need
-/// not be the one holding the `.part`. Blocking.
+/// Move a verified `.part` into `finished` as `file_name`. That is the folder
+/// finished files go to at completion, which need not be in the download
+/// folder holding the `.part`. Blocking.
 pub(crate) fn move_part_to_downloads(
     part_path: &std::path::Path,
     part_root: &std::path::Path,
-    download_root: &std::path::Path,
+    finished: &FinishedIn,
     file_name: &str,
     expected_source_identity: &crate::security::filesystem::ObjectIdentity,
 ) -> anyhow::Result<std::path::PathBuf> {
     move_part_to_completed(
         part_path,
         part_root,
-        download_root,
+        finished,
         &[],
         file_name,
         expected_source_identity,
@@ -1342,21 +1398,21 @@ pub(crate) fn move_part_to_downloads(
 }
 
 /// [`move_part_to_downloads`], into the category folder `subdir` inside
-/// `Downloads` (see [`prepare_completed_subdir`]). Blocking.
+/// `finished` (see [`prepare_completed_subdir`]). Blocking.
 pub(crate) fn move_part_to_completed(
     part_path: &std::path::Path,
     part_root: &std::path::Path,
-    download_root: &std::path::Path,
+    finished: &FinishedIn,
     subdir: &[String],
     file_name: &str,
     expected_source_identity: &crate::security::filesystem::ObjectIdentity,
 ) -> anyhow::Result<std::path::PathBuf> {
-    let completed_dir = prepare_completed_subdir(download_root, subdir)?;
+    let completed_dir = prepare_completed_subdir(finished, subdir)?;
     move_part_between_roots_approved(
         part_path,
         part_root,
         &completed_dir.join(file_name),
-        download_root,
+        &finished.root,
         expected_source_identity,
     )
     .map_err(|e| {
@@ -1426,12 +1482,13 @@ pub(crate) fn move_part_to_feed_folder(
 }
 
 /// Where a finished download lands, by what kind it is: a feed's in its feed
-/// folder, any other in its category's folder in `Downloads`.
+/// folder in the download folder, any other in its category's folder where
+/// finished files go. `folders` are the ones in force at completion.
 pub(crate) fn move_part_to_its_folder(
     transfer_id: &str,
     part_path: &std::path::Path,
     part_root: &std::path::Path,
-    download_root: &std::path::Path,
+    folders: &DownloadFolders,
     file_name: &str,
     expected_source_identity: &crate::security::filesystem::ObjectIdentity,
 ) -> anyhow::Result<std::path::PathBuf> {
@@ -1439,7 +1496,7 @@ pub(crate) fn move_part_to_its_folder(
         Some(folder) => move_part_to_feed_folder(
             part_path,
             part_root,
-            download_root,
+            &folders.current,
             &folder,
             file_name,
             expected_source_identity,
@@ -1447,7 +1504,7 @@ pub(crate) fn move_part_to_its_folder(
         None => move_part_to_completed(
             part_path,
             part_root,
-            download_root,
+            &folders.finished(),
             &crate::storage::category_folders::completion_subdir(transfer_id),
             file_name,
             expected_source_identity,
@@ -2600,8 +2657,9 @@ mod tests {
         let identity = crate::security::filesystem::opened_file_identity(&opened).unwrap();
         drop(opened);
 
+        let in_new = FinishedIn::under(&new);
         let final_path =
-            move_part_to_downloads(&part, &old, &new, "finished.bin", &identity).unwrap();
+            move_part_to_downloads(&part, &old, &in_new, "finished.bin", &identity).unwrap();
         assert_eq!(
             final_path,
             new.canonicalize().unwrap().join("Downloads").join("finished.bin")
@@ -2614,14 +2672,14 @@ mod tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         assert!(
-            move_part_to_downloads(&stray, &new, &new, "x.bin", &identity).is_err(),
+            move_part_to_downloads(&stray, &new, &in_new, "x.bin", &identity).is_err(),
             "the part must be inside the root it is said to be in"
         );
         assert!(
-            move_part_to_downloads(&stray, &old, &outside, "x.bin", &identity).is_err(),
+            move_part_to_downloads(&stray, &old, &FinishedIn::under(&outside), "x.bin", &identity).is_err(),
             "and the target inside an approved one"
         );
-        let changed = move_part_to_downloads(&stray, &old, &new, "x.bin", &identity)
+        let changed = move_part_to_downloads(&stray, &old, &in_new, "x.bin", &identity)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -2668,7 +2726,8 @@ mod tests {
         let subdir = vec!["Video".to_string(), "TV Series".to_string()];
         let (part, identity) = part_with("episode.part");
         let final_path =
-            move_part_to_completed(&part, &root, &root, &subdir, "episode.mkv", &identity).unwrap();
+            move_part_to_completed(&part, &root, &FinishedIn::under(&root), &subdir, "episode.mkv", &identity)
+                .unwrap();
         assert_eq!(final_path, downloads.join("Video").join("TV Series").join("episode.mkv"));
         assert_eq!(std::fs::read(&final_path).unwrap(), b"verified bytes");
 
@@ -2678,7 +2737,7 @@ mod tests {
         let final_path = move_part_to_completed(
             &part,
             &root,
-            &root,
+            &FinishedIn::under(&root),
             &["Blocked".to_string()],
             "other.bin",
             &identity,
@@ -2705,7 +2764,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let root_string = root.to_string_lossy().into_owned();
-        let roots = vec![root_string.clone()];
+        let roots = vec![FinishedIn::under(&root)];
         crate::security::filesystem::initialize_approved_roots(&data, std::slice::from_ref(&root_string))
             .unwrap();
         let downloads = root.canonicalize().unwrap().join("Downloads");
@@ -3186,7 +3245,7 @@ mod tests {
         ));
         let (old, new, data) = (base.join("old"), base.join("new"), base.join("data"));
         for root in [&old, &new] {
-            for dir in ["Temp"].into_iter().chain(finished_file_dirs()) {
+            for dir in ["Temp", "Downloads"].into_iter().chain(other_file_dirs()) {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
             }
         }
@@ -3255,9 +3314,10 @@ mod tests {
                 CopyOwner::Unknown
             }
         };
+        let folders = DownloadFolders::new(&roots[0], &roots[1..]);
         let settle = |cutoff| {
             for root in &roots {
-                settle_stale_completion_copies(root, &roots, cutoff, &owner);
+                settle_stale_completion_copies(root, &folders, cutoff, &owner);
             }
         };
 
@@ -3291,6 +3351,194 @@ mod tests {
         assert!(unknown.exists(), "a copy nothing can check is kept");
         assert!(unrelated.exists());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A folder tree with separate folders for finished and unfinished files,
+    /// the chosen one around the download folder as the system's Downloads is.
+    struct OwnFolders {
+        base: std::path::PathBuf,
+        folders: DownloadFolders,
+    }
+
+    impl OwnFolders {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "ember-own-folders-{name}-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            let base = base.canonicalize().unwrap();
+            let films = base.join("films");
+            let folders = DownloadFolders {
+                current: films.join("Ember"),
+                temp: Some(base.join("parts")),
+                completed: Some(films.clone()),
+                ..DownloadFolders::default()
+            };
+            for dir in [
+                films.join("Ember").join("Downloads"),
+                films.join("Ember").join("Temp"),
+                base.join("parts").join("Temp"),
+                base.join("data"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            crate::security::filesystem::initialize_approved_roots(&base.join("data"), &folders.file_roots())
+                .unwrap();
+            Self { base, folders }
+        }
+
+        fn films(&self) -> &std::path::Path {
+            self.folders.completed.as_deref().unwrap()
+        }
+
+        fn part(&self, name: &str) -> (std::path::PathBuf, crate::security::filesystem::ObjectIdentity) {
+            let part = self.folders.part_root().join("Temp").join(name);
+            std::fs::write(&part, b"verified bytes").unwrap();
+            let root = [self.folders.part_root().to_string_lossy().into_owned()];
+            let (_, opened) =
+                crate::security::filesystem::open_existing_approved(&part, &root, false).unwrap();
+            (part, crate::security::filesystem::opened_file_identity(&opened).unwrap())
+        }
+
+        fn finish(&self, id: &str, part: &std::path::Path, name: &str, identity: &crate::security::filesystem::ObjectIdentity) -> anyhow::Result<std::path::PathBuf> {
+            move_part_to_its_folder(id, part, self.folders.part_root(), &self.folders, name, identity)
+        }
+    }
+
+    impl Drop for OwnFolders {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// Finished files land in the chosen folder itself, beside what the user
+    /// has there and never over it.
+    #[test]
+    fn a_download_finishes_directly_in_the_chosen_folder() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let own = OwnFolders::new("direct");
+        std::fs::write(own.films().join("film.mkv"), b"the user's").unwrap();
+        let (part, identity) = own.part("own-direct.part");
+        check_completion_target("own-direct", &part, &own.folders).unwrap();
+
+        let landed = own.finish("own-direct", &part, "film.mkv", &identity).unwrap();
+        assert_eq!(landed, own.films().join("film (1).mkv"));
+        assert_eq!(std::fs::read(&landed).unwrap(), b"verified bytes");
+        assert_eq!(std::fs::read(own.films().join("film.mkv")).unwrap(), b"the user's");
+        assert!(!part.exists());
+        assert!(!own.films().join("Downloads").exists(), "no folder of its own is made in it");
+    }
+
+    /// With the chosen folder gone the finish is held as a folder problem,
+    /// which is tried again for as long as it takes, and never made elsewhere.
+    #[test]
+    fn a_missing_chosen_folder_holds_the_finish_and_keeps_the_part() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let own = OwnFolders::new("missing");
+        let (part, identity) = own.part("own-missing.part");
+        let away = own.base.join("films-away");
+        std::fs::rename(own.films(), &away).unwrap();
+
+        for error in [
+            check_completion_target("own-missing", &part, &own.folders).unwrap_err(),
+            own.finish("own-missing", &part, "film.mkv", &identity).unwrap_err(),
+        ] {
+            assert_eq!(
+                classify_failure(&error.to_string(), &SourceFailureKind::Transient),
+                TransferFailureCode::DownloadFolderUnavailable,
+                "{error:#}"
+            );
+        }
+        assert!(part.exists());
+        assert!(!own.films().exists(), "not made in its place");
+
+        std::fs::rename(&away, own.films()).unwrap();
+        check_completion_target("own-missing", &part, &own.folders).unwrap();
+        assert!(own.finish("own-missing", &part, "film.mkv", &identity).is_ok());
+    }
+
+    /// The download folder is inside the chosen one here: a file in its
+    /// `Downloads` is filed there, not as if it were deep in the chosen one.
+    #[test]
+    fn a_file_is_filed_in_the_innermost_folder_for_finished_files() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let own = OwnFolders::new("innermost");
+        let places = own.folders.finished_places();
+        let old = own.folders.current.join("Downloads").join("old.mkv");
+        let new = own.films().join("new.mkv");
+        for file in [&old, &new] {
+            std::fs::write(file, b"finished").unwrap();
+        }
+        let video = ["Video".to_string()];
+        assert_eq!(folders_below_downloads(&old, &places), Some(Vec::new()));
+        let moved = move_finished_download(&old, &places, &video, "old.mkv").unwrap().unwrap();
+        assert_eq!(moved, own.folders.current.join("Downloads").join("Video").join("old.mkv"));
+        let moved = move_finished_download(&new, &places, &video, "new.mkv").unwrap().unwrap();
+        assert_eq!(moved, own.films().join("Video").join("new.mkv"));
+        assert_eq!(folders_below_downloads(&moved, &places), Some(video.to_vec()));
+    }
+
+    /// Settling what a crash left in a chosen folder touches Ember's own
+    /// copies and nothing of the user's, and publishes an only copy there.
+    #[test]
+    fn copies_in_a_chosen_folder_are_settled_and_the_users_files_left() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let own = OwnFolders::new("settle");
+        let id = uuid::Uuid::new_v4().to_string();
+        let copy = own.films().join(completion_copy_name(std::path::Path::new(&format!("{id}.part"))));
+        std::fs::write(&copy, b"finished bytes").unwrap();
+        std::fs::create_dir_all(own.films().join("Temp")).unwrap();
+        let theirs = [
+            own.films().join("Temp").join(format!("{}.part", uuid::Uuid::new_v4())),
+            own.films().join("notes.tmp"),
+            own.films().join("movie.bin"),
+        ];
+        for file in &theirs {
+            std::fs::write(file, b"the user's").unwrap();
+        }
+        let hashed = own.base.join("hashed");
+        std::fs::write(&hashed, b"finished bytes").unwrap();
+        let hash = super::super::hash::ed2k_hash_open_file(&mut std::fs::File::open(&hashed).unwrap()).unwrap();
+        let owner = |stem: &str| {
+            if stem == id {
+                CopyOwner::Finished(ExpectedFinishedFile {
+                    name: "movie.bin".into(),
+                    ed2k_hash: hash.clone(),
+                    size: 14,
+                })
+            } else {
+                CopyOwner::Unknown
+            }
+        };
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        for root in own.folders.file_roots() {
+            settle_stale_completion_copies(&root, &own.folders, later, &owner);
+        }
+        assert!(!copy.exists());
+        assert_eq!(std::fs::read(own.films().join("movie (1).bin")).unwrap(), b"finished bytes");
+        for file in &theirs {
+            assert_eq!(std::fs::read(file).unwrap(), b"the user's", "{}", file.display());
+        }
+    }
+
+    /// A copy left in a folder finished files no longer go to stays there,
+    /// published, when the new one cannot take it: it may be the only one.
+    #[test]
+    fn a_recovered_copy_stays_when_the_chosen_folder_is_away() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let own = OwnFolders::new("recover");
+        let downloads = own.folders.current.join("Downloads");
+        let away = own.base.join("gone");
+        let folders = DownloadFolders { completed: Some(away.clone()), ..own.folders.clone() };
+        let copy = downloads.join(completion_copy_name(std::path::Path::new("own-recover.part")));
+        std::fs::write(&copy, b"finished bytes").unwrap();
+        let root = folders.current.to_string_lossy().into_owned();
+        let recovered =
+            recover_completion_copy(&copy, &root, &folders, "movie.bin", 14, &|_| Ok(true)).unwrap();
+        assert_eq!(recovered, CopyRecovery::Published(downloads.join("movie.bin")));
+        assert!(!copy.exists() && !away.exists());
     }
 
     #[test]
@@ -3406,7 +3654,7 @@ pub(super) async fn finalize_zero_ed2k_file(
     transfer_id: &str,
     file_name: &str,
     file_hash: [u8; 16],
-    download_dir: &std::path::Path,
+    folders: &DownloadFolders,
 ) -> anyhow::Result<std::path::PathBuf> {
     if file_hash != super::hash::empty_ed2k_file_md4() {
         anyhow::bail!(
@@ -3414,9 +3662,10 @@ pub(super) async fn finalize_zero_ed2k_file(
             hex::encode(super::hash::empty_ed2k_file_md4())
         );
     }
-    let allowed = vec![download_dir.to_string_lossy().into_owned()];
-    let (temp_dir, _) = prepare_download_dirs(download_dir).await?;
-    crate::storage::part_folders::note_located(transfer_id, download_dir);
+    let part_root = folders.part_root().to_path_buf();
+    let allowed = vec![part_root.to_string_lossy().into_owned()];
+    let temp_dir = prepare_temp_dir(&part_root).await?;
+    crate::storage::part_folders::note_located(transfer_id, &part_root);
     let safe_name = crate::security::sanitize_filename(file_name);
     let part_path = temp_dir.join(format!("{transfer_id}.part"));
     for stale in [&part_path, &part_path.with_extension("part.met")] {
@@ -3460,7 +3709,7 @@ pub(super) async fn finalize_zero_ed2k_file(
     .map_err(|e| anyhow::anyhow!("hash task: {e}"))??
     .ok_or_else(|| anyhow::anyhow!("zero-byte file ed2k hash verification failed"))?;
     let pp = part_path.clone();
-    let root = download_dir.to_path_buf();
+    let folders = folders.clone();
     let transfer_id = transfer_id.to_string();
     // Where any other download of this kind finishes: a feeds-code fetch in
     // the app data folder, a feed's in its folder, the rest by category.
@@ -3472,13 +3721,13 @@ pub(super) async fn finalize_zero_ed2k_file(
                 .map(std::path::Path::to_path_buf)
                 .ok_or_else(|| anyhow::anyhow!("internal fetch has no folder"))?;
             std::fs::create_dir_all(&dest_root)?;
-            move_part_between_roots_approved(&pp, &root, &dest, &dest_root, &verified_identity)
+            move_part_between_roots_approved(&pp, &part_root, &dest, &dest_root, &verified_identity)
         }
         None => move_part_to_its_folder(
             &transfer_id,
             &pp,
-            &root,
-            &root,
+            &part_root,
+            &folders,
             &safe_name,
             &verified_identity,
         ),
@@ -4080,11 +4329,10 @@ fn stage_completion_copy(
     })
 }
 
-/// The folders of a download folder that finished files are published into:
-/// eD2K downloads, chat attachments and room transfers.
-fn finished_file_dirs() -> [&'static str; 3] {
+/// The folders of a download folder that finished files other than eD2K
+/// downloads are published into: chat attachments and room transfers.
+fn other_file_dirs() -> [&'static str; 2] {
     [
-        "Downloads",
         crate::network::chat_attach::CHAT_FILES_DIR,
         crate::network::ember::xfer::CHANNEL_FILES_DIR,
     ]
@@ -4136,8 +4384,11 @@ pub(crate) fn made_before(part: &std::fs::Metadata, copy: &std::fs::Metadata) ->
 }
 
 /// Settle the completion copies a crash, a kill or a power cut left, in an
-/// earlier run, where finished files are published ([`finished_file_dirs`])
-/// in the download folder `root`, one of `download_roots`. `owner` says
+/// earlier run, where finished files are published in `root`, one of the
+/// [`DownloadFolders::file_roots`] of `folders`: what finished downloads go to
+/// in it, and in a download folder also [`other_file_dirs`] and the feeds'.
+/// Nothing but a file named as only such a copy is gets touched, since a
+/// folder chosen for finished files holds the user's own too. `owner` says
 /// whose each is:
 ///
 /// - an unfinished download's is left to resuming it;
@@ -4152,23 +4403,26 @@ pub(crate) fn made_before(part: &std::fs::Metadata, copy: &std::fs::Metadata) ->
 /// completion running now and is left alone. Blocking.
 pub(crate) fn settle_stale_completion_copies(
     root: &str,
-    download_roots: &[String],
+    folders: &DownloadFolders,
     cutoff: std::time::SystemTime,
     owner: &dyn Fn(&str) -> CopyOwner,
 ) {
+    use crate::storage::part_folders::same_folder;
     let allowed = [root.to_string()];
-    // The category folders inside Downloads as well: a completion copy is
-    // made beside where its file is published.
-    let category_dirs = crate::storage::category_folders::finished_download_dirs(
-        std::path::Path::new(root),
-    )
-    .into_iter()
-    .skip(1);
-    let dirs = finished_file_dirs()
-        .into_iter()
-        .map(|dir| std::path::Path::new(root).join(dir))
-        .chain(category_dirs)
-        .chain(crate::sharing::feed_downloads::finished_dirs(std::path::Path::new(root)));
+    let download_roots = folders.roots();
+    // The category folders as well: a completion copy is made beside where
+    // its file is published.
+    let mut dirs: Vec<std::path::PathBuf> = folders
+        .finished_places()
+        .iter()
+        .filter(|place| same_folder(&place.root_text(), root))
+        .flat_map(|place| crate::storage::category_folders::finished_download_dirs(&place.dir))
+        .collect();
+    if download_roots.iter().any(|known| same_folder(known, root)) {
+        let root = std::path::Path::new(root);
+        dirs.extend(other_file_dirs().into_iter().map(|dir| root.join(dir)));
+        dirs.extend(crate::sharing::feed_downloads::finished_dirs(root));
+    }
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -4193,13 +4447,10 @@ pub(crate) fn settle_stale_completion_copies(
             let path = entry.path();
             match owner(stem) {
                 CopyOwner::Unfinished => {}
-                CopyOwner::Finished(expected) => settle_finished_copy(
-                    &path,
-                    root,
-                    download_roots.first().map_or(root, String::as_str),
-                    &expected,
-                ),
-                CopyOwner::Unknown => match completion_source(download_roots, stem) {
+                CopyOwner::Finished(expected) => {
+                    settle_finished_copy(&path, root, folders, &expected)
+                }
+                CopyOwner::Unknown => match completion_source(&download_roots, stem) {
                     Ok(Some(part)) if made_before(&part, &copy) => {
                         remove_interrupted_copy(&path, &allowed)
                     }
@@ -4232,7 +4483,7 @@ fn remove_interrupted_copy(path: &std::path::Path, allowed: &[String]) {
 fn settle_finished_copy(
     path: &std::path::Path,
     root: &str,
-    download_root: &str,
+    folders: &DownloadFolders,
     expected: &ExpectedFinishedFile,
 ) {
     let is_the_file = |file: &mut std::fs::File| -> anyhow::Result<bool> {
@@ -4241,7 +4492,7 @@ fn settle_finished_copy(
     match recover_completion_copy(
         path,
         root,
-        download_root,
+        folders,
         &expected.name,
         expected.size,
         &is_the_file,
@@ -4354,18 +4605,18 @@ pub(crate) fn earlier_completion_copies(
         .collect()
 }
 
-/// Publish the completion copy at `path`, in the download folder `root`,
+/// Publish the completion copy at `path`, in the approved folder `root`,
 /// when it is `size` bytes that `is_the_file` accepts, and remove it when it
-/// is not. It is published in `download_root`, the current download folder,
-/// under the first free name from `file_name` in its `Downloads`, the way a
-/// completion publishes; but when the file was published already — the copy
-/// is linked as, or `is_the_file` accepts, `file_name` or a `name (N)` of
-/// it beside the copy or there — the copy is only removed. An error keeps
-/// it. Blocking.
+/// is not. It is published where finished files go now by `folders`, under
+/// the first free name from `file_name`, the way a completion publishes, or
+/// beside itself when that cannot be done: it can be the only copy there is.
+/// But when the file was published already — the copy is linked as, or
+/// `is_the_file` accepts, `file_name` or a `name (N)` of it beside the copy
+/// or there — the copy is only removed. An error keeps it. Blocking.
 pub(crate) fn recover_completion_copy(
     path: &std::path::Path,
     root: &str,
-    download_root: &str,
+    folders: &DownloadFolders,
     file_name: &str,
     size: u64,
     is_the_file: &dyn Fn(&mut std::fs::File) -> anyhow::Result<bool>,
@@ -4390,7 +4641,6 @@ pub(crate) fn recover_completion_copy(
     let dir = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("completion copy has no folder"))?;
-    let elsewhere = !crate::storage::part_folders::same_folder(root, download_root);
     let stem = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -4398,6 +4648,8 @@ pub(crate) fn recover_completion_copy(
     // A feed's download is published in its feed folder, and looked for
     // there and in `Feeds`, never in Downloads.
     if let Some(folder) = stem.and_then(crate::sharing::feed_downloads::folder_of) {
+        let download_root = &folders.current.to_string_lossy();
+        let elsewhere = !crate::storage::part_folders::same_folder(root, download_root);
         return recover_feed_completion_copy(copy, &allowed, dir, root, download_root, elsewhere, &folder, &name, size, is_the_file);
     }
     // Its category's folder, when the download it names still has one; a
@@ -4405,13 +4657,17 @@ pub(crate) fn recover_completion_copy(
     let subdir = stem
         .map(crate::storage::category_folders::completion_subdir)
         .unwrap_or_default();
-    let downloads = std::path::Path::new(download_root).join("Downloads");
+    let finished = folders.finished();
+    let finished_root = finished.root_text();
+    let elsewhere = !crate::storage::part_folders::same_folder(root, &finished_root);
+    let downloads = finished.dir.clone();
     let category_dir = subdir.iter().fold(downloads.clone(), |dir, segment| dir.join(segment));
     let places = std::iter::once((dir.to_path_buf(), root)).chain(
         elsewhere
             .then(|| {
-                std::iter::once((downloads.clone(), download_root))
-                    .chain((!subdir.is_empty()).then(|| (category_dir.clone(), download_root)))
+                std::iter::once((downloads.clone(), finished_root.as_str())).chain(
+                    (!subdir.is_empty()).then(|| (category_dir.clone(), finished_root.as_str())),
+                )
             })
             .into_iter()
             .flatten(),
@@ -4427,15 +4683,21 @@ pub(crate) fn recover_completion_copy(
     // Not published yet: under the name a completion would give it now.
     let name = crate::sharing::name_tag::completed_download_name(&name);
     if elsewhere {
-        let published = move_part_to_completed(
+        match move_part_to_completed(
             path,
             std::path::Path::new(root),
-            std::path::Path::new(download_root),
+            &finished,
             &subdir,
             &name,
             &copy.identity,
-        )?;
-        return Ok(CopyRecovery::Published(published));
+        ) {
+            Ok(published) => return Ok(CopyRecovery::Published(published)),
+            Err(e) => tracing::warn!(
+                "Could not move the finished file {} to {}: {e:#}. Leaving it where it is.",
+                path.display(),
+                finished.dir.display()
+            ),
+        }
     }
     publish_copy_beside(&copy, &allowed, dir, &name)
 }

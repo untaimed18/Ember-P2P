@@ -807,7 +807,7 @@ pub(in crate::network) async fn on_source_retry_tick(
         |pd: &PendingDownload| !pd.control.is_cancelled() && !pd.control.is_paused();
     // One cached reading per download folder serves the whole tick,
     // including the start paths below.
-    let current_folder = PathBuf::from(&settings.download_folder);
+    let current_folder = settings.download_folders().part_root().to_path_buf();
     let folders = {
         let mgr = transfer_manager.read().await;
         PartVolumes::folders_of(
@@ -819,7 +819,8 @@ pub(in crate::network) async fn on_source_retry_tick(
         )
     };
     DiskSpaceMonitor::global().resolve_volumes(folders).await;
-    let mut part_volumes = PartVolumes::new(DiskSpaceMonitor::global(), current_folder);
+    let mut part_volumes = PartVolumes::new(DiskSpaceMonitor::global(), current_folder)
+        .waiting_for_current(!settings.temp_folder.is_empty());
     {
         let mgr = transfer_manager.read().await;
         part_volumes.promise_running(&mgr, &state.pending_downloads);
@@ -930,6 +931,39 @@ pub(in crate::network) async fn on_source_retry_tick(
                 part_volumes.promise(&t.id, needed);
             }
         }
+    }
+
+    // Complete but for the move: held while the folder for finished files was
+    // away, and tried again here at the pace of a retry, with or without a
+    // source or a network. None waits for one it no longer needs.
+    let complete: Vec<String> = {
+        let mgr = transfer_manager.read().await;
+        may_start.iter().filter(|tid| every_byte_is_here(&mgr, tid)).cloned().collect()
+    };
+    for tid in complete {
+        may_start.remove(&tid);
+        let _ = try_start_pending_download_from_known_sources(
+            state,
+            &tid,
+            transfer_manager,
+            source_manager,
+            credit_manager,
+            bandwidth_limiter,
+            dl_event_tx,
+            app_handle,
+            settings,
+            shared_ember_payload,
+            ember_payload_generation,
+            shared_banned_ips,
+            geoip,
+            friend_hashes,
+            ember_hash,
+            ed25519_pubkey,
+            ed25519_secret_key,
+            &stats_manager.sx_counters,
+            &stats_manager.epx_counters,
+        )
+        .await;
     }
 
     // Skip source searches and warm-start dials until KAD is Connected or an

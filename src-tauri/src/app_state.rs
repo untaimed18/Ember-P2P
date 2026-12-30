@@ -212,6 +212,10 @@ pub struct AppState {
     /// on a network share, until the layout takes it to tell the user. The
     /// config already names the replacement, so this is the only trace.
     pub pending_restore_download_folder_notice: Arc<parking_lot::Mutex<Option<String>>>,
+    /// The folder for finished files an applied restore left out, in the same
+    /// way: finished downloads go to the download folder until it is chosen
+    /// again.
+    pub pending_restore_completed_folder_notice: Arc<parking_lot::Mutex<Option<String>>>,
     /// What stopped the network, or rate-limited transfers, until a restart.
     /// Kept because a failure at startup is emitted before the webview is
     /// listening, and never taken: it stays true for the whole session, so a

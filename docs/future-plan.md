@@ -468,17 +468,18 @@ list first: it is the smaller of the two and touches no downloads.
   with their own sharing choices intact; whether a finished download of a listed
   type still shows in the Library as unshared; and that running downloads,
   which upload their finished parts, are not affected. Never deletes a file.
-- **Separate folders for temporary and completed downloads**, as eMule has:
-  unfinished files on a fast drive, finished ones on a large one. Both are
-  fixed today, as `Temp` and `Downloads` inside the download folder.
-  `storage::part_folders` already keeps a download where it started when the
-  folder changes, which is most of what a move needs. To settle: finishing
-  across drives, which copies rather than renames, so a full disk or a crash
-  part-way must leave the download whole; free space checked on both drives;
-  approval of each folder; category folders, which are inside the download
-  folder; the eMule import and its undo; and `emberd`'s config and Docker
-  volumes. *When:* with a test period of its own, since a mistake here costs
-  downloads.
+- **Separate folders for finished and unfinished downloads on `emberd`.** The
+  desktop app has them from 1.9.5 (`completed_folder`, `temp_folder`,
+  `storage::part_folders`). `emberd` still keeps both inside its download
+  folder: it needs two keys beside `download` in `[folders]`, approved at every
+  start as that one is, the share of finished files following the new folder
+  without a question nobody is there to answer, and a Docker example with a
+  volume for each.
+- **Sharing only what Ember downloads in a folder it shares with other
+  programs.** A folder chosen for finished files is shared whole or not at
+  all, as the user answers. Adding each finished
+  download to the folder's list instead would share those alone. To settle: a
+  file saved later under a finished download's name must not be offered.
 
 ## Considered and dropped
 

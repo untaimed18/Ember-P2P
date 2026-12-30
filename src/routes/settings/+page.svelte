@@ -39,6 +39,7 @@
   import { transfers } from '$lib/stores/transfers';
   import { chatReopenAtLaunch } from '$lib/chatPopout';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
+  import { finishedFolders, insideFolder } from '$lib/categoryFolders';
   import { BUILTIN_DOWNLOAD_CATEGORIES, downloadCategoryLabel } from '$lib/downloadCategories';
   import {
     addUserCategory,
@@ -1925,8 +1926,9 @@
    * Fields the automatic save leaves alone. The anti-leech switch and the IP
    * filter's (on the Security page) have commands of their own that apply them
    * to the running filters, and
-   * the download folder is saved by its picker, which is the only place the
-   * save may ask to re-approve it.
+   * the download folder, like the ones for finished and unfinished files, is
+   * saved by its picker, which is the only place the save may ask to re-approve
+   * it.
    */
   const SEPARATELY_SAVED_FIELDS: ReadonlySet<string> = new Set([
     'settings_revision',
@@ -1935,6 +1937,8 @@
     'ip_filter_auto_update',
     'block_private_ips',
     'download_folder',
+    'completed_folder',
+    'temp_folder',
   ]);
 
   /** What is on disk, as of this page's last load or save. */
@@ -2389,17 +2393,40 @@
     }
   }
 
-  /** The two subfolders the backend creates under the download folder
-   *  (`Downloads` and `Temp`), joined with the folder's own separator so a
-   *  Windows path does not end in a forward slash. */
-  function folderLayoutHint(folder: string): string {
-    const sep = folder.includes('\\') ? '\\' : '/';
-    const base = folder.replace(/[\\/]+$/, '');
-    return m.settings_folder_layout_hint({
-      downloads: `${base}${sep}Downloads`,
-      temp: `${base}${sep}Temp`,
-    });
+  /** A folder of its own for finished or for unfinished files; empty for the
+   *  one Ember makes in the download folder. */
+  type OwnFolderField = 'completed_folder' | 'temp_folder';
+
+  async function pickOwnFolder(field: OwnFolderField, title: string) {
+    if (!settings) return;
+    try {
+      const selected = await pickDownloadFolderDialog(title);
+      if (selected) {
+        settings[field] = selected;
+        // Saved even when the same folder is picked again, as the download
+        // folder is: that is how one is approved again.
+        void enqueueSave(() =>
+          saveFields([field], { reapproveDownloadRoot: true, revertOnFailure: true }),
+        );
+      }
+    } catch (e) {
+      console.error('Folder pick failed:', e);
+      const msg = translateError(e, m.settings_folder_picker_generic_error());
+      showSaveMsg(m.settings_folder_picker_failed({ error: msg }), true, 5000);
+    }
   }
+
+  function useDownloadFolderFor(field: OwnFolderField) {
+    if (!settings) return;
+    settings[field] = '';
+    void enqueueSave(() => saveFields([field], { revertOnFailure: true }));
+  }
+
+  /** Where unfinished files are: always in a `Temp` Ember makes. */
+  let unfinishedIn = $derived.by(() => {
+    const current = settings;
+    return current ? insideFolder(current.temp_folder || current.download_folder, 'Temp') : '';
+  });
 
   // Anti-leech filter state — loaded lazily when the Security section
   // is first opened so the rest of Settings doesn't pay the IPC round
@@ -4091,11 +4118,27 @@
                   <button class="folder-btn" onclick={pickDownloadFolder}>{m.settings_browse()}</button>
                 {/if}
               </div>
-              <span class="hint">{folderLayoutHint(settings.download_folder)}</span>
-              {#if isServer}
-                <span class="hint">{m.server_download_folder_hint()}</span>
-              {/if}
+              <span class="hint">{isServer ? m.server_download_folder_hint() : m.settings_download_folder_hint()}</span>
             </div>
+            {#snippet ownFolder(field: OwnFolderField, id: string, label: string, path: string, hint: string, title: string)}
+              <div class="field">
+                <label for={id}>{label}</label>
+                <div class="folder-input">
+                  <input {id} value={path} readonly aria-describedby="{id}-hint" />
+                  {#if !isServer}
+                    <button type="button" class="folder-btn" aria-label={`${m.settings_browse()}: ${label}`} onclick={() => pickOwnFolder(field, title)}>{m.settings_browse()}</button>
+                  {/if}
+                </div>
+                <span class="hint" id="{id}-hint">{hint}</span>
+                {#if !isServer && settings?.[field]}
+                  <span class="hint">
+                    <button type="button" class="link-btn" aria-label={`${m.settings_use_download_folder()}: ${label}`} onclick={() => useDownloadFolderFor(field)}>{m.settings_use_download_folder()}</button>
+                  </span>
+                {/if}
+              </div>
+            {/snippet}
+            {@render ownFolder('completed_folder', 'completed-folder', m.settings_completed_folder_label(), finishedFolders(settings)[0] ?? '', m.settings_completed_folder_hint(), m.picker_completed_folder())}
+            {@render ownFolder('temp_folder', 'temp-folder', m.settings_temp_folder_label(), unfinishedIn, m.settings_temp_folder_hint(), m.picker_temp_folder())}
             <div class="field">
               <span class="field-label">{m.settings_category_folders_label()}</span>
               <div class="category-manage">
@@ -6542,6 +6585,7 @@
   builtins={BUILTIN_DOWNLOAD_CATEGORIES}
   labelFor={downloadCategoryLabel}
   folders={$appSettings?.download_category_folders ?? {}}
+  finishedIn={finishedFolders($appSettings)[0]}
   counts={categoryCounts}
   isTaken={(name) => isCategoryTaken(name, userCategories)}
   onadd={addCategory}

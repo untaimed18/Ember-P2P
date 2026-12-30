@@ -570,9 +570,8 @@ pub(in crate::network) async fn on_download_event(
                 }
             }
             let sanitized_name = crate::security::sanitize_filename(&file_name);
-            let default_completed_path = PathBuf::from(&settings.download_folder)
-                .join("Downloads")
-                .join(&sanitized_name);
+            let default_completed_path =
+                settings.download_folders().finished().dir.join(&sanitized_name);
             // The transfer owns final-name claiming and may choose a
             // deduplicated path. Using a reconstructed default path
             // here creates a second transient LocalIndex row when the

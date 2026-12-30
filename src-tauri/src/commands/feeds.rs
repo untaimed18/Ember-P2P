@@ -5552,9 +5552,10 @@ async fn auto_download(app: &crate::host::AppHandle, state: &AppState, publisher
     started
 }
 
-/// Free space on the download folder's drive, less what the downloads that
-/// will write there have still to write. A `.part` grows as it fills, so
-/// the drive's free space alone would count every byte they owe as free.
+/// Free space on the drive unfinished files go to, less what the downloads
+/// that will write there have still to write. A `.part` grows as it fills, so
+/// the drive's free space alone would count every byte they owe as free. No
+/// more than is free on the download folder's, where a feed's files end up.
 async fn auto_download_room(state: &AppState) -> u64 {
     let folders = state.config.read().await.settings.download_folders();
     let owed: Vec<(String, u64)> = state
@@ -5574,21 +5575,26 @@ async fn auto_download_room(state: &AppState) -> u64 {
         .filter(|(_, left)| *left > 0)
         .collect();
     tokio::task::spawn_blocking(move || {
-        let free = fs2::available_space(&folders.current).unwrap_or(0);
-        free.saturating_sub(owed_on_current(&folders, &owed))
+        let free = fs2::available_space(folders.part_root()).unwrap_or(0);
+        let room = free.saturating_sub(owed_on_current(&folders, &owed));
+        if same_volume(folders.part_root(), &folders.current) {
+            return room;
+        }
+        room.min(fs2::available_space(&folders.current).unwrap_or(0))
     })
     .await
     .unwrap_or(0)
 }
 
 /// What of `owed` (each download's id and bytes still to come) is owed to
-/// the current download folder's volume: everything, unless an earlier
-/// folder that may hold some of their `.part` files is on another volume.
+/// the volume new `.part` files go to: everything, unless another folder
+/// that may hold some of their `.part` files is on another volume.
 /// Blocking when it is.
 fn owed_on_current(folders: &DownloadFolders, owed: &[(String, u64)]) -> u64 {
-    let elsewhere = folders.previous.iter().any(|folder| !same_volume(folder, &folders.current));
+    let elsewhere =
+        folders.roots().iter().any(|folder| !same_volume(Path::new(folder), folders.part_root()));
     owed.iter()
-        .filter(|(id, _)| !elsewhere || same_volume(&folders.part_folder_for(id), &folders.current))
+        .filter(|(id, _)| !elsewhere || same_volume(&folders.part_folder_for(id), folders.part_root()))
         .fold(0u64, |sum, (_, left)| sum.saturating_add(*left))
 }
 
@@ -6741,7 +6747,7 @@ mod tests {
         ];
         let file = |ed2k: &str, saved_as: &str, size: i64| LeftFile { ed2k: ed2k.into(), saved_as: saved_as.into(), size };
         let earlier = [file("bb", "no longer", 3), file("ff", "Song (1).flac", 3), file("gg", "song.flac", 4)];
-        let folders = DownloadFolders { current: base.clone(), previous: Vec::new() };
+        let folders = DownloadFolders { current: base.clone(), ..Default::default() };
         let mut expected = vec![file("aa", "song.flac", 3), file("bb", "song (1).flac", 3)];
         if cfg!(any(windows, target_os = "macos")) {
             expected.push(file("ff", "song (1).flac", 3));
@@ -6750,7 +6756,7 @@ mod tests {
         assert_eq!(files_left(&folders, "", &rows, &earlier), (Vec::new(), true), "no folder yet");
 
         // With a download folder not there, what is not found may be on it.
-        let away = DownloadFolders { current: base.clone(), previous: vec![base.join("unplugged").join("downloads")] };
+        let away = DownloadFolders { current: base.clone(), previous: vec![base.join("unplugged").join("downloads")], ..Default::default() };
         crate::storage::part_folders::simulate_unplugged(&base.join("unplugged"), true);
         let (left, all_seen) = files_left(&away, "Mixes", &rows, &earlier);
         crate::storage::part_folders::simulate_unplugged(&base.join("unplugged"), false);
@@ -6882,7 +6888,7 @@ mod tests {
 
     #[test]
     fn downloads_to_come_count_against_the_room_on_their_drive() {
-        let folders = DownloadFolders { current: PathBuf::from("C:\\Downloads"), previous: Vec::new() };
+        let folders = DownloadFolders { current: PathBuf::from("C:\\Downloads"), ..Default::default() };
         let owed = vec![("a".to_string(), 100), ("b".to_string(), u64::MAX)];
         assert_eq!(owed_on_current(&folders, &owed), u64::MAX, "saturates");
         assert_eq!(owed_on_current(&folders, &owed[..1]), 100);
@@ -6899,7 +6905,7 @@ mod tests {
         std::fs::write(previous.join("Temp").join(format!("{there}.part")), b"x").unwrap();
         // The current folder on a drive other than the temp folder's.
         let drive = if volume_of(&previous).as_deref() == Some("Q") { "R" } else { "Q" };
-        let folders = DownloadFolders { current: PathBuf::from(format!("{drive}:\\Downloads")), previous: vec![previous.clone()] };
+        let folders = DownloadFolders { current: PathBuf::from(format!("{drive}:\\Downloads")), previous: vec![previous.clone()], ..Default::default() };
         assert_eq!(folders.part_folder_for(&there), previous, "found by its .part");
         let owed = vec![(there, 1_000), (fresh, 7)];
         assert_eq!(owed_on_current(&folders, &owed), 7, "only the one that will write to the current drive");
@@ -7202,7 +7208,7 @@ mod tests {
         let here = put(&current, "One.flac", b"abc");
         put(&previous, "Two.flac", b"abcdef");
         std::fs::create_dir_all(crate::sharing::feed_downloads::folder_dir(&current, "Mixes").join("sub")).unwrap();
-        let folders = DownloadFolders { current: current.clone(), previous: vec![previous.clone()] };
+        let folders = DownloadFolders { current: current.clone(), previous: vec![previous.clone()], ..Default::default() };
         let finished = vec![
             ("aa".to_string(), here.to_string_lossy().into_owned()),
             ("bb".to_string(), current.join("gone.flac").to_string_lossy().into_owned()),
@@ -7268,7 +7274,7 @@ mod tests {
         put(&current, "Mixes", "Mine.txt", b"the user's own");
         put(&current, "Mixes", "Three.flac", b"not the size listed");
         put(&current, "Other", "One.flac", b"abc");
-        let folders = DownloadFolders { current: current.clone(), previous: vec![previous.clone()] };
+        let folders = DownloadFolders { current: current.clone(), previous: vec![previous.clone()], ..Default::default() };
         let listed = |name: &str, size: i64| FeedItem { size, ..item(name, 0) };
         let items = [listed("One.flac", 3), listed("Two.flac", 6), listed("Three.flac", 3), listed("Gone.flac", 1)];
 
@@ -7308,7 +7314,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let saved = dir.join("a".repeat(255));
         std::fs::write(&saved, b"abc").unwrap();
-        let folders = DownloadFolders { current, previous: Vec::new() };
+        let folders = DownloadFolders { current, ..Default::default() };
         // As the list gives it now: the stem cut, the extension kept.
         let name = crate::security::sanitize_filename(&format!("{}.flac", "a".repeat(300)));
         let names = ListedNames::of([(name.as_str(), 3)]);
@@ -7346,7 +7352,7 @@ mod tests {
         let current = base.join("now");
         let dir = crate::sharing::feed_downloads::folder_dir(&current, "Mixes");
         std::fs::create_dir_all(&dir).unwrap();
-        let folders = DownloadFolders { current, previous: Vec::new() };
+        let folders = DownloadFolders { current, ..Default::default() };
         // Under the limit whole, and over it, where both were cut to one name.
         for (title, on_disk) in [("映".repeat(80), format!("{}.002", "映".repeat(80))), ("a".repeat(300), "a".repeat(255))] {
             let saved = dir.join(on_disk);
@@ -7392,7 +7398,7 @@ mod tests {
         let dir = crate::sharing::feed_downloads::folder_dir(&previous, "Other");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("One.flac"), b"abc").unwrap();
-        let folders = DownloadFolders { current, previous: vec![previous] };
+        let folders = DownloadFolders { current, previous: vec![previous], ..Default::default() };
         let copy = |ed2k: &str, name: &str, size: i64| ElsewhereCopy {
             ed2k: ed2k.into(),
             folder: "Other".into(),

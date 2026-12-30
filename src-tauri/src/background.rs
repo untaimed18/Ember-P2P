@@ -176,7 +176,7 @@ async fn run(app: crate::host::AppHandle) {
         ticks = ticks.wrapping_add(1);
         let (weekday, minute) = schedule::local_now();
         let uploaded_today = uploaded_today(&state);
-        let (resolved, quota_cap, prevent_sleep, alt_speed, low_disk_mb, download_folder) = {
+        let (resolved, quota_cap, prevent_sleep, alt_speed, low_disk_mb, download_folders) = {
             let config = state.config.read().await;
             (
                 schedule::resolve_settings(&config.settings, weekday, minute),
@@ -184,7 +184,7 @@ async fn run(app: crate::host::AppHandle) {
                 config.settings.prevent_sleep_while_active,
                 config.settings.alt_speed_enabled,
                 config.settings.low_disk_warning_mb,
-                config.settings.download_folder.clone(),
+                config.settings.download_folders(),
             )
         };
         if quota_cap.is_some() != quota_held {
@@ -287,7 +287,9 @@ async fn run(app: crate::host::AppHandle) {
         }
 
         let disk_due = (disk_check_due && pending > 0).then(|| {
-            let mut folders = vec![PathBuf::from(&download_folder)];
+            // Where unfinished files grow, and where finished ones have to fit.
+            let mut folders =
+                vec![download_folders.part_root().to_path_buf(), download_folders.finished().root];
             folders.extend(part_folders);
             folders
         });

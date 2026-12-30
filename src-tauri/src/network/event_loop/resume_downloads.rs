@@ -93,6 +93,9 @@ impl RootListing {
     /// copies even on one volume: with a single download folder elsewhere
     /// nothing can have, and listing what may be a huge `Downloads` on a
     /// share held up every restore for nothing.
+    ///
+    /// The `Downloads` is the folder's own, and every other place finished
+    /// files are or were put is listed by [`Self::read_finished`].
     fn read(root: &Path, copies: bool) -> Self {
         #[cfg(test)]
         LISTED_ROOTS.lock().push(root.to_path_buf());
@@ -103,7 +106,7 @@ impl RootListing {
             // small, and a drive without hard links (FAT, exFAT) makes a copy
             // of every completion, on one volume too.
             copies: if copies {
-                crate::storage::category_folders::finished_download_dirs(root)
+                crate::storage::category_folders::finished_download_dirs(&root.join("Downloads"))
                     .into_iter()
                     .chain(crate::sharing::feed_downloads::finished_dirs(root))
                     .flat_map(|dir| ed2k::transfer::earlier_completion_copies(&dir))
@@ -114,6 +117,18 @@ impl RootListing {
                     .flat_map(|dir| ed2k::transfer::earlier_completion_copies(&dir))
                     .collect()
             },
+        }
+    }
+
+    /// The completion copies in a folder chosen for finished files. It holds
+    /// no part files of ours, so a `Temp` in it is not looked at.
+    fn read_finished(folder: &Path) -> Self {
+        Self {
+            parts: None,
+            copies: crate::storage::category_folders::finished_download_dirs(folder)
+                .into_iter()
+                .flat_map(|dir| ed2k::transfer::earlier_completion_copies(&dir))
+                .collect(),
         }
     }
 
@@ -154,13 +169,19 @@ fn read_restored_parts(
     recorded: &HashMap<String, String>,
     budget: std::time::Duration,
 ) -> RestoredParts {
-    let roots = folders.roots();
+    let mut roots = folders.roots();
     let paths: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
     let Some((current, earlier)) = paths.split_first() else {
         return restore_from_listings(&roots, &[], jobs, recorded);
     };
-    let copies = !earlier.is_empty() || cfg!(target_os = "macos");
+    let finished: Vec<PathBuf> = folders.completed.iter().chain(&folders.previous_completed).cloned().collect();
+    let copies = !earlier.is_empty() || !finished.is_empty() || cfg!(target_os = "macos");
     let listings: Vec<Option<RootListing>> = std::thread::scope(|scope| {
+        let listing_finished = (!finished.is_empty()).then(|| {
+            scope.spawn(|| {
+                crate::storage::part_folders::probe_within(&finished, budget, RootListing::read_finished)
+            })
+        });
         let listing_earlier = (!earlier.is_empty()).then(|| {
             scope.spawn(|| {
                 crate::storage::part_folders::probe_within(earlier, budget, |root| {
@@ -175,13 +196,21 @@ fn read_restored_parts(
                 .unwrap_or_else(|_| earlier.iter().map(|_| None).collect()),
             None => Vec::new(),
         };
-        std::iter::once(Some(current)).chain(earlier_listings).collect()
+        let finished_listings = match listing_finished {
+            Some(listing) => listing
+                .join()
+                .unwrap_or_else(|_| finished.iter().map(|_| None).collect()),
+            None => Vec::new(),
+        };
+        std::iter::once(Some(current)).chain(earlier_listings).chain(finished_listings).collect()
     });
+    roots.extend(finished.iter().map(|folder| folder.to_string_lossy().into_owned()));
     restore_from_listings(&roots, &listings, jobs, recorded)
 }
 
 /// [`read_restored_parts`] given `listings[i]` of `roots[i]`, `None` for one
-/// that did not answer.
+/// that did not answer. The folders for finished files come last, and never
+/// have part files listed.
 fn restore_from_listings(
     roots: &[String],
     listings: &[Option<RootListing>],
@@ -341,13 +370,13 @@ fn verify_restored_file(
     Ok(Ok(()))
 }
 
-/// The first of `candidates`, in the download folder `root`, that is this
-/// download's `size`-byte file. `Err` is why none was: a mismatch that only
+/// The first of `candidates`, each in one of the approved `roots`, that is
+/// this download's `size`-byte file. `Err` is why none was: a mismatch that only
 /// this download's bytes can give (its ed2k hash matched) wins, then a file
 /// that could not be read, as worth retrying. Blocking.
 fn find_published_file(
     candidates: &[PathBuf],
-    root: &str,
+    roots: &[String],
     size: u64,
     expected: &str,
     expected_aich: Option<&str>,
@@ -360,8 +389,7 @@ fn find_published_file(
         // `None`: the file could not be read at all.
         let verdict = (|| {
             let verified =
-                crate::security::filesystem::verify_existing_path(candidate, &[root.to_string()])
-                    .ok()?;
+                crate::security::filesystem::verify_existing_path(candidate, roots).ok()?;
             let mut file = std::fs::File::open(&verified).ok()?;
             if file.metadata().ok()?.len() != size {
                 return Some(Err(MISMATCH.to_string()));
@@ -439,12 +467,12 @@ fn remove_recovered_part_files(folder: &Path, transfer_id: &str) {
 }
 
 /// Check a restored download's completion copies, one by one, and publish
-/// the first that is its file into `download_root`'s `Downloads`; the others
-/// are removed or, unreadable, kept. `Ok` names the published file, and
+/// the first that is its file where `folders` has finished files go; the
+/// others are removed or, unreadable, kept. `Ok` names the published file, and
 /// `Err` is why none was. Blocking.
 fn recover_restored_copies(
     copies: &[(PathBuf, String)],
-    download_root: &str,
+    folders: &crate::storage::part_folders::DownloadFolders,
     file_name: &str,
     size: u64,
     expected: &str,
@@ -469,7 +497,7 @@ fn recover_restored_copies(
         match ed2k::transfer::recover_completion_copy(
             copy,
             root,
-            download_root,
+            folders,
             file_name,
             size,
             &is_the_file,
@@ -673,7 +701,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
         let probe_deadline = tokio::time::Instant::now() + UNRECORDED_FINISH_PROBE_BUDGET;
         let count = incomplete.len();
         info!("Resuming {count} incomplete downloads from previous session");
-        let dl_folder = settings.download_folder.clone();
+        let folders = settings.download_folders();
         let mut restore_db_writes: Vec<Transfer> = Vec::new();
         let resume_restricted = {
             let index = local_index.read().await;
@@ -709,7 +737,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
             let restored = progress_map.get(&transfer.id);
             let part_folder = restored
                 .map(|part| part.folder.clone())
-                .unwrap_or_else(|| PathBuf::from(&dl_folder));
+                .unwrap_or_else(|| folders.part_root().to_path_buf());
             let part_path = part_folder
                 .join("Temp")
                 .join(format!("{}.part", transfer.id));
@@ -761,7 +789,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                 let expected_ember = transfer.ember_file_hash.clone();
                 let ember_pinned = expected_ember.is_some();
                 let tx = dl_event_tx.clone();
-                let download_root = dl_folder.clone();
+                let publish_in = folders.clone();
                 let part_files_in = found_parts.get(&tid).map(PathBuf::from);
                 let generation = Some(control.generation());
                 // One the user had paused or stopped, or that waited for disk
@@ -785,7 +813,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                     move || {
                         let recovered = recover_restored_copies(
                             &copies,
-                            &download_root,
+                            &publish_in,
                             &file_name,
                             file_size,
                             &expected,
@@ -845,42 +873,54 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                 // Checking the `.part` and listing Downloads are blocking I/O,
                 // and on a share that is not answering long ones: off the
                 // network task, and given up on rather than waited out.
-                let downloads = PathBuf::from(&dl_folder).join("Downloads");
                 // Its category's folder first, where completion put it, then
                 // Downloads itself, where it went before it had one or when
                 // that folder could not be made. A feed's download looks in
                 // its feed folder, then `Feeds`, and never in Downloads.
                 let feed_folder = crate::sharing::feed_downloads::folder_of(&transfer.id);
-                let (category_dir, downloads) = match &feed_folder {
+                // Folders chosen for finished files, which may be on a drive
+                // that is not there.
+                let mut chosen: Vec<PathBuf> = Vec::new();
+                let look_in: Vec<PathBuf> = match &feed_folder {
                     Some(folder) => {
-                        let feeds = crate::sharing::feed_downloads::feeds_dir(std::path::Path::new(&dl_folder));
-                        (Some(feeds.join(folder)), feeds)
+                        let feeds = crate::sharing::feed_downloads::feeds_dir(&folders.current);
+                        vec![feeds.join(folder), feeds]
                     }
                     None => {
                         let subdir = crate::storage::category_folders::completion_subdir(&transfer.id);
-                        let category_dir = (!subdir.is_empty())
-                            .then(|| subdir.iter().fold(downloads.clone(), |dir, s| dir.join(s)));
-                        (category_dir, downloads)
+                        let mut dirs = Vec::new();
+                        for place in folders.current_finished_places() {
+                            if place.is_direct() {
+                                chosen.push(place.dir.clone());
+                            }
+                            if !subdir.is_empty() {
+                                dirs.push(subdir.iter().fold(place.dir.clone(), |dir, s| dir.join(s)));
+                            }
+                            dirs.push(place.dir);
+                        }
+                        dirs
                     }
                 };
+                let has_chosen = !chosen.is_empty();
                 let name = safe_name.clone();
-                let part_check = part_path.clone();
+                let part_checks = folders.part_paths(&transfer.id);
                 // Past the budget nothing more is started: each look could
                 // hang on the same dead share and hold a blocking thread.
                 // `None` from the look: its `.part` is there after all.
                 let listing = (tokio::time::Instant::now() < probe_deadline).then(|| {
                     tokio::task::spawn_blocking(move || {
-                        if part_check.exists() {
+                        if part_checks.iter().any(|part| part.exists()) {
                             return None;
                         }
-                        Some(
-                            category_dir
-                                .iter()
-                                .chain(std::iter::once(&downloads))
-                                .flat_map(|dir| ed2k::transfer::published_names(dir, &name))
-                                .filter(|path| path.exists())
-                                .collect::<Vec<_>>(),
-                        )
+                        let found = look_in
+                            .iter()
+                            .flat_map(|dir| ed2k::transfer::published_names(dir, &name))
+                            .filter(|path| path.exists())
+                            .collect::<Vec<_>>();
+                        let away = chosen
+                            .iter()
+                            .any(|folder| !crate::storage::part_folders::folder_reachable(folder));
+                        Some((found, away))
                     })
                 });
                 let looked = match listing {
@@ -890,15 +930,20 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                 // Whether Downloads was actually searched with no `.part`
                 // left: only then is "no finished file" an answer, rather than
                 // a look that ran out of time or found the `.part` after all.
-                let (published, searched_without_part): (Vec<PathBuf>, bool) = match looked {
-                    Some(Ok(Some(found))) => (found, true),
-                    Some(Ok(None)) => (Vec::new(), false),
+                // With the drive finished files are on away, neither.
+                let (published, searched_without_part, finished_away): (Vec<PathBuf>, bool, bool) = match looked {
+                    Some(Ok(Some((found, away)))) => (found, !away, away),
+                    Some(Ok(None)) => (Vec::new(), false, false),
                     _ => {
                         warn!(
-                            "Could not look for {} in {dl_folder}/Downloads in time; resuming it as it was",
+                            "Could not look for the finished file of {} in time",
                             transfer.id
                         );
-                        (Vec::new(), false)
+                        // Its part files are in none of the folders that
+                        // answered, so a chosen folder that did not may well
+                        // have the file: as with one that is away.
+                        let gone = !found_parts.contains_key(&transfer.id);
+                        (Vec::new(), false, has_chosen && gone)
                     }
                 };
 
@@ -926,7 +971,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                     let expected_ember = transfer.ember_file_hash.clone();
                     let ember_pinned = expected_ember.is_some();
                     let file_size = transfer.total_size;
-                    let allowed_root = dl_folder.clone();
+                    let allowed_roots = folders.file_roots();
                     let tid = transfer.id.clone();
                     let tid_handle = tid.clone();
                     let tx = dl_event_tx.clone();
@@ -939,14 +984,22 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                         TransferStatus::Paused
                             | TransferStatus::Stopped
                             | TransferStatus::Insufficient
-                    );
-                    if unrecorded_finish {
+                    ) && !finished_away;
+                    if unrecorded_finish || finished_away {
                         info!(
                             "Restored download {} has no part files but a published file of its name — \
                              checking it before resuming",
                             transfer.id
                         );
-                        note_copy_check(&tid, transfer.status.clone());
+                        // When this is another file of that name, its own may
+                        // be in the folder that is away: it waits, as below.
+                        let left_as = if finished_away {
+                            control.pause();
+                            TransferStatus::Stopped
+                        } else {
+                            transfer.status.clone()
+                        };
+                        note_copy_check(&tid, left_as);
                     }
                     transfer.status = TransferStatus::Verifying;
                     transfer.speed = 0;
@@ -960,7 +1013,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                         move || {
                             match find_published_file(
                                 &published,
-                                &allowed_root,
+                                &allowed_roots,
                                 file_size,
                                 &expected,
                                 expected_aich.as_deref(),
@@ -1011,7 +1064,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                         let expected_aich = transfer.expected_aich.clone();
                         let expected_ember = transfer.ember_file_hash.clone();
                         let ember_pinned = expected_ember.is_some();
-                        let dl_dir = PathBuf::from(&dl_folder);
+                        let finish_in = folders.clone();
                         let part_dir = part_folder.clone();
                         let tx = dl_event_tx.clone();
                         let dl_tid = tid.clone();
@@ -1045,7 +1098,7 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                                     expected_aich.as_deref(),
                                     expected_ember.as_deref(),
                                     &part_dir,
-                                    &dl_dir,
+                                    &finish_in,
                                     &verify_control,
                                 );
                                 match result {
@@ -1098,6 +1151,22 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                         transfer.id
                     );
                     mark_part_files_removed(&mut transfer);
+                    control.pause();
+                }
+                // It may have finished onto a drive that is not there now.
+                // Started over it would download the file again, so it waits
+                // Stopped with its progress on record, and the next start with
+                // the drive back finds the file.
+                if finished_away {
+                    warn!(
+                        "Restored download {} has no part files, and the folder for finished files cannot \
+                         be reached; keeping it Stopped",
+                        transfer.id
+                    );
+                    let code = ed2k::transfer::TransferFailureCode::PartFolderOffline;
+                    transfer.status = TransferStatus::Stopped;
+                    transfer.failure_code = Some(code.as_code().to_string());
+                    transfer.failure_reason = Some(code.message().to_string());
                     control.pause();
                 }
             }
@@ -1586,10 +1655,9 @@ mod tests {
             "a `.part` started since the copy never costs the copy"
         );
 
-        let root = current.to_string_lossy().into_owned();
         let published = recover_restored_copies(
             &restored.copies[&restarted],
-            &root,
+            &folders,
             "movie.bin",
             100,
             &hash,
@@ -1604,7 +1672,7 @@ mod tests {
         assert_eq!(
             recover_restored_copies(
                 &restored.copies[&only_copy],
-                &root,
+                &folders,
                 "movie.bin",
                 100,
                 &"00".repeat(16),
@@ -1615,6 +1683,44 @@ mod tests {
             "not the file: the download resumes as usual"
         );
         assert!(!whole.exists());
+    }
+
+    /// With folders of their own for finished and unfinished files, progress is
+    /// read from the one, or from the download folder for what started there
+    /// before, and a copy is found in the other, now or earlier the one.
+    #[test]
+    fn separate_folders_are_all_looked_in_and_a_temp_of_the_users_is_not() {
+        let scratch = Scratch::new("own");
+        let base = scratch.folder("base");
+        let (parts, films, before) =
+            (scratch.folder("parts"), scratch.folder("films"), scratch.folder("before"));
+        let folders = DownloadFolders {
+            temp: Some(parts.clone()),
+            completed: Some(films.clone()),
+            previous_completed: vec![before.clone()],
+            ..scratch.folders(&base, &[])
+        };
+        let ids: Vec<String> = (0..5).map(|_| uuid()).collect();
+        let part_in = |folder: &Path, id: &str| {
+            std::fs::write(folder.join("Temp").join(format!("{id}.part")), vec![0u8; 100]).unwrap()
+        };
+        part_in(&parts, &ids[0]);
+        part_in(&base, &ids[1]);
+        part_in(&films, &ids[2]);
+        let copy = |folder: &Path, id: &str| {
+            let path = folder.join(format!(".ember-copy-{:016x}.{id}.tmp", rand::random::<u64>()));
+            std::fs::write(&path, vec![1u8; 100]).unwrap();
+            path
+        };
+        let (now, earlier) = (copy(&films, &ids[3]), copy(&before, &ids[4]));
+
+        let restored =
+            read_restored_parts(&folders, ids.iter().map(|id| job(id)).collect(), &HashMap::new(), BUDGET);
+        assert_eq!(restored.parts[&ids[0]].folder, parts);
+        assert_eq!(restored.parts[&ids[1]].folder, base, "started before the folder was chosen");
+        assert!(!restored.parts.contains_key(&ids[2]), "a `Temp` among finished files is the user's");
+        assert_eq!(restored.copies[&ids[3]], [(now, films.to_string_lossy().into_owned())]);
+        assert_eq!(restored.copies[&ids[4]], [(earlier, before.to_string_lossy().into_owned())]);
     }
 
     /// A failed copy check is told apart from a download's own failures, so
@@ -1653,7 +1759,7 @@ mod tests {
 
         let published = recover_restored_copies(
             &[(copy.clone(), old.to_string_lossy().into_owned())],
-            &current.to_string_lossy(),
+            &folders,
             "movie.bin",
             100,
             &hash,
@@ -1699,7 +1805,7 @@ mod tests {
         let recover = |copy: &Path| {
             recover_restored_copies(
                 &[(copy.to_path_buf(), root.clone())],
-                &root,
+                &scratch.folders(&current, &[]),
                 "movie.bin",
                 100,
                 &hash,
@@ -1741,14 +1847,14 @@ mod tests {
 
         let candidates = ed2k::transfer::published_names(&downloads, "movie.bin");
         assert_eq!(
-            find_published_file(&candidates, &root, 100, &hash, None, None),
+            find_published_file(&candidates, std::slice::from_ref(&root), 100, &hash, None, None),
             Ok(downloads.join("movie (1).bin"))
         );
 
         std::fs::remove_file(downloads.join("movie (1).bin")).unwrap();
         let candidates = ed2k::transfer::published_names(&downloads, "movie.bin");
         assert_eq!(
-            find_published_file(&candidates, &root, 100, &hash, None, None),
+            find_published_file(&candidates, std::slice::from_ref(&root), 100, &hash, None, None),
             Err("Restored final file hash mismatch".to_string()),
             "an unrelated file of the same name is not this download"
         );
@@ -1757,7 +1863,7 @@ mod tests {
         std::fs::write(downloads.join("[Ember-P2P] movie.bin"), &finished).unwrap();
         let candidates = ed2k::transfer::published_names(&downloads, "movie.bin");
         assert_eq!(
-            find_published_file(&candidates, &root, 100, &hash, None, None),
+            find_published_file(&candidates, std::slice::from_ref(&root), 100, &hash, None, None),
             Ok(downloads.join("[Ember-P2P] movie.bin"))
         );
     }
@@ -1815,9 +1921,10 @@ mod tests {
         std::fs::write(&part, [3u8; 100]).unwrap();
         let hash = ed2k::hash::ed2k_hash_open_file(&mut std::fs::File::open(&part).unwrap()).unwrap();
         let ember = blake3::hash(&[3u8; 100]).to_hex().to_string();
+        let folders = scratch.folders(&current, &[]);
         let reverify = |control: &TransferControl| {
             reverify_complete_part_file(
-                &id, &hash, "movie.bin", 100, None, Some(&ember), &current, &current, control,
+                &id, &hash, "movie.bin", 100, None, Some(&ember), &current, &folders, control,
             )
         };
 

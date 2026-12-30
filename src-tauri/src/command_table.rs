@@ -350,6 +350,7 @@ ember_macros::command_table! {
     commands::settings::take_pending_restore_failed_notice,
     commands::settings::take_pending_restore_expired_notice,
     commands::settings::take_pending_restore_download_folder_notice,
+    commands::settings::take_pending_restore_completed_folder_notice,
     commands::settings::take_pending_known_met_notice,
     #[desktop] commands::settings::open_ember_link,
     #[desktop] commands::settings::open_release_notes,

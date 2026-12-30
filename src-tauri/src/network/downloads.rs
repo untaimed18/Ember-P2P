@@ -510,6 +510,9 @@ pub(super) enum DiskRoom {
 pub(super) struct PartVolumes<'a> {
     monitor: &'a DiskSpaceMonitor,
     current: std::path::PathBuf,
+    /// Whether `current` being away holds a download rather than counting as
+    /// full; see [`Self::waiting_for_current`].
+    waits_for_current: bool,
     readings: HashMap<std::path::PathBuf, FolderReading>,
     /// Bytes downloads already running, or started this tick, still need on
     /// each volume. A sparse part file takes its space only as data arrives:
@@ -523,9 +526,18 @@ impl<'a> PartVolumes<'a> {
         Self {
             monitor,
             current,
+            waits_for_current: false,
             readings: HashMap::new(),
             promised: HashMap::new(),
         }
+    }
+
+    /// With `waits`, a folder new downloads start in that is not there holds
+    /// them, as an earlier one does: one the user chose for unfinished files
+    /// is often on a drive that comes and goes.
+    pub(super) fn waiting_for_current(mut self, waits: bool) -> Self {
+        self.waits_for_current = waits;
+        self
     }
 
     fn folder_of(&self, transfer_id: &str) -> std::path::PathBuf {
@@ -616,7 +628,7 @@ impl<'a> PartVolumes<'a> {
     pub(super) fn room(&mut self, transfer_id: &str, needed_bytes: u64) -> DiskRoom {
         let folder = self.folder_of(transfer_id);
         let FolderReading { probe, key, .. } = self.reading(&folder);
-        if probe == DiskSpaceProbe::Missing && folder != self.current {
+        if probe == DiskSpaceProbe::Missing && (folder != self.current || self.waits_for_current) {
             return DiskRoom::Fits;
         }
         // Its part file already holds every byte it will write, so the free
@@ -937,6 +949,13 @@ pub(super) fn may_start_download_worker(mgr: &TransferManager, transfer_id: &str
     })
 }
 
+/// Whether a download has all its bytes, so that nothing is left to do but
+/// verify it and move it where finished files go.
+pub(super) fn every_byte_is_here(mgr: &TransferManager, transfer_id: &str) -> bool {
+    mgr.get_transfer(transfer_id)
+        .is_some_and(|t| t.total_size > 0 && t.completed_size >= t.total_size)
+}
+
 /// Whether `pending` is a download that is running but for want of sources,
 /// rather than one held back by a pause or by Max concurrent downloads.
 /// Those keep a pending entry too, for the sources found meanwhile.
@@ -1128,8 +1147,11 @@ async fn start_pending_download_worker(
 
     if live_sources.is_empty() && !callback_stream_in_hand {
         // A mirror from the link is a source too, and needs no peer to start;
-        // so is a feed's publisher, streamed from.
-        if !pending_download_has_parked_ember_sources(state, transfer_id)
+        // so is a feed's publisher, streamed from. One with every byte here
+        // needs none at all: it only has to be checked and moved, which the
+        // folder for finished files being away held up.
+        if !every_byte_is_here(&*transfer_manager.read().await, transfer_id)
+            && !pending_download_has_parked_ember_sources(state, transfer_id)
             && !ed2k::web_sources::has_ready(&hash_bytes)
             && !super::feed_direct::stream_ready(transfer_id)
         {
@@ -1492,8 +1514,10 @@ mod disk_space_probe_tests {
             .lock()
             .readings
             .insert(current.clone(), (DiskSpaceProbe::Missing, now));
-        let mut volumes = PartVolumes::new(&monitor, current);
+        let mut volumes = PartVolumes::new(&monitor, current.clone());
         assert!(!volumes.suffices(&unplaced, 0), "a missing current folder still refuses");
+        let mut volumes = PartVolumes::new(&monitor, current).waiting_for_current(true);
+        assert!(volumes.suffices(&unplaced, 1), "one the user chose for unfinished files is waited for");
     }
 
     fn download_row(id: &str, status: TransferStatus, total_size: u64, completed_size: u64) -> Transfer {

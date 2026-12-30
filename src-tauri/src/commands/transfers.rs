@@ -1182,12 +1182,12 @@ async fn preserve_failed_partial(
     } else {
         format!("{safe}.part")
     };
-    let download_root = folders.current.clone();
+    let finished = folders.finished();
     match tokio::task::spawn_blocking(move || {
         crate::network::ed2k::transfer::move_part_to_downloads(
             &verified,
             &part_root,
-            &download_root,
+            &finished,
             &dest_name,
             &identity,
         )
@@ -2511,10 +2511,10 @@ pub async fn pause_transfers_batch(
 
 /// Of `ids`, those held for a folder that cannot be reached
 /// (`part_folders::start_over_if_held`), now set to start over in the
-/// current download folder, which is recorded as theirs: resuming one is how
+/// folder new downloads start in, which is recorded as theirs: resuming one is how
 /// the user lets go of progress on a drive that is not coming back.
 async fn start_held_over(state: &AppState, ids: &[String]) -> Vec<String> {
-    let current = state.config.read().await.settings.download_folder.clone();
+    let folders = state.config.read().await.settings.download_folders();
     // Only a row still waiting for its drive is let go of. One paused or
     // stopped since it was held is being resumed, not abandoned: Pause All
     // then Resume All must not throw away progress on a drive that is only
@@ -2535,7 +2535,7 @@ async fn start_held_over(state: &AppState, ids: &[String]) -> Vec<String> {
     let restarted: Vec<String> = waiting
         .iter()
         .filter(|id| {
-            crate::storage::part_folders::start_over_if_held(id, Path::new(&current))
+            crate::storage::part_folders::start_over_if_held(id, folders.part_root())
         })
         .cloned()
         .collect();
@@ -2553,8 +2553,9 @@ async fn start_held_over(state: &AppState, ids: &[String]) -> Vec<String> {
                 manager.set_failure_context(id, None, None, None);
             }
         }
+        let starts_in = folders.part_root().to_string_lossy().into_owned();
         let records: Vec<(String, String)> =
-            restarted.iter().map(|id| (id.clone(), current.clone())).collect();
+            restarted.iter().map(|id| (id.clone(), starts_in.clone())).collect();
         let db = state.db.clone();
         db_blocking(move || {
             if let Err(e) = db.record_part_folders(&records) {
@@ -3014,7 +3015,8 @@ struct FinishedPlace {
     /// How many folders below `folder` it may be.
     depth: usize,
     /// Where it is when completion did not record its path: in the current
-    /// download folder, under its own name.
+    /// download folder, under its own name. Never in a folder chosen for
+    /// finished files, where that name may be a file of the user's own.
     default_path: PathBuf,
 }
 
@@ -3048,7 +3050,7 @@ pub(crate) fn verified_finished_file(
         Some(p) if !p.is_empty() => PathBuf::from(p),
         _ => place.default_path,
     };
-    crate::security::filesystem::verify_recorded_file_nested(&path, &folders.roots(), place.folder, place.depth)
+    crate::security::filesystem::verify_recorded_file_nested(&path, &folders.file_roots(), place.folder, place.depth)
 }
 
 /// Completed file in `Downloads/`, or in-progress `.part` in `Temp/`.
@@ -3074,7 +3076,7 @@ fn resolve_transfer_reveal_path(
     let verified = if final_path.is_file() {
         crate::security::filesystem::verify_recorded_file_nested(
             &final_path,
-            &folders.roots(),
+            &folders.file_roots(),
             finished_in,
             depth,
         )
@@ -3130,19 +3132,25 @@ pub async fn open_transfer_file_location(
 /// The directory is created if it is missing. A profile that has never finished
 /// a download has no `Downloads/` yet, because it is created when the first file
 /// lands there, and refusing to open a folder we are about to create ourselves
-/// would be a confusing answer to a reasonable request.
+/// would be a confusing answer to a reasonable request. One the user chose for
+/// finished files is not: missing, its drive is, and it is theirs to make.
 #[ember_macros::command(desktop)]
 pub async fn open_downloads_folder(state: crate::host::State<'_, AppState>) -> Result<(), String> {
-    let dl_folder = {
+    let finished = {
         let cfg = state.config.read().await;
-        cfg.settings.download_folder.clone()
+        cfg.settings.download_folders().finished()
     };
     // Same blocking-pool treatment as the reveal path: creating and launching a
     // directory that lives on a network or cloud-synced volume can block for
     // seconds, and stalling the async runtime freezes unrelated IPC.
     tokio::task::spawn_blocking(move || {
-        let dir = std::path::PathBuf::from(&dl_folder).join("Downloads");
-        std::fs::create_dir_all(&dir).map_err(|e| {
+        let dir = finished.dir.clone();
+        let ready = if finished.is_direct() {
+            std::fs::metadata(&dir).map(|_| ())
+        } else {
+            std::fs::create_dir_all(&dir)
+        };
+        ready.map_err(|e| {
             coded_ctx(
                 "transfers_downloads_folder_unavailable",
                 "Could not open the Downloads folder",
@@ -3154,7 +3162,7 @@ pub async fn open_downloads_folder(state: crate::host::State<'_, AppState>) -> R
         // one reveal that followed the raw config string, so a download root
         // retargeted by a junction — the case `verify_root` exists to revoke —
         // would be opened anyway.
-        let dir = crate::security::filesystem::verify_existing_path(&dir, std::slice::from_ref(&dl_folder))
+        let dir = crate::security::filesystem::verify_existing_path(&dir, &[finished.root_text()])
             .map_err(|e| {
                 coded_ctx(
                     "transfers_invalid_path",
@@ -3210,7 +3218,7 @@ pub async fn open_file(
         // A category's folder inside Downloads is where Ember wrote it too.
         let canonical = crate::security::filesystem::verify_recorded_file_nested(
             &file_path,
-            &dl_folders.roots(),
+            &dl_folders.file_roots(),
             place.folder,
             place.depth,
         )
@@ -3354,7 +3362,7 @@ pub async fn delete_finished_downloads(
             .collect();
         (rows, cfg.settings.download_folders(), cfg.settings.delete_permanently)
     };
-    let roots = dl_folders.roots();
+    let roots = dl_folders.file_roots();
     let mut report = FinishedDeleteReport { removed: Vec::new(), failed: Vec::new() };
     for (transfer_id, row) in transfer_ids.into_iter().zip(rows) {
         let Some(transfer) = row else {
@@ -3950,7 +3958,7 @@ pub async fn set_transfers_category(
     // those follow a settings change only once the loop reaches it, and a
     // category made with its folder and assigned straight after is the
     // common case, not a race to lose.
-    let (roots, subdir) = {
+    let (finished_in, subdir) = {
         let config = state.config.read().await;
         let subdir = config
             .settings
@@ -3958,7 +3966,7 @@ pub async fn set_transfers_category(
             .get(&category)
             .map(|folder| crate::storage::category_folders::folder_segments(folder))
             .unwrap_or_default();
-        (config.settings.download_folders().roots(), subdir)
+        (config.settings.download_folders().finished_places(), subdir)
     };
     let outcome = tokio::task::spawn_blocking(move || {
         finished
@@ -3970,7 +3978,7 @@ pub async fn set_transfers_category(
                     .take(crate::storage::category_folders::MAX_DEPTH)
                     .cloned()
                     .collect();
-                let result = move_if_still_the_download(&item, &roots, &place);
+                let result = move_if_still_the_download(&item, &finished_in, &place);
                 (item, place, result)
             })
             .collect::<Vec<_>>()
@@ -4022,7 +4030,7 @@ pub async fn set_transfers_category(
 /// finished — must not be filed under this download's category. Blocking.
 fn move_if_still_the_download(
     item: &FinishedToMove,
-    roots: &[String],
+    finished_in: &[crate::storage::part_folders::FinishedIn],
     subdir: &[String],
 ) -> Result<Option<std::path::PathBuf>, String> {
     let not_this_file = || {
@@ -4049,7 +4057,7 @@ fn move_if_still_the_download(
     }
     crate::network::ed2k::transfer::move_finished_download(
         std::path::Path::new(&item.from),
-        roots,
+        finished_in,
         subdir,
         &item.file_name,
     )

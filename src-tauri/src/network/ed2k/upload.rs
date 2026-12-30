@@ -7860,9 +7860,15 @@ impl UploadHandler {
             let allowed: Vec<String> = {
                 let folders = self.shared_folders.read().await;
                 let mut allowed: Vec<String> = folders.clone();
-                let download_folder = self.download_folders.read().current.clone();
-                allowed.push(download_folder.to_string_lossy().to_string());
-                allowed.push(download_folder.join("Downloads").to_string_lossy().to_string());
+                let download_folders = self.download_folders.read();
+                allowed.push(download_folders.current.to_string_lossy().to_string());
+                // One finished before the folder changed is offered as well.
+                allowed.extend(
+                    download_folders
+                        .current_finished_places()
+                        .into_iter()
+                        .map(|place| place.dir.to_string_lossy().into_owned()),
+                );
                 allowed
             };
             // One copy that cannot be read, on an unplugged drive say, does not

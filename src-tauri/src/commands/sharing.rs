@@ -1443,7 +1443,7 @@ pub async fn move_files_to_category(
         ));
     }
     let category = if category == "None" { String::new() } else { category };
-    let (roots, subdir, category_folders) = {
+    let (finished_in, subdir, category_folders) = {
         let config = state.config.read().await;
         let folders = &config.settings.download_category_folders;
         let subdir = folders
@@ -1454,7 +1454,7 @@ pub async fn move_files_to_category(
             .values()
             .map(|folder| crate::storage::category_folders::folder_segments(folder))
             .collect();
-        (config.settings.download_folders().roots(), subdir, all)
+        (config.settings.download_folders().finished_places(), subdir, all)
     };
     let mut failed = Vec::new();
     let mut candidates = Vec::new();
@@ -1491,15 +1491,16 @@ pub async fn move_files_to_category(
     // In batches the Library follows one by one; see `RENAME_BATCH_TIME`.
     let mut waiting = std::collections::VecDeque::from(candidates);
     while !waiting.is_empty() {
-        let (roots, subdir, category_folders) = (roots.clone(), subdir.clone(), category_folders.clone());
+        let (finished_in, subdir, category_folders) =
+            (finished_in.clone(), subdir.clone(), category_folders.clone());
         let (outcome, rest) = tokio::task::spawn_blocking(move || {
             use crate::network::ed2k::transfer::{folders_below_downloads, move_finished_download};
             work_within(waiting, RENAME_BATCH_TIME, |(path, name, hash): (String, String, String)| {
                 let file = std::path::Path::new(&path);
                 let canonical = file.canonicalize();
-                let below = folders_below_downloads(file, &roots).unwrap_or_default();
+                let below = folders_below_downloads(file, &finished_in).unwrap_or_default();
                 let place = crate::storage::category_folders::moved_place(&below, &subdir, &category_folders);
-                let result = move_finished_download(file, &roots, &place, &name).map(|moved| {
+                let result = move_finished_download(file, &finished_in, &place, &name).map(|moved| {
                     moved.map(|to| {
                         let spelled = canonical.as_ref().map(|canonical| respelled(file, canonical, to.clone()));
                         // Only where it leads to the file: past a link named as
@@ -1566,12 +1567,13 @@ pub async fn move_files_to_category(
 
 /// The paths of the Library files that `category` holds only by being in its
 /// folder: finished before categories were kept, so never filed, and in a
-/// folder below `Downloads` that is `category`'s and no other category's. The
-/// Library counts these under the category, so applying it must reach them.
+/// folder below one of `finished_in`, the folders finished files go to, that
+/// is `category`'s and no other category's. The Library counts these under
+/// the category, so applying it must reach them.
 fn folder_filed_paths(
     files: &[FileInfo],
     filed: &HashMap<String, String>,
-    download_folder: &str,
+    finished_in: &[std::path::PathBuf],
     category: &str,
     folders: &std::collections::BTreeMap<String, String>,
 ) -> Vec<String> {
@@ -1580,9 +1582,6 @@ fn folder_filed_paths(
     let same = |a: &[String], b: &[String]| {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fold(x) == fold(y))
     };
-    if download_folder.is_empty() {
-        return Vec::new();
-    }
     let Some(segments) = folders.get(category).map(|folder| folder_segments(folder)) else {
         return Vec::new();
     };
@@ -1600,15 +1599,18 @@ fn folder_filed_paths(
             .trim_end_matches(['\\', '/'])
             .to_string()
     };
-    let mut folder = std::path::PathBuf::from(download_folder).join("Downloads");
-    for segment in &segments {
-        folder.push(segment);
-    }
-    let folder = normalize(&folder);
+    let folders: Vec<String> = finished_in
+        .iter()
+        .map(|dir| normalize(&segments.iter().fold(dir.clone(), |dir, segment| dir.join(segment))))
+        .collect();
     files
         .iter()
         .filter(|f| !f.hash.is_empty() && !filed.contains_key(&f.hash.to_ascii_lowercase()))
-        .filter(|f| std::path::Path::new(&f.path).parent().is_some_and(|parent| normalize(parent) == folder))
+        .filter(|f| {
+            std::path::Path::new(&f.path)
+                .parent()
+                .is_some_and(|parent| folders.contains(&normalize(parent)))
+        })
         .map(|f| f.path.clone())
         .collect()
 }
@@ -1629,7 +1631,7 @@ pub async fn apply_category_sharing(
     }
     // As a download of the category finishing now would be shared: with
     // "Share completed downloads" off, not at all, whatever the category says.
-    let (choice, download_folder, category_folders) = {
+    let (choice, finished_in, category_folders) = {
         let config = state.config.read().await;
         let choice = if config.settings.share_completed_downloads {
             config.settings.download_category_sharing.get(&category).cloned()
@@ -1638,7 +1640,13 @@ pub async fn apply_category_sharing(
         };
         (
             choice,
-            config.settings.download_folder.clone(),
+            config
+                .settings
+                .download_folders()
+                .current_finished_places()
+                .into_iter()
+                .map(|place| place.dir)
+                .collect::<Vec<_>>(),
             config.settings.download_category_folders.clone(),
         )
     };
@@ -1660,7 +1668,7 @@ pub async fn apply_category_sharing(
         paths.extend(folder_filed_paths(
             index.all_files(),
             &filed,
-            &download_folder,
+            &finished_in,
             &category,
             &category_folders,
         ));
@@ -3274,11 +3282,13 @@ pub(crate) fn shared_access_dirs(config: &crate::storage::config::AppConfig) -> 
 /// [`shared_access_dirs`] for settings not yet in the config.
 fn shared_access_dirs_in(settings: &crate::types::AppSettings) -> Vec<String> {
     let mut allowed_dirs = settings.shared_folders.clone();
-    let download_dir = std::path::PathBuf::from(&settings.download_folder)
-        .join("Downloads")
-        .to_string_lossy()
-        .to_string();
-    allowed_dirs.push(download_dir);
+    allowed_dirs.extend(
+        settings
+            .download_folders()
+            .current_finished_places()
+            .into_iter()
+            .map(|place| place.dir.to_string_lossy().into_owned()),
+    );
     allowed_dirs.push(settings.download_folder.clone());
     allowed_dirs
 }
@@ -7410,7 +7420,8 @@ pub(crate) async fn remove_shared_folder_as(
             .filter(|root| !paths_equal_ignore_case(root, &canonical_path))
             .cloned()
             .collect();
-        roots.extend(config.settings.download_roots());
+        // Those for finished files too: unsharing one takes no approval off it.
+        roots.extend(config.settings.download_folders().file_roots());
         roots
     };
     let registry = state.approved_roots.clone();
@@ -12321,21 +12332,29 @@ mod tests {
             indexed_file("/dl/Downloads/Films/hashing.mkv", ""),
         ];
         let filed = HashMap::from([("bb".to_string(), "Music".to_string())]);
+        let downloads = [std::path::PathBuf::from("/dl").join("Downloads")];
         let mut folders = std::collections::BTreeMap::new();
         folders.insert("Video".to_string(), "Films".to_string());
         folders.insert("Music".to_string(), "Music".to_string());
 
         assert_eq!(
-            folder_filed_paths(&files, &filed, "/dl", "Video", &folders),
+            folder_filed_paths(&files, &filed, &downloads, "Video", &folders),
             vec!["/dl/Downloads/Films/old.mkv".to_string()],
             "a file filed elsewhere, one deeper, one loose in Downloads and one unhashed are left alone"
         );
-        assert!(folder_filed_paths(&files, &filed, "/dl", "Archives", &folders).is_empty(), "no folder of its own");
+        assert!(folder_filed_paths(&files, &filed, &downloads, "Archives", &folders).is_empty(), "no folder of its own");
+        let chosen = [std::path::PathBuf::from("/films"), downloads[0].clone()];
+        let in_chosen = vec![indexed_file("/films/Films/new.mkv", "FF"), files[0].clone()];
+        assert_eq!(
+            folder_filed_paths(&in_chosen, &filed, &chosen, "Video", &folders).len(),
+            2,
+            "in a folder chosen for finished files as well as in Downloads"
+        );
 
         if cfg!(windows) {
             let verbatim = vec![indexed_file(r"\\?\C:\dl\Downloads\Films\old.mkv", "EE")];
             assert_eq!(
-                folder_filed_paths(&verbatim, &filed, r"C:\dl", "Video", &folders),
+                folder_filed_paths(&verbatim, &filed, &[r"C:\dl\Downloads".into()], "Video", &folders),
                 vec![r"\\?\C:\dl\Downloads\Films\old.mkv".to_string()],
                 "a finished download recorded with the extended-length prefix is the same place"
             );
@@ -12344,7 +12363,7 @@ mod tests {
         folders.insert("Movies".to_string(), "films".to_string());
         if cfg!(windows) {
             assert!(
-                folder_filed_paths(&files, &filed, "/dl", "Video", &folders).is_empty(),
+                folder_filed_paths(&files, &filed, &downloads, "Video", &folders).is_empty(),
                 "a folder two categories share says nothing about which one a file is"
             );
         }

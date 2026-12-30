@@ -199,10 +199,13 @@ async fn add_folder(state: &AppState, channel_id: &str, path: std::path::PathBuf
     let row = private_room(state, channel_id).await?;
     let (shared, room) = {
         let config = state.config.read().await;
-        (
-            config.settings.configured_roots(),
-            crate::sharing::room_library::get(&row.channel_id).folders,
-        )
+        let settings = &config.settings;
+        // Not the folders finished files went to before, which stay approved
+        // for those but take no more.
+        let mut kept_apart = settings.shared_folders.clone();
+        kept_apart.extend(settings.download_roots());
+        kept_apart.extend(Some(&settings.completed_folder).filter(|folder| !folder.is_empty()).cloned());
+        (kept_apart, crate::sharing::room_library::get(&row.channel_id).folders)
     };
     let checked = tokio::task::spawn_blocking(move || {
         crate::sharing::room_library::check_new_folder(&path, &crate::sharing::room_library::KeptApart {

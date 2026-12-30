@@ -158,7 +158,8 @@ fn with_cancel_flag<T>(
 }
 
 /// Re-verify a .part file that was fully downloaded but the app crashed before
-/// completion.  On success, moves the file to `Downloads/` and cleans up.
+/// completion.  On success, moves the file to where `folders` has finished
+/// files go and cleans up.
 ///
 /// Blocking, start to finish, for the caller to run on one blocking task and
 /// report from it: Pause, Stop and Cancel abort the async task that awaits
@@ -173,10 +174,12 @@ pub(super) fn reverify_complete_part_file(
     expected_aich: Option<&str>,
     expected_ember: Option<&str>,
     part_dir: &std::path::Path,
-    download_dir: &std::path::Path,
+    folders: &crate::storage::part_folders::DownloadFolders,
     control: &TransferControl,
 ) -> anyhow::Result<std::path::PathBuf> {
     let part_path = part_dir.join("Temp").join(format!("{transfer_id}.part"));
+    // Before the whole file is read, as on the live path.
+    ed2k::transfer::check_completion_target(transfer_id, &part_path, folders)?;
     let (computed_hash, verified_identity, computed_aich, computed_ember) = {
         let allowed = vec![part_dir.to_string_lossy().into_owned()];
         let (_, mut file) =
@@ -249,7 +252,7 @@ pub(super) fn reverify_complete_part_file(
         transfer_id,
         &part_path,
         part_dir,
-        download_dir,
+        folders,
         &safe_name,
         &verified_identity,
     )

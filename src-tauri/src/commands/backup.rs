@@ -2426,10 +2426,8 @@ pub enum StartupRestore {
     /// the restore was refused and left staged for a later launch.
     NotApplied,
     /// Applied, with the displaced originals kept in `pre-restore-*`.
-    /// `download_folder_replaced` is the local folder that took the place of a
-    /// restored download folder on a network share.
     Applied {
-        download_folder_replaced: Option<String>,
+        folders: RestoredFolders,
     },
     /// Staged longer than [`STAGED_RESTORE_MAX_AGE_SECS`] ago, and discarded
     /// without being applied.
@@ -2634,10 +2632,10 @@ pub fn apply_pending_restore(data_dir: &Path) -> std::io::Result<StartupRestore>
 
     // Before staging goes: while it exists a crash here re-runs the whole
     // apply, which ends up here again, and the repair is idempotent.
-    let download_folder_replaced = if pending.files.iter().any(|name| name == "config.json") {
+    let folders = if pending.files.iter().any(|name| name == "config.json") {
         sanitize_restored_config(data_dir)
     } else {
-        None
+        RestoredFolders::default()
     };
     let has = |name: &str| pending.files.iter().any(|file| file == name);
     if pending.path_index_paired && has("known.met") && has("known_paths.dat") {
@@ -2654,9 +2652,7 @@ pub fn apply_pending_restore(data_dir: &Path) -> std::io::Result<StartupRestore>
         pending.source_app_version,
         backup_dir.display()
     );
-    Ok(StartupRestore::Applied {
-        download_folder_replaced,
-    })
+    Ok(StartupRestore::Applied { folders })
 }
 
 /// Leave an applied restore's app-window preferences where
@@ -3486,6 +3482,16 @@ fn confine_restored_folders(obj: &mut serde_json::Map<String, serde_json::Value>
     changed
 }
 
+/// The folders of a restored config the user is told to choose again.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestoredFolders {
+    /// The local folder that took the place of a download folder on a network
+    /// share.
+    pub download_folder_replaced: Option<String>,
+    /// The folder for finished files, which is not in use any more.
+    pub completed_folder_cleared: Option<String>,
+}
+
 /// Repair paths in a restored config that only made sense on the machine the
 /// backup came from.
 ///
@@ -3502,17 +3508,20 @@ fn confine_restored_folders(obj: &mut serde_json::Map<String, serde_json::Value>
 /// and dropping the missing ones here would silently delete a user's shares
 /// whenever they restored with an external drive unplugged.
 ///
-/// Returns the folder that replaced a download folder on a network share, for
-/// the notice telling the user to choose theirs again.
+/// Returns what the user is to be told to choose again.
 ///
 /// Edited as raw JSON on purpose: this runs before the config is loaded, and
 /// round-tripping it through AppSettings here would rewrite fields the
 /// loader's own repair pass owns.
-fn sanitize_restored_config(data_dir: &Path) -> Option<String> {
+fn sanitize_restored_config(data_dir: &Path) -> RestoredFolders {
     let path = data_dir.join("config.json");
-    let raw = std::fs::read(&path).ok()?;
-    let mut value = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
-    let obj = value.as_object_mut()?;
+    let read = std::fs::read(&path).ok().and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+    let Some(mut value) = read else {
+        return RestoredFolders::default();
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return RestoredFolders::default();
+    };
     let mut changed = false;
     let mut replaced_share = None;
 
@@ -3590,6 +3599,9 @@ fn sanitize_restored_config(data_dir: &Path) -> Option<String> {
         }
     }
 
+    let (own_changed, completed_folder_cleared) = settle_restored_own_folders(obj);
+    changed |= own_changed;
+
     // The earlier download folders are approved and swept at startup too, and
     // a shared folder without an approval on this machine is still looked at
     // to offer re-approving it.
@@ -3616,21 +3628,67 @@ fn sanitize_restored_config(data_dir: &Path) -> Option<String> {
     }
 
     if !changed {
-        return None;
+        return RestoredFolders::default();
     }
     match serde_json::to_vec_pretty(&value) {
         Ok(data) => {
             if let Err(e) = crate::security::atomic_write(&path, &data, true) {
                 tracing::error!("Failed to write the repaired config after a restore: {e}");
-                return None;
+                return RestoredFolders::default();
             }
         }
         Err(e) => {
             tracing::error!("Failed to serialize the repaired config after a restore: {e}");
-            return None;
+            return RestoredFolders::default();
         }
     }
-    replaced_share
+    RestoredFolders { download_folder_replaced: replaced_share, completed_folder_cleared }
+}
+
+/// The folders for finished and for unfinished files of a restored config:
+/// whether anything changed, and the one for finished files if it was cleared.
+///
+/// That one is always cleared. It is often shared as well, with the user's own
+/// files in it, and approving it, as finishing a download in it takes, would
+/// approve a share of the same path: an archive is not the user choosing
+/// either. The one for unfinished files is kept like the download folder is,
+/// and one that is not there becomes an earlier download folder, so what is
+/// unfinished on an unplugged drive is waited for.
+fn settle_restored_own_folders(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> (bool, Option<String>) {
+    let mut take = |key: &str| {
+        let removed = obj.remove(key);
+        let folder = removed.as_ref().and_then(|v| v.as_str()).filter(|f| !f.is_empty()).map(str::to_owned);
+        (removed.is_some(), folder)
+    };
+    let (had_completed, completed) = take("completed_folder");
+    let (had_earlier, _) = take("previous_completed_folders");
+    let (had_temp, temp) = take("temp_folder");
+    if let Some(completed) = &completed {
+        tracing::warn!("Cleared the folder for finished files {completed} from the restored config; choose it again in Settings");
+    }
+    let usable = temp.filter(|folder| {
+        !cfg!(feature = "server")
+            && !crate::security::is_network_path(folder)
+            && Path::new(folder).is_absolute()
+            && crate::commands::settings::validate_download_folder(folder).is_ok()
+    });
+    if let Some(temp) = usable {
+        if Path::new(&temp).is_dir() {
+            obj.insert("temp_folder".to_string(), serde_json::Value::String(temp));
+        } else {
+            tracing::warn!("The restored folder for unfinished files {temp} is not there; new downloads start in the download folder");
+            let earlier = obj
+                .entry("previous_download_folders")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let Some(earlier) = earlier.as_array_mut() {
+                earlier.insert(0, serde_json::Value::String(temp));
+            }
+        }
+    }
+    // emberd has no such folder to choose, so nothing is said there.
+    (had_completed || had_earlier || had_temp, completed.filter(|_| !cfg!(feature = "server")))
 }
 
 #[cfg(test)]
@@ -4772,7 +4830,7 @@ mod tests {
 
         assert_eq!(
             sanitize_restored_config(&dir),
-            None,
+            RestoredFolders::default(),
             "only a download folder on a share is announced"
         );
 
@@ -4840,7 +4898,7 @@ mod tests {
         let config = serde_json::json!({ "download_folder": "Downloads", "nickname": "kept" });
         std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
-        assert_eq!(sanitize_restored_config(&dir), None);
+        assert_eq!(sanitize_restored_config(&dir), RestoredFolders::default());
         let repaired: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
         let folder = repaired["download_folder"].as_str().unwrap();
@@ -4867,7 +4925,7 @@ mod tests {
         )
         .unwrap();
 
-        let replaced = sanitize_restored_config(&dir);
+        let replaced = sanitize_restored_config(&dir).download_folder_replaced;
 
         let repaired: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
@@ -4884,6 +4942,54 @@ mod tests {
             serde_json::json!([local_share]),
             "a local shared folder stays, a share goes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An archive does not say where finished files go, which would approve a
+    /// share of the same folder; the folder for unfinished ones is kept, or
+    /// waited for while it is not there.
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn a_restored_folder_for_finished_files_is_chosen_again() {
+        // Not in the temp folder, which on Windows is a system folder.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("ember-restore-own-folders-{}", uuid::Uuid::new_v4()));
+        let (base, parts, films) = (dir.join("dl"), dir.join("parts"), dir.join("films"));
+        for folder in [&base, &parts, &films] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let restore = |temp: &str| {
+            let config = serde_json::json!({
+                "download_folder": text(&base),
+                "completed_folder": text(&films),
+                "previous_completed_folders": [text(&dir.join("older"))],
+                "temp_folder": temp,
+                "shared_folders": [text(&films)],
+            });
+            std::fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+            let said = sanitize_restored_config(&dir);
+            let repaired: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+            (said, repaired)
+        };
+
+        let (said, repaired) = restore(&text(&parts));
+        assert_eq!(said.completed_folder_cleared, Some(text(&films)));
+        assert!(repaired.get("completed_folder").is_none());
+        assert!(repaired.get("previous_completed_folders").is_none());
+        assert_eq!(repaired["temp_folder"], serde_json::json!(text(&parts)));
+        assert_eq!(repaired["shared_folders"], serde_json::json!([text(&films)]), "waits in the Library");
+
+        let gone = text(&dir.join("not-there"));
+        let (_, repaired) = restore(&gone);
+        assert!(repaired.get("temp_folder").is_none());
+        assert_eq!(repaired["previous_download_folders"], serde_json::json!([gone]));
+
+        let (_, repaired) = restore(r"\\192.0.2.1\parts");
+        assert!(repaired.get("temp_folder").is_none());
+        assert!(repaired.get("previous_download_folders").is_none(), "a share is not opened");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

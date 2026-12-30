@@ -109,9 +109,10 @@ export async function patchSettings(patch: Partial<AppSettings>): Promise<Update
  *  The dialog runs in the backend so the chosen path is authorized there.
  *  `update_settings` rejects a *changed* `download_folder` that did not come
  *  from here, the same way shared folders can only be added through
- *  `pick_shared_folder`. */
-export async function pickDownloadFolder(): Promise<string | null> {
-  return invoke<string | null>('pick_download_folder', { title: m.picker_download_folder() });
+ *  `pick_shared_folder`. `title` names what the folder is for: the ones for
+ *  finished and for unfinished files are picked here too. */
+export async function pickDownloadFolder(title: string = m.picker_download_folder()): Promise<string | null> {
+  return invoke<string | null>('pick_download_folder', { title });
 }
 
 /** Open the native picker for the external Preview player, returning the
@@ -279,6 +280,11 @@ export async function takePendingRestoreExpiredNotice(): Promise<boolean> {
  */
 export async function takePendingRestoreDownloadFolderNotice(): Promise<string | null> {
   return invoke('take_pending_restore_download_folder_notice');
+}
+
+/** Consume the folder for finished files an applied restore left out, or null. */
+export async function takePendingRestoreCompletedFolderNotice(): Promise<string | null> {
+  return invoke('take_pending_restore_completed_folder_notice');
 }
 
 /**

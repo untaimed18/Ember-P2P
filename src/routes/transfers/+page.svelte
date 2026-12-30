@@ -8,7 +8,7 @@
   import { addLinksRequested, MAX_LINKS_TEXT_BYTES } from '$lib/clipboardWatch';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
   import BrowseFriendDialog from '$lib/components/BrowseFriendDialog.svelte';
-  import { categoryDestinationLabel, categorySubdir } from '$lib/categoryFolders';
+  import { categoryDestinationLabel, categorySubdir, finishedFolders } from '$lib/categoryFolders';
   import {
     addUserCategory, countDownloadCategories, countUncategorizedDownloads, isCategoryTaken, removeUserCategory, setCategoryFolder, setCategorySharing,
   } from '$lib/categorySettings';
@@ -3483,6 +3483,7 @@
         changes.moved_into != null
           ? changes.moved_into.split('/').filter((segment) => segment.length > 0)
           : categorySubdir(category, $appSettings?.download_category_folders ?? {}),
+        finishedFolders($appSettings)[0],
       );
       toastSuccess(plural(changes.moved, {
         one: () => m.transfers_category_moved_one({ folder }),
@@ -6599,6 +6600,7 @@
   builtins={BUILTIN_CATEGORIES}
   labelFor={categoryLabel}
   folders={$appSettings?.download_category_folders ?? {}}
+  finishedIn={finishedFolders($appSettings)[0]}
   counts={categoryCounts}
   assignCount={categoriesDialog.assignIds.length}
   isTaken={(name) => isCategoryTaken(name, userCategories)}

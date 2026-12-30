@@ -10,7 +10,7 @@ import {
 } from './categoryFolders';
 
 describe('downloadsSubdirOf', () => {
-  const root = 'C:\\Users\\me\\Ember';
+  const root = ['C:\\Users\\me\\Ember\\Downloads'];
 
   it('names the folders below Downloads, extended form or not', () => {
     expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Downloads\\a.mkv', root, true)).toEqual([]);
@@ -25,9 +25,10 @@ describe('downloadsSubdirOf', () => {
     expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Downloads\\Video\\Films\\Album\\CD 1\\x.bin', root, true))
       .toEqual(['Video', 'Films', 'Album', 'CD 1']);
     expect(downloadsSubdirOf('C:\\Users\\me\\Ember\\Downloads\\a\\b\\c\\d\\e\\f\\g\\h\\i\\x.bin', root, true)).toBeNull();
-    expect(downloadsSubdirOf('/home/me/Ember/Downloads/Video/v.mp4', '/home/me/Ember', false)).toEqual(['Video']);
-    expect(downloadsSubdirOf('/home/me/ember/Downloads/v.mp4', '/home/me/Ember', false)).toBeNull();
-    expect(downloadsSubdirOf('/x/Downloads/v.mp4', '', false)).toBeNull();
+    const linux = ['/home/me/Ember/Downloads'];
+    expect(downloadsSubdirOf('/home/me/Ember/Downloads/Video/v.mp4', linux, false)).toEqual(['Video']);
+    expect(downloadsSubdirOf('/home/me/ember/Downloads/v.mp4', linux, false)).toBeNull();
+    expect(downloadsSubdirOf('/x/Downloads/v.mp4', [], false)).toBeNull();
   });
 });
 

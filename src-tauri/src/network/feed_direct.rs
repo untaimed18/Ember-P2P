@@ -715,7 +715,7 @@ pub fn served(xfer_id: &[u8; 16], lists_only: bool) -> Result<super::ember::atta
         }
     }
     let mut roots = checks.shared_folders.try_read().map_err(|_| AttachStreamStatus::Busy)?.clone();
-    roots.extend(checks.download_folders.read().roots());
+    roots.extend(checks.download_folders.read().file_roots());
     Ok(super::ember::attach_stream::FeedGrant {
         path: file.path,
         size: file.size,

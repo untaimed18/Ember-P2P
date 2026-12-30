@@ -66,6 +66,7 @@
     categoryDestinationLabel,
     categorySubdir,
     downloadsSubdirOf,
+    finishedFolders,
     sameCategorySubdir,
   } from '$lib/categoryFolders';
   import { getFileComments, setFileComment, type FileCommentInfo } from '$lib/api/comments';
@@ -1643,12 +1644,13 @@
     ...BUILTIN_DOWNLOAD_CATEGORIES,
     ...($appSettings?.download_categories ?? []),
   ]);
-  let downloadFolder = $derived($appSettings?.download_folder ?? '');
+  /** Where finished downloads go and went, the folder in use first. */
+  let finishedIn = $derived(finishedFolders($appSettings));
 
   /** Where below Downloads a file is, or null when no category can move it:
    *  not in Downloads, deeper than a category folder, or not hashed yet. */
   function categorySubdirOfFile(f: FileInfo): string[] | null {
-    return f.hash ? downloadsSubdirOf(f.path, downloadFolder, IS_WINDOWS) : null;
+    return f.hash ? downloadsSubdirOf(f.path, finishedIn, IS_WINDOWS) : null;
   }
 
   /** The category each finished file was filed under, by lowercase hash, as
@@ -1665,7 +1667,7 @@
    *  every upload tick, and the folder fallback parses the path. Rebuilt
    *  whenever what it is worked out from changes. */
   let categoryCache = $derived.by(() => {
-    void fileCategories; void categoryFolders; void downloadFolder;
+    void fileCategories; void categoryFolders; void finishedIn;
     return new Map<string, string>();
   });
 
@@ -1786,7 +1788,7 @@
     if (targets.length === 0 || bulkBusy) return;
     bulkBusy = true;
     movedAway = new Map(targets.filter((t) => !!t.hash).map((t) => [t.path, t.hash]));
-    const folder = categoryDestinationLabel(categorySubdir(category, categoryFolders));
+    const folder = categoryDestinationLabel(categorySubdir(category, categoryFolders), finishedIn[0]);
     const filedAlready = targets.every((t) => fileCategoryOf(t) === (category === 'None' ? '' : category));
     try {
       const report = { moved: 0, unchanged: 0, recategorized: 0, failed: [] as string[], warning: null as string | null };
@@ -1877,16 +1879,16 @@
 
   /** The categories whose folder a sidebar folder is, for its marker. */
   function categoriesOfTreeFolder(path: string): string[] {
-    const subdir = downloadsSubdirOf(`${path}/_`, downloadFolder, IS_WINDOWS);
+    const subdir = downloadsSubdirOf(`${path}/_`, finishedIn, IS_WINDOWS);
     return subdir ? categoriesWithFolder(subdir, categoryFolders, IS_WINDOWS) : [];
   }
 
   /** Every category folder that is set, as a path, so the tree shows one
    *  before a download has landed in it: set up, it is somewhere to look. */
   let categoryFolderPaths = $derived.by(() => {
-    if (!downloadFolder) return [] as string[];
-    const sep = downloadFolder.includes('\\') && !downloadFolder.includes('/') ? '\\' : '/';
-    const downloads = `${downloadFolder.replace(/[\\/]+$/, '')}${sep}Downloads`;
+    const downloads = finishedIn[0];
+    if (!downloads) return [] as string[];
+    const sep = downloads.includes('\\') && !downloads.includes('/') ? '\\' : '/';
     const seen = new Set<string>();
     const out: string[] = [];
     for (const category of Object.keys(categoryFolders)) {
@@ -5398,6 +5400,7 @@
   builtins={BUILTIN_DOWNLOAD_CATEGORIES}
   labelFor={downloadCategoryLabel}
   folders={categoryFolders}
+  finishedIn={finishedIn[0]}
   counts={categoryCounts}
   countFiles
   isTaken={(name) => isCategoryTaken(name, userCategories)}
@@ -7405,7 +7408,7 @@
                 onclick={() => ctxAction('move_category', category)}
               >
                 {downloadCategoryLabel(category)}
-                <span class="ctx-hint"><bdi dir="auto">{categoryDestinationLabel(subdir)}</bdi></span>
+                <span class="ctx-hint"><bdi dir="auto">{categoryDestinationLabel(subdir, finishedIn[0])}</bdi></span>
               </button>
             {/each}
             <div class="ctx-sep" role="separator"></div>

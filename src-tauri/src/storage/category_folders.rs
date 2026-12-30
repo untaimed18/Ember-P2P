@@ -1,11 +1,12 @@
 //! Which folder inside `Downloads` a finished download goes to, by category.
 //!
 //! eMule gives each category its own incoming folder. Here a category's
-//! folder is always inside the download folder's `Downloads`, the folder
-//! eMule calls Incoming, so it is inside an approved root, sharing a shared
-//! `Downloads` shares it too, and nothing new has to be approved. The setting
-//! is `AppSettings::download_category_folders`; a category with no entry
-//! finishes in `Downloads` itself.
+//! folder is always inside the folder finished files go to, eMule's Incoming:
+//! the download folder's `Downloads`, or the one the user chose for them. So
+//! it is inside an approved root, sharing a shared `Downloads` shares it too,
+//! and nothing new has to be approved. The setting is
+//! `AppSettings::download_category_folders`; a category with no entry
+//! finishes in `Downloads` itself. `Downloads` below stands for either.
 //!
 //! The download workers have no settings or transfer list to read at the
 //! moment they finish, and the folder to use is the one in force then, not the
@@ -297,14 +298,14 @@ pub fn moved_place(below: &[String], target: &[String], categories: &[Vec<String
     target.iter().chain(&below[from..]).take(MAX_DEPTH).cloned().collect()
 }
 
-/// `Downloads` in `root` and every category folder in it, `Downloads` first.
-pub fn finished_download_dirs(root: &Path) -> Vec<PathBuf> {
-    let downloads = root.join("Downloads");
-    std::iter::once(downloads.clone())
+/// `downloads`, a folder finished downloads go to, and every category folder
+/// in it, `downloads` first.
+pub fn finished_download_dirs(downloads: &Path) -> Vec<PathBuf> {
+    std::iter::once(downloads.to_path_buf())
         .chain(configured_subdirs().into_iter().map(|segments| {
             segments
                 .iter()
-                .fold(downloads.clone(), |dir, segment| dir.join(segment))
+                .fold(downloads.to_path_buf(), |dir, segment| dir.join(segment))
         }))
         .collect()
 }

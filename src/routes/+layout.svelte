@@ -50,6 +50,7 @@
     takePendingRestoreFailedNotice,
     takePendingRestoreExpiredNotice,
     takePendingRestoreDownloadFolderNotice,
+    takePendingRestoreCompletedFolderNotice,
     takePendingKnownMetNotice,
     SETTINGS_CHANGED_EVENT,
     QUIT_REQUESTED_EVENT,
@@ -626,6 +627,11 @@
         if (mounted && path) addToast('warning', m.layout_restore_download_folder_replaced({ path }), 0);
       })
       .catch((e) => console.error('Failed to consume the restore download-folder latch:', e));
+    takePendingRestoreCompletedFolderNotice()
+      .then((path) => {
+        if (mounted && path) addToast('warning', m.layout_restore_completed_folder_cleared({ path }), 0);
+      })
+      .catch((e) => console.error('Failed to consume the restore finished-folder latch:', e));
 
     // Any window can emit an app event, the popped-out chat included, so a
     // listener whose event the backend alone should send asks the backend for

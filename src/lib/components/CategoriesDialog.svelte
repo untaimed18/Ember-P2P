@@ -15,7 +15,7 @@
   import { formatNumber } from '$lib/utils';
   import { translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
-  import { normalizeCategoryFolder } from '$lib/categoryFolders';
+  import { categoryDestinationLabel, normalizeCategoryFolder } from '$lib/categoryFolders';
   import { FILE_TYPE_FILTERS, type FileTypeKey } from '$lib/fileTypes';
   import IconX from '$lib/components/IconX.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
@@ -37,6 +37,7 @@
     builtins = [],
     labelFor = (category: string) => category,
     folders = {},
+    finishedIn = '',
     counts,
     assignCount = 0,
     isTaken,
@@ -57,6 +58,9 @@
     labelFor?: (category: string) => string;
     /** Each category's folder inside Downloads, as saved. */
     folders?: Record<string, string>;
+    /** The folder finished downloads go to, by whose name it is shown;
+     *  `Downloads` until the user chooses another. */
+    finishedIn?: string;
     /** Downloads in each category, by category value. */
     counts: Record<string, number>;
     /** Above zero, the dialog makes one category for that many downloads. */
@@ -452,7 +456,7 @@
   }
 
   function folderPath(folder: string | null | undefined): string {
-    return folder ? `Downloads/${folder}` : 'Downloads';
+    return categoryDestinationLabel(folder ? folder.split('/') : [], finishedIn);
   }
 
   function folderPreview(draft: string): string {
@@ -560,7 +564,7 @@
   {@const hasFolder = value.trim() !== ''}
   <div class="cat-folder" class:has-folder={hasFolder}>
     <span class="cat-folder-icon">{@render folderGlyph(15)}</span>
-    <label class="cat-folder-prefix" for={fieldId}>Downloads/</label>
+    <label class="cat-folder-prefix" for={fieldId} title={finishedIn || undefined}><bdi dir="auto">{folderPath(null)}</bdi>/</label>
     <input
       id={fieldId}
       type="text"
@@ -1376,6 +1380,9 @@
   }
   .cat-folder-prefix {
     flex: none;
+    max-width: 50%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: var(--font-size-md);
     white-space: nowrap;
     cursor: text;
