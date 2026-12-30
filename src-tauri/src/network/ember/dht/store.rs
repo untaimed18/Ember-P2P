@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 
 use tracing::debug;
 
-use crate::network::ember::crypto;
+use crate::network::ember::{channel, crypto};
 
 use super::publish::{
-    channel_flags_from_data, channel_kind_from_data, CHANNEL_FLAG_DEPARTED, CHANNEL_KIND_CLAIM,
-    CHANNEL_KIND_EPOCH, CHANNEL_KIND_HANDOFF, CHANNEL_KIND_INDEX, CHANNEL_KIND_MODERATION,
+    channel_flags_from_data, channel_kind_from_data, CHANNEL_FLAG_DEPARTED, CHANNEL_FLAG_PRIVATE,
+    CHANNEL_KIND_CLAIM, CHANNEL_KIND_EPOCH, CHANNEL_KIND_HANDOFF, CHANNEL_KIND_INDEX, CHANNEL_KIND_MODERATION,
     CHANNEL_KIND_OWNED_ROOMS, CHANNEL_KIND_PRESENCE, CHANNEL_KIND_SETTINGS, RECORD_TYPE_CHANNEL,
     RECORD_TYPE_FEED, RECORD_TYPE_FEED_LISTING, RECORD_TYPE_KEYWORD, RECORD_TYPE_SOURCE,
 };
@@ -514,8 +514,9 @@ pub struct DhtRecord {
     /// The publisher's signed creation time, kept so a replayed older copy
     /// cannot replace a newer one.
     pub created_at: i64,
-    /// Address the per-IP source cap counts this record against, when it
-    /// should not be the one the record declares.
+    /// Address the per-address cap counts this record against, when it should
+    /// not be the one the record declares. A public room's member declares
+    /// none, and is counted against the peer they announced from.
     ///
     /// A firewalled source record is exempt from the anti-reflection IP bind,
     /// so its declared address is unverified and an attacker can invent a new
@@ -648,15 +649,18 @@ fn is_feed_head(data: &[u8]) -> bool {
 ///
 /// - `0`: only the key's owner can make it — a room's moderation, handoff,
 ///   settings or key-epoch record, an owned-rooms list, a feed head;
-/// - `1`: storers check its key against its own body, though anyone may
-///   make one — a source, a room's listing or claim, a feed listing;
-/// - `2`: filed under whatever key its signer chose — a keyword record or a
-///   room presence record;
+/// - `1`: its key follows from its own body, though anyone may make one — a
+///   source, a room's listing or claim, a feed listing, a member's presence in
+///   a public room;
+/// - `2`: filed under whatever key its signer chose — a keyword record, or
+///   presence whose key we cannot work out: a private room's, whose secret we
+///   do not have, or one filed where it does not belong;
 /// - `3`: a type this build does not know.
 ///
-/// A key is served lowest first, and a full key makes room for a `0` by
-/// dropping a `2` or `3`: otherwise records anyone can file anywhere buried or
-/// shut out the ones a room or feed depends on, under keys anyone can derive.
+/// A key is served lowest first, and a full key makes room for a `0` or `1` by
+/// dropping a `2` or `3` not filed under a word of its own name: otherwise records anyone can file anywhere buried or
+/// shut out the ones a room, feed or file depends on, under keys anyone can
+/// derive.
 pub(super) fn key_binding(data: &[u8]) -> u8 {
     match data.first().copied() {
         Some(RECORD_TYPE_FEED) => 0,
@@ -668,12 +672,49 @@ pub(super) fn key_binding(data: &[u8]) -> u8 {
                 | CHANNEL_KIND_EPOCH
                 | CHANNEL_KIND_OWNED_ROOMS,
             ) => 0,
-            Some(CHANNEL_KIND_PRESENCE) => 2,
+            Some(CHANNEL_KIND_PRESENCE) => {
+                if is_presence_under_its_own_key(data) {
+                    1
+                } else {
+                    2
+                }
+            }
             _ => 1,
         },
         Some(RECORD_TYPE_SOURCE | RECORD_TYPE_FEED_LISTING) => 1,
         Some(RECORD_TYPE_KEYWORD) => 2,
         _ => 3,
+    }
+}
+
+/// Whether `data` is a member's presence in a public room, under the key that
+/// room's presence has at the time it was signed.
+///
+/// A public room's key folds in only its id and pubkey, both in the record, and
+/// the epoch. The one before counts too: a release that took the epoch and the
+/// time apart could sign just past the turn of one.
+fn is_presence_under_its_own_key(data: &[u8]) -> bool {
+    if channel_kind_from_data(data) != Some(CHANNEL_KIND_PRESENCE)
+        || channel_flags_from_data(data).is_none_or(|flags| flags & CHANNEL_FLAG_PRIVATE != 0)
+    {
+        return false;
+    }
+    let Some((key, _, signed_at)) = signed_identity_from_record_data(data) else {
+        return false;
+    };
+    let room = file_hash_from_record_data(data);
+    let secret = channel::public_join_secret(&ember_digest_from_record_data(data));
+    let epoch = channel::presence_epoch(signed_at);
+    [epoch, epoch.saturating_sub(1)].into_iter().any(|epoch| channel::presence_key(&room, &secret, epoch) == key)
+}
+
+/// The address `record`'s place in its key is counted against, of a peer at
+/// `from`: a member's own, as nobody passes presence on. `None` for any other
+/// record.
+pub(super) fn presence_sender(data: &[u8], from: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
+    match from.to_canonical() {
+        std::net::IpAddr::V4(ip) if is_presence_under_its_own_key(data) => Some(ip),
+        _ => None,
     }
 }
 
@@ -1852,7 +1893,7 @@ impl DhtStore {
                 if same_ip >= source_ip_cap(&self.scale, class) {
                     self.source_ip_cap_rejections = self.source_ip_cap_rejections.saturating_add(1);
                     debug!(
-                        "Key {} already has {same_ip} source record(s) attributed to {ip}, rejecting a replacement",
+                        "Key {} already has {same_ip} record(s) counted against {ip}, rejecting a replacement",
                         hex::encode(key)
                     );
                     return false;
@@ -1931,7 +1972,8 @@ impl DhtStore {
             self.publisher_index.discharge(&author, cost, last, feed_head);
         }
 
-        // Per-IP cap on source records, mirroring KAD's MAX_SOURCES_PER_IP.
+        // Per-address cap on source records, mirroring KAD's
+        // MAX_SOURCES_PER_IP, and on a public room's members.
         // A source record names an address to download from, so without this
         // one host can claim to hold every copy of a file and crowd the real
         // sources out of the answer.
@@ -1951,7 +1993,7 @@ impl DhtStore {
             if same_ip >= max_per_ip {
                 self.source_ip_cap_rejections = self.source_ip_cap_rejections.saturating_add(1);
                 debug!(
-                    "Key {} already has {same_ip} source record(s) attributed to {ip}, rejecting",
+                    "Key {} already has {same_ip} record(s) counted against {ip}, rejecting",
                     hex::encode(key)
                 );
                 return false;
@@ -2031,24 +2073,27 @@ impl DhtStore {
             }
         }
 
-        // A full key makes room for a record only its owner can make by
-        // dropping one anyone could have filed there: the newest of whichever
-        // publisher holds the most such records at the key, the likeliest to
-        // be flooding it. The owner's own records are bounded by the
-        // per-publisher cap, so this cannot be turned around.
-        if records.len() >= MAX_RECORDS_PER_KEY && key_binding(&record.data) == 0 {
+        // A full key makes room for a record that belongs there by dropping one
+        // anyone could have filed there: the newest of whichever publisher
+        // holds the most such records at the key, the likeliest to be flooding
+        // it. Never one filed under a word of its own name. A word of sixteen
+        // bytes is also a file hash anyone can claim to have, and that file's
+        // source key is the word's own, so made-up sources would push honest
+        // results out.
+        let displaceable = |r: &DhtRecord| key_binding(&r.data) >= 2 && !r.name_keys().contains(&key);
+        if records.len() >= MAX_RECORDS_PER_KEY && key_binding(&record.data) <= 1 {
             let mut loose: HashMap<[u8; 32], usize> = HashMap::new();
-            for r in records.iter().filter(|r| key_binding(&r.data) >= 2) {
+            for r in records.iter().filter(|r| displaceable(r)) {
                 *loose.entry(r.publisher_key).or_default() += 1;
             }
             let heaviest = loose.into_iter().max_by_key(|(publisher, held)| (*held, *publisher)).map(|(p, _)| p);
-            if let Some(at) = heaviest.and_then(|p| records.iter().rposition(|r| r.publisher_key == p && key_binding(&r.data) >= 2)) {
+            if let Some(at) = heaviest.and_then(|p| records.iter().rposition(|r| r.publisher_key == p && displaceable(r))) {
                 let dropped = records.remove(at);
                 self.bytes = self.bytes.saturating_sub(resident_cost(&dropped));
                 let last = dropped.publisher_key != publisher_key
                     && !records.iter().any(|r| r.publisher_key == dropped.publisher_key);
                 self.publisher_index.discharge(&dropped.publisher_key, share_cost(&dropped), last, is_feed_head(&dropped.data));
-                debug!("Key {} is full; dropped a loosely filed record for one its owner made", hex::encode(key));
+                debug!("Key {} is full; dropped a loosely filed record for one that belongs there", hex::encode(key));
             }
         }
 
@@ -2395,7 +2440,9 @@ impl DhtStore {
                     signature: record.signature,
                     publisher_key: record.publisher_key,
                     created_at: record.created_at,
-                    attributed_ip: record.attributed_ip,
+                    // Nothing reads it back, and beside a room member's identity
+                    // it would keep on disk who was in which room from where.
+                    attributed_ip: None,
                 });
             }
         }
@@ -2734,18 +2781,40 @@ pub(super) const RELAYED_SOURCES_PER_IP_FACTOR: usize = 4;
 /// Anyone may send a firewalled record, so one stored from any other address
 /// is that address's own claim and takes its direct allowance; otherwise a
 /// host storing firewalled records from its own address got the larger one.
-fn source_ip_class(record: &DhtRecord) -> Option<(std::net::Ipv4Addr, bool)> {
+fn source_ip_class(record: &DhtRecord) -> Option<(std::net::Ipv4Addr, AddressShare)> {
+    // Attributed only under its own key (`presence_sender`).
+    if channel_kind_from_data(&record.data) == Some(CHANNEL_KIND_PRESENCE) {
+        return record.attributed_ip.map(|ip| (ip, AddressShare::Member));
+    }
     match record.attributed_ip {
-        Some(ip) => Some((ip, record.attributed_to_buddy)),
-        None => source_ip_from_record_data(&record.data).map(|ip| (ip, false)),
+        Some(ip) if record.attributed_to_buddy => Some((ip, AddressShare::Relayed)),
+        Some(ip) => Some((ip, AddressShare::Direct)),
+        None => source_ip_from_record_data(&record.data).map(|ip| (ip, AddressShare::Direct)),
     }
 }
 
-fn source_ip_cap(scale: &scale::NetworkScale, (_, relayed): (std::net::Ipv4Addr, bool)) -> usize {
-    if relayed {
-        scale.max_sources_per_ip() * RELAYED_SOURCES_PER_IP_FACTOR
-    } else {
-        scale.max_sources_per_ip()
+/// What an address's records under one key are counted as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressShare {
+    /// A source at that address.
+    Direct,
+    /// A firewalled source the address relayed.
+    Relayed,
+    /// A member of a public room.
+    Member,
+}
+
+/// Members of one public room one address may announce. An identity costs
+/// nothing, so without it one host could take a room's whole key with made-up
+/// members. More than are likely to share an address in one room, and few enough
+/// that a key takes over thirty addresses to fill.
+const MAX_MEMBERS_PER_ADDRESS: usize = 32;
+
+fn source_ip_cap(scale: &scale::NetworkScale, (_, share): (std::net::Ipv4Addr, AddressShare)) -> usize {
+    match share {
+        AddressShare::Direct => scale.max_sources_per_ip(),
+        AddressShare::Relayed => scale.max_sources_per_ip() * RELAYED_SOURCES_PER_IP_FACTOR,
+        AddressShare::Member => MAX_MEMBERS_PER_ADDRESS,
     }
 }
 
@@ -3947,7 +4016,7 @@ mod tests {
         // Fill the address's whole source allowance, from distinct publishers so
         // only the per-IP cap is in play. Attributed to an address no trailer
         // names as a buddy, so its direct allowance.
-        let max_per_ip = source_ip_cap(&store.scale, (ip, false));
+        let max_per_ip = source_ip_cap(&store.scale, (ip, AddressShare::Direct));
         for p in 0..max_per_ip {
             let sk = SigningKey::from_bytes(&[p as u8 + 1; 32]);
             let rec = SignedRecord::source(file, [0u8; 32], 100, "iso", contact, &sk);
@@ -4100,25 +4169,7 @@ mod tests {
         };
         let rec = SignedRecord::feed_head_record(&[6u8; 16], &head, &owner, chrono::Utc::now().timestamp()).unwrap();
         let key = rec.keyword_hash;
-        let mut filled = 0;
-        'fill: for p in 0..8u8 {
-            let sk = SigningKey::from_bytes(&[0x40 + p; 32]);
-            for i in 0..MAX_RECORDS_PER_PUBLISHER_PER_KEY {
-                if filled == MAX_RECORDS_PER_KEY {
-                    break 'fill;
-                }
-                let mut file = [0u8; 16];
-                file[0] = p;
-                file[1] = (i >> 8) as u8;
-                file[2] = (i & 0xFF) as u8;
-                let mut data = SignedRecord::keyword("ubuntu", file, [0u8; 32], 100, "spam.iso", &sk).data;
-                data[1..17].copy_from_slice(&key);
-                let sig = sign(&sk, &data);
-                assert!(store.store(key, data, sig));
-                filled += 1;
-            }
-        }
-        assert_eq!(store.get(&key).map(|r| r.len()), Some(MAX_RECORDS_PER_KEY));
+        fill_with_junk(&mut store, key);
         assert!(store.store(key, rec.data.clone(), rec.signature), "the owner's record is not shut out");
         let held = store.get_live(&key);
         assert_eq!(held.len(), MAX_RECORDS_PER_KEY);
@@ -4126,6 +4177,137 @@ mod tests {
         let mut served = held.clone();
         served.sort_by_key(|r| key_binding(&r.data));
         assert_eq!(served[0].data, rec.data, "served ahead of the keyword records");
+        store.assert_publisher_index_consistent();
+    }
+
+    /// `key` filled to its cap with keyword records seven identities filed
+    /// there, though it is no word of their name's.
+    fn fill_with_junk(store: &mut DhtStore, key: [u8; 16]) {
+        fill_with_records_named(store, key, "spam.iso");
+    }
+
+    fn fill_with_records_named(store: &mut DhtStore, key: [u8; 16], name: &str) {
+        use super::super::publish::SignedRecord;
+        for filled in 0..MAX_RECORDS_PER_KEY {
+            let sk = SigningKey::from_bytes(&[0x40 + (filled / MAX_RECORDS_PER_PUBLISHER_PER_KEY) as u8; 32]);
+            let mut file = [0u8; 16];
+            file[..2].copy_from_slice(&(filled as u16).to_le_bytes());
+            let mut data = SignedRecord::keyword("ubuntu", file, [0u8; 32], 100, name, &sk).data;
+            data[1..17].copy_from_slice(&key);
+            let sig = sign(&sk, &data);
+            assert!(store.store(key, data, sig));
+        }
+        assert_eq!(store.get_live(&key).len(), MAX_RECORDS_PER_KEY);
+    }
+
+    /// Junk under a file's key shut every new source of it out, for as long as
+    /// it was kept up.
+    #[test]
+    fn a_source_gets_into_a_key_filled_with_junk() {
+        use super::super::publish::{source_key, SignedRecord, SourceContact};
+
+        let mut store = DhtStore::new();
+        let file = [0xD7u8; 16];
+        let key = source_key(&file);
+        fill_with_junk(&mut store, key);
+        let from = |last: u8| SourceContact {
+            ip: std::net::Ipv4Addr::new(203, 0, 113, last),
+            tcp_port: 4662,
+            udp_port: 4672,
+            flags: 0,
+            noise_pub: [7u8; 32],
+            ..Default::default()
+        };
+        let mut seed = 1u8;
+        let mut source = |store: &mut DhtStore, last: u8| {
+            seed += 1;
+            let sk = SigningKey::from_bytes(&[seed; 32]);
+            let rec = SignedRecord::source(file, [0u8; 32], 100, "real.iso", from(last), &sk);
+            store.store(key, rec.data, rec.signature)
+        };
+        assert!(source(&mut store, 1), "the first real source");
+        assert_eq!(store.get_live(&key).len(), MAX_RECORDS_PER_KEY, "in the place of junk");
+        // The address's allowance still binds, however full the key is.
+        let allowed = store.scale.max_sources_per_ip();
+        for _ in 1..allowed {
+            assert!(source(&mut store, 1));
+        }
+        assert!(!source(&mut store, 1));
+        assert!(source(&mut store, 2), "another address");
+        store.assert_publisher_index_consistent();
+    }
+
+    /// A word of sixteen bytes has the source key of the "file" whose hash is
+    /// that word. Made-up sources of it get nobody's results dropped.
+    #[test]
+    fn a_source_cannot_push_results_out_from_under_a_word() {
+        use super::super::publish::{source_key, SignedRecord, SourceContact};
+
+        let mut store = DhtStore::new();
+        let file = *b"counterterrorism";
+        let key = source_key(&file);
+        assert_eq!(key, super::super::search::keyword_hash("counterterrorism"));
+        fill_with_records_named(&mut store, key, "counterterrorism.iso");
+        let contact = SourceContact {
+            ip: std::net::Ipv4Addr::new(203, 0, 113, 1),
+            tcp_port: 4662,
+            udp_port: 4672,
+            flags: 0,
+            noise_pub: [7u8; 32],
+            ..Default::default()
+        };
+        let rec = SignedRecord::source(file, [0u8; 32], 100, "x.iso", contact, &SigningKey::from_bytes(&[1; 32]));
+        assert!(!store.store(key, rec.data, rec.signature));
+        assert!(store.get_live(&key).iter().all(|r| key_binding(&r.data) == 2));
+        store.assert_publisher_index_consistent();
+    }
+
+    /// The same for a public room, whose key changes every quarter of an hour,
+    /// so that every member is a newcomer each time.
+    #[test]
+    fn a_member_gets_into_a_rooms_key_filled_with_junk() {
+        use super::super::publish::SignedRecord;
+
+        let mut store = DhtStore::new();
+        let room = SigningKey::from_bytes(&[3u8; 32]).verifying_key().to_bytes();
+        let id = channel::channel_id_from_pubkey(&room);
+        let secret = channel::public_join_secret(&room);
+        let epoch = channel::presence_epoch(chrono::Utc::now().timestamp());
+        let key = channel::presence_key(&id, &secret, epoch);
+        let presence = |seed: u16, secret: &[u8; 32], private: bool, epoch: i64| {
+            let mut bytes = [9u8; 32];
+            bytes[..2].copy_from_slice(&seed.to_le_bytes());
+            SignedRecord::channel_presence("m", id, room, secret, private, epoch, &[1; 32], &SigningKey::from_bytes(&bytes))
+        };
+        let real = presence(1, &secret, false, epoch);
+        assert_eq!(key_binding(&real.data), 1);
+        assert_eq!(key_binding(&presence(1, &secret, false, epoch - 1).data), 1, "announced under the key before");
+        assert_eq!(key_binding(&presence(1, &secret, false, epoch - 5).data), 2, "filed ahead or behind");
+        assert_eq!(key_binding(&presence(1, &[8; 32], true, epoch).data), 2, "a private room's cannot be told");
+
+        fill_with_junk(&mut store, key);
+        let (home, away) = (std::net::Ipv4Addr::new(203, 0, 113, 1), std::net::Ipv4Addr::new(198, 51, 100, 1));
+        let mut announce = |seed: u16, from: std::net::Ipv4Addr| {
+            let rec = presence(seed, &secret, false, epoch);
+            let sender = presence_sender(&rec.data, from.into());
+            assert_eq!(sender, Some(from));
+            store.store_attributed(key, rec.data, rec.signature, sender)
+        };
+        for seed in 1..=MAX_MEMBERS_PER_ADDRESS as u16 {
+            assert!(announce(seed, home), "member {seed}");
+        }
+        assert!(!announce(500, home), "one address is not a crowd");
+        assert!(announce(501, away));
+        // Nor by moving members it already has over from another address.
+        assert!(!announce(501, home));
+        assert!(announce(1, home), "its own are renewed");
+
+        let mut served = store.get_live(&key);
+        assert_eq!(served.len(), MAX_RECORDS_PER_KEY);
+        served.sort_by_key(|r| key_binding(&r.data));
+        assert_eq!(served.iter().take_while(|r| key_binding(&r.data) == 1).count(), MAX_MEMBERS_PER_ADDRESS + 1);
+        assert!(served.iter().any(|r| r.attributed_ip.is_some()));
+        assert!(store.persistable(usize::MAX).iter().all(|r| r.attributed_ip.is_none()), "their addresses stay off the disk");
         store.assert_publisher_index_consistent();
     }
 

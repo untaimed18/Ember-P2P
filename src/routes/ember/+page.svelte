@@ -30,6 +30,7 @@
   import { isServer } from '$lib/runtime';
   import NetworkStatusTiles from '$lib/components/NetworkStatusTiles.svelte';
   import PortTest from '$lib/components/PortTest.svelte';
+  import { maskAddress } from '$lib/components/addressMask';
   import { appSettings } from '$lib/stores/settings';
   import { networkStats } from '$lib/stores/network';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -703,16 +704,17 @@
     return metrics.filter((metric) => metric.k.toLowerCase().includes(q));
   });
 
-  /** Everything this page shows, as plain text for a bug report. */
+  /** What this page shows, as plain text for a bug report. Those are public, so
+   *  without this node's id, which is also the Friend ID, and with the address
+   *  masked. */
   function diagnosticsText(): string {
     const lines = [
       `${m.nav_ember_network()} — ${new Date().toISOString()}`,
       `${statusLabel}${statusHint ? ` — ${statusHint}` : ''}`,
       `${m.ember_health_reachability()}: ${reachabilityLabel}`,
       `${m.ember_health_sharing()}: ${sharingPillLabel}`,
-      `${m.ember_node_id_label()}: ${diag?.ember_dht_node_id || '—'}`,
       '',
-      ...metrics.map((metric) => `${metric.k}: ${metric.v}`),
+      ...metrics.map(({ id, k, v }) => `${k}: ${id === 'observed-addr' ? maskAddress(v) : v}`),
     ];
     return lines.join('\n');
   }

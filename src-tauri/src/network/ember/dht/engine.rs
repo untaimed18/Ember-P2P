@@ -1736,6 +1736,7 @@ impl EmberDht {
             return StoreOutcome::Rejected(StoreRefusal::Stale);
         }
 
+        let presence_from = super::store::presence_sender(&record, from.ip());
         let Some(checked) = self.check_inbound_record(record, record_signature) else {
             self.store_reject_verify = self.store_reject_verify.saturating_add(1);
             return StoreOutcome::Rejected(StoreRefusal::Invalid);
@@ -1765,13 +1766,14 @@ impl EmberDht {
         // A firewalled source's declared address is exempt from the bind
         // above, so nothing vouches for it. Attribute the record to the peer
         // that actually sent it, or one host can invent an address per record
-        // and take a whole key's source slots.
+        // and take a whole key's source slots. A room member is counted against
+        // their address likewise, their record naming none.
         let attributed_ip = match parsed.source_contact {
             Some(sc) if sc.flags & SOURCE_FLAG_FIREWALLED != 0 => match from.ip() {
                 std::net::IpAddr::V4(v4) => Some(v4),
                 std::net::IpAddr::V6(_) => None,
             },
-            _ => None,
+            _ => presence_from,
         };
 
         // The keyword half of the source-key argument above, measured rather
@@ -4250,10 +4252,11 @@ fn intersect_live_records<'a>(
     }
     // Records bound to the key ahead of those anyone could file under it, so
     // a key flooded with keyword records still serves the room governance,
-    // key epoch or source records it exists for in the first pages and
-    // within a searcher's per-node allowance. Stable, and by type alone, so
-    // a record only ever moves down past newcomers, as page anchors expect.
-    primary_recs.sort_by_key(|r| super::store::key_binding(&r.data));
+    // key epoch, source or member records it exists for in the first pages and
+    // within a searcher's per-node allowance. Stable, and by each record's own
+    // body alone, so a record only ever moves down past newcomers, as page
+    // anchors expect. Cached, as telling a member's takes a hash or two.
+    primary_recs.sort_by_cached_key(|r| super::store::key_binding(&r.data));
 
     // One query can name a hot key many times over; each is tested once.
     let mut extras: Vec<[u8; 16]> = Vec::new();
@@ -5518,6 +5521,29 @@ mod tests {
         b.set_answers_store_offers(false);
         ping_b(&mut a, &mut b, 1005);
         assert!(!a.peer_answers_store_offers(&b.local_id()));
+    }
+
+    /// Members of a public room are counted against the address they announce
+    /// from as their records come in, so one host cannot fill the room's key.
+    #[test]
+    fn one_address_announces_only_so_many_members_of_a_room() {
+        use crate::network::ember::channel;
+
+        let mut b = dht(71);
+        let room = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key().to_bytes();
+        let id = channel::channel_id_from_pubkey(&room);
+        let secret = channel::public_join_secret(&room);
+        let epoch = channel::presence_epoch(chrono::Utc::now().timestamp());
+        let mut announce = |member: u8, from: SocketAddr| {
+            let sk = ed25519_dalek::SigningKey::from_bytes(&[member; 32]);
+            let rec = SignedRecord::channel_presence("m", id, room, &secret, false, epoch, &[1; 32], &sk);
+            b.accept_record(rec.keyword_hash, rec.data, rec.signature, from)
+        };
+        for member in 1..=32 {
+            assert_eq!(announce(member, addr(70, 4672)), StoreOutcome::Stored, "member {member}");
+        }
+        assert!(matches!(announce(33, addr(70, 4673)), StoreOutcome::Rejected(_)), "another port is the same address");
+        assert_eq!(announce(33, addr(72, 4672)), StoreOutcome::Stored);
     }
 
     /// A store that has trimmed takes no new key past where it trimmed to, whole

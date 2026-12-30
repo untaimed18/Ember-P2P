@@ -1104,12 +1104,19 @@ against KAD.
 
   *Keys* are not all bound alike. Room governance, key epochs, owned-rooms lists
   and feed heads can only be made by the key's owner; sources, room listings and
-  claims and feed listings have their key checked against their body; keyword
-  and presence records go wherever their signer files them. A responder serves a
-  key's records in that order, and a full key makes room for an owner-made
-  record by dropping the newest loosely filed record of whoever holds the most
-  there (`store::key_binding`), so keyword records filed under a room's handoff
-  or epoch key can neither bury nor shut out the record it exists for.
+  claims, feed listings and a public room's presence have a key that follows from
+  their body; keyword records, and presence whose key a storer cannot work out (a
+  private room's), go wherever their signer files them. A responder serves a
+  key's records in that order, and a full key makes room for one of the first two
+  kinds by dropping the newest loosely filed record of whoever holds the most
+  there (`store::key_binding`), though never one filed under a word of its own
+  name, so keyword records filed under a room's handoff
+  or epoch key can neither bury nor shut out the record it exists for. Until
+  1.9.5 only owner-made records got in that way: seven identities filing 1,000
+  keyword records under a file's source key, or a public room's presence key, shut
+  every new source or member out. Sources are held to a few an address, and so are
+  a room's members now (`MAX_MEMBERS_PER_ADDRESS`, 32), so made-up ones cannot take
+  a key from one host either.
 
   **Gossip is now scored, which was the remaining gap here.** Naming a contact
   was free and unpriced: a peer could hand out addresses that never answer,

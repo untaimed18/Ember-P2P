@@ -1919,11 +1919,12 @@ footer.doc-end {
 <table class="data">
   <thead><tr><th>Cap</th><th>Value</th><th>Behaviour when hit</th></tr></thead>
   <tbody>
-    <tr><td>MAX_RECORDS_PER_KEY</td><td>1000</td><td>Refuse the newcomer (do not evict incumbents)</td></tr>
+    <tr><td>MAX_RECORDS_PER_KEY</td><td>1000</td><td>Refuse the newcomer (do not evict incumbents), except that a record only the key’s owner can make, or from 1.9.5 one whose key follows from its own body (a source, a room’s listing, claim or public presence, a feed listing), takes the place of a keyword record not filed under a word of its own name</td></tr>
     <tr><td>MAX_RECORDS_PER_PUBLISHER_PER_KEY</td><td>150</td><td>Refuse; ~15% of the key, and now KAD’s absolute numbers rather than only its ratio</td></tr>
     <tr><td>MAX_KEYS</td><td>50,000</td><td>Evict the furthest key by XOR-distance when the incoming key is closer; refuse a newcomer that is no closer than the furthest held key</td></tr>
     <tr><td>MAX_STORE_BYTES</td><td>48 MiB</td><td>Evict least valuable (furthest from our ID, then nearest expiry), keeping records only a key’s owner can make up to an eighth of the store. From 1.9.2 a new key at or past where the last eviction reached is refused as store full, unless we are one of the five closest reachable nodes to it or it lies within half the distance to our own k-th closest, and only while the store holds at least nine tenths of this</td></tr>
     <tr><td>Sources per IP (adaptive)</td><td>8 / 5 / 3</td><td>See NetworkScale; firewalled sources attributed to the forwarder</td></tr>
+    <tr><td>Members of a public room per IP</td><td>32</td><td>From 1.9.5. Refuse; counted against the address the presence record came from</td></tr>
   </tbody>
 </table>
 <div class="callout warn">
@@ -2058,7 +2059,8 @@ footer.doc-end {
 <p>
   A responder serves every record under the primary key, as it always has, but
   <em>orders</em> them: first those that carry every additional key, then the
-  rest, each group in store order. A record carries a key when a word of its
+  rest, each group in store order, with records whose key is bound to their
+  owner or their body ahead of loosely filed ones (§7.5). A record carries a key when a word of its
   signed name hashes to it, in either form (§7.1), with the trailing
   three-letter token counted as a word. Secondary keys live near other ids, so
   the node closest to the primary rarely holds them; the name is what lets the

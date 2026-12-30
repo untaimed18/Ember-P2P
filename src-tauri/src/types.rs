@@ -1389,7 +1389,7 @@ pub struct EmberDiagnostics {
     /// in the future or already past TTL.
     #[serde(default)]
     pub ember_dht_store_reject_timestamp: u32,
-    /// Source records refused by the per-IP cap.
+    /// Source records, and public rooms' members, refused by the per-address cap.
     #[serde(default)]
     pub ember_dht_store_reject_source_ip_cap: u32,
     /// Records refused because one publisher already holds its share of the key.
