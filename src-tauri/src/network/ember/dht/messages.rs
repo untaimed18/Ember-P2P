@@ -1106,6 +1106,8 @@ const UDP_REACH_TAG: u8 = 0x02;
 const UDP_REACH_VALUE_LEN: u8 = 1;
 const UDP_REACH_OPEN: u8 = 1;
 const UDP_REACH_FIREWALLED: u8 = 2;
+/// From 1.9.5. An earlier build reads it as no claim at all.
+const UDP_REACH_SUSPECTED: u8 = 3;
 
 /// TLV tag for the sender's STORE budget in the same block, after the
 /// reachability claim: records it accepts from one sender per minute, as a
@@ -1159,8 +1161,15 @@ pub const MAX_STORE_OFFER_ENTRIES: usize = {
 pub enum UdpReach {
     /// Unsolicited UDP reaches this node.
     Open,
-    /// Its check found unsolicited UDP filtered.
+    /// Its check found unsolicited UDP filtered. No build has a check that can
+    /// show that, so none sends it; one that says so is left out of the contact
+    /// lists we hand others.
     Firewalled,
+    /// Its check got no answer, so the port is probably filtered, though the
+    /// testers may only have been gone. Counted and nothing else: left out of
+    /// contact lists for it, a node wrongly taken for filtered would never be
+    /// reached by the strangers who prove it is not.
+    Suspected,
 }
 
 /// Append the tag/len/value block advertising `range`.
@@ -1201,6 +1210,7 @@ fn encode_advert_block(
         buf.push(match reach {
             UdpReach::Open => UDP_REACH_OPEN,
             UdpReach::Firewalled => UDP_REACH_FIREWALLED,
+            UdpReach::Suspected => UDP_REACH_SUSPECTED,
         });
     }
     encode_store_budget(STORE_BUDGET_TAG, store_budget, buf);
@@ -1283,6 +1293,7 @@ fn decode_reach_block(data: &[u8]) -> Option<UdpReach> {
             return match data[value] {
                 UDP_REACH_OPEN => Some(UdpReach::Open),
                 UDP_REACH_FIREWALLED => Some(UdpReach::Firewalled),
+                UDP_REACH_SUSPECTED => Some(UdpReach::Suspected),
                 _ => None,
             };
         }
@@ -3154,7 +3165,7 @@ mod tests {
     #[test]
     fn ping_and_pong_carry_the_reachability_claim() {
         let (sk, id) = test_keypair();
-        for reach in [UdpReach::Open, UdpReach::Firewalled] {
+        for reach in [UdpReach::Open, UdpReach::Firewalled, UdpReach::Suspected] {
             let ping = build_ping_advertising(id, 5, Some(reach), Some(200), true);
             let decoded =
                 decode_message(&encode_message(&ping, &sk, true, &TEST_NOISE_PUB), true, &TEST_NOISE_PUB)

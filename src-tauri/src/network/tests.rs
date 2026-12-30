@@ -3481,16 +3481,15 @@ fn silent_contacts_are_asked_for_their_reachability_sparingly() {
 }
 
 /// What our PINGs say about our UDP port: open on the advert's proof,
-/// firewalled only on a concluded check, and silence otherwise.
+/// probably firewalled only once a check has ended, and silence otherwise.
 #[test]
 fn our_reachability_claim_needs_a_concluded_check() {
     use ember::dht::messages::UdpReach;
-    assert_eq!(ember_advertised_reach(true, false, false), Some(UdpReach::Open));
-    assert_eq!(ember_advertised_reach(false, true, true), Some(UdpReach::Open), "Ember's own proof");
-    assert_eq!(ember_advertised_reach(true, true, false), Some(UdpReach::Firewalled));
-    assert_eq!(ember_advertised_reach(true, true, true), Some(UdpReach::Open), "evidence beats the check");
-    assert_eq!(ember_advertised_reach(false, false, false), None, "not checked is not a claim");
-    assert_eq!(ember_advertised_reach(false, true, false), None);
+    assert_eq!(ember_advertised_reach(true, false, true, false), Some(UdpReach::Open));
+    assert_eq!(ember_advertised_reach(false, true, true, true), Some(UdpReach::Open), "Ember's own proof");
+    assert_eq!(ember_advertised_reach(false, true, true, false), Some(UdpReach::Suspected));
+    assert_eq!(ember_advertised_reach(false, true, false, false), None, "only the startup default");
+    assert_eq!(ember_advertised_reach(false, false, false, false), None, "not checked is not a claim");
 }
 
 /// The same when the last key is dropped before it reaches the wire.

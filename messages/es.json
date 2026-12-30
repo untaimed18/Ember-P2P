@@ -218,7 +218,7 @@
   "ember_stat_our_refused_invalid": "Nuestros almacenamientos rechazados: no válidos o caducados",
   "ember_stat_our_refused_unexplained": "Nuestros almacenamientos rechazados: sin motivo",
   "ember_stat_contacts_reach_open": "Contactos con UDP abierto",
-  "ember_stat_contacts_reach_firewalled": "Contactos tras cortafuegos",
+  "ember_stat_contacts_reach_firewalled": "Contactos que indican cortafuegos",
   "ember_stat_contacts_reach_unknown": "Contactos sin estado UDP",
   "ember_stat_keyword_key_off_name": "Clave de palabra clave ausente del nombre",
   "ember_stat_unknown_record_types": "Registros de tipo desconocido guardados",

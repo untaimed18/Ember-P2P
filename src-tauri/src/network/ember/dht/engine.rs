@@ -1491,15 +1491,19 @@ impl EmberDht {
         self.advertised_store_budget = budget;
     }
 
-    /// Verified contacts that have said nothing about their own UDP port.
+    /// Verified contacts that have not said for certain how their own UDP port
+    /// stands: silent on it, or only suspecting it is filtered.
     pub fn contacts_without_reach_claim(&self) -> Vec<EmberContact> {
-        let mut silent = self.routing.all_contacts();
-        silent.retain(|c| c.is_verified() && !self.peer_reach.contains_key(&c.node_id));
-        silent
+        let mut unsure = self.routing.all_contacts();
+        unsure.retain(|c| {
+            c.is_verified() && matches!(self.peer_reach(&c.node_id), None | Some(UdpReach::Suspected))
+        });
+        unsure
     }
 
     /// Verified contacts by what they say about their own UDP port: open,
-    /// firewalled, and silent on it (older builds, or a check not concluded).
+    /// firewalled or probably so, and silent on it (older builds, or a check not
+    /// concluded).
     pub fn reach_census(&self) -> (usize, usize, usize) {
         let mut census = (0, 0, 0);
         for contact in self.routing.all_contacts() {
@@ -1508,7 +1512,7 @@ impl EmberDht {
             }
             match self.peer_reach(&contact.node_id) {
                 Some(UdpReach::Open) => census.0 += 1,
-                Some(UdpReach::Firewalled) => census.1 += 1,
+                Some(UdpReach::Firewalled | UdpReach::Suspected) => census.1 += 1,
                 None => census.2 += 1,
             }
         }
@@ -5488,6 +5492,15 @@ mod tests {
         let reply = d.closest_excluding(&local, asker, &[]);
         assert!(reply.iter().any(|c| c.node_id == firewalled.node_id));
         assert_eq!(d.reach_census(), (1, 0, 2));
+
+        // One that only suspects it is counted, and treated as before.
+        d.note_peer_reach(firewalled.node_id, Some(UdpReach::Suspected));
+        assert_eq!(d.reach_census(), (1, 1, 1));
+        let reply = d.closest_excluding(&local, asker, &[]);
+        assert!(reply.iter().any(|c| c.node_id == firewalled.node_id), "still handed out");
+        let unsure: Vec<_> = d.contacts_without_reach_claim().iter().map(|c| c.node_id).collect();
+        assert!(unsure.contains(&firewalled.node_id) && unsure.contains(&silent.node_id), "still asked");
+        assert!(!unsure.contains(&open.node_id));
     }
 
     /// Our own claim rides every `PING` and `PONG` we build.

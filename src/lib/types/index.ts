@@ -463,7 +463,7 @@ export interface EmberDiagnostics {
   ember_dht_our_refused_unexplained?: number;
   /** Verified contacts that say unsolicited UDP reaches them. */
   ember_dht_contacts_reach_open?: number;
-  /** Verified contacts that say their UDP port is filtered (kept out of our replies). */
+  /** Verified contacts that say their UDP port is filtered, or probably is. */
   ember_dht_contacts_reach_firewalled?: number;
   /** Verified contacts that say nothing about their UDP port. */
   ember_dht_contacts_reach_unknown?: number;

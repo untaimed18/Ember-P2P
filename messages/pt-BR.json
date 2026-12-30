@@ -218,7 +218,7 @@
   "ember_stat_our_refused_invalid": "Nossos STORE recusados: inválido ou vencido",
   "ember_stat_our_refused_unexplained": "Nossos STORE recusados: sem motivo",
   "ember_stat_contacts_reach_open": "Contatos com UDP aberto",
-  "ember_stat_contacts_reach_firewalled": "Contatos atrás de firewall",
+  "ember_stat_contacts_reach_firewalled": "Contatos que informam firewall",
   "ember_stat_contacts_reach_unknown": "Contatos sem estado UDP",
   "ember_stat_keyword_key_off_name": "Chave de palavra fora do nome",
   "ember_stat_unknown_record_types": "Registros de tipo desconhecido armazenados",

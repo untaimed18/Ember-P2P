@@ -121,7 +121,10 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
 - **Hole punching through an introducer** (BitTorrent's BEP 55 on the DHT), so
   a node that says it is firewalled can be a routing contact. *When:*
   `ember_dht_contacts_reach_firewalled` reaches tens of percent of verified
-  contacts, once most run 1.7.7 or later. Gate it on a capability tag, take
+  contacts, once most run 1.9.5 or later; no earlier build ever says so, and the
+  count reads zero without them. It is an upper bound, as a node whose testers
+  never answered counts too, so first check on a few such nodes that strangers
+  really cannot reach them. Gate it on a capability tag, take
   the requester's address from the UDP source, keep punched paths alive, and
   leave symmetric NATs out.
 - **Shard the rendezvous key space.** *When:* `ember_dht_rendezvous_key_load`
@@ -218,7 +221,8 @@ makes faster replication unnecessary for now: the backlog should fall back to
 the runs above, sharing 6 files, all published; the Ember page after a run of a
 few days, about 39 nodes, 31 answering): no "waiting on a number" item has
 reached its mark. Rendezvous key load peaked at 3% (mark: 90). No answering
-contact reported being firewalled (mark: tens of percent). The address ceiling
+contact reported being firewalled (mark: tens of percent; no build could say so
+then). The address ceiling
 refused nothing and 27 frames were rate-limited. The lookup-timeout and
 keyword-indexing items cannot be judged from it: no keyword search ran, so
 "Keyword search avg. time" read "—", and no search compared both DHTs. (The

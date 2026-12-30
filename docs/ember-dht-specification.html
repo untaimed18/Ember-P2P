@@ -1105,7 +1105,8 @@ footer.doc-end {
   From 1.9.2 a contact that says its UDP port is firewalled (§6.5) does not count
   either. It is left out of every contact list, so no publisher’s walk finds it
   and no searcher can ask it; counting it had the storers just outside the k
-  closest refuse records that only they could have served.
+  closest refuse records that only they could have served. No build has claimed
+  this, so it has had no effect yet.
 </p>
 <div class="callout warn">
   <span class="label">Small-network trap</span>
@@ -1327,7 +1328,7 @@ footer.doc-end {
   <div class="cap">UDP reachability (trailing block, after the range)</div>
   tag       u8     0x02 = UDP reachability<br>
   len       u8     1<br>
-  value     u8     1 = open, 2 = firewalled
+  value     u8     1 = open, 2 = firewalled, 3 = probably firewalled (from 1.9.5)
 </div>
 <p>
   Only the node itself can answer this. A peer that answers <em>our</em>
@@ -1336,15 +1337,19 @@ footer.doc-end {
   us” kept handing out NATed peers that every asker then probed in vain. The
   claim comes from the node’s own evidence: open once its firewall check passed,
   its NAT probe found no NAT, or a stranger’s ping reached it within the hour;
-  firewalled only when its
-  check concluded the port is filtered and nothing says otherwise. A node with
+  probably firewalled when its check ended without an answer and nothing says
+  otherwise. KAD’s check cannot tell a filtered port from testers that have gone,
+  so Ember never sends 2. Before 1.9.5 it sent nothing in that case. A node with
   neither sends none, and a false “open” buys a liar nothing it could not get
   by answering anyway.
 </p>
 <p>
   The claim follows the range, so a build that knows only the range reads that
   first and stops there. Absent, truncated, a length other than 1, or a value
-  other than 1 or 2 all read as no claim. Unlike the range,
+  the reader does not know (3, to a build before 1.9.5) all read as no claim. A
+  receiver counts 3 and treats its sender as one that made no claim: left out of
+  contact lists for it, a node that is reachable after all would never meet the
+  strangers who prove it. Unlike the range,
   an absent claim <em>replaces</em> a held one: every build that knows the
   claim sends it on every frame while it has an answer, so a frame without it
   means that answer has lapsed. A contact that claims firewalled is left out of

@@ -218,7 +218,7 @@
   "ember_stat_our_refused_invalid": "Nasze zapisy odrzucone: nieprawidłowe lub nieaktualne",
   "ember_stat_our_refused_unexplained": "Nasze zapisy odrzucone: bez podania przyczyny",
   "ember_stat_contacts_reach_open": "Kontakty z otwartym UDP",
-  "ember_stat_contacts_reach_firewalled": "Kontakty za zaporą",
+  "ember_stat_contacts_reach_firewalled": "Kontakty zgłaszające zaporę",
   "ember_stat_contacts_reach_unknown": "Kontakty bez stanu UDP",
   "ember_stat_keyword_key_off_name": "Klucz słowa kluczowego spoza nazwy",
   "ember_stat_unknown_record_types": "Przechowywane rekordy nieznanego typu",

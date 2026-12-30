@@ -218,7 +218,7 @@
   "ember_stat_our_refused_invalid": "Unsere STOREs abgelehnt: ungültig oder veraltet",
   "ember_stat_our_refused_unexplained": "Unsere STOREs abgelehnt: ohne Grund",
   "ember_stat_contacts_reach_open": "Kontakte mit offenem UDP",
-  "ember_stat_contacts_reach_firewalled": "Kontakte hinter Firewall",
+  "ember_stat_contacts_reach_firewalled": "Kontakte, die eine Firewall melden",
   "ember_stat_contacts_reach_unknown": "Kontakte ohne UDP-Status",
   "ember_stat_keyword_key_off_name": "Schlüsselwort-Key nicht im Namen",
   "ember_stat_unknown_record_types": "Gespeicherte Datensätze unbekannten Typs",

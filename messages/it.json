@@ -218,7 +218,7 @@
   "ember_stat_our_refused_invalid": "Nostri STORE rifiutati: non valido o scaduto",
   "ember_stat_our_refused_unexplained": "Nostri STORE rifiutati: senza motivo",
   "ember_stat_contacts_reach_open": "Contatti con UDP aperto",
-  "ember_stat_contacts_reach_firewalled": "Contatti dietro firewall",
+  "ember_stat_contacts_reach_firewalled": "Contatti che segnalano un firewall",
   "ember_stat_contacts_reach_unknown": "Contatti senza stato UDP",
   "ember_stat_keyword_key_off_name": "Chiave keyword non nel nome",
   "ember_stat_unknown_record_types": "Record di tipo sconosciuto memorizzati",

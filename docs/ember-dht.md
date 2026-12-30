@@ -213,6 +213,15 @@ maintenance pings a few contacts that have not stated a claim
 one. A third capability would ride the same block. Item 7 lists the ones
 deferred.
 
+No build ever claimed firewalled: the claim asked for a check that had passed and
+a port that was filtered, which no node is, and KAD's check cannot show a port is
+filtered anyway, only that nobody answered. Since 1.9.5 a node whose check ended
+that way says *probably* firewalled (value 3, `UdpReach::Suspected`), which an
+earlier build reads as no claim. It is counted with the firewalled ones on the
+Ember page and changes nothing else. Acting on it would make a wrong claim keep
+itself alive, since the strangers who prove a port open would no longer hear of
+the node.
+
 ### 3. Meeting a friend we cannot dial — built in 1.7.2, unvalidated live
 
 Built as designed below, as `EMBER_EXT_DHT_MEET` (`0x0D`; `0x07` was taken by
@@ -536,11 +545,11 @@ the number that says when to pick it up. None of them is a wire break.
 
 **7a. Hole punching for firewalled nodes, through an introducer.**
 
-*What.* A node that says it is firewalled (`UdpReach::Firewalled` in its `PING`
-and `PONG`) is now left out of every contact list we hand out
-(`EmberDht::closest_excluding`, the friend contact answer), because nobody but
-the peer it already talks to can reach it. That stops wasted probes, but it
-also means such a node is never a routing contact for anyone it did not dial
+*What.* A contact list leaves out a node that says it is firewalled
+(`UdpReach::Firewalled`, in `EmberDht::closest_excluding` and the friend contact
+answer), but no build says so (item 2). One behind a filtered port is still
+handed out, and costs whoever tries it a probe: nobody but the peers it already
+talks to can reach it, so it is no routing contact for anyone it did not dial
 first. The fix is BitTorrent's hole punch (BEP 55) on the DHT: A asks an
 introducer I, which holds the firewalled F as a live contact, to introduce
 them; I sends each side the other's address and Noise key; both dial at once,
@@ -559,9 +568,11 @@ many firewalled Ember nodes exist was therefore unknown, and this is a large
 NAT feature that cannot be tested from one machine.
 
 *When.* `ember_dht_contacts_reach_firewalled` (Ember page, "Contacts reporting
-firewalled") against the open and silent counts, once most contacts run 1.7.7 or later.
-A firewalled share of verified contacts in the tens of percent is the case for
-building it.
+firewalled") against the open and silent counts, once most contacts run 1.9.5 or
+later: until then it reads zero whatever the truth is (item 2). A firewalled share of verified contacts in the tens of percent is the case for
+building it. The count is an upper bound: a node whose testers never answered
+counts too. Before building, check on a few such nodes that strangers really
+cannot reach them.
 
 *Design notes for then.*
 
@@ -783,7 +794,8 @@ they need the following, each marked additive as the spec's convention is,
 followed by a rebuild with `scripts/build-ember-dht-spec.sh`:
 
 - **The reachability tag** in the `PING`/`PONG` trailing block (`UDP_REACH_TAG`
-  `0x02`, one byte: 1 open, 2 firewalled), after the version range.
+  `0x02`, one byte: 1 open, 2 firewalled, 3 probably firewalled), after the
+  version range.
 - **The refusal reasons** trailing a `STORE_BATCH_ACK` (`STORE_ACK_REASONS_TAG`
   `0x01`, a length, then one code per record: 0 taken, 1 invalid, 2 stale,
   3 not closest, 4 publisher cap, 5 key full, 6 store full, 7 other).
@@ -1436,7 +1448,8 @@ bump. What was weighed and held back is item 7.
 - A join that had held a working set was reopened by every new peak, so a dip
   to 19 brought back the cold-start allowances (`EmberJoinProgress::starved`).
 - Nodes state their own UDP reachability, and contacts that say they are
-  firewalled are left out of contact lists (item 2, and 7a for what is left).
+  firewalled are left out of contact lists (item 2, and 7a for what is left). No
+  build has claimed it, so that part has had no effect yet.
 - `STORE_BATCH_ACK` names why each refused record was refused. A record every
   storer refused for good skips its retries, and a round lost that way
   everywhere is deferred a full interval at once
@@ -1507,6 +1520,7 @@ from a model of the walk, not a live run.
 - A contact that says it is firewalled no longer counts towards the k closest
   when a storer decides whether a key is its to hold (`store_proximity_ok`). No
   publisher or searcher is ever given it, so counting it cost a record copies.
+  No build has claimed it, so this has had no effect yet.
 - A source republish goes to the nodes its lookup found, not to the ones of them
   our table kept (`ember_publish_targets_for`). A set is good for four hours, two
   rounds of sources, but from half an hour on only nodes the table held were used

@@ -569,19 +569,23 @@ pub(super) fn ember_reach_probe_targets(
 
 /// What our DHT `PING`s and `PONG`s say about our own UDP port.
 ///
-/// Open on the same proof the rendezvous advert requires. Firewalled only on a
-/// concluded check that found the port filtered with no Ember evidence against
-/// it; anything less is silence, which peers read as they always have, so a
-/// node that has not finished checking is never left out of anyone's replies.
+/// Open on the same proof the rendezvous advert requires. Probably firewalled
+/// when a check has ended (`udp_checked`) without that proof: KAD's check never
+/// reports a closed port, it only gets no answer, so it is a suspicion that
+/// peers count and do not act on. Anything less is silence.
+///
+/// Until 1.9.5 the second case asked for a check that had passed and a port that
+/// was firewalled, which no node is, so nobody ever said it.
 pub(super) fn ember_advertised_reach(
     udp_fw_verified: bool,
     udp_firewalled: bool,
+    udp_checked: bool,
     ember_udp_reachable: bool,
 ) -> Option<ember::dht::messages::UdpReach> {
     if ember_rendezvous_advert_reachable(udp_fw_verified, udp_firewalled, ember_udp_reachable) {
         Some(ember::dht::messages::UdpReach::Open)
-    } else if udp_fw_verified && udp_firewalled {
-        Some(ember::dht::messages::UdpReach::Firewalled)
+    } else if udp_checked && udp_firewalled {
+        Some(ember::dht::messages::UdpReach::Suspected)
     } else {
         None
     }
@@ -2126,6 +2130,7 @@ pub(super) async fn run_ember_maintenance(
     let reach = ember_advertised_reach(
         state.udp_fw_verified,
         state.udp_firewalled,
+        state.firewall_checker.udp_status() != crate::network::kad::firewall::FirewallStatus::Unknown,
         ember_udp_reachable(state),
     );
     state.ember_dht.set_advertised_reach(reach);

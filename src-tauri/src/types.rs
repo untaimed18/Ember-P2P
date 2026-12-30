@@ -927,8 +927,8 @@ pub struct EmberDiagnostics {
     /// Verified contacts that say unsolicited UDP reaches them.
     #[serde(default)]
     pub ember_dht_contacts_reach_open: u32,
-    /// Verified contacts that say their UDP port is filtered. These are left out
-    /// of the contact lists we hand others.
+    /// Verified contacts that say their UDP port is filtered, or from 1.9.5 that
+    /// it probably is.
     #[serde(default)]
     pub ember_dht_contacts_reach_firewalled: u32,
     /// Verified contacts that say nothing about their port: older builds, or a
