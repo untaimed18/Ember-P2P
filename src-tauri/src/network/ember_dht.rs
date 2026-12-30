@@ -267,11 +267,15 @@ pub(super) fn note_ember_refusal(
 /// One storer did not place `reference`: it refused it, with the reason it
 /// gave if any, or its batch went unanswered (`refusal` is `None` for both of
 /// those, and for a storer that predates reasons — all read as retryable).
+///
+/// Without `charge` the file is only let go, to be tried again: three tries
+/// while our own connection was down put a file off for twelve hours.
 pub(super) fn note_ember_store_attempt_failed(
     state: &mut NetworkState,
     reference: EmberRecordRef,
     refusal: Option<ember::dht::messages::StoreRefusal>,
     now: std::time::Instant,
+    charge: bool,
 ) {
     let permanent = refusal.is_some_and(|r| r.is_permanent());
     if reference.kind != EmberPublishKind::Replication {
@@ -287,6 +291,10 @@ pub(super) fn note_ember_store_attempt_failed(
         .ember_publish_refusals
         .remove(&reference)
         .unwrap_or(false);
+    if !charge {
+        drop_ember_record_pending(state, reference);
+        return;
+    }
     if fail_ember_record_pending_with(state.publish_schedule(), reference, now, permanent) {
         note_ember_file_published(state, reference.file_hash, reference.kind);
     }
@@ -1300,6 +1308,16 @@ pub(super) fn ember_dht_starved(state: &mut NetworkState) -> bool {
 /// by [`ember::dht::engine::SELECTIVE_STORER_ON_CONTACTS`].
 pub(super) fn ember_storer_republish_paused(state: &NetworkState) -> bool {
     !state.ember_dht.selective_storer()
+}
+
+/// The Ember page's store figures, with nothing due while replication is paused.
+pub(super) fn ember_store_totals(state: &mut NetworkState) -> ember::dht::store::StoreTotals {
+    let interval = std::time::Duration::from_secs(EMBER_RECORD_REPUBLISH_SECS);
+    let mut totals = state.ember_dht.store_totals(interval, std::time::Instant::now());
+    if ember_storer_republish_paused(state) {
+        totals.republish_due = 0;
+    }
+    totals
 }
 
 /// Records waiting on storer replication, or none while it is paused, so the
@@ -2769,9 +2787,7 @@ pub(super) async fn run_ember_maintenance(
         };
         // Storers that answer `STORE_OFFER` are asked first, and sent the
         // record only if they lack it; the rest are sent it whole, as before.
-        let (offer_to, send_to): (Vec<_>, Vec<_>) = targets
-            .into_iter()
-            .partition(|c| state.ember_dht.peer_answers_store_offers(&c.node_id));
+        let (offer_to, send_to) = state.ember_dht.split_by_offer(&batched.record, targets);
         let queued_at = std::time::Instant::now();
         let sent = send_to.is_empty() || state.ember_batch_publish.enqueue(&send_to, reference, batched.clone());
         let offered = offer_to.iter().all(|contact| {
@@ -3747,7 +3763,7 @@ pub(super) async fn handle_ember_dht_message(
                     ) {
                         state.ember_storer_refusals.note(scope, now + hold);
                     }
-                    note_ember_store_attempt_failed(state, reference, refusal, now);
+                    note_ember_store_attempt_failed(state, reference, refusal, now, true);
                 }
             }
         }

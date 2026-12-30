@@ -1697,9 +1697,12 @@ pub(super) fn ember_overlay_publish_targets_within(
 /// presence key changes every [`ember::channel::PRESENCE_EPOCH_SECS`], so in
 /// this queue its lookup would land too late to be of use. Key epochs are one
 /// key per member, so a large room's republish would fill the queue, which
-/// drains a few keys a minute, and hold back every other key behind it. Both go
-/// out at once and have lookups of their own, after which they go out again
-/// ([`hold_key_record_in`]).
+/// drains a few keys a minute, and hold back every other key behind it. The
+/// others are published hours apart, longer than a lookup's answer is kept, so
+/// each found its lookup only after it had gone out. All of them go out at once
+/// and have lookups of their own, after which they go out again
+/// ([`hold_key_record_in`]), but for handoffs and claims
+/// ([`room_record_is_held`]).
 pub(super) fn start_own_channel_publish(
     state: &mut NetworkState,
     record: ember::dht::publish::SignedRecord,
@@ -1716,31 +1719,56 @@ pub(super) fn start_own_channel_renewal(
     start_own_channel_publish_queued(state, record, false)
 }
 
+/// Room records held for a lookup of their key. Not a handoff or a claim: one
+/// taken back must not go out later from a hold.
+pub(super) fn room_record_is_held(kind: Option<u8>) -> bool {
+    use ember::dht::publish::{
+        CHANNEL_KIND_EPOCH, CHANNEL_KIND_INDEX, CHANNEL_KIND_MODERATION, CHANNEL_KIND_OWNED_ROOMS,
+        CHANNEL_KIND_PRESENCE, CHANNEL_KIND_SETTINGS,
+    };
+    matches!(
+        kind,
+        Some(
+            CHANNEL_KIND_EPOCH
+                | CHANNEL_KIND_PRESENCE
+                | CHANNEL_KIND_INDEX
+                | CHANNEL_KIND_MODERATION
+                | CHANNEL_KIND_SETTINGS
+                | CHANNEL_KIND_OWNED_ROOMS
+        )
+    )
+}
+
 fn start_own_channel_publish_queued(
     state: &mut NetworkState,
     record: ember::dht::publish::SignedRecord,
     urgent: bool,
 ) -> Option<u32> {
+    use ember::dht::publish::{CHANNEL_KIND_EPOCH, CHANNEL_KIND_PRESENCE};
     let key = record.keyword_hash;
-    let queue_limit = own_record_target_queue_limit(&record.data);
-    let targets = ember_overlay_publish_targets_within(state, key, queue_limit);
     let now = chrono::Utc::now().timestamp();
     let kind = ember::dht::publish::channel_kind_from_data(&record.data);
-    let epoch = kind == Some(ember::dht::publish::CHANNEL_KIND_EPOCH);
-    if (epoch || kind == Some(ember::dht::publish::CHANNEL_KIND_PRESENCE))
-        && key_record_needs_lookup_in(ember_table_is_network(state), &state.ember_publish_targets, key, now)
-    {
+    let hold = room_record_is_held(kind)
+        && key_record_needs_lookup_in(ember_table_is_network(state), &state.ember_publish_targets, key, now);
+    // A held record has a lookup of its own.
+    let queue_limit = if hold { 0 } else { own_record_target_queue_limit(&record.data) };
+    let targets = ember_overlay_publish_targets_within(state, key, queue_limit);
+    let held = hold.then(|| record.clone());
+    let started = state.ember_publish.start_publish_to(record, targets);
+    // A snapshot that did not start is taken back by its caller, with the
+    // rotation it names, and must not go out later.
+    let always = matches!(kind, Some(CHANNEL_KIND_EPOCH | CHANNEL_KIND_PRESENCE));
+    if let Some(record) = held.filter(|_| always || started.is_some()) {
         hold_key_record_in(
             &mut state.ember_key_record_holds,
             &mut state.ember_key_record_queue,
-            record.clone(),
-            // Presence has lookups of its own, so it need not go ahead of a
-            // rotation.
-            urgent && epoch,
+            record,
+            // Presence need not go ahead of a rotation.
+            urgent && kind != Some(CHANNEL_KIND_PRESENCE),
             now,
         );
     }
-    state.ember_publish.start_publish_to(record, targets)
+    started
 }
 
 /// The target-lookup queue limit for one of our own records; see

@@ -27,7 +27,7 @@ use super::publish::{
     RECORD_TYPE_FEED_LISTING, RECORD_TYPE_KEYWORD, RECORD_TYPE_SOURCE,
 };
 use super::routing::{AddResult, RoutingTable};
-use super::store::{CheckedRecord, DhtStore, DhtStoreEntry, StoreRejectStats};
+use super::store::{CheckedRecord, DhtStore, DhtStoreEntry, StoreRejectStats, StoreTotals};
 use super::{EmberContact, EmberNodeId, ID_BITS, K_BUCKET_SIZE};
 use crate::network::ember::crypto;
 use crate::network::ember::SOURCE_FLAG_FIREWALLED;
@@ -575,6 +575,11 @@ pub struct EmberDht {
     /// When `store_sig_seen` was last swept, so the scan runs on a schedule
     /// rather than once per record of every oversized batch.
     store_sig_swept_at: Option<Instant>,
+    /// Our files withdrawn lately, and when: other nodes still hold their
+    /// records and would hand them back.
+    withdrawn_files: HashMap<[u8; 16], i64>,
+    /// The last [`Self::store_totals`], and when they were counted.
+    store_totals: Option<(Instant, StoreTotals)>,
     /// When we accepted each recent `PROXY_STORE` forward, who asked for it and
     /// from which address, oldest first. [`Self::accept_proxy_forward`] admits
     /// at most [`MAX_PROXY_FORWARDS_IN_FLIGHT`] per [`PROXY_FORWARD_INFLIGHT`]
@@ -799,6 +804,8 @@ impl EmberDht {
             store_sig_order: VecDeque::new(),
             store_sig_cache_max: MAX_STORE_SIG_CACHE,
             store_sig_swept_at: None,
+            withdrawn_files: HashMap::new(),
+            store_totals: None,
             proxy_forwards: VecDeque::new(),
             callback_clients: HashMap::new(),
             our_proxy_buddies: HashMap::new(),
@@ -1413,6 +1420,32 @@ impl EmberDht {
         self.peer_store_offers.contains(id)
     }
 
+    /// Which of `targets` to offer a replicated `record` first, and which to send
+    /// it whole. One only its key's owner can make goes whole to all: a full
+    /// store takes it, but cannot tell it from the offer and declines.
+    pub fn split_by_offer(&self, record: &[u8], targets: Vec<EmberContact>) -> (Vec<EmberContact>, Vec<EmberContact>) {
+        let owner_made = super::store::key_binding(record) == 0;
+        targets
+            .into_iter()
+            .partition(|c| !owner_made && self.peer_answers_store_offers(&c.node_id))
+    }
+
+    /// How old [`Self::store_totals`] may be.
+    const STORE_TOTALS_KEPT: Duration = Duration::from_secs(10);
+
+    /// [`DhtStore::totals`], at most [`Self::STORE_TOTALS_KEPT`] old: the Ember
+    /// page asks every 2.5 seconds, and each count reads the whole store.
+    pub fn store_totals(&mut self, interval: Duration, now: Instant) -> StoreTotals {
+        if let Some((at, totals)) = self.store_totals {
+            if now.saturating_duration_since(at) < Self::STORE_TOTALS_KEPT {
+                return totals;
+            }
+        }
+        let totals = self.store.totals(&self.ed25519_public_key(), interval);
+        self.store_totals = Some((now, totals));
+        totals
+    }
+
     /// Stop offering `id` records until its next `PING` or `PONG` says it
     /// answers offers again.
     ///
@@ -1664,8 +1697,16 @@ impl EmberDht {
             self.store_reject_verify = self.store_reject_verify.saturating_add(1);
             return StoreOutcome::Rejected(StoreRefusal::Invalid);
         }
+        // One of ours, of a file withdrawn since. Shared again, its new records
+        // are dated after that.
+        if parsed.record_type == RECORD_TYPE_KEYWORD
+            && self.withdrawn_files.get(&parsed.file_hash).is_some_and(|at| parsed.timestamp <= *at)
+            && parsed.publisher_key == self.ed25519_public_key()
+        {
+            return StoreOutcome::Rejected(StoreRefusal::Stale);
+        }
         // For a keyword record the word itself is not carried, so `keyword_hash`
-        // cannot be recomputed and the check above is all there is. A source
+        // cannot be recomputed and the key check above is all there is. A source
         // record's key *is* derivable from its own signed body — the publisher
         // derived it as `source_key(file_hash)` — so anything else is a record
         // filed where it does not belong. That matters beyond tidiness: the key
@@ -2071,7 +2112,16 @@ impl EmberDht {
     /// Drop keyword and source records we ourselves published for any of
     /// `file_hashes`. Used when files stop being publicly listable — unshared,
     /// deleted, or restricted to friends after they already went out.
+    ///
+    /// Remembered for a day while Ember runs, so that replication does not bring
+    /// them back.
     pub fn drop_own_file_records(&mut self, file_hashes: &HashSet<[u8; 16]>) -> usize {
+        // How long a withdrawn file's records may still come back: a keyword
+        // record's life.
+        const WITHDRAWN_FILE_SECS: i64 = 24 * 3600;
+        let now = chrono::Utc::now().timestamp();
+        self.withdrawn_files.retain(|_, at| now.saturating_sub(*at) < WITHDRAWN_FILE_SECS);
+        self.withdrawn_files.extend(file_hashes.iter().map(|hash| (*hash, now)));
         let publisher = self.signing_key.verifying_key().to_bytes();
         self.store.drop_publisher_files(&publisher, file_hashes)
     }
@@ -5487,6 +5537,26 @@ mod tests {
 
         let sk = ed25519_dalek::SigningKey::from_bytes(&[52u8; 32]);
         let held = SignedRecord::keyword("held", [1; 16], [0u8; 32], 100, "held.iso", &sk);
+        // A record only its key's owner can make is sent whole all the same.
+        let to_b = a.contact_for(&b.local_id()).cloned().expect("b answered");
+        let split = |record: &[u8]| {
+            let (offer_to, send_to) = a.split_by_offer(record, vec![to_b.clone()]);
+            (offer_to.len(), send_to.len())
+        };
+        assert_eq!(split(&held.data), (1, 0));
+        let head = crate::network::ember::feed::FeedHead {
+            sequence: 1,
+            list_ed2k_hash: [1; 16],
+            list_size: 10,
+            list_blake3: [2; 32],
+            item_count: 1,
+            total_size: 0,
+            title: "T".into(),
+            description: String::new(),
+            deleted: false,
+        };
+        let head = SignedRecord::feed_head_record(&[6u8; 16], &head, &sk, chrono::Utc::now().timestamp()).unwrap();
+        assert_eq!(split(&head.data), (0, 1));
         let missing = SignedRecord::keyword("missing", [2; 16], [0u8; 32], 100, "missing.iso", &sk);
         let batched = |r: &SignedRecord| messages::BatchedRecord {
             key: r.keyword_hash,
@@ -5521,6 +5591,43 @@ mod tests {
         b.set_answers_store_offers(false);
         ping_b(&mut a, &mut b, 1005);
         assert!(!a.peer_answers_store_offers(&b.local_id()));
+    }
+
+    /// Replication does not bring back a file of ours that was withdrawn, but
+    /// does our other records, and the same file's once it is shared again.
+    #[test]
+    fn a_withdrawn_file_is_not_taken_back() {
+        let mut a = dht(60);
+        let from = addr(61, 4672);
+        let sk = a.signing_key.clone();
+        let record = |file: u8| SignedRecord::keyword("word", [file; 16], [0u8; 32], 100, "word.iso", &sk);
+        let (withdrawn, kept) = (record(1), record(2));
+        a.drop_own_file_records(&HashSet::from([[1u8; 16]]));
+
+        let mut offer = |record: &SignedRecord, (data, signature): (Vec<u8>, [u8; 64])| {
+            a.accept_record(record.keyword_hash, data, signature, from)
+        };
+        let whole = |r: &SignedRecord| (r.data.clone(), r.signature);
+        assert_eq!(offer(&withdrawn, whole(&withdrawn)), StoreOutcome::Rejected(StoreRefusal::Stale));
+        assert_eq!(offer(&kept, whole(&kept)), StoreOutcome::Stored);
+        let again = redated(&sk, &withdrawn, chrono::Utc::now().timestamp() + 2);
+        assert_eq!(offer(&withdrawn, again), StoreOutcome::Stored);
+    }
+
+    /// The page's store figures are counted again only once they are ten seconds
+    /// old.
+    #[test]
+    fn the_store_totals_are_kept_for_a_moment() {
+        let mut a = dht(60);
+        let interval = Duration::from_secs(7_200);
+        let start = Instant::now();
+        assert_eq!(a.store_totals(interval, start).records, 0);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[62u8; 32]);
+        let rec = SignedRecord::keyword("word", [1; 16], [0u8; 32], 100, "word.iso", &sk);
+        assert_eq!(a.accept_record(rec.keyword_hash, rec.data, rec.signature, addr(61, 4672)), StoreOutcome::Stored);
+        assert_eq!(a.store_totals(interval, start + EmberDht::STORE_TOTALS_KEPT / 2).records, 0);
+        let counted = a.store_totals(interval, start + EmberDht::STORE_TOTALS_KEPT);
+        assert_eq!((counted.keys, counted.records, counted.foreign_records), (1, 1, 1));
     }
 
     /// Members of a public room are counted against the address they announce

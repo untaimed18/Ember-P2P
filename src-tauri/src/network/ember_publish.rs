@@ -775,6 +775,12 @@ impl EmberBatchPublisher {
         self.last_heard.is_some_and(|heard| heard >= at)
     }
 
+    /// Whether nobody at all has been heard for an ack's time before Unix second
+    /// `now`: batches that lapse then say nothing about their files.
+    pub(crate) fn nobody_heard(&self, now: i64) -> bool {
+        !self.heard_since(now - EMBER_BATCH_ACK_TIMEOUT.as_secs() as i64)
+    }
+
     /// Note that the routing table gave `node_id` up for dead at Unix second
     /// `at`. Not taken as such when nobody else has been heard from within an
     /// ack's time either: the table evicts in our own outages too.
@@ -2276,6 +2282,7 @@ mod tests {
         let before_the_batch = unix - 2 * EMBER_BATCH_ACK_TIMEOUT.as_secs() as i64;
 
         publisher.note_heard(before_the_batch);
+        assert!(publisher.nobody_heard(unix), "nor is it held against a file");
         for _ in 0..3 {
             lapse(&mut publisher);
         }
@@ -2283,6 +2290,7 @@ mod tests {
         assert!(!publisher.any_gone());
 
         publisher.note_heard(unix);
+        assert!(!publisher.nobody_heard(unix));
         lapse(&mut publisher);
         publisher.note_heard(before_the_batch);
         lapse(&mut publisher);

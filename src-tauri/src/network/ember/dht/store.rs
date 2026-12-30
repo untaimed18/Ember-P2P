@@ -153,8 +153,8 @@ const MAX_BYTES_PER_PUBLISHER_UNFILTERED: usize = MAX_STORE_BYTES / 2;
 /// the rest of its fields alongside the blob, so at the minimum record size the
 /// struct outweighs its own payload and a "48 MB" store was holding closer to
 /// 120 MB. Charging the fixed overhead as well makes the ceiling mean roughly
-/// what it says. The `Vec`/`HashMap` allocation headers are still uncounted,
-/// which is a rounding error next to this.
+/// what it says. The map's own slots are still uncounted, and up to an eighth of
+/// a key's record slots (see where one is added).
 const fn record_cost(data_len: usize) -> usize {
     data_len + std::mem::size_of::<DhtRecord>()
 }
@@ -2109,6 +2109,11 @@ impl DhtStore {
         let share = share_cost(&record);
         let feed_head = is_feed_head(&record.data);
         self.bytes += resident_cost(&record);
+        // `Vec` starts at room for four and doubles, and most keys hold a record
+        // or two: grown by an eighth instead, little is held that is not charged.
+        if records.len() == records.capacity() {
+            records.reserve_exact((records.len() / 8).max(1));
+        }
         records.push(record);
         // `mine` was counted a few lines up, before the push, so zero there
         // means this record is what puts the publisher on this key.
@@ -2224,6 +2229,9 @@ impl DhtStore {
                 let last = !records.iter().any(|r| r.publisher_key == author)
                     && gave_up_key.insert(author);
                 released.push((author, cost, last, feed_head));
+            }
+            if records.capacity() > 2 * records.len() {
+                records.shrink_to_fit();
             }
             !records.is_empty()
         });
@@ -2649,6 +2657,30 @@ impl DhtStore {
         (keys, records)
     }
 
+    /// [`Self::total_records`], [`Self::foreign_stats`] and
+    /// [`Self::republish_backlog`] in one pass.
+    pub fn totals(&self, local_publisher_key: &[u8; 32], interval: Duration) -> StoreTotals {
+        let (now, now_unix) = (self.instant_now(), chrono::Utc::now().timestamp());
+        let mut totals = StoreTotals {
+            keys: self.entries.len(),
+            ..Default::default()
+        };
+        for records in self.entries.values() {
+            totals.records += records.len();
+            let foreign = records
+                .iter()
+                .filter(|r| r.expires_at_unix > now_unix && r.publisher_key != *local_publisher_key)
+                .count();
+            totals.foreign_records += foreign;
+            totals.foreign_keys += usize::from(foreign > 0);
+            totals.republish_due += records
+                .iter()
+                .filter(|r| worth_replicating(r, now_unix) && replication_due(r, now, interval) && storer_replicates(&r.data))
+                .count();
+        }
+        totals
+    }
+
     /// Re-derive the per-publisher index from `entries` and assert it matches.
     ///
     /// The index is maintained incrementally on every mutation path, and
@@ -2726,9 +2758,11 @@ impl DhtStore {
                         Some(&RECORD_TYPE_SOURCE) => {
                             source_records = source_records.saturating_add(1);
                         }
-                        _ => {
+                        Some(&RECORD_TYPE_KEYWORD) => {
                             keyword_records = keyword_records.saturating_add(1);
                         }
+                        // A room's or a feed's: in `record_count` alone.
+                        _ => {}
                     }
                 }
                 Some(DhtStoreEntry {
@@ -2743,6 +2777,16 @@ impl DhtStore {
         out.truncate(max);
         out
     }
+}
+
+/// What [`DhtStore::totals`] counts in one pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreTotals {
+    pub keys: usize,
+    pub records: usize,
+    pub foreign_keys: usize,
+    pub foreign_records: usize,
+    pub republish_due: usize,
 }
 
 /// Whether a storer re-STOREs this record on the replication pass.
@@ -4178,6 +4222,83 @@ mod tests {
         served.sort_by_key(|r| key_binding(&r.data));
         assert_eq!(served[0].data, rec.data, "served ahead of the keyword records");
         store.assert_publisher_index_consistent();
+    }
+
+    /// Little room is held beside the records that are charged for, before and
+    /// after most of a key lapses.
+    #[test]
+    fn a_keys_records_take_little_more_room_than_they_need() {
+        use super::super::publish::SignedRecord;
+        let mut store = DhtStore::new();
+        let mut key = [0u8; 16];
+        for i in 0..100u8 {
+            let sk = SigningKey::from_bytes(&[i + 1; 32]);
+            let rec = SignedRecord::keyword("ubuntu", [i; 16], [0u8; 32], 100, "ubuntu.iso", &sk);
+            key = rec.keyword_hash;
+            assert!(store.store(key, rec.data, rec.signature));
+            if i == 0 {
+                assert!(store.entries[&key].capacity() < 4);
+            }
+        }
+        assert!(store.entries[&key].capacity() <= 100 + 100 / 8 + 1);
+        for record in store.entries.get_mut(&key).unwrap().iter_mut().take(90) {
+            record.expires_at_unix = 0;
+        }
+        assert_eq!(store.expire(), 90);
+        assert!(store.entries[&key].capacity() <= 20);
+        store.assert_publisher_index_consistent();
+    }
+
+    /// The one pass counts what the three it stands for do, and the table on the
+    /// page calls only keyword records that.
+    #[test]
+    fn the_totals_and_the_table_say_what_the_store_holds() {
+        use super::super::publish::{source_key, SignedRecord, SourceContact};
+        let mut store = DhtStore::new();
+        let (ours, theirs) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+        let keyword = |file: u8, sk: &SigningKey| {
+            SignedRecord::keyword("ubuntu", [file; 16], [0u8; 32], 100, "ubuntu.iso", sk)
+        };
+        let contact = SourceContact {
+            ip: std::net::Ipv4Addr::new(203, 0, 113, 1),
+            tcp_port: 4662,
+            udp_port: 4672,
+            flags: 0,
+            noise_pub: [7u8; 32],
+            ..Default::default()
+        };
+        let head = crate::network::ember::feed::FeedHead {
+            sequence: 1,
+            list_ed2k_hash: [1; 16],
+            list_size: 10,
+            list_blake3: [2; 32],
+            item_count: 1,
+            total_size: 0,
+            title: "T".into(),
+            description: String::new(),
+            deleted: false,
+        };
+        let head = SignedRecord::feed_head_record(&[6u8; 16], &head, &theirs, chrono::Utc::now().timestamp()).unwrap();
+        let head_key = head.keyword_hash;
+        let source = SignedRecord::source([9; 16], [0u8; 32], 100, "x.iso", contact, &theirs);
+        for rec in [keyword(1, &ours), keyword(2, &theirs), keyword(3, &theirs), source, head] {
+            assert!(store.store(rec.keyword_hash, rec.data, rec.signature));
+        }
+        let word = keyword(1, &ours).keyword_hash;
+        store.entries.get_mut(&word).unwrap()[1].expires_at_unix = 0;
+
+        let us = ours.verifying_key().to_bytes();
+        for interval in [Duration::ZERO, Duration::from_secs(7_200)] {
+            let totals = store.totals(&us, interval);
+            assert_eq!((totals.keys, totals.records), (store.key_count(), store.total_records()));
+            assert_eq!((totals.foreign_keys, totals.foreign_records), store.foreign_stats(&us));
+            assert_eq!(totals.republish_due, store.republish_backlog(interval));
+        }
+        let rows: HashMap<_, _> = store.snapshot(10).into_iter().map(|row| (row.key, row)).collect();
+        let row = |key: [u8; 16]| (rows[&key].record_count, rows[&key].keyword_records, rows[&key].source_records);
+        assert_eq!(row(word), (2, 2, 0));
+        assert_eq!(row(source_key(&[9; 16])), (1, 0, 1));
+        assert_eq!(row(head_key), (1, 0, 0), "a feed's is neither");
     }
 
     /// `key` filled to its cap with keyword records seven identities filed

@@ -641,7 +641,9 @@ minute.
   batch queue. A wanted entry joins the ordinary batch queue and is paced and
   acked as now. An unanswered offer sends nothing and re-arms the record
   (`mark_republish_due`), so a lost offer costs one cycle, never the record.
-  An offer answered and its batch lost is today's lost batch.
+  An offer answered and its batch lost is today's lost batch. Since 1.9.5 a
+  record only its key's owner can make is sent whole, never offered: a full
+  storer takes it, but cannot tell it from the offer and declined.
 - **Our own library second,** once replication shows the gain: republishes of
   our records to storers that already hold them are the same waste on a
   smaller scale, and a first publish is never offered (nobody holds it yet).
@@ -1531,8 +1533,10 @@ from a model of the walk, not a live run.
   past that they go by distance. And it stops taking a publisher's keys first
   once it is back under its share.
 - Our presence in a room goes out at once as before and again to the nodes a
-  lookup for its key found, as key epochs do, with four lookups a minute of its
-  own (`PRESENCE_LOOKUPS_PER_CYCLE`).
+  lookup for its key found, as key epochs do, with lookups of its own
+  (`PRESENCE_LOOKUPS_PER_CYCLE`). Since 1.9.5 so do the listings, governance
+  snapshots, settings and owned-rooms lists of rooms we run, eight a minute
+  between them. Handoffs and claims do not: one taken back must not go out later.
 - The publish heartbeat splits stores by whose record it was and shows *not
   closest* apart, and the store line counts an older copy than the one held apart
   from an invalid record.

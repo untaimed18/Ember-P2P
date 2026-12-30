@@ -1445,6 +1445,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_named_source_buddies: Vec::new(),
         ember_record_buddies: HashMap::new(),
         ember_relaying: false,
+        ember_publishable_total: None,
         ember_source_reach_seen: None,
         ember_relayed_publishable: 0,
         ember_source_publish_unix: HashMap::new(),
@@ -1795,6 +1796,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // refill it.
     let store_ember_path = data_dir.join("store_ember.dat");
     crate::security::recover_interrupted_replace(&store_ember_path);
+    // Before the network loop runs, so no save of ours can be under way.
+    let swept = store_ember_path.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || crate::security::remove_unfinished_writes(&swept)).await {
+        warn!("store_ember.dat leftover sweep failed: {e}");
+    }
     if store_ember_path.exists() {
         // Same reasoning as `nodes_ember.dat` above: synchronous file read and
         // record validation, so it belongs on the blocking pool — the

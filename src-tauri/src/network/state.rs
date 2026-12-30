@@ -1594,6 +1594,9 @@ pub(super) struct NetworkState {
     /// Our TCP port and its verdict as the last publish pass saw them. A change
     /// counts once two passes in a row agree on it.
     pub(super) ember_source_reach_seen: Option<(u16, Option<bool>)>,
+    /// The last count of files Ember can publish, and when. See
+    /// [`ember_publishable_total`].
+    pub(super) ember_publishable_total: Option<(std::time::Instant, u32)>,
     /// Files the last firewalled publish pass could have kept on, for how
     /// many buddies the next one names.
     pub(super) ember_relayed_publishable: usize,

@@ -3935,6 +3935,27 @@ fn held_presence_and_key_epochs_do_not_hold_each_other_back() {
     prune_key_record_holds_in(&mut holds, &mut queue, &mut ready, now + PRESENCE_HOLD_SECS);
     assert_eq!(queue, [epochs[0].keyword_hash, epochs[1].keyword_hash]);
     assert_eq!(holds.len(), 2);
+
+    // A room's listing does not wait behind the epochs either, nor go with the
+    // presence.
+    let listing = ember::dht::publish::SignedRecord::channel_index(
+        "room", [0x11; 16], sk.verifying_key().to_bytes(), false, None, &sk,
+    );
+    assert!(hold_key_record_in(&mut holds, &mut queue, listing.clone(), false, now));
+    assert_eq!(take_next_key_record_in(&mut queue.clone(), &holds, 1, 0), Some(listing.keyword_hash));
+    prune_key_record_holds_in(&mut holds, &mut queue, &mut ready, now + PRESENCE_HOLD_SECS);
+    assert!(holds.contains_key(&listing.keyword_hash));
+}
+
+/// One that may be taken back does not go out again from a hold.
+#[test]
+fn a_handoff_or_a_claim_is_not_held_for_later() {
+    use ember::dht::publish::{CHANNEL_KIND_CLAIM, CHANNEL_KIND_HANDOFF, CHANNEL_KIND_INDEX, CHANNEL_KIND_MODERATION};
+    assert!(room_record_is_held(Some(CHANNEL_KIND_INDEX)));
+    assert!(room_record_is_held(Some(CHANNEL_KIND_MODERATION)));
+    for kind in [Some(CHANNEL_KIND_HANDOFF), Some(CHANNEL_KIND_CLAIM), None] {
+        assert!(!room_record_is_held(kind));
+    }
 }
 
 /// Enough lookups a cycle to reach every held key within half its hold, and

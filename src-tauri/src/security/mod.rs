@@ -500,6 +500,65 @@ pub(crate) fn unique_tmp_path(final_path: &Path) -> PathBuf {
     parent.join(format!(".{stem}.{pid}.{}.tmp", hex::encode(random)))
 }
 
+/// Delete what [`atomic_write`]s to `final_path` that never finished left beside
+/// it: a crash mid-write leaves a temp file nothing looks for again. Only while
+/// nothing in this process can be writing `final_path`. Blocking.
+pub(crate) fn remove_unfinished_writes(final_path: &Path) {
+    let (Some(parent), Some(name)) = (final_path.parent(), final_path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        // As `unique_tmp_path` names them: `.<name>.<pid>.<32 hex digits>.tmp`.
+        let left_over = file_name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".tmp")?.split_once('.'))
+            .is_some_and(|(pid, random)| {
+                !pid.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+                    && random.len() == 32
+                    && random.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if left_over {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!("Removed a file an interrupted save of {name} left behind"),
+                Err(e) => tracing::warn!("Could not remove a file an interrupted save of {name} left behind: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod unfinished_write_tests {
+    use super::*;
+
+    #[test]
+    fn only_what_an_interrupted_save_left_goes() {
+        let dir = std::env::temp_dir().join(format!("ember-unfinished-{}-{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("store_ember.dat");
+        let left = [unique_tmp_path(&store), unique_tmp_path(&store)];
+        let kept = [
+            store.clone(),
+            dir.join("store_ember.dat.bak"),
+            dir.join("store_ember.dat.partial"),
+            dir.join(".store_ember.dat.notes.tmp"),
+            unique_tmp_path(&dir.join("known.met")),
+        ];
+        for path in left.iter().chain(&kept) {
+            std::fs::write(path, b"x").unwrap();
+        }
+        remove_unfinished_writes(&store);
+        assert!(left.iter().all(|path| !path.exists()));
+        assert!(kept.iter().all(|path| path.exists()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 const DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe",
     "bat",

@@ -890,9 +890,17 @@ impl KnownFileList {
                 live.last_ember_source_publish = live
                     .last_ember_source_publish
                     .max(record.last_ember_source_publish);
-                live.last_ember_keyword_publish = live
-                    .last_ember_keyword_publish
-                    .max(record.last_ember_keyword_publish);
+                // Not that of a file renamed while Ember was closed: it is the
+                // old name's. Another copy under another name still has its
+                // path in the index.
+                let renamed = live.file_name != record.file_name
+                    && !record.file_path.is_empty()
+                    && self.path_index.get(normalize_path_key(&record.file_path).as_str()).is_none();
+                if !renamed {
+                    live.last_ember_keyword_publish = live
+                        .last_ember_keyword_publish
+                        .max(record.last_ember_keyword_publish);
+                }
                 // Known-or-absent: an empty in-memory value is "not computed
                 // this pass", not "known to be empty".
                 if live.part_hashes.is_empty() && !record.part_hashes.is_empty() {
@@ -4425,6 +4433,34 @@ mod tests {
     /// catalog must not let that placeholder row win the history, because the
     /// absorb is also what makes the list safe to save — so whatever survives
     /// here is what gets written back over the real known.met.
+    #[test]
+    fn absorb_drops_the_keyword_stamp_of_a_file_renamed_meanwhile() {
+        let hash = sample_record().file_hash;
+        let mut on_disk = sample_record();
+        on_disk.last_ember_keyword_publish = 1_700_000_900;
+        let mut renamed = sample_record();
+        renamed.file_name = "renamed.mkv".into();
+        renamed.file_path = format!("{}-renamed", on_disk.file_path);
+        renamed.last_ember_keyword_publish = 0;
+
+        // Only the new path is there: it was renamed. With the old one beside
+        // it, it is another copy.
+        for (both, stamp) in [(false, 0), (true, 1_700_000_900)] {
+            let mut live = KnownFileList::new();
+            live.add_or_update(renamed.clone());
+            if both {
+                let mut first = sample_record();
+                first.last_ember_keyword_publish = 0;
+                live.add_or_update(first);
+            }
+            let mut disk = KnownFileList::new();
+            disk.add_or_update(on_disk.clone());
+            disk.authoritative = true;
+            live.absorb_missing_from(disk);
+            assert_eq!(live.find_by_hash(&hash).unwrap().last_ember_keyword_publish, stamp, "{both}");
+        }
+    }
+
     #[test]
     fn absorb_keeps_disk_history_over_a_placeholder_seeded_row() {
         let hash = [0x42; 16];

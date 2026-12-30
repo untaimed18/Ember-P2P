@@ -486,8 +486,9 @@ pub(in crate::network) async fn on_ember_search_tick(
             .ember_diagnostics
             .ember_dht_replica_stores_failed
             .saturating_add(ember_replicated_count(&abandoned));
+        let charge = !state.ember_batch_publish.nobody_heard(chrono::Utc::now().timestamp());
         for reference in abandoned {
-            note_ember_store_attempt_failed(state, reference, None, now);
+            note_ember_store_attempt_failed(state, reference, None, now, charge);
         }
     }
 

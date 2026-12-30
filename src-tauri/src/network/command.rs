@@ -69,6 +69,11 @@ pub(super) fn known_record_drifted(known_files: &KnownFileList, fh: &[u8; 16], f
     ) || (f.friends_only && known_files.find_by_hash(fh).is_some_and(|r| !r.friends_only))
 }
 
+/// Whether row `f` names its content otherwise than its record does.
+pub(super) fn known_record_renamed(known_files: &KnownFileList, fh: &[u8; 16], f: &FileInfo) -> bool {
+    known_files.find_by_hash(fh).is_some_and(|record| record.file_name != f.name)
+}
+
 /// Write index row `f` (hash `fh`) into known.met, keeping what the existing
 /// record knows that the row does not: the all-time counters, the share flag,
 /// the publish times, the media probe. Part hashes come from `fresh` (the
@@ -198,6 +203,11 @@ pub(super) fn write_known_record(
         media: existing.as_ref().and_then(|r| r.media.clone()),
         media_scanned: existing.as_ref().is_some_and(|r| r.media_scanned),
     });
+    // The keyword records out carry the name the file had then. Cleared
+    // outright: a record takes over a later time, but never the lack of one.
+    if existing.is_some_and(|r| r.file_name != f.name) {
+        known_files.set_last_ember_keyword_publish(&fh, 0);
+    }
 }
 
 /// The denials a reconcile records for content known.met has no record of:
@@ -3035,8 +3045,8 @@ async fn handle_command_inner(
             // Before the backlog, as the republish pass reads them: what is
             // due depends on whether the storer is selective now.
             state.ember_dht.refresh_selective_storer();
-            diag.ember_dht_republish_backlog =
-                ember_republish_backlog(state).min(u32::MAX as usize) as u32;
+            let store_totals = ember_store_totals(state);
+            diag.ember_dht_republish_backlog = store_totals.republish_due.min(u32::MAX as usize) as u32;
             diag.ember_dht_replication_paused = ember_storer_republish_paused(state);
             let (reach_open, reach_firewalled, reach_unknown) = state.ember_dht.reach_census();
             diag.ember_dht_contacts_reach_open = reach_open.min(u32::MAX as usize) as u32;
@@ -3050,30 +3060,11 @@ async fn handle_command_inner(
             });
             diag.ember_dht_active_searches = state.ember_search.active_count() as u32;
             diag.ember_dht_published_files = state.ember_published_sources.len() as u32;
-            diag.ember_dht_publishable_files = {
-                // By Ember's own rule rather than KAD's publish list, which
-                // also holds files still waiting for their BLAKE3 digest:
-                // those can never get an Ember record, so counting them left
-                // "X of Y" short for good. So did files on an unplugged drive.
-                let idx = local_index.read().await;
-                let restricted = collect_friends_only_hashes(&idx, known_files);
-                let mut seen: HashSet<String> = HashSet::new();
-                idx.all_files()
-                    .iter()
-                    .filter(|f| {
-                        is_ember_publishable(f)
-                            && kad_may_advertise_complete(f, known_files, &restricted)
-                            && seen.insert(f.hash.to_ascii_lowercase())
-                    })
-                    .count()
-                    .min(u32::MAX as usize) as u32
-            };
-            let (store_keys, store_records) = state.ember_dht.store_stats();
-            diag.ember_dht_stored_keys = store_keys as u32;
-            diag.ember_dht_stored_records = store_records as u32;
-            let (foreign_keys, foreign_records) = state.ember_dht.foreign_store_stats();
-            diag.ember_dht_stored_for_others_keys = foreign_keys as u32;
-            diag.ember_dht_stored_for_others_records = foreign_records as u32;
+            diag.ember_dht_publishable_files = ember_publishable_total(state, local_index, known_files).await;
+            diag.ember_dht_stored_keys = store_totals.keys as u32;
+            diag.ember_dht_stored_records = store_totals.records as u32;
+            diag.ember_dht_stored_for_others_keys = store_totals.foreign_keys as u32;
+            diag.ember_dht_stored_for_others_records = store_totals.foreign_records as u32;
             let (store_bytes, store_byte_limit) = state.ember_dht.store_byte_usage();
             diag.ember_dht_store_bytes = store_bytes as u64;
             diag.ember_dht_store_byte_limit = store_byte_limit as u64;
@@ -5665,6 +5656,7 @@ async fn handle_command_inner(
             // this observation but lands later on the blocking pool, so a
             // share the user makes in between must win over it.
             let intent_ticket = crate::storage::share_intent::write_ticket();
+            state.ember_publishable_total = None;
             let mut index_hashes: HashSet<[u8; 16]> = HashSet::new();
             // Of content with no record yet: the unshared rows, and the hashes
             // of the shared ones.
@@ -5729,8 +5721,14 @@ async fn handle_command_inner(
                 let mut fresh = fresh_part_hashes.write().await;
                 drain_fresh_part_hashes(&mut fresh, &index_hashes, &drifted_hashes)
             };
+            let mut renamed: HashSet<[u8; 16]> = HashSet::new();
             for (fh, f) in &drifted {
                 let fh = *fh;
+                // Before known.met is read a second copy under another name
+                // would look like a rename, being compared with the first.
+                if known_files.is_authoritative() && known_record_renamed(known_files, &fh, f) {
+                    renamed.insert(fh);
+                }
                 write_known_record(known_files, fh, f, &mut fresh_for_drifted, denied_now.contains(&fh));
                 // Real BLAKE3 just landed (or was refreshed) — drop publish
                 // timers so the next tick advertises the digest instead of
@@ -5742,6 +5740,16 @@ async fn handle_command_inner(
                     state.ember_keyword_publish_unix.remove(&fh);
                 }
             }
+            // Everything under the old name goes, a round under way included,
+            // or its answer would mark the file published for twelve hours. The
+            // badge stays: the file is still published.
+            let lit: Vec<[u8; 16]> = renamed
+                .iter()
+                .filter(|hash| state.ember_published_sources.contains(*hash))
+                .copied()
+                .collect();
+            retract_ember_publish(state, known_files, &renamed);
+            state.ember_published_sources.extend(lit);
             // A lift that failed is withheld until its caller has put the row
             // back, which this pass sees.
             if state.catalog_commits.has_failed_lifts() {
@@ -7711,6 +7719,28 @@ mod reconcile_helper_tests {
             assert!(chosen(&at(name)), "{name}");
         }
         assert!(chosen(&format!("{root}-elsewhere{sep}any.bin")), "no list has a say there");
+    }
+
+    /// A new name makes the keyword records due again, as they carry the old one.
+    #[test]
+    fn a_renamed_file_loses_its_keyword_stamp_and_no_other() {
+        let _lock = crate::storage::share_intent::test_store_lock();
+        let hash = [0xD6; 16];
+        let (mut known, mut fresh) = (KnownFileList::new(), HashMap::new());
+        let row = library_row(hash, "/a.bin", true);
+        write_known_record(&mut known, hash, &row, &mut fresh, false);
+        known.set_last_ember_keyword_publish(&hash, 77);
+        known.set_last_ember_source_publish(&hash, 78);
+
+        assert!(!known_record_renamed(&known, &hash, &row));
+        write_known_record(&mut known, hash, &row, &mut fresh, false);
+        assert_eq!(known.find_by_hash(&hash).unwrap().last_ember_keyword_publish, 77);
+
+        let renamed = FileInfo { name: "b.bin".into(), path: "/b.bin".into(), ..row };
+        assert!(known_record_renamed(&known, &hash, &renamed));
+        write_known_record(&mut known, hash, &renamed, &mut fresh, false);
+        let record = known.find_by_hash(&hash).unwrap();
+        assert_eq!((record.last_ember_keyword_publish, record.last_ember_source_publish), (0, 78));
     }
 
     #[test]

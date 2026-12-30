@@ -507,9 +507,7 @@ impl Sim {
                 };
                 // As `run_ember_maintenance` does: offered to storers that
                 // answer offers, sent whole to the rest.
-                let (offer_to, send_to): (Vec<_>, Vec<_>) = targets
-                    .into_iter()
-                    .partition(|c| node.dht.peer_answers_store_offers(&c.node_id));
+                let (offer_to, send_to) = node.dht.split_by_offer(&batched.record, targets);
                 let sent = send_to.is_empty() || node.replication.enqueue(&send_to, reference, batched.clone());
                 let offered = offer_to.iter().all(|contact| {
                     node.offers.enqueue(

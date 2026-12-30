@@ -704,8 +704,8 @@ fn decode_media_trailer(data: &[u8]) -> Option<crate::types::MediaMetadata> {
 /// Cheap on purpose: this runs once per candidate record per inbound
 /// `FIND_VALUE`, on the task that also drives eD2K and KAD, and a hot key can
 /// hold a thousand of them. Size is a fixed offset; the type is inferred from the
-/// name's extension with the same function the searcher used to name it, so the
-/// two sides cannot disagree about what `Video` means.
+/// name's extension by this build's own list. A searcher on another build may
+/// know more extensions, and then a type filter misses those files here.
 ///
 /// Unverified bytes decide only what we *decline* to send. A forged body can
 /// therefore keep itself out of an answer, which costs it nothing it could not

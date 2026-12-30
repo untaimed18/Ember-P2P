@@ -803,6 +803,48 @@ pub(super) fn sync_ember_publish_to_known(
     sync_ember_keyword_publish_to_known(keyword_unix, known_files);
 }
 
+/// How long the count of files Ember can publish is kept. Counting them walks
+/// the whole library, and the Ember page asks every 2.5 seconds.
+const EMBER_PUBLISHABLE_TOTAL_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many files of the library Ember can publish, for the Ember page: up to
+/// [`EMBER_PUBLISHABLE_TOTAL_KEPT`] old, but never from before the shares last
+/// changed.
+pub(super) async fn ember_publishable_total(
+    state: &mut NetworkState,
+    local_index: &Arc<RwLock<LocalIndex>>,
+    known_files: &KnownFileList,
+) -> u32 {
+    if let Some((at, total)) = state.ember_publishable_total {
+        if at.elapsed() < EMBER_PUBLISHABLE_TOTAL_KEPT {
+            return total;
+        }
+    }
+    let total = {
+        // By Ember's own rule rather than KAD's publish list, which also holds
+        // files still waiting for their BLAKE3 digest: those can never get an
+        // Ember record, so counting them left "X of Y" short for good. So did
+        // files on an unplugged drive.
+        let idx = local_index.read().await;
+        let restricted = collect_friends_only_hashes(&idx, known_files);
+        let mut seen: HashSet<String> = HashSet::new();
+        idx.all_files()
+            .iter()
+            .filter(|f| {
+                is_ember_publishable(f)
+                    && kad_may_advertise_complete(f, known_files, &restricted)
+                    && seen.insert(f.hash.to_ascii_lowercase())
+            })
+            .count()
+            .min(u32::MAX as usize) as u32
+    };
+    // Before known.met is read none may be published, which is no count to keep.
+    if known_files.is_authoritative() {
+        state.ember_publishable_total = Some((std::time::Instant::now(), total));
+    }
+    total
+}
+
 /// Least time between two republishes of the library over a changed port or
 /// verdict, so one that keeps changing cannot republish it every few minutes.
 const EMBER_REACH_REPUBLISH_FLOOR_SECS: i64 = 600;
@@ -2928,14 +2970,16 @@ pub(super) const KEY_RECORD_LOOKUP_TRIES: u8 = 2;
 pub(super) const KEY_RECORD_MIN_LOOKUPS: usize = 2;
 pub(super) const KEY_RECORD_MAX_LOOKUPS: usize = 8;
 
-/// Lookups for our own room presence started per maintenance cycle, apart from
-/// those of key epochs, as presence cannot wait behind a large room's renewal.
+/// Lookups for our own room presence, and for the listings, snapshots and
+/// settings of rooms we run, started per maintenance cycle. Apart from those of
+/// key epochs, as none of these can wait behind a large room's renewal.
 ///
-/// As many as rooms announced in a cycle (`maybe_publish_channel_presence`), so
-/// none falls behind: a user in fifty rooms asks for some three or four a
-/// minute, since a key lasts [`ember::channel::PRESENCE_EPOCH_SECS`] and what
-/// its lookup found serves every announce under it.
-pub(super) const PRESENCE_LOOKUPS_PER_CYCLE: usize = 4;
+/// Four are as many as rooms announced in a cycle
+/// (`maybe_publish_channel_presence`), so none falls behind: a user in fifty
+/// rooms asks for some three or four a minute, since a key lasts
+/// [`ember::channel::PRESENCE_EPOCH_SECS`] and what its lookup found serves
+/// every announce under it. The rest are for the others.
+pub(super) const PRESENCE_LOOKUPS_PER_CYCLE: usize = 8;
 
 /// How long a held presence record waits for its lookup: until the next announce,
 /// which holds a newer one, usually under another key.
@@ -2970,6 +3014,14 @@ impl KeyRecordHold {
         self.records
             .iter()
             .all(|record| channel_kind_from_data(&record.data) == Some(CHANNEL_KIND_PRESENCE))
+    }
+
+    /// Whether it holds a key epoch, of which a large room has hundreds.
+    pub(super) fn is_epoch(&self) -> bool {
+        use ember::dht::publish::{channel_kind_from_data, CHANNEL_KIND_EPOCH};
+        self.records
+            .iter()
+            .any(|record| channel_kind_from_data(&record.data) == Some(CHANNEL_KIND_EPOCH))
     }
 }
 
@@ -3086,7 +3138,7 @@ pub(super) fn note_key_record_lookup_landed(
     contacts: &[ember::dht::EmberContact],
 ) {
     let now = chrono::Utc::now().timestamp();
-    if !contacts.is_empty() && state.ember_key_record_holds.get(&key).is_some_and(KeyRecordHold::is_presence) {
+    if !contacts.is_empty() && state.ember_key_record_holds.get(&key).is_some_and(|hold| !hold.is_epoch()) {
         file_ember_publish_targets(state, key, contacts.to_vec(), now);
     }
     note_key_record_lookup_landed_in(
@@ -3151,8 +3203,8 @@ pub(super) fn take_next_key_record_in(
     epochs_left: usize,
 ) -> Option<[u8; 16]> {
     let at = queue.iter().position(|key| match holds.get(key) {
-        Some(hold) if hold.is_presence() => presence_left > 0,
-        Some(_) => epochs_left > 0,
+        Some(hold) if hold.is_epoch() => epochs_left > 0,
+        Some(_) => presence_left > 0,
         None => true,
     })?;
     queue.remove(at)
@@ -3249,7 +3301,7 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
     let presence_queued = state
         .ember_key_record_queue
         .iter()
-        .filter(|key| holds.get(*key).is_some_and(KeyRecordHold::is_presence))
+        .filter(|key| holds.get(*key).is_some_and(|hold| !hold.is_epoch()))
         .count();
     let mut presence_left = PRESENCE_LOOKUPS_PER_CYCLE;
     let mut epochs_left = key_record_lookups_this_cycle(state.ember_key_record_queue.len() - presence_queued);
@@ -3265,7 +3317,7 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
         ) else {
             break;
         };
-        let Some(presence) = state.ember_key_record_holds.get(&key).map(KeyRecordHold::is_presence) else {
+        let Some(epoch) = state.ember_key_record_holds.get(&key).map(KeyRecordHold::is_epoch) else {
             continue;
         };
         if !key_record_needs_lookup_in(table_is_network, &state.ember_publish_targets, key, now) {
@@ -3282,10 +3334,10 @@ pub(super) async fn start_key_record_lookups(socket: &UdpSocket, state: &mut Net
         }
         match start_ember_background_find_node(state, ember::dht::EmberNodeId(key)) {
             Some(search_id) => {
-                if presence {
-                    presence_left -= 1;
-                } else {
+                if epoch {
                     epochs_left -= 1;
+                } else {
+                    presence_left -= 1;
                 }
                 if let Some(hold) = state.ember_key_record_holds.get_mut(&key) {
                     hold.lookups = hold.lookups.saturating_add(1);
@@ -3923,6 +3975,9 @@ pub(super) fn retract_ember_publish(
     for key in awaiting_buddy {
         state.ember_pending_proxy_overlay.remove(&key);
     }
+    state
+        .ember_publish_refusals
+        .retain(|reference, _| !file_hashes.contains(&reference.file_hash));
     for file_hash in file_hashes {
         for kind in [EmberPublishKind::Keyword, EmberPublishKind::Source] {
             state.ember_publish_unplaced.remove(&(*file_hash, kind));
@@ -3932,7 +3987,6 @@ pub(super) fn retract_ember_publish(
         }
         state.ember_keyword_retry_keys.remove(file_hash);
         state.ember_keyword_retries_spent.remove(file_hash);
-        state.ember_publish_refusals.retain(|reference, _| reference.file_hash != *file_hash);
         state.ember_published_sources.remove(file_hash);
         state.ember_source_publish_at.remove(file_hash);
         state.ember_record_buddies.remove(file_hash);
@@ -5230,8 +5284,9 @@ pub(super) async fn send_ember_callback_req(
 }
 
 /// How often the per-keyword allowance is worked out again from the library,
-/// short of the publishable count changing, which redoes it at once. Renames are
-/// what this catches; at worst a renamed file waits this long for its new word.
+/// short of the count of files kept published changing, which redoes it at once.
+/// Renames are what this catches, and files that took another's place among
+/// those kept; at worst one waits this long for its word.
 const EMBER_KEYWORD_CAP_REBUILD: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Our files allowed under each keyword that more of them carry than a storer
@@ -5389,19 +5444,6 @@ pub(super) async fn maybe_publish_ember_keywords(
                 .map(|word| ember::dht::search::keyword_hash(word))
                 .collect()
         };
-        if publishable != state.ember_keyword_cap_files
-            || state
-                .ember_keyword_cap_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= EMBER_KEYWORD_CAP_REBUILD)
-        {
-            state.ember_keyword_cap = ember_keyword_cap_from(
-                publishable_files
-                    .iter()
-                    .map(|&(i, hash)| (hash, signed_keys(i, &hash).into_iter().collect())),
-            );
-            state.ember_keyword_cap_at = Some(now);
-            state.ember_keyword_cap_files = publishable;
-        }
         let peers = ember_publishable_peer_count(state);
         let pace = ember_publish_pace(state);
         let deliverable = ember_deliverable_records_per_tick(peers, pace);
@@ -5410,12 +5452,30 @@ pub(super) async fn maybe_publish_ember_keywords(
             ember_continuous_capacity(ember_keyword_sustained_per_tick(deliverable), EMBER_KEYWORD_RECORD_TTL),
         );
         state.ember_kept_keyword_capacity = Some(capacity);
+        let kept = ember_kept_files(candidates, capacity);
         let mut kept_files = publishable;
-        if let Some(kept) = ember_kept_files(candidates, capacity) {
+        if let Some(kept) = &kept {
             let before = ranked.len();
             ranked.retain(|(_, _, hash)| kept.contains(hash));
             state.ember_publish_pass.left_out += before - ranked.len();
             kept_files = kept.len();
+        }
+        // Shared out among the files kept on alone: a place under a crowded
+        // word given to one that is never sent is a place lost. It is also what
+        // keeps this short for a library many times what the network can hold.
+        if kept_files != state.ember_keyword_cap_files
+            || state
+                .ember_keyword_cap_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= EMBER_KEYWORD_CAP_REBUILD)
+        {
+            state.ember_keyword_cap = ember_keyword_cap_from(
+                publishable_files
+                    .iter()
+                    .filter(|(_, hash)| kept.as_ref().is_none_or(|kept| kept.contains(hash)))
+                    .map(|&(i, hash)| (hash, signed_keys(i, &hash).into_iter().collect())),
+            );
+            state.ember_keyword_cap_at = Some(now);
+            state.ember_keyword_cap_files = kept_files;
         }
         ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         state.ember_publish_pass.due += ranked.len();
