@@ -97,9 +97,21 @@ pub const PRESENCE_FETCH_SECS: i64 = 5 * 60;
 /// number for the case the user is actually watching: a room with nobody else
 /// in it yet is either one they have just joined or one somebody is about to
 /// arrive in, and until presence names a second member there is no one to
-/// gossip to, so chat cannot move either. Costs one extra walk every twenty
-/// seconds per empty room, and stops as soon as the room has anyone in it.
+/// gossip to, so chat cannot move either. Costs two walks every twenty seconds
+/// per empty room, so it slows down once a room stays empty (see
+/// [`presence_fetch_empty_secs`]).
 pub const PRESENCE_FETCH_EMPTY_SECS: i64 = 20;
+
+/// The wait after `empty_looks` looks in a row that found nobody else: doubling
+/// up to the interval of a settled room. Some thirty empty rooms asked about
+/// every twenty seconds took most of the room there is for lookups the user did
+/// not start, which downloads and publishing need too. Members still announce
+/// themselves as often, so two who both slowed down find each other within the
+/// longest wait.
+pub fn presence_fetch_empty_secs(empty_looks: u32) -> i64 {
+    let doublings = empty_looks.saturating_sub(1).min(4);
+    (PRESENCE_FETCH_EMPTY_SECS << doublings).min(PRESENCE_FETCH_SECS)
+}
 /// A member is treated as present — and eligible as a gossip neighbor —
 /// if their last announcement is this recent. Two republish intervals so one
 /// missed announce does not drop them, matching the roster presence dot.

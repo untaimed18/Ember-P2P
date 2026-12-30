@@ -3820,6 +3820,7 @@ async fn handle_command_inner(
                 return;
             };
             let now = chrono::Utc::now().timestamp();
+            state.channel_presence_empty_looks.remove(&channel_id);
             start_channel_presence_fetch(socket, state, db, &ch, channel_id, now).await;
         }
 
@@ -3831,6 +3832,7 @@ async fn handle_command_inner(
             state.channel_roster_cache = None;
             state.channel_view_cache.remove(&channel_id);
             state.channel_epoch_fetch_at.remove(&channel_id);
+            state.channel_presence_empty_looks.remove(&channel_id);
             let _ = app_handle.emit(
                 "ember:channel-moderation",
                 serde_json::json!({ "channel_id": hex::encode(channel_id) }),
@@ -3883,6 +3885,7 @@ async fn handle_command_inner(
             let Some(channel_id) = channel_id else {
                 return;
             };
+            state.channel_presence_empty_looks.remove(&channel_id);
             // Drop this room's catch-up stamps so the next history-sync tick
             // asks again. Opening a fifth room used to wait out the 5-minute
             // gate while looking empty. Only stamps past the focus interval

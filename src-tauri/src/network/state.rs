@@ -1765,6 +1765,9 @@ pub(super) struct NetworkState {
     pub(super) channel_moderation_look_read: HashMap<[u8; 16], bool>,
     /// Last presence FIND_VALUE start per channel.
     pub(super) channel_presence_fetch_at: HashMap<[u8; 16], i64>,
+    /// Looks in a row that found nobody else in a room not on screen, for how
+    /// long the next one waits. Opening or joining the room starts it over.
+    pub(super) channel_presence_empty_looks: HashMap<[u8; 16], u32>,
     /// The one room the user currently has open, if any.
     ///
     /// Presence costs are paid per room, and a user who has joined thirty of

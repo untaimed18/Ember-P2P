@@ -4389,8 +4389,8 @@ fn a_saturated_relay_budget_cannot_swallow_what_the_user_typed() {
 /// recently, which is the empty-room poll case.
 #[test]
 fn an_empty_room_asks_for_its_roster_far_sooner_than_a_settled_one() {
-    let empty = channel_presence_interval(1, false);
-    let settled = channel_presence_interval(4, false);
+    let empty = channel_presence_interval(1, false, 0);
+    let settled = channel_presence_interval(4, false, 0);
 
     assert_eq!(empty, ember::channel::PRESENCE_FETCH_EMPTY_SECS);
     assert_eq!(settled, ember::channel::PRESENCE_FETCH_SECS);
@@ -4400,11 +4400,21 @@ fn an_empty_room_asks_for_its_roster_far_sooner_than_a_settled_one() {
     );
     // Zero should not be reachable — we write our own member row on join —
     // but it is the same "nobody else" situation if it ever is.
-    assert_eq!(channel_presence_interval(0, false), empty);
+    assert_eq!(channel_presence_interval(0, false, 0), empty);
     assert!(
         empty < ember::channel::PRESENCE_REPUBLISH_SECS,
         "asking less often than members announce would miss arrivals"
     );
+}
+
+/// A room that stays empty is asked about less and less, down to the settled
+/// interval, unless it is on screen.
+#[test]
+fn an_empty_room_is_asked_about_less_and_less() {
+    let waits = [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|looks| channel_presence_interval(1, false, looks));
+    assert_eq!(waits, [20, 20, 40, 80, 160, 300, 300, 300]);
+    assert_eq!(channel_presence_interval(1, true, 9), ember::channel::PRESENCE_FETCH_FOCUSED_SECS);
+    assert_eq!(channel_presence_interval(4, false, 9), ember::channel::PRESENCE_FETCH_SECS);
 }
 
 /// The room on screen is walked at the watched rate however settled it is.
@@ -4416,11 +4426,11 @@ fn an_empty_room_asks_for_its_roster_far_sooner_than_a_settled_one() {
 #[test]
 fn the_room_on_screen_is_walked_at_the_watched_rate() {
     assert_eq!(
-        channel_presence_interval(40, true),
+        channel_presence_interval(40, true, 0),
         ember::channel::PRESENCE_FETCH_FOCUSED_SECS
     );
     assert!(
-        channel_presence_interval(40, true) < channel_presence_interval(40, false),
+        channel_presence_interval(40, true, 0) < channel_presence_interval(40, false, 0),
         "focus has to beat the settled interval or naming the open room buys nothing"
     );
 }

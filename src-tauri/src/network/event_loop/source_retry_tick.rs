@@ -16,6 +16,84 @@ fn tick_due(at: std::time::Instant, now: std::time::Instant, interval: std::time
     now.saturating_duration_since(at) + TICK_SLACK >= interval
 }
 
+/// The downloads due a source lookup on the Ember DHT, each once, in the order
+/// given.
+fn ember_lookups_due(
+    candidates: impl Iterator<Item = (String, String)>,
+    asked: &HashMap<String, (std::time::Instant, u32)>,
+    wants_more: impl Fn(&[u8; 16]) -> bool,
+    now: std::time::Instant,
+) -> Vec<(String, [u8; 16])> {
+    let mut seen = HashSet::new();
+    candidates
+        .filter(|(tid, _)| seen.insert(tid.clone()))
+        .filter(|(tid, _)| {
+            asked
+                .get(tid)
+                .is_none_or(|&(at, count)| tick_due(at, now, ember_source_search_interval(count)))
+        })
+        .filter_map(|(tid, hash)| Some((tid, parse_ed2k_hash16(&hash)?)))
+        .filter(|(_, hash)| wants_more(hash))
+        .collect()
+}
+
+/// Look sources up on the Ember DHT, for running downloads and for those still
+/// waiting for their first source. It needs neither KAD nor an eD2K server, so
+/// it runs ahead of the gate on them; behind it, a download on Ember alone was
+/// never looked up again. What it finds is injected by `handle_epx_sources`.
+async fn sweep_ember_sources(
+    udp_socket: &Arc<UdpSocket>,
+    state: &mut NetworkState,
+    settings: &AppSettings,
+    transfer_manager: &Arc<RwLock<TransferManager>>,
+    source_manager: &Arc<RwLock<SourceManager>>,
+    tick_now: std::time::Instant,
+) {
+    const MAX_EMBER_SOURCE_SEARCHES_PER_TICK: usize = 5;
+    // A peer that has answered, not only saved contacts: this runs seconds after
+    // launch, and lookups nobody can answer would use up the quick ones.
+    if !settings.ember_native_enabled || ember_publishable_peer_count(state) == 0 {
+        return;
+    }
+    // Drop the clocks of downloads that are gone, so the map can't grow without
+    // bound across a long session.
+    let (active, pending) = (&state.active_source_senders, &state.pending_downloads);
+    state
+        .ember_source_search_state
+        .retain(|tid, _| active.contains_key(tid) || pending.contains_key(tid));
+
+    let due = {
+        let mgr = transfer_manager.read().await;
+        let sm = source_manager.read().await;
+        let running = state
+            .active_source_senders
+            .keys()
+            .filter_map(|tid| mgr.get_transfer(tid).map(|t| (tid.clone(), t.file_hash.clone())));
+        let waiting = state.pending_downloads.iter().map(|(tid, pd)| (tid.clone(), pd.file_hash.clone()));
+        ember_lookups_due(
+            running.chain(waiting),
+            &state.ember_source_search_state,
+            |hash| sm.wants_more_sources(hash),
+            tick_now,
+        )
+    };
+
+    let mut started = 0usize;
+    for (tid, hash) in due {
+        if started >= MAX_EMBER_SOURCE_SEARCHES_PER_TICK {
+            break;
+        }
+        if start_ember_source_search(udp_socket, state, &tid, hash).await {
+            state
+                .ember_source_search_state
+                .entry(tid)
+                .and_modify(|e| *e = (tick_now, e.1 + 1))
+                .or_insert((tick_now, 1));
+            started += 1;
+        }
+    }
+}
+
 /// Whether a peer called back now could not be asked for `file_hash`.
 pub(super) fn callback_would_be_wasted(
     transfer_id: &str,
@@ -694,16 +772,10 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
-    // Skip source searches and warm-start dials until KAD is
-    // Connected or an eD2k server session exists. `Connecting`
-    // (nodes.dat bootstrap) must not count — otherwise restored
-    // downloads dial cached HighIDs and fire FindSource/UDP
-    // before either network is usable.
+    sweep_ember_sources(udp_socket, state, settings, transfer_manager, source_manager, tick_now).await;
+
     state.waits_for_disk_room.clear();
-    if !network_ready_for_sources(state) {
-        transfer_manager.write().await.forget_idle_downloads();
-        return;
-    }
+    let network_ready = network_ready_for_sources(state);
 
     adopt_running_kad_source_searches(
         &mut state.active_kad_search_state,
@@ -820,6 +892,9 @@ pub(in crate::network) async fn on_source_retry_tick(
                 state.waits_for_disk_room.insert(t.id.clone());
                 continue;
             }
+            if !network_ready {
+                continue;
+            }
             let started = try_start_pending_download_from_known_sources(
                 state,
                 &t.id,
@@ -846,6 +921,16 @@ pub(in crate::network) async fn on_source_retry_tick(
                 part_volumes.promise(&t.id, needed);
             }
         }
+    }
+
+    // Skip source searches and warm-start dials until KAD is Connected or an
+    // eD2k server session exists. `Connecting` (nodes.dat bootstrap) must not
+    // count — otherwise restored downloads dial cached HighIDs and fire
+    // FindSource/UDP before either network is usable. Below the check for disk
+    // space, as a source from the Ember DHT starts a download without them.
+    if !network_ready {
+        transfer_manager.write().await.forget_idle_downloads();
+        return;
     }
 
     // Sources a server named are not counted on a queued row as KAD's are.
@@ -2123,96 +2208,6 @@ pub(in crate::network) async fn on_source_retry_tick(
         }
     }
 
-    // Ember DHT source discovery for downloads (slice 9). Gated on
-    // the Ember transport + overlay peers (routing table or firsthand
-    // session contacts the table refused). Independent of KAD.
-    // Covers BOTH active downloads (live source sender) and pending
-    // no-seed downloads still hunting for their first source (the
-    // "download by hash" case); results inject via handle_epx_sources.
-    if settings.ember_native_enabled && ember_overlay_contact_count(state) > 0 {
-        const MAX_EMBER_SOURCE_SEARCHES_PER_TICK: usize = 5;
-        // Drop throttle state for downloads that are entirely gone
-        // (neither active nor pending) so the map can't grow without
-        // bound across a long session.
-        let stale_ember: Vec<String> = state
-            .ember_source_search_state
-            .keys()
-            .filter(|tid| {
-                !state.active_source_senders.contains_key(*tid)
-                    && !state.pending_downloads.contains_key(*tid)
-            })
-            .cloned()
-            .collect();
-        for tid in stale_ember {
-            state.ember_source_search_state.remove(&tid);
-        }
-
-        let ember_needing: Vec<(String, [u8; 16])> = {
-            let mgr = transfer_manager.read().await;
-            let sm = source_manager.read().await;
-            let mut out: Vec<(String, [u8; 16])> = Vec::new();
-            let mut seen: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-
-            // (transfer_id, file_hash_hex) candidates: active
-            // downloads (live source sender) first, then pending
-            // no-seed downloads. Clone out so the map borrows drop
-            // before the backoff/cap filtering below.
-            let mut candidates: Vec<(String, String)> = Vec::new();
-            for tid in state.active_source_senders.keys() {
-                if let Some(t) = mgr.get_transfer(tid) {
-                    candidates.push((tid.clone(), t.file_hash.clone()));
-                }
-            }
-            for (tid, pd) in &state.pending_downloads {
-                candidates.push((tid.clone(), pd.file_hash.clone()));
-            }
-
-            for (tid, hash_hex) in candidates {
-                if !seen.insert(tid.clone()) {
-                    continue;
-                }
-                let Some(fh) = hex::decode(&hash_hex)
-                    .ok()
-                    .and_then(|v| <[u8; 16]>::try_from(v).ok())
-                else {
-                    continue;
-                };
-                if state
-                    .ember_source_search_state
-                    .get(&tid)
-                    .is_some_and(|&(at, count)| {
-                        !tick_due(at, tick_now, ember_source_search_interval(count))
-                    })
-                {
-                    continue;
-                }
-                // Already saturated with sources — don't spend a DHT
-                // lookup we don't need.
-                if !sm.wants_more_sources(&fh) {
-                    continue;
-                }
-                out.push((tid, fh));
-            }
-            out
-        };
-        let mut ember_started = 0usize;
-        for (tid, fh) in ember_needing {
-            if ember_started >= MAX_EMBER_SOURCE_SEARCHES_PER_TICK {
-                break;
-            }
-            if start_ember_source_search(udp_socket, state, &tid, fh).await {
-                let started = tick_now;
-                state
-                    .ember_source_search_state
-                    .entry(tid)
-                    .and_modify(|e| *e = (started, e.1 + 1))
-                    .or_insert((started, 1));
-                ember_started += 1;
-            }
-        }
-    }
-
     // Starved-download server re-ask. For ACTIVE downloads with zero
     // throughput — the initial source set is dead (all HighID sources
     // reset, all KAD callbacks unanswered) — the connected server is
@@ -2437,7 +2432,8 @@ pub(in crate::network) async fn on_source_retry_tick(
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_running_kad_source_searches, ed2k, index_queued_sources, tick_due, upload_server, SearchId,
+        adopt_running_kad_source_searches, ed2k, ember_lookups_due, index_queued_sources, tick_due, upload_server,
+        SearchId,
     };
     use std::collections::HashMap;
     use std::net::Ipv4Addr;
@@ -2493,6 +2489,31 @@ mod tests {
         assert_eq!(matched(&pfs), Some(file), "being dialled");
         pfs.set_failed_with_penalty(ip, 4662, 1, None);
         assert_eq!(matched(&pfs), None);
+    }
+
+    /// Each download is looked up once a sweep, when its own clock says so and
+    /// it has use for more sources.
+    #[test]
+    fn only_downloads_due_an_ember_lookup_get_one() {
+        let t0 = Instant::now();
+        let of = |id: &str, byte: u8| (id.to_string(), hex::encode([byte; 16]));
+        let asked = HashMap::from([("asked".to_string(), (t0, 1))]);
+        let candidates = || {
+            [
+                of("new", 1),
+                of("asked", 2),
+                of("new", 1),
+                ("bad".to_string(), "not a hash".to_string()),
+                of("full", 9),
+            ]
+            .into_iter()
+        };
+        let due = |after| {
+            let due = ember_lookups_due(candidates(), &asked, |hash| hash[0] != 9, t0 + Duration::from_secs(after));
+            due.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(due(20), ["new"]);
+        assert_eq!(due(30), ["new", "asked"]);
     }
 
     #[test]

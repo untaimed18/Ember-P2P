@@ -35,8 +35,9 @@ use crate::network::NetworkCommand;
 use crate::storage::database::{Database, RecoveredChannel};
 use crate::storage::identity::NodeIdentity;
 
-/// How long one lookup may take before its answer counts as unknown.
-const PROBE_TIMEOUT_MS: u64 = 12_000;
+/// How long one lookup may take. What it found by then still counts, though
+/// never as proof of what it did not find.
+const PROBE_TIMEOUT_MS: u64 = 30_000;
 /// Nodes that must have answered a lookup that found nothing before it is
 /// taken to mean nothing is there. Counted from the walk itself, not from the
 /// routing table, which can be full of contacts that left while this device
@@ -58,6 +59,24 @@ const OWN_EPOCH_LOOKAHEAD: i64 = 4;
 /// Ember runs. Before their snapshots lapse, and well before members start
 /// counting the owner as gone.
 const UNSETTLED_RETRY_SECS: u64 = 6 * 60 * 60;
+
+/// How soon, and how many times in a row, a look that left something open is
+/// repeated first. A device just restored is waiting for its rooms, and what it
+/// could not reach is often only a busy minute away.
+const UNSETTLED_QUICK_RETRY_SECS: u64 = 10 * 60;
+const UNSETTLED_QUICK_TRIES: u32 = 6;
+
+/// The wait after `tries` looks in a row that left something open. `confirmed`
+/// when the last one read the whole list.
+fn unsettled_wait(tries: u32, confirmed: bool) -> u64 {
+    if tries <= UNSETTLED_QUICK_TRIES {
+        UNSETTLED_QUICK_RETRY_SECS
+    } else if confirmed {
+        UNSETTLED_RETRY_SECS
+    } else {
+        UNSETTLED_RETRY_SECS / 6
+    }
+}
 
 /// The longest the list goes unread once everything in it is settled. The
 /// identity may run on another device too, which publishes a list of its own
@@ -152,6 +171,9 @@ pub(crate) enum Probe {
     /// What came back, and whether enough of the network answered for what
     /// is missing from it to count as missing.
     Found(Vec<Vec<u8>>, bool),
+    /// What had come back when the lookup ran out of time: proof of what is
+    /// there, never of what is not.
+    CutShort(Vec<Vec<u8>>),
     Absent,
     Unknown,
 }
@@ -225,9 +247,14 @@ impl RecoveryEnv for AppState {
 impl Probe {
     fn records(&self) -> &[Vec<u8>] {
         match self {
-            Probe::Found(records, _) => records,
+            Probe::Found(records, _) | Probe::CutShort(records) => records,
             _ => &[],
         }
+    }
+
+    /// Whether the lookup ran to its end.
+    fn finished(&self) -> bool {
+        matches!(self, Probe::Found(..) | Probe::Absent)
     }
 
     /// Whether enough of the network answered for what this did not return
@@ -240,49 +267,19 @@ impl Probe {
 
 /// One DHT lookup, told apart into "here", "not here" and "cannot say".
 async fn probe(state: &AppState, key: [u8; 16], publisher: Option<[u8; 32]>) -> Probe {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if state
-        .network_tx
-        .try_send(NetworkCommand::FindEmberKeys {
-            keys: vec![key],
-            publisher,
-            lookup: crate::network::ember::dht::search::RawLookup::Exhaustive,
-            tx,
-        })
-        .is_err()
-    {
-        return Probe::Unknown;
-    }
-    let pending = match tokio::time::timeout(
-        std::time::Duration::from_millis(PROBE_TIMEOUT_MS),
-        rx,
-    )
-    .await
-    {
-        Ok(Ok(Ok(pending))) => pending,
-        _ => return Probe::Unknown,
-    };
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(PROBE_TIMEOUT_MS),
-        pending.answer_rx,
-    )
-    .await
-    {
-        Ok(Ok(answer)) => {
-            let enough = answer.finished && answer.responded >= MIN_RESPONDERS_FOR_ABSENCE;
-            match answer.records {
-                records if !records.is_empty() => Probe::Found(records, enough),
-                _ if enough => Probe::Absent,
-                _ => Probe::Unknown,
-            }
-        }
-        Ok(Err(_)) => Probe::Unknown,
-        Err(_) => {
-            let _ = state.network_tx.try_send(NetworkCommand::CancelEmberSearch {
-                search_id: pending.search_id,
-            });
-            Probe::Unknown
-        }
+    let lookup = crate::network::ember::dht::search::RawLookup::Exhaustive;
+    crate::commands::channels::find_raw_key(state, key, publisher, lookup, PROBE_TIMEOUT_MS)
+        .await
+        .map_or(Probe::Unknown, probe_of)
+}
+
+fn probe_of(find: crate::commands::channels::RawFind) -> Probe {
+    let enough = find.finished && find.responded >= MIN_RESPONDERS_FOR_ABSENCE;
+    match (find.blobs.is_empty(), find.finished) {
+        (true, _) if enough => Probe::Absent,
+        (true, _) => Probe::Unknown,
+        (false, true) => Probe::Found(find.blobs, enough),
+        (false, false) => Probe::CutShort(find.blobs),
     }
 }
 
@@ -476,18 +473,19 @@ async fn restore_room<E: RecoveryEnv>(
     // until the owner renames the room; members keep the name they have.
     let known_name = match snapshot.tail.room_name.clone() {
         Some(name) if !name.trim().is_empty() => Some(name),
-        _ if !private => match env.probe(channel::index_key_for_channel(&ident.channel_id), None).await {
-            Probe::Found(records, _) => listed_name(&records, ident),
-            Probe::Absent => None,
+        _ if !private => {
+            let found = env.probe(channel::index_key_for_channel(&ident.channel_id), None).await;
+            let listed = listed_name(found.records(), ident);
             // Asked and not answered is not "unnamed": a stand-in would stop
             // the listing and the name claim being renewed for good.
-            Probe::Unknown => {
+            if listed.is_none() && !found.finished() {
                 return Err(coded(
                     "channels_recover_unavailable",
                     "Could not reach enough of the network to read the room's listing",
-                ))
+                ));
             }
-        },
+            listed
+        }
         _ => None,
     };
     let name_unknown = known_name.is_none();
@@ -624,7 +622,7 @@ async fn catch_up_own_epochs<E: RecoveryEnv>(env: &E, ident: &ChannelIdentity, f
     for epoch in from..from.saturating_add(OWN_EPOCH_LOOKAHEAD + 1) {
         let key = channel::epoch_key(&ident.channel_id, &env.identity().ed25519_public_key, epoch);
         let found = match env.probe(key, None).await {
-            Probe::Found(records, _) => {
+            Probe::Found(records, _) | Probe::CutShort(records) => {
                 let db = env.db();
                 let identity = env.identity();
                 let channel_id = ident.channel_id;
@@ -695,7 +693,12 @@ fn placeholder_name(id_hex: &str) -> String {
 /// The identity's list, from two walks merged: one that reached only nodes
 /// holding an older copy would otherwise miss the rooms made since. `None`
 /// when the network could not say.
-async fn read_owned_rooms_list<E: RecoveryEnv>(env: &E) -> Option<Vec<OwnedRoomSalt>> {
+///
+/// With it, whether the list counts as read. One from walks that both ran out of
+/// time may be an older copy: good for bringing rooms back, but storers keep one
+/// list per identity, so publishing ours on the strength of it could replace a
+/// newer one.
+async fn read_owned_rooms_list<E: RecoveryEnv>(env: &E) -> Option<(Vec<OwnedRoomSalt>, bool)> {
     let our_pk = env.identity().ed25519_public_key;
     let key = channel::owned_rooms_key(&our_pk);
     let (first, second) = tokio::join!(env.probe(key, None), env.probe(key, None));
@@ -705,11 +708,11 @@ async fn read_owned_rooms_list<E: RecoveryEnv>(env: &E) -> Option<Vec<OwnedRoomS
         // The padding names no room, and only this identity can tell it apart.
         let seed = env.identity().ed25519_secret_key;
         salts.retain(|salt| !channel::is_owned_rooms_pad(salt, &seed));
-        return Some(salts);
+        return Some((salts, first.finished() || second.finished()));
     }
     // Nothing that is a list: no list yet, but only on enough of the
     // network's word.
-    (first.settles_absence() || second.settles_absence()).then(Vec::new)
+    (first.settles_absence() || second.settles_absence()).then(|| (Vec::new(), true))
 }
 
 /// Read the identity's owned-rooms list, put back every room in it that the
@@ -754,7 +757,7 @@ async fn scan_owned_rooms_with<E: RecoveryEnv>(
     // A deleted room's records outlive it by weeks, so only the registry says
     // it is gone. Optional: without it, a room is carried rather than put back.
     // Asked alongside the list, and given up on if the list cannot be read.
-    let (listed, deleted): (_, Option<HashSet<String>>) = tokio::try_join!(
+    let ((listed, list_read), deleted): (_, Option<HashSet<String>>) = tokio::try_join!(
         async {
             read_owned_rooms_list(env).await.ok_or_else(|| {
                 coded(
@@ -870,15 +873,15 @@ async fn scan_owned_rooms_with<E: RecoveryEnv>(
     }
     // The list was read and everything in it is held, carried or gone: this
     // device's list now says at least what the network's did.
-    {
+    if list_read {
         let db = env.db();
         tokio::task::spawn_blocking(move || db.set_owned_rooms_list_synced(true))
             .await
             .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
             .map_err(|e| coded_ctx("channels_recover_failed", "Could not record the list", e))?;
+        crate::network::channel_membership::note_owned_rooms_list_read();
     }
-    crate::network::channel_membership::note_owned_rooms_list_read();
-    outcome.confirmed = true;
+    outcome.confirmed = list_read;
     tracing::info!(
         listed = salts.len(),
         recovered = outcome.recovered,
@@ -993,6 +996,7 @@ fn spawn_list_read(app: crate::host::AppHandle, delay: std::time::Duration) {
         let _running = running;
         wait_or_wanted(delay).await;
         let mut failures = 0u32;
+        let mut unsettled_tries = 0u32;
         loop {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
@@ -1003,8 +1007,9 @@ fn spawn_list_read(app: crate::host::AppHandle, delay: std::time::Duration) {
                 Pass::Restore
             };
             let wait = match scan_owned_rooms(&state, Some(&app), pass).await {
-                Ok(scan) if scan.unsettled == 0 => {
+                Ok(scan) if scan.unsettled == 0 && scan.confirmed => {
                     failures = 0;
+                    unsettled_tries = 0;
                     let db = state.db.clone();
                     let owns = tokio::task::spawn_blocking(move || {
                         !db.owned_room_salts().unwrap_or_default().is_empty()
@@ -1020,7 +1025,10 @@ fn spawn_list_read(app: crate::host::AppHandle, delay: std::time::Duration) {
                         SETTLED_REREAD_SECS
                     }
                 }
-                Ok(_) => UNSETTLED_RETRY_SECS,
+                Ok(scan) => {
+                    unsettled_tries = unsettled_tries.saturating_add(1);
+                    unsettled_wait(unsettled_tries, scan.confirmed)
+                }
                 Err(e) => {
                     failures += 1;
                     tracing::debug!(failures, error = %e, "owned-room look will retry");
@@ -1097,6 +1105,8 @@ mod tests {
         identity: Arc<NodeIdentity>,
         records: std::collections::HashMap<[u8; 16], Vec<Vec<u8>>>,
         deleted: HashSet<String>,
+        /// Keys a lookup runs out of time on, with what it has by then.
+        slow: HashSet<[u8; 16]>,
         asked: parking_lot::Mutex<Vec<[u8; 16]>>,
         /// Those of them asked for one publisher's records alone.
         asked_for_one: parking_lot::Mutex<Vec<[u8; 16]>>,
@@ -1123,6 +1133,7 @@ mod tests {
                 self.asked_for_one.lock().push(key);
             }
             match self.records.get(&key) {
+                Some(records) if self.slow.contains(&key) => Probe::CutShort(records.clone()),
                 Some(records) => Probe::Found(records.clone(), true),
                 None => Probe::Absent,
             }
@@ -1178,6 +1189,7 @@ mod tests {
             identity: identity.clone(),
             records: Default::default(),
             deleted: HashSet::new(),
+            slow: HashSet::new(),
             asked: Default::default(),
             asked_for_one: Default::default(),
             entered: Default::default(),
@@ -1222,10 +1234,20 @@ mod tests {
         }
         net.deleted.insert(hex::encode(gone.channel_id));
 
-        let scan = scan_owned_rooms_with(&net, None, Pass::Restore).await.expect("the list reads");
-        assert!(scan.confirmed);
+        // Only part of the network answers for the list in time. What it named
+        // comes back, but it is not taken for the whole list.
+        db.set_owned_rooms_list_synced(false).unwrap();
+        net.slow.insert(channel::owned_rooms_key(&pubkey));
+        let scan = scan_owned_rooms_with(&net, None, Pass::Restore).await.expect("some of the list reads");
+        assert!(!scan.confirmed);
         assert_eq!(scan.recovered, 2, "{scan:?}");
         assert_eq!(scan.deleted_elsewhere, 0);
+        assert!(db.owned_rooms_list_read_owed().unwrap(), "still to be read");
+        net.slow.clear();
+        let scan = scan_owned_rooms_with(&net, None, Pass::Restore).await.expect("the list reads");
+        assert!(scan.confirmed);
+        assert_eq!(scan.recovered, 0, "{scan:?}");
+        assert!(!db.owned_rooms_list_read_owed().unwrap());
 
         let (lobby_hex, den_hex, gone_hex) =
             (hex::encode(lobby.channel_id), hex::encode(den.channel_id), hex::encode(gone.channel_id));
@@ -1460,6 +1482,35 @@ mod tests {
         assert!(Probe::Found(vec![vec![0u8; 8]], true).settles_absence());
         assert!(!Probe::Found(vec![vec![0u8; 8]], false).settles_absence());
         assert!(!Probe::Unknown.settles_absence());
+        assert!(!Probe::CutShort(vec![vec![0u8; 8]]).settles_absence());
+    }
+
+    /// What a lookup out of time had found is kept, and told from an answer.
+    #[test]
+    fn a_lookup_cut_short_keeps_what_it_found() {
+        let of = |finished, responded, found: bool| {
+            probe_of(crate::commands::channels::RawFind {
+                blobs: if found { vec![vec![1u8; 8]] } else { Vec::new() },
+                responded,
+                finished,
+                ..Default::default()
+            })
+        };
+        let enough = MIN_RESPONDERS_FOR_ABSENCE;
+        assert!(matches!(of(true, enough, true), Probe::Found(_, true)));
+        assert!(matches!(of(true, enough - 1, true), Probe::Found(_, false)));
+        assert!(matches!(of(false, enough, true), Probe::CutShort(_)));
+        assert!(matches!(of(true, enough, false), Probe::Absent));
+        assert!(matches!(of(true, enough - 1, false), Probe::Unknown));
+        assert!(matches!(of(false, enough, false), Probe::Unknown));
+    }
+
+    #[test]
+    fn a_look_that_left_something_open_is_soon_repeated_but_not_forever() {
+        assert_eq!(unsettled_wait(1, true), 600);
+        assert_eq!(unsettled_wait(UNSETTLED_QUICK_TRIES, false), 600);
+        assert_eq!(unsettled_wait(UNSETTLED_QUICK_TRIES + 1, true), UNSETTLED_RETRY_SECS);
+        assert_eq!(unsettled_wait(UNSETTLED_QUICK_TRIES + 1, false), 3_600);
     }
 
     #[test]

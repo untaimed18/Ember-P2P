@@ -1280,6 +1280,8 @@ async fn apply_channel_ingest_results(
     // The room's keys changed, so the list's badges and the composer state
     // want refreshing.
     for channel_id in results.rekeyed {
+        // Looked for under the old key, its members were not to be found.
+        state.channel_presence_empty_looks.remove(&channel_id);
         // A member behind by more than one epoch fetches one epoch per pass,
         // newest missing first, so the next is due on the next maintenance
         // tick rather than possibly the one after: the tick and the fetch

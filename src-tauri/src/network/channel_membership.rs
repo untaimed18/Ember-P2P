@@ -4858,15 +4858,15 @@ pub(super) const CHANNEL_PRESENCE_FETCH_PER_TICK: usize = 2;
 /// room the user has open, which is walked at the same rate as an empty one for
 /// the same reason: it is the roster somebody is actually reading, so five
 /// minutes of staleness in it is five minutes of a member being in the room and
-/// not shown there.
-pub(super) fn channel_presence_interval(member_count: i64, focused: bool) -> i64 {
+/// not shown there. `empty_looks` slows an empty room nobody has open.
+pub(super) fn channel_presence_interval(member_count: i64, focused: bool, empty_looks: u32) -> i64 {
     if focused {
         return ember::channel::PRESENCE_FETCH_FOCUSED_SECS;
     }
     if member_count > 1 {
         ember::channel::PRESENCE_FETCH_SECS
     } else {
-        ember::channel::PRESENCE_FETCH_EMPTY_SECS
+        ember::channel::presence_fetch_empty_secs(empty_looks)
     }
 }
 
@@ -4971,13 +4971,14 @@ pub(super) async fn maybe_refresh_channel_members(
             .get(&channel_id)
             .copied()
             .unwrap_or(0);
-        // Even an empty room is not walked more often than this. Count the
-        // roster only when that gate is open — the 1 Hz tick used to run
-        // COUNT(*) for every joined room on every pass.
-        if !ember::channel::schedule_due(last, now, ember::channel::PRESENCE_FETCH_EMPTY_SECS) {
+        let focused = state.channel_focused == Some(channel_id);
+        let empty_looks = state.channel_presence_empty_looks.get(&channel_id).copied().unwrap_or(0);
+        // The shortest wait it can have. Count the roster only when that gate
+        // is open — the 1 Hz tick used to run COUNT(*) for every joined room on
+        // every pass.
+        if !ember::channel::schedule_due(last, now, channel_presence_interval(0, focused, empty_looks)) {
             continue;
         }
-        let focused = state.channel_focused == Some(channel_id);
         let fresh = db
             .count_fresh_channel_members(
                 &ch.channel_id,
@@ -4985,11 +4986,20 @@ pub(super) async fn maybe_refresh_channel_members(
                 ember::channel::PRESENCE_FRESH_SECS,
             )
             .unwrap_or(0);
-        if !ember::channel::schedule_due(last, now, channel_presence_interval(fresh, focused)) {
+        let alone = fresh <= 1;
+        if !alone {
+            state.channel_presence_empty_looks.remove(&channel_id);
+        }
+        if !ember::channel::schedule_due(last, now, channel_presence_interval(fresh, focused, empty_looks)) {
             continue;
         }
         if start_channel_presence_fetch(socket, state, db, ch, channel_id, now).await {
             started += 1;
+            // With nobody to ask, a look says nothing about the room.
+            if alone && !focused && ember_publishable_peer_count(state) > 0 {
+                let looks = state.channel_presence_empty_looks.entry(channel_id).or_insert(0);
+                *looks = looks.saturating_add(1);
+            }
         }
     }
 }
@@ -7428,6 +7438,7 @@ pub(super) fn forget_channel_state(
     state.channel_beacon_inserts.remove(channel_id);
     state.channel_history_sync_ingested.remove(channel_id);
     state.channel_presence_fetch_at.remove(channel_id);
+    state.channel_presence_empty_looks.remove(channel_id);
     state.channel_presence_dirty.remove(channel_id);
     state.channel_moderation_fetch_at.remove(channel_id);
     state.channel_handoff_fetch_at.remove(channel_id);

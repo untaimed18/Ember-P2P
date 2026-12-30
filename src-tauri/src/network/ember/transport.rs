@@ -123,8 +123,8 @@ const MAX_STAGED_SESSIONS: usize = 256;
 /// round trip after our msg2, well inside this, and queuing is the behaviour
 /// that delivers both sides' first message. Past it the handshake is not
 /// progressing, and dialling costs the attacker its hold — once our own
-/// dial is pending, IK or XX, `handle_xx_msg1` refuses further inbound msg1s
-/// from that address, so the stall cannot be renewed.
+/// dial is pending, IK or XX, no inbound msg1 from that address takes its
+/// place, so the stall cannot be renewed.
 const XX_RESPONDER_QUEUE_GRACE: Duration = Duration::from_secs(3);
 
 /// Outgoing payloads one address may park behind an in-progress handshake.
@@ -763,6 +763,11 @@ const MSG1_CROSSED_RESEND_GAP: Duration = Duration::from_secs(1);
 /// that is someone else using our dial as a reflector.
 const MSG1_CROSSED_RESENDS_MAX: u8 = 2;
 
+/// Answers to a peer's crossed XX dial held beside our own: its dial and its two
+/// cookie retries, and one more. Past these no message 1 is answered, as an
+/// answer sent and then forgotten leaves the peer alone in its handshake.
+const CROSSED_ANSWERS_MAX: usize = 4;
+
 /// How long the higher key of a crossed dial holds its messages for the
 /// session the peer's handshake built, before giving up on that session and
 /// dialling again with them. See [`EmberTransport::crossing_holds`].
@@ -830,6 +835,13 @@ enum PendingHandshake {
         /// through while still bounding what a spoofer can extract to one extra
         /// message 1.
         cookie_retries: u8,
+        /// See the same fields of `IkInitiator`.
+        crossed_resend_at: Option<Instant>,
+        crossed_resends: u8,
+        /// Our answers to the peer's own dial, when its ephemeral key is the
+        /// lower one, up to [`CROSSED_ANSWERS_MAX`]. Kept beside our dial, never
+        /// instead of it: message 1 may be forged.
+        crossed: Vec<snow::HandshakeState>,
     },
     /// Noise_XX: responder read message 1, sent message 2, waiting for message 3.
     /// Application payloads enqueued here while we wait for the initiator's
@@ -2400,7 +2412,13 @@ impl EmberTransport {
                     crossed_resend_at,
                     ..
                 } => (msg1, resends, created, *crossed_resend_at),
-                PendingHandshake::XxInitiatorMsg1 { msg1, resends, created, .. } => (msg1, resends, created, None),
+                PendingHandshake::XxInitiatorMsg1 {
+                    msg1,
+                    resends,
+                    created,
+                    crossed_resend_at,
+                    ..
+                } => (msg1, resends, created, *crossed_resend_at),
                 PendingHandshake::XxResponderMsg2 { .. } => continue,
             };
             let schedule = if crossed_resend_at.is_some() {
@@ -3357,6 +3375,9 @@ impl EmberTransport {
                 queued,
                 created: Instant::now(),
                 cookie_retries,
+                crossed_resend_at: None,
+                crossed_resends: 0,
+                crossed: Vec::new(),
             },
         );
         Ok(buf)
@@ -3411,6 +3432,13 @@ impl EmberTransport {
             return IncomingResult::Rejected;
         }
         let spent = match self.pending.get(&from) {
+            // We have answered the peer's own dial, which settled who yields. A
+            // new key here could turn that round and leave each side completing
+            // a different handshake.
+            Some(PendingHandshake::XxInitiatorMsg1 { crossed, .. }) if !crossed.is_empty() => {
+                debug!("Ignoring XX cookie from {from}: its own dial is already answered");
+                return IncomingResult::Rejected;
+            }
             Some(PendingHandshake::XxInitiatorMsg1 { cookie_retries, .. })
                 if *cookie_retries < MAX_XX_COOKIE_RETRIES =>
             {
@@ -3443,7 +3471,12 @@ impl EmberTransport {
 
         // The queued payloads move across so nothing the caller handed us during
         // the cookie round trip is dropped.
-        let Some(PendingHandshake::XxInitiatorMsg1 { queued, .. }) = self.pending.remove(&from)
+        let Some(PendingHandshake::XxInitiatorMsg1 {
+            queued,
+            crossed_resend_at,
+            crossed_resends,
+            ..
+        }) = self.pending.remove(&from)
         else {
             debug!("XX cookie from {from}: the pending handshake changed shape mid-dispatch");
             return IncomingResult::Rejected;
@@ -3462,6 +3495,9 @@ impl EmberTransport {
                 // the retry count is what stops that being extended indefinitely.
                 created: Instant::now(),
                 cookie_retries: spent.saturating_add(1),
+                crossed_resend_at,
+                crossed_resends,
+                crossed: Vec::new(),
             },
         );
         trace!("Re-sending XX msg1 to {from} with the retry cookie");
@@ -3472,27 +3508,55 @@ impl EmberTransport {
     }
 
     fn handle_xx_msg1(&mut self, from: SocketAddr, data: &[u8]) -> IncomingResult {
-        // Don't let an inbound XX msg1 clobber a handshake *we* initiated to the
-        // same address: an attacker spoofing the peer's source address could
-        // otherwise strand our in-flight connect attempts. A peer legitimately
-        // retransmitting msg1 (after a lost msg2) only ever has a responder-side
-        // pending here, which we still refresh below.
-        if matches!(
-            self.pending.get(&from),
-            Some(PendingHandshake::IkInitiator { .. } | PendingHandshake::XxInitiatorMsg1 { .. })
-        ) {
-            debug!("Ignoring XX msg1 from {from}: an initiator handshake is in flight");
-            return IncomingResult::Rejected;
-        }
         // Below the ephemeral key there is no msg1 to speak of, and answering
         // a runt with a 19-byte cookie would be the very amplification the
         // cookie exists to prevent.
         if data.len() < XX_MSG1_EPHEMERAL_LEN {
-            debug!(
-                "XX msg1 from {from} is too short to carry an ephemeral key ({} bytes)",
-                data.len()
-            );
+            debug!("XX msg1 from {from} is too short to carry an ephemeral key ({} bytes)", data.len());
             return IncomingResult::Rejected;
+        }
+        // Never let an inbound msg1 clobber a handshake we started. It is
+        // unauthenticated, so a forged one would cost us our dial.
+        match self.pending.get_mut(&from) {
+            Some(PendingHandshake::IkInitiator { .. }) => {
+                debug!("Ignoring XX msg1 from {from}: an IK dial of ours is in flight");
+                return IncomingResult::Rejected;
+            }
+            // Two XX dials crossed. Both refused, each side waited out a dial the
+            // other would never answer, about a minute. Both can see both
+            // ephemeral keys, so the lower one stays initiator, and the higher
+            // answers it below while keeping its own dial. Never both, or each
+            // could complete a different handshake.
+            Some(PendingHandshake::XxInitiatorMsg1 {
+                msg1,
+                crossed_resend_at,
+                crossed_resends,
+                ..
+            }) => {
+                let theirs = &data[..XX_MSG1_EPHEMERAL_LEN];
+                let answer = msg1
+                    .get(HEADER_LEN..HEADER_LEN + XX_MSG1_EPHEMERAL_LEN)
+                    .is_some_and(|ours| theirs < ours);
+                if !answer {
+                    debug!("Ignoring XX msg1 from {from}: our crossed dial keeps the tie");
+                    // Our own again, as the peer's NAT may have dropped it before
+                    // its dial opened the way.
+                    let now = Instant::now();
+                    let resend = *crossed_resends < MSG1_CROSSED_RESENDS_MAX
+                        && crossed_resend_at
+                            .is_none_or(|at| now.saturating_duration_since(at) >= MSG1_CROSSED_RESEND_GAP);
+                    if !resend {
+                        return IncomingResult::Rejected;
+                    }
+                    *crossed_resend_at = Some(now);
+                    *crossed_resends += 1;
+                    return IncomingResult::HandshakeResponse {
+                        to: from,
+                        packets: vec![msg1.clone()],
+                    };
+                }
+            }
+            _ => {}
         }
         // Noise XX message 1 is 32 bytes of ephemeral key and nothing else:
         // no signature, no state, no proof of anything. Answering it with
@@ -3530,6 +3594,18 @@ impl EmberTransport {
         // Re-sending the msg2 we already produced serves the honest case and
         // gives a replaying attacker nothing new, whereas dropping it stalled
         // a legitimate retransmit for the whole replay TTL.
+        //
+        // Unless the state behind that msg2 went when our own dial took the slot:
+        // it would complete a handshake only the peer holds, so answer afresh.
+        if matches!(
+            self.pending.get(&from),
+            Some(PendingHandshake::XxInitiatorMsg1 { crossed, .. }) if crossed.is_empty()
+        ) {
+            let digest = handshake_digest(PKT_XX_MSG1, data);
+            if self.recent_handshakes.get(&digest).is_some_and(|seen| seen.from == from) {
+                self.recent_handshakes.remove(&digest);
+            }
+        }
         let handshake_digest = match self.check_handshake_replay(PKT_XX_MSG1, from, data) {
             HandshakeReplay::Fresh { digest } => digest,
             HandshakeReplay::Seen { response } => {
@@ -3552,6 +3628,13 @@ impl EmberTransport {
                 };
             }
         };
+        if matches!(
+            self.pending.get(&from),
+            Some(PendingHandshake::XxInitiatorMsg1 { crossed, .. }) if crossed.len() >= CROSSED_ANSWERS_MAX
+        ) {
+            self.forget_handshake(&handshake_digest);
+            return IncomingResult::Rejected;
+        }
         // The cookie waives the reflection limit above, not this one: a proven
         // address still costs a keypair and two X25519 per msg1, and the cookie
         // is reusable for its whole lifetime, so without this a host at its
@@ -3613,45 +3696,57 @@ impl EmberTransport {
         };
         resp_buf.truncate(HEADER_LEN + resp_len);
 
-        if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&from) {
-            self.evict_one_pending();
+        if let Some(PendingHandshake::XxInitiatorMsg1 {
+            crossed,
+            crossed_resend_at,
+            ..
+        }) = self.pending.get_mut(&from)
+        {
+            crossed.push(responder);
+            // Ours goes again if no message 3 follows: the peer answers it even
+            // when it has completed and its message 3 was lost.
+            *crossed_resend_at = Some(Instant::now());
+        } else {
+            if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&from) {
+                self.evict_one_pending();
+            }
+            // Carry the age and the queued payloads of the attempt this replaces.
+            //
+            // Stamping a fresh `created` on every inbound msg1 handed the sender
+            // control of the timer that exists to protect us from them:
+            // `prepare_outgoing` only stops queuing behind a responder-side pending
+            // once it has sat unfinished past `XX_RESPONDER_QUEUE_GRACE`, so
+            // re-forging a msg1 every couple of seconds kept it perpetually young.
+            // We would then never dial, our own `IkInitiator` would never take the
+            // slot, and the documented mitigation — "once our own `IkInitiator` is
+            // pending, `handle_xx_msg1` refuses further inbound msg1s" — could never
+            // engage. Every `prepare_outgoing` to that address returned `Queued`,
+            // which callers treat as sent, and the fresh `Vec::new()` then destroyed
+            // the payloads. One spoofed packet per victim per three seconds.
+            //
+            // Measuring from the oldest unfinished attempt instead means a genuine
+            // retransmit still refreshes the crypto state while the clock — and the
+            // queue — survive. The first attempt's state survives too; see
+            // `PendingHandshake::XxResponderMsg2::earlier`.
+            let (created, queued, earlier) = match self.pending.remove(&from) {
+                Some(PendingHandshake::XxResponderMsg2 {
+                    state,
+                    earlier,
+                    created,
+                    queued,
+                }) => (created, queued, Some(earlier.unwrap_or_else(|| Box::new(state)))),
+                _ => (Instant::now(), Vec::new(), None),
+            };
+            self.pending.insert(
+                from,
+                PendingHandshake::XxResponderMsg2 {
+                    state: responder,
+                    earlier,
+                    queued,
+                    created,
+                },
+            );
         }
-        // Carry the age and the queued payloads of the attempt this replaces.
-        //
-        // Stamping a fresh `created` on every inbound msg1 handed the sender
-        // control of the timer that exists to protect us from them:
-        // `prepare_outgoing` only stops queuing behind a responder-side pending
-        // once it has sat unfinished past `XX_RESPONDER_QUEUE_GRACE`, so
-        // re-forging a msg1 every couple of seconds kept it perpetually young.
-        // We would then never dial, our own `IkInitiator` would never take the
-        // slot, and the documented mitigation — "once our own `IkInitiator` is
-        // pending, `handle_xx_msg1` refuses further inbound msg1s" — could never
-        // engage. Every `prepare_outgoing` to that address returned `Queued`,
-        // which callers treat as sent, and the fresh `Vec::new()` then destroyed
-        // the payloads. One spoofed packet per victim per three seconds.
-        //
-        // Measuring from the oldest unfinished attempt instead means a genuine
-        // retransmit still refreshes the crypto state while the clock — and the
-        // queue — survive. The first attempt's state survives too; see
-        // `PendingHandshake::XxResponderMsg2::earlier`.
-        let (created, queued, earlier) = match self.pending.remove(&from) {
-            Some(PendingHandshake::XxResponderMsg2 {
-                state,
-                earlier,
-                created,
-                queued,
-            }) => (created, queued, Some(earlier.unwrap_or_else(|| Box::new(state)))),
-            _ => (Instant::now(), Vec::new(), None),
-        };
-        self.pending.insert(
-            from,
-            PendingHandshake::XxResponderMsg2 {
-                state: responder,
-                earlier,
-                queued,
-                created,
-            },
-        );
         trace!("XX handshake msg2 sent to {from}");
 
         self.remember_handshake_response(handshake_digest, vec![resp_buf.clone()]);
@@ -3837,45 +3932,40 @@ impl EmberTransport {
         // msg3 read against the other transcript fails at its `s` block, before
         // anything is mixed, so whichever state it belongs to is still intact.
         let mut payload_buf = vec![0u8; data.len()];
-        let (payload_len, read_by_earlier) = match self.pending.get_mut(&from) {
-            Some(PendingHandshake::XxResponderMsg2 { state, earlier, .. }) => {
-                match state.read_message(data, &mut payload_buf) {
-                    Ok(len) => (len, false),
-                    Err(e) => match earlier
-                        .as_mut()
-                        .map(|earlier| earlier.read_message(data, &mut payload_buf))
-                    {
-                        Some(Ok(len)) => (len, true),
-                        _ => {
-                            debug!("XX msg3 read failed from {from}: {e}");
-                            return IncomingResult::Rejected;
-                        }
-                    },
-                }
-            }
-            Some(_) => {
-                debug!("Unexpected XX msg3 from {from}");
-                return IncomingResult::Rejected;
-            }
-            None => {
-                debug!("XX msg3 from {from} but no pending handshake");
-                return IncomingResult::Rejected;
-            }
+        let read = match self.pending.get_mut(&from) {
+            Some(PendingHandshake::XxResponderMsg2 { state, earlier, .. }) => std::iter::once(state)
+                .chain(earlier.as_deref_mut())
+                .enumerate()
+                .find_map(|(i, state)| state.read_message(data, &mut payload_buf).ok().map(|len| (len, i))),
+            Some(PendingHandshake::XxInitiatorMsg1 { crossed, .. }) => crossed
+                .iter_mut()
+                .enumerate()
+                .find_map(|(i, state)| state.read_message(data, &mut payload_buf).ok().map(|len| (len, i))),
+            _ => None,
         };
-
-        let Some(PendingHandshake::XxResponderMsg2 {
-            state,
-            earlier,
-            queued,
-            ..
-        }) = self.pending.remove(&from)
-        else {
-            debug!("XX msg3 from {from}: pending handshake changed shape mid-dispatch");
+        let Some((payload_len, which)) = read else {
+            debug!("XX msg3 from {from} completes no handshake we answered");
             return IncomingResult::Rejected;
         };
-        let state = match (read_by_earlier, earlier) {
-            (true, Some(earlier)) => *earlier,
-            _ => state,
+        // A dial of our own that crossed it goes too, its queue being flushed on
+        // this session below.
+        let (state, queued) = match self.pending.remove(&from) {
+            Some(PendingHandshake::XxResponderMsg2 {
+                state,
+                earlier,
+                queued,
+                ..
+            }) => match earlier {
+                Some(earlier) if which == 1 => (*earlier, queued),
+                _ => (state, queued),
+            },
+            Some(PendingHandshake::XxInitiatorMsg1 { mut crossed, queued, .. }) if which < crossed.len() => {
+                (crossed.swap_remove(which), queued)
+            }
+            _ => {
+                debug!("XX msg3 from {from}: pending handshake changed shape mid-dispatch");
+                return IncomingResult::Rejected;
+            }
         };
 
         let remote_noise_pub = match extract_remote_static(&state, &self.local_noise_key) {
@@ -3924,6 +4014,10 @@ impl EmberTransport {
             }
         }
 
+        // Only the peer itself can have made this message 3, against a key we
+        // made for it, and this is the session it holds now. One held before is
+        // not the one it reads.
+        self.sessions.remove(&(from, remote_noise_pub));
         // Validated, so the per-address cap cannot shed it.
         let _ = self.install_session(from, session);
         trace!(
@@ -6919,14 +7013,121 @@ mod tests {
         );
     }
 
+    /// Two XX dials that crossed, the one with the lower ephemeral key first:
+    /// `(low, high, low_msg1, high_msg1, low_addr, high_addr)`.
+    fn crossed_xx_dials() -> (EmberTransport, EmberTransport, Vec<u8>, Vec<u8>, SocketAddr, SocketAddr) {
+        let (a_priv, a_pub) = make_keypair();
+        let (b_priv, b_pub) = make_keypair();
+        let mut a = EmberTransport::new(a_priv, a_pub);
+        let mut b = EmberTransport::new(b_priv, b_pub);
+        let a_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let b_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+        let dial = |t: &mut EmberTransport, to: SocketAddr| match t.prepare_outgoing(to, None, b"dial") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        let a_msg1 = dial(&mut a, b_addr);
+        let b_msg1 = dial(&mut b, a_addr);
+        if a_msg1[HEADER_LEN..] < b_msg1[HEADER_LEN..] {
+            (a, b, a_msg1, b_msg1, a_addr, b_addr)
+        } else {
+            (b, a, b_msg1, a_msg1, b_addr, a_addr)
+        }
+    }
+
+    /// Two peers that dial each other at once connect at once, on one session,
+    /// with what each had to say delivered.
+    #[test]
+    fn a_crossed_xx_dial_is_settled_by_ephemeral_key() {
+        let (mut low, mut high, low_msg1, high_msg1, low_addr, high_addr) = crossed_xx_dials();
+        assert_eq!(low.dispatch_incoming(&high_msg1, high_addr).responses, vec![low_msg1.clone()]);
+        assert!(low.dispatch_incoming(&high_msg1, high_addr).rejected, "not again so soon");
+
+        let msg2 = high.dispatch_incoming(&low_msg1, low_addr).responses;
+        assert_eq!(msg2.len(), 1);
+        assert!(matches!(high.pending.get(&low_addr), Some(PendingHandshake::XxInitiatorMsg1 { .. })));
+
+        let msg3 = low.dispatch_incoming(&msg2[0], high_addr).responses;
+        let done = high.dispatch_incoming(&msg3[0], low_addr);
+        assert_eq!(done.app_payloads, vec![b"dial".to_vec()]);
+        assert_eq!(done.responses.len(), 1, "the higher side's own message");
+        assert_eq!(low.dispatch_incoming(&done.responses[0], high_addr).app_payloads, vec![b"dial".to_vec()]);
+        assert!(low.pending.is_empty() && high.pending.is_empty());
+    }
+
+    /// A lost message 3 after a late crossing: our message 1 goes again, and
+    /// both sides end on the session it makes.
+    #[test]
+    fn a_crossed_xx_dial_survives_a_lost_message_3() {
+        let (mut low, mut high, low_msg1, high_msg1, low_addr, high_addr) = crossed_xx_dials();
+        let first = high.due_msg1_resends(Instant::now() + MSG1_RESEND_AFTER[0]);
+        assert_eq!(first.len(), 1, "the ordinary resend is spent");
+
+        let msg2 = high.dispatch_incoming(&low_msg1, low_addr).responses;
+        let _lost = low.dispatch_incoming(&msg2[0], high_addr);
+
+        let again = high.due_msg1_resends(Instant::now() + MSG1_RESEND_AFTER[1]);
+        assert_eq!(again, vec![(low_addr, high_msg1)]);
+        let answer = low.dispatch_incoming(&again[0].1, high_addr).responses;
+        let msg3 = high.dispatch_incoming(&answer[0], low_addr).responses;
+        assert_eq!(low.dispatch_incoming(&msg3[0], high_addr).app_payloads, vec![b"dial".to_vec()]);
+
+        let frame = seal_ready(&mut low, high_addr, b"after");
+        assert_eq!(high.dispatch_incoming(&frame, low_addr).app_payloads, vec![b"after".to_vec()]);
+    }
+
+    /// A cookie after we answered the peer's crossed dial must not change our
+    /// key, or both sides could answer each other.
+    #[test]
+    fn a_cookie_after_answering_a_crossed_xx_dial_is_ignored() {
+        let (mut low, mut high, low_msg1, _, low_addr, high_addr) = crossed_xx_dials();
+        let msg2 = high.dispatch_incoming(&low_msg1, low_addr).responses;
+        let mut cookie = vec![EMBER_MAGIC[0], EMBER_MAGIC[1], PKT_XX_COOKIE];
+        cookie.extend_from_slice(&[0xAB; XX_COOKIE_LEN]);
+        assert!(high.dispatch_incoming(&cookie, low_addr).rejected);
+
+        let msg3 = low.dispatch_incoming(&msg2[0], high_addr).responses;
+        let done = high.dispatch_incoming(&msg3[0], low_addr);
+        assert_eq!(done.app_payloads, vec![b"dial".to_vec()]);
+        assert_eq!(low.dispatch_incoming(&done.responses[0], high_addr).app_payloads, vec![b"dial".to_vec()]);
+    }
+
+    /// Forged message 1s in the peer's name leave our own dial standing, and
+    /// are answered only so often.
+    #[test]
+    fn forged_xx_msg1s_never_cost_us_our_own_xx_dial() {
+        let (alice_priv, alice_pub) = make_keypair();
+        let (bob_priv, bob_pub) = make_keypair();
+        let (mallory_priv, mallory_pub) = make_keypair();
+        let mut alice = EmberTransport::new(alice_priv, alice_pub);
+        let mut bob = EmberTransport::new(bob_priv, bob_pub);
+        let mut mallory = EmberTransport::new(mallory_priv, mallory_pub);
+        let alice_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let bob_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+        let msg1 = match alice.prepare_outgoing(bob_addr, None, b"hi") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        for forged in distinct_xx_msg1s(&mut mallory, 16) {
+            let _ = alice.process_incoming(&forged, bob_addr);
+        }
+        match alice.pending.get(&bob_addr) {
+            Some(PendingHandshake::XxInitiatorMsg1 { crossed, .. }) => assert!(crossed.len() <= CROSSED_ANSWERS_MAX),
+            _ => panic!("our dial must survive"),
+        }
+        let msg2 = bob.dispatch_incoming(&msg1, alice_addr).responses;
+        let msg3 = alice.dispatch_incoming(&msg2[0], bob_addr).responses;
+        assert_eq!(bob.dispatch_incoming(&msg3[0], alice_addr).app_payloads, vec![b"hi".to_vec()]);
+    }
+
     /// An inbound XX handshake is created by an unauthenticated msg1, so an
     /// off-path attacker can mint one at a victim's address by forging the
     /// source. Left holding our outbound traffic it is a blackhole rather than a
     /// delay: every caller treats `Queued` as sent, so the frames die with the
     /// pending and the peer is faulted for never answering. Past the grace
     /// window we dial the identity we were asked for instead, which also takes
-    /// the slot back — `handle_xx_msg1` refuses an inbound msg1 once one of our
-    /// own handshakes is pending, so the stall cannot be renewed.
+    /// the slot back — no inbound msg1 takes the place of a handshake of our
+    /// own, so the stall cannot be renewed.
     #[test]
     fn a_stalled_inbound_xx_handshake_does_not_hold_our_traffic() {
         let (alice_priv, alice_pub) = make_keypair();

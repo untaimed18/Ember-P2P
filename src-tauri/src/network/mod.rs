@@ -1489,6 +1489,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_channel_ingest_moderation: HashMap::new(),
         channel_moderation_look_read: HashMap::new(),
         channel_presence_fetch_at: HashMap::new(),
+        channel_presence_empty_looks: HashMap::new(),
         channel_focused: None,
         channel_beacon_beat_at: HashMap::new(),
         channel_beacons: HashMap::new(),
