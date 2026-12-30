@@ -9,7 +9,7 @@
 <meta charset="utf-8">
 <title>EmberDHT Protocol Specification — Wire Version 4</title>
 <meta name="author" content="Ember">
-<meta name="description" content="Protocol specification for EmberDHT, Ember's native encrypted Kademlia overlay. Wire version 4, as implemented in Ember 1.9.2.">
+<meta name="description" content="Protocol specification for EmberDHT, Ember's native encrypted Kademlia overlay. Wire version 4, as implemented in Ember 1.9.5.">
 <meta name="keywords" content="EmberDHT, Kademlia, Noise, DHT, eMule, P2P">
 <style>
 @font-face { font-family: Inter; src: url("fonts/Inter-Regular.ttf"); font-weight: 400; }
@@ -66,7 +66,7 @@ body {
     text-transform: uppercase;
   }
   @top-right {
-    content: "Wire version 4  ·  Ember 1.9.2";
+    content: "Wire version 4  ·  Ember 1.9.5";
     font-family: Inter, sans-serif;
     font-size: 8pt;
     color: #a8a29e;
@@ -588,7 +588,7 @@ footer.doc-end {
     <p class="subtitle">Protocol Specification</p>
     <div class="cover-meta">
       <div><strong>Wire version</strong>4  (min 4)</div>
-      <div><strong>Software</strong>Ember 1.9.2</div>
+      <div><strong>Software</strong>Ember 1.9.5</div>
       <div><strong>Transport</strong>Noise_IK / Noise_XX</div>
       <div><strong>Date</strong>December 2026</div>
     </div>
@@ -598,7 +598,7 @@ footer.doc-end {
       the eMule KAD network and eD2K servers. This document specifies the identity
       model, Noise transport, wire frames, routing table, record formats, lookup
       and publish algorithms, bootstrap paths, and abuse limits as implemented in
-      Ember 1.9.2. It is written from the code, not from comments.
+      Ember 1.9.5. It is written from the code, not from comments.
     </div>
     <div class="cover-foot">
       <div>Canonical implementation: <span class="mono">src-tauri/src/network/ember/</span></div>
@@ -635,7 +635,7 @@ footer.doc-end {
     <tr><td class="num">B</td><td class="title"><a href="#sec-b">Code map</a></td><td class="page"><a href="#sec-b"></a></td></tr>
   </table>
   <p style="margin-top:8mm;font-size:9pt;color:#57534e;">
-    This specification describes the protocol as implemented in Ember 1.9.2
+    This specification describes the protocol as implemented in Ember 1.9.5
     (<code>EMBER_DHT_VERSION = 4</code>, <code>EMBER_DHT_MIN_VERSION = 4</code>).
     Two breaking changes have landed since wire version 2: v3 reshaped contact
     lists and <code>FOUND_VALUE</code>, and v4 bound a frame signature to the
@@ -646,8 +646,7 @@ footer.doc-end {
     1.8.3 the advertised STORE budget and the <code>STORE_OFFER</code> pair — is
     marked <span class="badge">additive</span>, meaning a peer that does not
     speak it parses the frame correctly and ignores the addition. Remaining
-    work, including the dormant native transfer path, is called out where it
-    affects interoperability. Design notes that are not yet wire-stable live in
+    work is called out where it affects interoperability. Design notes that are not yet wire-stable live in
     <code>docs/ember-dht.md</code>.
   </p>
 </section>
@@ -675,8 +674,9 @@ footer.doc-end {
 </ol>
 <p>
   Content still moves over the eMule client-to-client wire. EmberDHT discovers
-  the source; eD2K transfers the bytes. A 256&nbsp;KiB chunk protocol with a BLAKE3
-  hash tree exists in <code>ember/transfer.rs</code> but is not yet wired in.
+  the source; eD2K transfers the bytes. Files sent in friend chat or to a room
+  member, and a feed’s files fetched from its publisher, are the exceptions: they
+  cross a stream of their own, outside this specification (§16.4).
 </p>
 
 <h3>1.2 Relationship to KAD and eD2K</h3>
@@ -689,8 +689,8 @@ footer.doc-end {
 <p>
   KAD and eD2K are also how a cold Ember node <em>finds</em> the overlay. There
   is no Ember bootstrap server. Join paths are the KAD rendezvous key, peers
-  noticed in ordinary KAD traffic, Ember-capable eD2K sessions, gossip, and a
-  persisted contact file. The Friends rendezvous server has no role in DHT
+  noticed in ordinary KAD traffic, Ember-capable eD2K sessions, a connected friend’s
+  contacts, gossip, and a persisted contact file. The Friends rendezvous server has no role in DHT
   bootstrap: a server-hosted pool would hand the operator an identity-to-IP
   roster of every participant.
 </p>
@@ -898,9 +898,12 @@ footer.doc-end {
 <p>
   Inbound XX handshakes may briefly queue outbound traffic for that peer
   (honest simultaneous-open). After a 3-second grace the node dials the
-  identity itself; once an initiator handshake of ours is pending, further
-  inbound XX msg1s from that address are refused so a forged handshake cannot
-  be renewed.
+  identity itself; no inbound XX msg1 from that address then takes the place of
+  our own dial, so a forged handshake cannot be renewed. While an IK dial of ours
+  is pending they are refused. From 1.9.5 two XX dials that cross are settled by
+  the ephemeral keys in their first messages: the node with the lower key stays
+  initiator and may send its message 1 again, and the node with the higher key
+  answers it while keeping its own dial. Releases before it refuse both.
 </p>
 <p>
   <strong>A payload inside <code>IK_INIT</code> is not acted on when it arrives.</strong>
@@ -1075,7 +1078,7 @@ footer.doc-end {
   Each bucket holds up to k contacts plus a k-entry replacement cache. When
   the bucket is full, a new contact is cached and the caller is asked to ping
   the oldest live entry. If that ping fails, <code>evict_and_replace</code>
-  swaps in the newest cache entry. KAD in this codebase has no replacement
+  swaps in the cache entry heard from last. KAD in this codebase has no replacement
   cache.
 </p>
 
@@ -1648,7 +1651,8 @@ footer.doc-end {
   prefix cannot say which of two copies is newer, so a replicator holding an
   older copy still sends it, and a storer holding the newer one refuses it as
   before. Only replication is offered; a node’s republishes of its own records
-  are sent whole.
+  are sent whole. So, from 1.9.5, are records only the key’s owner can make
+  (§7.5): a full storer takes one, but would decline its offer.
 </p>
 <p>
   Additive and not a version bump: both types decode as <code>Unknown</code> on
@@ -1863,13 +1867,15 @@ footer.doc-end {
   hashes (<code>Blake3FileHasher</code>). Search hits, DHT keyword and source
   records, and <code>known.met</code> / library entries can carry it. A download
   verifies against it whenever one is available: a match shows a green Ember
-  badge (<code>ember_verified</code>); a mismatch is a permanent download failure
-  with a red Ember badge and does not reopen parts that already matched the
-  ed2k hash. Deep links without a digest still complete and are hashed for
+  badge (<code>ember_verified</code>); a mismatch with a digest hashed on
+  this computer, or given by a feed’s signed list, is a permanent download failure
+  with a red Ember badge and does not reopen parts that already matched the ed2k
+  hash. A digest known only from the network is dropped instead, and the download
+  finishes on its ed2k hash and AICH. Deep links without a digest still complete and are hashed for
   future sharing.
 </p>
 <p>
-  That digest is <em>not</em> the dormant native-transfer hash tree. The unused
+  That digest is <em>not</em> the hash tree of a file stream (§16.4). The
   256&nbsp;KiB chunk tree in <code>ember/transfer.rs</code> hashes each chunk,
   then BLAKE3 of the concatenated chunk hashes; that root is a different value
   and is not what DHT records carry.
@@ -1959,7 +1965,7 @@ footer.doc-end {
   keyword: the 150 whose eD2K file hash is XOR-closest to the keyword hash. That is a
   fixed choice, so the same files hold their slots round after round, and adding
   a file to the library moves at most one out. The allowance is recomputed when
-  the publishable file count changes and every 30 minutes otherwise, which is
+  the number of files kept published changes and every 30 minutes otherwise, which is
   what catches a rename. This is publisher behaviour only; nothing on the wire
   changes.
 </p>
@@ -2311,7 +2317,7 @@ footer.doc-end {
 </p>
 <p>
   To a storer that advertised the capability, replication offers the records
-  before sending them (§6.10), and sends only what it asks for. The rest go
+  before sending them (§6.10), and sends only what it asks for, except records only a key’s owner can make, which go whole. The rest go
   whole, as before.
 </p>
 <p>
@@ -2335,13 +2341,14 @@ footer.doc-end {
   <li><strong>The KAD bridge.</strong> Ember peers noticed in ordinary KAD traffic are DHT-pinged so their signed PONG folds them into the routing table. Capped per maintenance cycle, and at 4 pings a cycle above 20 verified contacts.</li>
   <li><strong>eD2K client-to-client sessions.</strong> Peers that advertise the Ember capability bit over a normal eD2K transfer are cached with their UDP port and bridged via Noise_XX when no static key is known. This is the path for a client running with no KAD at all.</li>
   <li><strong>DHT gossip and <code>nodes_ember.dat</code>.</strong> FOUND_NODE / PEER_LIST / ANNOUNCE_PEER, plus up to 1,000 persisted contacts, once the node has been online before. Persisted contacts load as unverified leads.</li>
+  <li><strong>A friend’s contacts.</strong> With fewer than 20 verified contacts, a node asks its connected friends for the contacts they hold, over the friend session. They enter as unverified leads. This needs no dialable UDP address for the friend.</li>
 </ul>
 
 <div class="callout warn">
   <span class="label">Cold join without eMule</span>
-  Every path except <code>nodes_ember.dat</code> presupposes either a live KAD
-  connection or an eD2K transfer with an Ember-capable peer. A first-run user
-  with KAD off and no servers has no way in. Ember rides eMule’s bootstrap by
+  A node with no saved contacts needs a live KAD connection, an eD2K transfer
+  with an Ember-capable peer, or a connected friend already on the overlay. A
+  first-run user with none of these has no way in. Ember rides eMule’s bootstrap by
   design. Seed lists are deliberately not planned. For a local two-node test
   where neither side can reach KAD, the harness command
   <code>add_ember_dht_contact</code> is the only way to introduce two nodes
@@ -2669,9 +2676,9 @@ footer.doc-end {
 
 <h3>12.5 Other gates</h3>
 <ul>
-  <li>Private IPs and user range filter on routing-table admission.</li>
-  <li>No reputation scoring on gossip itself — admission is bounded by diversity caps, and a lead that never answers a liveness ping faults out after 3 failed queries.</li>
-  <li>Store refusals are counted by cause: verify, signature, timestamp, anti-reflection IP, per-IP cap, publisher cap, per-key cap, proximity.</li>
+  <li>Private addresses are refused at routing-table admission while “block private IPs” is on. The user’s IP filter is not consulted (§5.4).</li>
+  <li>Gossip is scored per introducer /24 (IPv6 /48): one whose leads almost never answer has fewer of them probed (§16.3). No contact is refused for it. Admission is bounded by diversity caps, and a lead that never answers a liveness ping faults out after 3 failed queries.</li>
+  <li>Store refusals are counted by cause: verify, signature, timestamp, anti-reflection IP, per-IP cap, publisher cap, per-key cap, proximity, store full.</li>
 </ul>
 
 <!-- ══════════════════════════════════════════════ 13 ══════════════════════════════════════════════ -->
@@ -2689,7 +2696,7 @@ footer.doc-end {
     <tr><td>Stale-contact purge</td><td>verified unheard &gt; 2 h</td><td>Contacts still needed by an in-flight search are spared. Unverified leads are not purged this way (last_seen is 0)</td></tr>
     <tr><td>Self-lookup</td><td>180 s cold / 20 s if ≥ 10 verified; repeats every 4 h</td><td>FIND_NODE for our own ID, to fill close-to-home buckets</td></tr>
     <tr><td>Bucket refresh</td><td>idle &gt; 3600 s, max 3 FIND_NODE / tick</td><td>Random target in the idle bucket</td></tr>
-    <tr><td>Liveness ping</td><td>unheard &gt; 600 s</td><td>8/tick steady; 32/tick while verified &lt; 20. Scales to cover the table inside the stale window, capped at 32. 8 s ping timeout.</td></tr>
+    <tr><td>Liveness ping</td><td>unheard &gt; 600 s</td><td>8/tick steady; 32/tick while joining (verified &lt; 20 and still growing). Scales to cover the table inside the stale window, capped at 32. 8 s ping timeout.</td></tr>
     <tr><td>Lead ping reserve</td><td>1 in 4 of the budget</td><td>When verified contacts could spend the whole budget, keep promoting gossip</td></tr>
     <tr><td>ANNOUNCE_PEER</td><td>2/tick; 16/tick while starved</td><td>Highest-yield cold frame; self-limits above 20 verified</td></tr>
     <tr><td>Storer republish</td><td>2 h, 200 records/tick</td><td>STORE_BATCH to current closest</td></tr>
@@ -2740,7 +2747,7 @@ footer.doc-end {
     <tr><td>known.met tag 0xE4</td><td>Last successful Ember source-publish per file</td></tr>
     <tr><td>known.met tag 0xE5</td><td>Last successful Ember keyword-publish per file</td></tr>
     <tr><td>ember_dht_highwater.json</td><td>Daily and all-time high-water of verified contacts</td></tr>
-    <tr><td>ember_source_address.json</td><td>External address our source records carry, and since when; source-publish stamps older than that do not hold a file back from republishing</td></tr>
+    <tr><td>ember_source_address.json</td><td>External address our source records carry, and since when, with the TCP port and firewall state they name (from 1.9.5); source-publish stamps older than that do not hold a file back from republishing</td></tr>
   </tbody>
 </table>
 
@@ -2803,8 +2810,8 @@ footer.doc-end {
 
 <h3>16.1 Known limits (user-facing)</h3>
 <ul>
-  <li><strong>Content still moves over eD2K.</strong> Native 256&nbsp;KiB chunks and a BLAKE3 hash tree exist but nothing imports them. Downloads still verify the streaming BLAKE3 pin when one is present: mismatch is a permanent failure with a red Ember badge.</li>
-  <li><strong>Bootstrap depends on eMule</strong> except for a previously persisted contact file.</li>
+  <li><strong>Content still moves over eD2K.</strong> Only chat attachments, files sent to a room member and feed files from their publisher cross Ember’s own streams (§16.4). Downloads still verify the streaming BLAKE3 digest when one is known (§7.3).</li>
+  <li><strong>Bootstrap depends on eMule</strong> except for a previously persisted contact file or a connected friend already on the overlay.</li>
   <li><strong>A version bump still partitions</strong> peers running a build older than the advertised range (§6.1). The refusal is clean and counted, and the Ember page raises a banner, but the peer that needs to update cannot decode anything we send.</li>
   <li><strong>Multi-keyword AND is by word, not substring</strong> — a responder leads with the records whose name carries each extra keyword as a word (§8.2), and a newer searcher keeps only those, so <code>server</code> does not match <code>servers</code>. A searcher predating this still filters by substring. A query may name up to 23 keywords, but only the first eight travel in the run every build reads; the rest ride the constraint block, so a peer predating the block sees only the first eight and leaves the remainder to the searcher’s filter.</li>
   <li><strong>Off-name counter on older storers.</strong> A storer counts records whose key no word of their name derives (<code>ember_dht_keyword_key_off_name</code>). A storer older than normalisation does not know the normalised derivation, so each record a newer publisher files under a normalised key that differs from the typed one counts there. Nothing is refused on the count.</li>
@@ -2837,10 +2844,10 @@ footer.doc-end {
 
 <h3>16.3 Future, non-blocking</h3>
 <ul>
-  <li>Shard the rendezvous key space. Its trigger is now observable: the storer load reported for the rendezvous key, since a lookup’s returned-peer count saturates at the source-search stop threshold (20) and can never see a 1000-entry key.</li>
+  <li>Shard the rendezvous key space. Its trigger is now observable: the storer load reported for the rendezvous key, since a lookup’s returned-peer count saturates at the source-search stop threshold (300) and can never see a 1000-entry key.</li>
   <li>Richer keyword indexing (stemming) if recall lags KAD on real libraries. Now measured per search as files found by both DHTs, by KAD only, or by Ember only.</li>
   <li>Route a future wire change around peers that have not advertised a range, rather than shipping it on a flag day (§6.1).</li>
-  <li>Wire the native transfer path (<code>ember/transfer.rs</code>).</li>
+  <li>Carry ordinary downloads over Ember’s own streams (§16.4).</li>
   <li>Longer fuzz / property tests and overnight soak jobs.</li>
 </ul>
 <p>
@@ -2853,20 +2860,20 @@ footer.doc-end {
   flood becomes visible, and it is counted.
 </p>
 
-<h3>16.4 Dormant native transfer</h3>
+<h3>16.4 File streams</h3>
 <p>
-  <code>ember/transfer.rs</code> specifies a stream of
-  <code>REQUEST_CHUNKS</code>, <code>CHUNK_DATA</code>, <code>FILE_INFO</code>,
-  and <code>TRANSFER_COMPLETE</code> over 256&nbsp;KiB chunks with a BLAKE3 hash
-  tree whose root is a separate digest from the streaming BLAKE3 already
-  carried on DHT records. Nothing in the tree imports this module. Wiring it
-  is the largest remaining piece if the goal is a network that does not need
-  the eMule wire at all.
+  Chat attachments, files sent to a room member and feed files from their
+  publisher cross a stream of their own (<code>ember/attach_stream.rs</code>), in
+  256&nbsp;KiB chunks checked against the hash list in
+  <code>ember/transfer.rs</code>. Its root is a separate digest from the streaming
+  BLAKE3 carried on DHT records. The stream is not specified here. Carrying
+  ordinary downloads the same way is the largest remaining piece if the goal is a
+  network that does not need the eMule wire at all.
 </p>
 
 <!-- ══════════════════════════════════════════════ A ══════════════════════════════════════════════ -->
 <h2 id="sec-a">Appendix A. Constant tables</h2>
-<p class="sec-lead" style="margin-top:-2mm;">Values as compiled in Ember 1.9.2. Source files in parentheses.</p>
+<p class="sec-lead" style="margin-top:-2mm;">Values as compiled in Ember 1.9.5. Source files in parentheses.</p>
 
 <h3>A.1 Overlay</h3>
 <table class="data">
@@ -2975,7 +2982,7 @@ footer.doc-end {
     <tr><td>nodes_ember.dat / store_ember.dat</td><td><code>dht/bootstrap.rs</code></td></tr>
     <tr><td>Noise transport, magic, sessions</td><td><code>ember/transport.rs</code></td></tr>
     <tr><td>Node ID, sign/verify, hash binding</td><td><code>ember/crypto.rs</code></td></tr>
-    <tr><td>Dormant native transfer</td><td><code>ember/transfer.rs</code></td></tr>
+    <tr><td>Chunk hash list of file streams</td><td><code>ember/transfer.rs</code></td></tr>
     <tr><td>Publish/search drivers, maintenance, KAD bridge</td><td><code>network/mod.rs</code></td></tr>
     <tr><td>Rendezvous KAD key</td><td><code>kad/publish.rs</code> · <code>ember_rendezvous_key()</code></td></tr>
     <tr><td>User-facing status</td><td>Ember Network page (<code>/ember</code>), status bar</td></tr>
@@ -2987,7 +2994,7 @@ footer.doc-end {
 
 <footer class="doc-end">
   <p>
-    EmberDHT Protocol Specification · Wire version 4 · Ember 1.9.2 · December 2026.
+    EmberDHT Protocol Specification · Wire version 4 · Ember 1.9.5 · December 2026.
     Derived from the canonical implementation in the ember-p2p repository.
     Licensed under the GNU General Public License, version 3.
   </p>

@@ -46,7 +46,7 @@ Ember frames ride the KAD UDP socket (4672 by default) and are told apart by a t
 - **`Noise_IK_25519_ChaChaPoly_BLAKE2s`** when the peer's static X25519 key is already known.
 - **`Noise_XX_25519_ChaChaPoly_BLAKE2s`** for first contact, with a stateless retry cookie handed to initiators whose source address is not yet proven return-routable. The cookie is only sent once the unvalidated-handshake budget is spent, so a peer that does not know the packet type still completes first contact whenever we are not under a flood.
 - Control frames and DHT frames share one decrypted byte stream and are namespaced by a leading version byte (`0xC1` for control), chosen so the two decoders cannot alias each other.
-- Sessions idle for 5 minutes are evicted; concurrent sessions (4096) and pending handshakes (512) are capped.
+- Sessions idle for 15 minutes are evicted; concurrent sessions (4096) and pending handshakes (512) are capped.
 
 ### DHT
 
@@ -55,11 +55,11 @@ Ember frames ride the KAD UDP socket (4672 by default) and are told apart by a t
 | Node ID | 128-bit, BLAKE3 of the node's Ed25519 public key |
 | Bucket size (k) | 20 |
 | Lookup concurrency (α) | 5 |
-| Contacts per response | 20 |
+| Contacts per response | At most 20; 17 IPv4 contacts fit in one packet |
 | Contact liveness | 600s timeout, evicted after 3 consecutive unanswered queries |
-| Subnet diversity | 3 per subnet per bucket; global cap scales with table occupancy |
+| Subnet diversity | 5, 4 or 3 per /24 in a bucket, and 20, 16 or 10 in the whole table, tightening as more contacts answer |
 | Wire version | 4 (`EMBER_DHT_VERSION`, `EMBER_DHT_MIN_VERSION`) |
-| Persisted contacts | 200 (`nodes_ember.dat`) |
+| Persisted contacts | 1,000 (`nodes_ember.dat`) |
 
 Frames are Ed25519-signed, and a contact counts as verified only once it has answered directly — gossip from `FOUND_NODE` / `PEER_LIST` and entries read back from disk are leads until they reply. The version byte is checked against a *range* rather than a single value, so an incompatible peer is refused cleanly at the version instead of accumulating malformed-frame counters that read like packet loss. A future change that only adds to the format can lower the minimum instead of raising both.
 
@@ -67,14 +67,14 @@ Frames are Ed25519-signed, and a contact counts as verified only once it has ans
 
 There is no bootstrap server and no bundled address list. A cold node gets in through the following, in rough order of who arrives first:
 
-1. **The KAD rendezvous key** — Ember nodes advertise themselves under one fixed KAD key as an ordinary source record carrying their Noise pubkey tag; a node with a near-empty table runs a plain source lookup there. Re-advertised every 5 hours (matching KAD's source TTL) while the node is reachable enough to be a useful first contact. Deliberately not gated on sharing anything: this key is the only way a cold node joins, and requiring a library excluded every downloader — a large share of exactly the reachable, long-running nodes that make good first contacts. A firewalled node that cannot be reached directly is still left out. Lookups are spaced 10 minutes apart and stop once the table reaches one k-bucket.
-2. **The KAD bridge** — Ember peers noticed in ordinary KAD traffic get DHT-pinged so their signed `PONG` folds them into the routing table. Rate-capped per maintenance cycle and quiet above a contact threshold.
+1. **The KAD rendezvous key** — Ember nodes advertise themselves under one fixed KAD key as an ordinary source record carrying their Noise pubkey tag; a node with a near-empty table runs a plain source lookup there. Re-advertised every 5 hours (matching KAD's source TTL) while the node is reachable enough to be a useful first contact. Deliberately not gated on sharing anything: this key is how most cold nodes join, and requiring a library excluded every downloader — a large share of exactly the reachable, long-running nodes that make good first contacts. A firewalled node that cannot be reached directly is still left out. Lookups start a minute apart and slow to every 10 minutes, then to one an hour once 20 contacts have answered.
+2. **The KAD bridge** — Ember peers noticed in ordinary KAD traffic get DHT-pinged so their signed `PONG` folds them into the routing table. Rate-capped per maintenance cycle, and at most 4 a minute once 20 contacts have answered.
 3. **eD2K client-to-client sessions** — Peers that advertise the Ember capability bit over a normal eD2K transfer are cached with their UDP port and bridged in, via Noise_XX when no static key is known. This is the path for a client running with no KAD at all.
-4. **DHT gossip and `nodes_ember.dat`** — `FOUND_NODE` / `PEER_LIST` / `ANNOUNCE_PEER`, plus up to 200 persisted contacts, once the node has been online before.
+4. **DHT gossip and `nodes_ember.dat`** — `FOUND_NODE` / `PEER_LIST` / `ANNOUNCE_PEER`, plus up to 1,000 persisted contacts, once the node has been online before.
 
 The rendezvous server behind [Friends](#friends--ember-exclusive-social-features) has **no role** in DHT bootstrap. A server-hosted bootstrap pool is explicitly not planned: it would hand whoever runs the server an identity-to-IP roster of every participant. Hardcoded seed lists and DNS SRV seeds are ruled out for the same reason — joining stays the rendezvous key, the bridges, gossip, and the persisted contact file.
 
-The consequence is that every path except `nodes_ember.dat` presupposes either a live KAD connection or an eD2K transfer with an Ember-capable peer, so **a first run with KAD off and no servers has no way in**. Ember rides eMule's bootstrap by design. A fresh node can also legitimately sit at zero contacts for a minute or two while its first maintenance cycle runs the bridge; the Ember Network page reports **Connecting** for that window rather than claiming a fault.
+The consequence is that a node with no saved contacts needs a live KAD connection, an eD2K transfer with an Ember-capable peer, or a connected friend who is already on the network (Ember asks friends for the nodes they know while it has few of its own), so **a first run with none of these has no way in**. Ember rides eMule's bootstrap by design. A fresh node can also legitimately sit at zero contacts for a minute or two while its first maintenance cycle runs the bridge; the Ember Network page reports **Connecting** for that window rather than claiming a fault.
 
 ### Publish and search
 
@@ -92,8 +92,8 @@ Shared files are published as keyword records (findable by name) and source reco
 - **Library content still moves over eD2K.** Ember discovers the source; the bytes travel the eMule wire. Three exceptions move over a QUIC stream of their own, or an encrypted stream on the sender's TCP upload port when their UDP port cannot be reached, each 256 KiB chunk checked against a BLAKE3 hash list ([`ember/transfer.rs`](src-tauri/src/network/ember/transfer.rs)) as it lands ([`ember/attach_stream.rs`](src-tauri/src/network/ember/attach_stream.rs)): a friend chat attachment and a room transfer between two 1.7.0+ members ([`network/channel_xfer.rs`](src-tauri/src/network/channel_xfer.rs)), both accept-first and up to 2 GB, and a [feed](#feeds)'s file fetched from its publisher, up to 8 GiB. A room transfer that can open neither falls back to receiver-driven blocks over the room's Noise session ([`ember/xfer.rs`](src-tauri/src/network/ember/xfer.rs)). Putting ordinary downloads on the same footing is the largest remaining piece toward a network that does not need the eMule wire at all.
 - **Bootstrap depends on eMule** — as described above; seed lists are deliberately not planned.
 - **A peer that needs to update cannot be told so** — incompatible peers refuse each other cleanly at the version byte and never fold each other into a routing table. Your side counts the refusals, split into peer-older and peer-newer, and the Ember page shows a banner while older peers are being turned away, but the outdated peer cannot decode anything sent to it, so it gets no upgrade prompt.
-- **Multi-keyword search is approximate** — sparse DHT intersection (missing secondary keys are skipped) plus a filename match at emit time, not a strict worldwide AND of every keyword.
-- **No reputation scoring on gossip** — admission is bounded by the diversity caps above, but gossip itself is not scored, so table poisoning under sustained Sybil pressure is only rate-limited.
+- **Search matches whole words** — a search looks up its longest word and shows only files whose names carry the others too, so `server` does not find `servers`. A word holds at most 1,000 records, so a file shared late under a very common one can be missed.
+- **Identities are free** — a peer whose introductions almost never answer has its leads probed less often, and the caps above are per address and /24, but one host can still make as many node IDs as it likes.
 - **Not yet exercised end to end** — LowID publishing through buddy `PROXY_STORE` and Ember callback consume, a cold join from an empty contact file with no KAD, and republish behavior across a full record TTL on a large library.
 
 ## EPX — Ember Peer Exchange

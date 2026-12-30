@@ -312,17 +312,12 @@
   }
 
   let isActive = $derived(diag !== null);
-  let versionPeerNewer = $derived(diag?.ember_dht_version_peer_newer ?? 0);
-  let versionPeerOlder = $derived(diag?.ember_dht_version_peer_older ?? 0);
-  let versionMismatch = $derived(diag?.ember_dht_version_mismatch ?? 0);
-  // Split counters are new; an older diagnostics payload only has the total.
-  // Treat a positive total with no split as the previous "they should update" banner.
-  let showNewerVersionBanner = $derived(isActive && versionPeerNewer > 0);
-  let showOlderVersionBanner = $derived(
-    isActive &&
-      (versionPeerOlder > 0 ||
-        (versionMismatch > 0 && versionPeerNewer === 0 && versionPeerOlder === 0)),
-  );
+  // Networks (/24) that said so in the last hour, as many as it takes to
+  // confirm our own address: one stray frame is no reason to send anyone looking
+  // for an update.
+  const VERSION_NETS_MIN = 3;
+  let showNewerVersionBanner = $derived(isActive && (diag?.ember_dht_version_newer_nets ?? 0) >= VERSION_NETS_MIN);
+  let showOlderVersionBanner = $derived(isActive && (diag?.ember_dht_version_older_nets ?? 0) >= VERSION_NETS_MIN);
   // The corner UpdateNotice stays silent for "up to date", for a failed check
   // with no version yet, and for a version the user dismissed — so the
   // banner's own "Check for updates" reports the outcome next to the button.
@@ -636,6 +631,7 @@
     { id: 'relay-made', k: m.ember_stat_relay_made(), v: formatNumber(diag?.broker_relay_successes ?? 0) },
     { id: 'relay-failed', k: m.ember_stat_relay_failed(), v: formatNumber(diag?.broker_relay_failures ?? 0) },
     { id: 'sessions', k: m.ember_stat_sessions(), v: formatNumber(diag?.ember_sessions ?? 0) },
+    { id: 'sessions-given-up', k: m.ember_stat_sessions_given_up(), v: formatNumber(diag?.ember_sessions_given_up ?? 0) },
     { id: 'records', k: m.ember_stat_records(), v: formatNumber(diag?.ember_dht_stored_records ?? 0) },
     { id: 'published-files', k: m.ember_stat_published_files(), v: publishedTotal > 0 ? m.ember_overview_published_of({ published: formatNumber(publishedCount), total: formatNumber(publishedTotal) }) : formatNumber(publishedCount) },
     { id: 'stored-keys', k: m.ember_stat_stored_keys(), v: formatNumber(diag?.ember_dht_stored_keys ?? 0) },
@@ -1226,6 +1222,7 @@
                 <th class="num col-num">{m.ember_dht_store_col_records()}</th>
                 <th class="num col-num">{m.ember_dht_store_col_keyword()}</th>
                 <th class="num col-num">{m.ember_dht_store_col_source()}</th>
+                <th class="num col-num">{m.ember_dht_store_col_rooms()}</th>
               </tr>
             </thead>
             <tbody>
@@ -1235,6 +1232,7 @@
                   <td class="num">{formatNumber(e.record_count)}</td>
                   <td class="num">{formatNumber(e.keyword_records)}</td>
                   <td class="num">{formatNumber(e.source_records)}</td>
+                  <td class="num">{formatNumber(e.record_count - e.keyword_records - e.source_records)}</td>
                 </tr>
               {/each}
             </tbody>
@@ -2005,9 +2003,8 @@
   .metric-k {
     font-size: var(--font-size-md);
     color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .metric-v {

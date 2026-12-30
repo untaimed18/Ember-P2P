@@ -1446,6 +1446,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         ember_record_buddies: HashMap::new(),
         ember_relaying: false,
         ember_publishable_total: None,
+        ember_version_refusals: Default::default(),
         ember_source_reach_seen: None,
         ember_relayed_publishable: 0,
         ember_source_publish_unix: HashMap::new(),

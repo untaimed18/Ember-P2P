@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Copiar el rango de la fila enfocada",
   "ember_stat_replica_stores_acked": "Copias para otros confirmadas",
   "ember_stat_replica_stores_failed": "Copias para otros fallidas",
-  "ember_stat_store_reject_no_room": "Almacenamiento rechazado: almacén lleno"
+  "ember_stat_store_reject_no_room": "Almacenamiento rechazado: almacén lleno",
+  "ember_stat_sessions_given_up": "Sesiones abandonadas (sin respuesta)",
+  "ember_dht_store_col_rooms": "Canales, feeds"
 }

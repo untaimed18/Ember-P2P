@@ -118,8 +118,9 @@ data; a non-member cannot produce a frame at all. Symmetric rather than a
 signature because 64 bytes per frame would push a block past the unfragmented
 datagram budget, and nothing here needs to be provable to a third party.
 
-What is still dormant is the rest of that module — the QUIC stream framing
-(`MSG_REQUEST_CHUNKS` and friends) and any multi-source notion. Ordinary
+Since 1.7.0 the same offers move over a direct QUIC or TCP stream where one can be
+opened (`attach_stream.rs`); the blocks here are the fallback. There is no
+multi-source notion yet. Ordinary
 library downloads still discover sources over Ember and move bytes over eD2K
 client-to-client. The two remaining pieces, if the goal is a network that
 does not need the eMule wire at all:
@@ -132,9 +133,7 @@ does not need the eMule wire at all:
   `XFER_BLOCKS_OUT_PER_SEC`, sized so the block plus its authenticator, gossip
   envelope, and relay header stay inside one unfragmented datagram
   (`xfer_block_frame_fits_one_unfragmented_datagram` pins the arithmetic).
-  Moving the same offers onto QUIC would lift that ceiling without changing the
-  offer/accept handshake, which is why the file is identified by its hash-tree
-  root rather than by anything transport-specific.
+  Only the fallback is held to this; a direct stream is not.
 
 ### 2. Wire versioning rejects cleanly and now advertises, but still cannot route around old peers
 
@@ -1640,7 +1639,7 @@ Not Ember-specific, but they cost time to rediscover and had no other home.
 | Network loop | `src-tauri/src/network/mod.rs`, ticks in `network/event_loop/` |
 | Ember maintenance / publish / search drivers | `network/ember_dht.rs`, `network/ember_publishing.rs`, `network/ember_search.rs` |
 | Adaptive abuse limits | `src-tauri/src/network/ember/dht/scale.rs` |
-| Dormant native transfer | `src-tauri/src/network/ember/transfer.rs` |
+| Chunk hash list of file streams | `src-tauri/src/network/ember/transfer.rs` |
 | Overlay enable flag | `ember_native_enabled` — always on, with no UI control anywhere |
 | User-facing status | `/ember` (Ember Network page) |
 | Library publish badges | `shared_ember` on `FileInfo` → Library "Shared" column |

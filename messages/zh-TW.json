@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "複製焦點所在列的範圍",
   "ember_stat_replica_stores_acked": "為他人轉發的副本已確認",
   "ember_stat_replica_stores_failed": "為他人轉發的副本失敗",
-  "ember_stat_store_reject_no_room": "STORE 拒絕：儲存已滿"
+  "ember_stat_store_reject_no_room": "STORE 拒絕：儲存已滿",
+  "ember_stat_sessions_given_up": "已放棄的會話（無回應）",
+  "ember_dht_store_col_rooms": "頻道、訂閱源"
 }

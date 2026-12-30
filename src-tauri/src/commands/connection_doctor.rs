@@ -29,6 +29,10 @@ const SETTLING_SECS: u64 = 15 * 60;
 /// nothing more to say, and "checking" would otherwise last all session.
 const KAD_TCP_CHECK_SECS: u64 = 30 * 60;
 
+/// How long into a session the Ember Network may still be joining: the Ember
+/// page's own wait (`EMBER_JOIN_TIMEOUT_MS`).
+const EMBER_JOIN_SECS: u64 = 150;
+
 /// How recently KAD must have been heard to show we are online. Its own status
 /// says connected for 20 minutes after the last packet.
 const KAD_HEARD_WITHIN_SECS: u32 = 5 * 60;
@@ -315,11 +319,14 @@ pub fn assess(s: &Signals) -> (Verdict, Vec<Check>, Vec<&'static str>, Vec<Fix>)
     } else {
         check("nat_type", Pass, "ok");
     }
-    check(
-        "ember_dht",
-        if s.dht_contacts > 0 { Pass } else { Fail },
-        if s.dht_contacts > 0 { "ok" } else { "no_contacts" },
-    );
+    let (status, detail) = if s.dht_contacts > 0 {
+        (Pass, "ok")
+    } else if s.session_secs < EMBER_JOIN_SECS {
+        (Skip, "checking")
+    } else {
+        (Fail, "no_contacts")
+    };
+    check("ember_dht", status, detail);
     match s.clock_skew_secs {
         Some(skew) if skew.abs() > CLOCK_SKEW_WARN_SECS => check("clock", Warn, "skewed"),
         Some(_) => check("clock", Pass, "ok"),
@@ -727,6 +734,17 @@ async fn log_in_again(state: &AppState, force: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ember_is_still_joining_before_it_has_no_contacts() {
+        let line = |dht_contacts, session_secs| {
+            let (_, checks, _, _) = assess(&Signals { dht_contacts, session_secs, ..reachable() });
+            checks.into_iter().find(|c| c.id == "ember_dht").map(|c| (c.status, c.detail))
+        };
+        assert_eq!(line(0, EMBER_JOIN_SECS - 1), Some((CheckStatus::Skip, "checking")));
+        assert_eq!(line(0, EMBER_JOIN_SECS), Some((CheckStatus::Fail, "no_contacts")));
+        assert_eq!(line(1, 0), Some((CheckStatus::Pass, "ok")));
+    }
 
     #[test]
     fn kad_shows_we_are_online_only_while_it_is_heard() {

@@ -637,6 +637,11 @@ export interface EmberDiagnostics {
   ember_dht_version_peer_older?: number;
   /** Mismatch frames whose version is above this build (we should update). */
   ember_dht_version_peer_newer?: number;
+  /** Networks (/24) that sent an older or a newer version within the last hour. */
+  ember_dht_version_older_nets?: number;
+  ember_dht_version_newer_nets?: number;
+  /** Sessions given up because requests on them went unanswered. */
+  ember_sessions_given_up?: number;
   /** Completed lookups of the Ember rendezvous key this session. */
   ember_dht_rendezvous_lookups?: number;
   /** Those lookups that returned no other Ember node after dropping self. */

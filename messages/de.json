@@ -152,7 +152,7 @@
   "ember_stat_stored_for_others": "Für andere gespeichert",
   "ember_stat_store_space": "Belegter Speicher",
   "ember_stat_store_space_value": "{used} von {limit} ({percent})",
-  "ember_stat_verified_contacts": "Beantwortete Kontakte",
+  "ember_stat_verified_contacts": "Antwortende Kontakte",
   "ember_stat_network_size": "Netzwerkgröße (gesch.)",
   "ember_stat_last_inbound": "Letzter Eingang",
   "ember_stat_cached_contacts": "Geparkte Kontakte (Cache)",
@@ -240,8 +240,8 @@
   "ember_stat_search_avg_ms": "Suche Ø Dauer",
   "ember_stat_keyword_search_avg_ms": "Stichwortsuche Ø Dauer",
   "ember_stat_search_avg_records": "Suche Ø Einträge",
-  "ember_stat_verified_peak_today": "Beantwortete Kontakte, Höchststand heute",
-  "ember_stat_verified_peak_alltime": "Beantwortete Kontakte, Höchststand (gesamt)",
+  "ember_stat_verified_peak_today": "Antwortende Kontakte, Höchststand heute",
+  "ember_stat_verified_peak_alltime": "Antwortende Kontakte, Höchststand (gesamt)",
   "ember_details_summary": "Technische Details",
   "ember_dht_contacts_title": "Routing-Kontakte",
   "ember_dht_contacts_filter": "Kontakte filtern…",
@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Den Bereich der fokussierten Zeile kopieren",
   "ember_stat_replica_stores_acked": "Kopien für andere bestätigt",
   "ember_stat_replica_stores_failed": "Kopien für andere fehlgeschlagen",
-  "ember_stat_store_reject_no_room": "STORE abgelehnt: Speicher voll"
+  "ember_stat_store_reject_no_room": "STORE abgelehnt: Speicher voll",
+  "ember_stat_sessions_given_up": "Aufgegebene Sitzungen (keine Antwort)",
+  "ember_dht_store_col_rooms": "Kanäle, Feeds"
 }

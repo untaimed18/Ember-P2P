@@ -312,7 +312,7 @@
       </li>
       <li>
         <strong>The KAD bridge</strong><br>
-        <span style="color: var(--text-secondary)">Ember peers noticed in ordinary KAD traffic get pinged on the Ember DHT; their signed reply folds them into the routing table. Rate-capped per maintenance cycle and quiet once the table is healthy.</span>
+        <span style="color: var(--text-secondary)">Ember peers noticed in ordinary KAD traffic get pinged on the Ember DHT; their signed reply folds them into the routing table. Rate-capped per maintenance cycle, and slower once the table is healthy.</span>
       </li>
       <li>
         <strong>eD2K transfers</strong><br>
@@ -320,11 +320,11 @@
       </li>
       <li>
         <strong>Gossip and the saved contact file</strong><br>
-        <span style="color: var(--text-secondary)">Once a node has been online before, peers learned from other peers plus a persisted contact file (up to 200 entries) get it back in without help.</span>
+        <span style="color: var(--text-secondary)">Once a node has been online before, peers learned from other peers plus a persisted contact file (up to 1,000 entries) get it back in without help.</span>
       </li>
     </ol>
 
-    <p>The first three paths all assume either a live KAD connection or an eD2K transfer with an Ember-capable peer, and the fourth only helps a node that has been online before. That is deliberate: Ember rides eMule&rsquo;s bootstrap rather than standing up infrastructure of its own. The practical consequence is worth knowing &mdash; <strong>a first run with KAD off and no servers has no way in</strong>.</p>
+    <p>The first three paths all assume either a live KAD connection or an eD2K transfer with an Ember-capable peer, and the fourth only helps a node that has been online before. A connected friend who is already on the network helps too: Ember asks friends for the nodes they know while it has few of its own. That is deliberate: Ember rides eMule&rsquo;s bootstrap rather than standing up infrastructure of its own. The practical consequence is worth knowing &mdash; <strong>a first run with no KAD, no servers and no friends online has no way in</strong>.</p>
 
     <div class="callout">
       <p><strong>The rendezvous server has no role here.</strong> The server behind <a href="#friends">Friends</a> is not involved in joining the Ember Network, and a server-hosted bootstrap pool is explicitly not planned: it would hand whoever runs the server an identity-to-IP roster of every participant. Hardcoded seed lists and DNS SRV seeds are ruled out for the same reason &mdash; joining stays the rendezvous key, the bridges, gossip, and your own saved contacts.</p>
@@ -345,7 +345,7 @@
     </ul>
 
     <div class="callout-warn callout">
-      <p><strong>Multi-keyword search is approximate.</strong> A query with several words uses a sparse DHT intersection plus a filename match on the results, not a strict worldwide AND of every keyword. Recall can differ from KAD on the same query.</p>
+      <p><strong>Search matches whole words.</strong> A query with several words looks up the longest one and shows only files whose names carry the others too, so <em>server</em> does not find <em>servers</em>. A very common word can hold only so many files, so results can differ from KAD on the same query.</p>
     </div>
 
     <h3 id="ember-crypto">Encryption and identity</h3>
@@ -384,7 +384,7 @@
     <h3 id="ember-status">The Ember Network page</h3>
     <p>The page leads with the questions a user actually has &mdash; is it on, am I connected, can people reach me, are my shared files findable &mdash; and keeps the protocol detail behind a disclosure. <em>Copy diagnostics</em> and <em>Restart Ember</em> sit in its header. What <em>Copy diagnostics</em> copies is meant for a public bug report: your address is masked, and your node ID, which is also your Friend ID, is left out.</p>
     <ul>
-      <li><strong>Status</strong> &mdash; Connected, Connecting&hellip; or No peers found, in large type with what it means underneath, beside four counts: <em>Contacts Connected</em>, <em>Network size (est.)</em>, <em>Files Published</em> (as &ldquo;120 of 150&rdquo; of the shared files Ember will publish) and <em>Active searches</em>. There is nothing to switch: the overlay reports what it is doing, it does not ask you to start it.</li>
+      <li><strong>Status</strong> &mdash; Connected, Connecting&hellip; or No peers found, in large type with what it means underneath, beside four counts: <em>Answering Contacts</em>, <em>Network size (est.)</em>, <em>Files Published</em> (as &ldquo;120 of 150&rdquo; of the shared files Ember will publish) and <em>Active searches</em>. There is nothing to switch: the overlay reports what it is doing, it does not ask you to start it.</li>
       <li><strong>Reachability</strong> &mdash; Whether other Ember users reach you <strong>Direct</strong>, through a relay (<strong>Relayed</strong>), or you are still <strong>Waiting for a relay</strong>, with what to change when you are relayed or waiting (including a VPN&rsquo;s own port forwarding) and a <em>Test my ports</em> button. It says <strong>Checking&hellip;</strong> until something has tested your port.</li>
       <li><strong>Your shared files</strong> &mdash; How many of your shared files are published, with a bar for how much of the library is advertised.</li>
       <li><strong>Network Status</strong> &mdash; External IP, KAD firewall, TCP, UDP, UPnP, STUN keep-alive and public ports, plus the Ember relay: whether someone relays for you, or how many firewalled users you relay for. These readings come from KAD, which checks your connection separately, so they can differ from Ember&rsquo;s reachability above.</li>
@@ -394,9 +394,9 @@
     <h3 id="ember-limits">Current limits</h3>
     <p>The overlay is always on and in daily use, but these are the things it does not do yet:</p>
     <ul>
-      <li><strong>Bootstrap depends on eMule</strong> &mdash; A first run with KAD off and no servers cannot join, as described above.</li>
+      <li><strong>Bootstrap depends on eMule</strong> &mdash; A first run with no KAD, no servers and no friends online cannot join, as described above.</li>
       <li><strong>A peer that needs to update cannot be told so</strong> &mdash; Incompatible peers refuse each other cleanly at the version byte. Your side is not in the dark about it: refusals are counted, split into peer-older and peer-newer, and the Ember page raises a banner while older peers are being turned away. The other half cannot be fixed from here, because the peer that needs to update is by definition the one that cannot decode anything we send. Builds now advertise which versions they can decode on <code>PING</code> and <code>PONG</code>, so a future change to an existing frame can be negotiated rather than partitioning the overlay on the day it ships &mdash; but that only helps between peers that both carry it.</li>
-      <li><strong>Multi-keyword recall is approximate</strong> &mdash; See the note above.</li>
+      <li><strong>Search matches whole words</strong> &mdash; See the note above.</li>
       <li><strong>A busy keyword is answered a page at a time</strong> &mdash; One packet still only carries a few records, but a searcher can ask the same peer for the next page, so recall under a common word is bounded by how many peers the search walks and how deep it pages rather than by one datagram. A peer is held to a quarter of a search&rsquo;s budget while the walk still has somewhere to go, and may serve the rest of it once there is nothing left to ask &mdash; so a single node holding an uncommon word can hand over its whole index instead of the first slice of it. Publishing has its own ceiling: a key holds 1000 records and any one publisher at most 150 of them, matching KAD&rsquo;s numbers, so if you share far more than 150 files under one common word not all of them are findable under it. The Ember page counts how often an answer was truncated or records were withheld.</li>
       <li><strong>Gossip is unverified until it answers</strong> &mdash; A peer another node told us about is a lead, not a fact, until it replies directly. The Ember page, status bar, and Search readiness wait for a verified answer before calling the overlay connected, so a table full of gossip does not look like a successful join. Admission caps bound the damage, and a peer whose introductions almost never answer has its leads probed less often. It is still sampled, so it can recover, and no contact is refused on that basis alone.</li>
       <li><strong>Library content still moves over eD2K</strong> &mdash; Ember finds the source; the bytes travel the eMule wire. The exceptions are a file sent to a friend in chat or to a member of a room, which goes directly between the two of you (accept-first, up to 2&nbsp;GB), and a feed&rsquo;s file fetched from its publisher (up to 8&nbsp;GiB). Putting ordinary downloads on the same footing is the largest remaining piece.</li>
@@ -777,7 +777,7 @@ peer_count    (u16 LE)
     <p>Settings &gt; Network opens with a connection check that does this troubleshooting for you. <em>Check connection</em> looks at the ports on this device, the Windows Firewall rules, UPnP, your router&rsquo;s internet address, Kad&rsquo;s firewall check, the eD2K server ID, your NAT type, the Ember Network and your clock, and asks Ember&rsquo;s rendezvous server to try your TCP and UDP ports from outside. It then gives one verdict:</p>
     <ul>
       <li><strong>Fully reachable</strong> &mdash; nothing to do.</li>
-      <li><strong>Reachable through Ember&rsquo;s relays</strong> &mdash; everything works; some connections go through a relay or a Kad buddy, so they take a little longer to start.</li>
+      <li><strong>Reachable, but UDP is blocked</strong> &mdash; eMule users reach you directly; some Kad and Ember connections go through a buddy or relay, so they take a little longer to start.</li>
       <li><strong>Limited</strong> &mdash; eMule users who are firewalled themselves cannot download from you, and you reach fewer sources. Friends and rooms still work through Ember&rsquo;s relays.</li>
       <li><strong>Still checking</strong> &mdash; nothing has tested your ports from outside yet, which is usual for the first few minutes after Ember connects. Check again shortly.</li>
       <li><strong>Not tested</strong> &mdash; the outside check did not run, and neither Kad nor an eD2K server has tested your port. Friends and rooms still work through Ember&rsquo;s relays.</li>
@@ -890,7 +890,7 @@ npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'</c
         If the Ember Network is decentralized, why do I still need KAD or a server?
         <svg class="faq-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
-      <div class="faq-a">Because there is no bootstrap server to ask. Ember deliberately ships no seed list and hosts no bootstrap pool &mdash; one would hand its operator a list of every participant&rsquo;s identity and IP. Instead a new node finds its first Ember peers through KAD (via a fixed rendezvous key and Ember peers spotted in ordinary KAD traffic) or through an eD2K transfer with an Ember-capable client. Once it has been online, it remembers up to 200 contacts and can rejoin on its own. So on a fresh install, keep KAD and/or a server available; after that the overlay stands on its own feet.</div>
+      <div class="faq-a">Because there is no bootstrap server to ask. Ember deliberately ships no seed list and hosts no bootstrap pool &mdash; one would hand its operator a list of every participant&rsquo;s identity and IP. Instead a new node finds its first Ember peers through KAD (via a fixed rendezvous key and Ember peers spotted in ordinary KAD traffic) or through an eD2K transfer with an Ember-capable client. Once it has been online, it remembers up to 1,000 contacts and can rejoin on its own. So on a fresh install, keep KAD and/or a server available; after that the overlay stands on its own feet.</div>
     </div>
 
     <div class="faq-item">

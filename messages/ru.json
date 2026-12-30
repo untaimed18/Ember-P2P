@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Копировать диапазон из строки в фокусе",
   "ember_stat_replica_stores_acked": "Копии для других подтверждены",
   "ember_stat_replica_stores_failed": "Копии для других не удались",
-  "ember_stat_store_reject_no_room": "STORE отклонён: хранилище заполнено"
+  "ember_stat_store_reject_no_room": "STORE отклонён: хранилище заполнено",
+  "ember_stat_sessions_given_up": "Прекращённые сессии (нет ответа)",
+  "ember_dht_store_col_rooms": "Каналы, ленты"
 }

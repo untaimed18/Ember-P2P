@@ -304,9 +304,9 @@ with half the nodes on older builds), the overlay held in full each time.
 **Larger work:**
 
 - **Ember-native transfers.** Library downloads find sources over Ember and
-  move bytes over eD2K. Ember Transfer moves files between room members over
-  the room session, in 1008-byte blocks. Moving it onto QUIC would lift the
-  throughput ceiling, and downloading from several Ember peers at once is what
+  move bytes over eD2K. Files between room members already cross a stream of
+  their own, with 1008-byte blocks over the room session as the fallback.
+  Downloading from several Ember peers at once is what
   a swarm among a link-only feed's followers needs: found under a key derived
   from the feed, so nobody without its link can find it, and served over
   Ember's streams rather than eD2K, beyond what 1.8.0's "Share files from this

@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Copiar a faixa da linha em foco",
   "ember_stat_replica_stores_acked": "Cópias para terceiros confirmadas",
   "ember_stat_replica_stores_failed": "Cópias para terceiros que falharam",
-  "ember_stat_store_reject_no_room": "STORE recusado: armazenamento cheio"
+  "ember_stat_store_reject_no_room": "STORE recusado: armazenamento cheio",
+  "ember_stat_sessions_given_up": "Sessões abandonadas (sem resposta)",
+  "ember_dht_store_col_rooms": "Canais, feeds"
 }

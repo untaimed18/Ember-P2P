@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Copia l'intervallo della riga attiva",
   "ember_stat_replica_stores_acked": "Copie per altri confermate",
   "ember_stat_replica_stores_failed": "Copie per altri fallite",
-  "ember_stat_store_reject_no_room": "STORE rifiutato: archivio pieno"
+  "ember_stat_store_reject_no_room": "STORE rifiutato: archivio pieno",
+  "ember_stat_sessions_given_up": "Sessioni abbandonate (nessuna risposta)",
+  "ember_dht_store_col_rooms": "Canali, feed"
 }

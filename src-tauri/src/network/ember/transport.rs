@@ -1285,6 +1285,9 @@ pub struct EmberTransport {
     /// What initiations that failed to read are charged instead of
     /// `handshake_budget`. See [`MALFORMED_HANDSHAKE_PER_SEC`].
     malformed_budget: TokenBucket,
+    /// Times a session was given up because requests went unanswered. Not those
+    /// doubted because our own address moved.
+    sessions_given_up: u64,
     /// When every session was last put in doubt, and those of them still to be
     /// dialled again. See [`EmberTransport::suspect_all_sessions`].
     suspected_at: Option<Instant>,
@@ -1407,6 +1410,7 @@ impl EmberTransport {
             proven_prefix_budgets: HashMap::new(),
             proven_prefix_budget_order: VecDeque::new(),
             malformed_budget: TokenBucket::full(MALFORMED_HANDSHAKE_BURST, Instant::now()),
+            sessions_given_up: 0,
             suspected_at: None,
             suspects: VecDeque::new(),
             suspect_gap: SUSPECT_ALL_GAP,
@@ -1847,8 +1851,16 @@ impl EmberTransport {
     /// frame the peer never sent counts, and any it did send clears it.
     pub fn note_unanswered(&mut self, addr: &SocketAddr, remote_noise_pub: &[u8; 32], sent_at: Instant) {
         if let Some(session) = self.sessions.get_mut(&(*addr, *remote_noise_pub)) {
+            let before = session.given_up();
             session.note_unanswered(sent_at);
+            self.sessions_given_up += u64::from(!before && session.given_up());
         }
+    }
+
+    /// How often a session was given up for want of an answer, for the Ember
+    /// page: peers that restarted or left, and addresses that changed.
+    pub fn sessions_given_up(&self) -> u64 {
+        self.sessions_given_up
     }
 
     /// Before a request goes out a second time: have it dial the peer afresh if
@@ -1858,7 +1870,9 @@ impl EmberTransport {
     pub fn redial_if_silent(&mut self, addr: &SocketAddr, remote_noise_pub: &[u8; 32], sent_at: Instant) {
         if let Some(session) = self.sessions.get_mut(&(*addr, *remote_noise_pub)) {
             if sent_at.saturating_duration_since(session.last_inbound) >= SILENT_BEFORE_REDIAL {
+                let before = session.given_up();
                 session.give_up(sent_at);
+                self.sessions_given_up += u64::from(!before && session.given_up());
             }
         }
     }
@@ -6541,6 +6555,7 @@ mod tests {
         let frame = seal_ready(&mut bob, alice_addr, b"here");
         let _ = alice.dispatch_incoming(&frame, bob_addr);
         assert!(alice.take_suspects(moved, 8).is_empty(), "it spoke first");
+        assert_eq!(alice.sessions_given_up(), 0, "a doubt is not counted");
     }
 
     /// A peer that restarted drops what we send on the old session unread. Two
@@ -6556,8 +6571,10 @@ mod tests {
         assert!(alice.has_live_session(&bob_addr, &bob_pub), "one may just be lost");
         alice.note_unanswered(&bob_addr, &bob_pub, first + UNANSWERED_SPAN / 2);
         assert!(alice.has_live_session(&bob_addr, &bob_pub), "and so may a burst");
+        assert_eq!(alice.sessions_given_up(), 0);
         alice.note_unanswered(&bob_addr, &bob_pub, first + UNANSWERED_SPAN);
         assert!(!alice.has_live_session(&bob_addr, &bob_pub));
+        assert_eq!(alice.sessions_given_up(), 1);
 
         let before = alice.session_generation(&bob_addr, &bob_pub);
         let init = match alice.prepare_outgoing(bob_addr, Some(&bob_pub), b"again") {

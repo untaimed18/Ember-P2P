@@ -1315,15 +1315,24 @@ pub struct EmberDiagnostics {
     #[serde(default)]
     pub ember_dht_version_mismatch: u32,
     /// Of those mismatches, frames whose version byte is *below* this build —
-    /// the sender should update. Drives the "older peers" Ember-page banner.
+    /// the sender should update.
     #[serde(default)]
     pub ember_dht_version_peer_older: u32,
     /// Of those mismatches, frames whose version byte is *above* this build —
-    /// we should update. Drives the "check for an update" Ember-page banner.
-    /// A single Noise session can mint a high byte, so this is a hint to run
-    /// the signed updater, not proof of a release and not an install URL.
+    /// we should update.
     #[serde(default)]
     pub ember_dht_version_peer_newer: u32,
+    /// Networks (/24) that sent an older or a newer version within the last hour.
+    /// These drive the Ember page's two banners. A single Noise session can mint
+    /// a high byte, so even several are a hint to run the signed updater, not
+    /// proof of a release and not an install URL.
+    #[serde(default)]
+    pub ember_dht_version_older_nets: u32,
+    #[serde(default)]
+    pub ember_dht_version_newer_nets: u32,
+    /// Sessions given up this session because requests on them went unanswered.
+    #[serde(default)]
+    pub ember_sessions_given_up: u32,
     /// Completed KAD lookups of the Ember rendezvous key this session.
     #[serde(default)]
     pub ember_dht_rendezvous_lookups: u32,

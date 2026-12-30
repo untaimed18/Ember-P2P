@@ -1594,6 +1594,8 @@ pub(super) struct NetworkState {
     /// Our TCP port and its verdict as the last publish pass saw them. A change
     /// counts once two passes in a row agree on it.
     pub(super) ember_source_reach_seen: Option<(u16, Option<bool>)>,
+    /// Who lately spoke a version of the overlay this build does not.
+    pub(super) ember_version_refusals: super::ember_dht::VersionRefusals,
     /// The last count of files Ember can publish, and when. See
     /// [`ember_publishable_total`].
     pub(super) ember_publishable_total: Option<(std::time::Instant, u32)>,

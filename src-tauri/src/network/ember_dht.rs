@@ -445,6 +445,38 @@ pub(super) fn ember_store_beat(state: &NetworkState) -> EmberStoreBeat {
     }
 }
 
+/// How long a frame of another wire version counts towards the Ember page's
+/// banners, and how many networks are remembered for them.
+const VERSION_REFUSAL_SECS: i64 = 3600;
+const VERSION_REFUSAL_NETS_MAX: usize = 256;
+
+/// The networks (/24) that lately sent frames of another wire version, by
+/// whether it was newer than ours, and when each last did. One stray packet used
+/// to ask the user to update Ember until the next restart.
+#[derive(Debug, Default)]
+pub(super) struct VersionRefusals(HashMap<(u64, bool), i64>);
+
+impl VersionRefusals {
+    fn recent(at: i64, now: i64) -> bool {
+        (0..VERSION_REFUSAL_SECS).contains(&now.saturating_sub(at))
+    }
+
+    pub(super) fn note(&mut self, from: IpAddr, newer: bool, now: i64) {
+        self.0.retain(|_, at| Self::recent(*at, now));
+        let net = (ember::dht::subnet_key_of(from), newer);
+        if self.0.len() < VERSION_REFUSAL_NETS_MAX || self.0.contains_key(&net) {
+            self.0.insert(net, now);
+        }
+    }
+
+    pub(super) fn nets(&self, newer: bool, now: i64) -> u32 {
+        self.0
+            .iter()
+            .filter(|((_, of), at)| *of == newer && Self::recent(**at, now))
+            .count() as u32
+    }
+}
+
 /// How many of `records` are copies passed on for another publisher.
 pub(super) fn ember_replicated_count(records: &[EmberRecordRef]) -> u32 {
     records.iter().filter(|r| r.kind == EmberPublishKind::Replication).count() as u32
@@ -466,6 +498,10 @@ pub(super) fn mirror_ember_dht_counters(state: &NetworkState, diag: &mut EmberDi
     diag.ember_dht_store_reject_source_ip = saturating_u32(state.ember_dht.store_reject_source_ip());
     diag.ember_dht_store_reject_proximity = saturating_u32(state.ember_dht.store_reject_proximity());
     diag.ember_dht_store_reject_no_room = saturating_u32(store_rejects.no_room);
+    diag.ember_sessions_given_up = saturating_u32(state.ember_transport.sessions_given_up());
+    let now = chrono::Utc::now().timestamp();
+    diag.ember_dht_version_newer_nets = state.ember_version_refusals.nets(true, now);
+    diag.ember_dht_version_older_nets = state.ember_version_refusals.nets(false, now);
     diag.ember_dht_keyword_key_off_name = saturating_u32(state.ember_dht.keyword_key_off_name());
     diag.ember_dht_unknown_record_types =
         saturating_u32(state.ember_dht.unknown_record_types_stored());
@@ -3250,6 +3286,11 @@ pub(super) async fn handle_ember_dht_message(
     }
 
     if let Some(version) = inbound.version_mismatch {
+        state.ember_version_refusals.note(
+            from.ip(),
+            ember::dht::messages::dht_version_is_newer_than_us(version),
+            chrono::Utc::now().timestamp(),
+        );
         state.ember_diagnostics.ember_dht_version_mismatch = state
             .ember_diagnostics
             .ember_dht_version_mismatch
@@ -3981,6 +4022,18 @@ mod lookup_rtt_tests {
 #[cfg(test)]
 mod store_counter_tests {
     use super::*;
+
+    #[test]
+    fn another_version_counts_by_network_and_for_an_hour() {
+        let mut seen = VersionRefusals::default();
+        let at = |net: u8, host: u8| IpAddr::from([80, 1, net, host]);
+        seen.note(at(1, 1), true, 1_000);
+        seen.note(at(1, 2), true, 1_000);
+        assert_eq!(seen.nets(true, 1_000), 1);
+        seen.note(at(2, 1), true, 2_000);
+        assert_eq!((seen.nets(true, 2_000), seen.nets(false, 2_000)), (2, 0));
+        assert_eq!(seen.nets(true, 1_000 + VERSION_REFUSAL_SECS), 1);
+    }
 
     #[test]
     fn copies_for_others_are_told_from_our_own() {

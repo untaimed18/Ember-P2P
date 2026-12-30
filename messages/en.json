@@ -154,7 +154,7 @@
   "ember_stat_stored_for_others": "Stored for others",
   "ember_stat_store_space": "Store space used",
   "ember_stat_store_space_value": "{used} of {limit} ({percent})",
-  "ember_stat_verified_contacts": "Answered contacts",
+  "ember_stat_verified_contacts": "Contacts that answered",
   "ember_stat_network_size": "Network size (est.)",
   "ember_stat_last_inbound": "Last inbound",
   "ember_stat_cached_contacts": "Contacts parked (cache)",
@@ -240,8 +240,8 @@
   "ember_stat_search_avg_ms": "Search avg. time",
   "ember_stat_keyword_search_avg_ms": "Keyword search avg. time",
   "ember_stat_search_avg_records": "Search avg. records",
-  "ember_stat_verified_peak_today": "Answered contacts peak today",
-  "ember_stat_verified_peak_alltime": "Answered contacts peak (all-time)",
+  "ember_stat_verified_peak_today": "Contacts that answered, peak today",
+  "ember_stat_verified_peak_alltime": "Contacts that answered, peak (all-time)",
   "ember_details_summary": "Technical details",
   "ember_dht_contacts_title": "Routing contacts",
   "ember_dht_contacts_filter": "Filter contacts…",
@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Copy the range in the focused row",
   "ember_stat_replica_stores_acked": "Copies for others acked",
   "ember_stat_replica_stores_failed": "Copies for others failed",
-  "ember_stat_store_reject_no_room": "Store refused: store full"
+  "ember_stat_store_reject_no_room": "Store refused: store full",
+  "ember_stat_sessions_given_up": "Sessions given up (no answer)",
+  "ember_dht_store_col_rooms": "Channels, feeds"
 }

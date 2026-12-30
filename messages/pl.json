@@ -5694,5 +5694,7 @@
   "shortcuts_security_copy_range": "Kopiuj zakres z aktywnego wiersza",
   "ember_stat_replica_stores_acked": "Kopie dla innych potwierdzone",
   "ember_stat_replica_stores_failed": "Kopie dla innych nieudane",
-  "ember_stat_store_reject_no_room": "Zapis odrzucony: magazyn pełny"
+  "ember_stat_store_reject_no_room": "Zapis odrzucony: magazyn pełny",
+  "ember_stat_sessions_given_up": "Porzucone sesje (brak odpowiedzi)",
+  "ember_dht_store_col_rooms": "Kanały, feedy"
 }
