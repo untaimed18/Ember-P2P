@@ -3337,6 +3337,7 @@ async fn handle_command_inner(
             let _ = tx.send(entries);
         }
 
+        #[cfg(debug_assertions)]
         NetworkCommand::SendEmberDhtPing {
             addr,
             peer_pubkey,
