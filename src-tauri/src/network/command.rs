@@ -3745,8 +3745,8 @@ async fn handle_command_inner(
 
         NetworkCommand::CancelEmberSearch { search_id } => {
             // The Tauri waiter is out of time. Drop the slot rather than let
-            // FIND_VALUE run to SEARCH_TIMEOUT_SECS (60s) after a 6s Discover
-            // probe. A waiter still listening is handed what was gathered.
+            // FIND_VALUE run to SEARCH_TIMEOUT_SECS (60s) after one of its own
+            // few seconds. A waiter still listening is handed what was gathered.
             //
             // Same teardown as the expiry backstop. Releasing the slot without
             // releasing everything else keyed by this id let `alloc_id` hand the

@@ -257,7 +257,11 @@
   let directoryCounts: ReadonlyMap<string, number | null> = $state.raw(new Map());
   /** How often the counts of rooms we are not in are looked up. */
   const ROOM_SIZES_MS = 30_000;
-  let sizingRooms = false;
+  /** Rounds of sizing under way. A second may start while a slow one runs, so
+   *  rooms found meanwhile need not wait for it. The backend passes over a room
+   *  asked about moments ago. */
+  let sizingRounds = 0;
+  const MAX_SIZING_ROUNDS = 2;
   let sizeRoomsAgain = false;
   /** Set as the page goes, for work still waiting on an answer. The page's
    *  own derived values, `selectedId` among them, stay as they were then, so
@@ -2408,6 +2412,9 @@
     // Left or deleted while the question was up: there is nothing to leave.
     if (!id || !stillInRoom($channelsStore, id)) return;
     const wasOpen = selectedId === id;
+    // Those who stay, so its size does not go with us until the next lookup.
+    const row = $channelsStore.find((ch) => ch.channel_id === id);
+    const others = ((row && directoryMemberCount(row)) ?? 0) - 1;
     if (wasOpen) {
       activeChannelId.set(null);
       members = [];
@@ -2421,7 +2428,9 @@
       Object.entries(transferSent).filter(([key]) => key !== id),
     );
     discovered = discovered.map((item) =>
-      item.channel_id === id ? { ...item, joined: false } : item,
+      item.channel_id === id
+        ? { ...item, joined: false, member_count: others > 0 ? others : item.member_count }
+        : item,
     );
     try {
       await leaveChannel(id);
@@ -2429,6 +2438,7 @@
       setPendingReply(id, null);
       forgetChannelFavourite(id);
       void refreshChannels().catch(() => {});
+      void refreshRoomSizes();
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
       // The optimistic walk-out has to come back too, not just the row.
@@ -2467,11 +2477,11 @@
   /** Ask for the sizes of the rooms Discover lists. Each arrives on its own
    *  event. Asked again at once when more rooms turned up meanwhile. */
   async function refreshRoomSizes() {
-    if (sizingRooms) {
+    if (sizingRounds >= MAX_SIZING_ROUNDS) {
       sizeRoomsAgain = true;
       return;
     }
-    sizingRooms = true;
+    sizingRounds++;
     try {
       do {
         sizeRoomsAgain = false;
@@ -2481,7 +2491,7 @@
     } catch {
       // Not connected yet, or the network is busy: the next round asks again.
     } finally {
-      sizingRooms = false;
+      sizingRounds--;
     }
   }
 

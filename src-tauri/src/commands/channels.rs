@@ -1679,13 +1679,25 @@ async fn publish_join_presence(state: &AppState, invite: &ChannelInvite, usernam
 
 #[ember_macros::command]
 pub async fn leave_channel(
+    app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     channel_id: String,
 ) -> Result<(), String> {
     require_ember(&state).await?;
     let channel_id = parse_channel_id(&channel_id)?;
+    // Before the roster is no longer ours to read. Discover sizes only rooms we
+    // are not in, so it has nothing of its own to show for this one yet.
+    let db = state.db.clone();
+    let (id, our_pk) = (channel_id.clone(), hex::encode(state.identity.ed25519_public_key));
+    let left_behind = tokio::task::spawn_blocking(move || size_left_behind(&db, &id, &our_pk).ok().flatten())
+        .await
+        .ok()
+        .flatten();
     if !step_out_of_room(&state, &channel_id).await? {
         return Err(coded("channels_not_found", "Channel not found"));
+    }
+    if let Some((count, friends_here)) = left_behind {
+        note_room_size(&app, channel_id, count, friends_here);
     }
     Ok(())
 }
@@ -5907,14 +5919,29 @@ pub async fn claim_channel_ownership(
 /// rooms left out are the first of the next round.
 const MAX_PRESENCE_PROBE_ROOMS: usize = 24;
 
-/// Rooms sized at once. The search manager holds 64 slots and a walk lasts 60s
-/// unless cancelled; 24 in parallel plus shard walks used to fill the table so
-/// new searches were silently rejected.
-const PRESENCE_PROBE_CONCURRENCY: usize = 4;
+/// Walks after room sizes at any one time, however many rounds are under way.
+/// Automatic walks share 48 of the search manager's slots, of which Discover's
+/// own take 16; the rest have to do for download sources and publishing too.
+static SIZE_WALKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(14);
 
-/// How long to wait for a room's presence. Far shorter than a shard walk's
-/// budget: another round asks again soon.
-const PRESENCE_PROBE_TIMEOUT_MS: u64 = 6_000;
+/// How a pass over some rooms asks: how long for each, and how many at once,
+/// each taking one of [`SIZE_WALKS`] or two.
+#[derive(Clone, Copy)]
+struct SizePass {
+    timeout_ms: u64,
+    at_once: usize,
+}
+
+/// For rooms with no size to show. The nodes that hold a room's presence have
+/// mostly answered by then, and who they name is there: it can only be short.
+const FIRST_SIZE_PASS: SizePass = SizePass { timeout_ms: 4_000, at_once: 8 };
+
+/// For the rest, and to complete the first: long enough for most walks to end,
+/// which is what may lower a size. One that settles does so after 5 seconds
+/// without a new record, and lookups have averaged 10 seconds and more
+/// (`docs/ember-dht.md`), so within 6 almost none ended, and what they had found
+/// was thrown away.
+const FULL_SIZE_PASS: SizePass = SizePass { timeout_ms: 15_000, at_once: 6 };
 
 /// How recently a member must have announced themselves to be counted. Two
 /// republish intervals, so one missed announcement does not drop somebody, and
@@ -5940,7 +5967,14 @@ struct RoomSize {
     read: Option<(i64, i64, std::time::Instant)>,
     /// When it was last looked up, whether or not that got an answer.
     asked: Option<std::time::Instant>,
+    /// When a round took it, until that round is done with it: one of 24 rooms
+    /// can outlast the gap between two.
+    taken: Option<std::time::Instant>,
 }
+
+/// How long a round may keep a room from the next. Past any round's length, so
+/// only for one that was given up.
+const ROOM_SIZE_TAKEN_MAX: Duration = Duration::from_secs(180);
 
 impl RoomSize {
     fn known(&self, now: std::time::Instant) -> Option<(i64, i64)> {
@@ -5986,13 +6020,18 @@ fn rooms_to_size(
     }
     let mut due: Vec<_> = rooms
         .into_iter()
-        .map(|room| (sizes.get(&hex::encode(room.0)).and_then(|size| size.asked), room))
+        .map(|room| (sizes.get(&hex::encode(room.0)).copied().unwrap_or_default(), room))
+        .filter(|(size, _)| {
+            size.taken.is_none_or(|at| now.saturating_duration_since(at) >= ROOM_SIZE_TAKEN_MAX)
+        })
+        .map(|(size, room)| (size.asked, room))
         .filter(|(asked, _)| asked.is_none_or(|at| now.saturating_duration_since(at) >= ROOM_SIZE_MIN_GAP))
         .collect();
     due.sort_by_key(|(asked, _)| *asked);
     due.truncate(MAX_PRESENCE_PROBE_ROOMS);
     for (_, (id, _)) in &due {
-        sizes.entry(hex::encode(id)).or_default().asked = Some(now);
+        let size = sizes.entry(hex::encode(id)).or_default();
+        (size.asked, size.taken) = (Some(now), Some(now));
     }
     due.into_iter().map(|(_, room)| room).collect()
 }
@@ -6015,10 +6054,12 @@ fn presence_epochs_to_count(now: i64) -> Vec<i64> {
 /// How many members the presence records in `blobs` show in a room now, and how
 /// many of them are friends: a public room's presence names each member by the
 /// identity key the friends list holds. A member's newest record stands, and
-/// between two as new, the one that says they left.
+/// between two as new, the one that says they left. Not `us`: we are not in the
+/// room, whatever a node that missed our leaving still holds.
 fn count_present(
     blobs: &[Vec<u8>],
     channel_id: &[u8; 16],
+    us: &[u8; 32],
     friends: &std::collections::HashSet<[u8; 32]>,
     now: i64,
 ) -> (i64, i64) {
@@ -6033,9 +6074,9 @@ fn count_present(
             .and_modify(|held| *held = (*held).max(said))
             .or_insert(said);
     }
-    let present = newest
-        .iter()
-        .filter(|(_, (at, departed))| !*departed && now.saturating_sub(*at) <= PRESENCE_FRESH_SECS);
+    let present = newest.iter().filter(|(key, (at, departed))| {
+        *key != us && !*departed && now.saturating_sub(*at) <= PRESENCE_FRESH_SECS
+    });
     let (mut count, mut friends_here) = (0, 0);
     for (key, _) in present {
         count += 1;
@@ -6044,14 +6085,16 @@ fn count_present(
     (count, friends_here)
 }
 
-/// Whether a count stands. One that few nodes answered for says who is there,
-/// not who is missing, so it may not lower what is known, nor call a room empty.
+/// Whether a count stands. One that few nodes answered for, or from a walk cut
+/// short, says who is there, not who is missing, so it may not lower what is
+/// known, nor call a room empty.
 fn size_stands(count: i64, settled: bool, known: Option<i64>) -> bool {
     settled || count >= known.unwrap_or(1)
 }
 
-/// Read one room's size. `None` when the network did not answer well enough
-/// to tell.
+/// Read one room's size, and whether that is all of it: a walk cut short may
+/// have missed some. `None` when the network did not answer well enough to
+/// tell.
 ///
 /// A public room's presence key folds in `public_join_secret`, which *is* the
 /// channel pubkey, and its presence extra is unsealed — so a directory listing
@@ -6065,31 +6108,35 @@ async fn read_room_size(
     channel_id: [u8; 16],
     pubkey: [u8; 32],
     friends: &std::collections::HashSet<[u8; 32]>,
-) -> Result<Option<(i64, i64)>, String> {
+    timeout_ms: u64,
+) -> Result<Option<(i64, i64, bool)>, String> {
     let now = chrono::Utc::now().timestamp();
     let secret = channel::public_join_secret(&pubkey);
     let walks = futures::future::join_all(presence_epochs_to_count(now).into_iter().map(|epoch| {
         let key = channel::presence_key(&channel_id, &secret, epoch);
-        find_raw_key(state, key, None, RawLookup::Exhaustive, PRESENCE_PROBE_TIMEOUT_MS)
+        async move {
+            // Never closed, so this only waits.
+            let _slot = SIZE_WALKS.acquire().await;
+            find_raw_key(state, key, None, RawLookup::Settling, timeout_ms).await
+        }
     }))
     .await;
     let mut blobs = Vec::new();
     let mut settled = true;
     for walk in walks {
         let walk = walk?;
-        if !walk.finished {
-            return Ok(None);
-        }
-        settled &= walk.responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE;
+        settled &= walk.finished
+            && walk.responded >= crate::commands::channel_recovery::MIN_RESPONDERS_FOR_ABSENCE;
         blobs.extend(walk.blobs);
     }
-    let (count, friends_here) = count_present(&blobs, &channel_id, friends, now);
+    let us = state.identity.ed25519_public_key;
+    let (count, friends_here) = count_present(&blobs, &channel_id, &us, friends, now);
     let known = room_sizes()
         .lock()
         .get(&hex::encode(channel_id))
         .and_then(|size| size.known(std::time::Instant::now()))
         .map(|(count, _)| count);
-    Ok(size_stands(count, settled, known).then_some((count, friends_here)))
+    Ok(size_stands(count, settled, known).then_some((count, friends_here, settled)))
 }
 
 /// A public room the page wants the size of.
@@ -6107,6 +6154,87 @@ struct ChannelSizeUpdate {
     friends_present: i64,
 }
 
+/// Keep a room's size and tell the page.
+fn note_room_size(app: &crate::host::AppHandle, channel_id: String, member_count: i64, friends_present: i64) {
+    room_sizes().lock().entry(channel_id.clone()).or_default().read =
+        Some((member_count, friends_present, std::time::Instant::now()));
+    let _ = app.emit(
+        "ember:channel-size",
+        ChannelSizeUpdate { channel_id, member_count, friends_present },
+    );
+}
+
+/// Size `rooms` as `pass` says. Returns those with no size yet, or one that may
+/// be short.
+async fn size_rooms(
+    app: &crate::host::AppHandle,
+    state: &AppState,
+    rooms: Vec<([u8; 16], [u8; 32])>,
+    friends: &std::collections::HashSet<[u8; 32]>,
+    pass: SizePass,
+) -> Vec<([u8; 16], [u8; 32])> {
+    use futures::StreamExt;
+
+    let mut unsettled = Vec::new();
+    // Unordered: an ordered buffer keeps a finished walk's slot until every
+    // walk ahead of it is done, so one slow key would stall the rest.
+    let mut reads = futures::stream::iter(rooms)
+        .map(|(id, pubkey)| async move {
+            ((id, pubkey), read_room_size(state, id, pubkey, friends, pass.timeout_ms).await)
+        })
+        .buffer_unordered(pass.at_once);
+    while let Some((room, read)) = reads.next().await {
+        let channel_id = hex::encode(room.0);
+        match read {
+            Ok(Some((count, friends_here, settled))) => {
+                note_room_size(app, channel_id, count, friends_here);
+                if !settled {
+                    unsettled.push(room);
+                }
+            }
+            Ok(None) => unsettled.push(room),
+            // Refused, not unanswered: the search table was full. First in the
+            // next round.
+            Err(error) => {
+                tracing::debug!(%channel_id, %error, "room size lookup refused");
+                if let Some(size) = room_sizes().lock().get_mut(&channel_id) {
+                    size.asked = None;
+                }
+            }
+        }
+    }
+    unsettled
+}
+
+/// The size of a public room we are about to leave, by its roster: who is there
+/// besides us, and how many of them are friends. `None` for a private room, and
+/// when nobody else is known to be there, which a lookup has to tell. Blocking.
+fn size_left_behind(db: &Database, channel_id: &str, our_pk: &str) -> anyhow::Result<Option<(i64, i64)>> {
+    if db.get_channel(channel_id)?.is_none_or(|row| row.visibility == CHANNEL_KIND_PRIVATE) {
+        return Ok(None);
+    }
+    let id = channel_id_bytes(channel_id).map_err(anyhow::Error::msg)?;
+    let friends: std::collections::HashSet<String> =
+        db.get_friend_public_keys()?.into_iter().map(|(_, key)| hex::encode(key)).collect();
+    let others: Vec<(String, i64)> = db
+        .joined_room_members()?
+        .into_iter()
+        .filter(|(room, member, _)| room == channel_id && !member.eq_ignore_ascii_case(our_pk))
+        .map(|(_, member, last_seen)| (member, last_seen))
+        .collect();
+    let marks = channel_presence::marks().lock().room(&id);
+    let now = chrono::Utc::now().timestamp();
+    let count = |friends_only: bool| {
+        let rows = others
+            .iter()
+            .filter(|(member, _)| !friends_only || friends.contains(&member.to_ascii_lowercase()))
+            .map(|(member, last_seen)| (member.as_str(), *last_seen));
+        channel_presence::present_count(rows, &marks, our_pk, now)
+    };
+    let here = count(false);
+    Ok((here > 0).then(|| (here, count(true))))
+}
+
 /// Look up how many members are present in `rooms`, public rooms we are not
 /// in, a round at a time (see [`rooms_to_size`]). Apart from the Discover walk,
 /// whose sixteen shards can take most of a minute: a size is worth having
@@ -6117,8 +6245,6 @@ pub async fn refresh_channel_sizes(
     state: crate::host::State<'_, AppState>,
     rooms: Vec<RoomToSize>,
 ) -> Result<(), String> {
-    use futures::StreamExt;
-
     require_ember(&state).await?;
     let rooms: Vec<([u8; 16], [u8; 32])> = rooms
         .into_iter()
@@ -6143,32 +6269,19 @@ pub async fn refresh_channel_sizes(
             .into_iter()
             .map(|(_, key)| key)
             .collect();
-    let (state, friends) = (&*state, &friends);
-    // Unordered: an ordered buffer keeps a finished walk's slot until every
-    // walk ahead of it is done, so one slow key would stall the rest.
-    let mut reads = futures::stream::iter(due)
-        .map(|(id, pubkey)| async move { (id, read_room_size(state, id, pubkey, friends).await) })
-        .buffer_unordered(PRESENCE_PROBE_CONCURRENCY);
-    while let Some((id, read)) = reads.next().await {
-        let channel_id = hex::encode(id);
-        match read {
-            Ok(Some((member_count, friends_present))) => {
-                room_sizes().lock().entry(channel_id.clone()).or_default().read =
-                    Some((member_count, friends_present, std::time::Instant::now()));
-                let _ = app.emit(
-                    "ember:channel-size",
-                    ChannelSizeUpdate { channel_id, member_count, friends_present },
-                );
-            }
-            Ok(None) => {}
-            // Refused, not unanswered: the search table was full. First in the
-            // next round.
-            Err(error) => {
-                tracing::debug!(%channel_id, %error, "room size lookup refused");
-                if let Some(size) = room_sizes().lock().get_mut(&channel_id) {
-                    size.asked = None;
-                }
-            }
+    let round: Vec<String> = due.iter().map(|(id, _)| hex::encode(id)).collect();
+    let (new, mut rest): (Vec<_>, Vec<_>) = {
+        let sizes = room_sizes().lock();
+        let now = std::time::Instant::now();
+        due.into_iter()
+            .partition(|(id, _)| sizes.get(&hex::encode(id)).and_then(|size| size.known(now)).is_none())
+    };
+    rest.extend(size_rooms(&app, &state, new, &friends, FIRST_SIZE_PASS).await);
+    size_rooms(&app, &state, rest, &friends, FULL_SIZE_PASS).await;
+    let mut sizes = room_sizes().lock();
+    for room in round {
+        if let Some(size) = sizes.get_mut(&room) {
+            size.taken = None;
         }
     }
     Ok(())
@@ -7724,6 +7837,8 @@ mod tests {
 
         let counts = joined_room_counts(&db, &us).unwrap();
         assert_eq!(counts.get(&room_hex), Some(&3), "us and the two seen just now");
+        assert_eq!(size_left_behind(&db, &room_hex, &us).unwrap(), Some((2, 0)), "without us");
+        assert_eq!(size_left_behind(&db, &left_hex, &us).unwrap(), None, "no longer known");
         assert_eq!(counts.get(&left_hex), None, "a room we left keeps the plain count");
 
         assert_eq!(
@@ -8103,8 +8218,12 @@ mod tests {
             dee.verifying_key().to_bytes(),
             bob.verifying_key().to_bytes(),
         ]);
-        assert_eq!(count_present(&blobs, &id, &friends, now), (2, 1), "Ann and Dee; Bob left, Cho is stale");
-        assert_eq!(count_present(&blobs, &[9u8; 16], &friends, now), (0, 0), "another room's");
+        let us = [7u8; 32];
+        assert_eq!(count_present(&blobs, &id, &us, &friends, now), (2, 1), "Ann and Dee; Bob left, Cho is stale");
+        assert_eq!(count_present(&blobs, &[9u8; 16], &us, &friends, now), (0, 0), "another room's");
+        // A node that missed our leaving still says we are there.
+        let ann = ann.verifying_key().to_bytes();
+        assert_eq!(count_present(&blobs, &id, &ann, &friends, now), (1, 1), "Dee, were we Ann");
     }
 
     /// The count dropped to nothing every 15 minutes, when the key changed and
@@ -8144,13 +8263,15 @@ mod tests {
         assert!(rooms_to_size(&mut sizes, rooms.clone(), start).is_empty());
 
         let later = start + ROOM_SIZE_MIN_GAP;
+        assert!(rooms_to_size(&mut sizes, rooms.clone(), later).is_empty(), "those rounds are still at it");
+        sizes.values_mut().for_each(|size| size.taken = None);
         assert_eq!(rooms_to_size(&mut sizes, rooms, later).len(), MAX_PRESENCE_PROBE_ROOMS);
     }
 
     #[test]
     fn a_room_size_is_kept_until_it_says_nothing_any_more() {
         let read_at = std::time::Instant::now();
-        let size = RoomSize { read: Some((4, 1, read_at)), asked: Some(read_at) };
+        let size = RoomSize { read: Some((4, 1, read_at)), asked: Some(read_at), taken: None };
         assert_eq!(size.known(read_at + ROOM_SIZE_KEEP / 2), Some((4, 1)));
         assert_eq!(size.known(read_at + ROOM_SIZE_KEEP), None);
         assert_eq!(RoomSize::default().known(read_at), None);

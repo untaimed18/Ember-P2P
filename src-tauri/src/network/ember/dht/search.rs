@@ -1209,7 +1209,8 @@ impl IterativeSearch {
     /// which those nodes hold once they have answered: a file's sources and a
     /// room's presence. Not for a lookup whose empty answer is read as "there
     /// is none" (a room's moderation, settings, handoff or claim), which keeps
-    /// asking every node it can before it concludes that.
+    /// asking every node it can before it concludes that. The size Discover
+    /// shows for a room may be 0 by one: it is only shown, and read again soon.
     pub fn mark_settling_lookup(&mut self) {
         self.settles = true;
     }
