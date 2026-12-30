@@ -113,8 +113,11 @@ jobs:
       - name: Build web interface
         run: npm run build:web
 
-      - name: Check Rust
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      # As a release: what `cfg(debug_assertions)` leaves out there, the debug
+      # builds of the steps below never miss. One lost `cfg` is enough to keep
+      # a release from compiling while they all pass.
+      - name: Check Rust as released
+        run: cargo check --release --locked --manifest-path src-tauri/Cargo.toml
 
       # Every warning fails the run, at clippy's default lint levels: the
       # backlog is at zero on Windows and Linux alike. The toolchain is the
@@ -178,8 +181,8 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Check Rust
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      - name: Check Rust as released
+        run: cargo check --release --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Lint Rust
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
@@ -230,8 +233,8 @@ jobs:
           workspaces: src-tauri
           key: emberd
 
-      - name: Check Rust
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features server
+      - name: Check Rust as released
+        run: cargo check --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features server
 
       - name: Lint Rust
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features server --all-targets -- -D warnings
