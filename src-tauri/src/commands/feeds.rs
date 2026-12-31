@@ -3337,7 +3337,7 @@ pub async fn open_feed_folder(state: crate::host::State<'_, AppState>, publisher
             folders.previous.iter().find(|root| holds_files(root)).unwrap_or(&folders.current).as_path()
         };
         let dir = if feed.folder.is_empty() {
-            crate::security::filesystem::prepare_approved_subdir(
+            crate::security::filesystem::prepare_approved_subdir_like_parent(
                 root,
                 crate::sharing::feed_downloads::FEEDS_DIR,
                 &[root.to_string_lossy().into_owned()],
@@ -3361,7 +3361,7 @@ pub async fn open_feed_folder(state: crate::host::State<'_, AppState>, publisher
 pub async fn open_feed_files_folder(state: crate::host::State<'_, AppState>) -> Result<(), String> {
     let root = state.config.read().await.settings.download_folders().current;
     tokio::task::spawn_blocking(move || {
-        let dir = crate::security::filesystem::prepare_approved_subdir(
+        let dir = crate::security::filesystem::prepare_approved_subdir_like_parent(
             &root,
             crate::sharing::feed_downloads::FEEDS_DIR,
             &[root.to_string_lossy().into_owned()],

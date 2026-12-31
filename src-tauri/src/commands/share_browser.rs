@@ -700,11 +700,16 @@ fn browse_roots() -> Vec<PendingChild> {
 /// app, which browses the whole computer.
 #[cfg(feature = "server")]
 pub(crate) fn outside_browse_roots(path: &Path) -> bool {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    !crate::server::browse_under().iter().any(|root| {
-        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
-        path.starts_with(&root)
-    })
+    // One that is not there is judged by where it would be, and so is a root:
+    // compared as written, everything shared on a drive not mounted yet was
+    // outside. With `..` it could climb out of where it seems to be.
+    if path.canonicalize().is_err()
+        && path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    let path = resolved(path);
+    !crate::server::browse_under().iter().any(|root| path.starts_with(resolved(root)))
 }
 
 #[cfg(not(feature = "server"))]
@@ -734,15 +739,31 @@ pub(crate) fn operator_allows(path: &Path) -> bool {
 
 /// `path` with the part of it that exists resolved (links followed, and on
 /// Windows in the `\\?\` form) and the rest as written: a folder not made yet
-/// is still where its parent is, and compares as its parent does.
+/// is still where its parent is, and compares as its parent does. A link to a
+/// drive that is not mounted is followed to where it leads, as it is once the
+/// drive is there: folders are kept by where they really are.
 #[cfg(feature = "server")]
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    resolved_past(path, 0)
+}
+
+#[cfg(feature = "server")]
+fn resolved_past(path: &Path, links: usize) -> PathBuf {
+    /// As many as Linux follows, so links in a circle end.
+    const MOST_LINKS: usize = 40;
     let mut existing = path;
     let mut rest = Vec::new();
     loop {
         if let Ok(mut out) = existing.canonicalize() {
             out.extend(rest.iter().rev());
             return out;
+        }
+        if links < MOST_LINKS {
+            if let Ok(target) = std::fs::read_link(existing) {
+                let mut next = existing.parent().map(|parent| parent.join(&target)).unwrap_or(target);
+                next.extend(rest.iter().rev());
+                return resolved_past(&next, links + 1);
+            }
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
@@ -1242,7 +1263,15 @@ pub async fn navigate_share_browser(
         }
     }
     let requested = PathBuf::from(trimmed);
-    let resolved = tokio::task::spawn_blocking(move || existing_dir(&requested))
+    let resolved = tokio::task::spawn_blocking(move || {
+        // Before whether it exists: each answer for a folder that is not
+        // there, is a file or may not be read told the page what emberd's
+        // config keeps from it.
+        if outside_browse_roots(&requested) {
+            return Err(coded("sharing_browser_blocked", "Cannot share this location"));
+        }
+        existing_dir(&requested)
+    })
         .await
         .map_err(|error| {
             coded_ctx(

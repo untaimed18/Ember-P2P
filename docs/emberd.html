@@ -245,6 +245,7 @@ browse_under = ["/srv/media"]</code></pre>
         <tr><td><code>folders.download</code><br><code>EMBERD_DOWNLOAD_DIR</code></td><td>Where downloads are saved</td></tr>
         <tr><td><code>folders.shared</code><br><code>EMBERD_SHARED_DIRS</code></td><td>Folders always shared in full</td></tr>
         <tr><td><code>folders.browse_under</code><br><code>EMBERD_BROWSE_UNDER</code></td><td>Folders the web interface may browse to share more from, and import from</td></tr>
+        <tr><td><code>folders.allow_delete</code><br><code>EMBERD_ALLOW_DELETE</code></td><td>Whether the web interface may delete Library files outside the download folder; <code>false</code> unless set</td></tr>
       </tbody>
     </table>
     <p>The folder variables take a list separated by <code>:</code>. Everything else is set in the web interface&rsquo;s Settings, as in the desktop app. Settings &gt; <em>This server</em> shows what the config file set and where emberd keeps its data, and has <em>Restart emberd</em> for after you change it.</p>
@@ -257,6 +258,19 @@ browse_under = ["/srv/media"]</code></pre>
       <li><strong><code>browse_under</code></strong> names the folders the web interface may look inside. From there you can share more folders and unshare them again, add a channel library, and import from an eMule or aMule folder. Nothing outside them can be reached from the browser, whatever a page sends. Without <code>browse_under</code>, the web interface shares only what <code>shared</code> names.</li>
     </ul>
     <p>Folders have to be full paths, outside the data folder, and outside system and private folders: no folder on the way to one may be named <code>etc</code>, <code>usr</code>, <code>bin</code>, <code>var</code>, <code>tmp</code>, <code>temp</code>, <code>proc</code>, <code>.ssh</code>, <code>.config</code>, <code>AppData</code> or the like, except the folders leading to the home folder. These are the desktop app&rsquo;s own rules, checked at start, so a folder they refuse stops emberd with its name in the log.</p>
+
+    <h3 id="media-server">Letting a media server read your downloads</h3>
+    <p>Give the download folder a group of its own, and let both emberd and the media server use it. Do not add the media server to the <code>emberd</code> group: its members can control emberd.</p>
+    <pre><code>sudo groupadd media
+sudo usermod -aG media jellyfin
+sudo chown emberd:media /srv/emberd/downloads
+sudo chmod 2750 /srv/emberd/downloads
+sudo systemctl edit emberd      # add: [Service] and SupplementaryGroups=media
+sudo systemctl restart emberd jellyfin</code></pre>
+    <p>If emberd 1.9.4 or earlier already made the <code>Downloads</code> folder in there, open it and what it holds once:</p>
+    <pre><code>sudo chgrp -R media /srv/emberd/downloads/Downloads
+sudo chmod -R g+rX /srv/emberd/downloads/Downloads
+sudo find /srv/emberd/downloads/Downloads -type d -exec chmod g+s {} +</code></pre>
   </section>
 
   <hr>
@@ -313,14 +327,14 @@ browse_under = ["/srv/media"]</code></pre>
 
   <section id="web-interface">
     <h2>The web interface</h2>
-    <p>The pages are the desktop app&rsquo;s, so the <a href="guide.html">Ember Guide</a> covers everything on them: search, transfers, the Library, friends, channels, feeds and Settings. A sign-in lasts 30 days in that browser. Settings &gt; <em>This server</em> signs a browser out, or changes the password, which signs out every other browser.</p>
+    <p>The pages are the desktop app&rsquo;s, so the <a href="guide.html">Ember Guide</a> covers everything on them: search, transfers, the Library, friends, channels, feeds and Settings. A sign-in lasts 30 days in that browser. Settings &gt; <em>This server</em> signs a browser out, or changes the password, which signs out every other browser. Making or restoring a backup asks for the password again.</p>
 
     <h3 id="differences">What works differently</h3>
     <ul>
       <li><strong>Opening files.</strong> Where the desktop app has <em>Open</em> and <em>Show in folder</em>, emberd has <em>Save to this device</em>: for files in the Library, finished downloads, followed feeds&rsquo; files, friends&rsquo; attachments and files received in channels. Audio and video play in the page.</li>
       <li><strong>Picking files.</strong> A backup, an IP filter, a collection, a web services list, or a file to send to a friend or a channel comes from the computer you are browsing from. A collection made in the Library is saved by the browser.</li>
       <li><strong>Picking folders.</strong> Folders come from <a href="#folders">the config file</a>, or from inside <code>browse_under</code>. To import from eMule or aMule, emberd looks in their usual places on the server, or you type the folder, which has to be under <code>browse_under</code>.</li>
-      <li><strong>Deleting files</strong> deletes them outright, and says so first, since nothing on a server ever empties a trash.</li>
+      <li><strong>Deleting files</strong> deletes them outright, and says so first, since nothing on a server ever empties a trash. For that reason it deletes only files in the download folder, unless the config sets <code>allow_delete</code>.</li>
       <li><strong>Notifications</strong> show in the browser while the page is open, once allowed in Settings.</li>
       <li><strong>Links.</strong> Paste <code>ed2k://</code> links into the page, or add them with <a href="#ctl"><code>emberd ctl add</code></a>.</li>
       <li><strong>Not on a server:</strong> the tray, starting at login (the service or Docker&rsquo;s restart policy does that), the popped-out chat window, watching the clipboard, keeping the computer awake, <em>When downloads finish</em>, and dragging files onto the Library.</li>
@@ -347,6 +361,7 @@ browse_under = ["/srv/media"]</code></pre>
         <tr><td><code>cancel&nbsp;ID...</code></td><td>Cancel them and delete what arrived</td></tr>
         <tr><td><code>search&nbsp;WORDS...</code></td><td>Search, and print what was found as <code>ed2k://</code> links to add. <code>--type</code> is <code>audio</code>, <code>video</code>, <code>image</code>, <code>program</code>, <code>document</code>, <code>archive</code>, <code>iso</code> or <code>collection</code>; <code>--method</code> is <code>global</code> (the default), <code>server</code>, <code>kad</code> or <code>ember</code>; <code>--limit</code> caps the results</td></tr>
         <tr><td><code>allow-host&nbsp;NAME</code></td><td>Open the web interface by this <a href="#names">public name</a> too</td></tr>
+        <tr><td><code>health</code></td><td>Whether emberd runs and its network has not stopped; Docker&rsquo;s health check asks this</td></tr>
       </tbody>
     </table>
     <p>An ID is the one <code>list</code> shows, or the start of it, or the start of the file&rsquo;s eD2K hash. <code>--json</code> prints emberd&rsquo;s answer as it came, for scripts, and <code>emberd ctl --help</code> lists everything. For example:</p>
@@ -356,7 +371,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
     <p>Put a link in single quotes, as above: the <code>|</code> in it means something else to the shell.</p>
     <p>Run it as the <code>emberd</code> user, as above, or join its group once (<code>sudo usermod -aG emberd $USER</code>, then log in again) and run it as yourself. In Docker: <code>docker exec emberd /opt/emberd/emberd ctl status</code>.</p>
     <div class="callout-warn callout">
-      <p><strong>The <code>emberd</code> group is as good as the password.</strong> <code>emberd ctl</code> talks to emberd over a local socket that needs no password, and whoever can open it can do anything the web interface can. Add only accounts you would give the password to.</p>
+      <p><strong>The <code>emberd</code> group is as good as the password.</strong> <code>emberd ctl</code> talks to emberd over a local socket that needs no password, and whoever can open it can do anything the web interface can, but for making or restoring a backup. Add only accounts you would give the password to.</p>
     </div>
   </section>
 
@@ -389,7 +404,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
     <p>emberd does not update itself: update it the way you installed it. Each release carries a new emberd beside the desktop app, and the <a href="index.html#releases">release notes</a> cover both.</p>
     <ul>
       <li><strong>.deb:</strong> install the new package over the old one with <code>sudo apt install ./emberd_*_amd64.deb</code>. A running emberd is restarted.</li>
-      <li><strong>Tarball:</strong> unpack the new one over <code>/opt/emberd</code> and <code>sudo systemctl restart emberd</code>.</li>
+      <li><strong>Tarball:</strong> unpack the new one over <code>/opt/emberd</code>, then <code>sudo install -Dm644 /opt/emberd/emberd.service /etc/systemd/system/emberd.service</code>, <code>sudo systemctl daemon-reload</code> and <code>sudo systemctl restart emberd</code>. Keep changes of your own to the service in <code>sudo systemctl edit emberd</code>, which an update leaves alone.</li>
       <li><strong>Docker:</strong> <code>docker pull ghcr.io/untaimed18/emberd</code>, then remove and re-create the container with the same command (with Compose, <code>docker compose pull &amp;&amp; docker compose up -d</code>). Your data stays in its volume.</li>
     </ul>
     <p>Ember saves everything and stops cleanly whenever the service or container stops, so an update loses nothing.</p>
@@ -409,7 +424,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
     <h2>Security</h2>
     <ul>
       <li><strong>One password,</strong> of at least 8 characters, stored only as an Argon2id hash. Wrong passwords slow down: three are free, then each address waits twice as long as the last time, up to five minutes, even for the right one. Behind a reverse proxy every browser comes from the proxy&rsquo;s address, so they share one count.</li>
-      <li><strong>Sessions</strong> are kept in an <code>HttpOnly</code>, <code>SameSite=Strict</code> cookie, <code>Secure</code> under HTTPS, and last 30 days at most. Every request is checked: one from another website is refused, and one that changes anything must carry a header that a form on another site cannot send.</li>
+      <li><strong>Sessions</strong> are kept in an <code>HttpOnly</code>, <code>SameSite=Strict</code> cookie, <code>Secure</code> under HTTPS, and end after 30 days unused. Every request is checked: one from another website is refused, and one that changes anything must carry a header that a form on another site cannot send.</li>
       <li><strong>The browser cannot reach outside your folders.</strong> It can share only what the config names or what is under <code>browse_under</code>, and it cannot move the download folder.</li>
       <li><strong>Your identity is sealed at rest</strong> with emberd&rsquo;s own key file, readable by emberd alone.</li>
       <li><strong>Scripts</strong> can call the same interface with the API token in <code>emberd-cli-token</code> in the data folder, as a <code>Bearer</code> token. Changing the password replaces it.</li>
@@ -428,6 +443,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
       <li><strong>&ldquo;emberd does not know this name&rdquo;</strong> means nobody has signed in by the domain you opened. Allow it once, as in <a href="#names">Using it from another computer</a>. In Docker: <code>docker exec emberd /opt/emberd/emberd ctl allow-host ember.example.com</code>.</li>
       <li><strong>Forgotten password.</strong> Stop emberd and run <code>emberd passwd</code>, as in <a href="#first-visit">The first visit</a>.</li>
       <li><strong>Low ID.</strong> Forward the ports in <a href="#ports">Ports and High ID</a>, then see the Connection Doctor in Settings &gt; Network.</li>
+      <li><strong>&ldquo;The download folder is empty, but unfinished downloads were in it&rdquo;</strong> stops emberd at the start, before anything is recorded as lost. The folder&rsquo;s drive is most likely not mounted: mount it, and restart the container if you use Docker. If you emptied the folder yourself, make a folder named <code>Temp</code> in it, which gives those downloads up.</li>
       <li><strong>Downloads cannot be saved, in Docker.</strong> The download folder on the host has to be writable by user ID 1000.</li>
       <li><strong>Lost the connection to emberd</strong> on the page means emberd stopped or is restarting. The page reconnects by itself once it is back.</li>
     </ul>

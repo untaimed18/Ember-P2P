@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "No seu backup, os arquivos concluídos iam para {path}. Restaurar um backup não escolhe essa pasta de novo, então por enquanto os arquivos concluídos vão para a pasta de downloads. Para usar a pasta do backup, escolha-a em Configurações → Transferências.",
   "error_settings_temp_folder_named_temp": "Você não pode escolher uma pasta chamada “Temp”, porque o Ember cria uma dentro da pasta que você escolher. Em vez disso, escolha a pasta em que ela está.",
   "error_settings_finished_folder_is_download_folder": "Os arquivos concluídos não podem ir diretamente para a pasta de downloads, só para a pasta “Downloads” dentro dela. Escolha outra pasta ou clique em “Usar a pasta de downloads”, se aparecer.",
-  "error_settings_finished_folder_private": "O Ember guarda outros arquivos nessa pasta. Escolha outra para os arquivos concluídos."
+  "error_settings_finished_folder_private": "O Ember guarda outros arquivos nessa pasta. Escolha outra para os arquivos concluídos.",
+  "server_backup_web_password_label": "Senha da interface web",
+  "server_backup_web_password_hint": "A senha que você usa para entrar nesta página, não a senha do backup. Ela é pedida de novo para que ninguém possa fazer um backup em um navegador que ficou conectado.",
+  "server_restore_web_password_hint": "A senha que você usa para entrar nesta página, não a senha do backup. Ela é pedida de novo porque uma restauração substitui a identidade e as configurações deste Ember.",
+  "error_server_confirm_password_needed": "Digite também a senha da interface web.",
+  "error_server_confirm_wrong_password": "Essa não é a senha da interface web.",
+  "error_sharing_delete_not_downloaded": "O emberd só exclui arquivos da pasta de downloads dele. Para que ele também possa excluir outros, defina allow_delete como true em [folders] no arquivo de configuração dele."
 }

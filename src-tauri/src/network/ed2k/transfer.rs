@@ -1220,8 +1220,57 @@ pub(crate) fn prepare_completed_dir(finished: &FinishedIn) -> anyhow::Result<std
                 download_folder_error("opening the folder for finished files", &finished.root, e)
             });
     }
-    crate::security::filesystem::prepare_approved_subdir(&finished.root, "Downloads", &allowed)
+    // As open as the download folder it is in, not private to Ember: other
+    // programs are to read what lands in it ([`open_to_other_programs`]).
+    crate::security::filesystem::prepare_approved_subdir_like_parent(&finished.root, "Downloads", &allowed)
         .map_err(|e| download_folder_error("preparing Downloads", &finished.root, e))
+}
+
+/// Give a finished download the permissions any new file of the user's gets.
+/// Its `.part` was made for Ember alone, and a link, a rename and a copy all
+/// keep that, so a media server or Samba was refused the file whatever the
+/// folder, or systemd's `UMask=`, allowed. In a folder that hands its group on
+/// (setgid), the file gets that group, as one made there would and one moved
+/// there does not. Best effort: the file is in place. Nothing on Windows,
+/// where a file takes its folder's permissions.
+fn open_to_other_programs(path: &std::path::Path, allowed: &[String]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let opened = crate::security::filesystem::open_existing_approved(path, allowed, false)
+            .and_then(|(_, file)| {
+                let folder = path.parent().and_then(|folder| std::fs::metadata(folder).ok());
+                if let Some(folder) = folder.filter(|folder| folder.mode() & 0o2000 != 0) {
+                    if let Err(e) = std::os::unix::fs::fchown(&file, None, Some(folder.gid())) {
+                        tracing::warn!("Could not give {} its folder's group: {e}", path.display());
+                    }
+                }
+                file.set_permissions(std::fs::Permissions::from_mode(new_file_mode()))
+            });
+        if let Err(e) = opened {
+            tracing::warn!("Other programs may not be able to read {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, allowed);
+}
+
+/// The mode a program's new file gets under the process's umask. Read from
+/// `/proc`, as `umask(2)` can only be read by setting it, for every thread.
+#[cfg(unix)]
+fn new_file_mode() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let umask = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                let line = status.lines().find_map(|line| line.strip_prefix("Umask:"))?.trim().to_string();
+                u32::from_str_radix(&line, 8).ok()
+            })
+            .unwrap_or(0o022);
+        // The user's own access whatever the umask, or Ember could not serve it.
+        0o600 | (0o666 & !umask)
+    })
 }
 
 /// Whether the finished file of `transfer_id` can be put where it goes: the
@@ -1415,6 +1464,7 @@ pub(crate) fn move_part_to_completed(
         &finished.root,
         expected_source_identity,
     )
+    .inspect(|landed| open_to_other_programs(landed, &[finished.root.to_string_lossy().into_owned()]))
     .map_err(|e| {
         let error = format!("{e:#}");
         if is_disk_full_error(&error) || is_download_folder_error(&error) {
@@ -1434,7 +1484,7 @@ pub(crate) fn prepare_feed_completed_dir(
     folder: &str,
 ) -> anyhow::Result<std::path::PathBuf> {
     let allowed = vec![download_root.to_string_lossy().into_owned()];
-    let feeds = crate::security::filesystem::prepare_approved_subdir(
+    let feeds = crate::security::filesystem::prepare_approved_subdir_like_parent(
         download_root,
         crate::sharing::feed_downloads::FEEDS_DIR,
         &allowed,
@@ -1471,6 +1521,7 @@ pub(crate) fn move_part_to_feed_folder(
         download_root,
         expected_source_identity,
     )
+    .inspect(|landed| open_to_other_programs(landed, &[download_root.to_string_lossy().into_owned()]))
     .map_err(|e| {
         let error = format!("{e:#}");
         if is_disk_full_error(&error) || is_download_folder_error(&error) {
@@ -3431,6 +3482,30 @@ mod tests {
         assert!(!own.films().join("Downloads").exists(), "no folder of its own is made in it");
     }
 
+    /// A `.part` is Ember's alone; what it becomes is any other program's to
+    /// read too, as far as the umask lets a new file be.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_download_can_be_read_by_other_programs() {
+        use std::os::unix::fs::PermissionsExt;
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let own = OwnFolders::new("modes");
+        std::fs::write(own.base.join("any-new-file"), b"x").unwrap();
+        let ordinary = mode(&own.base.join("any-new-file"));
+        let (part, identity) = own.part("own-modes.part");
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let landed = own.finish("own-modes", &part, "film.mkv", &identity).unwrap();
+        assert_eq!(mode(&landed), ordinary);
+
+        // `Downloads` made here is as open as the folder it is in.
+        let current = &own.folders.current;
+        std::fs::remove_dir_all(current.join("Downloads")).unwrap();
+        std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let downloads = prepare_completed_dir(&FinishedIn::under(current)).unwrap();
+        assert_ne!(mode(&downloads) & 0o050, 0, "{:o}", mode(&downloads));
+    }
+
     /// With the chosen folder gone the finish is held as a folder problem,
     /// which is tried again for as long as it takes, and never made elsewhere.
     #[test]
@@ -4715,6 +4790,7 @@ fn publish_copy_beside(
         let final_path = dedup_candidate(&target, suffix);
         match copy.publish(&final_path, allowed) {
             Ok(published) => {
+                open_to_other_programs(&published, allowed);
                 sync_published(&published, allowed);
                 return Ok(CopyRecovery::Published(published));
             }

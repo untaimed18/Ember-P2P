@@ -135,6 +135,7 @@ emberd ctl pause|resume|stop ID...|all
 emberd ctl cancel ID...              Cancel them and delete what arrived
 emberd ctl search [--type TYPE] [--method METHOD] [--limit N] WORDS...
 emberd ctl allow-host NAME           Open the web interface by this public name too
+emberd ctl health                    Whether emberd runs and its network has not stopped
 ```
 
 An ID is the one `list` shows, or the start of it, or the start of the file's
@@ -202,6 +203,20 @@ list with comments.
 | `folders.download` | `EMBERD_DOWNLOAD_DIR` | Ember's default in the home folder |
 | `folders.shared` | `EMBERD_SHARED_DIRS` | none |
 | `folders.browse_under` | `EMBERD_BROWSE_UNDER` | none |
+| `folders.allow_delete` | `EMBERD_ALLOW_DELETE` | `false`: the web interface deletes only files in the download folder |
+
+The systemd unit names its data folder in `EMBERD_UNIT_DATA_DIR`, used when the
+config names none. Up to 1.9.4 it set `EMBER_DATA_DIR`, which wins over the
+file, so another `data_dir` there did nothing. While the unit's folder holds
+Ember's identity and the config's does not, the unit's stays in use, and the
+journal says so: taking up an empty folder would start Ember as someone new.
+
+To move the data folder: check that the installed unit is the one from 1.9.5 or
+later (`systemctl cat emberd` names `EMBERD_UNIT_DATA_DIR`), stop `emberd`, move
+everything in the old folder to the new one, change `data_dir`, and start it.
+If the new folder is on a drive of its own, have systemd wait for it, or Ember
+starts as someone new whenever the drive is late: `sudo systemctl edit emberd`,
+then `[Unit]` and `RequiresMountsFor=/srv/ember`.
 
 The folder variables take a list separated by `:`, and `EMBERD_HOSTS` one
 separated by commas. Unknown keys are refused, so
@@ -275,9 +290,10 @@ into shared code fails to build there.
   its desktop twin finds what it opens, and leaves it under a one-time id the
   page fetches at once; an id is sent once and lapses unfetched after two
   minutes.
-- `GET /api/backup` downloads the backup `export_backup_for_download` just
-  made, once; `POST /api/backup` receives one to restore, which Settings then
-  inspects and restores as it would a picked file.
+- `POST /api/backup` receives a backup to restore, which Settings then inspects
+  and restores as it would a picked file. One made by
+  `export_backup_for_download` is fetched from `/api/saved/{id}` as above, so
+  only the page that gave the password gets it.
 - `POST /api/upload?name=` receives any other file the page sends (an IP
   filter, a collection, a web services list, a file for a friend or a room)
   into `<data>/emberd-uploads/<id>/`, and answers with the id. The page then
@@ -294,8 +310,14 @@ into shared code fails to build there.
 - **The control socket** serves the same routes to `emberd ctl`, on a Unix
   socket: `/run/emberd/emberd.sock` under systemd (its folder open to the
   `emberd` group), `<data>/emberd.sock` otherwise (`emberd` alone), or where
-  `EMBERD_SOCKET` says. Who can open the socket can read the API token, so a
-  request on it counts as one made with the token.
+  `EMBERD_SOCKET` says. A request on it counts as one made with the API token,
+  except that a backup or a restore asks for the password there too: the group
+  can open the socket but cannot read the token.
+- **`/api/health`** answers 200, or 503 once the network has stopped. The Docker
+  image's health check asks it through `emberd ctl health`. A network task that
+  breaks after five minutes or more stops `emberd` with exit code 1, so systemd
+  or Docker's restart policy starts it again; one that could not start, or broke
+  sooner, leaves `emberd` up, so the page can be used to put it right.
 
 The pages are the desktop UI built a second time with `npm run build:web`
 (into `build-web/`). Vite points `@tauri-apps/api/core`, `/event`, `/window`,
@@ -306,16 +328,20 @@ do.
 ### Sign-in and exposure
 
 - **One password,** stored as an Argon2id hash in `emberd-auth.json`. The
-  first one is chosen with the setup code; changing it signs out every other
-  browser and keeps the one that changed it.
+  first one is chosen with the setup code; changing it ends every session, and
+  gives the browser that changed it a new one, so a copied cookie ends too.
+- **A backup and a restore ask for the password again** (`webPassword` beside
+  the command's arguments). A backup is the whole identity, under a passphrase
+  its maker chooses, so a browser left signed in is not enough. Requests with
+  the API token are not asked.
 - **Sessions** are random tokens in an `HttpOnly`, `SameSite=Strict` cookie,
-  `Secure` under HTTPS (emberd's own, or a proxy on this computer that sends
+  `Secure` under HTTPS (emberd's own, or a proxy that sends
   `X-Forwarded-Proto: https`), kept by their SHA-256 and dropped after 30 days unused,
   restarts included. A session in use gets a fresh cookie once a day, when its
   last use is written down, so the cookie does not run out on an active one.
 - **Every request is checked.** Everything but the files, the health check and
   sign-in needs a session or the API token; the `Origin`, if any, must be this
-  server; and a request that changes anything must carry `X-Ember-Request`,
+  server, and over HTTPS an `https://` one; and a request that changes anything must carry `X-Ember-Request`,
   which a form on another site cannot send. There are no CORS headers.
 - **`Host` is checked,** against `web.hosts` if it is set, else against the
   names learned. A reverse proxy's domain and a rebound one look the same from
@@ -342,8 +368,9 @@ do.
   a flood from many of them cannot grow the list without end. Thirty wrong
   tries in ten minutes from all addresses together make every new address
   wait. An address that logged in within 30 days (the latest 64, since `emberd`
-  started and the password last changed) and a signed-in browser changing the
-  password are spared that shared wait, never their own. `emberd` does not
+  started and the password last changed) and a signed-in browser giving the
+  password again are spared that shared wait, never their own; a session's wrong
+  tries count together, whatever addresses they come from. `emberd` does not
   read a proxy's `X-Forwarded-For`, so behind one a stranger's wrong tries
   still make everyone wait.
 - **A password check that a password change overtakes fails,** so a sign-in or
@@ -351,7 +378,8 @@ do.
 - **Load has limits.** Two password checks run at once (Argon2 takes a moment
   and 19 MiB each); more wait their turn, or are told after 20 seconds that
   `emberd` is busy. Sign-in requests are at most 16 KiB, 256 connections are
-  served at once (and 64 more on the control socket, counted apart), and a
+  served at once, event streams included, 32 of them for one address or 128 for
+  one on a private network, where a proxy may be (and 64 more on the control socket, counted apart), and a
   connection has 30 seconds to send its headers and 15 to finish a TLS
   handshake. One that takes none of its answer for two minutes is closed; any
   progress starts that over. What a signed-in browser asked for gets an hour,
@@ -397,6 +425,37 @@ a folder gets approved:
 - **The download folder, `browse_under` and the shared folders the config
   names change only in the config.** The pages show them as set there and offer
   no way to remove them.
+- **What the config no longer opens is let go at the next start:** a folder
+  shared from the page, or kept for a channel library, that `browse_under` does
+  not cover any more, and any a restored backup brings along.
+- **Deleting is for good,** so the pages delete only files in the download
+  folder, unless `allow_delete` is set.
+- **An empty download folder that held unfinished downloads stops the start.**
+  It is most likely a drive not mounted yet, and Docker puts an empty folder in
+  its place; going on would record every download as lost. If you emptied it on
+  purpose, make a folder named `Temp` in it, which gives those downloads up.
+  Without Docker, `emberd` usually knows where the drive is mounted, and starts
+  with those downloads waiting for it.
+- **Finished files get the permissions of any new file** under the process's
+  umask, and the group of a setgid folder, so other programs can read them.
+  `Downloads` is made as open as the folder it is in. One made by 1.9.4 or
+  earlier stays closed to others until you open it.
+
+To let a media server or Samba read the downloads, give the folder a group of
+its own. Do not use the `emberd` group: its members can control `emberd`.
+
+```sh
+sudo groupadd media
+sudo usermod -aG media jellyfin
+sudo chown emberd:media /srv/emberd/downloads
+sudo chmod 2750 /srv/emberd/downloads
+sudo systemctl edit emberd     # add: [Service] and SupplementaryGroups=media
+sudo systemctl restart emberd jellyfin
+# Only if 1.9.4 or earlier made the Downloads folder:
+sudo chgrp -R media /srv/emberd/downloads/Downloads
+sudo chmod -R g+rX /srv/emberd/downloads/Downloads
+sudo find /srv/emberd/downloads/Downloads -type d -exec chmod g+s {} +
+```
 
 ### Keys at rest
 

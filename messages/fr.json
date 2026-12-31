@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "Dans votre sauvegarde, les fichiers terminés allaient dans {path}. Restaurer une sauvegarde ne choisit pas de nouveau ce dossier : pour l’instant, les fichiers terminés vont donc dans le dossier de téléchargement. Pour utiliser le dossier de la sauvegarde, choisissez-le dans Paramètres → Transferts.",
   "error_settings_temp_folder_named_temp": "Vous ne pouvez pas choisir un dossier nommé « Temp », car Ember en crée un lui-même dans le dossier que vous choisissez. Choisissez plutôt le dossier qui le contient.",
   "error_settings_finished_folder_is_download_folder": "Les fichiers terminés ne peuvent pas aller directement dans le dossier de téléchargement, seulement dans le dossier « Downloads » qu’il contient. Choisissez un autre dossier, ou cliquez sur « Utiliser le dossier de téléchargement » si vous le voyez.",
-  "error_settings_finished_folder_private": "Ember conserve d’autres fichiers dans ce dossier. Choisissez-en un autre pour les fichiers terminés."
+  "error_settings_finished_folder_private": "Ember conserve d’autres fichiers dans ce dossier. Choisissez-en un autre pour les fichiers terminés.",
+  "server_backup_web_password_label": "Mot de passe de l'interface web",
+  "server_backup_web_password_hint": "Le mot de passe avec lequel vous vous connectez à cette page, et non la phrase secrète de la sauvegarde. Il est redemandé pour que personne ne puisse faire une sauvegarde depuis un navigateur resté connecté.",
+  "server_restore_web_password_hint": "Le mot de passe avec lequel vous vous connectez à cette page, et non la phrase secrète de la sauvegarde. Il est redemandé parce qu'une restauration remplace l'identité et les réglages de cet Ember.",
+  "error_server_confirm_password_needed": "Saisissez aussi le mot de passe de l'interface web.",
+  "error_server_confirm_wrong_password": "Ce n'est pas le mot de passe de l'interface web.",
+  "error_sharing_delete_not_downloaded": "emberd ne supprime que les fichiers de son dossier de téléchargement. Pour qu'il puisse aussi en supprimer d'autres, mettez allow_delete à true dans [folders], dans son fichier de configuration."
 }

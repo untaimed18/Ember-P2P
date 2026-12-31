@@ -1133,7 +1133,7 @@ pub(crate) fn unshared_downloads_folder(settings: &AppSettings) -> Option<String
 
 /// What a save did to the release folder (`release_share`), for once it is
 /// written: the folder it was, and where its files go now.
-struct ReleaseFolderChange {
+pub(crate) struct ReleaseFolderChange {
     from: std::path::PathBuf,
     /// `None` when both settings are off, or no download folder is left.
     to: Option<std::path::PathBuf>,
@@ -1150,7 +1150,7 @@ struct ReleaseFolderChange {
 /// one that cannot follow a move stays where it was until a later save can.
 /// One an existing shared folder already contains is shared through that one
 /// and is not listed again, since shared folders may not overlap.
-async fn sync_release_share_folder(settings: &mut AppSettings) -> Result<Option<ReleaseFolderChange>, String> {
+pub(crate) async fn sync_release_share_folder(settings: &mut AppSettings) -> Result<Option<ReleaseFolderChange>, String> {
     use std::path::PathBuf;
     let listed = std::mem::take(&mut settings.ember_releases_folder);
     let wanted_at = crate::release_share::wanted(settings)
@@ -1229,7 +1229,7 @@ async fn sync_release_share_folder(settings: &mut AppSettings) -> Result<Option<
 
 /// Put `folder` on the list of the shared folder around it when that one is
 /// shared in part and does not offer it.
-fn offer_in_listed_folder(settings: &mut AppSettings, folder: &std::path::Path) {
+pub(crate) fn offer_in_listed_folder(settings: &mut AppSettings, folder: &std::path::Path) {
     let folder = folder.to_string_lossy();
     let lists = &mut settings.pending_folder_allowlists;
     if crate::sharing::indexer::AllowlistOffers::new(lists).offers_folder(&folder) {

@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "En tu copia de seguridad, los archivos terminados iban a {path}. Restaurar una copia no vuelve a elegir esa carpeta, así que por ahora los archivos terminados van a la carpeta de descargas. Para usar la carpeta de la copia, elígela en Ajustes → Transferencias.",
   "error_settings_temp_folder_named_temp": "No puedes elegir una carpeta llamada «Temp», porque Ember crea una dentro de la carpeta que elijas. Elige en su lugar la carpeta que la contiene.",
   "error_settings_finished_folder_is_download_folder": "Los archivos terminados no pueden ir directamente a la carpeta de descargas, solo a la carpeta «Downloads» que hay dentro. Elige otra carpeta o pulsa «Usar la carpeta de descargas» si lo ves.",
-  "error_settings_finished_folder_private": "Ember guarda otros archivos en esa carpeta. Elige otra para los archivos terminados."
+  "error_settings_finished_folder_private": "Ember guarda otros archivos en esa carpeta. Elige otra para los archivos terminados.",
+  "server_backup_web_password_label": "Contraseña de la interfaz web",
+  "server_backup_web_password_hint": "La contraseña con la que inicias sesión en esta página, no la frase de contraseña de la copia. Se pide otra vez para que nadie pueda hacer una copia de seguridad desde un navegador con la sesión abierta.",
+  "server_restore_web_password_hint": "La contraseña con la que inicias sesión en esta página, no la frase de contraseña de la copia. Se pide otra vez porque una restauración reemplaza la identidad y la configuración de este Ember.",
+  "error_server_confirm_password_needed": "Introduce también la contraseña de la interfaz web.",
+  "error_server_confirm_wrong_password": "Esa no es la contraseña de la interfaz web.",
+  "error_sharing_delete_not_downloaded": "emberd solo elimina archivos de su carpeta de descargas. Para que también pueda eliminar otros, pon allow_delete en true dentro de [folders] en su archivo de configuración."
 }

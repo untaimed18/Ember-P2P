@@ -70,4 +70,8 @@ EXPOSE 4711/tcp 4662/tcp 4662/udp 4672/udp
 USER emberd
 # tini passes `docker stop`'s signal on, so Ember saves and stops cleanly.
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/emberd/emberd"]
+# Unhealthy once the network has stopped, though the pages still answer. A
+# large library takes a while to open at the start.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=5m --retries=3 \
+  CMD ["/opt/emberd/emberd", "ctl", "health"]
 STOPSIGNAL SIGTERM

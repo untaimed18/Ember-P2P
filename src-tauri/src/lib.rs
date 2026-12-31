@@ -1033,9 +1033,10 @@ pub(crate) fn init_process() -> Option<tracing_appender::non_blocking::WorkerGua
 
     let file_logging = match std::fs::create_dir_all(&log_dir) {
         Ok(()) => {
-            #[cfg(target_os = "windows")]
+            // The folder, not only the files there now: each day's log is
+            // made with whatever the umask gives, until the next start.
             if let Err(error) = security::restrict_file_permissions_checked(&log_dir) {
-                eprintln!("Failed to restrict Ember log directory ACL: {error}");
+                eprintln!("Failed to restrict Ember's log folder to this user: {error}");
             }
 
             security::cleanup_old_logs(&log_dir, 7);
@@ -1331,11 +1332,19 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // what the identity, the approved roots, the credit store and the
     // network all read below, and none of them can take a change once
     // they have.
+    // Before anything is made in the download folder, an import's downloads
+    // included, which would hide that its drive is not there.
+    #[cfg(feature = "server")]
+    if let Some(problem) = server::download_folder_gone(&config.settings, &db) {
+        // Nothing was written: the next try need not check the whole database.
+        db.mark_clean_shutdown();
+        return Err(problem.into());
+    }
     let emule_import = emule_import::apply::apply_pending(&data_dir, &db, &mut config);
     storage::part_folders::forget_finished_previous_folders(&db, &mut config);
     // The folders `emberd.toml` names: in the settings, and approved below.
     #[cfg(feature = "server")]
-    let operator_roots = server::apply_operator_folders(&mut config, &data_dir);
+    let operator_roots = server::apply_operator_folders(&mut config, &data_dir, &db);
     let settings = config.settings.clone();
     // Before anything opens a socket: with an interface chosen and not
     // there, nothing does (see `net_bind`).
@@ -1376,6 +1385,9 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // Before the library is scanned too: no walk of a shared folder may enter
     // a folder kept for a room.
     match db.room_libraries() {
+        #[cfg(feature = "server")]
+        Ok(rows) => sharing::room_library::load(server::confine_room_libraries(&db, rows)),
+        #[cfg(not(feature = "server"))]
         Ok(rows) => sharing::room_library::load(rows),
         Err(error) => tracing::error!("Could not read the room libraries: {error}"),
     }
@@ -1396,8 +1408,11 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // Not in a folder the user chose for finished or for unfinished files:
     // made below the empty mount point of a drive that is not there, it would
     // take them instead, or read as the drive being there with nothing on it.
-    // The first is never made, and a worker makes the other's `Temp`.
-    if !settings.download_folder.is_empty() {
+    // The first is never made, and a worker makes the other's `Temp`. Nor in
+    // the download folder while the drive it was on is known to be away.
+    if !settings.download_folder.is_empty()
+        && !storage::part_folders::volume_missing(&db, std::path::Path::new(&settings.download_folder))
+    {
         let download_folder = std::path::Path::new(&settings.download_folder);
         let wanted = [("Downloads", &settings.completed_folder), ("Temp", &settings.temp_folder)];
         for (sub, _) in wanted.into_iter().filter(|(_, chosen)| chosen.is_empty()) {
@@ -2919,6 +2934,10 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     let net_identity = identity.clone();
     let net_security_policy = security_policy.clone();
     let net_handle_err = app_handle.clone();
+    #[cfg(feature = "server")]
+    let net_shutting_down = bw_shutdown.clone();
+    #[cfg(feature = "server")]
+    let net_started = std::time::Instant::now();
     crate::host::async_runtime::spawn(async move {
         // `catch_unwind` because a panic here is not survivable in the
         // way an `Err` is: it unwinds straight past the reporting below,
@@ -2960,6 +2979,15 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         ))
         .catch_unwind()
         .await;
+        // Ended with nobody stopping Ember: it broke. Nobody may look at a
+        // server's page for weeks, so emberd stops, and what started it
+        // (systemd, Docker) starts it again. One that could not start, or
+        // broke at once, stays up, so that the page can be used to put it
+        // right: it would only fail the same way, over and over.
+        #[cfg(feature = "server")]
+        let broke = !matches!(outcome, Ok(Err(_)))
+            && net_started.elapsed() > std::time::Duration::from_secs(5 * 60)
+            && !net_shutting_down.load(std::sync::atomic::Ordering::Acquire);
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -2989,6 +3017,11 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             }
         }
         shutdown_complete_net.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "server")]
+        if broke {
+            tracing::error!("The network stopped by itself; stopping emberd so that it is started again");
+            net_handle_err.exit(1);
+        }
     });
     // Same containment as the network task above, and for the same
     // reason: the release profile enables `overflow-checks`, so

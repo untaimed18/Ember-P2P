@@ -35,17 +35,29 @@ TimeoutStopSec=60
 # Ember allows the path to the home folder where it allows no other system
 # folder.
 Environment=HOME=/var/lib/emberd
-Environment=EMBER_DATA_DIR=/var/lib/emberd/data
+# Used when the config file names no data_dir. EMBER_DATA_DIR would win over
+# the file instead.
+Environment=EMBERD_UNIT_DATA_DIR=/var/lib/emberd/data
 StateDirectory=emberd
 StateDirectoryMode=0700
 # The command line's socket, /run/emberd/emberd.sock, open to the emberd
 # group: `sudo usermod -aG emberd $USER` lets you run `emberd ctl` as yourself.
+# That group can do nearly all the web interface can, so do not add a media
+# server or Samba to it: see UMask.
 RuntimeDirectory=emberd
 RuntimeDirectoryMode=0750
-# Readable by the emberd group, so a media server or Samba added to it can
-# read finished downloads in a download folder of their own; 0077 left them
-# readable by emberd alone. The data folder stays private: its own mode
-# (StateDirectoryMode) and Ember's private writes keep it so.
+# Finished downloads can be read by their group. To let a media server or Samba
+# read them, give the download folder a group of its own, which what is made in
+# it takes over (setgid), and let emberd use that group:
+#
+#   sudo groupadd media && sudo usermod -aG media jellyfin
+#   sudo chown emberd:media /srv/emberd/downloads
+#   sudo chmod 2750 /srv/emberd/downloads
+#   sudo systemctl edit emberd      ([Service] SupplementaryGroups=media)
+#   sudo systemctl restart emberd jellyfin
+#
+# The data folder stays private: its own mode (StateDirectoryMode) and Ember's
+# private writes keep it so.
 UMask=0027
 LimitNOFILE=8192
 NoNewPrivileges=yes

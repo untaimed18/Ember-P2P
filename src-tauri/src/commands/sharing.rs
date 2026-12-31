@@ -3576,7 +3576,10 @@ pub(crate) fn file_in_shared_folders(file_path: &str, shared_folders: &[String])
 /// renderer can neither draw nor answer. `permanently` is the user's Settings
 /// choice to skip the bin, which itself took a native confirmation to make.
 /// emberd always deletes outright, and its pages say so: a file put in a
-/// server's trash is never emptied, so its space would never come back.
+/// server's trash is never emptied, so its space would never come back. For
+/// that reason it deletes only what Ember downloaded, unless the config says
+/// otherwise: with no bin, whoever is signed in could empty every shared folder
+/// for good.
 pub(crate) async fn recycle_library_file(
     app: &crate::host::AppHandle,
     path: &std::path::Path,
@@ -3584,6 +3587,29 @@ pub(crate) async fn recycle_library_file(
     expected: &crate::security::filesystem::ObjectIdentity,
     permanently: bool,
 ) -> Result<(), String> {
+    #[cfg(feature = "server")]
+    if !crate::server::delete_allowed_everywhere() {
+        let downloads = {
+            let state = app.state::<AppState>();
+            let config = state.config.read().await;
+            config.settings.download_folders().file_roots()
+        };
+        // `path` is resolved, and so are these.
+        let asked = path.to_path_buf();
+        let downloaded = tokio::task::spawn_blocking(move || {
+            downloads.iter().any(|root| {
+                std::path::Path::new(root).canonicalize().is_ok_and(|root| asked.starts_with(root))
+            })
+        })
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?;
+        if !downloaded {
+            return Err(coded(
+                "sharing_delete_not_downloaded",
+                "emberd deletes only files in its download folder, unless its config allows more (allow_delete)",
+            ));
+        }
+    }
     if permanently || cfg!(feature = "server") {
         return delete_file_with_retry(path, allowed_roots, expected, 6, 250).await;
     }
@@ -7228,16 +7254,24 @@ pub async fn remove_shared_folder(
     // A folder `emberd.toml` names is shared again at the next start, so the
     // web interface cannot take it off the list.
     #[cfg(feature = "server")]
-    if crate::server::operator_shared_folders()
-        .iter()
-        .any(|folder| crate::search::index::normalize_path_key(folder) == crate::search::index::normalize_path_key(&path))
-    {
+    refuse_config_share(&path).await?;
+    remove_shared_folder_as(app, state, path, FolderRemoval::User).await
+}
+
+/// Refuse to stop sharing what emberd's config shares.
+#[cfg(feature = "server")]
+async fn refuse_config_share(path: &str) -> Result<(), String> {
+    let asked = path.to_string();
+    let by_config = tokio::task::spawn_blocking(move || crate::server::shared_by_config(&asked))
+        .await
+        .map_err(|e| coded_ctx("sharing_task_failed", "Task failed", e))?;
+    if by_config {
         return Err(coded(
             "sharing_folder_set_in_config",
             "This folder is shared by emberd's config file; take it out there",
         ));
     }
-    remove_shared_folder_as(app, state, path, FolderRemoval::User).await
+    Ok(())
 }
 
 /// Who takes a folder off the shared list.
@@ -11226,6 +11260,8 @@ pub async fn unshare_folder(
     state: crate::host::State<'_, AppState>,
     path: String,
 ) -> Result<u64, String> {
+    #[cfg(feature = "server")]
+    refuse_config_share(&path).await?;
     let FolderUnshared { before, after, files, unshares } =
         unshare_folder_as(app, state, path.clone(), FolderRemoval::User).await?;
     let token = crate::commands::js_safe_token();

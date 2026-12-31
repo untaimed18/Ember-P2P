@@ -62,8 +62,27 @@ export function setUp(code: string, password: string): Promise<void> {
   return post('/api/setup', { code, password });
 }
 
-export function changePassword(current: string, next: string): Promise<void> {
-  return post('/api/password', { current, new: next });
+/** Ends every session and starts a new one for this browser, which the open
+ *  event stream then has to move to: see {@link onNewSession}. */
+export async function changePassword(current: string, next: string): Promise<void> {
+  changingPassword = true;
+  try {
+    await post('/api/password', { current, new: next });
+  } finally {
+    changingPassword = false;
+  }
+  moveToNewSession?.();
+}
+
+/** The old session is gone before the answer with the new one arrives: a
+ *  request refused in between says nothing, and reloading would drop it. */
+let changingPassword = false;
+
+let moveToNewSession: (() => void) | null = null;
+
+/** Run `run` when this browser's session was replaced by a new one. */
+export function onNewSession(run: () => void): void {
+  moveToNewSession = run;
 }
 
 export async function logOut(): Promise<void> {
@@ -89,12 +108,25 @@ export function onSignedIn(run: () => void): void {
   else whenSignedIn.push(run);
 }
 
-/** The session ended (logged out elsewhere, the password changed, or it
- *  expired): the page goes back to the login. Before the page knew it was
- *  signed in a refusal is expected, and reloading would only loop. */
+/** A request was refused for want of a session (logged out elsewhere, the
+ *  password changed, or it expired): the page goes back to the login. Asked
+ *  again first, as a refusal can arrive after this browser was given a new
+ *  one. Before the page knew it was signed in a refusal is expected, and
+ *  reloading would only loop. */
 export function loggedOut(): void {
-  if (!signedIn || reloading) return;
+  if (!signedIn || reloading || changingPassword) return;
   reloading = true;
-  markReloading();
-  location.reload();
+  readSession()
+    .then((session) => {
+      if (session.authenticated) {
+        reloading = false;
+        return;
+      }
+      markReloading();
+      location.reload();
+    })
+    .catch(() => {
+      // Not reachable: the event stream asks again until it is.
+      reloading = false;
+    });
 }

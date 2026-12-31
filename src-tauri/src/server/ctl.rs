@@ -26,6 +26,8 @@ Usage:
                                        ed2k:// links to add
   emberd ctl allow-host NAME           Open the web interface by this public
                                        name too, such as a reverse proxy's
+  emberd ctl health                    Whether emberd runs and its network has
+                                       not stopped; exits with 1 if not
 
 An ID is a download's id as `list` shows it, or the start of it, or the start
 of the file's eD2K hash. TYPE is audio, video, image, program, document,
@@ -56,6 +58,7 @@ enum Action {
     Cancel(Vec<String>),
     Search { words: String, method: String, file_type: Option<String>, limit: usize },
     AllowHost(String),
+    Health,
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,6 +143,7 @@ fn parse(args: &[String]) -> Result<Ctl, String> {
             [name] => Action::AllowHost(name.clone()),
             _ => return Err("allow-host needs one name, such as ember.example.com".into()),
         },
+        "health" => Action::Health,
         other => return Err(format!("unknown command \"{other}\"")),
     };
     Ok(Ctl { action, config, socket, json })
@@ -386,6 +390,22 @@ fn execute(ctl: &Ctl, emberd: &impl Ask) -> Result<(), String> {
         ),
         Action::Search { words, method, file_type, limit } => search(emberd, words, method, file_type.as_deref(), *limit, ctl.json),
         Action::AllowHost(name) => allow_host(emberd, name, ctl.json),
+        Action::Health => health(emberd, ctl.json),
+    }
+}
+
+fn health(emberd: &impl Ask, as_json: bool) -> Result<(), String> {
+    let (status, body) = emberd.request("GET", "/api/health", &Value::Null)?;
+    let says = String::from_utf8_lossy(&body).into_owned();
+    if as_json {
+        print_json(&json!({ "healthy": status == 200, "status": says }));
+    } else if status == 200 {
+        println!("{says}");
+    }
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(format!("not well: {says}"))
     }
 }
 
@@ -765,6 +785,7 @@ mod tests {
     #[test]
     fn commands_and_their_options_parse() {
         assert_eq!(parse(&args(&["status"])).unwrap().action, Action::Status);
+        assert_eq!(parse(&args(&["health"])).unwrap().action, Action::Health);
         let search = parse(&args(&["--json", "search", "--type", "video", "--limit", "5", "big", "buck"])).unwrap();
         assert!(search.json);
         assert_eq!(

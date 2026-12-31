@@ -15,6 +15,9 @@ pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCA
 /// Where a system install keeps its config.
 #[cfg(unix)]
 const SYSTEM_CONFIG: &str = "/etc/emberd/emberd.toml";
+/// The data folder of the systemd unit, which reads that config.
+#[cfg(unix)]
+const UNIT_DATA_DIR: &str = "/var/lib/emberd/data";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +49,7 @@ struct FoldersFile {
     shared: Vec<PathBuf>,
     #[serde(default)]
     browse_under: Vec<PathBuf>,
+    allow_delete: Option<bool>,
 }
 
 /// The certificate and key for HTTPS, in PEM.
@@ -64,6 +68,9 @@ pub struct Folders {
     pub shared: Vec<PathBuf>,
     /// Folders inside which the web interface may choose more to share.
     pub browse_under: Vec<PathBuf>,
+    /// Whether the web interface may delete Library files outside the
+    /// download folder, for good.
+    pub allow_delete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +115,20 @@ pub fn load(explicit: Option<&Path>) -> Result<Config, String> {
         }
         None => FileConfig::default(),
     };
-    resolve(file, path, &|name| std::env::var_os(name))
+    // From a shell, `emberd passwd` has nothing of the unit's, and changed the
+    // password of a folder the service does not use. An emberd of someone's own
+    // making, with its identity in the home folder, is not the unit's.
+    #[cfg(unix)]
+    let of_unit = (path.as_deref() == Some(Path::new(SYSTEM_CONFIG))
+        && Path::new(UNIT_DATA_DIR).is_dir()
+        && (file.data_dir.is_some()
+            || !crate::storage::identity::NodeIdentity::exists(&crate::storage::paths::resolve_data_dir())))
+    .then(|| UNIT_DATA_DIR.into());
+    #[cfg(not(unix))]
+    let of_unit: Option<std::ffi::OsString> = None;
+    resolve(file, path, &|name| {
+        std::env::var_os(name).or_else(|| of_unit.clone().filter(|_| name == "EMBERD_UNIT_DATA_DIR"))
+    })
 }
 
 #[cfg(unix)]
@@ -164,11 +184,16 @@ fn resolve(
     let web_root = var_path("EMBERD_WEB_ROOT")
         .or(file.web.root)
         .unwrap_or_else(|| resource_dir.join("web"));
-    let data_dir = var_path("EMBER_DATA_DIR").or(file.data_dir);
+    let data_dir = var_path("EMBER_DATA_DIR")
+        .or_else(|| settle_data_dir(file.data_dir, var_path("EMBERD_UNIT_DATA_DIR")));
     let folders = Folders {
         download: var_path("EMBERD_DOWNLOAD_DIR").or(file.folders.download),
         shared: var_paths("EMBERD_SHARED_DIRS").unwrap_or(file.folders.shared),
         browse_under: var_paths("EMBERD_BROWSE_UNDER").unwrap_or(file.folders.browse_under),
+        allow_delete: match var("EMBERD_ALLOW_DELETE") {
+            Some(value) => parse_switch("EMBERD_ALLOW_DELETE", &value.to_string_lossy())?,
+            None => file.folders.allow_delete.unwrap_or(false),
+        },
     };
     let config = Config {
         path,
@@ -183,6 +208,40 @@ fn resolve(
     };
     check_folders(&config)?;
     Ok(config)
+}
+
+/// The data folder: the one `chosen`, else the systemd unit's own. Up to 1.9.4
+/// the unit set `EMBER_DATA_DIR`, which wins over the file, so another folder
+/// in the file did nothing and nothing said so. Taken up now, it would start
+/// Ember there as someone new, with the identity left behind in the unit's
+/// folder: that one stays in use until its data has been moved.
+fn settle_data_dir(chosen: Option<PathBuf>, unit: Option<PathBuf>) -> Option<PathBuf> {
+    let (Some(chosen), Some(unit)) = (&chosen, &unit) else {
+        return chosen.or(unit);
+    };
+    // Not by the password: `emberd passwd` writes one wherever the file says.
+    let used = |dir: &Path| crate::storage::identity::NodeIdentity::exists(dir);
+    if chosen != unit && !used(chosen) && used(unit) {
+        // Before the log is open; systemd keeps this in the journal.
+        eprintln!(
+            "emberd: the config's data_dir, {}, is not used yet, because Ember's data is still in {}. To move it, stop \
+             emberd, move everything in that folder to the new one, and start emberd again",
+            chosen.display(),
+            unit.display()
+        );
+        return Some(unit.clone());
+    }
+    Some(chosen.clone())
+}
+
+/// An environment variable that is on or off. Anything else stops emberd, as
+/// a misspelled key does.
+fn parse_switch(name: &str, text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!("{name} is \"{text}\"; use true or false")),
+    }
 }
 
 /// `4711`, `0.0.0.0:4711`, `[::]:4711` or `192.168.1.5:4711`.
@@ -263,6 +322,7 @@ fn is_system_folder(path: &Path) -> bool {
 }
 
 fn check_folders(config: &Config) -> Result<(), String> {
+    let data_dir = config.data_dir.clone().unwrap_or_else(crate::storage::paths::resolve_data_dir);
     let named = config
         .folders
         .download
@@ -302,14 +362,14 @@ fn check_folders(config: &Config) -> Result<(), String> {
                 if why.is_empty() { "" } else { ": " },
             ));
         }
-        if let Some(data_dir) = &config.data_dir {
-            if folder.starts_with(data_dir) || data_dir.starts_with(folder) {
-                return Err(format!(
-                    "The {kind} folder {} overlaps Ember's data folder {}",
-                    folder.display(),
-                    data_dir.display()
-                ));
-            }
+        // The default data folder is in the home folder, which may be opened
+        // whole: Ember keeps its own folder out of what it shares.
+        if folder.starts_with(&data_dir) || (config.data_dir.is_some() && data_dir.starts_with(folder)) {
+            return Err(format!(
+                "The {kind} folder {} overlaps Ember's data folder {}",
+                folder.display(),
+                data_dir.display()
+            ));
         }
     }
     Ok(())
@@ -350,6 +410,43 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:4711".parse::<SocketAddr>().unwrap());
         assert!(!config.loopback_only());
         assert_eq!(config.folders.shared, vec![abs("a"), abs("b")]);
+    }
+
+    /// The unit's folder holds an identity already, so another in the file is
+    /// taken up only once the data is there.
+    #[test]
+    fn a_changed_data_folder_never_leaves_the_identity_behind() {
+        let base = std::env::temp_dir().join(format!("emberd-data-dir-{:016x}", rand::random::<u64>()));
+        let (unit, other) = (base.join("unit"), base.join("other"));
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let settle = |chosen: Option<&PathBuf>| settle_data_dir(chosen.cloned(), Some(unit.clone()));
+        assert_eq!(settle(None), Some(unit.clone()), "a file with no data_dir");
+        assert_eq!(settle(Some(&other)), Some(other.clone()), "a first start");
+        std::fs::write(unit.join("identity.json"), "{}").unwrap();
+        std::fs::write(other.join(super::super::auth::AUTH_FILE), "{}").unwrap();
+        assert_eq!(settle(Some(&other)), Some(unit.clone()), "a password alone is not Ember's data");
+        std::fs::write(other.join("identity.json"), "{}").unwrap();
+        assert_eq!(settle(Some(&other)), Some(other.clone()), "moved");
+        assert_eq!(settle_data_dir(Some(other.clone()), None), Some(other));
+        assert_eq!(settle_data_dir(None, None), None);
+        // The environment wins as it stands, for a profile of its own.
+        let fresh = base.join("fresh");
+        let env = [("EMBER_DATA_DIR", fresh.to_str().unwrap()), ("EMBERD_UNIT_DATA_DIR", unit.to_str().unwrap())];
+        assert_eq!(resolve(FileConfig::default(), None, &with_env(&env)).unwrap().data_dir, Some(fresh));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn deleting_everywhere_is_off_unless_said() {
+        let allowed = |text: &str, env: &[(&str, &str)]| {
+            resolve(file(text), None, &with_env(env)).map(|c| c.folders.allow_delete)
+        };
+        assert_eq!(allowed("", &[]), Ok(false));
+        assert_eq!(allowed("[folders]\nallow_delete = true", &[]), Ok(true));
+        assert_eq!(allowed("[folders]\nallow_delete = true", &[("EMBERD_ALLOW_DELETE", "no")]), Ok(false));
+        assert_eq!(allowed("", &[("EMBERD_ALLOW_DELETE", "True")]), Ok(true));
+        assert!(allowed("", &[("EMBERD_ALLOW_DELETE", "maybe")]).is_err());
     }
 
     #[test]

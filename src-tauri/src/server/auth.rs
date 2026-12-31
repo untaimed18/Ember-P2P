@@ -18,7 +18,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const AUTH_FILE: &str = "emberd-auth.json";
+pub(super) const AUTH_FILE: &str = "emberd-auth.json";
 pub const SETUP_CODE_FILE: &str = "emberd-setup-code";
 /// A token for scripts on this computer, readable by the service's user.
 pub const CLI_TOKEN_FILE: &str = "emberd-cli-token";
@@ -50,7 +50,7 @@ const KNOWN_FOR: Duration = SESSION_IDLE;
 /// The most such addresses remembered; the longest ago goes first.
 const MAX_KNOWN: usize = 64;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Stored {
     password: Option<String>,
     #[serde(default)]
@@ -126,6 +126,10 @@ struct State {
     recent_failures: std::collections::VecDeque<Instant>,
     /// When each address last logged in with the present password, this run.
     known: HashMap<IpAddr, Instant>,
+    /// Wrong passwords given by whoever holds each session: let past the
+    /// overall wait, a copied cookie could otherwise guess from any number of
+    /// addresses.
+    session_failures: HashMap<String, Failures>,
 }
 
 pub struct Auth {
@@ -234,6 +238,7 @@ impl Auth {
                 failures: HashMap::new(),
                 recent_failures: std::collections::VecDeque::new(),
                 known: HashMap::new(),
+                session_failures: HashMap::new(),
             }),
         };
         if expired {
@@ -283,24 +288,29 @@ impl Auth {
         self.write_private(CLI_TOKEN_FILE, &format!("{token}\n"))
     }
 
-    /// How long `ip` must wait before trying again, if it must. `signed_in`
-    /// and an address that logged in lately wait only for their own tries.
-    fn wait_for(state: &State, ip: IpAddr, signed_in: bool) -> Option<Duration> {
+    /// How long `ip` must wait before trying again, if it must. The holder of
+    /// `session` (by its hash) and an address that logged in lately wait only
+    /// for their own tries.
+    fn wait_for(state: &State, ip: IpAddr, session: Option<&str>) -> Option<Duration> {
         let known = state.known.get(&throttle_key(ip)).is_some_and(|at| at.elapsed() < KNOWN_FOR);
-        let global = (!signed_in && !known && state.recent_failures.len() >= GLOBAL_FAILURES)
+        let global = (session.is_none() && !known && state.recent_failures.len() >= GLOBAL_FAILURES)
             .then(|| state.recent_failures.front())
             .flatten()
             .and_then(|oldest| GLOBAL_WINDOW.checked_sub(oldest.elapsed()))
             .filter(|wait| !wait.is_zero());
-        let own = state.failures.get(&throttle_key(ip)).and_then(|failures| {
+        let owed = |failures: &Failures| {
             if failures.count < FREE_FAILURES {
                 return None;
             }
             let wait = Duration::from_secs(1u64 << (failures.count - FREE_FAILURES).min(9)).min(MAX_WAIT);
             let waited = failures.last.elapsed();
             (waited < wait).then(|| wait - waited)
-        });
-        own.max(global)
+        };
+        let own = state.failures.get(&throttle_key(ip)).and_then(owed);
+        // Not from where the owner signs in, or whoever copied the cookie
+        // could keep the owner waiting by guessing wrong.
+        let of_session = session.filter(|_| !known).and_then(|session| state.session_failures.get(session)).and_then(owed);
+        own.max(of_session).max(global)
     }
 
     /// Count a try against `ip` and against every address together. Returns
@@ -386,6 +396,20 @@ impl Auth {
         token
     }
 
+    /// Write a changed password down, with a session for whoever changed it. On
+    /// a full disk all is as it was `before`: a password in use until the next
+    /// start only, with every session gone, would lock the owner out.
+    fn save_with_new_session(&self, state: &mut State, before: Stored) -> Result<String, Refusal> {
+        let token = Self::new_session(state);
+        if let Err(e) = self.save(&state.stored) {
+            tracing::error!("The password could not be saved, and stays as it was: {e}");
+            state.last_used.remove(&token_hash(&token));
+            state.stored = before;
+            return Err(Refusal::Invalid("server_auth_save_failed"));
+        }
+        Ok(token)
+    }
+
     /// Choose the first password, with the setup code. Returns a session.
     pub fn set_up(&self, ip: IpAddr, code: &str, password: &str) -> Result<String, Refusal> {
         check_new_password(password)?;
@@ -393,7 +417,7 @@ impl Auth {
         if state.stored.password.is_some() {
             return Err(Refusal::WrongStep);
         }
-        if let Some(wait) = Self::wait_for(&state, ip, false) {
+        if let Some(wait) = Self::wait_for(&state, ip, None) {
             return Err(Refusal::Wait(wait));
         }
         let expected = state.setup_code.as_deref().map(normalize_code).unwrap_or_default();
@@ -405,12 +429,12 @@ impl Auth {
             return Err(Refusal::WrongSetupCode);
         }
         let hash = hash_password(password).map_err(|_| Refusal::Invalid("server_password_unusable"))?;
+        let before = state.stored.clone();
         state.stored.password = Some(hash);
+        let token = self.save_with_new_session(&mut state, before)?;
         state.setup_code = None;
         state.failures.remove(&throttle_key(ip));
         Self::remember(&mut state, ip);
-        let token = Self::new_session(&mut state);
-        self.save(&state.stored).map_err(|_| Refusal::Invalid("server_auth_save_failed"))?;
         drop(state);
         let _ = std::fs::remove_file(self.dir.join(SETUP_CODE_FILE));
         Ok(token)
@@ -423,14 +447,37 @@ impl Auth {
     fn start_check(&self, ip: IpAddr, session: Option<&str>) -> Result<(String, Instant), Refusal> {
         let mut state = self.state.lock();
         let hash = state.stored.password.clone().ok_or(Refusal::WrongStep)?;
-        let signed_in =
-            session.map(token_hash).is_some_and(|session| state.stored.sessions.iter().any(|s| s.hash == session));
-        if let Some(wait) = Self::wait_for(&state, ip, signed_in) {
+        let session = session.map(token_hash).filter(|session| state.stored.sessions.iter().any(|s| &s.hash == session));
+        if let Some(wait) = Self::wait_for(&state, ip, session.as_deref()) {
             return Err(Refusal::Wait(wait));
         }
         // Counted as it starts, so tries made at once wait as tries made
         // one after another do; the right password clears the count.
+        if let Some(session) = session {
+            let State { session_failures, stored, .. } = &mut *state;
+            session_failures.retain(|hash, _| stored.sessions.iter().any(|s| &s.hash == hash));
+            let entry = session_failures.entry(session).or_insert(Failures { count: 0, last: Instant::now() });
+            entry.count = entry.count.saturating_add(1);
+            entry.last = Instant::now();
+        }
         Ok((hash, Self::note_failure(&mut state, ip)))
+    }
+
+    /// Whether `password` is the one in use, asked again of someone already
+    /// let in (by `session`, if any) before what a copied cookie must not be
+    /// enough for. Wrong ones wait as at the login. Blocks.
+    pub fn confirm_password(&self, ip: IpAddr, password: &str, session: Option<&str>) -> Result<(), Refusal> {
+        let (stored_hash, counted) = self.start_check(ip, session)?;
+        if password.len() > MAX_PASSWORD_BYTES || !password_matches(&stored_hash, password) {
+            Self::failure_found(&mut self.state.lock(), ip);
+            return Err(Refusal::Wrong);
+        }
+        let mut state = self.state.lock();
+        Self::right_password(&mut state, ip, &stored_hash, counted)?;
+        if let Some(session) = session {
+            state.session_failures.remove(&token_hash(session));
+        }
+        Ok(())
     }
 
     /// The password matched `verified`. Refused as wrong if the password was
@@ -461,51 +508,50 @@ impl Auth {
         Self::right_password(&mut state, ip, verified, counted)?;
         Self::remember(&mut state, ip);
         let token = Self::new_session(&mut state);
-        self.save(&state.stored).map_err(|_| Refusal::Invalid("server_auth_save_failed"))?;
+        // On a full disk the pages are where to free some, and signing in ends
+        // nothing that a restart could bring back.
+        if let Err(e) = self.save(&state.stored) {
+            tracing::warn!("This sign-in ends when emberd stops, as it could not be written down: {e}");
+        }
         Ok(token)
     }
 
-    /// Change the password, which ends every session but `keep`, the one
-    /// asking, and replaces the API token, which a changed password must not
-    /// leave working. Without a session still valid to keep, a new one is
-    /// returned. Blocks.
+    /// Change the password, as whoever holds `session`, if anyone. Ends every
+    /// session, the asking one too: a cookie copied from that browser is the
+    /// same session, and would have outlived the change made to be rid of it.
+    /// Replaces the API token for the same reason. Returns a new session for
+    /// the one asking. Blocks.
     pub fn change_password(
         &self,
         ip: IpAddr,
         current: &str,
         new: &str,
-        keep: Option<&str>,
-    ) -> Result<Option<String>, Refusal> {
+        session: Option<&str>,
+    ) -> Result<String, Refusal> {
         check_new_password(new)?;
-        let (stored_hash, counted) = self.start_check(ip, keep)?;
+        let (stored_hash, counted) = self.start_check(ip, session)?;
         if !password_matches(&stored_hash, current) {
             Self::failure_found(&mut self.state.lock(), ip);
             return Err(Refusal::Wrong);
         }
         let hash = hash_password(new).map_err(|_| Refusal::Invalid("server_password_unusable"))?;
-        self.finish_change(ip, &stored_hash, counted, hash, keep)
+        self.finish_change(ip, &stored_hash, counted, hash)
     }
 
-    fn finish_change(
-        &self,
-        ip: IpAddr,
-        verified: &str,
-        counted: Instant,
-        hash: String,
-        keep: Option<&str>,
-    ) -> Result<Option<String>, Refusal> {
+    fn finish_change(&self, ip: IpAddr, verified: &str, counted: Instant, hash: String) -> Result<String, Refusal> {
         let mut state = self.state.lock();
         Self::right_password(&mut state, ip, verified, counted)?;
+        let before = state.stored.clone();
+        state.stored.password = Some(hash);
+        state.stored.sessions.clear();
+        state.stored.tokens.clear();
+        let token = self.save_with_new_session(&mut state, before)?;
+        let fresh = token_hash(&token);
+        state.last_used.retain(|hash, _| *hash == fresh);
+        state.session_failures.clear();
         // Whoever knew only the old password is a stranger again.
         state.known.clear();
         Self::remember(&mut state, ip);
-        state.stored.password = Some(hash);
-        let kept = keep.map(token_hash).filter(|kept| state.stored.sessions.iter().any(|s| &s.hash == kept));
-        state.stored.sessions.retain(|s| Some(&s.hash) == kept.as_ref());
-        state.last_used.retain(|hash, _| Some(hash) == kept.as_ref());
-        let token = kept.is_none().then(|| Self::new_session(&mut state));
-        state.stored.tokens.clear();
-        self.save(&state.stored).map_err(|_| Refusal::Invalid("server_auth_save_failed"))?;
         drop(state);
         self.replace_cli_token();
         Ok(token)
@@ -751,7 +797,7 @@ mod tests {
         let change = |keep: Option<&str>| auth.change_password(elsewhere, "long enough", "even longer", keep);
         assert!(matches!(change(None), Err(Refusal::Wait(_))));
         assert!(matches!(change(Some("not a session")), Err(Refusal::Wait(_))));
-        assert_eq!(change(Some(&session)), Ok(None), "signed in, from an address not seen before");
+        let session = change(Some(&session)).expect("signed in, from an address not seen before");
 
         // The change forgot the address that knew only the old password.
         spend();
@@ -800,7 +846,7 @@ mod tests {
         let (hash, counted) = auth.start_check(IP, Some(&session)).unwrap();
         let theirs = hash_password("their choice").unwrap();
         auth.set_password("longer still").unwrap();
-        assert_eq!(auth.finish_change(IP, &hash, counted, theirs, Some(&session)), Err(Refusal::Wrong));
+        assert_eq!(auth.finish_change(IP, &hash, counted, theirs), Err(Refusal::Wrong));
         assert!(auth.state.lock().stored.sessions.is_empty());
         assert!(auth.log_in(IP, "longer still").is_ok(), "the change made first stands");
         let _ = std::fs::remove_dir_all(dir);
@@ -1008,17 +1054,65 @@ mod tests {
         auth.set_password("long enough").unwrap();
         let other = auth.log_in(IP, "long enough").unwrap();
         let asking = auth.log_in(IP, "long enough").unwrap();
-        assert_eq!(auth.change_password(IP, "long enough", "even longer", Some(&asking)).unwrap(), None);
+        let renewed = auth.change_password(IP, "long enough", "even longer", Some(&asking)).unwrap();
         assert!(!auth.session_valid(&other));
-        assert!(auth.session_valid(&asking), "the browser that changed it stays signed in");
+        assert!(!auth.session_valid(&asking), "nor does a copy of the asking browser's cookie");
+        assert!(auth.session_valid(&renewed), "the browser that changed it stays signed in, by a new one");
         assert!(auth.log_in(IP, "long enough").is_err());
 
-        // From a script, with no session to keep: a new one comes back.
-        let fresh = auth.change_password(IP, "even longer", "longer still", None).unwrap().unwrap();
-        assert!(!auth.session_valid(&asking));
+        // From a script, with no session: one comes back too.
+        let fresh = auth.change_password(IP, "even longer", "longer still", None).unwrap();
+        assert!(!auth.session_valid(&renewed));
         assert!(auth.session_valid(&fresh));
         auth.log_out(&fresh);
         assert!(!auth.session_valid(&fresh));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A password that could not be written down is not in use: the old one,
+    /// and the session that asked, go on.
+    #[test]
+    fn a_change_that_cannot_be_saved_changes_nothing() {
+        let dir = temp_dir();
+        let (auth, _) = Auth::load(&dir).unwrap();
+        auth.set_password("long enough").unwrap();
+        let session = auth.log_in(IP, "long enough").unwrap();
+        // With the folder gone, nothing can be written.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let changed = auth.change_password(IP, "long enough", "even longer", Some(&session));
+        assert_eq!(changed, Err(Refusal::Invalid("server_auth_save_failed")));
+        assert!(auth.holds_session(&session));
+        assert_eq!(auth.state.lock().last_used.len(), 1);
+        assert_eq!(auth.confirm_password(IP, "long enough", Some(&session)), Ok(()));
+        let another = auth.log_in(IP, "long enough").expect("signing in needs no disk");
+        assert!(auth.holds_session(&another));
+        assert!(!dir.exists());
+    }
+
+    /// A copied cookie cannot guess the password from a new address each time,
+    /// and the right password clears its count.
+    #[test]
+    fn a_session_waits_for_its_own_wrong_passwords_from_any_address() {
+        let dir = temp_dir();
+        let (auth, _) = Auth::load(&dir).unwrap();
+        auth.set_password("long enough").unwrap();
+        let session = auth.log_in(IP, "long enough").unwrap();
+        let address = |i: u32| IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        for i in 0..FREE_FAILURES - 1 {
+            assert_eq!(auth.confirm_password(address(i), "nope", Some(&session)), Err(Refusal::Wrong));
+        }
+        assert_eq!(auth.confirm_password(address(50), "long enough", Some(&session)), Ok(()));
+        for i in 0..FREE_FAILURES {
+            assert_eq!(auth.confirm_password(address(100 + i), "nope", Some(&session)), Err(Refusal::Wrong));
+        }
+        assert!(matches!(auth.confirm_password(address(200), "long enough", Some(&session)), Err(Refusal::Wait(_))));
+        assert!(matches!(
+            auth.change_password(address(201), "long enough", "even longer", Some(&session)),
+            Err(Refusal::Wait(_))
+        ));
+        assert!(auth.session_valid(&session), "it only waits");
+        assert_eq!(auth.confirm_password(IP, "long enough", Some(&session)), Ok(()), "nor is the owner held up");
+        assert!(auth.log_in(address(202), "long enough").is_ok(), "nobody else does");
         let _ = std::fs::remove_dir_all(dir);
     }
 

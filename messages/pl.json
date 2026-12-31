@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "W twojej kopii zapasowej ukończone pliki trafiały do {path}. Przywrócenie kopii nie wybiera ponownie tego folderu, więc na razie ukończone pliki trafiają do folderu pobierania. Aby używać folderu z kopii, wybierz go w Ustawieniach → Transfery.",
   "error_settings_temp_folder_named_temp": "Nie można wybrać folderu o nazwie „Temp”, ponieważ Ember sam tworzy taki folder wewnątrz wybranego. Wybierz zamiast tego folder, w którym on się znajduje.",
   "error_settings_finished_folder_is_download_folder": "Ukończone pliki nie mogą trafiać bezpośrednio do folderu pobierania, tylko do folderu „Downloads” w jego wnętrzu. Wybierz inny folder lub kliknij „Użyj folderu pobierania”, jeśli to widzisz.",
-  "error_settings_finished_folder_private": "Ember przechowuje w tym folderze inne pliki. Wybierz inny folder na ukończone pliki."
+  "error_settings_finished_folder_private": "Ember przechowuje w tym folderze inne pliki. Wybierz inny folder na ukończone pliki.",
+  "server_backup_web_password_label": "Hasło do interfejsu webowego",
+  "server_backup_web_password_hint": "Hasło, którym logujesz się na tej stronie, a nie hasło kopii zapasowej. Trzeba je podać ponownie, aby nikt nie mógł utworzyć kopii zapasowej w przeglądarce, w której nadal trwa sesja.",
+  "server_restore_web_password_hint": "Hasło, którym logujesz się na tej stronie, a nie hasło kopii zapasowej. Trzeba je podać ponownie, ponieważ przywracanie zastępuje tożsamość i ustawienia tego Embera.",
+  "error_server_confirm_password_needed": "Wpisz też hasło do interfejsu webowego.",
+  "error_server_confirm_wrong_password": "To nie jest hasło do interfejsu webowego.",
+  "error_sharing_delete_not_downloaded": "emberd usuwa tylko pliki ze swojego folderu pobierania. Aby mógł usuwać także inne, ustaw allow_delete na true w sekcji [folders] jego pliku konfiguracyjnego."
 }

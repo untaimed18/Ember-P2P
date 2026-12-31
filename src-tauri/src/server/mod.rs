@@ -102,9 +102,16 @@ pub fn main() -> i32 {
 
 /// Read the config and point Ember's data folder at the one it names. Before
 /// any thread starts: the data folder is an environment variable.
+/// Whether [`prepare`] put the data folder in the environment, where a restart
+/// in place would find it and take it over a config changed since.
+static DATA_DIR_FROM_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn prepare(config_path: Option<&Path>) -> Result<config::Config, String> {
     let config = config::load(config_path)?;
     if let Some(dir) = &config.data_dir {
+        if std::env::var_os(crate::storage::paths::EMBER_DATA_DIR_ENV).is_none_or(|given| given.is_empty()) {
+            DATA_DIR_FROM_CONFIG.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         std::env::set_var(crate::storage::paths::EMBER_DATA_DIR_ENV, dir);
     }
     Ok(config)
@@ -188,6 +195,9 @@ fn restart_in_place() -> i32 {
     };
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1));
+    if DATA_DIR_FROM_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
+        command.env_remove(crate::storage::paths::EMBER_DATA_DIR_ENV);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -448,12 +458,28 @@ const OPERATOR_FOLDERS_FILE: &str = "emberd-folders.json";
 
 /// How Ember spells a folder in its settings.
 fn folder_key(path: &Path) -> String {
-    crate::commands::share_browser::display_fs_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    crate::commands::share_browser::display_fs_path(&crate::commands::share_browser::resolved(path))
 }
 
 /// The shared folders the config names, as the settings spell them.
 pub(crate) fn operator_shared_folders() -> Vec<String> {
     OPERATOR.get().map(|f| f.shared.iter().map(|p| folder_key(p)).collect()).unwrap_or_default()
+}
+
+/// Whether `path` is, or lies in, a folder the config shares, which the web
+/// interface can neither take off the list nor stop offering. By the real
+/// folder: a slash at the end, or a link, does not make it another. Blocking.
+pub(crate) fn shared_by_config(path: &str) -> bool {
+    let asked = folder_key(Path::new(path));
+    operator_shared_folders().iter().any(|named| {
+        crate::security::path_within_dir(path, named) || crate::security::path_within_dir(&asked, named)
+    })
+}
+
+/// Whether the config lets the web interface delete Library files outside the
+/// download folder (`folders.allow_delete`).
+pub(crate) fn delete_allowed_everywhere() -> bool {
+    OPERATOR.get().is_some_and(|f| f.allow_delete)
 }
 
 /// The folders under which the web interface may share more.
@@ -477,10 +503,96 @@ pub(crate) struct OperatorRoots {
     pub(crate) approved_before: Vec<String>,
 }
 
+/// Why emberd must not start: the download folder it used before holds nothing
+/// of Ember's any more, though downloads with progress were in it. Most often
+/// its drive is not mounted yet, and Docker then hands the container an empty
+/// folder in its place: read as "the part files were deleted", every download
+/// was stopped and its progress saved as none. Left to the service manager,
+/// which tries again until the drive is there.
+pub(crate) fn download_folder_gone(
+    settings: &crate::types::AppSettings,
+    db: &crate::storage::database::Database,
+) -> Option<String> {
+    let folder = crate::commands::share_browser::server_download_folder();
+    let key = folder_key(&folder);
+    if settings.download_folder.is_empty()
+        || !crate::storage::part_folders::same_folder(&settings.download_folder, &key)
+    {
+        return None;
+    }
+    if crate::storage::part_folders::volume_missing(db, Path::new(&key)) {
+        // Known to be on a drive of its own that is not mounted: its downloads
+        // wait for it, and the rest of Ember works meanwhile.
+        error!(
+            "The drive of the download folder {} is not mounted; its downloads wait for it. If the folder is meant to \
+             be on this disk from now on, make a folder named Temp in it and restart emberd",
+            folder.display()
+        );
+        return None;
+    }
+    let with_progress = db.incomplete_downloads_with_progress().unwrap_or_else(|e| {
+        warn!("Could not read the unfinished downloads: {e}");
+        Default::default()
+    });
+    folder_emptied(&folder, with_progress.values().map(String::as_str)).then(|| {
+        format!(
+            "the download folder {} is empty, but unfinished downloads were in it. If it is on a drive of its own, \
+             that drive is not mounted. Nothing was changed; emberd can start once it is there. If you emptied the \
+             folder yourself, make a folder named Temp in it and start emberd again, which gives those downloads up",
+            folder.display()
+        )
+    })
+}
+
+/// Whether `folder` has neither of the folders Ember makes in it though a
+/// download with progress was last seen there, by the folders `recorded`.
+fn folder_emptied<'a>(folder: &Path, mut recorded: impl Iterator<Item = &'a str>) -> bool {
+    let gone = |name: &str| {
+        std::fs::symlink_metadata(folder.join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let key = folder_key(folder);
+    gone("Temp") && gone("Downloads") && recorded.any(|seen| crate::storage::part_folders::same_folder(seen, &key))
+}
+
+/// The channel libraries `rows`, less every folder outside what the config
+/// opens to the web interface, which are taken out of the database too: the
+/// commands read it again. A folder is checked when the page adds it, but one
+/// can also come with a restored backup's database, or be left from before the
+/// config closed it, and nothing else stands between it and the channel.
+pub(crate) fn confine_room_libraries(
+    db: &crate::storage::database::Database,
+    rows: Vec<(String, crate::sharing::room_library::RoomLibrary)>,
+) -> Vec<(String, crate::sharing::room_library::RoomLibrary)> {
+    rows.into_iter()
+        .map(|(room, mut library)| {
+            library.folders.retain(|folder| {
+                let path = Path::new(folder);
+                if !crate::commands::share_browser::outside_browse_roots(path)
+                    && !crate::sharing::room_library::is_system_folder(
+                        &path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+                    )
+                {
+                    return true;
+                }
+                warn!("Took {folder} out of a channel library: emberd's config does not open it (browse_under)");
+                if let Err(e) = db.remove_room_library_folder(&room, folder) {
+                    error!("Could not take {folder} out of the channel library for good: {e}");
+                }
+                false
+            });
+            (room, library)
+        })
+        .collect()
+}
+
 /// Put the operator's folders in the settings before the approved roots are
 /// read, and return them to be approved: naming a folder in the config is the
 /// operator's say-so, as picking it in a dialog is the desktop user's.
-pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppConfig, data_dir: &Path) -> OperatorRoots {
+pub(crate) fn apply_operator_folders(
+    config: &mut crate::storage::config::AppConfig,
+    data_dir: &Path,
+    db: &crate::storage::database::Database,
+) -> OperatorRoots {
     let Some(folders) = OPERATOR.get() else {
         return OperatorRoots::default();
     };
@@ -495,11 +607,18 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
     settings.completed_folder.clear();
     settings.previous_completed_folders.clear();
     let mut approve = Vec::new();
-    if let Some(download) = &folders.download {
+    {
+        // With none named, the default, and not the one an earlier config or
+        // the desktop app left in the settings: the page says so, and a folder
+        // that is neither could not be approved again.
+        let download = &crate::commands::share_browser::server_download_folder();
         // A mounted folder that is there but belongs to someone else passes
         // `create_dir_all`, and every download then failed with nothing to
         // say which folder or why.
-        if let Err(e) = crate::commands::settings::probe_download_folder_writable(download) {
+        let missing = crate::storage::part_folders::volume_missing(db, Path::new(&folder_key(download)));
+        let probed =
+            if missing { Ok(()) } else { crate::commands::settings::probe_download_folder_writable(download) };
+        if let Err(e) = probed {
             error!(
                 "emberd cannot write to its download folder {}: {e}. {}",
                 download.display(),
@@ -514,6 +633,14 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
             && crate::commands::settings::normalized_path_components(Path::new(&settings.download_folder))
                 != crate::commands::settings::normalized_path_components(Path::new(&key))
         {
+            // Not the default of a first start, which was never used.
+            if Path::new(&settings.download_folder).is_dir() {
+                warn!(
+                    "The download folder is {key} from now on, no longer {}. To keep the old one, name it in emberd's \
+                     config (folders.download, EMBERD_DOWNLOAD_DIR)",
+                    settings.download_folder
+                );
+            }
             settings.previous_download_folders = crate::storage::part_folders::previous_after_settings_change(
                 &settings.download_folders(),
                 &key,
@@ -528,16 +655,50 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
         let completed = Path::new(&key).join("Downloads");
         let seeded_from = [crate::types::default_download_folder(), settings.download_folder.clone()];
         if follow_seeded_share(&mut settings.shared_folders, &seeded_from, &completed) {
-            if let Err(e) = std::fs::create_dir_all(&completed) {
+            if missing {
+                // Not below the empty mount point.
+            } else if let Err(e) = std::fs::create_dir_all(&completed) {
                 warn!("Could not create {}: {e}", completed.display());
             }
             // Spelled as the settings spell every folder, now that it exists.
             let completed_key = folder_key(&completed);
             follow_seeded_share(&mut settings.shared_folders, std::slice::from_ref(&key), Path::new(&completed_key));
-            approve.push(completed_key);
+            if !missing {
+                approve.push(completed_key);
+            }
         }
         settings.download_folder = key.clone();
-        approve.push(key);
+        // Not the empty mount point of a drive that is away: the approval on
+        // record is of the folder on the drive, and keeps every download from
+        // starting over here until that is back.
+        if !missing {
+            approve.push(key);
+        }
+        // The startup's own look at where the folders are mounted came before
+        // this one was in the settings, and the next start may be without it.
+        if settings.download_folder != config.settings.download_folder {
+            let folders: Vec<PathBuf> =
+                settings.download_folders().file_roots().into_iter().map(PathBuf::from).collect();
+            crate::storage::part_folders::remember_volumes(db, &folders);
+        }
+        // The folder for Ember's releases is in the download folder, which may
+        // have moved, and a restored one outside it was dropped. Only a save
+        // of the settings made it again, and until then none were shared.
+        let releases_here = crate::release_share::folder_in(&settings.download_folder).is_some_and(|folder| {
+            crate::storage::part_folders::same_folder(&settings.ember_releases_folder, &folder_key(&folder))
+        });
+        if !missing && !releases_here && crate::release_share::wanted(&settings) {
+            let was = settings.ember_releases_folder.clone();
+            let made = crate::host::async_runtime::handle()
+                .block_on(crate::commands::settings::sync_release_share_folder(&mut settings));
+            match made {
+                Ok(_) => approve.push(settings.ember_releases_folder.clone()),
+                Err(e) => {
+                    warn!("Could not make the folder for Ember's releases: {e}");
+                    settings.ember_releases_folder = was;
+                }
+            }
+        }
     }
     // Every folder the config names stays shared, there or not: a mount that
     // comes up after emberd must not be taken off the list. Only those there
@@ -560,6 +721,32 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
         .unwrap_or_default();
     // Taken out of the config since the last start: not shared any more.
     settings.shared_folders.retain(|folder| named.contains(folder) || !remembered.contains(folder));
+    // Nor through a folder around it that is shared in part, whose list named
+    // it (below).
+    for gone in remembered.iter().filter(|folder| !named.contains(folder)) {
+        let entry = crate::search::index::normalize_path_key(gone);
+        for listed in settings.pending_folder_allowlists.values_mut() {
+            listed.retain(|path| *path != entry);
+        }
+    }
+    // Nor is one shared from the page in a folder `browse_under` no longer
+    // opens. One in an earlier download folder stays with what is left there.
+    let earlier = settings.previous_download_folders.clone();
+    settings.shared_folders.retain(|folder| {
+        let kept = named.contains(folder)
+            || crate::commands::share_browser::operator_allows(Path::new(folder))
+            || earlier.iter().any(|root| crate::security::path_within_dir(folder, root));
+        if !kept {
+            warn!("{folder} is not shared any more: emberd's config does not open it (browse_under)");
+        }
+        kept
+    });
+    // Shared in full, whatever an unshare from the page, or a desktop that
+    // shared it in part, left on record. A folder in it that was taken out on
+    // its own stays out.
+    settings
+        .pending_folder_allowlists
+        .retain(|folder, _| !named.iter().any(|root| crate::storage::part_folders::same_folder(folder, root)));
     for folder in &named {
         if !settings.shared_folders.contains(folder) {
             settings.shared_folders.push(folder.clone());
@@ -569,6 +756,11 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
     // Library beside one it names, would make every settings save refuse.
     settings.shared_folders =
         crate::commands::settings::dedupe_overlapping_shared_folders(std::mem::take(&mut settings.shared_folders)).0;
+    // One that is now shared through a folder around it, itself shared only in
+    // part, is on that one's list.
+    for folder in &named {
+        crate::commands::settings::offer_in_listed_folder(&mut settings, Path::new(folder));
+    }
     // Folders the web interface shared under a `browse_under` folder, and
     // earlier download folders inside what the config allows: the config
     // opened that tree, and someone approved them in it. Otherwise a
@@ -592,6 +784,8 @@ pub(crate) fn apply_operator_folders(config: &mut crate::storage::config::AppCon
     if settings.download_folder != config.settings.download_folder
         || settings.shared_folders != config.settings.shared_folders
         || own_folders_dropped
+        || settings.ember_releases_folder != config.settings.ember_releases_folder
+        || settings.pending_folder_allowlists != config.settings.pending_folder_allowlists
     {
         match config.prepare_save_settings(&settings) {
             Ok((text, tmp, path)) => {
@@ -793,6 +987,46 @@ mod tests {
         assert!(parse(&args(&["--config"])).is_err());
         assert!(parse(&args(&["--stdin"])).is_err());
         assert!(parse(&args(&["frobnicate"])).is_err());
+    }
+
+    /// An empty mount point with downloads on record is a drive that is not
+    /// there; a new folder, or one that holds anything of Ember's, is not.
+    #[test]
+    fn a_download_folder_whose_drive_is_missing_is_noticed() {
+        let base = std::env::temp_dir().join(format!("emberd-gone-{:016x}", rand::random::<u64>()));
+        let folder = base.join("downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let here = folder_key(&folder);
+        let elsewhere = folder_key(&base.join("other"));
+        assert!(folder_emptied(&folder, [elsewhere.as_str(), here.as_str()].into_iter()));
+        assert!(!folder_emptied(&folder, std::iter::empty()), "nothing was in it");
+        assert!(!folder_emptied(&folder, [elsewhere.as_str(), ""].into_iter()), "nor there");
+        for name in ["Temp", "Downloads"] {
+            std::fs::create_dir(folder.join(name)).unwrap();
+            assert!(!folder_emptied(&folder, [here.as_str()].into_iter()), "{name} is there");
+            std::fs::remove_dir(folder.join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(folder_emptied(&folder, [here.as_str()].into_iter()), "not even the mount point");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A link to a drive that is not mounted leads where it does once it is, or
+    /// everything shared through it was taken for outside and dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_drive_keeps_its_place() {
+        let base = std::env::temp_dir().join(format!("emberd-links-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(base.join("disk/media/films")).unwrap();
+        std::os::unix::fs::symlink(base.join("disk/media"), base.join("media")).unwrap();
+        std::os::unix::fs::symlink("disk/media", base.join("beside")).unwrap();
+        std::os::unix::fs::symlink(base.join("round"), base.join("round")).unwrap();
+        let there = folder_key(&base.join("media/films"));
+        std::fs::remove_dir_all(base.join("disk")).unwrap();
+        assert_eq!(folder_key(&base.join("media/films")), there);
+        assert_eq!(folder_key(&base.join("beside/films")), there, "a relative link");
+        assert!(folder_key(&base.join("round/films")).ends_with("films"), "links in a circle end");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// The Downloads folder Ember shares by default was seeded from the home

@@ -6,8 +6,12 @@ class FakeSocket {
   onopen: (() => void) | null = null;
   onmessage: ((message: { data: string }) => void) | null = null;
   onclose: ((close: { code: number }) => void) | null = null;
+  closed = false;
   constructor() {
     FakeSocket.made.push(this);
+  }
+  close() {
+    this.closed = true;
   }
 }
 
@@ -102,6 +106,71 @@ describe('the event stream', () => {
     expect(FakeSocket.made).toHaveLength(6);
     expect(get(events.eventsConnected)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('moves to the new session after a password change without a reload', async () => {
+    const events = await loadPage();
+    const session = await import('./session');
+    const heard: unknown[] = [];
+    await events.listen('news', (event) => void heard.push(event.payload));
+    const say = (ws: FakeSocket, payload: unknown) =>
+      ws.onmessage?.({ data: JSON.stringify({ event: 'news', payload }) });
+    const before = latest();
+    before.onopen?.();
+    await session.changePassword('old', 'new');
+    const after = latest();
+    expect(after).not.toBe(before);
+    say(before, 1);
+    expect(before.closed).toBe(false);
+    after.onopen?.();
+    expect(before.closed).toBe(true);
+    say(before, 2);
+    say(after, 3);
+    expect(heard).toEqual([1, 3]);
+    // The old one's end is not news; the new one's is.
+    before.onclose?.({ code: 4001 });
+    expect(get(events.eventsConnected)).toBe(true);
+    expect(reload).not.toHaveBeenCalled();
+    authenticated = false;
+    after.onclose?.({ code: 4001 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconnects when another tab changed the password', async () => {
+    await loadPage();
+    latest().onopen?.();
+    latest().onclose?.({ code: 4001 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reload).not.toHaveBeenCalled();
+    expect(FakeSocket.made).toHaveLength(2);
+    latest().onopen?.();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays on the page when a refusal arrives around a password change', async () => {
+    await loadPage();
+    latest().onopen?.();
+    const session = await import('./session');
+    let answer: (reply: unknown) => void = () => {};
+    vi.stubGlobal('fetch', vi.fn((path: string) =>
+      path === '/api/password'
+        ? new Promise((resolve) => (answer = resolve))
+        : Promise.resolve({ ok: true, status: 200, json: async () => ({ authenticated }) })));
+    authenticated = false;
+    const changed = session.changePassword('old', 'new');
+    session.loggedOut();
+    await vi.advanceTimersByTimeAsync(100);
+    authenticated = true;
+    answer({ ok: true, status: 200 });
+    await changed;
+    session.loggedOut();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(reload).not.toHaveBeenCalled();
+    authenticated = false;
+    session.loggedOut();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it('goes back to the sign-in once when the session has ended', async () => {

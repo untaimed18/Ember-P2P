@@ -285,7 +285,7 @@ pub fn check_new_folder(path: &Path, apart: &KeptApart<'_>) -> Result<String, Fo
 
 /// A whole drive, a folder sharing refuses as sensitive, or one holding or
 /// inside Ember's data.
-fn is_system_folder(canonical: &Path) -> bool {
+pub(crate) fn is_system_folder(canonical: &Path) -> bool {
     if crate::sharing::drive_root_share(canonical) != crate::sharing::DriveRootShare::NotARoot
         || crate::sharing::path_has_sensitive_component(canonical)
     {

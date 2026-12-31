@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "In your backup, finished files went to {path}. Restoring a backup doesn't choose that folder again, so finished files go to the download folder for now. To use the folder from the backup, choose it in Settings → Transfers.",
   "error_settings_temp_folder_named_temp": "You can't choose a folder named “Temp”, because Ember makes one itself inside the folder you choose. Choose the folder it is in instead.",
   "error_settings_finished_folder_is_download_folder": "Finished files can't go directly into the download folder, only into the “Downloads” folder inside it. Choose another folder, or select “Use the download folder” if you see it.",
-  "error_settings_finished_folder_private": "Ember keeps other files in that folder. Choose another one for finished files."
+  "error_settings_finished_folder_private": "Ember keeps other files in that folder. Choose another one for finished files.",
+  "server_backup_web_password_label": "Web interface password",
+  "server_backup_web_password_hint": "The password you use to sign in to this page, not the backup passphrase. It is asked for again so that nobody can take a backup from a browser left signed in.",
+  "server_restore_web_password_hint": "The password you use to sign in to this page, not the backup passphrase. It is asked for again because a restore replaces this Ember's identity and settings.",
+  "error_server_confirm_password_needed": "Enter the web interface password as well.",
+  "error_server_confirm_wrong_password": "That is not the web interface password.",
+  "error_sharing_delete_not_downloaded": "emberd deletes only files in its download folder. To let it delete other files too, set allow_delete to true under [folders] in its config file."
 }

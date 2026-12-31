@@ -489,6 +489,10 @@ pub struct BackupSummary {
     pub created_at: i64,
     /// Files left out because they could not be read; only [`CHAT_KEY_FILE`].
     pub skipped: Vec<String>,
+    /// emberd: the id the page that asked fetches it by, once
+    /// (`server::saved`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1477,6 +1481,7 @@ async fn write_backup(
                 files: manifest.files.len() + manifest.extra_files.len(),
                 created_at: manifest.created_at,
                 skipped,
+                saved_id: None,
             })
         })();
         // The scratch copy is plaintext identity material; never leave it
@@ -1492,7 +1497,7 @@ async fn write_backup(
 }
 
 /// emberd: an export waiting in the data folder for the web page to download
-/// (`GET /api/backup`), and an uploaded backup waiting to be restored. One of
+/// (`GET /api/saved/<id>`), and an uploaded backup waiting to be restored. One of
 /// each; a new one replaces it.
 #[cfg(feature = "server")]
 pub(crate) const DOWNLOAD_BACKUP: &str = "emberd-backup-download.emberbackup";
@@ -1518,8 +1523,15 @@ pub async fn export_backup_for_download(
         validate_webview_prefs(prefs)?;
     }
     let dest = paths::resolve_data_dir_with_app(&app).join(DOWNLOAD_BACKUP);
-    let mut summary = write_backup(&app, &state, dest, passphrase, webview_prefs).await?;
+    let mut summary = write_backup(&app, &state, dest.clone(), passphrase, webview_prefs).await?;
     summary.path = backup_file_name();
+    // Under an id only the page that gave the password has, and from the open
+    // file alone: at a known address, any other session could fetch it first.
+    let offered = crate::server::saved::offer_file(dest.clone(), &summary.path).await;
+    if let Err(e) = std::fs::remove_file(&dest) {
+        tracing::warn!("The backup made for the browser stays on the server until the next start: {e}");
+    }
+    summary.saved_id = Some(offered?);
     Ok(summary)
 }
 
@@ -2633,6 +2645,7 @@ pub fn apply_pending_restore(data_dir: &Path) -> std::io::Result<StartupRestore>
     // Before staging goes: while it exists a crash here re-runs the whole
     // apply, which ends up here again, and the repair is idempotent.
     let folders = if pending.files.iter().any(|name| name == "config.json") {
+        keep_network_interface(data_dir, &backup_dir);
         sanitize_restored_config(data_dir)
     } else {
         RestoredFolders::default()
@@ -3436,6 +3449,45 @@ fn mark_restore_applied(staging: &Path) -> bool {
     }
 }
 
+/// Keep Ember on the network interface this computer was set to, from the
+/// config a restore just moved to `backup_dir`. The archive's names an
+/// interface of the computer it was made on, or none, and none would send
+/// everything out by the ordinary connection rather than the VPN. Where this
+/// computer had none, the archive's stands: one that is not here keeps Ember
+/// offline, which loses nothing.
+fn keep_network_interface(data_dir: &Path, backup_dir: &Path) {
+    let read = |path: &Path| {
+        std::fs::read(path).ok().and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+    };
+    let Some(before) = read(&backup_dir.join("config.json")) else {
+        return;
+    };
+    if before.get("bind_interface").and_then(|v| v.as_str()).is_none_or(|id| id.trim().is_empty()) {
+        return;
+    }
+    let path = data_dir.join("config.json");
+    let Some(mut restored) = read(&path) else {
+        // Unreadable: the reset at the load keeps what it can of its own.
+        return;
+    };
+    let Some(settings) = restored.as_object_mut() else {
+        return;
+    };
+    for key in ["bind_interface", "bind_interface_name"] {
+        match before.get(key) {
+            Some(value) => settings.insert(key.to_string(), value.clone()),
+            None => settings.remove(key),
+        };
+    }
+    let written = serde_json::to_vec_pretty(&restored)
+        .map_err(std::io::Error::other)
+        .and_then(|data| crate::security::atomic_write(&path, &data, true));
+    match written {
+        Ok(()) => tracing::info!("The restore kept the network interface this computer is set to"),
+        Err(e) => tracing::error!("Could not keep the network interface through a restore: {e}"),
+    }
+}
+
 /// emberd's part of [`sanitize_restored_config`]: the download folder becomes
 /// emberd's own (the web interface cannot choose one), the archive's
 /// `Downloads` share follows it there, and earlier download folders and shares
@@ -3478,6 +3530,17 @@ fn confine_restored_folders(obj: &mut serde_json::Map<String, serde_json::Value>
             );
             changed = true;
         }
+    }
+    // Where Ember's release files are written. Dropped, a save makes it again
+    // in the download folder.
+    let releases_outside = obj
+        .get("ember_releases_folder")
+        .and_then(|v| v.as_str())
+        .is_some_and(|path| !path.is_empty() && !operator_allows(Path::new(path)));
+    if releases_outside {
+        tracing::warn!("Dropped a restored folder for Ember's releases outside the folders emberd's config allows");
+        obj.remove("ember_releases_folder");
+        changed = true;
     }
     changed
 }
@@ -4884,6 +4947,10 @@ mod tests {
             "the archive's Downloads share follows; the rest, `..` included, is outside"
         );
 
+        let mut releases = serde_json::json!({ "ember_releases_folder": text(&elsewhere) });
+        assert!(confine_restored_folders(releases.as_object_mut().unwrap()));
+        assert!(releases.get("ember_releases_folder").is_none());
+
         let mut bare = serde_json::json!({ "nickname": "kept" });
         assert!(!confine_restored_folders(bare.as_object_mut().unwrap()));
         assert!(bare.get("download_folder").is_none(), "none restored is the default already");
@@ -4942,6 +5009,35 @@ mod tests {
             serde_json::json!([local_share]),
             "a local shared folder stays, a share goes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup from a computer with no VPN must not take this one off its own,
+    /// and one with nothing chosen here takes the archive's.
+    #[test]
+    fn a_restore_keeps_the_network_interface_of_this_computer() {
+        let dir = scratch("keep-interface");
+        let before = dir.join("pre-restore");
+        std::fs::create_dir_all(&before).unwrap();
+        let restore = |had: serde_json::Value, archive: serde_json::Value| {
+            std::fs::write(before.join("config.json"), had.to_string()).unwrap();
+            std::fs::write(dir.join("config.json"), archive.to_string()).unwrap();
+            keep_network_interface(&dir, &before);
+            let now: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+            (now["bind_interface"].clone(), now["bind_interface_name"].clone(), now["nickname"].clone())
+        };
+        let vpn = serde_json::json!({ "bind_interface": "wg0", "bind_interface_name": "VPN", "nickname": "old" });
+        for archive in [
+            serde_json::json!({ "nickname": "new" }),
+            serde_json::json!({ "nickname": "new", "bind_interface": "", "bind_interface_name": "" }),
+            serde_json::json!({ "nickname": "new", "bind_interface": "{6B29}", "bind_interface_name": "Wi-Fi" }),
+        ] {
+            assert_eq!(restore(vpn.clone(), archive), ("wg0".into(), "VPN".into(), "new".into()));
+        }
+        let none = serde_json::json!({ "bind_interface": "", "nickname": "old" });
+        let archive = serde_json::json!({ "nickname": "new", "bind_interface": "tun0", "bind_interface_name": "tun0" });
+        assert_eq!(restore(none, archive), ("tun0".into(), "tun0".into(), "new".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

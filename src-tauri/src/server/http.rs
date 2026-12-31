@@ -76,6 +76,18 @@ const MAX_CONNECTIONS: usize = 256;
 /// password cannot take every slot and lock the owner out. Loopback is not
 /// counted: behind a reverse proxy every browser arrives from it.
 const MAX_CONNECTIONS_PER_PEER: usize = 32;
+/// The same for an address of a private network: a reverse proxy on another
+/// machine or in another container brings every browser from its own, and may
+/// open a connection for each of the 60 files a page starts with.
+const MAX_CONNECTIONS_PER_LOCAL_PEER: usize = 128;
+
+fn connections_allowed(peer: std::net::IpAddr) -> usize {
+    let private = match peer.to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    if private { MAX_CONNECTIONS_PER_LOCAL_PEER } else { MAX_CONNECTIONS_PER_PEER }
+}
 
 /// A connection's place in [`MAX_CONNECTIONS_PER_PEER`], given back when it
 /// ends.
@@ -86,13 +98,14 @@ struct PeerSlot {
 
 impl PeerSlot {
     fn take(counts: &Arc<parking_lot::Mutex<HashMap<std::net::IpAddr, usize>>>, peer: std::net::IpAddr) -> Option<Self> {
-        let key = super::auth::throttle_key(peer);
-        if key.is_loopback() {
+        // Before the key, in which `::1` is only its network.
+        if peer.to_canonical().is_loopback() {
             return Some(PeerSlot { counts: counts.clone(), key: None });
         }
+        let key = super::auth::throttle_key(peer);
         let mut held = counts.lock();
         let count = held.entry(key).or_insert(0);
-        if *count >= MAX_CONNECTIONS_PER_PEER {
+        if *count >= connections_allowed(peer) {
             return None;
         }
         *count += 1;
@@ -112,6 +125,12 @@ impl Drop for PeerSlot {
         }
     }
 }
+
+/// A connection's place in both counts. An event stream outlives the
+/// connection it began on, which ends for the server with the upgrade, so
+/// each request carries this for the stream to hold on to.
+type Places = Arc<(tokio::sync::OwnedSemaphorePermit, PeerSlot)>;
+
 /// The same for the control socket, which a script may hold open beside the
 /// pages; its own count, so neither can crowd the other out.
 #[cfg(unix)]
@@ -313,7 +332,7 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
         .append_index_html_on_directories(true)
         .fallback(tower_http::services::ServeFile::new(index));
     Router::new()
-        .route("/api/health", get(|| async { "ok" }))
+        .route("/api/health", get(health))
         .route("/api/session", get(session))
         .route("/api/setup", post(set_up).layer(DefaultBodyLimit::max(SMALL_BODY)).layer(middleware::from_fn(small_body_in_time)))
         .route("/api/login", post(log_in).layer(DefaultBodyLimit::max(SMALL_BODY)).layer(middleware::from_fn(small_body_in_time)))
@@ -329,7 +348,7 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
         .route("/api/media/{*path}", get(media))
         .route("/api/file/{*path}", get(download))
         .route("/api/saved/{id}", get(saved))
-        .route("/api/backup", get(download_backup).post(upload_backup))
+        .route("/api/backup", post(upload_backup))
         .route("/api/upload", post(upload))
         .fallback_service(files)
         .layer(middleware::from_fn_with_state(web.clone(), guard))
@@ -337,16 +356,27 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
         .with_state(web)
 }
 
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+/// Every session cookie a request carries. Cookies are not kept apart by port,
+/// so another program on this host, or a parent domain, can add one of the
+/// same name, which must not hide ours.
+fn cookie_tokens(headers: &HeaderMap) -> Vec<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .filter(|(name, value)| *name == SESSION_COOKIE && !value.is_empty())
         .map(|(_, value)| value.to_string())
-        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// The session a request comes with: the cookie that is one, or the first, for
+/// [`Auth::use_session`] to clear away if it has expired.
+fn cookie_token(auth: &Auth, headers: &HeaderMap) -> Option<String> {
+    let mut tokens = cookie_tokens(headers);
+    let live = tokens.iter().position(|token| auth.holds_session(token)).unwrap_or(0);
+    (!tokens.is_empty()).then(|| tokens.swap_remove(live))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -361,12 +391,17 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 /// Whether the request's `Origin`, if it has one, is this server: the `Host`
 /// it was sent to, or, from a proxy on this computer, the host the proxy says
 /// the browser asked for. nginx and Apache pass their own upstream address as
-/// `Host` unless told otherwise.
-fn same_origin(headers: &HeaderMap, via_local_proxy: bool) -> bool {
+/// `Host` unless told otherwise. Reached over HTTPS (`https_only`), a page of
+/// the same name on plain HTTP is not this server's: anyone on the way to the
+/// browser can write one.
+fn same_origin(headers: &HeaderMap, via_local_proxy: bool, https_only: bool) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
-    let authority = origin.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    let (scheme, authority) = origin.split_once("://").unwrap_or(("", ""));
+    if https_only && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     let names = |name: &str| {
         headers
             .get(name)
@@ -375,6 +410,20 @@ fn same_origin(headers: &HeaderMap, via_local_proxy: bool) -> bool {
             .is_some_and(|host| !authority.is_empty() && authority.eq_ignore_ascii_case(host.trim()))
     };
     names(header::HOST.as_str()) || (via_local_proxy && names("x-forwarded-host"))
+}
+
+/// Whether the browser asked over HTTPS, by emberd's own or by what a reverse
+/// proxy says. The proxy may be on another machine or in another container, so
+/// it is believed from anywhere: all a client gains by claiming it is a cookie
+/// kept off plain HTTP and a stricter check of its own `Origin`.
+fn asked_over_https(web: &Web, headers: &HeaderMap) -> bool {
+    web.tls
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            // `wss`, as some proxies call the event stream's.
+            .is_some_and(|proto| ["https", "wss"].iter().any(|secure| proto.trim().eq_ignore_ascii_case(secure)))
 }
 
 /// Endings of names that only a local network's own DNS or mDNS answers for,
@@ -424,10 +473,11 @@ fn public_names(headers: &HeaderMap, via_local_proxy: bool) -> Vec<String> {
 
 /// What a request carries that lets it in, without marking its session used.
 fn credential(web: &Web, headers: &HeaderMap) -> Option<Caller> {
-    match bearer_token(headers) {
-        Some(token) => web.auth.api_token_valid(&token).then_some(Caller::Token),
-        None => cookie_token(headers).filter(|token| web.auth.holds_session(token)).map(Caller::Session),
+    if bearer_token(headers).is_some_and(|token| web.auth.api_token_valid(&token)) {
+        return Some(Caller::Token);
     }
+    // One that is not ours is a proxy's own, which says nothing of the cookie.
+    cookie_token(&web.auth, headers).filter(|token| web.auth.holds_session(token)).map(Caller::Session)
 }
 
 /// With no `web.hosts`: the answer to a request sent to the public `names`, if
@@ -446,7 +496,7 @@ fn admit_names(web: &Web, headers: &HeaderMap, via_local_proxy: bool, names: &[S
     }
     if let Some(caller) = credential(web, headers) {
         // `guard` refuses the rest of these; they teach nothing.
-        if same_origin(headers, via_local_proxy) {
+        if same_origin(headers, via_local_proxy, asked_over_https(web, headers)) {
             learn_names(web, names, matches!(caller, Caller::Session(_)));
         }
         return None;
@@ -483,11 +533,7 @@ fn refuse_name(name: &str) -> Response {
          (or in EMBERD_HOSTS) and restart emberd. Until then, open emberd by its IP address or its local \
          name.\n"
     );
-    let mut response = (StatusCode::MISDIRECTED_REQUEST, text).into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    (StatusCode::MISDIRECTED_REQUEST, text).into_response()
 }
 
 /// The most names [`note_unknown_name`] logs, as anyone can send any.
@@ -525,14 +571,37 @@ enum Caller {
 }
 
 /// Marks a request that came in on the control socket (`emberd ctl`). Only
-/// emberd's own user, or its group under systemd, can open that socket, the
-/// same people who can read the API token, so it counts as the token.
+/// emberd's own user, or its group under systemd, can open that socket, and it
+/// counts as the API token. The group cannot read the token itself, so the
+/// socket is asked for the password where a session is
+/// ([`confirmed_by_password`]).
 #[derive(Clone, Copy)]
 struct ControlSocket;
 
-/// Security headers on everything, the session or token on what needs one,
-/// and the same-site checks on what changes anything.
-async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> Response {
+/// Security headers on everything, a refusal included, around [`admit`].
+async fn guard(State(web): State<Shared>, request: Request, next: Next) -> Response {
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = admit(&web, request, next).await;
+    let refused_name = response.status() == StatusCode::MISDIRECTED_REQUEST;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, web.csp.clone());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+    let html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html"));
+    if api || html || refused_name {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// The session or token on what needs one, and the same-site checks on what
+/// changes anything.
+async fn admit(web: &Shared, mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let api = path.starts_with("/api/");
     // Logging out is open to a session already gone, so its cookie is still
@@ -542,7 +611,8 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
     let from_loopback = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
+        // `::ffff:127.0.0.1`, as a socket listening on `[::]` sees it, too.
+        .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
     let headers = request.headers();
     // `emberd ctl` names no host of its own, and a health check says nothing
     // a stranger could use.
@@ -561,34 +631,28 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
             }
             None => {
                 let names = public_names(headers, from_loopback);
-                if let Some(refused) = admit_names(&web, headers, from_loopback, &names) {
+                if let Some(refused) = admit_names(web, headers, from_loopback, &names) {
                     return refused;
                 }
                 learnable = Some(names);
             }
         }
     }
-    // Behind an HTTPS reverse proxy on this computer emberd itself speaks
-    // plain HTTP, and the session cookie went out without `Secure`, so a typed
-    // `http://` address would send it in the clear.
-    let proxied_https = !web.tls
-        && from_loopback
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    // Behind an HTTPS reverse proxy emberd itself speaks plain HTTP, and the
+    // session cookie went out without `Secure`, so a typed `http://` address
+    // would send it in the clear.
+    let https = asked_over_https(web, headers);
     let changes = request.method() != Method::GET && request.method() != Method::HEAD;
     let bearer = bearer_token(headers);
     let mut refresh_cookie: Option<String> = None;
 
     if api {
         // A token is for scripts, which send no cookies a page could abuse.
-        let caller = match (&bearer, cookie_token(headers)) {
+        let caller = match (&bearer, cookie_token(&web.auth, headers)) {
             _ if control => Some(Caller::Token),
             (Some(token), _) if web.auth.api_token_valid(token) => Some(Caller::Token),
-            (Some(_), _) => None,
-            (None, Some(token)) => match web.auth.use_session(&token) {
+            // Any other is a proxy's own, and the cookie decides.
+            (_, Some(token)) => match web.auth.use_session(&token) {
                 Some(refresh) => {
                     if refresh {
                         refresh_cookie = Some(token.clone());
@@ -600,7 +664,7 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
             _ => None,
         };
         let from_page = !matches!(caller, Some(Caller::Token));
-        if from_page && !same_origin(headers, from_loopback) {
+        if from_page && !same_origin(headers, from_loopback, https) {
             return refuse(StatusCode::FORBIDDEN, "server_cross_origin", "That request came from another site");
         }
         if from_page && changes && headers.get(REQUEST_HEADER).is_none() {
@@ -627,7 +691,7 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
     // wrong password or setup code answers with an error, and teaches nothing.
     if matches!(path.as_str(), "/api/login" | "/api/setup") && response.status().is_success() {
         if let Some(names) = learnable {
-            learn_names(&web, &names, true);
+            learn_names(web, &names, true);
         }
     }
     let headers = response.headers_mut();
@@ -635,10 +699,10 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
     // session's, or an active session would be logged out after the idle limit.
     if let Some(token) = refresh_cookie {
         if !headers.contains_key(header::SET_COOKIE) {
-            headers.insert(header::SET_COOKIE, session_cookie(&web, &token));
+            headers.insert(header::SET_COOKIE, session_cookie(web, &token));
         }
     }
-    if proxied_https {
+    if https {
         if let Some(secured) = headers
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
@@ -647,18 +711,6 @@ async fn guard(State(web): State<Shared>, mut request: Request, next: Next) -> R
         {
             headers.insert(header::SET_COOKIE, secured);
         }
-    }
-    headers.insert(header::CONTENT_SECURITY_POLICY, web.csp.clone());
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
-    let html = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/html"));
-    if api || html {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
 }
@@ -706,10 +758,22 @@ fn refusal(refusal: Refusal) -> Response {
     }
 }
 
+/// Whether emberd does its work, for Docker and monitoring: the pages answer
+/// on after the network has stopped, which alone would look well.
+async fn health(State(web): State<Shared>) -> (StatusCode, &'static str) {
+    let stopped = crate::host::Manager::try_state::<crate::app_state::AppState>(&web.app)
+        .is_some_and(|state| state.shutdown_complete.load(std::sync::atomic::Ordering::Acquire));
+    if stopped {
+        (StatusCode::SERVICE_UNAVAILABLE, "the network has stopped")
+    } else {
+        (StatusCode::OK, "ok")
+    }
+}
+
 /// What the page needs before anything else: whether to show the app, the
 /// login, or the first-run setup.
 async fn session(State(web): State<Shared>, headers: HeaderMap) -> Json<Value> {
-    let authenticated = cookie_token(&headers).is_some_and(|token| web.auth.session_valid(&token));
+    let authenticated = cookie_token(&web.auth, &headers).is_some_and(|token| web.auth.session_valid(&token));
     Json(json!({
         "authenticated": authenticated,
         "setup_required": !web.auth.password_set(),
@@ -800,7 +864,7 @@ async fn change_password(
 ) -> Response {
     let ip = peer.ip();
     let auth = web.auth.clone();
-    let keep = match caller {
+    let session = match caller {
         Caller::Session(token) => Some(token),
         Caller::Token => None,
     };
@@ -809,15 +873,12 @@ async fn change_password(
     };
     let changed = tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        auth.change_password(ip, &body.current, &body.new, keep.as_deref())
+        auth.change_password(ip, &body.current, &body.new, session.as_deref())
     });
     match changed.await {
         Ok(Ok(token)) => {
             tracing::info!("The web interface's password was changed from {ip}");
-            match token {
-                Some(token) => signed_in(&web, &token),
-                None => Json(json!({ "ok": true })).into_response(),
-            }
+            signed_in(&web, &token)
         }
         Ok(Err(e)) => refusal(e),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "server_internal", "Something went wrong"),
@@ -874,9 +935,58 @@ async fn run_to_end<T: Send + 'static>(
     tokio::spawn(work).await
 }
 
+/// Commands that ask for the web interface's password again, as `webPassword`
+/// beside their own arguments. A backup is the whole identity, under a
+/// password whoever asks for it chooses, and a restore replaces it, so a
+/// browser left signed in or a copied cookie must not be enough.
+const ASK_PASSWORD: &[&str] = &["export_backup_for_download", "import_backup"];
+
+/// Whether `given` is the web interface's password; what to answer if not, as
+/// the command's own error: a 401 would send the page back to the login.
+async fn confirmed_by_password(
+    web: &Web,
+    ip: std::net::IpAddr,
+    session: Option<String>,
+    given: Option<Value>,
+) -> Result<(), Response> {
+    let error = |code: &'static str, message: &str| {
+        Json(json!({ "error": crate::commands::errors::coded(code, message) })).into_response()
+    };
+    let password = match given {
+        Some(Value::String(password)) if !password.is_empty() => password,
+        _ => {
+            return Err(error("server_confirm_password_needed", "Give the web interface's password (webPassword) as well"))
+        }
+    };
+    let auth = web.auth.clone();
+    let Some(turn) = password_turn(web).await else {
+        return Err(busy());
+    };
+    let checked = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        auth.confirm_password(ip, &password, session.as_deref())
+    });
+    match checked.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(Refusal::Wrong)) => {
+            tracing::warn!("A wrong password was given for a backup or a restore from {ip}");
+            Err(error("server_confirm_wrong_password", "That is not the web interface's password"))
+        }
+        Ok(Err(other)) => Err(refusal(other)),
+        Err(_) => Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "server_internal", "Something went wrong")),
+    }
+}
+
 /// One command, as the desktop app's `invoke` would call it: `{ "ok": value }`
 /// or `{ "error": what the command returned }`.
-async fn invoke(State(web): State<Shared>, UrlPath(command): UrlPath<String>, body: Bytes) -> Response {
+async fn invoke(
+    State(web): State<Shared>,
+    UrlPath(command): UrlPath<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    control: Option<axum::Extension<ControlSocket>>,
+    body: Bytes,
+) -> Response {
     let Some(handler) = web.commands.get(command.as_str()).copied() else {
         // The web UI hides what emberd cannot do, so this is a page that
         // still offers it.
@@ -887,12 +997,25 @@ async fn invoke(State(web): State<Shared>, UrlPath(command): UrlPath<String>, bo
             "emberd cannot do that: it has no window, tray or desktop of its own",
         );
     };
-    let args = match serde_json::from_slice::<Value>(&body) {
+    let mut args = match serde_json::from_slice::<Value>(&body) {
         _ if body.is_empty() => serde_json::Map::new(),
         Ok(Value::Object(args)) => args,
         Ok(Value::Null) => serde_json::Map::new(),
         _ => return refuse(StatusCode::BAD_REQUEST, "server_bad_request", "The arguments must be a JSON object"),
     };
+    if ASK_PASSWORD.contains(&command.as_str()) {
+        let given = args.remove("webPassword");
+        let session = match caller {
+            Caller::Session(token) => Some(token),
+            Caller::Token => None,
+        };
+        // Who holds the API token can read the data folder as it is.
+        if session.is_some() || control.is_some() {
+            if let Err(refused) = confirmed_by_password(&web, peer.ip(), session, given).await {
+                return refused;
+            }
+        }
+    }
     let call = Invoke::new(web.app.clone(), args);
     match run_to_end(async move { handler(call).await }).await {
         Ok(Ok(value)) => Json(json!({ "ok": value })).into_response(),
@@ -910,6 +1033,7 @@ async fn invoke(State(web): State<Shared>, UrlPath(command): UrlPath<String>, bo
 async fn events(
     State(web): State<Shared>,
     caller: axum::Extension<Caller>,
+    places: Option<axum::Extension<Places>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -922,7 +1046,10 @@ async fn events(
             None => StreamHolder::ControlSocket,
         },
     };
-    upgrade.on_upgrade(move |socket| stream_events(web, socket, receiver, held))
+    upgrade.on_upgrade(move |socket| async move {
+        let _places = places;
+        stream_events(web, socket, receiver, held).await;
+    })
 }
 
 /// What let an event stream in, checked again while it stays open.
@@ -973,7 +1100,9 @@ async fn stream_events(
             },
             _ = recheck.tick() => {
                 let gone = match &held {
-                    StreamHolder::Session(token) => !web.auth.session_valid(token),
+                    // Asked without using it: the daily use that renews the
+                    // cookie has to be a request's, whose answer can carry one.
+                    StreamHolder::Session(token) => !web.auth.holds_session(token),
                     StreamHolder::Token(token) => !web.auth.api_token_valid(token),
                     StreamHolder::ControlSocket => false,
                 };
@@ -1003,14 +1132,14 @@ async fn download(State(web): State<Shared>, uri: Uri) -> Response {
     else {
         return refuse(StatusCode::NOT_FOUND, "server_file_unavailable", "That file is not in the Library");
     };
-    saved_file(file, length, &name, None)
+    saved_file(file, length, &name)
 }
 
 /// What a command left for the browser to save (`super::saved`), sent once.
 async fn saved(uri: Uri) -> Response {
     let id = uri.path().strip_prefix("/api/saved/").unwrap_or_default();
     match super::saved::take(id) {
-        Some((super::saved::Content::File(file, length), name)) => saved_file(file, length, &name, None),
+        Some((super::saved::Content::File(file, length), name)) => saved_file(file, length, &name),
         Some((super::saved::Content::Bytes(bytes), name)) => {
             let length = bytes.len() as u64;
             let mut response = Response::new(Body::from(bytes));
@@ -1030,29 +1159,12 @@ fn attachment_headers(headers: &mut HeaderMap, length: u64, name: &str) {
     }
 }
 
-/// What [`saved_file`] reads from. `then_remove` goes once the response is
-/// done with it, sent in full or cut off: the server stops reading at the
-/// length it announced, so the end of the file is never seen.
-struct Sending {
-    file: Option<tokio::fs::File>,
-    then_remove: Option<std::path::PathBuf>,
-}
-
-impl Drop for Sending {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        if let Some(path) = self.then_remove.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 /// A file for the browser to save as `name`, read as it is sent.
-fn saved_file(file: std::fs::File, length: u64, name: &str, then_remove: Option<std::path::PathBuf>) -> Response {
-    let sending = Sending { file: Some(tokio::fs::File::from_std(file)), then_remove };
+fn saved_file(file: std::fs::File, length: u64, name: &str) -> Response {
+    let sending = Some(tokio::fs::File::from_std(file));
     let chunks = futures::stream::unfold(sending, |mut sending| async move {
         use tokio::io::AsyncReadExt as _;
-        let file = sending.file.as_mut()?;
+        let file = sending.as_mut()?;
         let mut buffer = vec![0u8; 256 * 1024];
         match file.read(&mut buffer).await {
             Ok(0) => None,
@@ -1060,10 +1172,7 @@ fn saved_file(file: std::fs::File, length: u64, name: &str, then_remove: Option<
                 buffer.truncate(read);
                 Some((Ok::<_, std::io::Error>(Bytes::from(buffer)), sending))
             }
-            Err(e) => {
-                sending.file = None;
-                Some((Err(e), sending))
-            }
+            Err(e) => Some((Err(e), None)),
         }
     });
     let mut response = Response::new(Body::from_stream(chunks));
@@ -1073,17 +1182,6 @@ fn saved_file(file: std::fs::File, length: u64, name: &str, then_remove: Option<
 
 /// Largest backup the web page may upload for a restore.
 const MAX_BACKUP_UPLOAD: u64 = 4 * 1024 * 1024 * 1024;
-
-/// The backup `export_backup_for_download` just made, saved to the browser's
-/// computer and then removed from the server.
-async fn download_backup() -> Response {
-    let path = crate::storage::paths::resolve_data_dir().join(crate::commands::backup::DOWNLOAD_BACKUP);
-    let opened = std::fs::File::open(&path).and_then(|file| file.metadata().map(|meta| (file, meta.len())));
-    let Ok((file, length)) = opened else {
-        return refuse(StatusCode::NOT_FOUND, "server_file_unavailable", "Make the backup again");
-    };
-    saved_file(file, length, &crate::commands::backup::backup_file_name(), Some(path))
-}
 
 /// A backup uploaded from the browser's computer, chosen for restore: the
 /// Settings page then inspects and restores it as it would a picked file.
@@ -1239,7 +1337,10 @@ pub async fn serve(
             _ = shutdown.changed() => return Ok(()),
         };
         let Some(peer_slot) = PeerSlot::take(&per_peer, peer.ip()) else {
-            tracing::debug!("Web interface turned {peer} away: {MAX_CONNECTIONS_PER_PEER} connections open from it");
+            tracing::debug!(
+                "Web interface turned {peer} away: {} connections open from it",
+                connections_allowed(peer.ip())
+            );
             continue;
         };
         let Ok(held) = connections.clone().try_acquire_owned() else {
@@ -1249,13 +1350,15 @@ pub async fn serve(
         let router = router.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            let _held = (held, peer_slot);
+            let places: Places = Arc::new((held, peer_slot));
+            let for_streams = places.clone();
             let patience = WritePatience::new(WRITE_WAIT);
             let for_requests = patience.clone();
             let service = tower::ServiceExt::map_request(router, move |mut request: Request<hyper::body::Incoming>| {
                 // Until `guard` finds this one signed in.
                 for_requests.set(WRITE_WAIT);
                 request.extensions_mut().insert(for_requests.clone());
+                request.extensions_mut().insert(for_streams.clone());
                 request.extensions_mut().insert(ConnectInfo(peer));
                 request
             });
@@ -1298,6 +1401,7 @@ pub async fn serve(
             if let Err(e) = result {
                 tracing::debug!("Web interface connection from {peer} ended: {e}");
             }
+            drop(places);
         });
     }
 }
@@ -1392,12 +1496,48 @@ mod tests {
 
     #[test]
     fn only_a_page_from_this_server_counts_as_the_same_site() {
-        assert!(same_origin(&headers(&[("host", "box:4711")]), false), "no Origin is a script or a same-site GET");
-        assert!(same_origin(&headers(&[("host", "box:4711"), ("origin", "http://box:4711")]), false));
-        assert!(same_origin(&headers(&[("host", "BOX:4711"), ("origin", "https://box:4711")]), false));
-        assert!(!same_origin(&headers(&[("host", "box:4711"), ("origin", "http://evil.example")]), false));
-        assert!(!same_origin(&headers(&[("host", "box:4711"), ("origin", "null")]), false));
-        assert!(!same_origin(&headers(&[("origin", "http://box:4711")]), false), "no Host to match");
+        assert!(same_origin(&headers(&[("host", "box:4711")]), false, false), "no Origin is a script or a same-site GET");
+        assert!(same_origin(&headers(&[("host", "box:4711"), ("origin", "http://box:4711")]), false, false));
+        assert!(same_origin(&headers(&[("host", "BOX:4711"), ("origin", "https://box:4711")]), false, false));
+        assert!(!same_origin(&headers(&[("host", "box:4711"), ("origin", "http://evil.example")]), false, false));
+        assert!(!same_origin(&headers(&[("host", "box:4711"), ("origin", "null")]), false, false));
+        assert!(!same_origin(&headers(&[("origin", "http://box:4711")]), false, false), "no Host to match");
+    }
+
+    #[test]
+    fn a_plain_page_of_the_same_name_is_not_this_server_over_https() {
+        let from = |origin: &str| same_origin(&headers(&[("host", "box:4711"), ("origin", origin)]), false, true);
+        assert!(from("https://box:4711"));
+        assert!(!from("http://box:4711"));
+        assert!(!from("null"));
+        assert!(same_origin(&headers(&[("host", "box:4711")]), false, true), "no Origin");
+    }
+
+    /// `::1` is this computer though its /64 is not, and so is 127.0.0.1 as a
+    /// socket on `[::]` sees it.
+    #[test]
+    fn this_computer_is_not_held_to_the_connections_of_one_address() {
+        let counts = Arc::default();
+        for ours in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let slots: Vec<_> =
+                (0..=MAX_CONNECTIONS_PER_PEER).map(|_| PeerSlot::take(&counts, ours.parse().unwrap())).collect();
+            assert!(slots.iter().all(Option::is_some), "{ours}");
+        }
+        let other = "192.0.2.7".parse().unwrap();
+        let slots: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER).map(|_| PeerSlot::take(&counts, other)).collect();
+        assert!(slots.iter().all(Option::is_some));
+        assert!(PeerSlot::take(&counts, other).is_none());
+        drop(slots);
+        assert!(PeerSlot::take(&counts, other).is_some());
+        for (peer, allowed) in [
+            ("192.0.2.7", MAX_CONNECTIONS_PER_PEER),
+            ("2001:db8::1", MAX_CONNECTIONS_PER_PEER),
+            ("172.17.0.1", MAX_CONNECTIONS_PER_LOCAL_PEER),
+            ("::ffff:192.168.1.5", MAX_CONNECTIONS_PER_LOCAL_PEER),
+            ("fd00::5", MAX_CONNECTIONS_PER_LOCAL_PEER),
+        ] {
+            assert_eq!(connections_allowed(peer.parse().unwrap()), allowed, "{peer}");
+        }
     }
 
     #[test]
@@ -1407,14 +1547,14 @@ mod tests {
             ("origin", "https://ember.example.com"),
             ("x-forwarded-host", "ember.example.com"),
         ]);
-        assert!(same_origin(&proxied, true));
-        assert!(!same_origin(&proxied, false), "only from loopback, where the proxy is");
+        assert!(same_origin(&proxied, true, false));
+        assert!(!same_origin(&proxied, false, false), "only from loopback, where the proxy is");
         let evil = headers(&[
             ("host", "127.0.0.1:4711"),
             ("origin", "https://evil.example"),
             ("x-forwarded-host", "ember.example.com"),
         ]);
-        assert!(!same_origin(&evil, true));
+        assert!(!same_origin(&evil, true, false));
     }
 
     #[test]
@@ -1665,6 +1805,112 @@ mod tests {
         site.done();
     }
 
+    /// A cookie of the same name from another program on this host, and a
+    /// token a proxy adds for itself, do not hide the session.
+    #[tokio::test]
+    async fn a_session_is_found_beside_what_is_not_one() {
+        let site = Site::new(None);
+        let both = format!("emberd_session=someone-elses; {}", site.cookie());
+        let ask = [("host", "localhost"), ("cookie", both.as_str()), ("authorization", "Bearer a-proxys-own")];
+        let reply = site.ask("GET", "/api/session", &ask, Value::Null).await;
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["authenticated"], true);
+        let unknown = site.ask("POST", "/api/invoke/no_such_command", &ask, json!({})).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "let in");
+        let stranger = [("host", "localhost"), ("authorization", "Bearer a-proxys-own")];
+        assert_eq!(site.ask("POST", "/api/invoke/get_transfers", &stranger, json!({})).await.status(), StatusCode::UNAUTHORIZED);
+        site.done();
+    }
+
+    /// Refusals carry the security headers too, and none is kept by a cache.
+    #[tokio::test]
+    async fn refusals_carry_the_security_headers() {
+        let site = Site::new(Some(&[]));
+        let cookie = site.cookie();
+        let crossed = [("host", "localhost"), ("cookie", cookie.as_str()), ("origin", "https://evil.example")];
+        for (path, pairs, status) in [
+            ("/", &[("host", "evil.example")][..], REFUSED),
+            ("/api/transfers", &[("host", "localhost")][..], StatusCode::UNAUTHORIZED),
+            ("/api/session", &crossed[..], StatusCode::FORBIDDEN),
+        ] {
+            let reply = site.ask("GET", path, pairs, Value::Null).await;
+            assert_eq!(reply.status(), status, "{path}");
+            for name in ["content-security-policy", "x-content-type-options", "x-frame-options", "cache-control"] {
+                assert!(reply.headers().contains_key(name), "{path}: {name}");
+            }
+        }
+        site.done();
+    }
+
+    /// Behind an HTTPS proxy, on this computer or not, the cookie stays off
+    /// plain HTTP.
+    #[tokio::test]
+    async fn the_cookie_is_secure_behind_an_https_proxy() {
+        let site = Site::new(None);
+        for (proto, secure) in [("https", true), ("wss", true), ("https, http", true), ("http", false)] {
+            let pairs = [("host", "localhost"), ("x-forwarded-proto", proto)];
+            let reply = site.ask("POST", "/api/login", &pairs, json!({ "password": PASSWORD })).await;
+            let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert_eq!(cookie.contains("; Secure"), secure, "{cookie}");
+        }
+        site.done();
+    }
+
+    /// The code of the error a command was refused with, by status 200 alone.
+    async fn refused_code(reply: Response) -> String {
+        assert_eq!(reply.status(), StatusCode::OK, "a 401 would send the page to the login");
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let error: Value = serde_json::from_str(body["error"].as_str().unwrap()).unwrap();
+        error["code"].as_str().unwrap().to_string()
+    }
+
+    /// A signed-in browser, or a copy of its cookie, makes no backup and
+    /// restores none without the password, and cannot guess it at speed.
+    #[tokio::test]
+    async fn a_backup_and_a_restore_ask_for_the_password() {
+        let site = Site::new(None);
+        let cookie = site.cookie();
+        let pairs = [("host", "localhost"), ("cookie", cookie.as_str())];
+        let (asked, with) = (&site, &pairs);
+        let ask = |command: &str, args: Value| {
+            let path = format!("/api/invoke/{command}");
+            async move { asked.ask("POST", &path, with, args).await }
+        };
+        for command in ASK_PASSWORD {
+            for args in [json!({ "passphrase": "x" }), json!({ "webPassword": "" }), json!({ "webPassword": 7 })] {
+                assert_eq!(refused_code(ask(command, args).await).await, "server_confirm_password_needed");
+            }
+        }
+        for _ in 0..3 {
+            let wrong = ask("import_backup", json!({ "passphrase": "x", "webPassword": "nope" })).await;
+            assert_eq!(refused_code(wrong).await, "server_confirm_wrong_password");
+        }
+        let waits = ask("import_backup", json!({ "passphrase": "x", "webPassword": PASSWORD })).await;
+        assert_eq!(waits.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(site.auth.holds_session(cookie.split_once('=').unwrap().1), "still signed in");
+        for command in ASK_PASSWORD {
+            assert!(crate::command_table::SERVER_COMMANDS.iter().any(|(name, _)| name == command), "{command}");
+        }
+        site.done();
+    }
+
+    /// The browser that changed the password goes on by its new cookie; a
+    /// copy of the old one does not.
+    #[tokio::test]
+    async fn changing_the_password_hands_out_a_new_cookie() {
+        let site = Site::new(None);
+        let old = site.cookie();
+        let pairs = [("host", "localhost"), ("cookie", old.as_str())];
+        let body = json!({ "current": PASSWORD, "new": "even longer" });
+        let reply = site.ask("POST", "/api/password", &pairs, body).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let new = reply.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let held = |cookie: &str| site.auth.holds_session(cookie.split_once('=').unwrap().1);
+        assert!(held(&new) && !held(&old));
+        site.done();
+    }
+
     /// `web.hosts` is the whole list: a session does not add to it.
     #[tokio::test]
     async fn listed_names_are_the_only_ones() {
@@ -1785,9 +2031,9 @@ mod tests {
                     map.insert(name, value.clone());
                 }
             }
-            let _ = cookie_token(&map);
+            let _ = cookie_tokens(&map);
             let _ = bearer_token(&map);
-            let _ = same_origin(&map, true);
+            let _ = same_origin(&map, true, true);
             if let Ok(value) = HeaderValue::from_bytes(text.as_bytes()) {
                 map.insert("x-forwarded-host", value);
             }
@@ -1816,8 +2062,8 @@ mod tests {
     #[test]
     fn the_session_cookie_is_found_among_others() {
         let map = headers(&[("cookie", "theme=dark; emberd_session=abc123; other=1")]);
-        assert_eq!(cookie_token(&map).as_deref(), Some("abc123"));
-        assert_eq!(cookie_token(&headers(&[("cookie", "emberd_session=")])), None);
+        assert_eq!(cookie_tokens(&map), ["abc123"]);
+        assert!(cookie_tokens(&headers(&[("cookie", "emberd_session=")])).is_empty());
         assert_eq!(bearer_token(&headers(&[("authorization", "Bearer tok")])).as_deref(), Some("tok"));
     }
 

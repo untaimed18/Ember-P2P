@@ -240,6 +240,22 @@ fn known_volume_mounted(folder: &Path) -> Option<bool> {
     Some(is_mount_point(&mount, &device_of))
 }
 
+/// Whether `folder` was on a volume of its own at an earlier start and that is
+/// not mounted now. For before [`remember_volumes`] has read the record:
+/// anything made in the folder then is made below the empty mount point, and
+/// reads as the volume being there with nothing on it. As there, a `Temp` in
+/// the folder says that it is used where it is now.
+pub(crate) fn volume_missing(db: &crate::storage::database::Database, folder: &Path) -> bool {
+    cfg!(unix)
+        && !folder.join("Temp").exists()
+        && db.download_folder_mounts().is_ok_and(|recorded| {
+            recorded
+                .iter()
+                .find(|(known, _)| same_path(Path::new(known), folder))
+                .is_some_and(|(_, mount)| !is_mount_point(Path::new(mount), &device_of))
+        })
+}
+
 /// The device number (`st_dev`) of the file system `path` is on. `None` when
 /// it cannot be asked, and on Windows, where the drive or share root says
 /// what [`volume_present`] needs.
@@ -293,7 +309,7 @@ fn is_mount_point(mount: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> bool {
 /// is at its path now. Touches the disk for at most
 /// [`STARTUP_LISTING_BUDGET`], and not at all on Windows. A folder chosen
 /// since the last start is learnt at the next one.
-fn remember_volumes(db: &crate::storage::database::Database, folders: &[PathBuf]) {
+pub(crate) fn remember_volumes(db: &crate::storage::database::Database, folders: &[PathBuf]) {
     if !cfg!(unix) {
         return;
     }

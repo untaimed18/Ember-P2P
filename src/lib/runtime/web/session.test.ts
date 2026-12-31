@@ -9,6 +9,7 @@ describe('the web interface sign-in', () => {
   it('reloads for an ended session only once the page knew it was signed in', async () => {
     const reload = vi.fn();
     vi.stubGlobal('location', { reload });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ authenticated: false }) })));
     const session = await import('./session');
 
     // The sign-in page is refused everything, and reloading it would loop.
@@ -24,7 +25,9 @@ describe('the web interface sign-in', () => {
 
     session.loggedOut();
     session.loggedOut();
-    expect(reload).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    session.loggedOut();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('hands back the coded error emberd refused with', async () => {

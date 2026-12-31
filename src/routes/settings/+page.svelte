@@ -595,6 +595,9 @@
   let backupMessage: string | null = $state(null);
   let backupMessageKind: 'progress' | 'success' | 'error' = $state('progress');
   let restorePassphrase = $state('');
+  /** emberd: the web interface's own password, asked again for each. */
+  let backupWebPassword = $state('');
+  let restoreWebPassword = $state('');
   let restoreSource: string | null = $state(null);
   let restorePreview: BackupPreview | null = $state(null);
   let restoreStaged: RestoreSummary | null = $state(null);
@@ -695,6 +698,7 @@
     restoreSource = null;
     restorePreview = null;
     restorePassphrase = '';
+    restoreWebPassword = '';
   }
 
   async function clearRestoreState() {
@@ -720,6 +724,7 @@
         collectBackupPrefs(typeof localStorage === 'undefined' ? null : localStorage, {
           searchHistory: $appSettings?.save_search_history,
         }),
+        backupWebPassword,
       );
       if (!summary) {
         backupMessage = null;
@@ -727,6 +732,7 @@
       }
       backupPassphrase = '';
       backupPassphraseConfirm = '';
+      backupWebPassword = '';
       try {
         noteBackupMade(localStorage, Date.now());
       } catch {
@@ -845,7 +851,7 @@
     backupBusy = true;
     showBackupMsg(m.settings_backup_restoring(), 'progress');
     try {
-      restoreStaged = await importBackup(restorePassphrase);
+      restoreStaged = await importBackup(restorePassphrase, restoreWebPassword);
       resetLocalRestoreFields();
       backupMessage = null;
       // Import already succeeded. Clearing the picker mutex must not reuse
@@ -6101,7 +6107,7 @@
               <input
                 id="backup-passphrase"
                 type="password"
-                autocomplete="new-password"
+                autocomplete={isServer ? 'off' : 'new-password'}
                 bind:value={backupPassphrase}
                 placeholder={m.settings_backup_passphrase_placeholder()}
                 aria-describedby="backup-passphrase-rules"
@@ -6140,7 +6146,7 @@
               <input
                 id="backup-passphrase-confirm"
                 type="password"
-                autocomplete="new-password"
+                autocomplete={isServer ? 'off' : 'new-password'}
                 bind:value={backupPassphraseConfirm}
                 aria-invalid={backupPassphraseMismatch}
                 aria-describedby={backupPassphraseMismatch ? 'backup-passphrase-mismatch' : undefined}
@@ -6148,11 +6154,22 @@
               {#if backupPassphraseMismatch}
                 <span class="feedback error" id="backup-passphrase-mismatch">{m.settings_backup_passphrase_mismatch()}</span>
               {/if}
+              {#if isServer}
+                <label for="backup-web-password">{m.server_backup_web_password_label()}</label>
+                <input
+                  id="backup-web-password"
+                  type="password"
+                  autocomplete="current-password"
+                  bind:value={backupWebPassword}
+                  aria-describedby="backup-web-password-hint"
+                />
+                <span class="hint" id="backup-web-password-hint">{m.server_backup_web_password_hint()}</span>
+              {/if}
               <div class="action-row">
                 <button
                   class="action-btn primary"
                   onclick={handleExportBackup}
-                  disabled={backupBusy || !backupPassphraseCheck.ok || backupPassphrase !== backupPassphraseConfirm}
+                  disabled={backupBusy || !backupPassphraseCheck.ok || backupPassphrase !== backupPassphraseConfirm || (isServer && !backupWebPassword)}
                 >{m.settings_backup_export()}</button>
               </div>
               <p class="backup-callout" role="note">
@@ -6198,9 +6215,20 @@
                 <input
                   id="restore-passphrase"
                   type="password"
-                  autocomplete="current-password"
+                  autocomplete={isServer ? 'off' : 'current-password'}
                   bind:value={restorePassphrase}
                 />
+                {#if isServer && restorePreview && !restorePreview.schema_too_new}
+                  <label for="restore-web-password">{m.server_backup_web_password_label()}</label>
+                  <input
+                    id="restore-web-password"
+                    type="password"
+                    autocomplete="current-password"
+                    bind:value={restoreWebPassword}
+                    aria-describedby="restore-web-password-hint"
+                  />
+                  <span class="hint" id="restore-web-password-hint">{m.server_restore_web_password_hint()}</span>
+                {/if}
                 <div class="action-row">
                   <button
                     class="action-btn"
@@ -6208,7 +6236,7 @@
                     disabled={backupBusy || restorePassphrase.length === 0}
                   >{m.settings_backup_inspect()}</button>
                   {#if restorePreview && !restorePreview.schema_too_new}
-                    <button class="action-btn danger" onclick={handleImportBackup} disabled={backupBusy}>
+                    <button class="action-btn danger" onclick={handleImportBackup} disabled={backupBusy || (isServer && !restoreWebPassword)}>
                       {m.settings_backup_restore_now()}
                     </button>
                   {/if}

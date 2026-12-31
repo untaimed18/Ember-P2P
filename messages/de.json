@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "In Ihrer Sicherung kamen fertige Dateien nach {path}. Beim Wiederherstellen wird dieser Ordner nicht wieder ausgewählt, daher landen fertige Dateien vorerst im Downloadordner. Um den Ordner aus der Sicherung zu verwenden, wählen Sie ihn unter Einstellungen → Übertragungen aus.",
   "error_settings_temp_folder_named_temp": "Ein Ordner namens „Temp“ lässt sich nicht wählen, weil Ember im gewählten Ordner selbst einen anlegt. Wählen Sie stattdessen den Ordner, in dem er liegt.",
   "error_settings_finished_folder_is_download_folder": "Fertige Dateien können nicht direkt im Downloadordner liegen, nur in dessen Unterordner „Downloads“. Wählen Sie einen anderen Ordner oder klicken Sie auf „Downloadordner verwenden“, falls Sie das sehen.",
-  "error_settings_finished_folder_private": "In diesem Ordner bewahrt Ember andere Dateien auf. Wählen Sie einen anderen für fertige Dateien."
+  "error_settings_finished_folder_private": "In diesem Ordner bewahrt Ember andere Dateien auf. Wählen Sie einen anderen für fertige Dateien.",
+  "server_backup_web_password_label": "Passwort der Weboberfläche",
+  "server_backup_web_password_hint": "Das Passwort, mit dem Sie sich auf dieser Seite anmelden, nicht die Backup-Passphrase. Es wird noch einmal abgefragt, damit niemand über einen angemeldet gebliebenen Browser ein Backup erstellen kann.",
+  "server_restore_web_password_hint": "Das Passwort, mit dem Sie sich auf dieser Seite anmelden, nicht die Backup-Passphrase. Es wird noch einmal abgefragt, weil eine Wiederherstellung Identität und Einstellungen dieses Ember ersetzt.",
+  "error_server_confirm_password_needed": "Geben Sie auch das Passwort der Weboberfläche ein.",
+  "error_server_confirm_wrong_password": "Das ist nicht das Passwort der Weboberfläche.",
+  "error_sharing_delete_not_downloaded": "emberd löscht nur Dateien in seinem Downloadordner. Damit es auch andere Dateien löschen darf, setzen Sie allow_delete unter [folders] in seiner Konfigurationsdatei auf true."
 }

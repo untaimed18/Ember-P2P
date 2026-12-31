@@ -7,7 +7,7 @@
 
 import { writable } from 'svelte/store';
 import { keepForReload, markReloading } from '../reloading';
-import { loggedOut, onSignedIn, readSession } from './session';
+import { loggedOut, onNewSession, onSignedIn, readSession } from './session';
 
 export interface Event<T> {
   event: string;
@@ -69,10 +69,38 @@ function mayReloadFirst(): boolean {
   }
 }
 
+function openStream(): WebSocket {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  return new WebSocket(`${scheme}://${location.host}/api/events`);
+}
+
+/** The stream was let in by a session that is gone, and `emberd` would close
+ *  it as signed out within the minute. Open one for the new session, and let
+ *  the old one go once it is up, so no event is missed in between. If it does
+ *  not come up, the old one's closing reloads the page, still signed in. */
+function moveStream() {
+  const before = socket;
+  // One that is reconnecting does so with the new session anyway.
+  if (!before || !opened || lost) return;
+  const ws = openStream();
+  ws.onopen = () => {
+    if (socket !== before) {
+      ws.close();
+      return;
+    }
+    before.onmessage = null;
+    before.onclose = null;
+    socket = ws;
+    attach(ws);
+    before.close();
+  };
+}
+
+onNewSession(moveStream);
+
 function connect() {
   if (socket || typeof window === 'undefined') return;
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${scheme}://${location.host}/api/events`);
+  const ws = openStream();
   socket = ws;
   ws.onopen = () => {
     retryMs = 1_000;
@@ -88,6 +116,11 @@ function connect() {
     opened = true;
     eventsConnected.set(true);
   };
+  attach(ws);
+}
+
+/** Take events from `ws`, and notice when it ends. */
+function attach(ws: WebSocket) {
   ws.onmessage = (message) => {
     try {
       const data = JSON.parse(String(message.data)) as { event: string; payload: unknown };
@@ -99,7 +132,11 @@ function connect() {
   ws.onclose = (close) => {
     socket = null;
     if (close.code === CLOSE_LOGGED_OUT) {
-      loggedOut();
+      // Another tab may have changed the password, and this browser is still
+      // signed in: then the page reloads as after any lost stream, keeping
+      // what was typed.
+      lost = true;
+      retry();
       return;
     }
     // A first try that failed counts too: what the page read before the

@@ -5707,5 +5707,11 @@
   "layout_restore_completed_folder_cleared": "在你的备份中，已完成的文件存放在 {path}。还原备份不会重新选择该文件夹，因此已完成的文件目前会存放到下载文件夹。要使用备份中的文件夹，请在“设置 → 传输”中选择它。",
   "error_settings_temp_folder_named_temp": "不能选择名为“Temp”的文件夹，因为 Ember 会在你选择的文件夹中自行创建一个。请改为选择它所在的文件夹。",
   "error_settings_finished_folder_is_download_folder": "已完成的文件不能直接存放在下载文件夹中，只能存放在其中的“Downloads”文件夹。请选择其他文件夹；如果看到“使用下载文件夹”，也可以点击它。",
-  "error_settings_finished_folder_private": "Ember 在该文件夹中保存了其他文件。请为已完成的文件选择其他文件夹。"
+  "error_settings_finished_folder_private": "Ember 在该文件夹中保存了其他文件。请为已完成的文件选择其他文件夹。",
+  "server_backup_web_password_label": "网页界面密码",
+  "server_backup_web_password_hint": "你登录此页面所用的密码，不是备份口令。再次要求输入，是为了防止有人在仍处于登录状态的浏览器中创建备份。",
+  "server_restore_web_password_hint": "你登录此页面所用的密码，不是备份口令。再次要求输入，是因为恢复会替换此 Ember 的身份和设置。",
+  "error_server_confirm_password_needed": "请同时输入网页界面密码。",
+  "error_server_confirm_wrong_password": "这不是网页界面密码。",
+  "error_sharing_delete_not_downloaded": "emberd 只删除其下载文件夹中的文件。如需允许删除其他文件，请在其配置文件的 [folders] 中将 allow_delete 设为 true。"
 }

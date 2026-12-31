@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import * as m from '$lib/paraglide/messages';
 import { isServer } from '$lib/runtime';
-import { saveFrom, uploadFile } from '$lib/runtime/web/files';
+import { saveOffered, uploadFile } from '$lib/runtime/web/files';
 
 export interface BackupSummary {
   path: string;
@@ -12,6 +12,8 @@ export interface BackupSummary {
   /** Files left out: `chat-history.key`, unreadable while chat is locked, and
    *  recovery files too large for a backup, which Ember makes again. */
   skipped: string[];
+  /** emberd: what the browser fetches it by, once. */
+  saved_id?: string;
 }
 
 export interface BackupPreview {
@@ -55,14 +57,16 @@ export interface PendingRestoreStatus {
 
 /** Write an encrypted profile backup. The save location is chosen in a native
  *  dialog; on emberd the browser saves it, and `path` is the name it saves
- *  it as. `webviewPrefs` is the window's own preferences, from `collectBackupPrefs`. */
+ *  it as. `webviewPrefs` is the window's own preferences, from `collectBackupPrefs`.
+ *  emberd asks for the web interface's password again, as `webPassword`. */
 export async function exportBackup(
   passphrase: string,
   webviewPrefs: Record<string, string> | null,
+  webPassword = '',
 ): Promise<BackupSummary | null> {
   if (isServer) {
-    const summary = await invoke<BackupSummary>('export_backup_for_download', { passphrase, webviewPrefs });
-    saveFrom('/api/backup');
+    const summary = await invoke<BackupSummary>('export_backup_for_download', { passphrase, webviewPrefs, webPassword });
+    if (summary.saved_id) saveOffered(summary.saved_id);
     return summary;
   }
   return invoke('export_backup', {
@@ -130,9 +134,10 @@ export async function deleteOldDataCopy(name: string): Promise<void> {
   return invoke('delete_old_data_copy', { name });
 }
 
-/** Stage the picked backup; contents are swapped in during the next launch. */
-export async function importBackup(passphrase: string): Promise<RestoreSummary> {
-  return invoke('import_backup', { passphrase });
+/** Stage the picked backup; contents are swapped in during the next launch.
+ *  emberd asks for the web interface's password again, as `webPassword`. */
+export async function importBackup(passphrase: string, webPassword = ''): Promise<RestoreSummary> {
+  return invoke('import_backup', isServer ? { passphrase, webPassword } : { passphrase });
 }
 
 /** What the next launch will apply, if anything. */
