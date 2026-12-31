@@ -1120,7 +1120,19 @@ pub(in crate::network) async fn on_download_event(
                     // KAD, Ember and the server whatever its category. Kept
                     // back from the open network now it is done, those go, as
                     // they do for any file unshared or restricted to friends.
-                    if !completed_shared || completed_friends_only {
+                    // So do those of a type that is never shared.
+                    let never_shared = crate::sharing::never_shared::is_never_shared(&shared_file.name);
+                    // Its parts were public, once known.met was read, so who
+                    // asks for it is not guessing.
+                    if never_shared
+                        && completed_shared
+                        && !completed_friends_only
+                        && known_files.is_authoritative()
+                        && !known_files.is_denied(&fh)
+                    {
+                        crate::sharing::never_shared::note_stopped([fh]);
+                    }
+                    if !completed_shared || completed_friends_only || never_shared {
                         let kad_id = md4_bytes_to_kad_id(&fh);
                         state.publish_manager.remove_file(&kad_id);
                         state.source_publish_acks.remove(&kad_id);
@@ -1187,7 +1199,7 @@ pub(in crate::network) async fn on_download_event(
                     }));
                     info!(
                         "Indexed completed download: {} (shared={})",
-                        file_name, shared_file.shared
+                        file_name, shared_file.is_offered()
                     );
                 }
             }

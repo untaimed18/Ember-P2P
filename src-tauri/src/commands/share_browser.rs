@@ -114,6 +114,10 @@ pub struct ShareBrowserEntry {
     /// user took it off the network, which a never-shared file was not.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub library_unshared: bool,
+    /// A file of a type the user never shares (`sharing::never_shared`), which
+    /// is why it is [`ShareBrowserStatus::Blocked`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub never_shared: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -456,6 +460,10 @@ fn allowlist_contains(
     }))
 }
 
+fn of_a_never_shared_type(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| crate::sharing::never_shared::is_never_shared(&name.to_string_lossy()))
+}
+
 /// A file is shared by adding its parent folder. One that already lives in a
 /// full share is already shared; one left off a partial share can be added to
 /// that list. A file sitting on a drive root has no folder we are allowed to add.
@@ -466,7 +474,7 @@ fn file_share_status(
     allowlists: &HashMap<String, Vec<String>>,
     unshared: &HashSet<String>,
 ) -> ShareBrowserStatus {
-    if is_excluded_share_file_name(path) || path_has_sensitive_component(path) {
+    if is_excluded_share_file_name(path) || of_a_never_shared_type(path) || path_has_sensitive_component(path) {
         return ShareBrowserStatus::Blocked;
     }
     let display = display_fs_path(path);
@@ -522,6 +530,7 @@ fn entry_from_stored(
             size: None,
             shared_count: None,
             library_unshared: false,
+            never_shared: false,
         },
         Location::Path(path) => {
             let share_status = if stored.kind == ShareBrowserKind::File {
@@ -562,6 +571,8 @@ fn entry_from_stored(
             let library_unshared = stored.kind == ShareBrowserKind::File
                 && share_status == ShareBrowserStatus::Shareable
                 && session.unshared.contains(&normalize_path_key(&path));
+            let never_shared =
+                stored.kind == ShareBrowserKind::File && of_a_never_shared_type(Path::new(&stored.name));
             ShareBrowserEntry {
                 id,
                 name: stored.name.clone(),
@@ -573,6 +584,7 @@ fn entry_from_stored(
                 share_status,
                 shared_count,
                 library_unshared,
+                never_shared,
             }
         }
     }
@@ -1037,8 +1049,14 @@ async fn current_offer_state(
     shared: &[PathBuf],
 ) -> (HashSet<String>, HashMap<String, FolderOffer>) {
     let index = state.local_index.read().await;
+    // Without those of a type that is never shared: sharing the folder again,
+    // which is what one shown as partly shared asks for, would not offer them.
     offer_state(
-        index.all_files().iter().map(|file| (file.path.as_str(), file.shared)),
+        index
+            .all_files()
+            .iter()
+            .filter(|file| !crate::sharing::never_shared::is_never_shared(&file.name))
+            .map(|file| (file.path.as_str(), file.shared)),
         shared,
     )
 }
@@ -2326,6 +2344,18 @@ mod tests {
             &unshared,
         );
         assert_eq!(status, ShareBrowserStatus::Shareable);
+    }
+
+    #[test]
+    fn a_file_of_a_type_never_shared_cannot_be_picked() {
+        crate::sharing::never_shared::add_for_test("ember-ns-browse");
+        let (folder, file, data) = sample_paths();
+        let file = format!("{file}.ember-ns-browse");
+        for shared in [vec![PathBuf::from(&folder)], Vec::new()] {
+            let status =
+                file_share_status(Path::new(&file), &shared, Path::new(&data), &HashMap::new(), &HashSet::new());
+            assert_eq!(status, ShareBrowserStatus::Blocked);
+        }
     }
 
     #[test]

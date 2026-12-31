@@ -9,6 +9,9 @@ export type LibraryFolderNode = {
   size: number;
   /** Of `count`, the files that are listed but not shared. */
   unshared: number;
+  /** Of `unshared`, those of a type that is never shared, which sharing the
+   *  folder whole again would not change. */
+  neverShared: number;
   isShare: boolean;
   children: LibraryFolderNode[];
 };
@@ -20,6 +23,7 @@ export type LibraryFolderRow = {
   count: number;
   size: number;
   unshared: number;
+  neverShared: number;
   isShare: boolean;
   hasChildren: boolean;
   expanded: boolean;
@@ -78,6 +82,7 @@ type MutableNode = {
   count: number;
   size: number;
   unshared: number;
+  neverShared: number;
   isShare: boolean;
   children: Map<string, MutableNode>;
 };
@@ -96,13 +101,14 @@ function freeze(node: MutableNode): LibraryFolderNode {
     count: node.count,
     size: node.size,
     unshared: node.unshared,
+    neverShared: node.neverShared,
     isShare: node.isShare,
     children,
   };
 }
 
 function emptyNode(path: string, name: string, isShare: boolean): MutableNode {
-  return { path, name, count: 0, size: 0, unshared: 0, isShare, children: new Map() };
+  return { path, name, count: 0, size: 0, unshared: 0, neverShared: 0, isShare, children: new Map() };
 }
 
 /**
@@ -114,7 +120,7 @@ function emptyNode(path: string, name: string, isShare: boolean): MutableNode {
 export function buildLibraryFolderTree(
   shares: string[],
   /** `shared` left out counts as shared. */
-  files: { path: string; size: number; shared?: boolean }[],
+  files: { path: string; size: number; shared?: boolean; never_shared?: string }[],
   normalize: (path: string) => string,
   /** Folders to show even with nothing in them yet, such as download category
    *  folders set up before anything finished there. Only those inside a
@@ -141,9 +147,11 @@ export function buildLibraryFolderTree(
     if (!match) continue;
     const { node } = match;
     const unshared = file.shared === false ? 1 : 0;
+    const neverShared = file.never_shared ? 1 : 0;
     node.count += 1;
     node.size += file.size;
     node.unshared += unshared;
+    node.neverShared += neverShared;
 
     const fileDirs = withoutVerbatimPrefix(file.path).split(/[\\/]/).filter(Boolean);
     fileDirs.pop();
@@ -164,6 +172,7 @@ export function buildLibraryFolderTree(
       child.count += 1;
       child.size += file.size;
       child.unshared += unshared;
+      child.neverShared += neverShared;
       cursor = child;
     }
   }
@@ -214,6 +223,7 @@ export function flattenLibraryFolderTree(
       count: node.count,
       size: node.size,
       unshared: node.unshared,
+      neverShared: node.neverShared,
       isShare: node.isShare,
       hasChildren,
       expanded: isExpanded,

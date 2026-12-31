@@ -304,6 +304,12 @@ pub enum NetworkCommand {
     GetKadSearchesSnapshot {
         tx: oneshot::Sender<Vec<KadSearchInfo>>,
     },
+    /// The list of file types never shared (`sharing::never_shared`) changed.
+    /// `hashes` were offered until then and are not now: take back what is
+    /// published of them. Room library transfers of a listed type stop too.
+    WithdrawNeverShared {
+        hashes: std::collections::HashSet<[u8; 16]>,
+    },
     /// Reconcile the live index into known.met and acknowledge completion.
     SharedFilesChangedAck {
         tx: oneshot::Sender<Result<(), String>>,

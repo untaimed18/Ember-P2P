@@ -67,6 +67,9 @@ export interface PublishCheck {
   /** Files the Library doesn't have now: gone, or waiting on their folder,
    *  their drive or the hashing. */
   missing: { ed2k: string; name: string }[];
+  /** Files of a type that is never shared: not published, but kept in the
+   *  feed. */
+  never_shared: { ed2k: string; name: string }[];
   newer: NewerVersion | null;
   /** The network did not answer in time whether there is a newer version. */
   unverified: boolean;
@@ -269,11 +272,13 @@ export const setFeedListed = (salt: string, listed: boolean): Promise<OwnFeed> =
   invoke('set_feed_listed', { salt, listed });
 /** `items`: the files saved, in order, as saved. `dropped`: the names of
  *  files left out because they are no longer shared with everyone. `missing`:
- *  the names of files kept although the Library doesn't have them now. */
+ *  the names of files kept although the Library doesn't have them now.
+ *  `never_shared`: those kept although their type is never shared. */
 export const setFeedItems = (
   salt: string,
   items: { ed2k: string; note: string }[],
-): Promise<{ items: FeedItem[]; dropped: string[]; missing: string[] }> => invoke('set_feed_items', { salt, items });
+): Promise<{ items: FeedItem[]; dropped: string[]; missing: string[]; never_shared: string[] }> =>
+  invoke('set_feed_items', { salt, items });
 /** Add Library files to the end of a feed, saved as an edit to publish.
  *  `already`: files it lists. `dropped`: names of files not shared with
  *  everyone, or without an Ember digest yet. */

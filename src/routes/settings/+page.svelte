@@ -35,7 +35,7 @@
   } from '$lib/channelLanguages';
   import ChannelLanguagePicker from '$lib/components/ChannelLanguagePicker.svelte';
   import { setAppSettings, appSettings } from '$lib/stores/settings';
-  import { applyCategorySharing } from '$lib/api/sharing';
+  import { applyCategorySharing, getSharedFileCount } from '$lib/api/sharing';
   import { transfers } from '$lib/stores/transfers';
   import { chatReopenAtLaunch } from '$lib/chatPopout';
   import CategoriesDialog from '$lib/components/CategoriesDialog.svelte';
@@ -1898,6 +1898,7 @@
     'max_download_file_size_gib',
     'search_timeout_secs',
     'filename_cleanups',
+    'never_shared_extensions',
     'max_upload_speed',
     'max_download_speed',
     'alt_max_upload_speed',
@@ -1924,6 +1925,7 @@
     udp_port: 'network',
     search_timeout_secs: 'search',
     filename_cleanups: 'search',
+    never_shared_extensions: 'library',
     max_upload_speed: 'bandwidth',
     max_download_speed: 'bandwidth',
     alt_max_upload_speed: 'bandwidth',
@@ -1962,6 +1964,21 @@
     } catch {
       return null;
     }
+  });
+
+  /** Library files the saved list of types never shared holds back. */
+  let neverSharedHeld = $state(0);
+  let savedNeverShared = $derived(savedSettings?.never_shared_extensions ?? '');
+  $effect(() => {
+    if (!savedNeverShared) {
+      neverSharedHeld = 0;
+      return;
+    }
+    let current = true;
+    getSharedFileCount()
+      .then((stats) => { if (current) neverSharedHeld = stats.held_back; })
+      .catch((e) => console.warn('settings: could not count the files held back', e));
+    return () => { current = false; };
   });
 
   // True only while editing a fixed number: both the saved and the edited
@@ -4504,6 +4521,33 @@
                 ariaLabelledby="allow-shared-browse-label"
                 ariaDescribedby="allow-shared-browse-hint"
               />
+            </div>
+            <div class="field">
+              <label for="never-shared-extensions">{m.settings_never_shared_label()}</label>
+              <div class="apply-input">
+                <input
+                  id="never-shared-extensions"
+                  type="text"
+                  bind:value={settings.never_shared_extensions}
+                  onkeydown={(e) => applyOnEnter(e, ['never_shared_extensions'])}
+                  placeholder="nfo|txt|url"
+                  aria-describedby="never-shared-hint"
+                  autocapitalize="off"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                {@render applyButton(['never_shared_extensions'], m.settings_never_shared_label())}
+              </div>
+              <span class="hint" id="never-shared-hint">{m.settings_never_shared_hint()} {m.settings_never_shared_note()}</span>
+              <!-- There while empty too: a screen reader reads out what changes
+                   in it, not one that arrives with its text. -->
+              <span class="hint" role="status">{neverSharedHeld > 0
+                ? plural(neverSharedHeld, {
+                    one: () => m.settings_never_shared_held_one({ count: formatNumber(neverSharedHeld) }),
+                    oneShowsCount: true,
+                    other: () => m.settings_never_shared_held_other({ count: formatNumber(neverSharedHeld) }),
+                  })
+                : ''}</span>
             </div>
           </div>
 

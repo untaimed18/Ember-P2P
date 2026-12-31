@@ -524,7 +524,10 @@ pub(super) fn hydrate_ember_publish_schedule(
         // that becomes publishable again is then due immediately rather than
         // waiting out an interval on the strength of records that have since
         // lapsed.
-        if !record.is_shared || record.friends_only {
+        if !record.is_shared
+            || record.friends_only
+            || crate::sharing::never_shared::is_never_shared(&record.file_name)
+        {
             continue;
         }
         if record.last_ember_source_publish != 0 {
@@ -656,6 +659,16 @@ mod ember_publish_hydration_tests {
             published.is_empty(),
             "a restricted file must never be reported as published on the open DHT"
         );
+    }
+
+    #[test]
+    fn a_type_never_shared_lights_no_badge_after_a_restart() {
+        crate::sharing::never_shared::add_for_test("ember-ns-badge");
+        let mut known = KnownFileList::new();
+        let mut record = published_record([0x34; 16], true, false);
+        record.file_name = "a.ember-ns-badge".to_string();
+        known.add_or_update(record);
+        assert!(hydrate(&known).0.is_empty());
     }
 
     /// A source stamp earned under an address we have since left vouches for a

@@ -164,7 +164,7 @@ pub(super) fn hash16_has_public_copy(
     local_index
         .get_by_hash(&hex)
         .or_else(|| local_index.get_by_hash(&hex.to_ascii_uppercase()))
-        .is_some_and(|f| f.shared && !f.friends_only)
+        .is_some_and(|f| f.is_public_listable())
         && known_files.find_by_hash(hash).is_none_or(|record| !record.friends_only)
 }
 
@@ -205,7 +205,7 @@ pub(super) fn kad_note_may_publish<'a>(
             return false;
         }
         held = true;
-        public |= row.shared;
+        public |= row.is_offered();
     }
     for transfer in transfers {
         if transfer.direction != TransferDirection::Download
@@ -1088,6 +1088,41 @@ mod known_friends_only_snapshot_tests {
         assert!(
             !kad_note_may_publish(&hash, &index, &known, [], true),
             "one we had, which the catalog has since forgotten"
+        );
+    }
+
+    /// Off every open network, whatever the row and the catalog say of it, and
+    /// neither of them changed: that is what brings it back.
+    #[test]
+    fn a_type_never_shared_is_published_nowhere() {
+        crate::sharing::never_shared::add_for_test("ember-ns-publish");
+        let hash = [0x6A; 16];
+        let mut known = KnownFileList::new();
+        known.mark_authoritative_for_tests();
+        known.add_or_update(rec(hash, false, "/a.bin"));
+        let row = public_share(&hex::encode(hash));
+        let check = |row: &FileInfo| {
+            let mut index = LocalIndex::new();
+            index.add_file(row.clone());
+            [
+                kad_may_advertise_complete(row, &known, &HashSet::new()),
+                hash16_has_public_copy(&hash, &index, &known),
+                kad_note_may_publish(&hash, &index, &known, [], false),
+                row.is_public_listable(),
+                row.is_friend_visible(),
+            ]
+        };
+        assert_eq!(check(&row), [true; 5]);
+        let held = FileInfo { name: "a.ember-ns-publish".to_string(), ..row };
+        assert_eq!(check(&held), [false; 5]);
+        assert!(held.shared, "the choice for the file stands");
+        assert!(
+            transfer_may_advertise_partial(
+                &known,
+                &HashSet::new(),
+                &Transfer { file_name: "a.ember-ns-publish".to_string(), ..download_of(hash, false) },
+            ),
+            "a running download shares its parts all the same"
         );
     }
 

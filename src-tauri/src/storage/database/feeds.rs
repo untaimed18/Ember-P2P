@@ -724,8 +724,9 @@ impl Database {
 
     /// Record a head published for `salt`: its list, and the title and
     /// description it carried, in place of any pending head. `items` are
-    /// those its list was made from, compared with the items held now so an
-    /// edit saved while the head was out still counts as unpublished; `None`
+    /// those its list was made from, with any the user knows it leaves out for
+    /// their type (`sharing::never_shared`), compared with the items held now so
+    /// an edit saved while the head was out still counts as unpublished; `None`
     /// when they are not known, and the feed counts as changed. `false`,
     /// changing nothing, when a later sequence is recorded already.
     pub fn feed_own_published(
@@ -2591,6 +2592,14 @@ mod tests {
         db.feed_own_set_items("s", &[item("a", "A"), item("gone", "G"), item("c", "C")]).unwrap();
         db.feed_own_remove_items("s", &["gone".to_string()]).unwrap();
         assert_eq!(db.feed_own_items("s").unwrap(), vec![item("a", "A"), item("c", "C")]);
+        assert!(db.feed_own("s").unwrap().unwrap().changed);
+
+        // One the publish left out for its type alone stays in the feed, which
+        // is up to date for all that, until the list of types changes.
+        let staying = db.feed_own_items("s").unwrap();
+        assert!(db.feed_own_published("s", &publish(30, "One"), Some(&staying), 6).unwrap());
+        assert!(!db.feed_own("s").unwrap().unwrap().changed);
+        db.feed_own_mark_changed("s").unwrap();
         assert!(db.feed_own("s").unwrap().unwrap().changed);
         drop_db(db, path);
     }

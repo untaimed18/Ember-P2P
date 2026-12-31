@@ -77,14 +77,22 @@ impl FileInfo {
     /// remains discoverable by search.
     #[inline]
     pub fn is_public_listable(&self) -> bool {
-        self.shared && !self.friends_only
+        self.is_offered() && !self.friends_only
     }
 
     /// True when this file may be listed to, or served to, an authenticated
     /// mutual friend. Friends see public and friends-only shares alike.
     #[inline]
     pub fn is_friend_visible(&self) -> bool {
-        self.shared
+        self.is_offered()
+    }
+
+    /// True when the file is offered to anyone at all: shared, and not of a
+    /// type the user never shares (`sharing::never_shared`). `shared` alone is
+    /// the choice made for the file, for code that keeps or restores it.
+    #[inline]
+    pub fn is_offered(&self) -> bool {
+        self.shared && !crate::sharing::never_shared::is_never_shared(&self.name)
     }
 }
 
@@ -1817,6 +1825,10 @@ pub struct AppSettings {
     /// an eD2K swarm spreads a file.
     #[serde(default = "default_true")]
     pub share_completed_downloads: bool,
+    /// File types that are never shared, by the end of their name:
+    /// `nfo|txt|url` (see `sharing::never_shared`).
+    #[serde(default)]
+    pub never_shared_extensions: String,
     /// Save each download as `[Ember-P2P] <name>` when it completes.
     #[serde(default)]
     pub tag_completed_downloads: bool,
@@ -3401,6 +3413,7 @@ impl Default for AppSettings {
             open_transfers_on_download: false,
             remove_finished_downloads: false,
             share_completed_downloads: true,
+            never_shared_extensions: String::new(),
             tag_completed_downloads: false,
             preview_priority_all: false,
             web_sources_enabled: true,

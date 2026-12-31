@@ -410,8 +410,9 @@ impl LocalIndex {
                 Some(prev) => {
                     let p_prev = crate::network::ed2k::upload::priority_weight(&prev.priority);
                     let p_cand = crate::network::ed2k::upload::priority_weight(&candidate.priority);
-                    if (candidate.shared && !prev.shared)
-                        || (candidate.shared == prev.shared
+                    let (offered, prev_offered) = (candidate.is_offered(), prev.is_offered());
+                    if (offered && !prev_offered)
+                        || (offered == prev_offered
                             && (p_cand > p_prev
                                 || (p_cand == p_prev && candidate.path.len() < prev.path.len())))
                     {
@@ -434,7 +435,7 @@ impl LocalIndex {
         };
         let mut copies: Vec<FileInfo> = std::iter::once(best)
             .chain(self.files_with_hash(hash).filter(|file| file.path != best.path))
-            .filter(|file| file.shared)
+            .filter(|file| file.is_offered())
             .cloned()
             .collect();
         if copies.len() > 1 {

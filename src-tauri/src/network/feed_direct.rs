@@ -646,7 +646,7 @@ pub struct PublishGate {
 }
 
 impl PublishGate {
-    fn over(snapshot: &crate::network::ed2k::upload::SharedFriendsOnlyHashes) -> Option<Self> {
+    pub(crate) fn over(snapshot: &crate::network::ed2k::upload::SharedFriendsOnlyHashes) -> Option<Self> {
         use crate::network::ed2k::upload::{friends_only_snapshot_ready, unshared_snapshot_is_settled};
         // Not while every file counts as unshared for want of an answer: a
         // publish drops for good what it may not name.
@@ -706,6 +706,11 @@ pub fn served(xfer_id: &[u8; 16], lists_only: bool) -> Result<super::ember::atta
         return Err(AttachStreamStatus::Busy);
     }
     if withheld(&checks.friends_only, &file.ed2k) {
+        return Err(AttachStreamStatus::Unknown);
+    }
+    // Asked of the name too, for when the Library cannot be read just now.
+    let never_shared = |name: &std::ffi::OsStr| crate::sharing::never_shared::is_never_shared(&name.to_string_lossy());
+    if file.path.file_name().is_some_and(never_shared) {
         return Err(AttachStreamStatus::Unknown);
     }
     if let Ok(index) = checks.local_index.try_read() {

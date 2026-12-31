@@ -594,7 +594,10 @@ impl Catalog {
                     stack.push((id, path, depth + 1));
                 } else if file_type.is_file() {
                     let size = metadata.len();
-                    if size == 0 || crate::sharing::indexer::is_excluded_share_file_name(&path) {
+                    if size == 0
+                        || crate::sharing::indexer::is_excluded_share_file_name(&path)
+                        || crate::sharing::never_shared::is_never_shared(&raw_name)
+                    {
                         continue;
                     }
                     if size > crate::network::ember::channel::XFER_MAX_BYTES {
@@ -707,6 +710,12 @@ fn catalogs() -> &'static Mutex<HashMap<String, Arc<Catalog>>> {
     CATALOGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Walk every room's library again when it is next asked for: what may be
+/// listed has changed.
+pub fn forget_listings() {
+    catalogs().lock().clear();
+}
+
 /// The room's listing, walked afresh when the last walk is stale or the
 /// folders changed. Blocking. One walk runs at a time, so a member paging
 /// quickly through a large library does not start a walk per page.
@@ -745,6 +754,10 @@ pub fn catalog(channel_id: &str) -> Arc<Catalog> {
 pub fn resolve_file(channel_id: &str, id: &EntryId, size: u64) -> Option<(PathBuf, String)> {
     let file = catalog(channel_id).file(id)?.clone();
     if file.size != size {
+        return None;
+    }
+    // The listing can be from just before its type went on the list.
+    if file.path.file_name().is_some_and(|name| crate::sharing::never_shared::is_never_shared(&name.to_string_lossy())) {
         return None;
     }
     let folders = get(channel_id).folders;
@@ -846,6 +859,18 @@ mod tests {
         assert!(library.serves_from(&holding));
         library.folders.clear();
         assert!(!library.serves_from(&holding));
+    }
+
+    #[test]
+    fn a_type_never_shared_is_not_listed() {
+        crate::sharing::never_shared::add_for_test("ember-ns-room");
+        let dir = Scratch::new();
+        let root = dir.path().join("Shelf");
+        write(&root.join("a.txt"), 2);
+        write(&root.join("a.Ember-NS-Room"), 2);
+        let catalog = Catalog::build(ROOM, &[root.to_string_lossy().into_owned()]);
+        assert_eq!(names(&catalog.list(None, 0).unwrap()), vec!["a.txt"]);
+        assert!(names(&catalog.search("room", 0)).is_empty());
     }
 
     #[test]

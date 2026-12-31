@@ -2646,6 +2646,7 @@ pub fn apply_pending_restore(data_dir: &Path) -> std::io::Result<StartupRestore>
     // apply, which ends up here again, and the repair is idempotent.
     let folders = if pending.files.iter().any(|name| name == "config.json") {
         keep_network_interface(data_dir, &backup_dir);
+        keep_never_shared(data_dir, &backup_dir);
         sanitize_restored_config(data_dir)
     } else {
         RestoredFolders::default()
@@ -3485,6 +3486,41 @@ fn keep_network_interface(data_dir: &Path, backup_dir: &Path) {
     match written {
         Ok(()) => tracing::info!("The restore kept the network interface this computer is set to"),
         Err(e) => tracing::error!("Could not keep the network interface through a restore: {e}"),
+    }
+}
+
+/// Keep the list of file types that are never shared through the restore of an
+/// archive from an Ember that had no such list: it says nothing of them, and
+/// taking that for an empty list would start sharing those files. One that has
+/// a list, empty or not, brings its own.
+fn keep_never_shared(data_dir: &Path, backup_dir: &Path) {
+    const KEY: &str = "never_shared_extensions";
+    let read = |path: &Path| {
+        std::fs::read(path).ok().and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+    };
+    let Some(list) = read(&backup_dir.join("config.json"))
+        .and_then(|before| before.get(KEY).and_then(|list| list.as_str()).map(str::to_string))
+        .filter(|list| !list.is_empty())
+    else {
+        return;
+    };
+    let path = data_dir.join("config.json");
+    let Some(mut restored) = read(&path) else {
+        return;
+    };
+    let Some(settings) = restored.as_object_mut() else {
+        return;
+    };
+    if settings.contains_key(KEY) {
+        return;
+    }
+    settings.insert(KEY.to_string(), list.into());
+    let written = serde_json::to_vec_pretty(&restored)
+        .map_err(std::io::Error::other)
+        .and_then(|data| crate::security::atomic_write(&path, &data, true));
+    match written {
+        Ok(()) => tracing::info!("The restore kept the list of file types that are never shared"),
+        Err(e) => tracing::error!("Could not keep the list of file types that are never shared: {e}"),
     }
 }
 
@@ -5038,6 +5074,32 @@ mod tests {
         let none = serde_json::json!({ "bind_interface": "", "nickname": "old" });
         let archive = serde_json::json!({ "nickname": "new", "bind_interface": "tun0", "bind_interface_name": "tun0" });
         assert_eq!(restore(none, archive), ("tun0".into(), "tun0".into(), "new".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup made before there was a list must not start sharing the files
+    /// this computer's list holds back.
+    #[test]
+    fn a_restore_of_an_older_backup_keeps_the_types_never_shared() {
+        let dir = scratch("keep-never-shared");
+        let before = dir.join("pre-restore");
+        std::fs::create_dir_all(&before).unwrap();
+        let restore = |had: serde_json::Value, archive: serde_json::Value| {
+            std::fs::write(before.join("config.json"), had.to_string()).unwrap();
+            std::fs::write(dir.join("config.json"), archive.to_string()).unwrap();
+            keep_never_shared(&dir, &before);
+            let now: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+            (now["never_shared_extensions"].clone(), now["nickname"].clone())
+        };
+        let had = serde_json::json!({ "never_shared_extensions": "nfo|txt", "nickname": "old" });
+        assert_eq!(restore(had.clone(), serde_json::json!({ "nickname": "new" })), ("nfo|txt".into(), "new".into()));
+        for list in ["", "url"] {
+            let archive = serde_json::json!({ "nickname": "new", "never_shared_extensions": list });
+            assert_eq!(restore(had.clone(), archive), (list.into(), "new".into()), "the backup's own list");
+        }
+        let none = serde_json::json!({ "nickname": "old" });
+        assert_eq!(restore(none, serde_json::json!({ "nickname": "new" })), (serde_json::Value::Null, "new".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

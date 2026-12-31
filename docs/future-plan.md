@@ -362,6 +362,12 @@ with half the nodes on older builds), the overlay held in full each time.
   lets the user put anywhere, and for the tray and the `ed2k:` link handler.
   Pick it up when users ask for one, or if the `.deb` cannot leave 22.04 in
   time.
+- **The licences of the libraries Ember is built from,** in one file with every
+  download. From 1.9.5 emberd's packages carry Ember's own licence and the
+  credit for the country data; the Rust crates and npm packages compiled in
+  have licences whose texts are to go with them too. Generated at build time
+  from the two lock files, so it cannot fall behind them, and shown from the
+  About section as well.
 - **`emberd`,** the headless build for servers, NAS boxes and Docker, ships
   with 1.8.0: tarballs and `.deb`s for x86-64 and ARM64 and a Docker image,
   with `emberd ctl`, uploads from the browser and browser notifications. 1.8.1
@@ -456,18 +462,10 @@ type (#172). These wait:
 
 ## 10. Requested in Channels, planned for 1.10.0
 
-Asked for in Ember's own channel on December 23 and 24, 2026. The extension
-list first: it is the smaller of the two and touches no downloads.
+Asked for in Ember's own channel on December 23 and 24, 2026. The list of
+extensions that are never shared, asked for with them, is in 1.9.5
+(`sharing::never_shared`).
 
-- **Extensions that are never shared.** One box in Settings, such as
-  `nfo|txt|url`, separated by `|` as asked. The indexer already leaves out
-  Ember's own files and other programs' unfinished ones by name
-  (`is_excluded_share_file_name`), and the watcher asks the same question, so
-  the list belongs there. To settle: files shared already must be withdrawn as
-  soon as their extension is added, and offered again when it is taken off,
-  with their own sharing choices intact; whether a finished download of a listed
-  type still shows in the Library as unshared; and that running downloads,
-  which upload their finished parts, are not affected. Never deletes a file.
 - **Separate folders for finished and unfinished downloads on `emberd`.** The
   desktop app has them from 1.9.5 (`completed_folder`, `temp_folder`,
   `storage::part_folders`). `emberd` still keeps both inside its download

@@ -63,6 +63,8 @@ export interface ShareBrowserEntry {
   shared_count?: number | null;
   /** A file the Library lists as Not shared: the user unshared it there. */
   library_unshared?: boolean;
+  /** A file of a type the user never shares, so it cannot be picked. */
+  never_shared?: boolean;
 }
 
 export interface ShareBrowserView {
@@ -172,7 +174,12 @@ export async function getSharedFilesIfChanged(etag: string | null): Promise<Shar
  * flag is set), not the total number of files in the library. Lightweight
  * enough for the status bar.
  */
-export async function getSharedFileCount(): Promise<{ count: number; total_bytes: number }> {
+export async function getSharedFileCount(): Promise<{
+  count: number;
+  total_bytes: number;
+  /** Files that would be shared but for their type. */
+  held_back: number;
+}> {
   return invoke('get_shared_file_count');
 }
 

@@ -1450,7 +1450,7 @@ pub(crate) fn unshared_snapshot_is_settled(set: &SharedFriendsOnlyHashes) -> boo
 /// alone does not say: it is changed before the unshare or share it shows has
 /// been recorded, and put back if that is reported as failed.
 fn row_is_offered(row: &crate::types::FileInfo, hash: &[u8; 16], set: &SharedFriendsOnlyHashes) -> bool {
-    row.shared && !unshared_snapshot_contains(set, hash)
+    row.is_offered() && !unshared_snapshot_contains(set, hash)
 }
 
 pub fn set_friends_only_snapshot_ready(dest: &SharedFriendsOnlyHashes, ready: bool) {
@@ -6104,7 +6104,7 @@ fn unshared_purge_hashes<'a>(
 pub(crate) fn index_offers_hash(index: &LocalIndex, hash: &[u8; 16]) -> bool {
     index
         .get_by_hash(&hex::encode(hash))
-        .is_some_and(|file| file.shared)
+        .is_some_and(|file| file.is_offered())
 }
 
 /// Encode the `OP_ASKSHAREDFILESANSWER` payload for a set of shared files:
@@ -7762,6 +7762,12 @@ impl UploadHandler {
             return;
         }
         if self.lists_to_everyone(&file_hash).await {
+            return;
+        }
+        // Nor for one offered to everyone until its type went on the list of
+        // those never shared: the asker had it from us, and a folder of them
+        // was enough for a ban.
+        if crate::sharing::never_shared::was_offered(&file_hash) {
             return;
         }
         let banned = self
@@ -18188,6 +18194,13 @@ mod friends_only_snapshot_tests {
 
         replace_unshared_hashes(&set, Default::default());
         assert!(row_is_offered(&row, &hash, &set), "shared again");
+
+        crate::sharing::never_shared::add_for_test("ember-ns-upload");
+        let row = crate::types::FileInfo { name: "a.Ember-NS-Upload".to_string(), ..row };
+        assert!(row.shared && !row_is_offered(&row, &hash, &set), "of a type that is never shared");
+        let mut index = LocalIndex::new();
+        index.add_file(row);
+        assert!(!index_offers_hash(&index, &hash), "so whoever waits for it is let go");
     }
 
     #[test]

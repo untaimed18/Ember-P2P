@@ -1971,10 +1971,18 @@
     });
   }
 
+  /** Files saved with the feed that a publish leaves out for their type. */
+  function neverSharedText(names: string[]): string {
+    return plural(names.length, {
+      one: () => m.feeds_items_never_shared_one({ name: names[0] }),
+      other: () => m.feeds_items_never_shared_other({ count: formatNumber(names.length), name: names[0] }),
+    });
+  }
+
   async function saveDraft(d: Draft): Promise<boolean> {
     try {
       const details = await setFeedDetails(d.salt, d.title, d.description);
-      const { items, dropped, missing } = await setFeedItems(d.salt, d.items);
+      const { items, dropped, missing, never_shared: neverShared } = await setFeedItems(d.salt, d.items);
       // What was kept, which leaves out anything dropped and is cleaned as
       // the backend saves it: as reloaded, or as the save answered when the
       // reload fails.
@@ -1991,6 +1999,7 @@
       if (dropped.length > 0) toastWarning(droppedText(dropped));
       // Publishing asks about these itself.
       if (missing.length > 0 && !publishing) toastWarning(missingText(missing));
+      if (neverShared.length > 0 && !publishing) toastWarning(neverSharedText(neverShared));
       return true;
     } catch (e) {
       toastError(translateError(e, m.error_operation_failed()));
@@ -2016,7 +2025,7 @@
     try {
       if (dirty && !(await saveDraft(d))) return;
       const check = await checkFeedPublish(d.salt);
-      if (check.unshared.length > 0 || check.missing.length > 0 || check.newer || check.unverified) {
+      if (leftOutOf(check).length > 0 || check.newer || check.unverified) {
         // Left meanwhile: nothing was agreed to, so nothing is published.
         if (!destroyed) publishAsk = { salt: d.salt, check };
         return;
@@ -2035,12 +2044,15 @@
   /** The first few of `names`, for a sentence that also gives their number. */
   const someNames = (names: string[]) => names.slice(0, 3).join(', ');
 
-  function publishAskTitle({ unshared, missing, newer }: PublishCheck): string {
-    if (newer) return m.feeds_publish_replace_title();
-    return unshared.length + missing.length > 0 ? m.feeds_publish_ask_title() : m.feeds_publish_unverified_title();
+  /** Every file a publish would not name. */
+  const leftOutOf = ({ unshared, missing, never_shared }: PublishCheck) => [...unshared, ...missing, ...never_shared];
+
+  function publishAskTitle(check: PublishCheck): string {
+    if (check.newer) return m.feeds_publish_replace_title();
+    return leftOutOf(check).length > 0 ? m.feeds_publish_ask_title() : m.feeds_publish_unverified_title();
   }
 
-  function publishAskText({ unshared, missing, newer, unverified }: PublishCheck): string {
+  function publishAskText({ unshared, missing, never_shared, newer, unverified }: PublishCheck): string {
     const parts: string[] = [];
     if (unverified) parts.push(m.feeds_publish_ask_unverified());
     if (newer) parts.push(newer.deleted ? m.feeds_publish_ask_newer_deleted() : m.feeds_publish_ask_newer());
@@ -2063,6 +2075,16 @@
       );
     }
     if (unshared.length + missing.length > 0) parts.push(m.feeds_publish_ask_removed());
+    // After "removes them": these stay.
+    if (never_shared.length > 0) {
+      const names = never_shared.map((f) => f.name);
+      parts.push(
+        plural(names.length, {
+          one: () => m.feeds_publish_ask_never_shared_one({ name: names[0] }),
+          other: () => m.feeds_publish_ask_never_shared_other({ count: formatNumber(names.length), name: someNames(names) }),
+        }),
+      );
+    }
     return parts.join('\n\n');
   }
 
@@ -2072,8 +2094,7 @@
     if (!ask || busy) return;
     publishing = true;
     try {
-      const { unshared, missing, newer } = ask.check;
-      await sendPublish(ask.salt, [...unshared, ...missing].map((f) => f.ed2k), newer?.sequence ?? null);
+      await sendPublish(ask.salt, leftOutOf(ask.check).map((f) => f.ed2k), ask.check.newer?.sequence ?? null);
     } finally {
       publishing = false;
     }

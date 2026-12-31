@@ -96,6 +96,10 @@ fn defaults_on_its_interface(data: &str) -> AppSettings {
     if let Some(name) = field("bind_interface_name").map(usable) {
         settings.bind_interface_name = name;
     }
+    // Nor may the reset start sharing files of the types it said never to.
+    if let Some(list) = field("never_shared_extensions") {
+        settings.never_shared_extensions = crate::sharing::never_shared::repair(&list);
+    }
     settings
 }
 
@@ -739,6 +743,29 @@ mod ember_default_on_tests {
 
         let unbound = defaults_on_its_interface("not json at all");
         assert!(unbound.bind_interface.is_empty());
+    }
+
+    /// Nor does the reset start sharing files of the types the user said are
+    /// never shared.
+    #[test]
+    fn a_reset_config_keeps_the_types_never_shared() {
+        let truncated = r#"{"nickname": "x", "never_shared_extensions": "nfo|*|txt", "tcp_po"#;
+        assert_eq!(defaults_on_its_interface(truncated).never_shared_extensions, "nfo|txt");
+        assert_eq!(defaults_on_its_interface(r#"{"tcp_port": "x"}"#).never_shared_extensions, "");
+    }
+
+    /// One entry that cannot be used, in a config edited by hand, costs neither
+    /// the others nor the rest of the settings.
+    #[test]
+    fn a_bad_never_shared_entry_is_dropped_on_load() {
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value["search_timeout_secs"] = 77.into();
+        value["never_shared_extensions"] = ".NFO;a/b, txt".into();
+        let (mut settings, _) = parse_settings(&value.to_string()).unwrap();
+        assert!(crate::commands::settings::soft_repair_settings(&mut settings));
+        assert_eq!(settings.never_shared_extensions, "nfo|txt");
+        assert_eq!(settings.search_timeout_secs, 77);
+        crate::commands::settings::validate_settings(&settings).expect("still valid");
     }
 
     /// The upload-slot count a config reads as, and whether it is rewritten.

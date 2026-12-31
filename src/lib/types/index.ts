@@ -17,7 +17,14 @@ export interface FileInfo {
   alltime_transferred: number;
   complete_sources: number;
   folder: string;
+  /** Whether the file is offered. False for one of a type that is never
+   *  shared, whatever was chosen for the file itself: see `never_shared`. */
   shared: boolean;
+  /** The type on Settings' list of those never shared (`nfo`) that holds the
+   *  file back. Absent for any other file. */
+  never_shared?: string;
+  /** With `never_shared`: the file would be shared but for its type. */
+  chosen_shared?: boolean;
   /**
    * Restricts an otherwise-shared file to mutual friends. Such a file is never
    * offered to a server, published to KAD, or served to a non-friend, so both
@@ -1084,6 +1091,8 @@ export interface AppSettings {
   /** Share each download as it finishes. Parts of running downloads are
    *  shared either way. */
   share_completed_downloads: boolean;
+  /** File types never shared, by the end of their name: `nfo|txt|url`. */
+  never_shared_extensions: string;
   /** Globally prioritize first/last part of every download for faster preview. */
   preview_priority_all: boolean;
   /** Download from the HTTP/HTTPS mirrors (`s=`) an ed2k link names. On by

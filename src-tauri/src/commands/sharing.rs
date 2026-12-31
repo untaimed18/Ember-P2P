@@ -1719,8 +1719,9 @@ pub async fn apply_category_sharing(
 }
 
 /// Whether each of `paths` is shared, for those the Library holds; the rest
-/// are left out. For the Transfers page, which offers to share or stop sharing
-/// finished downloads without reading the whole Library.
+/// are left out, and so are those of a type that is never shared, which no
+/// choice changes. For the Transfers page, which offers to share or stop
+/// sharing finished downloads without reading the whole Library.
 #[ember_macros::command]
 pub async fn library_shared_states(
     state: crate::host::State<'_, AppState>,
@@ -1730,7 +1731,11 @@ pub async fn library_shared_states(
     let index = state.local_index.read().await;
     Ok(paths
         .into_iter()
-        .filter_map(|path| index.get_by_path(&path).map(|file| file.shared).map(|shared| (path, shared)))
+        .filter_map(|path| {
+            let file = index.get_by_path(&path)?;
+            let shared = file.shared;
+            (!crate::sharing::never_shared::is_never_shared(&file.name)).then_some((path, shared))
+        })
         .collect())
 }
 
@@ -7628,7 +7633,33 @@ pub struct SharedFilesSnapshot {
     /// Changes whenever any row's serialized form does.
     pub etag: String,
     /// `None` when the library still matches the caller's `etag`.
-    pub files: Option<Vec<FileInfo>>,
+    pub files: Option<Vec<LibraryRow>>,
+}
+
+/// A row as the Library page gets it: `shared` says whether the file is
+/// offered, so everything the page counts and filters by it goes by that.
+#[derive(serde::Serialize)]
+pub struct LibraryRow {
+    #[serde(flatten)]
+    file: FileInfo,
+    /// The type on the list of those never shared (`sharing::never_shared`)
+    /// that holds the file back, whatever is chosen for the file itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    never_shared: Option<String>,
+    /// With `never_shared`: the file would be shared but for its type, so it
+    /// can still be unshared or restricted for when the type is off the list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    chosen_shared: bool,
+}
+
+impl From<&FileInfo> for LibraryRow {
+    fn from(file: &FileInfo) -> Self {
+        let never_shared = crate::sharing::never_shared::matching(&file.name);
+        let mut file = file.clone();
+        let chosen_shared = never_shared.is_some() && file.shared;
+        file.shared &= never_shared.is_none();
+        Self { file, never_shared, chosen_shared }
+    }
 }
 
 /// Checks a monotonic cache generation in O(1) so a Library refresh with
@@ -7644,7 +7675,8 @@ pub async fn get_shared_files_if_changed(
         file_cache_generation(&state.cached_shared_files),
         cached.len()
     );
-    let files = (etag.as_deref() != Some(current.as_str())).then(|| cached.clone());
+    let files =
+        (etag.as_deref() != Some(current.as_str())).then(|| cached.iter().map(LibraryRow::from).collect());
     Ok(SharedFilesSnapshot {
         etag: current,
         files,
@@ -7661,6 +7693,9 @@ pub async fn get_shared_files_if_changed(
 pub struct SharedFileStats {
     pub count: usize,
     pub total_bytes: u64,
+    /// Files that would be shared but for their type
+    /// (`sharing::never_shared`), hashed or not.
+    pub held_back: usize,
 }
 
 #[ember_macros::command]
@@ -7674,11 +7709,16 @@ pub async fn get_shared_file_count(
     // a file without its hash. Counting it made the status bar disagree with
     // every network's count for as long as hashing ran, and for good when a
     // file stalled.
-    for f in cached.iter().filter(|f| f.shared && !f.hash.is_empty()) {
-        count += 1;
-        total_bytes = total_bytes.saturating_add(f.size);
+    let mut held_back = 0usize;
+    for f in cached.iter().filter(|f| f.shared) {
+        if !f.is_offered() {
+            held_back += 1;
+        } else if !f.hash.is_empty() {
+            count += 1;
+            total_bytes = total_bytes.saturating_add(f.size);
+        }
     }
-    Ok(SharedFileStats { count, total_bytes })
+    Ok(SharedFileStats { count, total_bytes, held_back })
 }
 
 /// Upper bound on hashes per [`library_has_hashes`] call. A friend browse
@@ -11588,7 +11628,7 @@ pub async fn scan_missing_files(
         index
             .all_files()
             .iter()
-            .filter(|file| file.shared)
+            .filter(|file| file.is_offered())
             .map(|file| file.path.clone())
             .collect()
     };
@@ -12243,6 +12283,25 @@ mod tests {
             hashes_in_library(&wanted, upper_library),
             vec!["0000000000000000000000000000abcd".to_string()],
         );
+    }
+
+    /// The page is told such a file is not shared, and why; the choice kept for
+    /// the file is not touched.
+    #[test]
+    fn the_library_shows_a_type_never_shared_as_not_shared() {
+        crate::sharing::never_shared::add_for_test("ember-ns-row");
+        let mut file = indexed_file("C:/L/a.ember-ns-row", &"ab".repeat(16));
+        let row = |file: &FileInfo| serde_json::to_value(LibraryRow::from(file)).unwrap();
+        let shown = row(&file);
+        assert_eq!((shown["shared"].clone(), shown.get("never_shared")), (true.into(), None));
+        assert_eq!(shown["path"], "C:/L/a.ember-ns-row", "the row itself, not nested");
+        file.name = "a.ember-ns-row".to_string();
+        let shown = row(&file);
+        assert_eq!((shown["shared"].clone(), shown["never_shared"].clone()), (false.into(), "ember-ns-row".into()));
+        assert_eq!(shown["chosen_shared"], true, "which Stop sharing and Friends only go by");
+        assert!(file.shared);
+        file.shared = false;
+        assert_eq!(row(&file).get("chosen_shared"), None);
     }
 
     fn indexed_file(path: &str, hash: &str) -> FileInfo {

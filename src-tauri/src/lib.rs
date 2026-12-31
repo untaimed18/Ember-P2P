@@ -1358,6 +1358,8 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     #[cfg(feature = "server")]
     let operator_roots = server::apply_operator_folders(&mut config, &data_dir, &db);
     let settings = config.settings.clone();
+    // Before the Library is read or anything can be offered.
+    sharing::never_shared::set(&settings.never_shared_extensions);
     // Before anything opens a socket: with an interface chosen and not
     // there, nothing does (see `net_bind`).
     net_bind::configure(&settings.bind_interface, &settings.bind_interface_name);

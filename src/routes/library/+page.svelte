@@ -132,6 +132,7 @@
   import { codedErrorOf, getLocale, translateError } from '$lib/i18n';
   import { beforeNavigate, goto } from '$app/navigation';
   import { navigatingForDeepLink } from '$lib/deepLinkNavigation';
+  import { canShare, isShareChosen } from '$lib/libraryShare';
   import { plural } from '$lib/plural';
   import { ratingName } from '$lib/ratings';
   import { openChatFilesFolder } from '$lib/api/friends';
@@ -1703,6 +1704,8 @@
    *  finished download kept back by "Share completed downloads" or by its
    *  category, or else one the user stopped sharing. */
   function notSharedReason(f: FileInfo): string {
+    // Before the others: while it holds, no choice for the file counts.
+    if (f.never_shared) return m.library_not_shared_type({ type: f.never_shared });
     const inDownloads = categorySubdirOfFile(f) !== null;
     if (inDownloads && $appSettings?.share_completed_downloads === false) {
       return m.library_not_shared_completed_off();
@@ -2495,29 +2498,35 @@
     }
     return bytes;
   });
+  /** Checked files of a type that is never shared. */
+  let checkedNeverSharedCount = $derived.by(() => {
+    let n = 0;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.never_shared) n++;
+    return n;
+  });
   let checkedRestrictCount = $derived.by(() => {
     let n = 0;
-    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && f.shared && !f.friends_only) n++;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && isShareChosen(f) && !f.friends_only) n++;
     return n;
   });
   let checkedUnrestrictCount = $derived.by(() => {
     let n = 0;
-    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && f.shared && f.friends_only) n++;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && isShareChosen(f) && f.friends_only) n++;
     return n;
   });
   let checkedUnshareCount = $derived.by(() => {
     let n = 0;
-    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && f.shared) n++;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && isShareChosen(f)) n++;
     return n;
   });
   let checkedShareCount = $derived.by(() => {
     let n = 0;
-    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && !f.shared) n++;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && canShare(f)) n++;
     return n;
   });
   let checkedShareRestrictedCount = $derived.by(() => {
     let n = 0;
-    for (const f of treeFiles) if (checkedPaths.has(f.path) && f.hash && !f.shared && f.friends_only) n++;
+    for (const f of treeFiles) if (checkedPaths.has(f.path) && canShare(f) && f.friends_only) n++;
     return n;
   });
   /** Checked, hashed files the tag could go on, and ones it could come off. */
@@ -2658,7 +2667,7 @@
   async function bulkUnshare() {
     if (bulkBusy) return;
     const checked = getCheckedFiles();
-    const targets = checked.filter(f => !!f.hash && f.shared);
+    const targets = checked.filter(f => !!f.hash && isShareChosen(f));
     if (targets.length === 0) {
       if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
       else if (checked.length > 0) toastWarning(m.library_selection_none_shared());
@@ -2693,7 +2702,7 @@
    *  content, so that is every shared copy of it, not only the rows named. */
   function sharedCopiesOf(targets: FileInfo[]): FileInfo[] {
     const hashes = new Set(targets.map((f) => f.hash).filter(Boolean));
-    return files.filter((f) => f.shared && hashes.has(f.hash));
+    return files.filter((f) => isShareChosen(f) && hashes.has(f.hash));
   }
 
   /** Report an unshare, with Undo sharing `copies` again. Unsharing no longer
@@ -2740,9 +2749,11 @@
   async function bulkShare(mode: 'keep' | 'friends' | 'everyone' = 'keep') {
     if (bulkBusy) return;
     const checked = getCheckedFiles();
-    const targets = checked.filter(f => !!f.hash && !f.shared);
+    const targets = checked.filter(canShare);
+    const neverShared = checked.filter((f) => f.never_shared).length;
     if (targets.length === 0) {
-      if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
+      if (neverShared > 0) toastWarning(neverSharedSkippedText(neverShared));
+      else if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
       else if (checked.length > 0) toastWarning(m.library_selection_none_unshared());
       else toastWarning(m.library_no_hashed_in_selection());
       return;
@@ -2765,11 +2776,24 @@
             oneShowsCount: true,
             other: () => m.library_shared_other({ count: formatNumber(count) }),
           }));
+      if (neverShared > 0) toastInfo(neverSharedSkippedText(neverShared));
     } catch (e: unknown) { toastError(toErr(e)); }
     finally {
       await refresh();
       bulkBusy = false;
     }
+  }
+
+  function neverSharedSkippedText(count: number): string {
+    return plural(count, {
+      one: () => m.library_never_shared_skipped_one({ count: formatNumber(count) }),
+      oneShowsCount: true,
+      other: () => m.library_never_shared_skipped_other({ count: formatNumber(count) }),
+    });
+  }
+
+  function openSharingSettings() {
+    void goto('/settings?section=library').catch((e) => console.warn('Failed to open settings:', e));
   }
 
   /**
@@ -2780,7 +2804,7 @@
   async function bulkFriendsOnly(friendsOnly: boolean) {
     if (bulkBusy) return;
     const checked = getCheckedFiles();
-    const targets = checked.filter(f => !!f.hash && f.shared && f.friends_only !== friendsOnly);
+    const targets = checked.filter(f => !!f.hash && isShareChosen(f) && f.friends_only !== friendsOnly);
     if (targets.length === 0) {
       if (checked.some(f => !f.hash)) toastWarning(selectionUnhashedText());
       else if (checked.length > 0) toastWarning(m.library_selection_scope_unchanged());
@@ -4702,7 +4726,7 @@
   async function handleUnshareFolder(path: string) {
     try {
       const displayName = path.split(/[\\/]/).filter(Boolean).pop() || path;
-      const sharedCount = files.filter((f) => f.shared && isPathInFolder(f.path, path)).length;
+      const sharedCount = files.filter((f) => isShareChosen(f) && isPathInFolder(f.path, path)).length;
       if (sharedCount === 0) {
         toastWarning(m.library_no_shared_files_in({ name: displayName }));
         return;
@@ -6922,7 +6946,7 @@
         <!-- Taking the file off the network or the disk: kept apart from the
              everyday actions, and icon-only so the row fits on one line. -->
         <span class="drawer-actions-end">
-          {#if selectedFile.hash && selectedFile.shared}
+          {#if selectedFile.hash && isShareChosen(selectedFile)}
             <button
               class="drawer-icon-btn drawer-action-warn"
               disabled={drawerBusy}
@@ -6932,7 +6956,7 @@
             >
               {@render globeIcon(true)}
             </button>
-          {:else if selectedFile.hash}
+          {:else if canShare(selectedFile)}
             <button
               class="drawer-icon-btn drawer-action-share"
               disabled={drawerBusy}
@@ -7028,7 +7052,9 @@
                 {#if reason !== m.library_not_shared_title()}
                   <span class="meta-hint not-shared-reason">
                     {reason}
-                    {#if $appSettings?.share_completed_downloads !== false}
+                    {#if selectedFile.never_shared}
+                      <button type="button" class="link-btn" onclick={openSharingSettings}>{m.library_open_sharing_settings()}</button>
+                    {:else if $appSettings?.share_completed_downloads !== false}
                       <button type="button" class="link-btn" onclick={() => (categoriesOpen = true)}>{m.library_categories_button()}</button>
                     {/if}
                   </span>
@@ -7087,7 +7113,7 @@
                 {#key `${selectedFile.path}:${selectedFile.friends_only}:${drawerSettled}`}
                   <ToggleSwitch
                     checked={selectedFile.friends_only}
-                    disabled={!selectedFile.hash || !selectedFile.shared}
+                    disabled={!selectedFile.hash || !isShareChosen(selectedFile)}
                     ariaLabel={m.library_friends_only_toggle()}
                     onchange={(restrict) => {
                       const f = selectedFile;
@@ -7625,6 +7651,23 @@
               ? m.library_republish_title_online()
               : m.library_republish_title_offline()}
         >{m.library_republish_kad()}{$networkStats.status !== 'connected' ? m.library_republish_offline_suffix() : ''}{onlyThis}</button>
+      {/if}
+      {#if multi ? checkedNeverSharedCount === checkedCount : ctxMenu.file.never_shared}
+        <!-- In place of Share, which would not change it. The arrow keys pass
+             over the line, so the item after it says it too. -->
+        <button class="ctx-item ctx-disabled" id="ctx-never-shared" role="menuitem" disabled>
+          {multi ? m.library_ctx_never_shared_many() : m.library_ctx_never_shared({ type: ctxMenu.file.never_shared ?? '' })}
+        </button>
+        <button
+          class="ctx-item"
+          role="menuitem"
+          aria-describedby="ctx-never-shared"
+          onclick={() => { closeCtx(); openSharingSettings(); }}
+        >{m.library_open_sharing_settings()}</button>
+      {/if}
+      <!-- For several, also when the clicked one has nothing to take back but
+           others have: Share does nothing for its type. -->
+      {#if isShareChosen(ctxMenu.file) || (multi && !canShare(ctxMenu.file) && checkedUnshareCount > 0)}
         <button
           class="ctx-item"
           role="menuitemcheckbox"
@@ -7640,7 +7683,7 @@
         <button class="ctx-item" role="menuitem" disabled={bulkLocked} onclick={() => ctxAction('unshare')}>
           {multi ? m.library_ctx_unshare_count({ count: formatNumber(checkedUnshareCount) }) : m.library_bulk_unshare()}
         </button>
-      {:else}
+      {:else if multi ? checkedShareCount > 0 : canShare(ctxMenu.file)}
         <!-- One marked friends-only offers its two choices by name: a plain
              "Share" beside them would not say which it is. -->
         {#if multi || !ctxMenu.file.friends_only}
@@ -7682,7 +7725,7 @@
         <button class="ctx-item" role="menuitem" title={m.library_folder_unapproved_title()} onclick={() => folderCtxAction('reapprove')}>{m.library_folder_reapprove()}</button>
       {/if}
       <div class="ctx-sep" role="separator"></div>
-      {#if partlySharedFolders.includes(fc.folder) || folderRows.some((row) => row.path === fc.folder && row.unshared > 0)}
+      {#if partlySharedFolders.includes(fc.folder) || folderRows.some((row) => row.path === fc.folder && row.unshared > row.neverShared)}
         <button class="ctx-item" role="menuitem" title={m.library_share_whole_folder_title()} onclick={() => folderCtxAction('share_whole')}>{m.library_share_whole_folder()}</button>
       {/if}
       <button class="ctx-item" role="menuitem" title={m.library_unshare_folder_title()} onclick={() => folderCtxAction('unshare')}>{m.library_bulk_unshare()}</button>

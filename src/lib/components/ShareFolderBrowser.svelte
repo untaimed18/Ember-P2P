@@ -927,6 +927,7 @@
   }
 
   function statusLabel(entry: ShareBrowserEntry): string | null {
+    if (entry.never_shared) return m.library_explorer_never_shared();
     if (entry.library_unshared) return m.library_not_shared();
     switch (entry.share_status) {
       case 'already': return m.library_explorer_already();

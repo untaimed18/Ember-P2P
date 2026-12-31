@@ -821,6 +821,9 @@ pub struct SavedFeedItems {
     pub dropped: Vec<String>,
     /// The names of items saved though the Library does not have them now.
     pub missing: Vec<String>,
+    /// The names of items saved though their type is never shared
+    /// (`sharing::never_shared`), so that no publish names them.
+    pub never_shared: Vec<String>,
 }
 
 /// Set a feed's items, in order, from files the user shares publicly, each
@@ -885,7 +888,8 @@ fn with_added(mut out: Vec<FeedItem>, held: &HashMap<String, FeedItem>, now: Vec
 /// Each of `inputs` as a feed item, from the Library: a file shared with
 /// everyone, with the BLAKE3 a follower checks it by. One the user has not
 /// chosen to keep back, but which the Library cannot offer now, is the item
-/// `held` has, named in `saved.missing`. Any other goes in `saved.dropped` by
+/// `held` has, named in `saved.missing`, or in `saved.never_shared` when only
+/// its type is in the way. Any other goes in `saved.dropped` by
 /// its Library name, else its name in `held`, else its hash. A repeat of an
 /// earlier input is skipped.
 fn library_items(
@@ -907,7 +911,8 @@ fn library_items(
             Ok(item) => out.push(item),
             Err(name) => match held.get(&ed2k) {
                 Some(item) if !choices.kept_back(index, &ed2k) => {
-                    saved.missing.push(item.name.clone());
+                    let why = if held_by_type(index, &ed2k) { &mut saved.never_shared } else { &mut saved.missing };
+                    why.push(item.name.clone());
                     out.push(FeedItem { note, ..item.clone() });
                 }
                 held => saved.dropped.push(name.or_else(|| held.map(|item| item.name.clone())).unwrap_or(ed2k)),
@@ -953,6 +958,47 @@ impl Choices {
                 .get_by_hash(ed2k)
                 .is_some_and(|file| file.friends_only || (!file.shared && self.denied.is_by_file()))
     }
+}
+
+/// The list of file types never shared was `before` until now: a published feed
+/// with a file of a type put on it or taken off differs from what its list
+/// says, and shows as changed so that it can be published again.
+pub fn note_never_shared_changed(app: &crate::host::AppHandle, before: String) {
+    let app = app.clone();
+    crate::host::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        // After a publish under way, which was made by the list as it was and
+        // records the feed as unchanged when it ends.
+        let _publishing = publish_lock().lock().await;
+        let db = state.db.clone();
+        let marked = tokio::task::spawn_blocking(move || {
+            let mut marked = Vec::new();
+            for feed in db.feeds_own()?.into_iter().filter(|feed| feed.sequence > 0) {
+                let items = db.feed_own_items(&feed.salt)?;
+                if items.iter().any(|item| crate::sharing::never_shared::changed_for(&item.name, &before)) {
+                    db.feed_own_mark_changed(&feed.salt)?;
+                    marked.push(feed.salt);
+                }
+            }
+            anyhow::Ok(marked)
+        })
+        .await;
+        match marked {
+            Ok(Ok(marked)) => {
+                for salt in marked {
+                    let _ = app.emit(FEEDS_CHANGED_EVENT, serde_json::json!({ "salt": salt }));
+                }
+            }
+            Ok(Err(error)) => tracing::warn!("Could not mark the feeds a changed list of file types touches: {error:#}"),
+            Err(error) => tracing::warn!("Could not mark the feeds a changed list of file types touches: {error}"),
+        }
+    });
+}
+
+/// Whether the Library shares the file but for its type
+/// (`sharing::never_shared`).
+fn held_by_type(index: &crate::search::index::LocalIndex, ed2k: &str) -> bool {
+    index.get_by_hash(ed2k).is_some_and(|file| file.shared && !file.is_offered())
 }
 
 fn item_note(note: &str) -> String {
@@ -1289,39 +1335,70 @@ pub struct PublishCheck {
     /// Files the Library does not have now. They may be gone, or only waiting
     /// on their folder, their drive or the hashing.
     pub missing: Vec<LeftOutItem>,
+    /// Files of a type that is never shared (`sharing::never_shared`). They
+    /// are not published, and stay in the feed for when the type is off the
+    /// list again.
+    pub never_shared: Vec<LeftOutItem>,
     /// A newer version of the feed is on the network.
     pub newer: Option<NewerHead>,
     /// The network did not answer in time whether there is one.
     pub unverified: bool,
 }
 
-/// The files of `items` a publish has to leave out now, by why.
+/// The files a publish has to leave out now, by why, as [`PublishCheck`] has
+/// them.
+#[derive(Default)]
+struct LeftOut {
+    unshared: Vec<LeftOutItem>,
+    missing: Vec<LeftOutItem>,
+    never_shared: Vec<LeftOutItem>,
+}
+
+impl LeftOut {
+    fn is_empty(&self) -> bool {
+        self.unshared.is_empty() && self.missing.is_empty() && self.never_shared.is_empty()
+    }
+
+    /// Those that go from the feed once it is published without them.
+    fn going(&self) -> impl Iterator<Item = &LeftOutItem> {
+        self.unshared.iter().chain(&self.missing)
+    }
+}
+
+/// The files of `items` a publish has to leave out now.
 fn left_out(
     index: &crate::search::index::LocalIndex,
     gate: &crate::network::feed_direct::PublishGate,
+    choices: &Choices,
     items: &[FeedItem],
-) -> (Vec<LeftOutItem>, Vec<LeftOutItem>) {
-    let choices = Choices::now();
-    items
-        .iter()
-        .filter(|item| !still_public(index, gate, item))
-        .map(|item| LeftOutItem { ed2k: item.ed2k.clone(), name: item.name.clone() })
-        .partition(|item| choices.kept_back(index, &item.ed2k))
+) -> LeftOut {
+    let mut out = LeftOut::default();
+    for item in items.iter().filter(|item| !still_public(index, gate, item)) {
+        let why = if choices.kept_back(index, &item.ed2k) {
+            &mut out.unshared
+        } else if held_by_type(index, &item.ed2k) {
+            &mut out.never_shared
+        } else {
+            &mut out.missing
+        };
+        why.push(LeftOutItem { ed2k: item.ed2k.clone(), name: item.name.clone() });
+    }
+    out
 }
 
 /// [`left_out`] by the Library as it stands, or a refusal while it cannot say:
 /// a scan holds the index through a whole re-index, and callers hold locks
 /// every Save, Delete and republish waits on.
-async fn left_out_now(state: &AppState, items: &[FeedItem]) -> Result<(Vec<LeftOutItem>, Vec<LeftOutItem>), String> {
+async fn left_out_now(state: &AppState, items: &[FeedItem]) -> Result<LeftOut, String> {
     let gate = publish_gate()?;
     let Ok(index) = tokio::time::timeout(INDEX_WAIT, state.local_index.read()).await else {
         return Err(library_loading());
     };
-    let (unshared, missing) = left_out(&index, &gate, items);
-    if !(unshared.is_empty() && missing.is_empty()) && crate::commands::sharing::startup_library_loading() {
+    let out = left_out(&index, &gate, &Choices::now(), items);
+    if !out.is_empty() && crate::commands::sharing::startup_library_loading() {
         return Err(library_loading());
     }
-    Ok((unshared, missing))
+    Ok(out)
 }
 
 /// How long what the network last said of a feed's newest head stands for a
@@ -1410,7 +1487,7 @@ pub async fn check_feed_publish(
     };
     let (mut feed, items) = read().await?;
     // Before the lookup, so a Library still loading says so at once.
-    let (unshared, missing) = left_out_now(&state, &items).await?;
+    let LeftOut { unshared, missing, never_shared } = left_out_now(&state, &items).await?;
     let mut unverified = false;
     if feed.newer_waiting().is_none() && !head_check_stands(&salt) {
         let (found, answered) = find_own_head(&state, &salt_bytes, true).await;
@@ -1425,7 +1502,7 @@ pub async fn check_feed_publish(
         }
     }
     let newer = feed.newer_waiting();
-    Ok(PublishCheck { unshared, missing, newer, unverified: unverified && newer.is_none() })
+    Ok(PublishCheck { unshared, missing, never_shared, newer, unverified: unverified && newer.is_none() })
 }
 
 /// Write the feed's list, serve it, and publish a head naming it. Holds
@@ -1434,7 +1511,8 @@ pub async fn check_feed_publish(
 /// Refused, changing nothing, while a file it would have to leave out is not in
 /// `leave_out` (eD2K hashes), or a version newer than the one of sequence
 /// `replace_newer` is on the network: [`check_feed_publish`] says which, and the
-/// user agrees to them. Files left out are taken out of the feed once it is sent.
+/// user agrees to them. Files left out are taken out of the feed once it is
+/// sent, but for those only their type holds back, which stay in it unpublished.
 #[ember_macros::command]
 pub async fn publish_feed(
     app: crate::host::AppHandle,
@@ -1450,7 +1528,9 @@ pub async fn publish_feed(
     let author = state.config.read().await.settings.channel_username.trim().to_string();
     let dir = feeds_dir(&app);
     let owner = own_owner(&salt);
-    let (feed, kept, gone) = {
+    // `kept` is what the list names, and `staying` what the feed holds after:
+    // those, and the files only their type holds back.
+    let (feed, kept, staying, gone) = {
         let _editing = edit_lock().lock().await;
         let db = state.db.clone();
         let key = salt.clone();
@@ -1460,13 +1540,17 @@ pub async fn publish_feed(
         if feed.newer_waiting().is_some_and(|newer| replace_newer.is_none_or(|agreed| newer.sequence > agreed)) {
             return Err(coded("feeds_newer_version", "A newer version of this feed is on the network"));
         }
-        let (unshared, missing) = left_out_now(&state, &items).await?;
-        let gone: std::collections::HashSet<String> = unshared.into_iter().chain(missing).map(|item| item.ed2k).collect();
-        if gone.iter().any(|ed2k| !leave_out.iter().any(|agreed| agreed.eq_ignore_ascii_case(ed2k))) {
+        let out = left_out_now(&state, &items).await?;
+        let gone: Vec<String> = out.going().map(|item| item.ed2k.clone()).collect();
+        let unpublished: std::collections::HashSet<&str> =
+            out.going().chain(&out.never_shared).map(|item| item.ed2k.as_str()).collect();
+        if unpublished.iter().any(|ed2k| !leave_out.iter().any(|agreed| agreed.eq_ignore_ascii_case(ed2k))) {
             return Err(coded("feeds_items_unavailable", "Some of this feed's files cannot be published right now"));
         }
-        let kept: Vec<FeedItem> = items.into_iter().filter(|item| !gone.contains(&item.ed2k)).collect();
-        (feed, kept, gone.into_iter().collect::<Vec<String>>())
+        let kept: Vec<FeedItem> =
+            items.iter().filter(|item| !unpublished.contains(item.ed2k.as_str())).cloned().collect();
+        let staying: Vec<FeedItem> = items.into_iter().filter(|item| !gone.contains(&item.ed2k)).collect();
+        (feed, kept, staying, gone)
     };
 
     // The new list is served beside the feed's others until its head is out.
@@ -1589,9 +1673,9 @@ pub async fn publish_feed(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let (db, key, published, kept) = (state.db.clone(), salt.clone(), published.clone(), kept.clone());
+        let (db, key, published, staying) = (state.db.clone(), salt.clone(), published.clone(), staying.clone());
         recorded = blocking(
-            move || db.feed_own_published(&key, &published, Some(&kept), now),
+            move || db.feed_own_published(&key, &published, Some(&staying), now),
             "feeds_publish_failed",
             "Could not publish the feed",
         )
@@ -1653,10 +1737,10 @@ async fn take_out_items(state: &AppState, salt: &str, mut ed2ks: Vec<String>) {
         return;
     };
     // One that cannot be told stays, and is asked about again.
-    let Ok((unshared, missing)) = left_out_now(state, &items).await else {
+    let Ok(out) = left_out_now(state, &items).await else {
         return;
     };
-    ed2ks.retain(|ed2k| unshared.iter().chain(&missing).any(|item| item.ed2k == *ed2k));
+    ed2ks.retain(|ed2k| out.going().any(|item| item.ed2k == *ed2k));
     let (db, key) = (state.db.clone(), salt.to_string());
     if !matches!(tokio::task::spawn_blocking(move || db.feed_own_remove_items(&key, &ed2ks)).await, Ok(Ok(()))) {
         tracing::warn!("feed {salt}: the files its publish left out are still in it");
@@ -5931,8 +6015,14 @@ async fn adopt_pending(state: &AppState, dir: &Path, feed: &OwnFeed, pending: &O
     let adopted = tokio::task::spawn_blocking(move || {
         let items = db.feed_own_items(&key)?;
         let salt = hex_to16(&key)?;
-        // Up to date only if the items held still make its list.
-        let made = build_list(&publisher, &salt, &task_pending.title, &author, &items)
+        // Up to date only if the items held still make its list, without those
+        // of a type never shared, which no list names.
+        let named: Vec<FeedItem> = items
+            .iter()
+            .filter(|item| !crate::sharing::never_shared::is_never_shared(&item.name))
+            .cloned()
+            .collect();
+        let made = build_list(&publisher, &salt, &task_pending.title, &author, &named)
             .is_ok_and(|bytes| crate::network::ed2k::hash::ed2k_hash_bytes(&bytes).eq_ignore_ascii_case(&task_pending.list_ed2k));
         if !db.feed_own_published(&key, &task_pending, made.then_some(items.as_slice()), at)? {
             return Ok(None);
@@ -6446,6 +6536,58 @@ mod tests {
         let (_, dropped, missing) = save(DeniedHashes::failing_closed(&[[6; 16]], &[]));
         assert_eq!(dropped, ["lib-2", "held-6", unknown.as_str()]);
         assert_eq!(missing, ["held-1", "held-3", "held-4", "held-5"], "held back with every other, not by the user");
+    }
+
+    /// A file whose type is never shared stays in the feed through a save, is
+    /// not published, and does not go from the feed for that.
+    #[test]
+    fn a_feed_keeps_files_of_a_type_never_shared_unpublished() {
+        use crate::storage::share_intent::DeniedHashes;
+        crate::sharing::never_shared::add_for_test("ember-ns-feed");
+        let ed2k = hex::encode([0x91u8; 16]);
+        let mut index = crate::search::index::LocalIndex::new();
+        let digest = "ab".repeat(32);
+        index.add_file(
+            serde_json::from_value(serde_json::json!({
+                "id": ed2k, "name": "a.ember-ns-feed", "path": "a.ember-ns-feed", "size": 1, "hash": ed2k,
+                "ember_file_hash": digest, "extension": "ember-ns-feed", "modified_at": 0,
+            }))
+            .unwrap(),
+        );
+        let item = FeedItem {
+            ed2k: ed2k.clone(),
+            name: "a.ember-ns-feed".into(),
+            size: 1,
+            aich: String::new(),
+            blake3: digest,
+            note: String::new(),
+        };
+        let held = HashMap::from([(ed2k.clone(), item.clone())]);
+        let choices = Choices { gate: None, denied: DeniedHashes::of(&[]) };
+        let mut saved = SavedFeedItems::default();
+        let input = FeedItemInput { ed2k: ed2k.clone(), note: String::new() };
+        let items = library_items(&index, &choices, [input], &held, &mut saved);
+        assert_eq!(items, std::slice::from_ref(&item));
+        assert_eq!((saved.never_shared.len(), saved.missing.len(), saved.dropped.len()), (1, 0, 0));
+        assert!(held_by_type(&index, &ed2k));
+        assert!(!still_public_file(&index, &ed2k, &item.blake3), "so no publish names it");
+
+        use crate::network::ed2k::upload;
+        let snapshot: upload::SharedFriendsOnlyHashes = Default::default();
+        upload::set_friends_only_snapshot_ready(&snapshot, true);
+        upload::replace_unshared_hashes(&snapshot, DeniedHashes::of(&[]));
+        let gate = crate::network::feed_direct::PublishGate::over(&snapshot).expect("everything is known");
+        let absent = FeedItem { ed2k: hex::encode([0x92u8; 16]), name: "absent".into(), ..item.clone() };
+        let out = left_out(&index, &gate, &choices, &[item.clone(), absent.clone()]);
+        let named = |list: &[LeftOutItem]| list.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
+        assert_eq!((named(&out.never_shared), named(&out.missing)), (vec![item.name.clone()], vec!["absent".into()]));
+        let going: Vec<&str> = out.going().map(|item| item.name.as_str()).collect();
+        assert_eq!(going, ["absent"], "asked about, but not taken out");
+
+        // One the user unshared goes from the feed, its type aside.
+        let choices = Choices { gate: None, denied: DeniedHashes::of(&[[0x91; 16]]) };
+        let out = left_out(&index, &gate, &choices, std::slice::from_ref(&item));
+        assert_eq!((named(&out.unshared), out.never_shared.len()), (vec![item.name.clone()], 0));
     }
 
     fn followed(auto_item: i64, auto_day: i64) -> FollowedFeed {

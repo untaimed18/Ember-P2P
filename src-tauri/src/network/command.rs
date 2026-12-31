@@ -5632,6 +5632,43 @@ async fn handle_command_inner(
             let _ = tx.send(retracted.len());
         }
 
+        NetworkCommand::WithdrawNeverShared { mut hashes } => {
+            super::room_library::never_shared_changed(socket, state, db, app_handle).await;
+            // Ember has records of complete files alone, so those go for every
+            // one of them.
+            retract_ember_publish(state, known_files, &hashes);
+            // One that is being downloaded again keeps its sources, and its
+            // parts are shared as any download's are.
+            {
+                let mgr = transfer_manager.read().await;
+                for transfer in mgr.active.values().chain(mgr.queue.iter()) {
+                    let running = transfer.direction == TransferDirection::Download
+                        && !matches!(transfer.status, TransferStatus::Completed | TransferStatus::Failed);
+                    if let Some(hash) = running.then(|| parse_ed2k_hash16(&transfer.file_hash)).flatten() {
+                        hashes.remove(&hash);
+                    }
+                }
+            }
+            withdraw_from_open_network(state, known_files, &hashes);
+            {
+                let mut sources = source_manager.write().await;
+                for hash in &hashes {
+                    sources.remove_file(hash);
+                }
+            }
+            // Only what strangers were told of: for the rest, going easy on
+            // whoever asks would say that we have it. Which is which is not
+            // known before known.met is read, nor was anything offered then.
+            if known_files.is_authoritative() {
+                let index = local_index.read().await;
+                crate::sharing::never_shared::note_stopped(
+                    hashes
+                        .into_iter()
+                        .filter(|hash| !known_files.is_denied(hash) && !hash16_is_friends_only(hash, &index, known_files)),
+                );
+            }
+        }
+
         NetworkCommand::StartupLibraryIndexed => {
             // The first moment the index says which files we serve, so when last
             // session's waiters can rejoin the upload queue. Not any reconcile:

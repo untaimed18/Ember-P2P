@@ -1495,6 +1495,12 @@ pub(crate) fn soft_repair_settings(settings: &mut AppSettings) -> bool {
         changed = true;
     }
 
+    let never_shared = crate::sharing::never_shared::repair(&settings.never_shared_extensions);
+    if never_shared != settings.never_shared_extensions {
+        settings.never_shared_extensions = never_shared;
+        changed = true;
+    }
+
     // A file-offer setting this build does not offer is kept: it may be a
     // later build's, and it acts as "nobody" until that build runs again.
     let offers = settings.channel_file_offers.trim().to_ascii_lowercase();
@@ -1860,6 +1866,66 @@ fn repair_own_folders(settings: &mut AppSettings) -> bool {
     changed
 }
 
+/// The list of file types that are never shared as it is stored, from what was
+/// typed, or which entry of it cannot be used.
+fn never_shared_list(typed: &str) -> Result<String, String> {
+    use crate::sharing::never_shared::{normalize, ListError, MAX_ENTRIES, MAX_ENTRY_CHARS};
+    normalize(typed).map_err(|error| match error {
+        ListError::NotAnExtension(entry) => coded_ctx(
+            "settings_never_shared_invalid",
+            "This is not a file extension",
+            entry,
+        ),
+        ListError::TooLong(entry) => coded_ctx(
+            "settings_never_shared_too_long",
+            format!("A file extension is longer than {MAX_ENTRY_CHARS} characters"),
+            entry,
+        ),
+        ListError::TooMany => coded_ctx(
+            "settings_never_shared_too_many",
+            format!("More than {MAX_ENTRIES} file extensions"),
+            MAX_ENTRIES,
+        ),
+    })
+}
+
+/// Bring the network and the Library in line with a changed list of file types
+/// that are never shared, `before` being the one until now. Every request is
+/// already answered by the new list; this takes back what was published, and
+/// offers again what a shorter list lets through.
+fn follow_never_shared(app: &crate::host::AppHandle, before: String) {
+    let app = app.clone();
+    crate::host::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let stopped = crate::sharing::never_shared::no_longer_offered(
+            state.local_index.read().await.all_files(),
+            &before,
+        );
+        crate::commands::sharing::refresh_file_cache(&state.local_index, &state.cached_shared_files).await;
+        let _ = app.emit("shared-files-changed", serde_json::json!({ "phase": "never-shared" }));
+        info!("The file types never shared were changed; {} file(s) are no longer offered", stopped.len());
+        // Sent with none too: a room library has files the Library does not.
+        let mut owed = Some(stopped);
+        // The network can be busy, or not started yet while a VPN is waited for.
+        for _ in 0..60 {
+            if state.bw_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if let Some(hashes) = owed.take() {
+                let command = NetworkCommand::WithdrawNeverShared { hashes: hashes.clone() };
+                if state.network_tx.send_timeout(command, std::time::Duration::from_secs(5)).await.is_err() {
+                    owed = Some(hashes);
+                }
+            }
+            if owed.is_none() && crate::commands::sharing::reconcile_shared_files(&state.network_tx).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        warn!("The network did not take up the changed list of file types; it goes by it from the next library change");
+    });
+}
+
 pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
     if settings.spam_filter_profile != "relaxed"
         && settings.spam_filter_profile != "balanced"
@@ -1994,6 +2060,7 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<(), String> {
             MAX_FILENAME_CLEANUPS_LEN,
         ));
     }
+    never_shared_list(&settings.never_shared_extensions)?;
     if settings.tcp_port == 0 {
         return Err(coded(
             "settings_tcp_port_invalid",
@@ -2423,6 +2490,7 @@ async fn save_settings_pass(
     settings.channel_file_offers = settings.channel_file_offers.trim().to_ascii_lowercase();
     settings.room_dm_policy = settings.room_dm_policy.trim().to_ascii_lowercase();
     settings.chat_disappear_secs = crate::types::normalize_chat_disappear_secs(settings.chat_disappear_secs);
+    settings.never_shared_extensions = never_shared_list(&settings.never_shared_extensions)?;
     // Web services are URL templates the user curates, so they are normalised
     // here rather than trusted: each is checked for a http/https scheme, a host
     // and no embedded credentials, duplicates by URL are dropped, and the list
@@ -3076,6 +3144,13 @@ async fn save_settings_pass(
     // with the stale one it resolved from them.
     crate::background::apply_effective_limits(&app, &state, &settings);
 
+    // In force from here on, under the save lock and so in save order. What was
+    // published is taken back below, once the lock is free.
+    let never_shared_changed = settings.never_shared_extensions != old_settings.never_shared_extensions;
+    if never_shared_changed {
+        crate::sharing::never_shared::set(&settings.never_shared_extensions);
+        crate::sharing::room_library::forget_listings();
+    }
     crate::sharing::disk::set_hash_at_low_priority(settings.hash_low_priority);
     crate::release_share::configure(&settings);
     // emberd has no update check for sharing to start at, so it starts now.
@@ -3183,6 +3258,10 @@ async fn save_settings_pass(
     };
     drop(_settings_save_guard);
 
+    if never_shared_changed {
+        crate::commands::feeds::note_never_shared_changed(&app, old_settings.never_shared_extensions.clone());
+        follow_never_shared(&app, old_settings.never_shared_extensions.clone());
+    }
     if let Some(folder) = opened_downloads {
         crate::commands::sharing::queue_rescan(&app, vec![std::path::PathBuf::from(folder)]);
     }

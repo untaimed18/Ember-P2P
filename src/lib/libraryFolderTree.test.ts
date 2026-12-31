@@ -55,6 +55,19 @@ describe('buildLibraryFolderTree', () => {
     expect(tree[0].children[0].children[0].count).toBe(1);
   });
 
+  it('tells the unshared files its type holds back from those to share again', () => {
+    const tree = buildLibraryFolderTree(
+      ['C:\\Music'],
+      [
+        { path: 'C:\\Music\\Live\\a.nfo', size: 1, shared: false, never_shared: 'nfo' },
+        { path: 'C:\\Music\\b.mp3', size: 1, shared: false },
+      ],
+      win,
+    );
+    const rows = flattenLibraryFolderTree(tree, new Set([tree[0].path]));
+    expect(rows.map((r) => [r.count, r.unshared, r.neverShared])).toEqual([[2, 2, 1], [1, 1, 1]]);
+  });
+
   it('counts the unshared files under each folder', () => {
     const tree = buildLibraryFolderTree(
       ['C:\\Music'],

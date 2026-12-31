@@ -1008,7 +1008,40 @@ pub(super) async fn library_changed(
     if library.open {
         state.room_library.note_announced(channel_id, sent, Instant::now());
     }
-    for xfer_id in state.room_library.no_longer_served(channel_id, &library) {
+    let stopped = state.room_library.no_longer_served(channel_id, &library);
+    stop_serving(socket, state, db, app_handle, stopped).await;
+}
+
+/// The list of file types that are never shared changed: whatever is being
+/// sent out of a library of ours whose type is on it stops. A file the user
+/// sent someone is not out of a library, and goes on.
+pub(super) async fn never_shared_changed(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+) {
+    let stopped: Vec<[u8; 16]> = state
+        .room_library
+        .serving
+        .keys()
+        .filter(|id| {
+            state.xfer_send.get(*id).is_some_and(|send| crate::sharing::never_shared::is_never_shared(&send.name))
+        })
+        .copied()
+        .collect();
+    stop_serving(socket, state, db, app_handle, stopped).await;
+}
+
+/// Cancel transfers out of a library, telling who was receiving each.
+async fn stop_serving(
+    socket: &UdpSocket,
+    state: &mut NetworkState,
+    db: &Arc<Database>,
+    app_handle: &crate::host::AppHandle,
+    xfer_ids: Vec<[u8; 16]>,
+) {
+    for xfer_id in xfer_ids {
         state.room_library.serving.remove(&xfer_id);
         let Some(send) = state.xfer_send.remove(&xfer_id) else {
             continue;
@@ -1338,10 +1371,12 @@ async fn apply_work(
             let (channel_id, peer, xfer_id) = (offer.channel_id, offer.peer, offer.xfer_id);
             state.room_library.preparing.remove(&xfer_id);
             // Asked again now the file is ready: the library may have closed,
-            // lost the file's folder, the member been banned, or we left,
-            // while it was hashed.
+            // lost the file's folder, its type been put on the list of those
+            // never shared, the member been banned, or we left, while it was
+            // hashed.
             let room = cached_channel_view(state, db, channel_id).map(|view| view.row);
-            let still = crate::sharing::room_library::get(&hex::encode(channel_id)).serves_from(&folders)
+            let still = !crate::sharing::never_shared::is_never_shared(&offer.name)
+                && crate::sharing::room_library::get(&hex::encode(channel_id)).serves_from(&folders)
                 && room.is_some_and(|row| room_allows_library(state, db, &row, channel_id))
                 && channel_member_on_roster(state, db, channel_id, &peer);
             if !still {

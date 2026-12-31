@@ -707,6 +707,7 @@ pub(crate) async fn seed_release(job: &SeedJob) {
     let mut wrote = 0usize;
     let mut installers_held = 0usize;
     let mut complete = true;
+    let mut never_shared = 0usize;
     let mut base: Option<Url> = None;
     let mut seen = std::collections::HashSet::new();
     for platform in manifest.platforms.values() {
@@ -717,6 +718,11 @@ pub(crate) async fn seed_release(job: &SeedJob) {
             continue;
         };
         base.get_or_insert_with(|| platform.url.clone());
+        // Nobody would be offered it.
+        if crate::sharing::never_shared::is_never_shared(&name) {
+            never_shared += 1;
+            continue;
+        }
         let path = folder.join(&name);
         if holds_signed_artifact(&path, platform).await {
             installers_held += 1;
@@ -742,10 +748,18 @@ pub(crate) async fn seed_release(job: &SeedJob) {
             complete = false;
         }
     }
+    // With no installer that may be shared, the rest is of no use to anyone,
+    // and would pile up: only a release with an installer prunes the last.
+    if never_shared > 0 && installers_held == 0 && complete {
+        tracing::info!("Release sharing: every installer of Ember {version} is of a type that is never shared");
+        return;
+    }
     if let Some(base) = base {
         for name in [format!("Ember_{version}.emulecollection"), format!("Ember_{version}_release-notes.md")] {
             let path = folder.join(&name);
-            if crate::release_share::checked_unchanged(&path, CHECKED_BY_RELEASE_SIGNATURE) {
+            if crate::sharing::never_shared::is_never_shared(&name)
+                || crate::release_share::checked_unchanged(&path, CHECKED_BY_RELEASE_SIGNATURE)
+            {
                 continue;
             }
             if !still_wanted() {
