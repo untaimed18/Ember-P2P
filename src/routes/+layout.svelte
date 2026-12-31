@@ -1392,6 +1392,15 @@
     min-height: 0;
     overflow: hidden;
   }
+  /* In the smallest window at a large interface size, and on a phone, a page's
+     header and filters can be taller than all there is: what is below them has
+     to be reachable. */
+  @media (max-width: 760px) {
+    .route-view {
+      overflow-x: hidden;
+      overflow-y: auto;
+    }
+  }
 
   .policy-reset-backdrop {
     position: fixed;

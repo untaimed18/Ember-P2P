@@ -271,6 +271,18 @@ fn completed_download_friends_only(
     }
 }
 
+/// Whether the folder finished downloads go to can be reached now. One that does
+/// not answer at once, as on a network drive that is down, cannot: the event
+/// loop waits for this.
+async fn finished_folder_there(settings: &AppSettings) -> bool {
+    let folder = settings.download_folders().finished().dir;
+    let look = tokio::task::spawn_blocking(move || crate::storage::part_folders::folder_reachable(&folder));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), look).await {
+        Ok(there) => there.unwrap_or(true),
+        Err(_) => false,
+    }
+}
+
 /// Whether the Library offers a file of eD2K hash `hash` to everyone.
 async fn index_offers(local_index: &RwLock<LocalIndex>, hash: &str) -> bool {
     local_index.read().await.get_by_hash(hash).is_some_and(FileInfo::is_public_listable)
@@ -1233,7 +1245,7 @@ pub(in crate::network) async fn on_download_event(
                     }));
                     info!(
                         "Indexed completed download: {} (shared={})",
-                        file_name, shared_file.is_offered()
+                        shared_file.hash, shared_file.is_offered()
                     );
                 }
             }
@@ -1474,6 +1486,12 @@ pub(in crate::network) async fn on_download_event(
             warn!("Download {transfer_id} cannot be read back from disk — not re-queuing");
         } else if failure_code == ed2k::transfer::TransferFailureCode::CompletionMoveFailed
             && !is_user_cancel
+            // A drive that went away in the middle is waited for, and says
+            // nothing of the next move. A feed's file goes to a folder of its
+            // own, whatever became of that one.
+            && (crate::sharing::feed_downloads::is_feed_download(transfer_id)
+                || crate::sharing::feed_files::is_internal_fetch(transfer_id)
+                || finished_folder_there(settings).await)
             && note_completion_move_failure(transfer_id) >= COMPLETION_MOVE_ATTEMPTS
         {
             // Each attempt re-reads the whole file to verify it first, and the

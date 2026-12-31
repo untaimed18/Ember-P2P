@@ -1463,8 +1463,10 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     match db.room_library_folders_aside() {
         Ok(folders) => {
             #[cfg(feature = "server")]
-            let folders = folders.into_iter().filter(|folder| !server::names_share(folder)).collect();
-            sharing::room_library::set_aside(folders);
+            let named = server::operator_shared_folders();
+            #[cfg(not(feature = "server"))]
+            let named = Vec::new();
+            sharing::room_library::set_aside(folders, named);
         }
         Err(error) => tracing::error!("Could not read the folders out of their channel libraries: {error}"),
     }

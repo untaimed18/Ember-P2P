@@ -1184,6 +1184,14 @@ async fn preserve_failed_partial(
     };
     let finished = folders.finished();
     match tokio::task::spawn_blocking(move || {
+        // The folder chosen for finished files can be away when this one is
+        // not: beside its `.part` then, or the row could not go until it is
+        // back.
+        let finished = if finished.is_direct() && !crate::storage::part_folders::folder_reachable(&finished.dir) {
+            crate::storage::part_folders::FinishedIn::under(&part_root)
+        } else {
+            finished
+        };
         crate::network::ed2k::transfer::move_part_to_downloads(
             &verified,
             &part_root,
@@ -5306,6 +5314,30 @@ mod ipc_lifecycle_tests {
         let unreachable = super::preserve_failed_partial(&folders, &unplugged, "song.mp3").await;
         crate::storage::part_folders::simulate_unplugged(&root, false);
         assert_eq!(unreachable, Ok(true), "an unplugged download folder no longer blocks removal");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// With the folder for finished files on a drive that is away, a failed
+    /// download is kept beside its `.part` and its row can go.
+    #[tokio::test]
+    async fn a_failed_partial_is_kept_beside_its_part_while_the_finished_folder_is_away() {
+        let _registry_guard = crate::security::filesystem::test_registry_lock();
+        let (root, base) = approved_download_folder("finished-away");
+        let finished = base.join("finished-drive");
+        let folders = crate::storage::part_folders::DownloadFolders {
+            completed: Some(finished.clone()),
+            ..crate::storage::part_folders::DownloadFolders::new(&root.to_string_lossy(), &[])
+        };
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let part = root.join("Temp").join(format!("{transfer_id}.part"));
+        std::fs::write(&part, b"partial-bytes").unwrap();
+
+        crate::storage::part_folders::simulate_unplugged(&finished, true);
+        let kept = super::preserve_failed_partial(&folders, &transfer_id, "song.mp3").await;
+        crate::storage::part_folders::simulate_unplugged(&finished, false);
+        assert!(kept.is_ok(), "{kept:?}");
+        assert_eq!(std::fs::read(root.join("Downloads").join("song.mp3.part")).unwrap(), b"partial-bytes");
+        assert!(!part.exists());
         let _ = std::fs::remove_dir_all(base);
     }
 

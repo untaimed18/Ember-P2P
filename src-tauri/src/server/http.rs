@@ -764,6 +764,7 @@ async fn health(State(web): State<Shared>) -> (StatusCode, &'static str) {
     let stopped = crate::host::Manager::try_state::<crate::app_state::AppState>(&web.app)
         .is_some_and(|state| state.shutdown_complete.load(std::sync::atomic::Ordering::Acquire));
     if stopped {
+        // The page knows emberd by these words (`process.ts`).
         (StatusCode::SERVICE_UNAVAILABLE, "the network has stopped")
     } else {
         (StatusCode::OK, "ok")

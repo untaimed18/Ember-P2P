@@ -733,14 +733,6 @@ pub(crate) fn confine_room_libraries(
         .collect()
 }
 
-/// Whether the config names `folder` itself among those shared with everyone,
-/// which goes over its having been in a channel library.
-pub(crate) fn names_share(folder: &str) -> bool {
-    OPERATOR.get().is_some_and(|folders| {
-        folders.shared.iter().any(|named| crate::storage::part_folders::same_folder(folder, &folder_key(named)))
-    })
-}
-
 /// Whether the config opens `folder` for a channel library.
 pub(crate) fn room_folder_opened(folder: &str) -> bool {
     let path = Path::new(folder);

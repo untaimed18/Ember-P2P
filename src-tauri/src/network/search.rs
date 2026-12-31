@@ -1196,7 +1196,10 @@ pub(super) fn unasked_udp_search_packets(
     if request.udp_search_expr.is_empty() {
         return Vec::new();
     }
-    udp_search_packets(state, &request.udp_search_expr, request.udp_search_expr_32.as_deref())
+    // The connected server had the search over its own connection, unless there
+    // was none yet when it began.
+    let asked_the_connected = request.server_ip.is_some();
+    udp_search_packets(state, &request.udp_search_expr, request.udp_search_expr_32.as_deref(), asked_the_connected)
         .into_iter()
         .filter(|(_, addr)| match addr.ip() {
             // Nor the server the search ran on, which is in the list like any
@@ -1218,13 +1221,16 @@ pub(super) fn unasked_udp_search_packets(
 /// A server that cannot read a 64-bit size gets `expr_32`: eMule skips it,
 /// but it cannot index a file past 4 GiB, so a limit cut to 32 bits leaves out
 /// nothing it holds — and a server whose flags are not known yet is one.
+///
+/// The connected server is left out with `skip_connected`.
 pub(super) fn udp_search_packets(
     state: &NetworkState,
     expr: &[u8],
     expr_32: Option<&[u8]>,
+    skip_connected: bool,
 ) -> Vec<(Vec<u8>, std::net::SocketAddr)> {
     let uses_64bit = kad::messages::search_expression_uses_64bit(expr);
-    let connected_addr = state.server_addr;
+    let connected_addr = state.server_addr.filter(|_| skip_connected);
     let mut packets: Vec<(Vec<u8>, std::net::SocketAddr)> = state
         .server_list
         .servers()

@@ -292,7 +292,12 @@ function attach(ws: WebSocket) {
  *  no close code to say so: ask before trying again. */
 function retry() {
   clearTimeout(retryTimer);
-  readSession(AbortSignal.timeout(GIVE_UP_MS))
+  // Not `AbortSignal.timeout`, which Safari has only since 16: before that it
+  // threw here, and the page never tried again.
+  const asking = new AbortController();
+  const giveUp = setTimeout(() => asking.abort(), GIVE_UP_MS);
+  readSession(asking.signal)
+    .finally(() => clearTimeout(giveUp))
     .then((session) => {
       if (session.authenticated) {
         connect();

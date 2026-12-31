@@ -396,6 +396,26 @@ with half the nodes on older builds), the overlay held in full each time.
   pacing are covered: `a_private_message_goes_end_to_end_between_two_members`,
   `dm_pacing_invariants_hold`). The receiver's events need an `AppHandle`,
   which Tauri's `test` feature provides.
+- **Small findings of the audit before 1.9.5,** left because each is rare or
+  its fix riskier than the fault:
+  - Undoing an IP range that was added in 1.9.2 does not bring back what it had
+    swallowed: the older file does not say.
+  - *Search again* puts together its whole waiting list anew each time.
+  - After a change of address, as when a VPN drops, peers are dialled again at
+    once rather than after a minute.
+  - A log line can still hold the end of a path: only its beginning is hidden.
+  - A crash loses the count of the uploads made just before it.
+  - Approvals of separate download folders are lost to whoever goes back to
+    1.9.2 and returns.
+  - A new member of a channel who restarts before any neighbour has answered
+    starts from nothing again.
+  - Against an old rendezvous server, only five friends are connected again at a
+    time.
+  - Docker calls emberd healthy when a mounted folder cannot hold the sockets it
+    needs.
+  - After a release, the checks on `main` stay red until the version is raised
+    (`verifyVersionAdvanced`), and the release build takes whichever NSIS the
+    runner has on its `PATH`.
 
 ## 8. Translations
 

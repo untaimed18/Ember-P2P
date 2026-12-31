@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "适用于你共享的文件夹中的文件。仅存储在线上的文件从不共享。",
   "error_sharing_onedrive_choice_failed": "无法保存你的选择：{detail}",
   "library_unopened_shares_one": "{folder} 未共享，因为 emberd 的配置文件没有列出它。请将它添加到 [folders] 的 shared 或 browse_under 中，然后重启 emberd。",
-  "library_unopened_shares_other": "{count} 个文件夹未共享，因为 emberd 的配置文件没有列出它们（{folders}）。请将它们添加到 [folders] 的 shared 或 browse_under 中，然后重启 emberd。"
+  "library_unopened_shares_other": "{count} 个文件夹未共享，因为 emberd 的配置文件没有列出它们（{folders}）。请将它们添加到 [folders] 的 shared 或 browse_under 中，然后重启 emberd。",
+  "library_explorer_synced": "已跳过：由 OneDrive 或类似程序同步。你可以在“设置 → 文件库”中更改。"
 }

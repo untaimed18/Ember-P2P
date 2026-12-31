@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Gilt für Dateien in den Ordnern, die Sie freigeben. Dateien, die nur online gespeichert sind, werden nie freigegeben.",
   "error_sharing_onedrive_choice_failed": "Ihre Auswahl konnte nicht gespeichert werden: {detail}",
   "library_unopened_shares_one": "{folder} wird nicht freigegeben, weil die Konfigurationsdatei von emberd den Ordner nicht nennt. Tragen Sie ihn unter shared oder browse_under in [folders] ein und starten Sie emberd dann neu.",
-  "library_unopened_shares_other": "{count} Ordner werden nicht freigegeben, weil die Konfigurationsdatei von emberd sie nicht nennt ({folders}). Tragen Sie sie unter shared oder browse_under in [folders] ein und starten Sie emberd dann neu."
+  "library_unopened_shares_other": "{count} Ordner werden nicht freigegeben, weil die Konfigurationsdatei von emberd sie nicht nennt ({folders}). Tragen Sie sie unter shared oder browse_under in [folders] ein und starten Sie emberd dann neu.",
+  "library_explorer_synced": "Ausgelassen: von OneDrive oder einem ähnlichen Programm synchronisiert. Sie können das unter Einstellungen → Bibliothek ändern."
 }

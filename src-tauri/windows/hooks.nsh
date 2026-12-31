@@ -17,8 +17,8 @@
     ; stale or differently-rendered embedded exe icon.
     IfFileExists "$DESKTOP\${PRODUCTNAME}.lnk" 0 _skip_icon_fix
       Delete "$DESKTOP\${PRODUCTNAME}.lnk"
-      IfFileExists "$INSTDIR\resources\icon.ico" 0 _shortcut_with_exe_icon
-        CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\resources\icon.ico" 0
+      IfFileExists "$INSTDIR\icons\icon.ico" 0 _shortcut_with_exe_icon
+        CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\icons\icon.ico" 0
         Goto _skip_icon_fix
       _shortcut_with_exe_icon:
         CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0

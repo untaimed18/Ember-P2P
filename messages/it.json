@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Vale per i file dentro le cartelle che condividi. I file salvati solo online non vengono mai condivisi.",
   "error_sharing_onedrive_choice_failed": "Impossibile salvare la tua scelta: {detail}",
   "library_unopened_shares_one": "{folder} non è condivisa, perché il file di configurazione di emberd non la indica. Aggiungila a shared o browse_under dentro [folders], poi riavvia emberd.",
-  "library_unopened_shares_other": "{count} cartelle non sono condivise, perché il file di configurazione di emberd non le indica ({folders}). Aggiungile a shared o browse_under dentro [folders], poi riavvia emberd."
+  "library_unopened_shares_other": "{count} cartelle non sono condivise, perché il file di configurazione di emberd non le indica ({folders}). Aggiungile a shared o browse_under dentro [folders], poi riavvia emberd.",
+  "library_explorer_synced": "Elemento escluso: sincronizzato da OneDrive o da un programma simile. Puoi cambiarlo in Impostazioni → Libreria."
 }

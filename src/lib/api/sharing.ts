@@ -65,6 +65,8 @@ export interface ShareBrowserEntry {
   library_unshared?: boolean;
   /** A file of a type the user never shares, so it cannot be picked. */
   never_shared?: boolean;
+  /** Synced by OneDrive or its like, and left out while Settings say so. */
+  synced?: boolean;
 }
 
 export interface ShareBrowserView {

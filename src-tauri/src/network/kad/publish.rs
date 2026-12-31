@@ -176,6 +176,9 @@ struct KeywordRecord {
     batched: bool,
     /// Files that joined since and have been in no published batch yet.
     new_files: std::collections::HashSet<KadId>,
+    /// Files that left since the last publish and were in it, as when their
+    /// drive drops out: back before the next, they are not new.
+    left: std::collections::HashSet<KadId>,
 }
 
 impl KeywordRecord {
@@ -384,7 +387,9 @@ impl PublishManager {
             }
             let keyword_hash = keyword_to_kad_id(&keyword);
             if let Some(record) = self.keyword_records.get_mut(&keyword_hash) {
-                record.new_files.remove(&file.file_hash);
+                if !record.new_files.remove(&file.file_hash) && record.batched {
+                    record.left.insert(file.file_hash);
+                }
             }
             if let Some(set) = self.keyword_index.get_mut(&keyword_hash) {
                 set.remove(&file.file_hash);
@@ -593,6 +598,8 @@ impl PublishManager {
         if let Some(record) = self.keyword_records.get_mut(keyword_hash) {
             record.last_publish = chrono::Utc::now().timestamp();
             record.batched = true;
+            // Those still away are not in this one.
+            record.left.clear();
         }
     }
 
@@ -867,6 +874,7 @@ impl PublishManager {
                     next_file_offset: 0,
                     batched: false,
                     new_files: Default::default(),
+                    left: Default::default(),
                 })
             });
             let joined = self
@@ -874,7 +882,7 @@ impl PublishManager {
                 .entry(keyword_hash)
                 .or_default()
                 .insert(file.file_hash);
-            if joined && record.batched {
+            if joined && !record.left.remove(&file.file_hash) && record.batched {
                 record.new_files.insert(file.file_hash);
             }
         }
@@ -1762,6 +1770,11 @@ mod tests {
         assert_eq!(p.keyword_records[&word].last_publish, published);
         assert!(p.rested_keywords.is_empty());
         assert!(!p.keyword_records[&word].is_due(published + 60));
+        let soon = published + REPUBLISH_KEYWORD_WITH_NEW_FILES_SECS + 60;
+        assert!(!p.keyword_records[&word].is_due(soon), "it was in the last batch");
+        p.add_file(named(2, "holiday"));
+        assert!(p.keyword_records[&word].is_due(soon), "one that was not is new");
+        p.remove_file(&KadId([2; 16]));
 
         p.keyword_records.get_mut(&word).unwrap().last_publish -= REPUBLISH_KEYWORD_SECS + 60;
         p.retain_files(&Default::default());

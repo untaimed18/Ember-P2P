@@ -2605,7 +2605,19 @@ async fn withdraw_rows_under(state: &AppState, removed: &[String], active: &[Str
 pub(crate) async fn withdraw_cloud_files(app: crate::host::AppHandle) {
     let state = app.state::<AppState>();
     withdraw_cloud_files_once(&app, &state).await;
-    let _scan = state.scan_coordination.lock().await;
+    // That one can go on for hours, hashing what it found.
+    let _scan = loop {
+        let wait = std::time::Duration::from_secs(60);
+        if let Ok(scan) = tokio::time::timeout(wait, state.scan_coordination.lock()).await {
+            break scan;
+        }
+        if state.bw_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if crate::sharing::cloud::leaves_out() {
+            withdraw_cloud_files_once(&app, &state).await;
+        }
+    };
     if state.bw_shutdown.load(Ordering::Acquire) {
         return;
     }
@@ -6114,6 +6126,33 @@ pub(crate) async fn add_shared_folder_approved(
             &pending_friends_only,
         );
 
+        // Listed before this walk and not found by it: gone from the disk since,
+        // or there after all, as a download that finished here meanwhile is.
+        let gone: HashSet<String> = if listed_before && found_all {
+            let there: HashSet<String> =
+                discovered.iter().map(|file| crate::search::index::normalize_path_key(&file.path)).collect();
+            let missed: Vec<String> = {
+                let index = local_index.read().await;
+                index
+                    .all_files()
+                    .iter()
+                    .filter(|file| {
+                        crate::security::path_within_dir(&file.path, &canonical_str)
+                            && !there.contains(&crate::search::index::normalize_path_key(&file.path))
+                    })
+                    .map(|file| file.path.clone())
+                    .collect()
+            };
+            let looked = tokio::task::spawn_blocking(move || {
+                let gone = |path: &String| {
+                    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                };
+                missed.into_iter().filter(gone).collect()
+            });
+            looked.await.unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let withheld = {
             let mut index = local_index.write().await;
             // Re-check cancellation after the lock-free known.met read above.
@@ -6132,16 +6171,8 @@ pub(crate) async fn add_shared_folder_approved(
                 );
                 return;
             }
-            if listed_before && found_all {
-                // Gone again since they were listed.
-                let there: HashSet<String> = discovered
-                    .iter()
-                    .map(|file| crate::search::index::normalize_path_key(&file.path))
-                    .collect();
-                index.remove_files_where(|file| {
-                    crate::security::path_within_dir(&file.path, &canonical_str)
-                        && !there.contains(&crate::search::index::normalize_path_key(&file.path))
-                });
+            if !gone.is_empty() {
+                index.remove_files_where(|file| gone.contains(&file.path));
             }
             index.add_files(discovered);
             not_offered_by_the_library(&index, withheld)
@@ -6595,10 +6626,10 @@ async fn list_before_its_turn(
     );
     let count = discovered.len();
     {
-        // Under the config lock: a removal takes the folder off there before it
+        // Under both locks: a removal takes the folder off the config before it
         // clears the rows, so either it is seen here or it clears these too.
-        let config = state.config.read().await;
         let mut index = state.local_index.write().await;
+        let config = state.config.read().await;
         if cancelled() || !file_in_shared_folders(folder, &config.settings.shared_folders) {
             return;
         }

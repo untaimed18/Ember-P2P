@@ -639,21 +639,17 @@ pub async fn search_files(
     let file_type_filter =
         crate::search::merge::client_search_file_type_filter(ui_file_type.as_deref());
 
-    let (local_hits, timeout_secs) = {
-        let (li, c) = tokio::join!(state.local_index.read(), state.config.read(),);
-        (
-            li.search_with_filters(
-                query.trim(),
-                file_type_filter.as_deref(),
-                client_min_size,
-                client_max_size,
-                client_file_extension.as_deref(),
-            ),
-            c.settings
-                .search_timeout_secs
-                .clamp(SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MAX),
-        )
-    };
+    // One lock after the other: holding either while waiting for the other could
+    // stop this, a scan and a save of the settings for good.
+    let timeout_secs =
+        state.config.read().await.settings.search_timeout_secs.clamp(SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MAX);
+    let local_hits = state.local_index.read().await.search_with_filters(
+        query.trim(),
+        file_type_filter.as_deref(),
+        client_min_size,
+        client_max_size,
+        client_file_extension.as_deref(),
+    );
     let filters = if min_size.is_some()
         || max_size.is_some()
         || ui_file_type.is_some()

@@ -928,6 +928,7 @@
 
   function statusLabel(entry: ShareBrowserEntry): string | null {
     if (entry.never_shared) return m.library_explorer_never_shared();
+    if (entry.synced) return m.library_explorer_synced();
     if (entry.library_unshared) return m.library_not_shared();
     switch (entry.share_status) {
       case 'already': return m.library_explorer_already();
@@ -1198,6 +1199,7 @@
                         : isShared(entry) && entry.share_status !== 'partial'
                           ? 'tone-accent'
                           : 'tone-muted'}"
+                      title={badge}
                     >{badge}</span>
                   {:else}
                     <span></span>
@@ -1495,7 +1497,7 @@
   }
   .list-head, .list-row {
     display: grid;
-    grid-template-columns: 22px minmax(0, 1fr) max-content 72px;
+    grid-template-columns: 22px minmax(0, 1fr) fit-content(55%) 72px;
     column-gap: 8px;
   }
   .list:focus { outline: none; }
@@ -1589,7 +1591,15 @@
     min-width: 0;
     padding: 2px 4px;
   }
-  .row-badge { flex-shrink: 0; }
+  /* Some say why in a whole sentence: cut short, with all of it in the tooltip,
+     rather than over the name. */
+  .row-badge {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .empty {
     padding: 24px 12px;
     text-align: center;

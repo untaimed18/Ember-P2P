@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Dotyczy plików w folderach, które udostępniasz. Pliki przechowywane tylko online nigdy nie są udostępniane.",
   "error_sharing_onedrive_choice_failed": "Nie udało się zapisać twojego wyboru: {detail}",
   "library_unopened_shares_one": "Folder {folder} nie jest udostępniany, ponieważ plik konfiguracyjny emberd go nie wymienia. Dodaj go do shared lub browse_under w sekcji [folders], a potem uruchom emberd ponownie.",
-  "library_unopened_shares_other": "Foldery, które nie są udostępniane, ponieważ plik konfiguracyjny emberd ich nie wymienia: {count} ({folders}). Dodaj je do shared lub browse_under w sekcji [folders], a potem uruchom emberd ponownie."
+  "library_unopened_shares_other": "Foldery, które nie są udostępniane, ponieważ plik konfiguracyjny emberd ich nie wymienia: {count} ({folders}). Dodaj je do shared lub browse_under w sekcji [folders], a potem uruchom emberd ponownie.",
+  "library_explorer_synced": "Pomijane: synchronizowane przez OneDrive lub podobny program. Możesz to zmienić w Ustawieniach → Biblioteka."
 }

@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "S'applique aux fichiers situés dans les dossiers que vous partagez. Les fichiers stockés uniquement en ligne ne sont jamais partagés.",
   "error_sharing_onedrive_choice_failed": "Votre choix n'a pas pu être enregistré : {detail}",
   "library_unopened_shares_one": "{folder} n'est pas partagé, car le fichier de configuration d'emberd ne l'indique pas. Ajoutez-le à shared ou browse_under dans [folders], puis redémarrez emberd.",
-  "library_unopened_shares_other": "{count} dossiers ne sont pas partagés, car le fichier de configuration d'emberd ne les indique pas ({folders}). Ajoutez-les à shared ou browse_under dans [folders], puis redémarrez emberd."
+  "library_unopened_shares_other": "{count} dossiers ne sont pas partagés, car le fichier de configuration d'emberd ne les indique pas ({folders}). Ajoutez-les à shared ou browse_under dans [folders], puis redémarrez emberd.",
+  "library_explorer_synced": "Laissé de côté : synchronisé par OneDrive ou un programme similaire. Vous pouvez changer cela dans Paramètres → Bibliothèque."
 }

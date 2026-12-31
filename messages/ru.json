@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Относится к файлам внутри ваших общих папок. Файлы, которые хранятся только в облаке, никогда не раздаются.",
   "error_sharing_onedrive_choice_failed": "Не удалось сохранить ваш выбор: {detail}",
   "library_unopened_shares_one": "Папка {folder} не раздаётся: она не указана в файле настроек emberd. Добавьте её в shared или browse_under в разделе [folders], затем перезапустите emberd.",
-  "library_unopened_shares_other": "Папок, которые не раздаются, потому что не указаны в файле настроек emberd: {count} ({folders}). Добавьте их в shared или browse_under в разделе [folders], затем перезапустите emberd."
+  "library_unopened_shares_other": "Папок, которые не раздаются, потому что не указаны в файле настроек emberd: {count} ({folders}). Добавьте их в shared или browse_under в разделе [folders], затем перезапустите emberd.",
+  "library_explorer_synced": "Не раздаётся: синхронизируется OneDrive или похожей программой. Изменить это можно в разделе «Настройки → Библиотека»."
 }

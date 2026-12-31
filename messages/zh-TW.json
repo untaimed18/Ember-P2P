@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "適用於你共享的資料夾中的檔案。僅儲存在線上的檔案永不共享。",
   "error_sharing_onedrive_choice_failed": "無法儲存你的選擇：{detail}",
   "library_unopened_shares_one": "{folder} 未共享，因為 emberd 的設定檔沒有列出它。請將它加入 [folders] 的 shared 或 browse_under 中，然後重新啟動 emberd。",
-  "library_unopened_shares_other": "{count} 個資料夾未共享，因為 emberd 的設定檔沒有列出它們（{folders}）。請將它們加入 [folders] 的 shared 或 browse_under 中，然後重新啟動 emberd。"
+  "library_unopened_shares_other": "{count} 個資料夾未共享，因為 emberd 的設定檔沒有列出它們（{folders}）。請將它們加入 [folders] 的 shared 或 browse_under 中，然後重新啟動 emberd。",
+  "library_explorer_synced": "已跳過：由 OneDrive 或類似程式同步。你可以在「設定 → 檔案庫」中變更。"
 }

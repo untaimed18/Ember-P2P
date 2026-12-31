@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Vale para os arquivos dentro das pastas que você compartilha. Arquivos armazenados só online nunca são compartilhados.",
   "error_sharing_onedrive_choice_failed": "Não foi possível salvar sua escolha: {detail}",
   "library_unopened_shares_one": "{folder} não está compartilhada, porque o arquivo de configuração do emberd não a indica. Adicione-a a shared ou browse_under, dentro de [folders], e depois reinicie o emberd.",
-  "library_unopened_shares_other": "{count} pastas não estão compartilhadas, porque o arquivo de configuração do emberd não as indica ({folders}). Adicione-as a shared ou browse_under, dentro de [folders], e depois reinicie o emberd."
+  "library_unopened_shares_other": "{count} pastas não estão compartilhadas, porque o arquivo de configuração do emberd não as indica ({folders}). Adicione-as a shared ou browse_under, dentro de [folders], e depois reinicie o emberd.",
+  "library_explorer_synced": "Fica de fora: item sincronizado pelo OneDrive ou por um programa parecido. Você pode mudar isso em Configurações → Biblioteca."
 }

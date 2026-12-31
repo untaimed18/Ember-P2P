@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Se aplica a los archivos que están dentro de las carpetas que compartes. Los archivos guardados solo en línea nunca se comparten.",
   "error_sharing_onedrive_choice_failed": "No se pudo guardar tu elección: {detail}",
   "library_unopened_shares_one": "{folder} no se comparte porque el archivo de configuración de emberd no la indica. Añádela a shared o browse_under dentro de [folders] y luego reinicia emberd.",
-  "library_unopened_shares_other": "{count} carpetas no se comparten porque el archivo de configuración de emberd no las indica ({folders}). Añádelas a shared o browse_under dentro de [folders] y luego reinicia emberd."
+  "library_unopened_shares_other": "{count} carpetas no se comparten porque el archivo de configuración de emberd no las indica ({folders}). Añádelas a shared o browse_under dentro de [folders] y luego reinicia emberd.",
+  "library_explorer_synced": "Se omite: lo sincroniza OneDrive o un programa similar. Puedes cambiarlo en Ajustes → Biblioteca."
 }

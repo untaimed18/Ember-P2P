@@ -118,6 +118,10 @@ pub struct ShareBrowserEntry {
     /// is why it is [`ShareBrowserStatus::Blocked`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub never_shared: bool,
+    /// Synced by OneDrive or its like, and left out for now with all in it
+    /// (`sharing::cloud`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -531,6 +535,7 @@ fn entry_from_stored(
             shared_count: None,
             library_unshared: false,
             never_shared: false,
+            synced: false,
         },
         Location::Path(path) => {
             let share_status = if stored.kind == ShareBrowserKind::File {
@@ -585,6 +590,7 @@ fn entry_from_stored(
                 shared_count,
                 library_unshared,
                 never_shared,
+                synced: false,
             }
         }
     }
@@ -623,6 +629,8 @@ struct PendingChild {
     letter: Option<String>,
     name: String,
     size: Option<u64>,
+    /// See [`ShareBrowserEntry::synced`].
+    synced: bool,
 }
 
 fn special_folder_children() -> Vec<PendingChild> {
@@ -646,6 +654,7 @@ fn special_folder_children() -> Vec<PendingChild> {
             letter: None,
             name: name.to_string(),
             size: None,
+            synced: false,
         });
     };
     #[cfg(not(windows))]
@@ -698,6 +707,7 @@ fn browse_roots() -> Vec<PendingChild> {
                 kind: ShareBrowserKind::Folder,
                 letter: None,
                 size: None,
+                synced: false,
             }
         })
         .collect()
@@ -809,6 +819,7 @@ fn this_pc_children() -> Vec<PendingChild> {
             letter: Some(letter.to_string()),
             name: format!("{letter}:"),
             size: None,
+            synced: false,
         });
     }
     #[cfg(not(windows))]
@@ -821,6 +832,7 @@ fn this_pc_children() -> Vec<PendingChild> {
                 letter: None,
                 name: "/".to_string(),
                 size: None,
+                synced: false,
             });
         }
     }
@@ -903,6 +915,7 @@ fn list_child_dirs(parent: &Path, data_dir: &Path) -> Result<(Vec<PendingChild>,
                 letter: None,
                 name: name_str,
                 size: None,
+                synced: crate::sharing::cloud::holds(&meta),
             });
         } else if file_type.is_file() {
             if is_excluded_share_file_name(&path) {
@@ -918,6 +931,7 @@ fn list_child_dirs(parent: &Path, data_dir: &Path) -> Result<(Vec<PendingChild>,
                 letter: None,
                 name: name_str,
                 size: Some(meta.len()),
+                synced: crate::sharing::cloud::holds(&meta),
             });
         }
     }
@@ -946,6 +960,7 @@ fn register_children(
     // a `browse_under` folder named twice. The page fails on a repeated id.
     let mut listed = HashSet::with_capacity(pending.len());
     for child in pending {
+        let synced = child.synced;
         let stored = StoredEntry {
             location: child.location,
             kind: child.kind,
@@ -963,7 +978,16 @@ fn register_children(
             .get(&id)
             .expect("just inserted")
             .clone();
-        out.push(entry_from_stored(id, &stored, session));
+        let mut entry = entry_from_stored(id, &stored, session);
+        if synced {
+            entry.synced = true;
+            entry.library_unshared = false;
+            // Picked by itself, it would be left out all the same.
+            if entry.kind == ShareBrowserKind::File {
+                entry.share_status = ShareBrowserStatus::Blocked;
+            }
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -2272,6 +2296,7 @@ mod tests {
             kind,
             letter: None,
             size: None,
+            synced: false,
         };
         let listed = register_children(
             &mut session,
@@ -2281,6 +2306,27 @@ mod tests {
         .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "Downloads");
+    }
+
+    /// A synced file cannot be picked while such files are left out. A folder
+    /// can: the user is asked about what is in it once it is shared.
+    #[test]
+    fn a_synced_file_cannot_be_picked_and_a_synced_folder_can() {
+        let mut session = ShareBrowserSession::new(1, Vec::new(), PathBuf::from("/ember"));
+        let around = Path::new(if cfg!(windows) { r"C:\ember-synced" } else { "/ember-synced" });
+        let place = |kind, name: &str| PendingChild {
+            name: name.to_string(),
+            location: Location::Path(around.join(name)),
+            kind,
+            letter: None,
+            size: None,
+            synced: true,
+        };
+        let pending = vec![place(ShareBrowserKind::Folder, "Folder"), place(ShareBrowserKind::File, "a.txt")];
+        let listed = register_children(&mut session, 0, pending).unwrap();
+        assert!(listed.iter().all(|entry| entry.synced));
+        assert_ne!(listed[0].share_status, ShareBrowserStatus::Blocked);
+        assert_eq!(listed[1].share_status, ShareBrowserStatus::Blocked);
     }
 
     #[test]

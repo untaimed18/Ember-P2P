@@ -5755,5 +5755,6 @@
   "settings_share_onedrive_hint": "Applies to files inside the folders you share. Files stored only online are never shared.",
   "error_sharing_onedrive_choice_failed": "Could not save your choice: {detail}",
   "library_unopened_shares_one": "{folder} isn't shared, because emberd's config file doesn't name it. Add it to shared or browse_under in [folders], then restart emberd.",
-  "library_unopened_shares_other": "{count} folders aren't shared, because emberd's config file doesn't name them ({folders}). Add them to shared or browse_under in [folders], then restart emberd."
+  "library_unopened_shares_other": "{count} folders aren't shared, because emberd's config file doesn't name them ({folders}). Add them to shared or browse_under in [folders], then restart emberd.",
+  "library_explorer_synced": "Left out: synced by OneDrive or a similar program. You can change this in Settings → Library."
 }

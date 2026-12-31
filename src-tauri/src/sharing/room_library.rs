@@ -149,16 +149,31 @@ pub fn all_folders() -> Vec<String> {
 pub fn holds(path: &Path) -> bool {
     let path = path.to_string_lossy();
     let inside = |folder: &String| crate::security::path_within_dir(&path, folder);
-    libraries().read().values().flat_map(|library| library.folders.iter()).any(inside) || ASIDE.read().iter().any(inside)
+    if libraries().read().values().flat_map(|library| library.folders.iter()).any(inside) {
+        return true;
+    }
+    let (aside, named) = &*ASIDE.read();
+    held_aside(&path, aside, named)
+}
+
+/// Whether `path` is in one of the folders `aside`, and in none of those `named`
+/// that is it or lies inside it.
+fn held_aside(path: &str, aside: &[String], named: &[String]) -> bool {
+    use crate::security::path_within_dir as within;
+    aside
+        .iter()
+        .filter(|folder| within(path, folder))
+        .any(|folder| !named.iter().any(|named| within(path, named) && within(named, folder)))
 }
 
 /// The folders out of their libraries for now
-/// (`Database::set_room_library_folder_aside`).
-static ASIDE: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// (`Database::set_room_library_folder_aside`), and those `emberd`'s config
+/// names to share with everyone, which goes over their having been in one.
+static ASIDE: RwLock<(Vec<String>, Vec<String>)> = RwLock::new((Vec::new(), Vec::new()));
 
 /// Before the first walk of the shared folders, as [`load`].
-pub fn set_aside(folders: Vec<String>) {
-    *ASIDE.write() = folders;
+pub fn set_aside(folders: Vec<String>, named: Vec<String>) {
+    *ASIDE.write() = (folders, named);
 }
 
 /// Whether the download folder `folder` would be, hold or sit inside a folder
@@ -871,6 +886,24 @@ mod tests {
         assert!(library.serves_from(&holding));
         library.folders.clear();
         assert!(!library.serves_from(&holding));
+    }
+
+    /// What the config names is shared again, and nothing around it, nor a
+    /// folder further in that was in a library by itself.
+    #[test]
+    fn a_folder_the_config_names_is_let_out_of_the_one_set_aside_around_it() {
+        let folders = |list: &[&str]| list.iter().map(|folder| folder.to_string()).collect::<Vec<_>>();
+        let held = |path: &str, aside: &[&str], named: &[&str]| held_aside(path, &folders(aside), &folders(named));
+        assert!(held("/srv/private/a.txt", &["/srv/private"], &[]));
+        assert!(!held("/srv/private/a.txt", &["/srv/private"], &["/srv/private"]));
+        assert!(!held("/srv/private/open/a.txt", &["/srv/private"], &["/srv/private/open"]));
+        assert!(held("/srv/private/a.txt", &["/srv/private"], &["/srv/private/open"]));
+        assert!(held("/srv/private/a.txt", &["/srv/private"], &["/srv"]), "sharing what is around it opens nothing");
+        assert!(held(
+            "/srv/private/open/inner/a.txt",
+            &["/srv/private", "/srv/private/open/inner"],
+            &["/srv/private/open"]
+        ));
     }
 
     #[test]

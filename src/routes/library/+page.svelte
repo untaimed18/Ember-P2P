@@ -1356,7 +1356,6 @@
       getUnapprovedSharedFolders().catch(() => undefined),
       // Like the two above: a failure keeps the categories shown.
       getFileCategories().catch(() => undefined),
-      getUnsharedDownloadsFolder().catch(() => undefined),
       getOnlineOnlyCount().catch(() => undefined),
       getPartlySharedFolders().catch(() => undefined),
       getCloudFilesToAskAbout().catch(() => undefined),
@@ -1365,6 +1364,14 @@
     // up the list.
     void getSharingHeldBack()
       .then((held) => { if (mounted) sharingHeldBack = held; })
+      .catch(() => {});
+    // Nor may this one: it looks at the folder, which can be on a network drive
+    // that is down.
+    void getUnsharedDownloadsFolder()
+      .then((folder) => {
+        if (!mounted || gen !== loadGen) return;
+        unsharedDownloads = folder === dismissedDownloadsFolder() ? null : folder;
+      })
       .catch(() => {});
     // The watchdog must not discard the in-flight result. A large library can
     // take longer than 5s, and racing Promise.race used to drop that payload
@@ -1380,7 +1387,7 @@
       }
     }, 5000);
     try {
-      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newUnsharedDownloads, newOnlineOnly, newPartlyShared, newCloudFiles] = await work;
+      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newOnlineOnly, newPartlyShared, newCloudFiles] = await work;
       if (!mounted || gen !== loadGen) return;
       folders = newFolders;
       if (newFileCategories && !sameFileCategories(fileCategories, newFileCategories)) {
@@ -1401,9 +1408,6 @@
       filesEtag = snapshot.etag;
       folderPriorities = newPriorities;
       scanTruncated = newScanTruncated;
-      if (newUnsharedDownloads !== undefined) {
-        unsharedDownloads = newUnsharedDownloads === dismissedDownloadsFolder() ? null : newUnsharedDownloads;
-      }
       // Not a count from before an answer that is being saved.
       if (newCloudFiles !== undefined && !answeringCloud) cloudFilesToAsk = newCloudFiles;
       if (newOnlineOnly !== undefined) onlineOnlyCount = newOnlineOnly === dismissedOnlineOnly() ? 0 : newOnlineOnly;
@@ -10035,11 +10039,16 @@
     .library-filter-row {
       align-items: stretch;
     }
-    .filter-search-wrap,
-    .filter-type {
+    .filter-search-wrap {
       max-width: none;
       width: 100%;
     }
+    .filter-type {
+      flex: 1 1 130px;
+      max-width: none;
+    }
+    /* The page scrolls to the list, which otherwise had no height left. */
+    .shared-layout { flex-shrink: 0; min-height: max(240px, 70vh); }
     .inline-stats { display: none; }
     /* No room for the sidebar beside the table: it slides out over it from
        the header's Shared Folders button. */

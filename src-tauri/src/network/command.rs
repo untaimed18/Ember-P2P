@@ -633,7 +633,8 @@ async fn handle_command_inner(
                     .as_ref()
                     .and_then(|f| f.file_extension.clone()),
                 min_availability: search_filters.as_ref().and_then(|f| f.min_availability),
-                server_ip: state.server_addr.map(|a| a.ip().to_string()),
+                // Not one still being connected to, which is not asked.
+                server_ip: state.server_addr.filter(|_| state.server_connected).map(|a| a.ip().to_string()),
                 exclude_hashes: exclude_hashes.iter().cloned().collect(),
                 cleanup_strings: crate::search::cleanup::parse_cleanup_strings(&settings.filename_cleanups),
                 // Seeded with the library hashes the caller resolved, so every
@@ -799,7 +800,9 @@ async fn handle_command_inner(
             }
             // Only while connected, as eMule's global search. The page says a
             // search with no server and no KAD runs on Ember alone, and this
-            // sent its words to every server in the list all the same.
+            // sent its words to every server in the list all the same. Search
+            // More asks them once there is one.
+            let servers_later = legs.udp && !state.server_connected;
             if !state.server_connected {
                 legs.udp = false;
             }
@@ -918,7 +921,7 @@ async fn handle_command_inner(
             }
 
             // --- UDP global search ---
-            if legs.udp {
+            if legs.udp || servers_later {
                 active_request.udp_search_expr = search_expr.clone();
                 active_request.udp_search_expr_32 =
                     if kad::messages::search_expression_uses_64bit(&search_expr) {
@@ -931,11 +934,14 @@ async fn handle_command_inner(
                     } else {
                         None
                     };
+            }
+            if legs.udp {
                 let mut dropped = 0usize;
                 for (packet, addr) in udp_search_packets(
                     state,
                     &search_expr,
                     active_request.udp_search_expr_32.as_deref(),
+                    true,
                 ) {
                     if state.udp_search_queue.len() >= MAX_UDP_SEARCH_QUEUE {
                         dropped = dropped.saturating_add(1);

@@ -26,7 +26,7 @@ https://www.reddit.com/r/EmberP2P/
 Ember is a ground-up rewrite of the eMule concept using modern technologies:
 
 - **Rust backend** — Memory-safe, async networking powered by Tokio. No buffer overflows, no dangling pointers, no data races. The entire protocol stack (KAD DHT, eD2K client/server, obfuscation, credits) is implemented in safe Rust.
-- **Lightweight shell** — Tauri v2 produces a small, fast desktop app (~15 MB installed) without bundling a full browser engine. The frontend is a SvelteKit SPA that communicates with the Rust backend over Tauri's IPC bridge.
+- **Lightweight shell** — Tauri v2 produces a small, fast desktop app (about 25 MB to download on Windows) without bundling a full browser engine. The frontend is a SvelteKit SPA that communicates with the Rust backend over Tauri's IPC bridge.
 - **Full protocol compliance** — Ember speaks the same KAD and eD2K wire protocols as eMule 0.50a and compatible clients (aMule, eMule Xtreme, etc.). It participates in the same network, finds the same sources, and respects the same credit system. Your downloads and uploads work alongside every other eMule-family client.
 - **A network of its own** — On top of that compatibility, Ember runs the [Ember Network](#ember-network): its own Kademlia DHT over an encrypted Noise transport, with no directory server, no tracker, and no shipped seed list. Peers join through the networks they are already on.
 - **Modern UI** — A responsive, dark-mode-first interface with real-time transfer monitoring, inline search spam detection, virtual-scrolling tables, and a first-time setup wizard.

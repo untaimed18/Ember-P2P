@@ -1441,11 +1441,13 @@ pub(super) async fn handle_inbound_channel_gossip(
         {
             return;
         }
+        // As of when they signed it: a member can pass on one kept from while we
+        // were away, whose moderator may have left long ago.
         note_channel_member_alive(
             state,
             gossip.channel_id,
             &sender_pk,
-            chrono::Utc::now().timestamp(),
+            gossip.timestamp.min(chrono::Utc::now().timestamp()),
             gossip.timestamp,
         );
         // Same author budget as chat: a moderator spraying ban/unban actions

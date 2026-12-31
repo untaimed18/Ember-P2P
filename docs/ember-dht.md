@@ -778,8 +778,8 @@ constants, corrects §9.2's heartbeat names, notes the per-node lookup stall
 script's `bash` may be WSL's, whose Python lacks WeasyPrint; running its one
 `python -m weasyprint` line with the GTK runtime on `PATH` does the same.
 
-*Corrected for 1.9.2*, after comparing it with the code; the PDF still has to be
-rebuilt. The spec now says that a request inside `IK_INIT` waits for a frame that
+*Corrected for 1.9.2*, after comparing it with the code, and the PDF rebuilt. The
+spec now says that a request inside `IK_INIT` waits for a frame that
 proves the address, and that a control `PING` must be answered (§4.2, §4.4);
 gives the transport nonce's byte order (§4.1), the 174-byte callback trailer and
 the bytes an endorsement signs (§7.2), and record types 4 and 5 (§7); and

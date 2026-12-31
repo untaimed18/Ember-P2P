@@ -76,7 +76,8 @@ USER emberd
 # tini passes `docker stop`'s signal on, so Ember saves and stops cleanly.
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/emberd/emberd"]
 # Unhealthy once the network has stopped, though the pages still answer. A
-# large library takes a while to open at the start.
-HEALTHCHECK --interval=60s --timeout=10s --start-period=5m --retries=3 \
+# large library, or a database a new version changes, takes a while to open at
+# the start, and it is healthy from its first answer on.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30m --retries=3 \
   CMD ["/opt/emberd/emberd", "ctl", "health"]
 STOPSIGNAL SIGTERM
