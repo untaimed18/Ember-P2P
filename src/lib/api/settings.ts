@@ -258,6 +258,17 @@ export async function takePendingEmberDefaultOnNotice(): Promise<boolean> {
 }
 
 /**
+ * Consume what startup found damaged and replaced: where the original of the
+ * settings, and of the database, was kept, each null when nothing was.
+ */
+export async function takePendingRecoveryNotices(): Promise<{
+  config_backup: string | null;
+  database_backup: string | null;
+}> {
+  return invoke('take_pending_recovery_notices');
+}
+
+/**
  * Consume the one-shot notice that a staged profile restore failed or is
  * still waiting. Sticky, because the user needs to open Settings → Backup
  * to retry or discard.

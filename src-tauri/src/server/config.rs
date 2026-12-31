@@ -25,6 +25,7 @@ struct FileConfig {
     data_dir: Option<PathBuf>,
     key_file: Option<PathBuf>,
     resource_dir: Option<PathBuf>,
+    check_for_updates: Option<bool>,
     #[serde(default)]
     web: WebFile,
     #[serde(default)]
@@ -90,6 +91,8 @@ pub struct Config {
     /// (`auth::Auth::learn_hosts`).
     pub hosts: Option<Vec<String>>,
     pub folders: Folders,
+    /// Whether to look for a new version once a day, to say so.
+    pub check_for_updates: bool,
 }
 
 impl Config {
@@ -205,6 +208,10 @@ fn resolve(
         tls,
         hosts,
         folders,
+        check_for_updates: match var("EMBERD_CHECK_FOR_UPDATES") {
+            Some(value) => parse_switch("EMBERD_CHECK_FOR_UPDATES", &value.to_string_lossy())?,
+            None => file.check_for_updates.unwrap_or(true),
+        },
     };
     check_folders(&config)?;
     Ok(config)
@@ -447,6 +454,12 @@ mod tests {
         assert_eq!(allowed("[folders]\nallow_delete = true", &[("EMBERD_ALLOW_DELETE", "no")]), Ok(false));
         assert_eq!(allowed("", &[("EMBERD_ALLOW_DELETE", "True")]), Ok(true));
         assert!(allowed("", &[("EMBERD_ALLOW_DELETE", "maybe")]).is_err());
+        let checks = |text: &str, env: &[(&str, &str)]| {
+            resolve(file(text), None, &with_env(env)).map(|c| c.check_for_updates)
+        };
+        assert_eq!(checks("", &[]), Ok(true));
+        assert_eq!(checks("check_for_updates = false", &[]), Ok(false));
+        assert_eq!(checks("", &[("EMBERD_CHECK_FOR_UPDATES", "off")]), Ok(false));
     }
 
     #[test]

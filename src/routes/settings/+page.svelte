@@ -192,23 +192,12 @@
   import { isServer } from '$lib/runtime';
   import { binIsRecycleBin } from '$lib/platform';
   import { changePassword, logOut } from '$lib/runtime/web/session';
+  import { readServerOverview, type ServerOverview } from '$lib/serverOverview';
   import { askForBrowserNotifications, browserNotificationState } from '$lib/notifications';
 
   const appVersion = import.meta.env.VITE_APP_VERSION;
   const appLicense = import.meta.env.VITE_APP_LICENSE;
 
-  /** emberd's "This server" section: how it was started (`server_overview`). */
-  interface ServerOverview {
-    version: string;
-    config_file: string | null;
-    data_folder: string;
-    web_address: string;
-    https: boolean;
-    download_folder: string | null;
-    shared_folders: string[];
-    browse_under: string[];
-    min_password_chars: number;
-  }
   let serverOverview = $state<ServerOverview | null>(null);
   let currentPassword = $state('');
   let newPassword = $state('');
@@ -221,7 +210,7 @@
 
   onMount(() => {
     if (!isServer) return;
-    invoke<ServerOverview | null>('server_overview')
+    readServerOverview()
       .then((overview) => (serverOverview = overview))
       .catch((e) => console.error('Failed to read how emberd was started:', e));
   });
@@ -3880,6 +3869,12 @@
             {@const overview = serverOverview}
             <div class="settings-group">
               <h4 class="subsection-title">{m.server_settings_group_config()}</h4>
+              {#if overview.new_version}
+                <p class="backup-callout" role="note">
+                  <span class="backup-callout-icon" aria-hidden="true">!</span>
+                  <span>{m.server_new_version({ version: overview.new_version, current: overview.version })}</span>
+                </p>
+              {/if}
               <span class="hint">{m.server_settings_config_hint()}</span>
               <div class="field">
                 <span class="field-label">{m.server_settings_web_address()}</span>

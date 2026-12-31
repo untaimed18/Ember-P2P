@@ -656,11 +656,9 @@
   "layout_settings_load_error": "Não foi possível carregar as configurações. Reinicie o aplicativo.",
   "layout_settings_load_error_detail": "Não foi possível carregar as configurações: {detail}. Reinicie o aplicativo.",
   "layout_init_failed": "Uma parte do Ember não iniciou corretamente. Reinicie o Ember para corrigir.",
-  "layout_config_corrupt": "Seu arquivo de configurações estava corrompido e foi restaurado para os padrões.",
   "layout_config_corrupt_backup": "Seu arquivo de configurações estava corrompido e foi restaurado para os padrões. Um backup do original foi salvo em {path}.",
   "layout_channels_recovered_one": "{count} canal seu foi restaurado neste dispositivo.",
   "layout_channels_recovered_other": "{count} canais seus foram restaurados neste dispositivo.",
-  "layout_db_corrupt": "O banco de dados do Ember estava danificado e foi substituído por um vazio. Seus amigos, histórico de chat, canais em que você entrou, créditos de upload e lista de downloads podem estar faltando. Se você tiver um backup do perfil, restaure-o em Configurações → Backup e importação.",
   "layout_known_met_unreadable": "O Ember não conseguiu ler a lista de arquivos compartilhados (known.met), então nesta sessão não compartilha nada publicamente e só envia para amigos, o que mantém privados os arquivos só para amigos. Reinicie o Ember. Se isso voltar a acontecer e o log disser que não foi possível ler known_paths.dat (“known_paths.dat could not be read”), feche o Ember e exclua known_paths.dat da pasta de dados do Ember. O compartilhamento volta a funcionar, mas arquivos alterados desde a última execução do Ember podem perder a configuração de não compartilhado ou só para amigos, então confira-os na Biblioteca. Caso contrário, informe o problema com os arquivos de log da pasta logs, dentro da pasta de dados do Ember.",
   "layout_known_met_reset": "A lista de arquivos compartilhados do Ember (known.met) estava danificada ou ausente, então o Ember começou uma nova (qualquer cópia danificada fica ao lado dela). Para manter privados os arquivos só para amigos, o Ember agora compartilha apenas os arquivos que você escolheu compartilhar. Todo o resto, inclusive arquivos adicionados depois, fica sem compartilhar até você compartilhá-lo de novo na Biblioteca, e então o Ember recalcula os hashes.",
   "layout_download_folder_unavailable": "Os downloads estão em espera: o Ember não consegue gravar na pasta de downloads ou na que você escolheu para os arquivos concluídos ou não concluídos. Verifique se a pasta existe e se você tem permissão de gravação, ou escolha outra em Configurações → Transferências.",
@@ -5713,5 +5711,6 @@
   "server_restore_web_password_hint": "A senha que você usa para entrar nesta página, não a senha do backup. Ela é pedida de novo porque uma restauração substitui a identidade e as configurações deste Ember.",
   "error_server_confirm_password_needed": "Digite também a senha da interface web.",
   "error_server_confirm_wrong_password": "Essa não é a senha da interface web.",
-  "error_sharing_delete_not_downloaded": "O emberd só exclui arquivos da pasta de downloads dele. Para que ele também possa excluir outros, defina allow_delete como true em [folders] no arquivo de configuração dele."
+  "error_sharing_delete_not_downloaded": "O emberd só exclui arquivos da pasta de downloads dele. Para que ele também possa excluir outros, defina allow_delete como true em [folders] no arquivo de configuração dele.",
+  "server_new_version": "O emberd {version} está disponível. Este servidor usa a versão {current}. Atualize o emberd do jeito que você o instalou: com um pacote, uma imagem Docker ou um download mais recente."
 }

@@ -976,18 +976,30 @@ impl std::fmt::Display for UpdaterDeadlineExceeded {
 
 impl std::error::Error for UpdaterDeadlineExceeded {}
 
-/// emberd: share the newest signed release while release sharing is on. It
-/// has no updater, so this is the check the desktop app's updater makes for
-/// it, with the manifest and its signature fetched and verified the same way.
+/// emberd: the newest signed release, by its version if that is newer than
+/// this emberd, and shared while release sharing is on. It has no updater, so
+/// this is the check the desktop app's updater makes for it, with the manifest
+/// and its signature fetched and verified the same way.
+#[cfg(feature = "server")]
+pub(crate) async fn look_for_release(app: &AppHandle) -> Result<Option<String>> {
+    let Some((manifest, public_key)) = newest_signed_release().await? else {
+        return Ok(None);
+    };
+    if crate::release_share::seed_folder().is_some() {
+        spawn_seed(app, &manifest, &public_key);
+    }
+    let newer = Version::parse(&manifest.version)? > Version::parse(env!("CARGO_PKG_VERSION"))?;
+    Ok(newer.then(|| manifest.version.clone()))
+}
+
+/// The same at once, when release sharing was just turned on.
 #[cfg(feature = "server")]
 pub(crate) async fn seed_newest_release(app: &AppHandle) {
     if crate::release_share::seed_folder().is_none() {
         return;
     }
-    match newest_signed_release().await {
-        Ok(Some((manifest, public_key))) => spawn_seed(app, &manifest, &public_key),
-        Ok(None) => {}
-        Err(error) => tracing::warn!("Release sharing: could not check for a new release: {error:#}"),
+    if let Err(error) = look_for_release(app).await {
+        tracing::warn!("Release sharing: could not check for a new release: {error:#}");
     }
 }
 

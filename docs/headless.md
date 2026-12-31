@@ -78,6 +78,7 @@ names a download folder, downloads go to `/var/lib/emberd/Downloads/Ember`.
 
 ```sh
 docker run -d --name emberd --restart unless-stopped --stop-timeout 60 \
+  --log-opt max-size=10m --log-opt max-file=3 \
   -p 4711:4711 -p 4662:4662/tcp -p 4662:4662/udp -p 4672:4672/udp \
   -v emberd-data:/data -v /srv/downloads:/downloads ghcr.io/untaimed18/emberd
 docker logs emberd
@@ -92,6 +93,8 @@ from the host must be writable by uid 1000 (`sudo chown -R 1000:1000
 /srv/downloads`), or run the container as the folder's owner with `--user`.
 `--stop-timeout 60` gives Ember time to save on `docker stop`, where Docker's
 default ten seconds can cut it off; in Compose that is `stop_grace_period: 60s`.
+The two `--log-opt` keep Docker's own copy of the log to 30 MB, where it would
+otherwise grow for as long as the container exists.
 If you set `EMBERD_LISTEN`, give it an address as well as the port
 (`0.0.0.0:8080`): a bare port listens only inside the container. To share a
 folder, mount it and name it:
@@ -196,6 +199,7 @@ list with comments.
 | `data_dir` | `EMBER_DATA_DIR` | the desktop app's data folder for the user |
 | `key_file` | `EMBERD_KEY_FILE` | `<data_dir>/emberd-secret.key` |
 | `resource_dir` | `EMBERD_RESOURCE_DIR` | beside the program if `web/` is there, else `/usr/share/emberd` |
+| `check_for_updates` | `EMBERD_CHECK_FOR_UPDATES` | `true`: asks GitHub soon after the start and then once a day for a new version, and only says so. Release sharing, if turned on, asks hourly whatever this says |
 | `web.root` | `EMBERD_WEB_ROOT` | `<resource_dir>/web` |
 | `web.listen` | `EMBERD_LISTEN` | `127.0.0.1:4711` (a bare port means 127.0.0.1) |
 | `web.tls_cert`, `web.tls_key` | `EMBERD_TLS_CERT`, `EMBERD_TLS_KEY` | none: plain HTTP |
@@ -402,12 +406,44 @@ do.
   user the image runs as. Where it is refused `emberd` stays offline and logs
   why. In a container the interface is the container's own (`eth0`, or the VPN's
   when the container shares its network). A device taken down and made again,
-  as some VPN clients do to reconnect, takes a restart of `emberd`. An HTTP
+  as some VPN clients do to reconnect, takes a restart, which `emberd` does by
+  itself ([Running unattended](#running-unattended)). An HTTP
   proxy on loopback cannot be reached from a socket held to another device.
 - **Name lookups (DNS) are not kept on it.** They go through the system's
   resolver, which may ask a server outside the VPN; set the VPN's DNS servers
   on the host, or with `--dns` for a container. UPnP's search, made only when
   the interface is not a VPN's, is bound to its address alone.
+
+### Running unattended
+
+- **The web interface's address is taken before anything else starts,** so a
+  port in use stops `emberd` with exit code 1 without the networks going up and
+  down. It is listened on once Ember has started.
+- **Exit code 2 is for what another try does not mend:** the command line, the
+  config, or a database from a newer version. The unit does not start `emberd`
+  again after it.
+- **SIGTERM, SIGINT and SIGHUP stop it cleanly,** at any time once it has
+  started, during a restart in place too. Under `nohup` SIGHUP stays ignored.
+- **A renewed certificate is taken up within the hour.** `emberd` looks at when
+  the two files were written; a pair it cannot use leaves the old one in use,
+  with a warning. In Docker mount the folder rather than the two files, or the
+  container goes on seeing the old ones; for Let's Encrypt that is all of
+  `/etc/letsencrypt`, as `live/` holds links into `archive/`.
+- **A chosen network interface that comes back as another device,** as some
+  VPNs do to reconnect, takes a restart, which `emberd` does by itself once the
+  interface has been back for half a minute, at most every ten minutes, and not
+  while a restore or an import waits to be applied.
+- **What needs a person is in the log as well as on the page:** an interface
+  gone, little space left, bans that could not be read (Ember then stays offline
+  until someone accepts it on the page), a new version. Notices of damaged
+  settings or a replaced database wait for the first page that opens.
+- **The console names who used the web interface:** sign-ins, wrong passwords
+  and password changes show the address they came from, so mind that when you
+  share an excerpt of the journal. Peers' addresses, and everything in the log
+  files, stay pseudonymised. Behind a proxy it is the proxy's address.
+- **A day's log file stops at 100 MB,** and seven are kept.
+- **A backup sent for a restore is removed after a day,** and one made but not
+  fetched after two minutes.
 
 ### Folders and files
 

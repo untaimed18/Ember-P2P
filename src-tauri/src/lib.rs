@@ -1059,7 +1059,15 @@ pub(crate) fn init_process() -> Option<tracing_appender::non_blocking::WorkerGua
                 // also removes files left by versions that predate this.
                 .max_log_files(7)
                 .build(&log_dir)
-                .map(tracing_appender::non_blocking)
+                .map(|appender| {
+                    #[cfg(feature = "server")]
+                    let appender = {
+                        let today = log_dir.join(format!("ember.log.{}", chrono::Utc::now().format("%Y-%m-%d")));
+                        let written = std::fs::metadata(today).map_or(0, |meta| meta.len());
+                        security::logging::DailyLimit::new(appender, security::logging::MOST_LOG_A_DAY, written)
+                    };
+                    tracing_appender::non_blocking(appender)
+                })
                 .map_err(|error| error.to_string())
         }
         Err(error) => Err(error.to_string()),
@@ -1278,6 +1286,10 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         Database::new(&app_handle).map_err(|e| {
             tracing::error!("Failed to initialize database: {e:#}");
             let failure = storage::database::OpenFailure::of(&e);
+            #[cfg(feature = "server")]
+            if failure == storage::database::OpenFailure::NewerVersion {
+                server::needs_newer_version();
+            }
             let message = failure.message(&storage::paths::resolve_data_dir_with_app(&app_handle), &e);
             #[cfg(feature = "desktop")]
             show_fatal_startup_dialog(&message);
@@ -1350,16 +1362,48 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // there, nothing does (see `net_bind`).
     net_bind::configure(&settings.bind_interface, &settings.bind_interface_name);
     if net_bind::is_configured() {
-        crate::host::async_runtime::spawn(async {
+        #[cfg(feature = "server")]
+        let watching = app_handle.clone();
+        crate::host::async_runtime::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+            let mut before = net_bind::status().state;
+            #[cfg(feature = "server")]
+            let (started, mut looks, mut held_back) = (std::time::Instant::now(), 0u32, false);
             loop {
                 tick.tick().await;
-                let before = net_bind::binding();
-                let now = crate::host::async_runtime::spawn_blocking(net_bind::refresh)
-                    .await
-                    .unwrap_or(before);
-                if now != before {
-                    tracing::info!("Chosen network interface: {}", net_bind::status().state);
+                let _ = crate::host::async_runtime::spawn_blocking(net_bind::refresh).await;
+                let now = net_bind::status();
+                if now.state != before {
+                    before = now.state;
+                    match now.state {
+                        "lost" => tracing::warn!("The network interface {} is gone; nothing goes out until it is back", now.name),
+                        "changed" => tracing::warn!(
+                            "The network interface {} is back, but at another address or as a new device; Ember stays offline until it restarts",
+                            now.name
+                        ),
+                        state => tracing::info!("Chosen network interface: {state}"),
+                    }
+                }
+                #[cfg(feature = "server")]
+                {
+                    looks = if now.state == "changed" { looks.saturating_add(1) } else { 0 };
+                    if server::restart_for_interface(looks, started.elapsed()) {
+                        // Starting again applies a restore or an import, which
+                        // waits for someone to say when.
+                        let dir = storage::paths::resolve_data_dir();
+                        if !commands::backup::pending_restore_still_staged(&dir)
+                            && emule_import::read_manifest(&dir).is_none()
+                        {
+                            tracing::warn!("Restarting emberd to use {} again", now.name);
+                            watching.exit(server::RESTART);
+                            return;
+                        }
+                        if !std::mem::replace(&mut held_back, true) {
+                            tracing::warn!(
+                                "emberd does not restart by itself, as that would apply the restore or import that is waiting"
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -1526,6 +1570,11 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     } else {
         let reason = policy_failures.join("; ");
         tracing::warn!("Security policy reset required: {reason}");
+        #[cfg(feature = "server")]
+        tracing::error!(
+            "Ember stays OFFLINE until someone opens the web interface and accepts what was lost: the bans or \
+             reputations it kept could not be read"
+        );
         security::policy::SecurityPolicyGate::blocked(data_dir.clone(), reason, policy_scope)
     });
 
@@ -1715,6 +1764,10 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
         background_scan_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         quit_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_close_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        pending_recovery_notices: Arc::new(parking_lot::Mutex::new(app_state::RecoveryNotices {
+            config_backup: corrupt_backup.map(|path| path.to_string_lossy().into_owned()),
+            database_backup: db_corrupt_backup.map(|path| path.to_string_lossy().into_owned()),
+        })),
         pending_ember_default_on_notice: Arc::new(std::sync::atomic::AtomicBool::new(
             ember_default_on_applied,
         )),
@@ -1783,33 +1836,6 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
             sharing::feed_shares::reconcile(&handle, &[]).await;
         });
     }
-    if let Some(bak) = corrupt_backup {
-        let emit_handle = app_handle.clone();
-        crate::host::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            let _ = emit_handle.emit(
-                "config-corrupt-recovered",
-                serde_json::json!({ "backup_path": bak.to_string_lossy().to_string() }),
-            );
-        });
-    }
-    if let Some(bak) = db_corrupt_backup {
-        let emit_handle = app_handle.clone();
-        crate::host::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            let _ = emit_handle.emit(
-                "db-corrupt-recovered",
-                serde_json::json!({ "backup_path": bak.to_string_lossy().to_string() }),
-            );
-        });
-    }
-    // No delayed emit for this one: it is latched in `AppState` above
-    // and the layout drains it once its listeners are up. The recovery
-    // notices beside it still race a slow cold start — an event fired
-    // three seconds in is simply dropped if the webview has not
-    // resolved `listen()` yet — but they can be re-derived from the
-    // `.bak` files on disk, whereas this migration is one-shot and
-    // already persisted, so a lost notice is lost for good.
     if !security_policy.is_loaded() {
         let emit_handle = app_handle.clone();
         let status = security_policy.status();

@@ -14,6 +14,72 @@ pub mod logging {
     use regex::{Captures, Regex};
     use tracing_subscriber::fmt::MakeWriter;
 
+    /// The target of emberd's log lines about who used its web interface and
+    /// where that is, whose addresses its console shows: an operator cannot
+    /// keep out, or even tell apart, someone named only by a pseudonym. For
+    /// addresses emberd saw or was given, never for text a client sent.
+    #[cfg(any(feature = "server", test))]
+    pub const ACCESS_TARGET: &str = "ember_lib::server::access";
+    #[cfg(not(any(feature = "server", test)))]
+    const ACCESS_TARGET: &str = "ember_lib::server::access";
+
+    /// The most a day's log file takes on emberd. Something going wrong many
+    /// times a second would fill the disk its downloads are on.
+    #[cfg(feature = "server")]
+    pub const MOST_LOG_A_DAY: u64 = 100 * 1024 * 1024;
+
+    /// Writes to a daily log until it has [`MOST_LOG_A_DAY`], says so in it,
+    /// and drops the rest of that day's. The console is not held to it.
+    #[cfg(feature = "server")]
+    pub struct DailyLimit<W> {
+        inner: W,
+        most: u64,
+        day: i64,
+        written: u64,
+        full: bool,
+    }
+
+    #[cfg(feature = "server")]
+    impl<W: Write> DailyLimit<W> {
+        /// `written` is what today's file holds already.
+        pub fn new(inner: W, most: u64, written: u64) -> Self {
+            Self { inner, most, day: Self::today(), written, full: false }
+        }
+
+        /// The appender starts a new file by the same clock, in UTC.
+        fn today() -> i64 {
+            chrono::Utc::now().timestamp().div_euclid(24 * 60 * 60)
+        }
+
+        fn write_on(&mut self, day: i64, bytes: &[u8]) -> io::Result<()> {
+            if day != self.day {
+                (self.day, self.written, self.full) = (day, 0, false);
+            }
+            if self.full {
+                return Ok(());
+            }
+            if self.written.saturating_add(bytes.len() as u64) > self.most {
+                self.full = true;
+                return self.inner.write_all(b"The log is full for today; the rest is only on the console\n");
+            }
+            self.inner.write_all(bytes)?;
+            self.written += bytes.len() as u64;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "server")]
+    impl<W: Write> Write for DailyLimit<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.write_on(Self::today(), bytes)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
     #[derive(Clone)]
     pub struct PrivacyMakeWriter<M> {
         inner: M,
@@ -84,6 +150,12 @@ pub mod logging {
                 verbose: self.verbose,
                 keep_paths: self.keep_paths,
             }
+        }
+
+        fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+            let mut writer = self.make_writer();
+            writer.verbose |= self.keep_paths && meta.target() == ACCESS_TARGET;
+            writer
         }
     }
 
@@ -318,6 +390,57 @@ pub mod logging {
             assert!(shown.contains("/srv/downloads/Downloads"), "{shown}");
             assert!(!shown.contains("203.0.113.7") && shown.contains("<ip:"), "{shown}");
             assert!(!redact_normal_log(line).contains("/srv/downloads"), "the log file still hides it");
+        }
+
+        /// Who tried a password is shown on emberd's console alone, and
+        /// nothing else said there shows an address.
+        #[test]
+        fn only_the_console_names_who_used_the_web_interface() {
+            #[derive(Clone, Default)]
+            struct Kept(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+            impl Write for Kept {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    self.0.lock().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            impl<'a> MakeWriter<'a> for Kept {
+                type Writer = Kept;
+                fn make_writer(&'a self) -> Kept {
+                    self.clone()
+                }
+            }
+            use tracing_subscriber::{fmt, layer::SubscriberExt};
+            let (console, file) = (Kept::default(), Kept::default());
+            let to_console = PrivacyMakeWriter::keeping_paths(console.clone(), false);
+            let to_file = PrivacyMakeWriter::new(file.clone(), false);
+            let subscriber = tracing_subscriber::registry()
+                .with(fmt::layer().with_ansi(false).with_writer(to_console))
+                .with(fmt::layer().with_ansi(false).with_writer(to_file));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(target: ACCESS_TARGET, "A wrong password from 203.0.113.7");
+                tracing::warn!("A peer at 198.51.100.77");
+            });
+            let text = |kept: &Kept| String::from_utf8(kept.0.lock().clone()).unwrap();
+            assert!(text(&console).contains("203.0.113.7"), "{}", text(&console));
+            assert!(!text(&console).contains("198.51.100.77"));
+            assert!(!text(&file).contains("203.0.113.7") && text(&file).contains("<ip:"));
+        }
+
+        #[cfg(feature = "server")]
+        #[test]
+        fn a_days_log_stops_at_its_limit_and_the_next_starts_afresh() {
+            let mut log = DailyLimit::new(Vec::new(), 30, 12);
+            log.write_on(log.day, b"ten bytes\n").unwrap();
+            log.write_on(log.day, b"ten more..\n").unwrap();
+            log.write_on(log.day, b"dropped\n").unwrap();
+            let text = String::from_utf8(log.inner.clone()).unwrap();
+            assert!(text.starts_with("ten bytes\nThe log is full") && !text.contains("dropped"), "{text}");
+            log.write_on(log.day + 1, b"tomorrow\n").unwrap();
+            assert!(String::from_utf8(log.inner.clone()).unwrap().ends_with("tomorrow\n"));
         }
 
         #[test]

@@ -29,6 +29,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::auth::{Auth, Refusal};
 use crate::host::{AppHandle, Handler, Invoke, InvokeError};
+use crate::security::logging::ACCESS_TARGET;
 
 const SESSION_COOKIE: &str = "emberd_session";
 /// The header the web UI sends with every request that changes something.
@@ -802,10 +803,15 @@ async fn set_up(State(web): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
     .await
     {
         Ok(Ok(token)) => {
-            tracing::info!("The web interface's password was set from {ip}");
+            tracing::info!(target: ACCESS_TARGET, "The web interface's password was set from {ip}");
             signed_in(&web, &token)
         }
-        Ok(Err(e)) => refusal(e),
+        Ok(Err(e)) => {
+            if e == Refusal::WrongSetupCode {
+                tracing::warn!(target: ACCESS_TARGET, "A wrong setup code was given to the web interface from {ip}");
+            }
+            refusal(e)
+        }
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "server_internal", "Something went wrong"),
     }
 }
@@ -828,12 +834,12 @@ async fn log_in(State(web): State<Shared>, ConnectInfo(peer): ConnectInfo<Socket
     .await
     {
         Ok(Ok(token)) => {
-            tracing::info!("Logged in to the web interface from {ip}");
+            tracing::info!(target: ACCESS_TARGET, "Logged in to the web interface from {ip}");
             signed_in(&web, &token)
         }
         Ok(Err(e)) => {
             if e == Refusal::Wrong {
-                tracing::warn!("A wrong password was given to the web interface from {ip}");
+                tracing::warn!(target: ACCESS_TARGET, "A wrong password was given to the web interface from {ip}");
             }
             refusal(e)
         }
@@ -877,10 +883,15 @@ async fn change_password(
     });
     match changed.await {
         Ok(Ok(token)) => {
-            tracing::info!("The web interface's password was changed from {ip}");
+            tracing::info!(target: ACCESS_TARGET, "The web interface's password was changed from {ip}");
             signed_in(&web, &token)
         }
-        Ok(Err(e)) => refusal(e),
+        Ok(Err(e)) => {
+            if e == Refusal::Wrong {
+                tracing::warn!(target: ACCESS_TARGET, "A wrong password was given to change the web interface's from {ip}");
+            }
+            refusal(e)
+        }
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "server_internal", "Something went wrong"),
     }
 }
@@ -969,7 +980,7 @@ async fn confirmed_by_password(
     match checked.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(Refusal::Wrong)) => {
-            tracing::warn!("A wrong password was given for a backup or a restore from {ip}");
+            tracing::warn!(target: ACCESS_TARGET, "A wrong password was given for a backup or a restore from {ip}");
             Err(error("server_confirm_wrong_password", "That is not the web interface's password"))
         }
         Ok(Err(other)) => Err(refusal(other)),
@@ -1299,23 +1310,60 @@ pub(super) fn tls_acceptor(tls: &super::config::Tls) -> Result<tokio_rustls::Tls
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Listen for the web interface until `shutdown` fires.
+/// How often to look whether the certificate was renewed. Those that renew by
+/// themselves do so weeks before the old one ends.
+const CERTIFICATE_CHECK: Duration = Duration::from_secs(60 * 60);
+
+/// When the certificate and its key were last written, links followed.
+type CertificateTimes = [Option<std::time::SystemTime>; 2];
+
+fn certificate_times(tls: &super::config::Tls) -> CertificateTimes {
+    [&tls.cert, &tls.key].map(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok())
+}
+
+/// The certificate anew, if it was written since `seen`. One that cannot be
+/// used, as when only half of the pair is there yet, is tried again next time.
+/// Blocking.
+fn renewed_certificate(
+    tls: &super::config::Tls,
+    seen: CertificateTimes,
+) -> Option<Result<(tokio_rustls::TlsAcceptor, CertificateTimes), String>> {
+    let now = certificate_times(tls);
+    (now != seen).then(|| tls_acceptor(tls).map(|acceptor| (acceptor, now)))
+}
+
+/// Take the web interface's address, not listening on it yet: [`serve`] does.
+///
+/// The one socket `net_bind` does not place: it is for the operator, and must
+/// stay on this computer or the local network even while every connection to
+/// the networks is kept on a VPN.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn bind(listen: SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
+    let socket = if listen.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    // Past connections of an emberd just stopped do not hold the address. On
+    // Windows the option would let another program take it as well.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(listen)?;
+    Ok(socket)
+}
+
+/// Listen for the web interface on `socket` until `shutdown` fires.
 pub async fn serve(
     web: Shared,
     config: &super::config::Config,
+    socket: tokio::net::TcpSocket,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let acceptor = config.tls.as_ref().map(tls_acceptor).transpose()?;
-    // The one socket `net_bind` does not place: it is for the operator, and
-    // must stay on this computer or the local network even while every
-    // connection to the networks is kept on a VPN.
-    #[allow(clippy::disallowed_methods)]
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .map_err(|e| format!("Could not listen on {}: {e}", config.listen))?;
+    // Before it is read: one renewed meanwhile counts as new.
+    let mut certificate_seen = config.tls.as_ref().map(certificate_times);
+    let mut acceptor = config.tls.as_ref().map(tls_acceptor).transpose()?;
+    let mut certificate_check = tokio::time::interval(CERTIFICATE_CHECK);
+    certificate_check.tick().await;
+    let listener = socket.listen(1024).map_err(|e| format!("its address could not be listened on: {e}"))?;
     let router = router(web, &config.web_root);
     let scheme = if acceptor.is_some() { "https" } else { "http" };
-    tracing::info!("Web interface at {scheme}://{}", display_address(config.listen));
+    tracing::info!(target: ACCESS_TARGET, "Web interface at {scheme}://{}", display_address(config.listen));
     #[cfg(unix)]
     serve_control_socket(
         router.clone(),
@@ -1334,6 +1382,26 @@ pub async fn serve(
                     continue;
                 }
             },
+            _ = certificate_check.tick() => {
+                if let (Some(tls), Some(seen)) = (config.tls.clone(), certificate_seen) {
+                    let look = tokio::task::spawn_blocking(move || renewed_certificate(&tls, seen));
+                    // Nobody is let in meanwhile, so a drive that does not
+                    // answer is not waited for.
+                    let Ok(found) = tokio::time::timeout(Duration::from_secs(10), look).await else { continue };
+                    match found {
+                        Ok(Some(Ok((renewed, now)))) => {
+                            acceptor = Some(renewed);
+                            certificate_seen = Some(now);
+                            tracing::info!("The web interface uses its renewed certificate");
+                        }
+                        Ok(Some(Err(e))) => tracing::warn!(
+                            "The web interface keeps its old certificate, as the new one cannot be used: {e}"
+                        ),
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+                continue;
+            }
             _ = shutdown.changed() => return Ok(()),
         };
         let Some(peer_slot) = PeerSlot::take(&per_peer, peer.ip()) else {
@@ -1504,6 +1572,43 @@ mod tests {
         assert!(!same_origin(&headers(&[("origin", "http://box:4711")]), false, false), "no Host to match");
     }
 
+    /// A renewed certificate is taken up once both its halves are there.
+    #[test]
+    fn a_renewed_certificate_is_noticed_and_half_of_one_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("emberd-cert-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tls = super::super::config::Tls { cert: dir.join("cert.pem"), key: dir.join("key.pem") };
+        let pair = || {
+            let made = rcgen::generate_simple_self_signed(vec!["box".to_string()]).unwrap();
+            (made.cert.pem(), made.signing_key.serialize_pem())
+        };
+        let write = |path: &Path, text: &str, age: u64| {
+            std::fs::write(path, text).unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_secs(age);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        let (cert, key) = pair();
+        write(&tls.cert, &cert, 300);
+        write(&tls.key, &key, 300);
+        let seen = certificate_times(&tls);
+        assert!(renewed_certificate(&tls, seen).is_none(), "not written since");
+        let (cert, key) = pair();
+        write(&tls.cert, &cert, 200);
+        assert!(matches!(renewed_certificate(&tls, seen), Some(Err(_))), "the key is still the old one");
+        write(&tls.key, &key, 100);
+        let Some(Ok((_, now))) = renewed_certificate(&tls, seen) else { panic!("a whole new pair") };
+        assert!(renewed_certificate(&tls, now).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_address_in_use_is_found_before_anything_starts() {
+        let first = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = first.local_addr().unwrap();
+        let _listening = first.listen(1).unwrap();
+        assert!(bind(address).is_err());
+    }
+
     #[test]
     fn a_plain_page_of_the_same_name_is_not_this_server_over_https() {
         let from = |origin: &str| same_origin(&headers(&[("host", "box:4711"), ("origin", origin)]), false, true);
@@ -1643,6 +1748,7 @@ mod tests {
                 tls: None,
                 hosts: hosts.map(|hosts| hosts.iter().map(|host| host.to_string()).collect()),
                 folders: Default::default(),
+                check_for_updates: false,
             };
             let web = Arc::new(Web::new(AppHandle::new(dir.clone()), auth.clone(), &config));
             Site { router: router(web, &dir), dir, auth, setup_code }

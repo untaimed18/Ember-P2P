@@ -656,11 +656,9 @@
   "layout_settings_load_error": "App-Einstellungen konnten nicht geladen werden. Bitte starten Sie die App neu.",
   "layout_settings_load_error_detail": "App-Einstellungen konnten nicht geladen werden: {detail}. Bitte starten Sie die App neu.",
   "layout_init_failed": "Ein Teil von Ember ist nicht richtig gestartet. Starten Sie Ember neu, um das zu beheben.",
-  "layout_config_corrupt": "Ihre Einstellungsdatei war beschädigt und wurde auf die Standardwerte zurückgesetzt.",
   "layout_config_corrupt_backup": "Ihre Einstellungsdatei war beschädigt und wurde auf die Standardwerte zurückgesetzt. Eine Sicherung des Originals wurde unter {path} gespeichert.",
   "layout_channels_recovered_one": "{count} Kanal, der Ihnen gehört, wurde auf diesem Gerät wiederhergestellt.",
   "layout_channels_recovered_other": "{count} Kanäle, die Ihnen gehören, wurden auf diesem Gerät wiederhergestellt.",
-  "layout_db_corrupt": "Embers Datenbank war beschädigt und wurde durch eine leere ersetzt. Ihre Freunde, Ihr Chatverlauf, beigetretene Kanäle, Upload-Credits und die Downloadliste fehlen möglicherweise. Wenn Sie ein Profil-Backup haben, stellen Sie es unter Einstellungen → Backup & Import wieder her.",
   "layout_known_met_unreadable": "Ember konnte seine Liste freigegebener Dateien (known.met) nicht lesen und gibt daher in dieser Sitzung nichts öffentlich frei und lädt nur an Freunde hoch, damit Nur-für-Freunde-Dateien privat bleiben. Starten Sie Ember neu. Tritt das erneut auf und steht im Protokoll, dass known_paths.dat nicht gelesen werden konnte („known_paths.dat could not be read“), beenden Sie Ember und löschen Sie known_paths.dat aus Embers Datenordner. Danach funktioniert das Freigeben wieder, aber Dateien, die sich seit dem letzten Start von Ember geändert haben, können ihre Einstellung „nicht freigegeben“ oder „nur für Freunde“ verlieren; prüfen Sie sie in der Bibliothek. Andernfalls melden Sie das Problem zusammen mit den Protokolldateien aus dem Ordner „logs“ in Embers Datenordner.",
   "layout_known_met_reset": "Embers Liste freigegebener Dateien (known.met) war beschädigt oder fehlte, daher hat Ember eine neue begonnen (eine beschädigte Kopie wird daneben aufbewahrt). Damit Nur-für-Freunde-Dateien privat bleiben, gibt Ember jetzt nur Dateien frei, die Sie selbst zum Freigeben ausgewählt haben. Alle anderen Dateien, auch später hinzugefügte, bleiben unfreigegeben, bis Sie sie in der Bibliothek erneut freigeben; Ember berechnet dann ihre Hashes neu.",
   "layout_download_folder_unavailable": "Downloads warten: Ember kann nicht in den Downloadordner schreiben oder nicht in den Ordner, den Sie für fertige oder unvollständige Dateien gewählt haben. Prüfen Sie, ob der Ordner existiert und Sie Schreibrechte haben, oder wählen Sie unter Einstellungen → Übertragungen einen anderen.",
@@ -5713,5 +5711,6 @@
   "server_restore_web_password_hint": "Das Passwort, mit dem Sie sich auf dieser Seite anmelden, nicht die Backup-Passphrase. Es wird noch einmal abgefragt, weil eine Wiederherstellung Identität und Einstellungen dieses Ember ersetzt.",
   "error_server_confirm_password_needed": "Geben Sie auch das Passwort der Weboberfläche ein.",
   "error_server_confirm_wrong_password": "Das ist nicht das Passwort der Weboberfläche.",
-  "error_sharing_delete_not_downloaded": "emberd löscht nur Dateien in seinem Downloadordner. Damit es auch andere Dateien löschen darf, setzen Sie allow_delete unter [folders] in seiner Konfigurationsdatei auf true."
+  "error_sharing_delete_not_downloaded": "emberd löscht nur Dateien in seinem Downloadordner. Damit es auch andere Dateien löschen darf, setzen Sie allow_delete unter [folders] in seiner Konfigurationsdatei auf true.",
+  "server_new_version": "emberd {version} ist erschienen. Auf diesem Server läuft {current}. Aktualisieren Sie emberd so, wie Sie es installiert haben: mit einem neueren Paket, Docker-Image oder Download."
 }

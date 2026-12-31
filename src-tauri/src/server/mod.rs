@@ -12,11 +12,13 @@ pub(crate) mod saved;
 pub(crate) mod uploads;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tracing::{error, info, warn};
 
 use crate::host::AppHandle;
+use crate::security::logging::ACCESS_TARGET;
 
 const USAGE: &str = "\
 emberd: Ember without a window, used from a web browser.
@@ -77,8 +79,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
     }
 }
 
-/// `emberd`'s `main`. The exit status: 0 stopped cleanly, 1 could not start,
-/// 2 the command line or config was wrong.
+/// `emberd`'s `main`. The exit status: 0 stopped cleanly, 1 could not start or
+/// broke, which another try may mend, 2 the command line or config was wrong,
+/// or the data is from a newer version, which none will.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
@@ -100,17 +103,17 @@ pub fn main() -> i32 {
     }
 }
 
-/// Read the config and point Ember's data folder at the one it names. Before
-/// any thread starts: the data folder is an environment variable.
 /// Whether [`prepare`] put the data folder in the environment, where a restart
 /// in place would find it and take it over a config changed since.
-static DATA_DIR_FROM_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DATA_DIR_FROM_CONFIG: AtomicBool = AtomicBool::new(false);
 
+/// Read the config and point Ember's data folder at the one it names. Before
+/// any thread starts: the data folder is an environment variable.
 fn prepare(config_path: Option<&Path>) -> Result<config::Config, String> {
     let config = config::load(config_path)?;
     if let Some(dir) = &config.data_dir {
         if std::env::var_os(crate::storage::paths::EMBER_DATA_DIR_ENV).is_none_or(|given| given.is_empty()) {
-            DATA_DIR_FROM_CONFIG.store(true, std::sync::atomic::Ordering::Relaxed);
+            DATA_DIR_FROM_CONFIG.store(true, Ordering::Relaxed);
         }
         std::env::set_var(crate::storage::paths::EMBER_DATA_DIR_ENV, dir);
     }
@@ -147,6 +150,31 @@ fn take_instance_lock(data_dir: &Path) -> Result<(std::fs::File, std::fs::File),
 
 /// The exit status that asks for a restart rather than a stop.
 pub(crate) const RESTART: i32 = -75;
+
+/// A signal asked emberd to stop, whatever else it was doing.
+static STOP_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// The start failed for a reason that trying again does not change.
+static NO_USE_RETRYING: AtomicBool = AtomicBool::new(false);
+
+/// Ember's database is from a newer version. The service manager would start
+/// emberd every few seconds for good, so the exit status says not to.
+pub(crate) fn needs_newer_version() {
+    NO_USE_RETRYING.store(true, Ordering::Release);
+}
+
+/// How long the interface has to be back, in looks three seconds apart, and
+/// emberd to have run, before it restarts by itself to use it: a VPN that
+/// comes and goes must not have it restart over and over.
+const INTERFACE_BACK_LOOKS: u32 = 10;
+const INTERFACE_RESTART_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Whether to restart for a network interface that came back as another device
+/// or at another address, which the sockets open now cannot use. `looks` in a
+/// row found it so.
+pub(crate) fn restart_for_interface(looks: u32, running: std::time::Duration) -> bool {
+    looks >= INTERFACE_BACK_LOOKS && running >= INTERFACE_RESTART_AFTER
+}
 
 /// The control socket `emberd ctl` talks to.
 const SOCKET_NAME: &str = "emberd.sock";
@@ -195,8 +223,12 @@ fn restart_in_place() -> i32 {
     };
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1));
-    if DATA_DIR_FROM_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
+    if DATA_DIR_FROM_CONFIG.load(Ordering::Relaxed) {
         command.env_remove(crate::storage::paths::EMBER_DATA_DIR_ENV);
+    }
+    // Asked to stop while it was stopping to restart.
+    if STOP_ASKED.load(Ordering::Acquire) {
+        return 0;
     }
     #[cfg(unix)]
     {
@@ -217,6 +249,37 @@ fn restart_in_place() -> i32 {
     }
 }
 
+/// How long a backup sent for a restore waits for someone to restore it.
+const KEEP_BACKUP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove the backups made for a page, or sent by one, that nothing was
+/// written to for `keep`, and the parts of any cut off midway.
+fn tidy_backups(data_dir: &Path, keep: std::time::Duration) {
+    let names = [crate::commands::backup::DOWNLOAD_BACKUP, crate::commands::backup::UPLOADED_BACKUP];
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = names.iter().any(|backup| {
+            // `<name>.partial`, or `.partial-<random>` for an upload.
+            let stem = Path::new(backup).with_extension("partial");
+            name == *backup || stem.to_str().is_some_and(|partial| name.starts_with(partial))
+        });
+        let old = || {
+            keep.is_zero()
+                || entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > keep))
+        };
+        if ours && old() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 async fn serve_until_stopped(config: config::Config) -> i32 {
     let data_dir = crate::storage::paths::resolve_data_dir();
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -231,24 +294,19 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
         }
     };
     info!("emberd {} using the data folder {}", env!("CARGO_PKG_VERSION"), data_dir.display());
+    // Before any network comes up: found taken only once they were, the port
+    // had a service manager start and stop every network for good. Not
+    // listened on yet, so a browser is told no rather than left waiting.
+    let socket = match http::bind(config.listen) {
+        Ok(socket) => socket,
+        Err(e) => {
+            error!(target: ACCESS_TARGET, "The web interface could not use {}: {e}", config.listen);
+            return 1;
+        }
+    };
     // A backup the last run made for a page, or was sent for a restore, is
     // done with: a restore staged from one does not need it.
-    for name in [crate::commands::backup::DOWNLOAD_BACKUP, crate::commands::backup::UPLOADED_BACKUP] {
-        let file = data_dir.join(name);
-        let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_file(file.with_extension("partial"));
-        // An upload cut off midway, under the name it had to itself.
-        let partials = file.with_extension("partial-");
-        if let (Some(prefix), Ok(entries)) =
-            (partials.file_name().and_then(|n| n.to_str()), std::fs::read_dir(&data_dir))
-        {
-            for entry in entries.flatten() {
-                if entry.file_name().to_str().is_some_and(|n| n.starts_with(prefix)) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-    }
+    tidy_backups(&data_dir, std::time::Duration::ZERO);
     uploads::tidy(&data_dir);
     let tidy_dir = data_dir.clone();
     tokio::spawn(async move {
@@ -257,7 +315,11 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
         loop {
             every.tick().await;
             let dir = tidy_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || uploads::tidy_sent(&dir)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                uploads::tidy_sent(&dir);
+                tidy_backups(&dir, KEEP_BACKUP);
+            })
+            .await;
         }
     });
     if let Some(path) = &config.path {
@@ -271,11 +333,13 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
     }
     // Before any network comes up: read only once the web interface started,
     // a certificate or key emberd cannot use took every network up and down
-    // again, and a service manager restarted it to do so for good.
+    // again, and a service manager restarted it to do so for good. Tried
+    // again, as one half renewed, or not readable yet, is put right without
+    // emberd: running, it goes on with the old one.
     if let Some(tls) = &config.tls {
         if let Err(e) = http::tls_acceptor(tls) {
             error!("{e}");
-            return 2;
+            return 1;
         }
     }
     let (auth, setup_code) = match auth::Auth::load(&data_dir) {
@@ -304,6 +368,7 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
         shared_folders: config.folders.shared.iter().map(|p| shown(p)).collect(),
         browse_under: config.folders.browse_under.iter().map(|p| shown(p)).collect(),
         min_password_chars: auth::MIN_PASSWORD_CHARS,
+        new_version: None,
     });
     let key_file = config.key_file.clone().unwrap_or_else(|| data_dir.join(KEY_FILE));
     if cfg!(windows) {
@@ -321,6 +386,10 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
     // parts of it block on futures of their own.
     match tokio::task::spawn_blocking(move || crate::setup(&setup_app).map_err(|e| e.to_string())).await {
         Ok(Ok(())) => {}
+        Ok(Err(_)) if NO_USE_RETRYING.load(Ordering::Acquire) => {
+            error!("emberd does not try again by itself. Update it, then start it (sudo systemctl start emberd)");
+            return 2;
+        }
         Ok(Err(e)) => {
             error!("Ember could not start: {e}");
             return 1;
@@ -331,24 +400,15 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
         }
     }
 
-    // emberd has no updater, so sharing every release needs a check of its
-    // own: hourly, as the desktop app's, from a couple of minutes after start.
-    let seed_app = app.clone();
-    tokio::spawn(async move {
-        let first = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        let mut every = tokio::time::interval_at(first, std::time::Duration::from_secs(60 * 60));
-        loop {
-            every.tick().await;
-            crate::release_fetch::seed_newest_release(&seed_app).await;
-        }
-    });
+    watch_signals(app.clone());
+    tokio::spawn(watch_releases(app.clone(), config.check_for_updates));
 
     let web = Arc::new(http::Web::new(app.clone(), Arc::new(auth), &config));
     let (stop_web, stop_rx) = tokio::sync::watch::channel(false);
     let address = http::display_address(config.listen);
     let scheme = if config.tls.is_some() { "https" } else { "http" };
     let web_config = config.clone();
-    let mut server = tokio::spawn(async move { http::serve(web, &web_config, stop_rx).await });
+    let mut server = tokio::spawn(async move { http::serve(web, &web_config, socket, stop_rx).await });
     if let Some(code) = setup_code {
         warn!("");
         warn!("No password is set for the web interface yet. Open {scheme}://{address}");
@@ -389,39 +449,123 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
     code
 }
 
-/// Until the service manager, a terminal or Ember itself asks to stop.
+/// Until the service manager, a terminal ([`watch_signals`]) or Ember itself
+/// asks to stop.
 async fn wait_for_stop(app: &AppHandle) -> i32 {
     let mut exit = app.exit_requested();
-    let asked = async move {
-        loop {
-            if let Some(code) = *exit.borrow_and_update() {
-                return code;
-            }
-            if exit.changed().await.is_err() {
-                return 0;
-            }
+    loop {
+        if let Some(code) = *exit.borrow_and_update() {
+            return code;
         }
+        if exit.changed().await.is_err() {
+            return 0;
+        }
+    }
+}
+
+/// Stop when a signal asks. For as long as the process runs: one that came
+/// while emberd was stopping to restart was lost, and systemd killed the
+/// restarted one a minute later.
+fn watch_signals(app: AppHandle) {
+    let stop = move |name: &str| {
+        info!("{name} received");
+        STOP_ASKED.store(true, Ordering::Release);
+        app.exit(0);
     };
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut terminate), Ok(mut interrupt)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
-        else {
-            return asked.await;
-        };
-        tokio::select! {
-            _ = terminate.recv() => { info!("SIGTERM received"); 0 }
-            _ = interrupt.recv() => { info!("SIGINT received"); 0 }
-            code = asked => code,
+        // `nohup` starts a program with this one ignored, to outlive its
+        // terminal; listening for it would undo that.
+        let hangup = (!hangup_ignored()).then_some(("SIGHUP", SignalKind::hangup()));
+        let signals = [("SIGTERM", SignalKind::terminate()), ("SIGINT", SignalKind::interrupt())];
+        for (name, kind) in signals.into_iter().chain(hangup) {
+            let stop = stop.clone();
+            match signal(kind) {
+                Ok(mut signal) => {
+                    tokio::spawn(async move {
+                        while signal.recv().await.is_some() {
+                            stop(name);
+                        }
+                    });
+                }
+                Err(e) => warn!("Could not listen for {name}: {e}"),
+            }
         }
     }
     #[cfg(not(unix))]
-    {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => { info!("Ctrl+C received"); 0 }
-            code = asked => code,
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            stop("Ctrl+C");
+        }
+    });
+}
+
+/// Whether whoever started emberd had SIGHUP ignored.
+#[cfg(unix)]
+fn hangup_ignored() -> bool {
+    // SAFETY: only reads the present action into a zeroed struct of its type.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut action) == 0 && action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// The newest release, when it is newer than this emberd.
+static NEW_VERSION: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// How often to look for a new version. While release sharing is on, its own
+/// hourly look tells too.
+const VERSION_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// emberd has no updater, so sharing every release needs a check of its own:
+/// hourly, as the desktop app's, from a couple of minutes after the start. The
+/// same check tells the operator of a new version, once a day unless the
+/// config turns it off (`check_for_updates`).
+async fn watch_releases(app: AppHandle, tell: bool) {
+    let first = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut every = tokio::time::interval_at(first, std::time::Duration::from_secs(60 * 60));
+    let mut looked: Option<tokio::time::Instant> = None;
+    let mut failing = false;
+    loop {
+        every.tick().await;
+        let sharing = crate::release_share::seed_folder().is_some();
+        // A little early rather than an hour late.
+        let due = tell && looked.is_none_or(|at| at.elapsed() + std::time::Duration::from_secs(60) >= VERSION_CHECK_EVERY);
+        // With the chosen interface away nothing goes out.
+        if !(sharing || due) || !matches!(crate::net_bind::status().state, "any" | "bound") {
+            continue;
+        }
+        // A failed look counts too: once a day is once a day.
+        looked = Some(tokio::time::Instant::now());
+        match crate::release_fetch::look_for_release(&app).await {
+            Ok(newer) => {
+                failing = false;
+                if tell {
+                    note_new_version(newer);
+                }
+            }
+            // Said once until one succeeds.
+            Err(e) if !failing => {
+                failing = true;
+                warn!("Could not look for a new version of Ember: {e:#}");
+            }
+            Err(_) => {}
         }
     }
+}
+
+/// Keep the version for the page, and log each one once.
+fn note_new_version(newer: Option<String>) {
+    let mut known = NEW_VERSION.lock();
+    if let Some(version) = newer.as_ref().filter(|version| known.as_ref() != Some(version)) {
+        warn!(
+            "emberd {version} is out; this is {}. Update it the way you installed it \
+             (https://www.emberp2p.org/emberd.html#updating)",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    *known = newer;
 }
 
 /// The key file Ember's identity is sealed with, in the data folder unless
@@ -443,13 +587,16 @@ pub struct ServerOverview {
     shared_folders: Vec<String>,
     browse_under: Vec<String>,
     min_password_chars: usize,
+    /// A newer version that is out, once a look found one.
+    new_version: Option<String>,
 }
 
 static OVERVIEW: OnceLock<ServerOverview> = OnceLock::new();
 
 #[ember_macros::command(server)]
 pub fn server_overview() -> Option<ServerOverview> {
-    OVERVIEW.get().cloned()
+    let overview = OVERVIEW.get()?.clone();
+    Some(ServerOverview { new_version: NEW_VERSION.lock().clone(), ..overview })
 }
 
 /// Where the folders the last start named are remembered, so one taken out of
@@ -987,6 +1134,38 @@ mod tests {
         assert!(parse(&args(&["--config"])).is_err());
         assert!(parse(&args(&["--stdin"])).is_err());
         assert!(parse(&args(&["frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn an_interface_that_is_back_restarts_emberd_only_once_settled() {
+        let long = INTERFACE_RESTART_AFTER;
+        assert!(restart_for_interface(INTERFACE_BACK_LOOKS, long));
+        assert!(!restart_for_interface(INTERFACE_BACK_LOOKS - 1, long), "just back");
+        assert!(!restart_for_interface(INTERFACE_BACK_LOOKS * 9, long / 2), "restarted a moment ago");
+    }
+
+    /// Only backups go, only old ones while emberd runs, and an upload still
+    /// arriving is not old.
+    #[test]
+    fn backups_nobody_fetched_or_restored_are_removed() {
+        let dir = std::env::temp_dir().join(format!("emberd-backups-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uploaded = crate::commands::backup::UPLOADED_BACKUP;
+        let stem = Path::new(uploaded).with_extension("partial-00ff").to_string_lossy().into_owned();
+        let make = |name: &str, age: std::time::Duration| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        };
+        make(uploaded, KEEP_BACKUP * 2);
+        make(&stem, std::time::Duration::from_secs(5));
+        make("ember.db", KEEP_BACKUP * 2);
+        let there = |name: &str| dir.join(name).exists();
+        tidy_backups(&dir, KEEP_BACKUP);
+        assert!(!there(uploaded) && there(&stem) && there("ember.db"));
+        make(crate::commands::backup::DOWNLOAD_BACKUP, std::time::Duration::ZERO);
+        tidy_backups(&dir, std::time::Duration::ZERO);
+        assert!(!there(&stem) && !there(crate::commands::backup::DOWNLOAD_BACKUP) && there("ember.db"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An empty mount point with downloads on record is a drive that is not

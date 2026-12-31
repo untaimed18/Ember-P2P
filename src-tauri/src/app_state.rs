@@ -199,6 +199,10 @@ pub struct AppState {
     /// the user would never be told their node had joined a network that
     /// publishes their address and their shared-file keywords.
     pub pending_ember_default_on_notice: Arc<AtomicBool>,
+    /// What startup found damaged and replaced, until the layout takes it to
+    /// tell the user. An event was sent before a slow start's window, or
+    /// anybody's browser, was there to hear it.
+    pub pending_recovery_notices: Arc<parking_lot::Mutex<RecoveryNotices>>,
     /// Set when startup failed to apply a staged profile restore, or left
     /// `restore-pending/` in place (schema too new, mid-apply abort). The
     /// layout consumes this latch and shows a sticky warning; Settings >
@@ -258,6 +262,22 @@ pub struct AppState {
     /// ([`crate::bandwidth::quota`]). Advanced and saved by the background
     /// monitor, read by every resolution of the upload limit.
     pub upload_quota: Arc<parking_lot::Mutex<crate::bandwidth::quota::UploadQuota>>,
+}
+
+/// Where the damaged originals of what startup replaced are kept.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecoveryNotices {
+    /// The settings were reset.
+    pub config_backup: Option<String>,
+    /// The database was replaced with an empty one.
+    pub database_backup: Option<String>,
+}
+
+/// What startup found damaged, once: see
+/// [`AppState::pending_recovery_notices`].
+#[ember_macros::command]
+pub fn take_pending_recovery_notices(state: crate::host::State<'_, AppState>) -> Result<RecoveryNotices, String> {
+    Ok(std::mem::take(&mut *state.pending_recovery_notices.lock()))
 }
 
 /// Tell the UI that the network, or rate-limited transfers, stopped until a

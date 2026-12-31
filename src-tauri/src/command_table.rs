@@ -160,6 +160,7 @@ ember_macros::command_table! {
     commands::sharing::remove_missing_files,
     commands::peers::get_network_stats,
     app_state::get_network_fatal_errors,
+    app_state::take_pending_recovery_notices,
     commands::peers::ban_peer,
     commands::peers::unban_peer,
     commands::peers::get_banned_peers,

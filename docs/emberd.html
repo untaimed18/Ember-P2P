@@ -157,12 +157,13 @@ journalctl -u emberd</code></pre>
   <section id="install-docker">
     <h2>Docker</h2>
     <pre><code>docker run -d --name emberd --restart unless-stopped --stop-timeout 60 \
+  --log-opt max-size=10m --log-opt max-file=3 \
   -p 4711:4711 -p 4662:4662/tcp -p 4662:4662/udp -p 4672:4672/udp \
   -v emberd-data:/data -v /srv/downloads:/downloads \
   ghcr.io/untaimed18/emberd
 docker logs emberd                      # the setup code for the first visit</code></pre>
     <p>The image runs on x86-64 and ARM64 alike and is tagged with each version, its <code>major.minor</code>, and <code>latest</code>. Ember&rsquo;s data lives in the <code>/data</code> volume and downloads go to <code>/downloads</code>. The container runs as user ID 1000, so a folder you mount for downloads has to be writable by that ID (<code>sudo chown -R 1000:1000 /srv/downloads</code>), or run the container as the folder&rsquo;s owner with <code>--user</code>.</p>
-    <p>Always mount both. Without <code>-v</code>, Docker gives each a nameless volume that the next <code>docker run</code> does not reuse, so after an update the password, partial downloads and approved folders seem to have vanished. <code>--stop-timeout 60</code> (in Compose, <code>stop_grace_period: 60s</code>) gives Ember time to save when the container stops; Docker&rsquo;s default of ten seconds can cut it off. If you set <code>EMBERD_LISTEN</code>, give it an address as well as the port, such as <code>0.0.0.0:8080</code>: a bare port listens only inside the container.</p>
+    <p>Always mount both. Without <code>-v</code>, Docker gives each a nameless volume that the next <code>docker run</code> does not reuse, so after an update the password, partial downloads and approved folders seem to have vanished. <code>--stop-timeout 60</code> (in Compose, <code>stop_grace_period: 60s</code>) gives Ember time to save when the container stops; Docker&rsquo;s default of ten seconds can cut it off. The <code>--log-opt</code> settings keep Docker&rsquo;s copy of the log from growing without end. If you set <code>EMBERD_LISTEN</code>, give it an address as well as the port, such as <code>0.0.0.0:8080</code>: a bare port listens only inside the container.</p>
     <p>To share a folder, mount it and name it: <code>-v /srv/music:/shared/music:ro -e EMBERD_SHARED_DIRS=/shared/music</code>. Every setting in the config file has an environment variable (see <a href="#configuration">The config file</a>), so a container needs no file at all. With Docker Compose:</p>
     <pre><code>services:
   emberd:
@@ -170,6 +171,10 @@ docker logs emberd                      # the setup code for the first visit</co
     container_name: emberd
     restart: unless-stopped
     stop_grace_period: 60s
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
     ports:
       - "4711:4711"
       - "4662:4662/tcp"
@@ -238,8 +243,9 @@ browse_under = ["/srv/media"]</code></pre>
       <tbody>
         <tr><td><code>data_dir</code><br><code>EMBER_DATA_DIR</code></td><td>Where Ember keeps its identity, settings, library and database</td></tr>
         <tr><td><code>key_file</code><br><code>EMBERD_KEY_FILE</code></td><td>The file Ember&rsquo;s identity and keys are sealed with; made on first start, in the data folder unless set</td></tr>
+        <tr><td><code>check_for_updates</code><br><code>EMBERD_CHECK_FOR_UPDATES</code></td><td>Whether emberd asks GitHub, soon after it starts and then once a day, for a new version, to say so in its log and on the page; <code>true</code> unless set. It installs nothing. Sharing every Ember release, if you turn it on, asks every hour whatever this says</td></tr>
         <tr><td><code>web.listen</code><br><code>EMBERD_LISTEN</code></td><td>Where the web interface listens; <code>127.0.0.1:4711</code>, reachable only from the device emberd runs on, unless set</td></tr>
-        <tr><td><code>web.tls_cert</code><br><code>EMBERD_TLS_CERT</code></td><td>A certificate, as a PEM file, to serve HTTPS; set with <code>tls_key</code></td></tr>
+        <tr><td><code>web.tls_cert</code><br><code>EMBERD_TLS_CERT</code></td><td>A certificate, as a PEM file, to serve HTTPS; set with <code>tls_key</code>. A renewed one is used within the hour; in Docker, mount its folder rather than the file (for Let&rsquo;s Encrypt, all of <code>/etc/letsencrypt</code>), or the container keeps seeing the old one</td></tr>
         <tr><td><code>web.tls_key</code><br><code>EMBERD_TLS_KEY</code></td><td>The certificate&rsquo;s private key, as a PEM file</td></tr>
         <tr><td><code>web.hosts</code><br><code>EMBERD_HOSTS</code></td><td>The only public names the web interface answers to, separated by commas in the variable; unless set, emberd <a href="#names">learns them</a> from your sign-ins</td></tr>
         <tr><td><code>folders.download</code><br><code>EMBERD_DOWNLOAD_DIR</code></td><td>Where downloads are saved</td></tr>
@@ -401,7 +407,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
 
   <section id="updating">
     <h2>Updating</h2>
-    <p>emberd does not update itself: update it the way you installed it. Each release carries a new emberd beside the desktop app, and the <a href="index.html#releases">release notes</a> cover both.</p>
+    <p>emberd does not update itself: update it the way you installed it. It looks for a new version once a day and says so in its log and on the page; <code>check_for_updates = false</code> in <a href="#configuration">the config</a> turns that off. Each release carries a new emberd beside the desktop app, and the <a href="index.html#releases">release notes</a> cover both.</p>
     <ul>
       <li><strong>.deb:</strong> install the new package over the old one with <code>sudo apt install ./emberd_*_amd64.deb</code>. A running emberd is restarted.</li>
       <li><strong>Tarball:</strong> unpack the new one over <code>/opt/emberd</code>, then <code>sudo install -Dm644 /opt/emberd/emberd.service /etc/systemd/system/emberd.service</code>, <code>sudo systemctl daemon-reload</code> and <code>sudo systemctl restart emberd</code>. Keep changes of your own to the service in <code>sudo systemctl edit emberd</code>, which an update leaves alone.</li>
@@ -437,7 +443,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
   <section id="troubleshooting">
     <h2>Troubleshooting</h2>
     <ul>
-      <li><strong>Read the log first:</strong> <code>journalctl -u emberd -f</code>, or <code>docker logs -f emberd</code>. emberd says there why it will not start, which folder a rule refused, or what it could not reach.</li>
+      <li><strong>Read the log first:</strong> <code>journalctl -u emberd -f</code>, or <code>docker logs -f emberd</code>. emberd says there why it will not start, which folder a rule refused, or what it could not reach. It also names the addresses that signed in or gave a wrong password, so look an excerpt over before you share it.</li>
       <li><strong>The page does not load from another computer.</strong> emberd listens on <code>127.0.0.1</code> unless told otherwise; see <a href="#remote">Using it from another computer</a>. Behind a proxy, check that it passes the host and forwards WebSockets.</li>
       <li><strong>&ldquo;That request came from another site&rdquo;</strong> means a reverse proxy is not passing the host the browser asked for, port included: <code>proxy_set_header Host $http_host;</code> in nginx (not <code>$host</code>, which drops the port), <code>ProxyPreserveHost On</code> in Apache.</li>
       <li><strong>&ldquo;emberd does not know this name&rdquo;</strong> means nobody has signed in by the domain you opened. Allow it once, as in <a href="#names">Using it from another computer</a>. In Docker: <code>docker exec emberd /opt/emberd/emberd ctl allow-host ember.example.com</code>.</li>

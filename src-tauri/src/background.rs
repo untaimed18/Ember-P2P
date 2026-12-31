@@ -294,6 +294,11 @@ async fn run(app: crate::host::AppHandle) {
             folders
         });
         for warning in disk.tick(disk_due, pending > 0, low_disk_mb).await {
+            tracing::warn!(
+                "Little space is left where downloads go: {} MB in {}",
+                warning.free_bytes / (1024 * 1024),
+                warning.path
+            );
             if let Err(error) = app.emit("disk-space-low", &warning) {
                 tracing::debug!("Could not emit the low disk space warning: {error}");
             }

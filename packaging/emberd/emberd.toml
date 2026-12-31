@@ -20,6 +20,12 @@ data_dir = "/var/lib/emberd/data"
 # backups: without it, that folder cannot be read.
 # key_file = "/var/lib/emberd/data/emberd-secret.key"
 
+# Whether to look for a new version (EMBERD_CHECK_FOR_UPDATES): emberd asks GitHub
+# soon after it starts and then once a day, says so in its log and on the page,
+# and installs nothing. Sharing every Ember release, off unless you turn it on
+# in Settings, asks every hour, whatever this says.
+# check_for_updates = true
+
 [web]
 # Where the web interface listens (EMBERD_LISTEN). The default,
 # 127.0.0.1:4711, is reachable only from this machine. To use it from other

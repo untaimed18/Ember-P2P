@@ -79,6 +79,12 @@ pub(crate) async fn offer_file(path: PathBuf, name: &str) -> Result<String, Stri
     .await
     .map_err(|e| coded_ctx("server_file_unavailable", "That file could not be read", e))?
     .map_err(|e| coded_ctx("server_file_unavailable", "That file could not be read", e))?;
+    // An open file keeps its space on the disk though it is deleted, as a
+    // backup is: let go as soon as it lapses, not at the next offer.
+    tokio::spawn(async {
+        tokio::time::sleep(KEEP + Duration::from_secs(1)).await;
+        offers().lock().retain(|_, offer| offer.at.elapsed() < KEEP);
+    });
     Ok(offer(Content::File(opened.0, opened.1), name))
 }
 

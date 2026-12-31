@@ -26,8 +26,8 @@ ExecStart=/opt/emberd/emberd --config /etc/emberd/emberd.toml
 # process, so systemd sees it keep running.
 Restart=on-failure
 RestartSec=5
-# 2 is a config emberd cannot use (a bad setting, a certificate it cannot
-# read): restarting would only fail the same way.
+# 2 is a config emberd cannot use or data from a newer version: restarting would
+# only fail the same way.
 RestartPreventExitStatus=2
 # Ember saves its transfers and its database before it stops.
 TimeoutStopSec=60

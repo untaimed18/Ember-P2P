@@ -47,6 +47,7 @@
     setCloseBehavior,
     takePendingCloseRequest,
     takePendingEmberDefaultOnNotice,
+    takePendingRecoveryNotices,
     takePendingRestoreFailedNotice,
     takePendingRestoreExpiredNotice,
     takePendingRestoreDownloadFolderNotice,
@@ -91,6 +92,7 @@
   import { isChatWindow } from '$lib/windowRole';
   import { noteUiActivity, startStallDetector } from '$lib/uiStall';
   import { isServer } from '$lib/runtime';
+  import { noteNewVersion } from '$lib/serverOverview';
   import { eventsConnected } from '$lib/runtime/web/event';
   import ServerLogin from '$lib/components/ServerLogin.svelte';
   import ServerConfirm from '$lib/components/ServerConfirm.svelte';
@@ -457,8 +459,6 @@
     // the close dialog are the desktop app's: emberd has none of them.
     const stopActivityReporting = isServer ? () => {} : startUserActivityReporting();
     let unlistenClose: UnlistenFn | null = null;
-    let unlistenConfigCorrupt: UnlistenFn | null = null;
-    let unlistenDbCorrupt: UnlistenFn | null = null;
     let unlistenRecovered: UnlistenFn | null = null;
     let unlistenKnownMet: UnlistenFn | null = null;
     let unlistenPolicyReset: UnlistenFn | null = null;
@@ -528,22 +528,16 @@
       }
     })();
 
-    // Surface a corrupt-config recovery (backend reset settings to defaults and
-    // preserved the original as a .bak). The backend's emit is delayed, so
-    // registering here is in time.
-    listen<{ backup_path: string }>('config-corrupt-recovered', (event) => {
-      const path = event.payload?.backup_path ?? '';
-      toastWarning(path ? m.layout_config_corrupt_backup({ path }) : m.layout_config_corrupt());
-    })
-      .then((fn) => { if (mounted) unlistenConfigCorrupt = fn; else fn(); })
-      .catch((e) => console.error('Failed to register config-corrupt listener:', e));
-
-    listen<{ backup_path: string }>('db-corrupt-recovered', (event) => {
-      const path = event.payload?.backup_path ?? '';
-      toastWarning(path ? m.layout_db_corrupt_backup({ path }) : m.layout_db_corrupt());
-    })
-      .then((fn) => { if (mounted) unlistenDbCorrupt = fn; else fn(); })
-      .catch((e) => console.error('Failed to register db-corrupt listener:', e));
+    // Damaged settings were reset, or a damaged database replaced, at startup.
+    // Sticky: emberd may have done it weeks before anyone opens the page.
+    takePendingRecoveryNotices()
+      .then(({ config_backup, database_backup }) => {
+        if (!mounted) return;
+        if (config_backup) addToast('warning', m.layout_config_corrupt_backup({ path: config_backup }), 0);
+        if (database_backup) addToast('warning', m.layout_db_corrupt_backup({ path: database_backup }), 0);
+      })
+      .catch((e) => console.error('Failed to consume the recovery notices:', e));
+    if (isServer) void noteNewVersion(() => mounted);
 
     // Rooms this identity owns, found on the network again after a restore
     // or from Settings, and put back on this device.
@@ -1086,8 +1080,6 @@
       clearAppSettings();
       stopToastAreaSync();
       if (unlistenClose) unlistenClose();
-      if (unlistenConfigCorrupt) unlistenConfigCorrupt();
-      if (unlistenDbCorrupt) unlistenDbCorrupt();
       if (unlistenRecovered) unlistenRecovered();
       if (unlistenKnownMet) unlistenKnownMet();
       if (unlistenPolicyReset) unlistenPolicyReset();

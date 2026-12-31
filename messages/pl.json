@@ -656,11 +656,9 @@
   "layout_settings_load_error": "Nie udało się wczytać ustawień aplikacji. Uruchom aplikację ponownie.",
   "layout_settings_load_error_detail": "Nie udało się wczytać ustawień aplikacji: {detail}. Uruchom aplikację ponownie.",
   "layout_init_failed": "Część aplikacji Ember nie uruchomiła się prawidłowo. Uruchom Ember ponownie, aby to naprawić.",
-  "layout_config_corrupt": "Plik ustawień był uszkodzony, więc przywrócono ustawienia domyślne.",
   "layout_config_corrupt_backup": "Plik ustawień był uszkodzony, więc przywrócono ustawienia domyślne. Kopię zapasową oryginału zapisano w {path}.",
   "layout_channels_recovered_one": "Przywrócono na tym urządzeniu {count} kanał należący do ciebie.",
   "layout_channels_recovered_other": "Przywrócono na tym urządzeniu kanały należące do ciebie: {count}.",
-  "layout_db_corrupt": "Baza danych Ember była uszkodzona i została zastąpiona pustą. Może brakować twoich znajomych, historii czatu, dołączonych kanałów, kredytów wysyłania i listy pobierania. Jeśli masz kopię zapasową profilu, przywróć ją w Ustawieniach → Kopia zapasowa i import.",
   "layout_known_met_unreadable": "Ember nie może odczytać swojej listy udostępnionych plików (known.met), więc w tej sesji niczego nie udostępnia publicznie i wysyła pliki tylko znajomym, dzięki czemu pliki tylko dla znajomych pozostają prywatne. Uruchom Ember ponownie. Jeśli problem wróci, a w dzienniku jest informacja, że nie można odczytać known_paths.dat („known_paths.dat could not be read”), zamknij Ember i usuń known_paths.dat z folderu danych Ember. Udostępnianie znów zadziała, ale pliki zmienione od ostatniego uruchomienia Ember mogą stracić ustawienie „nieudostępniony” lub „tylko dla znajomych”, więc sprawdź je w Bibliotece. W innym przypadku zgłoś problem, dołączając pliki dziennika z folderu logs w folderze danych Ember.",
   "layout_known_met_reset": "Lista udostępnionych plików Ember (known.met) była uszkodzona lub jej brakowało, więc Ember utworzył nową (ewentualna uszkodzona kopia została zachowana obok). Aby pliki tylko dla znajomych pozostały prywatne, Ember udostępnia teraz tylko pliki wybrane przez ciebie do udostępnienia. Pozostałe pliki, także dodane później, pozostają nieudostępnione, dopóki nie udostępnisz ich ponownie w Bibliotece; Ember wtedy ponownie je haszuje.",
   "layout_download_folder_unavailable": "Pobieranie czeka: Ember nie może zapisywać w folderze pobierania albo w folderze wybranym dla ukończonych lub nieukończonych plików. Sprawdź, czy folder istnieje i czy masz uprawnienia do zapisu, lub wybierz inny w Ustawieniach → Transfery.",
@@ -5713,5 +5711,6 @@
   "server_restore_web_password_hint": "Hasło, którym logujesz się na tej stronie, a nie hasło kopii zapasowej. Trzeba je podać ponownie, ponieważ przywracanie zastępuje tożsamość i ustawienia tego Embera.",
   "error_server_confirm_password_needed": "Wpisz też hasło do interfejsu webowego.",
   "error_server_confirm_wrong_password": "To nie jest hasło do interfejsu webowego.",
-  "error_sharing_delete_not_downloaded": "emberd usuwa tylko pliki ze swojego folderu pobierania. Aby mógł usuwać także inne, ustaw allow_delete na true w sekcji [folders] jego pliku konfiguracyjnego."
+  "error_sharing_delete_not_downloaded": "emberd usuwa tylko pliki ze swojego folderu pobierania. Aby mógł usuwać także inne, ustaw allow_delete na true w sekcji [folders] jego pliku konfiguracyjnego.",
+  "server_new_version": "Dostępny jest emberd {version}. Na tym serwerze działa wersja {current}. Zaktualizuj emberd tak, jak go zainstalowano: nowszym pakietem, obrazem Dockera lub pobranym plikiem."
 }

@@ -656,11 +656,9 @@
   "layout_settings_load_error": "无法加载应用设置，请重启应用。",
   "layout_settings_load_error_detail": "无法加载应用设置：{detail}。请重启应用。",
   "layout_init_failed": "Ember 的部分组件未能正常启动。请重启 Ember 以解决此问题。",
-  "layout_config_corrupt": "设置文件已损坏，已重置为默认值。",
   "layout_config_corrupt_backup": "设置文件已损坏，已重置为默认值。原始文件已备份至 {path}。",
   "layout_channels_recovered_one": "已在此设备上恢复 {count} 个你拥有的频道。",
   "layout_channels_recovered_other": "已在此设备上恢复 {count} 个你拥有的频道。",
-  "layout_db_corrupt": "Ember 的数据库已损坏，已被替换为一个空数据库。你的好友、聊天记录、已加入的频道、上传积分和下载列表可能已丢失。如果你有配置文件备份，请在“设置 → 备份与导入”中还原。",
   "layout_known_met_unreadable": "Ember 无法读取其共享文件列表（known.met），因此本次会话不公开共享任何内容，只向好友上传，从而让仅限好友的文件保持私密。请重启 Ember。如果再次出现此提示，并且日志中写明无法读取 known_paths.dat（“known_paths.dat could not be read”），请关闭 Ember，并从 Ember 数据文件夹中删除 known_paths.dat。之后共享即可恢复，但自 Ember 上次运行以来更改过的文件可能会失去“不共享”或“仅限好友”设置，请在文件库中检查这些文件。其他情况请附上 Ember 数据文件夹中 logs 文件夹里的日志文件进行报告。",
   "layout_known_met_reset": "Ember 的共享文件列表（known.met）已损坏或丢失，因此 Ember 新建了一个（如有损坏的副本，会保留在旁边）。为让仅限好友的文件保持私密，Ember 现在只共享你选择共享的文件。其他所有文件（包括之后添加的）在你于文件库中重新共享之前都不会被共享，届时 Ember 会重新计算其哈希。",
   "layout_download_folder_unavailable": "下载正在等待：Ember 无法写入下载文件夹，或无法写入你为已完成或未完成的文件选择的文件夹。请确认该文件夹存在且你有写入权限，或在“设置 → 传输”中选择其他文件夹。",
@@ -5713,5 +5711,6 @@
   "server_restore_web_password_hint": "你登录此页面所用的密码，不是备份口令。再次要求输入，是因为恢复会替换此 Ember 的身份和设置。",
   "error_server_confirm_password_needed": "请同时输入网页界面密码。",
   "error_server_confirm_wrong_password": "这不是网页界面密码。",
-  "error_sharing_delete_not_downloaded": "emberd 只删除其下载文件夹中的文件。如需允许删除其他文件，请在其配置文件的 [folders] 中将 allow_delete 设为 true。"
+  "error_sharing_delete_not_downloaded": "emberd 只删除其下载文件夹中的文件。如需允许删除其他文件，请在其配置文件的 [folders] 中将 allow_delete 设为 true。",
+  "server_new_version": "emberd {version} 已发布。此服务器运行的是 {current}。请按安装 emberd 的方式更新它：使用更新的软件包、Docker 镜像或下载文件。"
 }
