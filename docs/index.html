@@ -189,6 +189,71 @@
           <p>Every Ember release, newest first. These are the same notes published on <a href="https://github.com/untaimed18/Ember-P2P/releases" target="_blank" rel="noopener">GitHub Releases</a>. Ember can also update itself in-app once a signed release is published.</p>
         </div>
 
+        <article class="release" id="release-1-9-5">
+              <div class="release-header">
+                <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.5" target="_blank" rel="noopener">Ember v1.9.5</a></h3>
+                <time class="release-date" datetime="2026-12-31">December 31, 2026</time>
+              </div>
+              <p class="release-tag"><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.5" target="_blank" rel="noopener"><code>v1.9.5</code></a></p>
+              <div class="release-notes">
+                <p>Ember&rsquo;s biggest round of fixes yet: we went through every page and network from end to end. You can also keep finished downloads in a folder of their own, and choose file types that are never shared. We recommend that everyone updates.</p>
+
+                <h4>Before you upgrade</h4>
+
+                <ul>
+                  <li><strong>OneDrive files:</strong> earlier versions left out files that OneDrive or a similar program syncs, even in folders you share. Ember now asks you once, in the Library, whether to share them. Nothing changes until you answer</li>
+                  <li><strong>Hidden files on Windows are no longer shared</strong> unless you choose them yourself</li>
+                  <li><strong>emberd (the server version):</strong> make a backup first. The web page now asks for your password for backups and restores, deletes files only in the download folder, and no longer shares folders that the config file doesn&rsquo;t name. See the <a href="https://emberp2p.org/emberd.html" target="_blank" rel="noopener">emberd guide</a> before you update</li>
+                  <li><strong>The Ember DHT wire version is unchanged at version 4,</strong> so 1.9.5 works with everyone on 1.9.2</li>
+                </ul>
+
+                <h4>What&rsquo;s New</h4>
+
+                <ul>
+                  <li><strong>Separate folders for finished and unfinished files,</strong> on different drives if you like, in Settings &gt; Transfers</li>
+                  <li><strong>File types never shared:</strong> list types such as <code>nfo|txt|url</code> in Settings &gt; Library, and Ember offers them to nobody</li>
+                  <li><strong>Search:</strong> you can resize the columns, and see the other names a file is shared under, which helps you spot fakes</li>
+                  <li><strong>Library:</strong> you can undo unsharing a folder. Ratings and comments on files you share with everyone are now also published on KAD, as in eMule</li>
+                </ul>
+
+                <h4>What&rsquo;s Fixed</h4>
+
+                <h5>Downloads and sharing</h5>
+                <ul>
+                  <li><strong>Fewer lost places in the queue:</strong> when two downloads had the same uploader, or a source was behind a firewall, your turn could go to the wrong download and be lost</li>
+                  <li><strong>Unplugged drives:</strong> files on a drive that goes away stay in your Library as offline, and a download that can&rsquo;t reach its folder waits for it</li>
+                  <li><strong>Ember shares what the Library says it shares,</strong> also after you change the download folder. Files a friend keeps to their friends stay that way</li>
+                  <li><strong>New files are easier to find,</strong> as they are published on KAD much sooner</li>
+                </ul>
+
+                <h5>Friends, Channels and Feeds</h5>
+                <ul>
+                  <li><strong>Messages to friends are no longer lost</strong> when a connection drops without warning, and friend requests can reach people behind a firewall</li>
+                  <li><strong>Channels:</strong> messages you missed while away now arrive, and bans reach the channel&rsquo;s owner even if they were offline</li>
+                  <li><strong>Feeds:</strong> saving or publishing a feed no longer drops files that are only missing for now, and a restored feed keeps updating</li>
+                </ul>
+
+                <h5>Ember network, privacy and security</h5>
+                <ul>
+                  <li><strong>Ember recovers by itself</strong> when your address changes, your connection drops or your computer wakes from sleep</li>
+                  <li><strong>More private:</strong> other Ember users are told about your downloads only when both of you are after or share the same file, and your searches no longer go to every eD2K server while you aren&rsquo;t connected to one</li>
+                  <li><strong>Fairer bans:</strong> one damaged part no longer bans an address, and automatic bans last hours instead of a week</li>
+                  <li><strong>IP filter:</strong> a broken or almost empty update no longer replaces your list</li>
+                </ul>
+
+                <h5>Everything else</h5>
+                <ul>
+                  <li><strong>emberd:</strong> a missing drive no longer makes it lose downloads, it reconnects by itself when a VPN comes back, and its pages work well on a phone</li>
+                  <li><strong>Many smaller fixes</strong> across Search, Statistics, the Library and every other page</li>
+                </ul>
+
+                <p class="full-changelog">
+                  <strong>Full Changelog</strong>
+                  <a href="https://github.com/untaimed18/Ember-P2P/compare/v1.9.2...v1.9.5" target="_blank" rel="noopener">https://github.com/untaimed18/Ember-P2P/compare/v1.9.2...v1.9.5</a>
+                </p>
+              </div>
+            </article>
+
         <article class="release" id="release-1-9-2">
               <div class="release-header">
                 <h3><a href="https://github.com/untaimed18/Ember-P2P/releases/tag/v1.9.2" target="_blank" rel="noopener">Ember v1.9.2</a></h3>
